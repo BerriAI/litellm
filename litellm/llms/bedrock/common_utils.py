@@ -1550,7 +1550,7 @@ def bedrock_converse_supports_tool_result_images(model: str) -> bool:
     return all(entry.get("supports_bedrock_converse_tool_result_images") is not False for entry in entries)
 
 
-_NON_PDF_DOCUMENT_CACHE_POINT_FLAG: Final = "bedrock_supports_converse_cache_point_after_non_pdf_document"
+BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG: Final = "bedrock_supports_converse_cache_point_after_non_pdf_document"
 
 
 def bedrock_converse_supports_cache_point_after_non_pdf_document(
@@ -1565,9 +1565,9 @@ def bedrock_converse_supports_cache_point_after_non_pdf_document(
     """
     declared: Final = next(
         (
-            entry.get(_NON_PDF_DOCUMENT_CACHE_POINT_FLAG) is True
+            entry.get(BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG) is True
             for entry in _cache_point_flag_entries(model, model_info)
-            if entry.get(_NON_PDF_DOCUMENT_CACHE_POINT_FLAG) is not None
+            if entry.get(BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG) is not None
         ),
         None,
     )

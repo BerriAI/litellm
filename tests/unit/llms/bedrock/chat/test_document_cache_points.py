@@ -1,13 +1,16 @@
 import base64
-import json
+import logging
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 import httpx
 import pytest
 import respx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.types.llms.bedrock import RequestObject
 
 _CLAUDE: Final = "us.anthropic.claude-sonnet-4-6"
 _NOVA: Final = "us.amazon.nova-2-lite-v1:0"
@@ -18,6 +21,7 @@ _REPLY: Final = {
 }
 _MARK: Final = {"type": "ephemeral"}
 _QUESTION: Final = {"type": "text", "text": "What is the answer?"}
+_REQUEST: Final = TypeAdapter(RequestObject)
 _CREDENTIALS: Final = {
     "aws_access_key_id": "test-access-key-id",
     "aws_secret_access_key": "test-secret-access-key",
@@ -29,17 +33,19 @@ def _converse_url(model: str) -> str:
     return f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model}/converse"
 
 
-def _file(mime: str, marked: bool = True) -> dict[str, object]:
+def _file(mime: str, marked: bool = True) -> Mapping[str, object]:
     data: Final = base64.b64encode(b"The answer is 42.").decode()
     part: Final = {"type": "file", "file": {"file_data": f"data:{mime};base64,{data}", "filename": "notes"}}
     return {**part, "cache_control": _MARK} if marked else part
 
 
-def _marked(part: dict[str, object]) -> dict[str, object]:
-    return {**part, "cache_control": _MARK}
+def _marked(part: Mapping[str, object], ttl: str | None = None) -> Mapping[str, object]:
+    return {**part, "cache_control": _MARK if ttl is None else {**_MARK, "ttl": ttl}}
 
 
-def _after_an_answer(content: list[dict], answer: dict[str, object] | None = None) -> list[dict]:
+def _after_an_answer(
+    content: Sequence[Mapping[str, object]], answer: Mapping[str, object] | None = None
+) -> list[Mapping[str, object]]:
     return [
         {"role": "user", "content": "Earlier question"},
         {"role": "assistant", "content": [answer or {"type": "text", "text": "Earlier answer"}]},
@@ -47,25 +53,27 @@ def _after_an_answer(content: list[dict], answer: dict[str, object] | None = Non
     ]
 
 
-def _block_kinds(body: dict) -> list[list[str]]:
+def _block_kinds(body: RequestObject) -> list[list[str]]:
     return [[next(iter(block)) for block in message["content"]] for message in body["messages"]]
 
 
-def _completion_body(respx_mock: respx.MockRouter, messages: list[dict], model: str = _CLAUDE) -> dict:
+def _completion_body(
+    respx_mock: respx.MockRouter, messages: Sequence[Mapping[str, object]], model: str = _CLAUDE
+) -> RequestObject:
     route: Final = respx_mock.post(_converse_url(model)).mock(return_value=httpx.Response(200, json=_REPLY))
-    litellm.completion(model=f"bedrock/converse/{model}", messages=messages, client=HTTPHandler(), **_CREDENTIALS)
-    return json.loads(route.calls[0].request.content)
+    litellm.completion(model=f"bedrock/converse/{model}", messages=list(messages), client=HTTPHandler(), **_CREDENTIALS)
+    return _REQUEST.validate_json(route.calls[0].request.content)
 
 
-async def _acompletion_body(respx_mock: respx.MockRouter, messages: list[dict]) -> dict:
+async def _acompletion_body(respx_mock: respx.MockRouter, messages: Sequence[Mapping[str, object]]) -> RequestObject:
     route: Final = respx_mock.post(_converse_url(_CLAUDE)).mock(return_value=httpx.Response(200, json=_REPLY))
     await litellm.acompletion(
         model=f"bedrock/converse/{_CLAUDE}",
-        messages=messages,
+        messages=list(messages),
         client=AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()),
         **_CREDENTIALS,
     )
-    return json.loads(route.calls[0].request.content)
+    return _REQUEST.validate_json(route.calls[0].request.content)
 
 
 _CLAUDE_CASES: Final = [
@@ -110,6 +118,11 @@ _CLAUDE_CASES: Final = [
         id="cache_points_after_leading_documents_land_once_at_the_message_end",
     ),
     pytest.param(
+        [{"role": "user", "content": [_file("text/plain", marked=False), _marked(_QUESTION, ttl="5m"), _QUESTION]}],
+        [["document", "text", "cachePoint", "text"]],
+        id="unmarked_document_leaves_the_question_mark_alone",
+    ),
+    pytest.param(
         [{"role": "user", "content": [_marked(_QUESTION), _file("text/plain")]}],
         [["text", "cachePoint", "document", "cachePoint"]],
         id="client_marks_on_question_and_file_stay_as_sent",
@@ -129,7 +142,7 @@ _CLAUDE_CASES: Final = [
 
 @pytest.mark.parametrize(("messages", "expected_kinds"), _CLAUDE_CASES)
 def test_completion_sends_claude_only_cache_points_bedrock_accepts(
-    messages: list[dict], expected_kinds: list[list[str]], respx_mock: respx.MockRouter, local_model_cost_map: None
+    messages: Sequence[Mapping[str, object]], expected_kinds: list[list[str]], respx_mock: respx.MockRouter, local_model_cost_map: None
 ) -> None:
     body: Final = _completion_body(respx_mock, messages)
 
@@ -139,7 +152,7 @@ def test_completion_sends_claude_only_cache_points_bedrock_accepts(
 @pytest.mark.parametrize(("messages", "expected_kinds"), _CLAUDE_CASES)
 @pytest.mark.asyncio
 async def test_acompletion_sends_claude_only_cache_points_bedrock_accepts(
-    messages: list[dict], expected_kinds: list[list[str]], respx_mock: respx.MockRouter, local_model_cost_map: None
+    messages: Sequence[Mapping[str, object]], expected_kinds: list[list[str]], respx_mock: respx.MockRouter, local_model_cost_map: None
 ) -> None:
     body: Final = await _acompletion_body(respx_mock, messages)
 
@@ -154,7 +167,7 @@ async def test_acompletion_sends_claude_only_cache_points_bedrock_accepts(
     ],
 )
 def test_completion_sends_nova_cache_points_where_the_client_put_them(
-    content: list[dict], expected_kinds: list[list[str]], respx_mock: respx.MockRouter, local_model_cost_map: None
+    content: Sequence[Mapping[str, object]], expected_kinds: list[list[str]], respx_mock: respx.MockRouter, local_model_cost_map: None
 ) -> None:
     body: Final = _completion_body(respx_mock, [{"role": "user", "content": content}], model=_NOVA)
 
@@ -165,7 +178,7 @@ _PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:000000000000:application-infere
 _FLAG: Final = "bedrock_supports_converse_cache_point_after_non_pdf_document"
 
 
-def _routed_body(respx_mock: respx.MockRouter, model: str, model_info: dict) -> dict:
+def _routed_body(respx_mock: respx.MockRouter, model: str, model_info: Mapping[str, object]) -> RequestObject:
     route: Final = respx_mock.post(_converse_url(model.replace(":", "%3A").replace("/", "%2F"))).mock(
         return_value=httpx.Response(200, json=_REPLY)
     )
@@ -183,7 +196,7 @@ def _routed_body(respx_mock: respx.MockRouter, model: str, model_info: dict) -> 
         messages=[{"role": "user", "content": [_QUESTION, _file("text/plain")]}],
         client=HTTPHandler(),
     )
-    return json.loads(route.calls[0].request.content)
+    return _REQUEST.validate_json(route.calls[0].request.content)
 
 
 @pytest.mark.parametrize(
@@ -196,7 +209,7 @@ def _routed_body(respx_mock: respx.MockRouter, model: str, model_info: dict) -> 
 )
 def test_deployment_model_info_decides_before_the_cost_map(
     model: str,
-    model_info: dict,
+    model_info: Mapping[str, object],
     expected_kinds: list[list[str]],
     respx_mock: respx.MockRouter,
     local_model_cost_map: None,
@@ -204,3 +217,43 @@ def test_deployment_model_info_decides_before_the_cost_map(
     body: Final = _routed_body(respx_mock, model, model_info)
 
     assert _block_kinds(body) == expected_kinds
+
+
+def test_a_refused_hour_long_cache_point_never_lands_after_a_kept_five_minute_one(
+    respx_mock: respx.MockRouter, local_model_cost_map: None
+) -> None:
+    content: Final = [_marked(_file("text/plain", marked=False), ttl="1h"), _marked(_QUESTION, ttl="5m"), _QUESTION]
+
+    body: Final = _completion_body(respx_mock, [{"role": "user", "content": content}])
+
+    assert _block_kinds(body) == [["document", "text", "cachePoint", "text"]]
+    assert [block["cachePoint"].get("ttl") for block in body["messages"][0]["content"] if "cachePoint" in block] == ["5m"]
+
+
+_UNMAPPED_CLAUDE: Final = "anthropic.claude-unmapped-test-v1:0"
+_LLAMA: Final = "us.meta.llama3-3-70b-instruct-v1:0"
+
+
+def test_a_claude_id_missing_from_the_cost_map_still_moves_a_refused_cache_point(
+    respx_mock: respx.MockRouter, local_model_cost_map: None
+) -> None:
+    body: Final = _routed_body(respx_mock, _UNMAPPED_CLAUDE, {})
+
+    assert _block_kinds(body) == [["text", "document"]]
+
+
+def test_a_mapped_model_outside_claude_and_nova_moves_a_refused_cache_point(
+    respx_mock: respx.MockRouter, local_model_cost_map: None
+) -> None:
+    body: Final = _routed_body(respx_mock, _LLAMA, {"supports_bedrock_converse_cache_point": True})
+
+    assert _block_kinds(body) == [["text", "document"]]
+
+
+def test_an_unidentified_profile_arn_warns_how_to_fix_a_refused_cache_point(
+    respx_mock: respx.MockRouter, local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        _routed_body(respx_mock, _PROFILE_ARN, {})
+
+    assert any("base_model" in record.getMessage() and _FLAG in record.getMessage() for record in caplog.records)
