@@ -143,6 +143,7 @@ from litellm.router_rust.invoke.endpoints import (
 )
 from litellm.router_rust.invoke.shaping import (
     Shaping,
+    attempt_base_request,
     attempt_inherited_request,
     attempt_target_params,
     client_header_forwarding_admits,
@@ -6025,7 +6026,7 @@ class _Driver:
         if not shape.is_fallback and self._caller_key_origin is None:
             self._caller_key_origin = deployment_provider(params)
         return attempt_inherited_request(
-            self._request,
+            attempt_base_request(self._request, deployment),
             target_params=target or {},
             owner_provider=partial(self._caller_key_owner, deployment),
             deployment_params=params,

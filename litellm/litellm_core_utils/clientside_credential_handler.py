@@ -15,6 +15,9 @@ from collections.abc import Mapping, MutableMapping
 from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
 
+from pydantic import TypeAdapter, ValidationError
+
+from litellm.constants import INTERNAL_KWARG_PREFIX
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
 from litellm.types.utils import LlmProviders, server_owned_wif_litellm_params
@@ -85,10 +88,28 @@ def _admin_config_fields_to_clear_on_base_override() -> list[str]:
 _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE: Final = _admin_config_fields_to_clear_on_base_override()
 UPSTREAM_BOUND_PARAMS: Final = frozenset((*clientside_credential_keys, *_ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE))
 CREDENTIAL_AND_ENDPOINT_PARAMS: Final = UPSTREAM_BOUND_PARAMS | frozenset(("headers", "litellm_credential_name"))
+FALLBACK_ENTRY_CREDENTIALS_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}fallback_entry_credentials"
+_FIELD_NAMES: Final = TypeAdapter(tuple[str, ...])
 
 
 def without_credential_and_endpoint_params(params: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({key: value for key, value in params.items() if key not in CREDENTIAL_AND_ENDPOINT_PARAMS})
+
+
+def with_fallback_entry_credentials_marked(
+    request: Mapping[str, object], entry: Mapping[str, object]
+) -> Mapping[str, object]:
+    marked: Final = tuple(sorted(CREDENTIAL_AND_ENDPOINT_PARAMS.intersection(entry)))
+    return {**request, **entry, FALLBACK_ENTRY_CREDENTIALS_KWARG: marked} if marked else {**request, **entry}
+
+
+def without_fallback_entry_credentials(request: Mapping[str, object]) -> Mapping[str, object]:
+    try:
+        marked: Final = _FIELD_NAMES.validate_python(request.get(FALLBACK_ENTRY_CREDENTIALS_KWARG, ()))
+    except ValidationError:
+        return request
+    dropped: Final = CREDENTIAL_AND_ENDPOINT_PARAMS.intersection(marked)
+    return MappingProxyType({key: value for key, value in request.items() if key not in dropped})
 
 
 def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:

@@ -12565,6 +12565,144 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
             0.3,
         ), sent.headers
 
+    @staticmethod
+    def _stored_api_key(owner: str) -> str:
+        return "-".join((owner, "stored", "credential"))
+
+    def _store_admin_and_team_credentials(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        monkeypatch.setattr(
+            litellm,
+            "credential_list",
+            [
+                CredentialItem(
+                    credential_name=f"{owner}-credential",
+                    credential_values={"api_key": self._stored_api_key(owner)},
+                    credential_info={},
+                )
+                for owner in ("admin", "team")
+            ],
+        )
+
+    @staticmethod
+    def _chat_answer() -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-walk",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "backup",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "served"}, "finish_reason": "stop"}],
+            },
+        )
+
+    async def _walk_through_route_request(
+        self, key: ProxyUserAPIKeyAuth, rig: tuple[ProxyLogging, litellm.Router, ProxyConfig, list[str]], primary: str
+    ) -> None:
+        from litellm.proxy.route_llm_request import route_request
+
+        data, _ = await self._run(
+            ProxyBaseLLMRequestProcessing(data={"model": primary, "messages": [{"role": "user", "content": "hi"}]}),
+            key,
+            rig,
+        )
+        await (await route_request(data, rig[1], None, "acompletion", key))
+
+    @pytest.mark.asyncio
+    async def test_a_walk_credential_stays_off_a_team_model_a_later_router_fallback_reaches(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ):
+        self._store_admin_and_team_credentials(monkeypatch)
+        primary: Final = "chat-primary"
+        target: Final = {"model": "chat-backup", "litellm_credential_name": "admin-credential"}
+        key: Final = self._otel_key().model_copy(
+            update={
+                "team_id": "team-1",
+                "router_settings": {"fallbacks": [{primary: [target]}, {"chat-backup": ["chat-team-only"]}]},
+            }
+        )
+        rig: Final = self._v3_limiter_rig(
+            monkeypatch,
+            key,
+            [{primary: []}],
+            untagged_rate_limited_models=frozenset({primary}),
+            extra_deployments=(
+                {
+                    "model_name": "chat-backup",
+                    "litellm_params": {"model": "openai/backup", "api_base": "https://admin-backup.local/v1"},
+                },
+                {
+                    "model_name": "team-1-chat-team-only",
+                    "litellm_params": {
+                        "model": "openai/team-backup",
+                        "api_base": "https://team-host.local/v1",
+                        "litellm_credential_name": "team-credential",
+                    },
+                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-team-only"},
+                },
+            ),
+        )
+        admin_host: Final = respx_mock.post(host="admin-backup.local").mock(
+            return_value=httpx.Response(500, json={"error": {"message": "admin backup down"}})
+        )
+        team_host: Final = respx_mock.post(host="team-host.local").mock(return_value=self._chat_answer())
+
+        await self._walk_through_route_request(key, rig, primary)
+
+        assert (
+            admin_host.calls[0].request.headers["authorization"],
+            team_host.calls[0].request.headers["authorization"],
+        ) == (f"Bearer {self._stored_api_key('admin')}", f"Bearer {self._stored_api_key('team')}")
+
+    @pytest.mark.asyncio
+    async def test_a_walk_credential_reaches_only_the_admin_deployment_of_a_group_a_team_deployment_shares(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ):
+        self._store_admin_and_team_credentials(monkeypatch)
+        primary: Final = "chat-primary"
+        target: Final = {"model": "chat-backup", "litellm_credential_name": "admin-credential"}
+        key: Final = self._otel_key().model_copy(
+            update={"team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
+        )
+        rig: Final = self._v3_limiter_rig(
+            monkeypatch,
+            key,
+            [{primary: []}],
+            untagged_rate_limited_models=frozenset({primary}),
+            extra_deployments=(
+                {
+                    "model_name": "chat-backup",
+                    "litellm_params": {
+                        "model": "openai/backup",
+                        "api_base": "https://admin-backup.local/v1",
+                        "order": 1,
+                    },
+                },
+                {
+                    "model_name": "chat-backup",
+                    "litellm_params": {
+                        "model": "openai/team-backup",
+                        "api_base": "https://team-host.local/v1",
+                        "litellm_credential_name": "team-credential",
+                        "order": 2,
+                    },
+                    "model_info": {"team_id": "team-1"},
+                },
+            ),
+        )
+        admin_host: Final = respx_mock.post(host="admin-backup.local").mock(
+            return_value=httpx.Response(500, json={"error": {"message": "admin backup down"}})
+        )
+        team_host: Final = respx_mock.post(host="team-host.local").mock(return_value=self._chat_answer())
+
+        await self._walk_through_route_request(key, rig, primary)
+
+        assert (
+            admin_host.calls[0].request.headers["authorization"],
+            team_host.calls[0].request.headers["authorization"],
+        ) == (f"Bearer {self._stored_api_key('admin')}", f"Bearer {self._stored_api_key('team')}")
+
     HARD_PER_MODEL_LIMITS: Final = MappingProxyType({"disable_fallbacks_on_per_model_rate_limits": True})
 
     @pytest.mark.parametrize("cap_owner", ["key", "team"])
