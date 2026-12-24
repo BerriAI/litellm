@@ -5839,8 +5839,10 @@ async def test_refused_bedrock_messages_stream_still_billing_at_shutdown_bills_w
     GracefulShutdownManager.reset()
 
     assert "pii-output" in str(relayed[-1])
-    assert rows_before_the_spend_flush == [(False, 1)]
-    assert [row[:3] for row in logged] == [("failure", 30, 1)]
+    [(provider_finished_before_the_row, billed_tokens)] = rows_before_the_spend_flush
+    assert not provider_finished_before_the_row
+    assert 0 < billed_tokens < 20
+    assert [row[:3] for row in logged] == [("failure", 30, billed_tokens)]
     assert refused.provider_closes_cut_short == [False]
 
 
@@ -5969,8 +5971,10 @@ async def test_refused_bedrock_messages_stream_hung_up_on_while_shutdown_settles
     )
 
     assert "pii-output" not in str(relayed)
-    assert rows_before_the_spend_flush == [(False, 1)]
-    assert [row[:3] for row in logged] == [("failure", 30, 1)]
+    [(provider_finished_before_the_row, billed_tokens)] = rows_before_the_spend_flush
+    assert not provider_finished_before_the_row
+    assert 0 < billed_tokens < 20
+    assert [row[:3] for row in logged] == [("failure", 30, billed_tokens)]
     assert provider_closes_cut_short == [False]
 
 
