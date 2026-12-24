@@ -748,6 +748,18 @@ mod tests {
         );
     }
 
+    // Expected value is perform_redaction(model_call_details=body, result=None) on CPython
+    #[test]
+    fn cohere_inputs_bodies_are_redacted() {
+        let body = parsed(
+            r#"{"model":"m","inputs":[{"content":[{"type":"text","text":"hi"}]}],"additional_args":{"complete_input_dict":{"model":"m","inputs":[{"content":[{"type":"image_url","image_url":{"url":"data:x"}}]}]}}}"#,
+        );
+        assert_eq!(
+            json::dumps_compact(&redacted_request_body(&body)).unwrap(),
+            r#"{"model":"m","inputs":"redacted-by-litellm","additional_args":{"complete_input_dict":{"model":"m","inputs":"redacted-by-litellm"}},"messages":[{"role":"user","content":"redacted-by-litellm"}],"prompt":"","input":""}"#
+        );
+    }
+
     fn nested(levels: usize, leaf: &str) -> String {
         format!("{}{leaf}{}", r#"{"a":"#.repeat(levels), "}".repeat(levels))
     }

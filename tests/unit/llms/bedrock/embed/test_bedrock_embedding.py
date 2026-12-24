@@ -2953,3 +2953,12 @@ def test_bedrock_embedding_signs_the_body_it_sends(
     assert sent.headers["x-amz-date"] == "20260102T030405Z"
     assert json.loads(sent.content)["dimensions"] == 256
     assert replay.headers["Authorization"] == sent.headers["authorization"]
+
+
+def test_bedrock_cohere_transform_request_keeps_its_three_argument_call() -> None:
+    config: Final = litellm.BedrockCohereEmbeddingConfig()
+
+    request: Final = config.transform_request("cohere.embed-english-v3", ["hello"], {})
+
+    assert request == config.transform_request("cohere.embed-english-v3", ["hello"], {}, "bedrock")
+    assert request["texts"] == ["hello"]

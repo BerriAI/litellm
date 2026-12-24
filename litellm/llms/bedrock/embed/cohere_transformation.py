@@ -52,6 +52,6 @@ class BedrockCohereEmbeddingConfig:
         model: str,
         input: list[str],  # mutable-ok: mirrors override contract
         inference_params: dict[str, object],  # mutable-ok: mirrors override contract
-        custom_llm_provider: str,
+        custom_llm_provider: str = "bedrock",
     ) -> CohereEmbeddingRequest:
         return self._transform_request(model, input, inference_params, custom_llm_provider)
