@@ -49,7 +49,7 @@ from litellm.litellm_core_utils.cli_token_utils import (
     read_cli_token,
     save_cli_token,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, joined, length_of, require_get, subscript
+from litellm.litellm_core_utils.object_access import as_object_list, joined, length_of, require_get, subscript
 
 from ..presentation import interactive_terminal
 from .claude_settings import (

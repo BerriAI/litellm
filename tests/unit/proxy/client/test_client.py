@@ -1,7 +1,8 @@
+import sys
 
 import pytest
 
-
+import litellm.proxy.client
 from litellm.proxy.client import ChatClient, Client, ModelsManagementClient
 from litellm.proxy.client.http_client import HTTPClient
 from litellm.proxy.client.keys import KeysManagementClient
@@ -107,3 +108,37 @@ def test_client_without_api_key():
     client = Client(base_url="http://localhost:4000")
 
     assert client.http._api_key is None
+
+
+@pytest.mark.parametrize("name", litellm.proxy.client.__all__)
+def test_the_client_package_serves_each_public_name_from_the_module_that_defines_it(name: str):
+    exported = getattr(litellm.proxy.client, name)
+
+    assert exported.__name__ == name
+    assert exported is getattr(sys.modules[exported.__module__], name)
+    assert exported.__module__.startswith("litellm.proxy.client.")
+
+
+@pytest.mark.parametrize(
+    "submodule",
+    [
+        "chat",
+        "client",
+        "credentials",
+        "exceptions",
+        "health",
+        "http_client",
+        "keys",
+        "model_groups",
+        "models",
+        "teams",
+        "users",
+    ],
+)
+def test_the_client_package_serves_each_submodule_a_bare_import_used_to_load(submodule: str):
+    assert litellm.proxy.client.__getattr__(submodule) is sys.modules[f"litellm.proxy.client.{submodule}"]
+
+
+def test_the_client_package_reports_a_name_it_does_not_export_as_missing():
+    with pytest.raises(AttributeError, match="no attribute 'NoSuchClient'"):
+        _ = litellm.proxy.client.NoSuchClient

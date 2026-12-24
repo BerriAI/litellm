@@ -2,6 +2,8 @@ import json
 import os
 import subprocess
 import sys
+import time
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
@@ -234,6 +236,22 @@ prefix = "litellm.proxy.client.cli.commands."
 print(json.dumps({"modules": sorted(name[len(prefix):] for name in sys.modules if name.startswith(prefix))}))
 """
 
+_PRINT_MCP_HEADERS_FOR_A_STORED_LOGIN: Final = """
+import contextlib, io, json, sys
+from litellm_cli.main import cli
+gateway, libraries = sys.argv[1], json.loads(sys.argv[2])
+sys.argv = ["lite", "--base-url", gateway, "auth", "print-token", "--mcp-headers"]
+output = io.StringIO()
+with contextlib.redirect_stdout(output):
+    try:
+        cli()
+    except SystemExit as stopped:
+        code = stopped.code
+    else:
+        code = 0
+print(json.dumps({"exit": code, "printed": output.getvalue(), "loaded": sorted(set(libraries) & set(sys.modules))}))
+"""
+
 
 def _run(source: str, argv: tuple[str, ...], home: Path) -> dict[str, object]:
     checkout: Final = str(_PYPROJECT.parent)
@@ -314,6 +332,23 @@ def test_lite_imports_only_the_command_it_runs(
 
     assert loaded <= set(modules)
     assert not not_loaded & set(modules)
+
+
+def test_the_mcp_headers_helper_prints_a_stored_login_without_loading_an_llm_client_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    gateway: Final = "http://gateway.invalid"
+    key: Final = "-".join(("sk", uuid.uuid4().hex))
+    monkeypatch.setenv("LITELLM_CLI_DISABLE_KEYRING", "1")
+    login: Final = tmp_path / ".litellm" / "token.json"
+    login.parent.mkdir()
+    login.write_text(json.dumps({"base_url": gateway, "key": key, "timestamp": time.time()}))
+
+    run: Final = _run(_PRINT_MCP_HEADERS_FOR_A_STORED_LOGIN, (gateway, json.dumps(("openai", "httpx"))), tmp_path)
+
+    assert run["exit"] == 0
+    assert json.loads(str(run["printed"])) == {"x-litellm-api-key": f"Bearer {key}"}
+    assert run["loaded"] == []
 
 
 @pytest.fixture(scope="module")

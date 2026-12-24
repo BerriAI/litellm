@@ -27,9 +27,20 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import AGENT_ATTRIBUTION_METADATA_KEYS, KUBERNETES_POD_ROUTING_KEY
-from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_attributes
+from litellm.litellm_core_utils.attribute_shapes import (  # noqa: F401  # callers import require_attributes from here
+    has_attributes,
+    require_attributes,  # pyright: ignore[reportUnusedImport]  # callers import it from here
+)
 from litellm.litellm_core_utils.hidden_params import set_extra_attribute
 from litellm.litellm_core_utils.llm_response_utils.get_headers import get_provider_request_id
+from litellm.litellm_core_utils.object_access import (  # noqa: F401  # callers import these names from here
+    SupportsGet,
+    as_object_list,
+    joined,  # pyright: ignore[reportUnusedImport]  # callers import it from here
+    length_of,  # pyright: ignore[reportUnusedImport]  # callers import it from here
+    require_get,  # pyright: ignore[reportUnusedImport]  # callers import it from here
+    subscript,  # pyright: ignore[reportUnusedImport]  # callers import it from here
+)
 from litellm.types.litellm_params import MCP_HANDLER_KWARG_NAMES
 from litellm.types.llms.openai import AllMessageValues, OpenAIChatCompletionFinishReason
 from litellm.types.rerank import RerankResponse
@@ -182,10 +193,6 @@ def is_undecodable_json_object(payload: str) -> bool:
     return False
 
 
-def as_object_list(value: object) -> Sequence[object] | None:
-    return value if isinstance(value, list) else None
-
-
 _OBJECT_ENTRIES: Final = TypeAdapter(list[object])
 _OBJECT_KEYS: Final = TypeAdapter(dict[object, object])
 _PARAM_NAME: Final = re.compile(r"\w+")
@@ -314,14 +321,6 @@ def float_of(value: object) -> float:
     return float(value)  # pyright: ignore[reportArgumentType]  # float() raises its own TypeError
 
 
-def length_of(value: object) -> int:
-    return len(value)  # pyright: ignore[reportArgumentType]  # len() raises its own TypeError
-
-
-def joined(separator: str, parts: object) -> str:
-    return separator.join(parts)  # pyright: ignore[reportArgumentType]  # join raises its own TypeError
-
-
 def json_loaded(document: object) -> object:
     return json.loads(document)  # pyright: ignore[reportArgumentType, reportAny]  # loads raises its own TypeError
 
@@ -368,18 +367,6 @@ def unpackable_mapping(value: object) -> KeywordArguments:
     return {**value}  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType]  # ** raises its TypeError
 
 
-class SupportsGet(Protocol):
-    @overload
-    def get(self, key: str, /) -> object: ...
-
-    @overload
-    def get(self, key: str, default: object, /) -> object: ...
-
-
-def require_get(value: object) -> SupportsGet:
-    return require_attributes(value, SupportsGet, "get")
-
-
 def str_param(params: SupportsGet, key: str) -> str | None:
     value: Final = params.get(key)
     return value if isinstance(value, str) else None
@@ -400,10 +387,6 @@ def dict_from_pairs(value: object) -> Mapping[object, object]:
 
 def json_contains(value: object, key: object) -> bool:
     return key in value  # pyright: ignore[reportOperatorIssue]  # in raises its own TypeError
-
-
-def subscript(value: object, key: object) -> object:
-    return value[key]  # pyright: ignore[reportIndexIssue, reportUnknownVariableType]  # [] raises its own TypeError
 
 
 def attribute_items(source: object, name: str) -> Iterable[object]:
