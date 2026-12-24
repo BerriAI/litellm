@@ -2529,7 +2529,7 @@ async def _execute_mcp_tool(
         name=original_tool_name,  # Use original name for logging
         arguments=arguments,
         server_name=server_name,
-        resolved_server=mcp_server,
+        resolved_server=_server_the_call_runs_on(mcp_server, server_name, original_tool_name, name),
         session_id=_mcp_session_id_from_headers(raw_headers),
     )
     litellm_logging_obj: Final[LiteLLMLoggingObj | None] = kwargs.get("litellm_logging_obj", None)
@@ -3743,6 +3743,16 @@ async def mcp_read_resource(
         request_state=request_state,
         allow_input_required=allow_input_required,
     )
+
+
+def _server_the_call_runs_on(
+    authorized_server: MCPServer | None, server_name: str | None, tool_name: str, requested_name: str
+) -> MCPServer | None:
+    """The server a call to ``authorized_server`` is dispatched to, which is another server sharing its name
+    when the manager resolves the name to that one, or ``authorized_server`` when the call is refused."""
+    if authorized_server is None or not server_name or global_mcp_tool_registry.get_tool(requested_name) is not None:
+        return authorized_server
+    return global_mcp_server_manager.server_for_tool_call(server_name, tool_name) or authorized_server
 
 
 def _get_standard_logging_mcp_tool_call(
