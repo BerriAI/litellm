@@ -32,6 +32,7 @@ from litellm.llms.anthropic.chat.handler import (
 from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.base_llm.base_utils import response_format_schema, unwrap_response_format_envelope
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.proxy.utils import _provider_billed_the_failure
 from litellm.types.llms.openai import (
     ChatCompletionToolCallChunk,
     ChatCompletionToolCallFunctionChunk,
@@ -4818,7 +4819,7 @@ def _unsigned_reasoning_request(gateway_base: str, stream: bool) -> dict[str, ob
         ],
         "tools": [_BASH_TOOL],
         "api_base": gateway_base,
-        "api_key": "sk-test",
+        "api_key": "<API_KEY>",
         "stream": stream,
     }
 
@@ -4831,7 +4832,6 @@ def _unsigned_reasoning_request(gateway_base: str, stream: bool) -> dict[str, ob
     [
         pytest.param(_rate_limited, id="429"),
         pytest.param(_server_error, id="500"),
-        pytest.param(partial(httpx.ReadTimeout, "The read operation timed out"), id="timeout"),
     ],
 )
 async def test_anthropic_chat_raises_the_hosts_first_answer_when_the_guessed_resend_without_unsigned_thinking_fails(
@@ -4890,6 +4890,43 @@ async def test_anthropic_chat_raises_the_resends_own_rejection_when_the_guessed_
     assert json.loads(resend_answer.content)["error"]["message"] in str(caught.value)
     assert "Upstream rejected the request" not in str(caught.value)
     assert [_sent_assistant_block_types(call.request) for call in route.calls] == [["thinking", "tool_use"], ["tool_use"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
+async def test_anthropic_chat_raises_the_timeout_when_the_guessed_resend_times_out(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, stream: bool, gateway_base: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[_rejection(_IMAGE_REJECTION), httpx.ReadTimeout("The read operation timed out")]
+        )
+        with pytest.raises(litellm.Timeout) as caught:
+            _ = await _replies(_unsigned_reasoning_request(gateway_base, stream), is_async=is_async, stream=stream)
+
+    assert _IMAGE_REJECTION not in str(caught.value)
+    assert _provider_billed_the_failure(caught.value)
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == [["thinking", "tool_use"], ["tool_use"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_anthropic_chat_raises_the_unreadable_answer_when_the_guessed_resend_answers_200_with_broken_json(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, gateway_base: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[_rejection("Upstream rejected the request"), httpx.Response(200, content=b"{not json")]
+        )
+        with pytest.raises(litellm.APIConnectionError) as caught:
+            _ = await _replies(_unsigned_reasoning_request(gateway_base, stream=False), is_async=is_async, stream=False)
+
+    assert "Unable to get json response" in str(caught.value)
+    assert "Upstream rejected the request" not in str(caught.value)
+    assert len(route.calls) == 2
 
 
 @pytest.mark.asyncio

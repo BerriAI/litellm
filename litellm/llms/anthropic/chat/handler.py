@@ -537,8 +537,13 @@ def _repaired_request(
 _MAX_REQUEST_REPAIRS: Final = 2
 
 
-def _is_request_rejection(failure: AnthropicError | Timeout) -> bool:
-    return isinstance(failure, AnthropicError) and failure.status_code in _REQUEST_REJECTION_STATUSES
+_RESEND_FAILURES_THE_CALLER_KEEPS: Final = _REQUEST_REJECTION_STATUSES | {408}
+
+
+def _caller_keeps_the_resend_failure(failure: AnthropicError | Timeout) -> bool:
+    return isinstance(failure, Timeout) or (
+        failure.status_code < 400 or failure.status_code in _RESEND_FAILURES_THE_CALLER_KEEPS
+    )
 
 
 def _log_failed_guess(target: _RequestTarget, error: AnthropicError, failure: AnthropicError | Timeout) -> None:
@@ -567,7 +572,7 @@ def _send_repairing_rejected_requests(
             else None
         )
         if repair is None:
-            if error_if_send_fails is None or _is_request_rejection(failure):
+            if error_if_send_fails is None or _caller_keeps_the_resend_failure(failure):
                 raise
             _log_failed_guess(target, error_if_send_fails, failure)
             raise error_if_send_fails from failure
@@ -597,7 +602,7 @@ async def _asend_repairing_rejected_requests(
             else None
         )
         if repair is None:
-            if error_if_send_fails is None or _is_request_rejection(failure):
+            if error_if_send_fails is None or _caller_keeps_the_resend_failure(failure):
                 raise
             _log_failed_guess(target, error_if_send_fails, failure)
             raise error_if_send_fails from failure
