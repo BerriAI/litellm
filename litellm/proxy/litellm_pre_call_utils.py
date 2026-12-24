@@ -56,6 +56,7 @@ from litellm.constants import (
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
     SEMANTIC_CACHE_POLICY_KEY,
+    SENT_SESSION_ID_PARAM_KEY,
     SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
@@ -3658,6 +3659,7 @@ def refresh_proxy_server_request_body_snapshot(
                 STREAM_USAGE_INJECTED_FIELD,
                 "_litellm_strip_stream_usage",
                 "_headroom_request_context",
+                SENT_SESSION_ID_PARAM_KEY,
             }
         )
         | _TRANSPORT_ONLY_CREDENTIAL_KEYS
