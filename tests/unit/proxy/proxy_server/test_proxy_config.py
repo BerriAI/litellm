@@ -2066,6 +2066,10 @@ def _deployments_named(router: litellm.Router, model_name: str) -> tuple[Deploym
     )
 
 
+def _deployment_ids_named(router: litellm.Router, model_name: str) -> tuple[str | None, ...]:
+    return tuple(deployment.model_info.id for deployment in _deployments_named(router, model_name))
+
+
 def _reload_summaries(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
     return tuple(
         record.getMessage()
@@ -2921,16 +2925,18 @@ async def test_bucket_config_db_syncs_and_reloads_keep_the_files_key_until_the_f
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("variable", "pod_environment", "summaries"),
+    ("variable", "pod_environment", "sent", "summaries"),
     [
         (
             "LUNA_FILE_KEY",
             {"LUNA_FILE_KEY": "luna-pod-file-key"},
+            "Bearer luna-pod-file-key",
             ("Bucket config reload: added=['luna-other'] changed=['luna-direct', 'luna-vault'] removed=[]",),
         ),
         (
             "LUNA_DB_ONLY_KEY",
             {},
+            "Bearer luna-db-key",
             (
                 "Bucket config reload: added=[] changed=['luna-direct', 'luna-vault'] removed=[]",
                 "Bucket config reload: added=['luna-other'] changed=[] removed=[]",
@@ -2945,6 +2951,7 @@ async def test_a_reloaded_proxy_and_a_proxy_booted_on_its_new_bucket_file_send_t
     caplog: pytest.LogCaptureFixture,
     variable: str,
     pod_environment: Mapping[str, str],
+    sent: str,
     summaries: tuple[str, ...],
 ) -> None:
     new_upload: Final = _env_key_upload(variable, _luna_entry("luna-other"))
@@ -2965,7 +2972,7 @@ async def test_a_reloaded_proxy_and_a_proxy_booted_on_its_new_bucket_file_send_t
     )
     await _db_sync_with_a_row_setting_the_luna_keys(monkeypatch, fresh_config)()
 
-    assert sent_by_the_reloaded_proxy == ("Bearer luna-db-key", "Bearer luna-db-key")
+    assert sent_by_the_reloaded_proxy == (sent, sent)
     assert await _keys_sent_by_the_file_key_models(fresh_router, respx_mock) == sent_by_the_reloaded_proxy
     assert _reload_summaries(caplog) == summaries
 
@@ -2980,6 +2987,7 @@ async def test_bucket_config_models_send_the_db_key_from_the_boot_db_sync_when_o
 
     await _db_sync_with_a_row_setting_the_luna_keys(monkeypatch, proxy_config)()
     sent_after_the_boot_db_sync: Final = await _keys_sent_by_the_file_key_models(router, respx_mock)
+    ids_after_the_boot_db_sync: Final = _deployment_ids_named(router, "luna-direct")
     with caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
         for _ in range(2):
             await _db_sync_with_a_row_setting_the_luna_keys(monkeypatch, proxy_config, "luna-db-rotated-key")()
@@ -2989,6 +2997,7 @@ async def test_bucket_config_models_send_the_db_key_from_the_boot_db_sync_when_o
         "Bearer luna-db-rotated-key",
         "Bearer luna-db-rotated-key",
     )
+    assert _deployment_ids_named(router, "luna-direct") == ids_after_the_boot_db_sync
     assert _reload_summaries(caplog) == (
         "Bucket config reload: added=[] changed=['luna-direct', 'luna-vault'] removed=[]",
     )
@@ -3011,6 +3020,23 @@ async def test_bucket_config_models_fall_back_to_the_pod_key_and_keep_reloading_
     assert await _keys_sent_by_the_file_key_models(router, respx_mock) == ("Bearer luna-pod-key", "Bearer luna-pod-key")
     assert "luna-other" in _model_names(router)
     assert _reload_warnings(caplog, "which are not set on this worker") == ()
+    assert _reload_warnings(caplog, "references ['LUNA_DB_ONLY_KEY'], which are no longer set on this worker")
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_models_keep_the_pods_own_value_for_a_variable_the_db_also_sets(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    proxy_config, router = await _boot_from_the_file_key_upload(
+        monkeypatch, _FakeBucket(_env_key_upload("LUNA_DB_ONLY_KEY")), {"LUNA_DB_ONLY_KEY": "luna-pod-env-key"}
+    )
+
+    await _db_sync_with_a_row_setting_the_luna_keys(monkeypatch, proxy_config)()
+
+    assert await _keys_sent_by_the_file_key_models(router, respx_mock) == (
+        "Bearer luna-pod-env-key",
+        "Bearer luna-pod-env-key",
+    )
 
 
 @pytest.mark.asyncio
