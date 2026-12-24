@@ -113,7 +113,7 @@ def test_the_api_docs_list_a_released_route_that_is_off(route_class: type[Switch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("route_class", "listed"), _LISTING)
-async def test_the_proxy_and_the_control_plane_list_a_released_route(
+async def test_the_proxy_lists_a_released_route_and_the_control_plane_never_carries_a_switched_one(
     monkeypatch: pytest.MonkeyPatch, route_class: type[SwitchedRoute], listed: bool
 ) -> None:
     route: Final = route_class(_PATH, _hidden, methods=["POST"])
@@ -122,4 +122,5 @@ async def test_the_proxy_and_the_control_plane_list_a_released_route(
     served: Final = await proxy_server.get_routes()
 
     assert (_PATH in {entry["path"] for entry in served["routes"]}) is listed
-    assert (route in mounted_dataplane_routes()) is listed
+    # While it is off its path goes to a pass-through, which the control plane must not reach.
+    assert route not in mounted_dataplane_routes()
