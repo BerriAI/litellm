@@ -2181,25 +2181,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 )
 
     @staticmethod
-    def _validate_thinking_level_conflicts(
-        optional_params: dict,
-    ) -> None:
-        """
-        Validate that thinking_level and thinking_budget are not both specified.
-        Called when setting thinking_level.
-        """
-        if "thinkingConfig" in optional_params:
-            existing_config: Final = optional_params["thinkingConfig"]
-            if "thinkingBudget" in existing_config:
-                raise litellm.utils.UnsupportedParamsError(
-                    message=(
-                        "Cannot specify both `thinking_level` and `thinking_budget` in the same request. "
-                        "For Gemini 3 models, use `thinking_level` instead of `thinking_budget`."
-                    ),
-                    status_code=400,
-                )
-
-    @staticmethod
     def _thinking_asks_for_thoughts(thinking_param: Mapping[str, object]) -> bool:
         display: Final = thinking_param.get("display")
         return isinstance(thinking_param.get("summary"), str) or (display is not None and display != "omitted")
@@ -2786,16 +2767,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         }
 
     _GEMINI_FINISH_REASON_KEYS: Final[frozenset[str]] = frozenset(get_args(GeminiFinishReason))
-
-    @staticmethod
-    def get_finish_reason_mapping() -> dict[str, OpenAIChatCompletionFinishReason]:
-        """
-        Return Dictionary of Gemini/Vertex AI finish reasons and their
-        OpenAI-compatible mappings.
-        """
-        from litellm.litellm_core_utils.core_helpers import _FINISH_REASON_MAP
-
-        return {k: v for k, v in _FINISH_REASON_MAP.items() if k in VertexGeminiConfig._GEMINI_FINISH_REASON_KEYS}
 
     def translate_exception_str(self, exception_string: str):
         if (
@@ -5267,6 +5238,18 @@ class ModelResponseIterator:
         if "usageMetadata" not in processed_chunk:
             return None
 
+        usage_metadata: Final = processed_chunk["usageMetadata"]
+        traffic_type: Final = usage_metadata.get("trafficType")
+        if traffic_type:
+            model_response.hidden_params.setdefault("provider_specific_fields", {})["traffic_type"] = traffic_type
+
+        service_tier: Final = _response_service_tier(self.response_headers.get("x-gemini-service-tier"), traffic_type)
+        if service_tier:
+            setattr(model_response, "service_tier", service_tier)
+
+        if usage_metadata.keys().isdisjoint(UsageMetadata.__optional_keys__):
+            return None
+
         usage: Final = VertexGeminiConfig.calculate_usage(
             completion_response=processed_chunk,
             cache_creation_tokens=_cache_creation_tokens(self.logging_obj),
@@ -5275,14 +5258,6 @@ class ModelResponseIterator:
         VertexGeminiConfig.set_grounding_usage_counters(
             usage, self._grounding_through_this_hop(grounding_metadata), self._search_tool_call_queries
         )
-
-        traffic_type: Final = processed_chunk.get("usageMetadata", {}).get("trafficType")
-        if traffic_type:
-            model_response.hidden_params.setdefault("provider_specific_fields", {})["traffic_type"] = traffic_type
-
-        service_tier: Final = _response_service_tier(self.response_headers.get("x-gemini-service-tier"), traffic_type)
-        if service_tier:
-            setattr(model_response, "service_tier", service_tier)
 
         return usage
 
@@ -5645,6 +5620,8 @@ class ModelResponseIterator:
                 return self.chunk_parser(chunk=decoded)
 
     def _common_chunk_parsing_logic(self, chunk: str) -> Optional["ModelResponseStream"]:
+        if chunk.startswith(":") and not self._json_buffer:
+            return None
         try:
             chunk = litellm.CustomStreamWrapper.strip_sse_data_from_chunk(chunk) or ""
             if len(chunk) > 0:

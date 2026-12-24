@@ -80,6 +80,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     with_compaction_summary,
 )
 from litellm.secret_managers.main import str_to_bool
+from litellm.types.proxy.auth.user_api_key_auth import is_own_jwt_session_key
 from litellm.types.router import DeploymentTypedDict, LiteLLM_Params, SilentExperimentFlag
 from litellm.types.utils import (
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
@@ -155,22 +156,25 @@ def _is_cli_session_alias(value: str, key_alias: object) -> bool:
     return value.startswith(f"{CLI_SESSION_KEY_PREFIX}-") and value == key_alias
 
 
-def _is_non_secret_key_value(value: str, *, key_alias: object = None) -> bool:
+def _is_non_secret_key_value(value: str, *, key_alias: object = None, user_id: object = None) -> bool:
     return (
         value in _NON_SECRET_KEY_ALIASES
         or is_valid_sha256_hash(value)
         or _HASHED_JWT_RE.fullmatch(value) is not None
         or _is_cli_session_alias(value, key_alias)
+        or is_own_jwt_session_key(value, user_id)
     )
 
 
-def redact_logged_api_key(value: str | None, *, already_redacted: bool = False, key_alias: object = None) -> str | None:
+def redact_logged_api_key(
+    value: str | None, *, already_redacted: bool = False, key_alias: object = None, user_id: object = None
+) -> str | None:
     if not isinstance(value, str) or not value:
         return None
     stripped: Final = re.sub(r"(?i)^bearer ", "", value)
     if not stripped:
         return None
-    if already_redacted and _is_non_secret_key_value(stripped, key_alias=key_alias):
+    if already_redacted and _is_non_secret_key_value(stripped, key_alias=key_alias, user_id=user_id):
         return stripped
     return hash_token(stripped)
 
@@ -384,14 +388,15 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
     )
     _raw_key: Final = clean_metadata.get("user_api_key")
     _trusted_hash: Final = metadata.get("user_api_key_hash")
-    _key_alias: Final = metadata.get("user_api_key_alias")
+    _key_alias: Final = clean_metadata["user_api_key_alias"]
+    _user_id: Final = clean_metadata["user_api_key_user_id"]
     _already_redacted: Final = (
         isinstance(_trusted_hash, str)
-        and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias)
+        and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias, user_id=_user_id)
         and _trusted_hash == _raw_key
     )
     clean_metadata["user_api_key"] = redact_logged_api_key(
-        _raw_key, already_redacted=_already_redacted, key_alias=_key_alias
+        _raw_key, already_redacted=_already_redacted, key_alias=_key_alias, user_id=_user_id
     )
     clean_metadata["applied_guardrails"] = applied_guardrails
     clean_metadata["batch_models"] = batch_models
@@ -792,6 +797,7 @@ async def get_spend_by_team(
     end_date: dt,
     team_id: str | None,
     prisma_client: PrismaClient,
+    customer_id: str | None = None,
 ) -> Sequence[Mapping[str, object]]:
     sql_query: Final = """
     WITH SpendByModelApiKey AS (
@@ -812,6 +818,7 @@ async def get_spend_by_team(
             sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
             AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
             AND ($3::text IS NULL OR sl.team_id = $3)
+            AND ($4::text IS NULL OR sl.end_user = $4)
         GROUP BY
             date_trunc('day', sl."startTime"),
             tt.team_alias,
@@ -848,7 +855,7 @@ async def get_spend_by_team(
             group_by_day;
     """
 
-    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, team_id)
+    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, team_id, customer_id)
     if db_response is None:
         return []
 

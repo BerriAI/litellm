@@ -1888,3 +1888,54 @@ async def test_azure_model_group_batch_create_relays_an_input_file_the_caller_ma
 
     assert response.status_code == 200
     assert [relayed["json"]["input_file_id"] for relayed in router.relayed] == [input_file_id]
+
+
+def test_router_model_passthrough_metadata_keeps_key_and_team_spend_logs_metadata() -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
+
+    caller: Final = UserAPIKeyAuth(
+        api_key="qa-key",
+        metadata={"spend_logs_metadata": {"from_key": "key", "shared_with_team": "key", "shared_with_header": "key"}},
+        team_metadata={"spend_logs_metadata": {"from_team": "team", "shared_with_team": "team"}},
+    )
+    header: Final = (b"x-litellm-spend-logs-metadata", b'{"from_header": "header", "shared_with_header": "header"}')
+    request: Final = Request({"type": "http", "method": "POST", "path": "/vllm/v1/completions", "headers": [header]})
+
+    assert get_passthrough_router_request_metadata(caller, request)["spend_logs_metadata"] == {
+        "from_team": "team",
+        "from_key": "key",
+        "shared_with_team": "key",
+        "from_header": "header",
+        "shared_with_header": "header",
+    }
+    assert get_passthrough_router_request_metadata(caller)["spend_logs_metadata"] == {
+        "from_team": "team",
+        "from_key": "key",
+        "shared_with_team": "key",
+        "shared_with_header": "key",
+    }
+
+
+@pytest.mark.parametrize(("header", "expected"), [(b"[1, 2]", [1, 2]), (b'"s"', "s"), (b"7", 7), (b"false", False)])
+def test_router_model_passthrough_metadata_keeps_non_object_spend_logs_metadata_header(
+    header: bytes, expected: object
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
+
+    caller: Final = UserAPIKeyAuth(
+        api_key="qa-key",
+        metadata={"spend_logs_metadata": {"from_key": "key"}},
+        team_metadata={"spend_logs_metadata": {"from_team": "team"}},
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/vllm/v1/completions",
+            "headers": [(b"x-litellm-spend-logs-metadata", header)],
+        }
+    )
+
+    assert get_passthrough_router_request_metadata(caller, request)["spend_logs_metadata"] == expected

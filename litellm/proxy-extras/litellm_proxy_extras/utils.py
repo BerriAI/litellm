@@ -148,6 +148,8 @@ _SPEND_LOGS_PK_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 
+MEMORY_OWNER_DELETION_MIGRATION: Final = "20261221010000_memory_owner_deletion"
+
 PARTITIONED_SPEND_LOGS_PUSH_ERROR = (
     "LiteLLM_SpendLogs is a partitioned table (see litellm/scripts/db/partition_spend_logs.sql), "
     'so its primary key must include the partition key ("startTime"). `prisma db push` '
@@ -364,15 +366,6 @@ class ProxyExtrasDBManager:
             timeout=prisma_command_timeout(),
             env=prisma_env,
         )
-
-    @staticmethod
-    def _roll_back_migration_best_effort(migration_name: str) -> None:
-        """Mark a migration rolled back, tolerating a concurrent resolver
-        having already done it."""
-        try:
-            ProxyExtrasDBManager._roll_back_migration(migration_name)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            pass
 
     @staticmethod
     def _read_migration_ledger(query: str, params: tuple[str, ...]) -> "tuple[object, ...] | None":
@@ -1434,29 +1427,6 @@ class ProxyExtrasDBManager:
             )
 
     @staticmethod
-    def _mark_migration_applied(name: str) -> None:
-        """Roll a failed ledger row back if it is still there, then mark it applied."""
-        try:
-            ProxyExtrasDBManager._roll_back_migration(name)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            pass  # may already be rolled-back
-        try:
-            ProxyExtrasDBManager._resolve_specific_migration(name)
-        except (
-            subprocess.CalledProcessError,
-            subprocess.TimeoutExpired,
-        ) as resolve_err:
-            # We're called from inside an `except CalledProcessError` handler —
-            # re-raising CalledProcessError from here would escape as itself,
-            # bypassing proxy_cli.py's `except RuntimeError`.
-            raise RuntimeError(
-                f"Failed to mark migration {name} as applied "
-                f"after idempotent recovery. Manual "
-                f"intervention may be required.\n\n"
-                f"Detail: {resolve_err}"
-            ) from resolve_err
-
-    @staticmethod
     def apply_replica_identity_full_if_requested() -> bool:
         """
         Re-assert REPLICA IDENTITY FULL on LiteLLM's tables when the operator
@@ -1489,6 +1459,50 @@ class ProxyExtrasDBManager:
         )
 
     @staticmethod
+    def apply_memory_owner_deletion_triggers() -> bool:
+        """`prisma db push` applies the schema without running migrations, so the
+        owner-delete triggers that clear scoped memory notes have to be installed
+        directly after a push. Safe to re-run: the migration drops and recreates them.
+        False fails the database setup, since without the triggers a recreated
+        owner with the same ID can read the deleted owner's notes."""
+        migration: Final = (
+            Path(ProxyExtrasDBManager._get_prisma_dir())
+            / "migrations"
+            / MEMORY_OWNER_DELETION_MIGRATION
+            / "migration.sql"
+        )
+        if not migration.is_file():
+            logger.error(
+                "The memory owner deletion migration is missing from %s, refusing to finish database setup "
+                "without its cleanup triggers.",
+                migration,
+            )
+            return False
+        schema_path: Final = ProxyExtrasDBManager._get_prisma_dir() + "/schema.prisma"
+        try:
+            prisma_toolchain.run_prisma(
+                [
+                    _get_prisma_command(),
+                    "db",
+                    "execute",
+                    "--schema",
+                    schema_path,
+                    "--file",
+                    str(migration),
+                ],
+                timeout=prisma_command_timeout(),
+                env=_get_prisma_env(),
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+            logger.error(
+                "Could not install the memory owner deletion triggers after prisma db push, so database "
+                "setup fails instead of leaving a deleted owner's memory notes readable: %s",
+                e,
+            )
+            return False
+        return True
+
+    @staticmethod
     def setup_database(use_migrate: bool = False, use_v2_resolver: bool = False) -> bool:
         """
         Set up the database using either prisma migrate or prisma db push
@@ -1515,6 +1529,8 @@ class ProxyExtrasDBManager:
             return False
         ProxyExtrasDBManager.repair_invalid_indexes()
         ProxyExtrasDBManager.apply_replica_identity_full_if_requested()
+        if not use_migrate and not ProxyExtrasDBManager.apply_memory_owner_deletion_triggers():
+            return False
         return True
 
     @staticmethod

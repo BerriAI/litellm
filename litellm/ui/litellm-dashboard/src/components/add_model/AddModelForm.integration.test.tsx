@@ -32,6 +32,16 @@ vi.mock("../networking", async () => {
   const actual = await vi.importActual("../networking");
   return {
     ...actual,
+    getProviderPlugins: vi.fn().mockResolvedValue([
+      {
+        provider: "examplecloud",
+        provider_display_name: "Example Cloud",
+        litellm_provider: "examplecloud",
+        credential_fields: [{ key: "api_key", label: "Cloud Key", field_type: "password" }],
+        logo: "data:image/png;base64,AA==",
+        models: ["examplecloud/chat"],
+      },
+    ]),
     getGuardrailsList: vi.fn().mockResolvedValue({
       guardrails: [{ guardrail_name: "test-guardrail-1" }, { guardrail_name: "test-guardrail-2" }],
     }),
@@ -119,6 +129,15 @@ vi.mock("@/app/(dashboard)/hooks/providers/useProviderFields", () => ({
         litellm_provider: "litellm_proxy",
         credential_fields: [
           { key: "api_base", label: "API Base", field_type: "text" },
+          { key: "api_key", label: "API Key", field_type: "password" },
+        ],
+      },
+      {
+        provider: "Anthropic",
+        provider_display_name: "Anthropic",
+        litellm_provider: "anthropic",
+        credential_fields: [
+          { key: "api_base", label: "Upstream API Base", field_type: "text" },
           { key: "api_key", label: "API Key", field_type: "password" },
         ],
       },
@@ -317,6 +336,35 @@ describe("AddModelForm", () => {
     renderWithProviders(<AddModelForm {...props} />);
 
     expect(await screen.findByRole("heading", { name: "Add Model" })).toBeInTheDocument();
+  });
+
+  it("creates a plugin deployment from the provider and model pickers", async () => {
+    const authorized = vi.mocked(await import("@/app/(dashboard)/hooks/useAuthorized"));
+    authorized.default.mockReturnValue(mockAuthorizedUser("proxy_admin", "user-1", true));
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    const props = { ...createTestProps(), selectedProvider: "examplecloud", providerModels: [] };
+    props.handleOk.mockImplementation(async () => {
+      await handleAddModelSubmit(props.mountedValues(), "test-access-token", { resetFields: vi.fn() });
+      return true;
+    });
+    renderWithProviders(<AddModelForm {...props} />);
+
+    await pickProvider(user, /Example Cloud/);
+    await pickModel(user, "examplecloud/chat");
+    fillApiKey("Cloud Key");
+    await user.click(screen.getByTestId("add-model-btn"));
+    await waitFor(() =>
+      expect(modelCreateCall).toHaveBeenCalledWith(
+        "test-access-token",
+        expect.objectContaining({
+          litellm_params: expect.objectContaining({
+            model: "examplecloud/chat",
+            custom_llm_provider: "examplecloud",
+            api_key: "sk-test",
+          }),
+        }),
+      ),
+    );
   });
 
   it("should add a LiteLLM Gateway wildcard with its upstream URL and key when no catalog models are known", async () => {
@@ -518,6 +566,10 @@ describe("AddModelForm", () => {
     renderWithProviders(<AddModelForm {...props} />);
 
     expect(await screen.findByText("Provider")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Provider Directory/ })).toHaveAttribute(
+      "href",
+      "https://docs.litellm.ai/docs/providers/plugins",
+    );
     expect((await screen.findAllByRole("button", { name: "Test Connect" })).length).toBeGreaterThan(0);
     expect(await screen.findByRole("button", { name: "Add Model" })).toBeInTheDocument();
   });
@@ -816,6 +868,34 @@ describe("AddModelForm", () => {
       expect(vi.mocked(modelCreateCall).mock.calls[0][1].litellm_params).toMatchObject({
         api_key: "delegated-token",
       });
+    });
+
+    it("saves Claude subscription OAuth on an Anthropic credential and attaches only its name", async () => {
+      const user = userEvent.setup();
+      vi.mocked(credentialCreateCall).mockClear();
+      const props = await renderAsAdmin(Providers.Anthropic);
+      await chooseSelectOption(user, screen.getByRole("combobox", { name: "Auth Type:" }), "Claude subscription OAuth");
+      await user.click(screen.getByRole("button", { name: "Create credential" }));
+      const dialog = within(await screen.findByRole("dialog"));
+      expect(dialog.getByPlaceholderText("Select a provider")).toHaveValue(Providers.Anthropic);
+      fireEvent.change(dialog.getByLabelText("Credential Name:"), { target: { value: "personal-claude" } });
+      fireEvent.change(dialog.getByLabelText(/Subscription OAuth token/), {
+        target: { value: "os.environ/CLAUDE_SUBSCRIPTION_TOKEN" },
+      });
+      await user.click(dialog.getByRole("button", { name: "Add Credential" }));
+      await waitFor(() =>
+        expect(credentialCreateCall).toHaveBeenCalledWith("test-access-token", {
+          credential_name: "personal-claude",
+          credential_values: {
+            anthropic_auth_type: "claude_subscription",
+            api_key: "os.environ/CLAUDE_SUBSCRIPTION_TOKEN",
+          },
+          credential_info: { custom_llm_provider: Providers.Anthropic },
+        }),
+      );
+      expect(props.form.getValues("litellm_credential_name")).toBe("personal-claude");
+      expect(props.mountedValues()).not.toHaveProperty("anthropic_auth_type");
+      expect(props.mountedValues()).not.toHaveProperty("api_key");
     });
 
     it("creates a per-user GitHub credential and attaches it without sending its auth type inline", async () => {

@@ -23,7 +23,8 @@ pub use error_information::{
 };
 pub use failure::{
     CLIENT_DISCONNECTED_MESSAGE, ExceptionClass, LoggedException, NormalizedError,
-    RateLimitCategory, RateLimitType, provider_request_id,
+    RateLimitCategory, RateLimitType, is_proxy_model_access_denial, is_thinking_binding_mismatch,
+    provider_request_id,
 };
 pub use hidden_params::HiddenParams;
 pub use messages::{MAX_BASE64_LENGTH_FOR_LOGGING, truncate_base64, with_system_prompt};

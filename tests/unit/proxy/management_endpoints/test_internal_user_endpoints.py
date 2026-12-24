@@ -1184,6 +1184,78 @@ async def test_new_user_license_gate_counts_only_billable_users(mocker):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("billable_users", "key_generations"), [(0, 1), (1, 0)])
+async def test_new_user_with_a_negative_license_limit_still_allows_the_first_user(
+    mocker: MockerFixture, billable_users: int, key_generations: int
+) -> None:
+    from litellm.proxy.auth.litellm_license import LicenseCheck
+
+    for duplicate_check in ("_check_duplicate_user_email", "_check_duplicate_user_id"):
+        mocker.patch(
+            f"litellm.proxy.management_endpoints.internal_user_endpoints.{duplicate_check}",
+            new=AsyncMock(return_value=None),
+        )
+    license_check: Final = LicenseCheck()
+    license_check.airgapped_license_data = {"max_users": -1}
+    mocker.patch("litellm.proxy.proxy_server._license_check", license_check)
+    key_gen: Final = mocker.patch(
+        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        new=AsyncMock(side_effect=RuntimeError("reached key generation")),
+    )
+
+    async def _count(*_args: object, where: object = None, **_kwargs: object) -> int:
+        return 0 if where is not None else billable_users
+
+    prisma: Final = MagicMock()
+    prisma.db.litellm_usertable.count = _count
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", prisma)
+
+    with pytest.raises(ProxyException) as stopped:
+        await new_user(
+            data=NewUserRequest(user_role="internal_user"),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+    assert ("License is over limit" in str(stopped.value.message), key_gen.call_count) == (
+        key_generations == 0,
+        key_generations,
+    ), stopped.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("license_data", [None, {}, {"max_teams": 1}])
+async def test_new_user_does_not_count_users_when_the_license_sets_no_user_limit(
+    mocker: MockerFixture, license_data: dict[str, int] | None
+) -> None:
+    from litellm.proxy.auth.litellm_license import LicenseCheck
+
+    for duplicate_check in ("_check_duplicate_user_email", "_check_duplicate_user_id"):
+        mocker.patch(
+            f"litellm.proxy.management_endpoints.internal_user_endpoints.{duplicate_check}",
+            new=AsyncMock(return_value=None),
+        )
+    license_check: Final = LicenseCheck()
+    license_check.airgapped_license_data = license_data
+    mocker.patch("litellm.proxy.proxy_server._license_check", license_check)
+    key_gen: Final = mocker.patch(
+        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        new=AsyncMock(side_effect=RuntimeError("reached key generation")),
+    )
+    prisma: Final = MagicMock()
+    prisma.db.litellm_usertable.count = AsyncMock(return_value=10_000)
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", prisma)
+
+    with pytest.raises(ProxyException, match="reached key generation"):
+        await new_user(
+            data=NewUserRequest(user_role="internal_user"),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+    assert key_gen.call_count == 1
+    assert prisma.db.litellm_usertable.count.await_count == 0, "counted users with no limit to compare against"
+
+
+@pytest.mark.asyncio
 async def test_new_user_non_admin_cannot_create_admin(mocker):
     """
     Test that non-admin users cannot create administrative users (PROXY_ADMIN or PROXY_ADMIN_VIEW_ONLY).
@@ -2485,13 +2557,13 @@ def test_get_users_search_matches_user_id_email_or_alias(mocker):
         count_wheres.append(kwargs["where"])
         return 1
 
-    async def mock_key_count(*args, **kwargs):
-        return 0
+    async def mock_key_counts(*args, **kwargs):
+        return []
 
     mock_prisma_client = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_many = mock_find_many
     mock_prisma_client.db.litellm_usertable.count = mock_count
-    mock_prisma_client.db.litellm_verificationtoken.count = mock_key_count
+    mock_prisma_client.db.litellm_verificationtoken.group_by = mock_key_counts
     mocker.patch(  # test-quality-ok: /user/list reads prisma_client off proxy_server at call time
         "litellm.proxy.proxy_server.prisma_client", mock_prisma_client
     )
@@ -3339,7 +3411,7 @@ async def test_bulk_user_update_serializes_metadata_for_all_users(mocker: Mocker
         new_callable=mocker.AsyncMock,
     )
 
-    payload: Final = {"litellm/budget": "x", 'a: 1}) { count } #': "y"}
+    payload: Final = {"litellm/budget": "x", "a: 1}) { count } #": "y"}
     response: Final = await bulk_user_update(
         data=BulkUpdateUserRequest(all_users=True, user_updates={"metadata": payload}),
         user_api_key_dict=UserAPIKeyAuth(user_id="admin-metadata", user_role=LitellmUserRoles.PROXY_ADMIN),
@@ -7179,3 +7251,21 @@ async def test_get_user_info_for_proxy_admin_strips_team_callback_config(
 
     assert len(response.teams) == 1
     assert response.teams[0].metadata == {"cost_center": "eng"}
+
+
+@pytest.mark.asyncio
+async def test_get_user_key_counts_counts_every_listed_user_in_one_query():
+    from litellm.proxy.management_endpoints.internal_user_endpoints import get_user_key_counts
+
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_verificationtoken.group_by = AsyncMock(
+        return_value=[{"user_id": "has-keys", "_count": {"user_id": 3}}]
+    )
+
+    counts: Final = await get_user_key_counts(prisma_client, ["has-keys", "no-keys"])
+
+    assert counts == {"has-keys": 3, "no-keys": 0}
+    assert prisma_client.db.litellm_verificationtoken.group_by.await_count == 1
+    where: Final = prisma_client.db.litellm_verificationtoken.group_by.await_args.kwargs["where"]
+    assert where["user_id"] == {"in": ["has-keys", "no-keys"]}
+    assert where["OR"] == [{"team_id": None}, {"team_id": {"not": "litellm-dashboard"}}]

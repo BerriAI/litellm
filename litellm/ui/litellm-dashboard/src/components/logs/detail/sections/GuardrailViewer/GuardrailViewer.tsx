@@ -136,12 +136,13 @@ const getTotalMasked = (entry: GuardrailInformation): number => {
   );
 };
 
-type EntryOutcome = "passed" | "flagged" | "failed" | "not_run";
+type EntryOutcome = "passed" | "flagged" | "intervened" | "failed" | "not_run";
 
 const getEntryOutcome = (entry: GuardrailInformation): EntryOutcome => {
   const status = (entry.guardrail_status ?? "").toLowerCase();
   if (status === "success") return "passed";
   if (status === "guardrail_flagged") return "flagged";
+  if (status === "guardrail_intervened") return "intervened";
   if (status === "not_run") return "not_run";
   return "failed";
 };
@@ -151,6 +152,7 @@ const isEntrySuccess = (entry: GuardrailInformation): boolean => getEntryOutcome
 const OUTCOME_LABEL: Record<EntryOutcome, ParseKeys> = {
   passed: "logs.detail.guardrails.outcome.passed",
   flagged: "logs.detail.guardrails.outcome.flagged",
+  intervened: "logs.detail.guardrails.outcome.intervened",
   failed: "logs.detail.guardrails.outcome.failed",
   not_run: "logs.detail.guardrails.outcome.notRun",
 };
@@ -158,6 +160,7 @@ const OUTCOME_LABEL: Record<EntryOutcome, ParseKeys> = {
 const OUTCOME_BADGE_CLASS: Record<EntryOutcome, string> = {
   passed: "bg-success/15 text-success border border-success/20",
   flagged: "bg-warning/15 text-warning border border-warning/20",
+  intervened: "bg-destructive/15 text-destructive border border-destructive/20",
   failed: "bg-destructive/15 text-destructive border border-destructive/20",
   not_run: "bg-muted text-muted-foreground border border-border",
 };
@@ -176,10 +179,13 @@ const getRiskColor = (score: number): string => {
 };
 
 const getRiskScore = (entry: GuardrailInformation): number | null => {
-  if (!isEntrySuccess(entry)) return null;
+  const outcome = getEntryOutcome(entry);
+  if (outcome === "intervened" || outcome === "flagged") return entry.risk_score ?? null;
+  if (outcome !== "passed") return null;
 
   // Prefer backend-computed score
   if (entry.risk_score != null) return entry.risk_score;
+  if (entry.patterns_checked == null && entry.confidence_score == null) return null;
 
   // Fallback: compute from available data
   const totalMasked = getTotalMasked(entry);
@@ -606,7 +612,7 @@ const EvaluationCard = ({ entry }: { entry: GuardrailInformation }) => {
             </span>
           )}
 
-          {riskScore != null && outcome === "passed" && (
+          {riskScore != null && (
             <TooltipProvider>
               <Tooltip>
                 <TooltipTrigger

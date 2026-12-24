@@ -50,9 +50,10 @@ export default function UsageStatStrip({
   const { t, i18n } = useTranslation();
   const layout = onMetricChange ? "cards" : "strip";
   const daily = useMemo(() => dailyTotals(results, i18n.language), [results, i18n.language]);
-  const budgetHint = budget
-    ? t("usage.statStrip.budgetHint", { budget: t("format.usd", { val: budget }) })
-    : t("usage.statStrip.noBudget");
+  const budgetHint =
+    budget !== null
+      ? t("usage.statStrip.budgetHint", { budget: t("format.usd", { val: budget }) })
+      : t("usage.statStrip.noBudget");
   const metricReadout = (value: UsageMetric, children: React.ReactNode) =>
     onMetricChange ? (
       <button

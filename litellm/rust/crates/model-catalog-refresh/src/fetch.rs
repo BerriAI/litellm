@@ -53,7 +53,7 @@ pub trait Source {
     fn fetch(&self) -> impl Future<Output = Result<Fetched, Failed>> + Send;
 }
 
-/// A document behind an http(s), `s3://` or `gs://` URL, fetched with retries
+/// A document behind an http(s), `s3://`, `gs://` or `file://` URL, fetched with retries. A local file is read once
 #[derive(Clone)]
 pub struct RemoteSource {
     url: String,
@@ -103,6 +103,7 @@ impl Source for RemoteSource {
                     Location::Gcs(object) => {
                         attempt::gcs(client, &access.gcs, object, policy.timeout).await
                     }
+                    Location::File(path) => attempt::file(path, policy.timeout).await,
                 }
             }
         };

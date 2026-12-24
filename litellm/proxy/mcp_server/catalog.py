@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import socket
 import time
 from collections import UserDict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Mapping, MutableMapping, Sequence
@@ -24,11 +25,11 @@ from typing_extensions import Self
 
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.proxy.mcp_server.artifact_tools import BuiltinArtifactsServer
 from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
 from litellm.proxy.mcp_server.policy_freshness import validated_listing
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
+from litellm.types.mcp_server.mcp_server_manager import BuiltinToolServer
 
 if TYPE_CHECKING:
     from mcp.types import ListToolsResult, PaginatedRequestParams, PaginatedResult
@@ -64,6 +65,11 @@ class CatalogSnapshot:
     identity: str
     tools: Mapping[str, MCPTool]
     routing: MutableMapping[str, str]
+
+
+@dataclass(slots=True)
+class _OperationScope:
+    snapshot: CatalogSnapshot | None
 
 
 def _auth_profile_secrets_digest(server: MCPServer) -> Mapping[str, str]:
@@ -121,7 +127,7 @@ def _snapshot(manager: MCPServerManager, database_identity: str) -> CatalogSnaps
             tuple(
                 _configuration_identity(value)
                 for value in servers.values()
-                if isinstance(value, (BuiltinLensServer, BuiltinArtifactsServer))
+                if isinstance(value, (BuiltinLensServer, BuiltinToolServer))
             ),
         ),
         sort_keys=True,
@@ -146,9 +152,7 @@ class CatalogSnapshots:
         self._refresh_complete = False
         self._warned_shadowed_config_server_ids: frozenset[str] = frozenset()
         self._warned_capturing_config_server_ids: frozenset[str] = frozenset()
-        self._operation: ContextVar[tuple[CatalogSnapshot, asyncio.Event] | None] = ContextVar(
-            "mcp_catalog_snapshot", default=None
-        )
+        self._operation: ContextVar[_OperationScope | None] = ContextVar("mcp_catalog_snapshot", default=None)
         self._staged_routing: ContextVar[tuple[dict[str, str], asyncio.Event] | None] = ContextVar(
             "mcp_catalog_routing", default=None
         )
@@ -159,7 +163,7 @@ class CatalogSnapshots:
 
     def current(self) -> CatalogSnapshot | None:
         scoped: Final = self._operation.get()
-        return scoped[0] if scoped is not None and not scoped[1].is_set() else None
+        return scoped.snapshot if scoped is not None else None
 
     def routing(self) -> MutableMapping[str, str]:
         staged: Final = self._staged_routing.get()
@@ -213,7 +217,7 @@ class CatalogSnapshots:
         expected: Final = snapshot.servers[server.server_id]
         registered: Final = (
             self.manager.live_registry().get(server.server_id)
-            if isinstance(expected, (BuiltinLensServer, BuiltinArtifactsServer))
+            if isinstance(expected, (BuiltinLensServer, BuiltinToolServer))
             else self.manager.registry.get(server.server_id) or self.manager.config_mcp_servers.get(server.server_id)
         )
         if (
@@ -240,13 +244,13 @@ class CatalogSnapshots:
             servers=MappingProxyType({key: value.model_copy(deep=True) for key, value in shared.servers.items()}),
             routing=routing,
         )
-        closed: Final = asyncio.Event()
-        token: Final = self._operation.set((snapshot, closed))
+        scope: Final = _OperationScope(snapshot)
+        token: Final = self._operation.set(scope)
         try:
             with global_mcp_tool_registry.catalog_scope(snapshot.tools):
                 yield snapshot
         finally:
-            closed.set()
+            scope.snapshot = None
             self._operation.reset(token)
             self._retain_discovered_routing(snapshot, frozenset(routing.written_names))
 
@@ -669,6 +673,38 @@ def _page_has_failure(result: PaginatedResult, outcomes_key: str) -> bool:
     return any(isinstance(value, dict) and value.get("tag") != "ok" for value in outcomes.values())
 
 
+def _warn_cursor_rejected(method: str, failed_checks: str, detail: str = "") -> None:
+    if failed_checks:
+        verbose_logger.warning(
+            "MCP pagination cursor rejected on %s for %s: failed checks: %s%s",
+            socket.gethostname(),
+            method,
+            failed_checks,
+            detail,
+        )
+
+
+def _cursor_binding_changed(
+    method: str, state: _ListingState, *, caller_scope: str, snapshot: str, server_ids: tuple[str, ...], now: int
+) -> bool:
+    cursor_ids: Final = tuple(position.server_id for position in state.positions)
+    checks: Final = (
+        ("caller_scope", state.caller_scope != caller_scope),
+        ("snapshot", state.snapshot != snapshot),
+        ("server_ids", cursor_ids != server_ids),
+        ("expired", state.expires_at <= now),
+    )
+    failed: Final = ", ".join(name for name, rejected in checks if rejected)
+    _warn_cursor_rejected(
+        method,
+        failed,
+        f"; caller_scope {state.caller_scope[:8]} -> {caller_scope[:8]}, "
+        f"snapshot {state.snapshot[:8]} -> {snapshot[:8]}, "
+        f"server_ids removed {sorted({*cursor_ids} - {*server_ids})} added {sorted({*server_ids} - {*cursor_ids})}",
+    )
+    return bool(failed)
+
+
 async def paginate_catalog(
     *,
     method: str,
@@ -686,7 +722,7 @@ async def paginate_catalog(
     from litellm.constants import MCP_TOOL_LISTING_MAX_PAGES
     from litellm.proxy.mcp_server.faults.list_outcomes import SERVER_OUTCOMES_META_KEY
     from litellm.proxy.mcp_server.outbound_credentials.result import Error
-    from litellm.proxy.mcp_server.state_tokens import open_state, seal_state
+    from litellm.proxy.mcp_server.state_tokens import StateTokenError, open_state, seal_state
 
     ordered: Final = tuple(sorted(server_ids))
     purpose: Final = "mcp.catalog.list.v1:" + method
@@ -700,16 +736,14 @@ async def paginate_catalog(
     else:
         opened: Final = open_state(cursor, purpose=purpose, now=now)
         if isinstance(opened, Error):
+            _warn_cursor_rejected(method, "expired" if opened.error is StateTokenError.EXPIRED else "")
             raise MCPError(code=INVALID_PARAMS, message=opened.error.value)
         try:
             state = _ListingState.model_validate_json(json.dumps(opened.ok))
         except ValidationError as error:
             raise MCPError(code=INVALID_PARAMS, message="Invalid pagination state; start a fresh listing") from error
-        if (
-            state.caller_scope != caller_scope
-            or state.snapshot != snapshot
-            or tuple(position.server_id for position in state.positions) != ordered
-            or state.expires_at <= now
+        if _cursor_binding_changed(
+            method, state, caller_scope=caller_scope, snapshot=snapshot, server_ids=ordered, now=now
         ):
             raise MCPError(code=INVALID_PARAMS, message="Pagination scope or snapshot changed; start a fresh listing")
 

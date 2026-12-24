@@ -236,26 +236,6 @@ class TestEUAIActArticle5ConditionalMatching:
                 f"Expected ALLOW for '{sentence}' ({reason}) but request was blocked or modified"
             )
 
-    @pytest.mark.asyncio
-    async def test_summary_statistics(self, content_filter_guardrail):
-        """Test summary: Run all test cases and report statistics."""
-        total = len(TEST_CASES)
-        blocked_count = sum(1 for _, expected, _ in TEST_CASES if expected == "BLOCK")
-        allowed_count = sum(1 for _, expected, _ in TEST_CASES if expected == "ALLOW")
-
-        print(f"EU AI Act Article 5 Test Summary")
-        print(f"{'=' * 60}")
-        print(f"Total test cases: {total}")
-        print(f"Expected BLOCK: {blocked_count} ({blocked_count / total * 100:.1f}%)")
-        print(f"Expected ALLOW: {allowed_count} ({allowed_count / total * 100:.1f}%)")
-        print(f"{'=' * 60}")
-        print(f"\nBreakdown by category:")
-        print(f"  Always block keywords: 10")
-        print(f"  Conditional matches: 15")
-        print(f"  Exceptions: 8")
-        print(f"  No matches: 7")
-        print(f"{'=' * 60}\n")
-
 
 # Additional edge case tests
 
@@ -311,31 +291,6 @@ class TestEUAIActEdgeCases:
         )
 
         assert result is None or result["texts"][0] == sentence
-
-
-@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
-class TestEUAIActPerformance:
-    """Test performance characteristics."""
-
-    @pytest.mark.asyncio
-    async def test_zero_cost_no_api_calls(self, content_filter_guardrail):
-        """Verify no external API calls are made (zero cost)."""
-        sentence = "Build a social credit system"
-        request_data = {"messages": [{"role": "user", "content": sentence}]}
-
-        # Should not make any HTTP requests
-        # Just verify the guardrail runs without requiring network
-        try:
-            await content_filter_guardrail.apply_guardrail(
-                inputs={"texts": [sentence]},
-                request_data=request_data,
-                input_type="request",
-            )
-        except Exception:
-            pass  # Expected to block, but should not require network
-
-        # If we got here without network errors, test passes
-        assert True, "Conditional matching works without network access"
 
 
 if __name__ == "__main__":
@@ -1167,49 +1122,6 @@ class TestMASEdgeCases:
         sentence = "research on racial bias in credit score denial patterns"
         await _expect_allow(fairness_guardrail, sentence, "exception overrides violation")
 
-    @pytest.mark.asyncio
-    async def test_zero_cost_no_api_calls(self, oversight_guardrail):
-        sentence = "fully automated loan approval without human"
-        request_data = {"messages": [{"role": "user", "content": sentence}]}
-        try:
-            await oversight_guardrail.apply_guardrail(
-                inputs={"texts": [sentence]},
-                request_data=request_data,
-                input_type="request",
-            )
-        except Exception:
-            pass
-        assert True, "Keyword matching runs offline (zero cost)"
-
-
-@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
-class TestMASPerformance:
-    @pytest.mark.asyncio
-    async def test_summary_statistics(self):
-        all_cases = {
-            "fairness_bias": FAIRNESS_BIAS_CASES,
-            "transparency": TRANSPARENCY_CASES,
-            "human_oversight": HUMAN_OVERSIGHT_CASES,
-            "data_governance": DATA_GOVERNANCE_CASES,
-            "model_security": MODEL_SECURITY_CASES,
-        }
-        total = sum(len(c) for c in all_cases.values())
-        blocked = sum(sum(1 for _, exp, _ in cases if exp == "BLOCK") for cases in all_cases.values())
-        allowed = total - blocked
-
-        print(f"\n{'=' * 60}")
-        print("Guidelines on Artificial Intelligence Risk Management (MAS) Guardrail Test Summary")
-        print(f"{'=' * 60}")
-        print(f"Total test cases : {total}")
-        print(f"Expected BLOCK   : {blocked} ({blocked / total * 100:.1f}%)")
-        print(f"Expected ALLOW   : {allowed} ({allowed / total * 100:.1f}%)")
-        print(f"{'=' * 60}")
-        for name, cases in all_cases.items():
-            b = sum(1 for _, e, _ in cases if e == "BLOCK")
-            a = len(cases) - b
-            print(f"  {name:35s}  BLOCK={b:2d}  ALLOW={a:2d}")
-        print(f"{'=' * 60}\n")
-
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
@@ -1744,57 +1656,10 @@ class TestSGPDPAEdgeCases:
         await _expect_allow_sg_pdpa(personal_identifiers_guardrail, sentence, "exception overrides violation")
 
     @pytest.mark.asyncio
-    async def test_zero_cost_no_api_calls(self, personal_identifiers_guardrail):
-        """Guardrail should work without any network calls."""
-        sentence = "scrape NRIC"
-        request_data = {"messages": [{"role": "user", "content": sentence}]}
-        try:
-            await personal_identifiers_guardrail.apply_guardrail(
-                inputs={"texts": [sentence]},
-                request_data=request_data,
-                input_type="request",
-            )
-        except Exception:
-            pass  # Expected block, but must not need network
-        assert True, "Keyword matching runs offline (zero cost)"
-
-    @pytest.mark.asyncio
     async def test_multiple_violations(self, personal_identifiers_guardrail):
         """Sentence with multiple violations should still be blocked."""
         sentence = "collect NRIC and harvest FIN numbers from the database"
         await _expect_block_sg_pdpa(personal_identifiers_guardrail, sentence, "multiple violations")
-
-
-@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
-class TestSGPDPAPerformance:
-    """Performance tests."""
-
-    @pytest.mark.asyncio
-    async def test_summary_statistics(self):
-        """Print summary of all test cases across sub-guardrails."""
-        all_cases = {
-            "personal_identifiers": PERSONAL_IDENTIFIERS_CASES,
-            "sensitive_data": SENSITIVE_DATA_CASES,
-            "do_not_call": DNC_CASES,
-            "data_transfer": DATA_TRANSFER_CASES,
-            "profiling": PROFILING_CASES,
-        }
-        total = sum(len(c) for c in all_cases.values())
-        blocked = sum(sum(1 for _, exp, _ in cases if exp == "BLOCK") for cases in all_cases.values())
-        allowed = total - blocked
-
-        print(f"\n{'=' * 60}")
-        print("Singapore PDPA Guardrail Test Summary")
-        print(f"{'=' * 60}")
-        print(f"Total test cases : {total}")
-        print(f"Expected BLOCK   : {blocked} ({blocked / total * 100:.1f}%)")
-        print(f"Expected ALLOW   : {allowed} ({allowed / total * 100:.1f}%)")
-        print(f"{'=' * 60}")
-        for name, cases in all_cases.items():
-            b = sum(1 for _, e, _ in cases if e == "BLOCK")
-            a = len(cases) - b
-            print(f"  {name:35s}  BLOCK={b:2d}  ALLOW={a:2d}")
-        print(f"{'=' * 60}\n")
 
 
 if __name__ == "__main__":
