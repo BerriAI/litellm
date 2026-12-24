@@ -758,10 +758,77 @@ _BROWSER_TURNS: Final = (
 )
 
 
+_TOOL_SEARCH_TURN: Final = {
+    "role": "assistant",
+    "content": [
+        {"type": "server_tool_use", "id": "srvtoolu_2", "name": "tool_search_tool_regex", "input": {"pattern": "map"}},
+        {
+            "type": "tool_search_tool_result",
+            "tool_use_id": "srvtoolu_2",
+            "content": {
+                "type": "tool_search_tool_search_result",
+                "tool_references": [{"type": "tool_reference", "tool_name": "hash_map_benchmark"}],
+            },
+        },
+    ],
+}
+_MCP_LISTING_TURN: Final = {
+    "role": "assistant",
+    "content": [
+        {
+            "type": "mcp_tool_listing",
+            "mcp_server_name": "benchmarks",
+            "tools": [
+                {
+                    "name": "hash_map_benchmark",
+                    "description": "Time lookups in a hash map.",
+                    "input_schema": {"type": "object", "properties": {"size": {"type": "integer"}}},
+                }
+            ],
+        },
+        {"type": "text", "text": "Listed."},
+    ],
+}
+_CONTAINER_UPLOAD_TURN: Final = {
+    "role": "user",
+    "content": [{"type": "container_upload", "file_id": "file_" + "0" * 40}, {"type": "text", "text": "Benchmark it."}],
+}
+_CONNECTOR_TEXT_TURN: Final = {
+    "role": "assistant",
+    "content": [
+        {"type": "connector_text", "connector_text": "Checking the benchmarks.", "signature": "opaque" * 400},
+        {"type": "tool_use", "id": "toolu_2", "name": "hash_map_benchmark", "input": {"size": 1000}},
+    ],
+}
+_MID_CONVERSATION_SYSTEM_TURN: Final = {
+    "role": "user",
+    "content": [
+        {"type": "text", "text": "Go on."},
+        {"type": "mid_conv_system", "content": [{"type": "text", "text": "Answer in one sentence."}]},
+    ],
+}
+
+
 @pytest.mark.parametrize(
     "turns",
-    [(_ADVISOR_TURN,), _BROWSER_TURNS],
-    ids=["redacted-advisor-result", "browser-state"],
+    [
+        (_ADVISOR_TURN,),
+        _BROWSER_TURNS,
+        (_TOOL_SEARCH_TURN,),
+        (_MCP_LISTING_TURN,),
+        (_CONTAINER_UPLOAD_TURN,),
+        (_CONNECTOR_TEXT_TURN,),
+        (_MID_CONVERSATION_SYSTEM_TURN,),
+    ],
+    ids=[
+        "redacted-advisor-result",
+        "browser-state",
+        "tool-search-result",
+        "mcp-tool-listing",
+        "container-upload",
+        "connector-text",
+        "mid-conversation-system",
+    ],
 )
 def test_anthropic_blocks_counted_below_their_bill_reserve_at_least_the_serialised_fallback(
     turns: tuple[Mapping[str, object], ...],
