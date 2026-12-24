@@ -7,6 +7,7 @@ litellm.acompletion() for transparent server-side web search execution.
 
 import datetime
 import json
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,6 +15,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
 from litellm.integrations.websearch_interception.handler import (
     WebSearchInterceptionLogger,
 )
@@ -746,3 +748,163 @@ async def test_a_search_call_without_a_query_runs_no_search_and_says_so(perplexi
     assert tool_results["call_without_query"] == "No search query provided"
     assert "AI news" in tool_results["call_with_query"]
     assert perplexity_search.call_count == 1
+
+
+_HOSTED_WEB_SEARCH_TOOL_CHOICE: Final = {"type": "web_search"}
+_FORCED_LITELLM_WEB_SEARCH_TOOL_CHOICE: Final = {
+    "type": "function",
+    "function": {"name": LITELLM_WEB_SEARCH_TOOL_NAME},
+}
+_BEDROCK_CHAT_DEPLOYMENT: Final = {
+    "model": "bedrock/converse/us.anthropic.claude-sonnet-5-5-v1:0",
+    "custom_llm_provider": "bedrock",
+    "messages": [{"role": "user", "content": "Who won the last World Cup?"}],
+}
+_BEDROCK_CONVERSE_REPLY: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "answer"}]}},
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 5, "outputTokens": 5, "totalTokens": 10},
+    "metrics": {"latencyMs": 1},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_choice",
+    [_HOSTED_WEB_SEARCH_TOOL_CHOICE, {"type": "web_search_preview"}],
+    ids=["web_search", "web_search_preview"],
+)
+async def test_deployment_hook_forces_litellm_web_search_for_a_hosted_web_search_tool_choice(
+    tool_choice: dict[str, str],
+) -> None:
+    converted: Final = await WebSearchInterceptionLogger(enabled_providers=["bedrock"]).async_pre_call_deployment_hook(
+        {
+            "model": "bedrock/converse/us.anthropic.claude-sonnet-5-5-v1:0",
+            "custom_llm_provider": "bedrock",
+            "messages": [{"role": "user", "content": "Latest AI news?"}],
+            "tools": [{"type": "web_search"}],
+            "tool_choice": tool_choice,
+        },
+        CallTypes.acompletion,
+    )
+
+    assert converted is not None
+    assert converted["tools"][0]["function"]["name"] == LITELLM_WEB_SEARCH_TOOL_NAME
+    assert converted["tool_choice"] == _FORCED_LITELLM_WEB_SEARCH_TOOL_CHOICE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "drop_settings",
+    [{}, {"drop_params": True}],
+    ids=["unsupported param", "drop_params"],
+)
+async def test_bedrock_chat_completion_turns_web_search_options_into_the_search_tool(
+    drop_settings: dict[str, object],
+) -> None:
+    converted: Final = await WebSearchInterceptionLogger(enabled_providers=["bedrock"]).async_pre_call_deployment_hook(
+        {**_BEDROCK_CHAT_DEPLOYMENT, "web_search_options": {}, **drop_settings},
+        CallTypes.acompletion,
+    )
+
+    assert converted is not None
+    assert "web_search_options" not in converted
+    assert converted["tools"][0]["function"]["name"] == LITELLM_WEB_SEARCH_TOOL_NAME
+
+
+@pytest.mark.asyncio
+async def test_bedrock_chat_completion_still_drops_web_search_options_the_deployment_drops() -> None:
+    converted: Final = await WebSearchInterceptionLogger(enabled_providers=["bedrock"]).async_pre_call_deployment_hook(
+        {
+            **_BEDROCK_CHAT_DEPLOYMENT,
+            "web_search_options": {},
+            "additional_drop_params": ["web_search_options"],
+        },
+        CallTypes.acompletion,
+    )
+
+    assert converted is None
+
+
+@pytest.mark.asyncio
+async def test_chat_followup_plan_stops_forcing_a_hosted_web_search_once_one_ran(
+    perplexity_search: respx.Route,
+) -> None:
+    plan: Final = await WebSearchInterceptionLogger().async_build_chat_completion_agentic_loop_plan(
+        tools={
+            "tool_calls": [
+                {"id": "call_abc", "name": LITELLM_WEB_SEARCH_TOOL_NAME, "input": {"query": "latest ai news"}}
+            ],
+            "tool_type": "websearch",
+            "provider": "bedrock",
+            "response_format": "openai",
+        },
+        model="claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "What's the latest AI news?"}],
+        response=MagicMock(),
+        optional_params={
+            "tools": [{"type": "function", "function": {"name": LITELLM_WEB_SEARCH_TOOL_NAME}}],
+            "tool_choice": _FORCED_LITELLM_WEB_SEARCH_TOOL_CHOICE,
+        },
+        logging_obj=None,
+        stream=False,
+        kwargs={"custom_llm_provider": "bedrock"},
+    )
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params.get("tool_choice") is None
+    assert perplexity_search.call_count == 1
+
+
+def _bedrock_tool_names(body: Mapping[str, object]) -> list[object]:
+    tools = (body.get("toolConfig") or {}).get("tools") or []
+    return [tool["toolSpec"]["name"] for tool in tools]
+
+
+_BEDROCK_SONNET_55: Final = "bedrock/converse/us.anthropic.claude-sonnet-5-5-v1:0"
+_BEDROCK_HAIKU_45: Final = "bedrock/converse/anthropic.claude-haiku-4-5-20251001-v1:0"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra", "forced_search", "model"),
+    [
+        ({"tools": [{"type": "web_search"}]}, False, _BEDROCK_SONNET_55),
+        ({"web_search_options": {}}, False, _BEDROCK_SONNET_55),
+        ({"web_search_options": {}, "drop_params": True}, False, _BEDROCK_SONNET_55),
+        (
+            {"tools": [{"type": "web_search"}], "tool_choice": _HOSTED_WEB_SEARCH_TOOL_CHOICE},
+            True,
+            _BEDROCK_HAIKU_45,
+        ),
+    ],
+    ids=["hosted tool", "web_search_options", "web_search_options + drop_params", "hosted tool_choice"],
+)
+async def test_bedrock_chat_completion_sends_litellm_web_search_for_the_client_search_ask(
+    extra: dict[str, object],
+    forced_search: bool,
+    model: str,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    fresh_http_clients: None,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock"])])
+    converse: Final = respx_mock.post(
+        url__regex=r"^https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/.+/converse$"
+    ).respond(json=_BEDROCK_CONVERSE_REPLY)
+
+    response: Final = await litellm.acompletion(
+        model=model,
+        messages=[{"role": "user", "content": "Latest AI news?"}],
+        aws_access_key_id="fake",
+        aws_secret_access_key="fake",
+        aws_region_name="us-east-1",
+        num_retries=0,
+        **extra,
+    )
+
+    body: Final = json.loads(converse.calls.last.request.content)
+    assert _bedrock_tool_names(body) == [LITELLM_WEB_SEARCH_TOOL_NAME]
+    if forced_search:
+        assert body["toolConfig"]["toolChoice"] == {"tool": {"name": LITELLM_WEB_SEARCH_TOOL_NAME}}
+    assert response.choices[0].message.content == "answer"
