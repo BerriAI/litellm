@@ -2,6 +2,7 @@ from typing import Final
 
 import pytest
 
+import litellm
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.llms.fireworks_ai.common_utils import (
     ROUTER_SHORT_NAMES,
@@ -80,21 +81,34 @@ def _priced_fireworks_names(kind: str) -> frozenset[str]:
     return frozenset(key.removeprefix(prefix) for key in catalog if key.startswith(prefix))
 
 
-def test_a_short_name_priced_only_as_a_router_resolves_to_the_router():
-    router_only: Final = _priced_fireworks_names("routers") - _priced_fireworks_names("models")
-    assert router_only
-    assert {name: resolve_fireworks_resource_name(f"fireworks_ai/{name}") for name in router_only} == {
-        name: f"accounts/fireworks/routers/{name}" for name in router_only
+def test_a_short_name_priced_as_a_router_resolves_to_the_router():
+    router_names: Final = _priced_fireworks_names("routers")
+    assert router_names
+    assert {name: resolve_fireworks_resource_name(f"fireworks_ai/{name}") for name in router_names} == {
+        name: f"accounts/fireworks/routers/{name}" for name in router_names
     }
 
 
-def test_a_short_name_priced_as_a_model_keeps_the_model_path():
+def test_a_short_name_priced_only_as_a_model_keeps_the_model_path():
     model_names: Final = frozenset(
         name
-        for name in _priced_fireworks_names("models")
+        for name in _priced_fireworks_names("models") - _priced_fireworks_names("routers")
         if not name.endswith("-fast") and name not in ROUTER_SHORT_NAMES
     )
     assert model_names
     assert {name: resolve_fireworks_resource_name(f"fireworks_ai/{name}") for name in model_names} == {
         name: f"accounts/fireworks/models/{name}" for name in model_names
     }
+
+
+def test_a_router_price_registered_at_runtime_never_changes_where_a_short_name_goes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    short_name: Final = "runtime-registered-router-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"fireworks_ai/accounts/fireworks/routers/{short_name}",
+        {"litellm_provider": "fireworks_ai", "mode": "chat", "input_cost_per_token": 1e-6},
+    )
+
+    assert resolve_fireworks_resource_name(f"fireworks_ai/{short_name}") == f"accounts/fireworks/models/{short_name}"

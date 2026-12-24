@@ -94,12 +94,8 @@ FIREROUTER: Final = "firerouter"
 ROUTER_SHORT_NAMES: Final = frozenset({FIREROUTER, "auto", "auto-instant"})
 
 
-def _priced_only_as_router(short_name: str) -> bool:
-    catalog: Final = GetModelCostMap.loaded_model_cost_map()
-    return (
-        f"fireworks_ai/accounts/fireworks/routers/{short_name}" in catalog
-        and f"fireworks_ai/accounts/fireworks/models/{short_name}" not in catalog
-    )
+def _priced_as_router(short_name: str) -> bool:
+    return f"fireworks_ai/accounts/fireworks/routers/{short_name}" in GetModelCostMap.loaded_model_cost_map()
 
 
 def _is_router_short_name(short_name: str) -> bool:
@@ -107,7 +103,7 @@ def _is_router_short_name(short_name: str) -> bool:
         short_name.endswith("-fast")
         or short_name in ROUTER_SHORT_NAMES
         or short_name.startswith(f"{FIREROUTER}/")
-        or _priced_only_as_router(short_name)
+        or _priced_as_router(short_name)
     )
 
 
