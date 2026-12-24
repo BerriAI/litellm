@@ -1888,8 +1888,25 @@ _WAITING_CODE_RUN: Final = (
                 {"role": "user", "content": "Thanks. And tomorrow?"},
             ),
             {},
-            None,
+            "container_01",
             id="code_run_finished",
+        ),
+        pytest.param(
+            (
+                *_WAITING_CODE_RUN,
+                {
+                    "role": "assistant",
+                    "content": "Paris is sunny.",
+                    "provider_specific_fields": {
+                        "tool_results": [_PARIS_CODE_RESULT],
+                        "container": _CODE_RUN_CONTAINER,
+                    },
+                },
+                {"role": "user", "content": "Thanks. And tomorrow?"},
+            ),
+            {"tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]},
+            None,
+            id="code_run_finished_and_the_code_tool_dropped",
         ),
         pytest.param(
             (
@@ -1903,7 +1920,7 @@ _WAITING_CODE_RUN: Final = (
         ),
     ],
 )
-def test_transform_request_sends_the_replayed_container_only_while_a_code_run_waits_on_a_tool(
+def test_transform_request_sends_the_container_of_the_code_runs_it_replays(
     messages: tuple[dict, ...], optional_params: dict, expected_container: str | None
 ) -> None:
     result: Final = AnthropicConfig().transform_request(

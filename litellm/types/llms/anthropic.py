@@ -981,10 +981,10 @@ class AnthropicCodeExecutionPosition(TypedDict):
     id: ReadOnly[str]
     text_offset: ReadOnly[int]
     thinking_offset: ReadOnly[int]
-    block_offset: NotRequired[ReadOnly[int]]
-    result_text_offset: NotRequired[ReadOnly[int]]
-    result_thinking_offset: NotRequired[ReadOnly[int]]
-    result_block_offset: NotRequired[ReadOnly[int]]
+    block_offset: ReadOnly[int]
+    result_text_offset: ReadOnly[int]
+    result_thinking_offset: ReadOnly[int]
+    result_block_offset: ReadOnly[int]
 
 
 def claude_hosted_web_tool_call(search: ResponseFunctionWebSearch) -> tuple[str, str, str] | None:

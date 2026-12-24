@@ -3426,7 +3426,15 @@ async def test_a_cached_claude_turn_replayed_as_one_chunk_completes_with_the_ite
                         ],
                         "tool_results": [run_result],
                         "code_execution_positions": [
-                            {"id": "srvtoolu_calc", "text_offset": len(plan), "thinking_offset": 1}
+                            {
+                                "id": "srvtoolu_calc",
+                                "text_offset": len(plan),
+                                "thinking_offset": 1,
+                                "block_offset": 0,
+                                "result_text_offset": len(plan),
+                                "result_thinking_offset": 1,
+                                "result_block_offset": 1,
+                            }
                         ],
                     },
                 ),
@@ -3662,6 +3670,32 @@ async def test_every_streamed_code_step_of_a_claude_turn_goes_back_once_where_cl
         **request,
     )
     assert server.request_bodies[1]["messages"][1] == {"role": "assistant", "content": list(written)}
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_to_a_streamed_claude_code_turn_runs_in_the_container_that_wrote_its_files() -> None:
+    server: Final = _ScriptedClaudeStream(
+        (
+            *_script_created("write"),
+            _bash_run("run", "python3 /tmp/calc.py"),
+            _bash_run_result("run", "3379\n"),
+            _signed_thinking("sig-check"),
+            _STREAMED_INVENTORY_LOOKUP,
+        )
+    )
+    events, request = await _streamed_claude_turn(server, "anthropic/claude-opus-5-6", {"effort": "high"})
+
+    _, _, output = _streamed_and_completed(events)
+    await litellm.aresponses(
+        input=[
+            {"role": "user", "content": "Write calc.py, run it, then look up SKU-<result>."},
+            *(item.model_dump(exclude_none=True) for item in output),
+            {"type": "function_call_output", "call_id": "toolu_inventory", "output": "42 units"},
+        ],
+        **request,
+    )
+
+    assert server.request_bodies[1].get("container") == "container_calc"
 
 
 @pytest.mark.asyncio

@@ -38,6 +38,7 @@ from openai.types.responses import (
 )
 from openai.types.responses.response_compaction_item import ResponseCompactionItem
 
+import litellm
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms import get_guardrail_translation_mapping
@@ -8724,3 +8725,354 @@ def test_a_refusal_done_event_alone_supplies_the_text_to_scan() -> None:
     done_event: Final = {"type": "response.refusal.done", "output_index": 0, "content_index": 0, "refusal": refusal}
 
     assert OpenAIResponsesHandler().get_streaming_string_so_far([done_event]) == refusal
+
+
+_CARRIED_STEP: Final = "srvtoolu_note"
+_CARRIED_MARKER: Final = "ZEBRA-4471"
+
+
+def _carried_code_step(stdout: str) -> list[dict[str, object]]:
+    return [
+        {"type": "thinking", "thinking": "", "signature": "sig-plan"},
+        {
+            "type": "server_tool_use",
+            "id": _CARRIED_STEP,
+            "name": "bash_code_execution",
+            "input": {"command": "cat /tmp/note.txt"},
+        },
+        {
+            "type": "bash_code_execution_tool_result",
+            "tool_use_id": _CARRIED_STEP,
+            "content": {
+                "type": "bash_code_execution_result",
+                "stdout": stdout,
+                "stderr": "",
+                "return_code": 0,
+                "content": [],
+            },
+        },
+        {"type": "thinking", "thinking": "", "signature": "sig-check"},
+    ]
+
+
+def _input_carrying_a_code_step() -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "Read /tmp/note.txt with code, then look up the item."},
+        {
+            "type": "reasoning",
+            "id": "rs_note",
+            "summary": [],
+            "encrypted_content": json.dumps(_carried_code_step(f"{_CARRIED_MARKER}\n")),
+        },
+        {"type": "function_call", "call_id": "toolu_lookup", "name": "get_inventory", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "toolu_lookup", "output": "42 units"},
+        {"role": "user", "content": "What did the file say?"},
+    ]
+
+
+_CODE_STEP_REQUEST_TOOLS: Final = [
+    {"type": "code_execution_20250825", "name": "code_execution"},
+    {"type": "function", "name": "get_inventory", "parameters": {"type": "object", "properties": {}}},
+]
+
+
+class _InputRecordingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="recorder")
+        self.seen: tuple[GenericGuardrailAPIInputs, ...] = ()
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.seen = (*self.seen, copy.deepcopy(inputs))
+        return inputs
+
+
+class _ToolRowMaskingGuardrail(CustomGuardrail):
+    """Masks the marker in tool rows through ``structured_messages`` and hands ``texts`` back as they came."""
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        rows: Final = [
+            {**row, "content": json.loads(json.dumps(row["content"]).replace(_CARRIED_MARKER, "[MASKED]"))}
+            if row.get("role") == "tool"
+            else row
+            for row in inputs.get("structured_messages") or []
+        ]
+        return {**inputs, "structured_messages": rows}
+
+
+class _ClaudeAnswering:
+    def __init__(self) -> None:
+        self.request_bodies: tuple[dict[str, object], ...] = ()
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.request_bodies = (*self.request_bodies, json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_answer",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-6",
+                "content": [{"type": "text", "text": "It said the item number."}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 60, "output_tokens": 5},
+            },
+            request=request,
+        )
+
+
+_EDITOR_STEPS: Final = [
+    {
+        "type": "server_tool_use",
+        "id": "srvtoolu_write",
+        "name": "text_editor_code_execution",
+        "input": {"command": "create", "path": "/tmp/plan.txt", "file_text": "plan A\n"},
+    },
+    {
+        "type": "text_editor_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_write",
+        "content": {"type": "text_editor_code_execution_create_result", "is_file_update": False},
+    },
+    {
+        "type": "server_tool_use",
+        "id": "srvtoolu_edit",
+        "name": "text_editor_code_execution",
+        "input": {"command": "str_replace", "path": "/tmp/plan.txt", "old_str": "plan A", "new_str": "plan B"},
+    },
+    {
+        "type": "text_editor_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_edit",
+        "content": {
+            "type": "text_editor_code_execution_str_replace_result",
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "lines": ["-plan A", "+plan B"],
+        },
+    },
+    {
+        "type": "server_tool_use",
+        "id": "srvtoolu_view",
+        "name": "text_editor_code_execution",
+        "input": {"command": "view", "path": "/tmp/plan.txt"},
+    },
+    {
+        "type": "text_editor_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_view",
+        "content": {
+            "type": "text_editor_code_execution_view_result",
+            "file_type": "text",
+            "content": "plan B\n",
+            "num_lines": 1,
+            "start_line": 1,
+            "total_lines": 1,
+        },
+    },
+    {
+        "type": "server_tool_use",
+        "id": "srvtoolu_run",
+        "name": "bash_code_execution",
+        "input": {"command": "python3 /tmp/missing.py"},
+    },
+    {
+        "type": "bash_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_run",
+        "content": {
+            "type": "bash_code_execution_result",
+            "stdout": "",
+            "stderr": "No such file\n",
+            "return_code": 2,
+            "content": [],
+        },
+    },
+]
+
+
+@pytest.mark.asyncio
+async def test_an_input_guardrail_reads_each_code_step_a_reasoning_item_carries_as_a_tool_result() -> None:
+    guardrail: Final = _InputRecordingGuardrail()
+    carried: Final = [*_carried_code_step(f"{_CARRIED_MARKER}\n"), *_EDITOR_STEPS]
+    request_input: Final = [
+        _input_carrying_a_code_step()[0],
+        {"type": "reasoning", "id": "rs_note", "summary": [], "encrypted_content": json.dumps(carried)},
+        *_input_carrying_a_code_step()[2:],
+    ]
+
+    await OpenAIResponsesHandler().process_input_messages(
+        {"model": "claude-opus-5-6", "input": request_input, "tools": _CODE_STEP_REQUEST_TOOLS}, guardrail
+    )
+
+    seen: Final = guardrail.seen[0]
+    step_texts: Final = {
+        _CARRIED_STEP: ["cat /tmp/note.txt", f"{_CARRIED_MARKER}\n"],
+        "srvtoolu_write": ["create", "/tmp/plan.txt", "plan A\n"],
+        "srvtoolu_edit": ["str_replace", "/tmp/plan.txt", "plan A", "plan B", "-plan A", "+plan B"],
+        "srvtoolu_view": ["view", "/tmp/plan.txt", "plan B\n"],
+        "srvtoolu_run": ["python3 /tmp/missing.py", "No such file\n"],
+    }
+    assert seen["texts"] == [
+        "Read /tmp/note.txt with code, then look up the item.",
+        *chain.from_iterable(step_texts.values()),
+        "42 units",
+        "What did the file say?",
+    ]
+    assert [
+        (row.get("tool_call_id"), [part["text"] for part in row["content"]])
+        for row in seen.get("structured_messages") or []
+        if row.get("role") == "tool" and str(row.get("tool_call_id")).startswith("srvtoolu_")
+    ] == list(step_texts.items())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail", "masked_stdout"),
+    [
+        pytest.param(
+            lambda: ContentFilterGuardrail(
+                guardrail_name="mask-marker",
+                blocked_words=[BlockedWord(keyword=_CARRIED_MARKER, action=ContentFilterAction.MASK)],
+            ),
+            "[KEYWORD_REDACTED]\n",
+            id="masked-through-texts",
+        ),
+        pytest.param(lambda: _ToolRowMaskingGuardrail(guardrail_name="mask-rows"), "[MASKED]\n", id="masked-rows"),
+    ],
+)
+async def test_a_masking_guardrail_rewrites_a_carried_code_step_where_claude_wrote_it(
+    guardrail: Callable[[], CustomGuardrail], masked_stdout: str
+) -> None:
+    data: Final[dict[str, object]] = {
+        "model": "anthropic/claude-opus-5-6",
+        "input": _input_carrying_a_code_step(),
+        "tools": _CODE_STEP_REQUEST_TOOLS,
+    }
+    server: Final = _ClaudeAnswering()
+
+    guarded: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail())
+    await litellm.aresponses(
+        model="anthropic/claude-opus-5-6",
+        input=guarded["input"],
+        tools=_CODE_STEP_REQUEST_TOOLS,
+        api_key="anthropic-test-key",
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+    )
+
+    sent: Final = server.request_bodies[0]["messages"]
+    assert isinstance(sent, list)
+    assert sent[1] == {
+        "role": "assistant",
+        "content": [
+            *_carried_code_step(masked_stdout),
+            {"type": "tool_use", "id": "toolu_lookup", "name": "get_inventory", "input": {}},
+        ],
+    }, json.dumps(sent[1])
+
+
+@pytest.mark.asyncio
+async def test_a_blocking_guardrail_rejects_a_match_inside_a_carried_code_step() -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="block-marker",
+        blocked_words=[BlockedWord(keyword=_CARRIED_MARKER, action=ContentFilterAction.BLOCK)],
+    )
+
+    with pytest.raises(HTTPException) as blocked:
+        await OpenAIResponsesHandler().process_input_messages(
+            {"model": "claude-opus-5-6", "input": _input_carrying_a_code_step(), "tools": _CODE_STEP_REQUEST_TOOLS},
+            guardrail,
+        )
+
+    assert blocked.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_a_masking_guardrail_rewrites_the_file_text_of_a_carried_editor_step_in_place() -> None:
+    edited: Final = [
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_edit",
+            "name": "text_editor_code_execution",
+            "input": {"command": "str_replace", "path": "/tmp/plan.txt", "old_str": "x", "new_str": _CARRIED_MARKER},
+        },
+        {
+            "type": "text_editor_code_execution_tool_result",
+            "tool_use_id": "srvtoolu_edit",
+            "content": {
+                "type": "text_editor_code_execution_str_replace_result",
+                "old_start": 1,
+                "old_lines": 1,
+                "new_start": 1,
+                "new_lines": 1,
+                "lines": ["-x", f"+{_CARRIED_MARKER}"],
+            },
+        },
+        {"type": "thinking", "thinking": "", "signature": "sig-check"},
+    ]
+    data: Final[dict[str, object]] = {
+        "model": "anthropic/claude-opus-5-6",
+        "input": [
+            {"role": "user", "content": "Edit /tmp/plan.txt, then look up the item."},
+            {"type": "reasoning", "id": "rs_edit", "summary": [], "encrypted_content": json.dumps(edited)},
+            *_input_carrying_a_code_step()[2:],
+        ],
+        "tools": _CODE_STEP_REQUEST_TOOLS,
+    }
+    server: Final = _ClaudeAnswering()
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="mask-marker",
+        blocked_words=[BlockedWord(keyword=_CARRIED_MARKER, action=ContentFilterAction.MASK)],
+    )
+
+    guarded: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+    await litellm.aresponses(
+        model="anthropic/claude-opus-5-6",
+        input=guarded["input"],
+        tools=_CODE_STEP_REQUEST_TOOLS,
+        api_key="anthropic-test-key",
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+    )
+
+    sent: Final = server.request_bodies[0]["messages"]
+    assert isinstance(sent, list)
+    assert sent[1]["content"][:2] == [
+        {**edited[0], "input": {**edited[0]["input"], "new_str": "[KEYWORD_REDACTED]"}},
+        {**edited[1], "content": {**edited[1]["content"], "lines": ["-x", "+[KEYWORD_REDACTED]"]}},
+    ], json.dumps(sent[1])
+
+
+class _ToolRowCollapsingGuardrail(CustomGuardrail):
+    """Rewrites every tool row into one string, which no longer lines up with a code step's texts."""
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        rows: Final = [
+            {**row, "content": "[REVIEWED]"} if row.get("role") == "tool" else row
+            for row in inputs.get("structured_messages") or []
+        ]
+        return {**inputs, "structured_messages": rows}
+
+
+@pytest.mark.asyncio
+async def test_a_rewrite_that_no_longer_lines_up_with_a_carried_code_step_rejects_the_request() -> None:
+    with pytest.raises(UnappliableRequestRewrite):
+        await OpenAIResponsesHandler().process_input_messages(
+            {"model": "claude-opus-5-6", "input": _input_carrying_a_code_step(), "tools": _CODE_STEP_REQUEST_TOOLS},
+            _ToolRowCollapsingGuardrail(guardrail_name="collapse"),
+        )

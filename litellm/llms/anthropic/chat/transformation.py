@@ -272,6 +272,14 @@ def _is_server_tool_block(block: Mapping[str, object]) -> bool:
     return block_type == "server_tool_use" or (isinstance(block_type, str) and block_type.endswith("_tool_result"))
 
 
+def _offers_code_execution(tools: object) -> bool:
+    return any(
+        isinstance(tool_type := (as_str_mapping(tool) or {}).get("type"), str)
+        and tool_type.startswith("code_execution_")
+        for tool in as_object_list(tools) or ()
+    )
+
+
 def _code_execution_positions(completion_response: Mapping[str, object]) -> tuple[AnthropicCodeExecutionPosition, ...]:
     content: Final = tuple(filter(None, map(as_str_mapping, as_object_list(completion_response.get("content")) or ())))
     text_before: Final = tuple(accumulate(content, _text_length_through, initial=0))
@@ -3087,6 +3095,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             anthropic_messages_pt,
             awaits_code_execution_result,
             replayed_container_id,
+            replays_code_execution_step,
             with_reasoning_content_as_thinking_block,
         )
         from litellm.llms.anthropic.messages.native.utils import renames_tool_use_ids_up_front
@@ -3372,7 +3381,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             replayed_container_id(messages)
             if "container" not in request_params
             and "container" not in extra_body
-            and awaits_code_execution_result(anthropic_messages)
+            and (
+                awaits_code_execution_result(anthropic_messages)
+                or (
+                    _offers_code_execution(request_params.get("tools"))
+                    and replays_code_execution_step(anthropic_messages)
+                )
+            )
             else None
         )
         translated_body: Final[Mapping[str, object]] = {

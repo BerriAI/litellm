@@ -3648,6 +3648,7 @@ _CLAUDE_INVENTORY_LOOKUP: Final = {
     "input": {"sku": "SKU-3379"},
 }
 _CLAUDE_FOLLOW_UP_ANSWER: Final = ({"type": "text", "text": "42 in stock."},)
+_CLAUDE_CONTAINER: Final = {"id": "container_calc", "expires_at": "2026-12-24T00:00:00Z"}
 
 
 def _claude_stream(written: Sequence[Mapping[str, object]], stop_reason: str) -> bytes:
@@ -3686,7 +3687,7 @@ def _claude_stream(written: Sequence[Mapping[str, object]], stop_reason: str) ->
         *chain.from_iterable(block_events(index, block) for index, block in enumerate(written)),
         {
             "type": "message_delta",
-            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+            "delta": {"stop_reason": stop_reason, "stop_sequence": None, "container": _CLAUDE_CONTAINER},
             "usage": {"output_tokens": 30},
         },
         {"type": "message_stop"},
@@ -3721,6 +3722,7 @@ class _ScriptedClaudeConversation:
                 "role": "assistant",
                 "model": "claude-opus-5-6",
                 "content": list(written),
+                "container": _CLAUDE_CONTAINER,
                 "stop_reason": stop_reason,
                 "stop_sequence": None,
                 "usage": {"input_tokens": 40, "output_tokens": 30},
@@ -3913,3 +3915,52 @@ async def test_a_previous_response_id_turn_resends_code_steps_a_stored_input_car
     continued: Final = server.request_bodies[2]["messages"]
     assert isinstance(continued, list)
     assert continued[1] == {"role": "assistant", "content": list(written)}, json.dumps(continued[1])
+
+
+_SCRIPT_WRITTEN_THEN_RUN: Final = (
+    {
+        "type": "server_tool_use",
+        "id": "srvtoolu_write",
+        "name": "text_editor_code_execution",
+        "input": {"command": "create", "path": "/tmp/calc.py", "file_text": "print(37 * 91 + 12)\n"},
+    },
+    {
+        "type": "text_editor_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_write",
+        "content": {"type": "text_editor_code_execution_create_result", "is_file_update": False},
+    },
+    _claude_bash("run", "python3 /tmp/calc.py"),
+    _claude_bash_result("run", "3379\n"),
+    _claude_thinking("sig-check"),
+    _CLAUDE_INVENTORY_LOOKUP,
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+async def test_a_previous_response_id_turn_runs_in_the_container_that_wrote_its_files(
+    stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged_turns: Final = _LoggedTurns()
+    monkeypatch.setattr(litellm, "callbacks", [logged_turns])
+    server: Final = _ScriptedClaudeConversation(_SCRIPT_WRITTEN_THEN_RUN)
+    transport: Final = _scripted_transport(server, stream)
+    first: Final = await _completed(
+        await litellm.aresponses(input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport)
+    )
+    stored: Final = _StoredSpendLogs(
+        (
+            _turn_stored_like_the_proxy(
+                await logged_turns.turn(0), {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)}
+            ),
+        )
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        await _completed(
+            await litellm.aresponses(
+                input=[_INVENTORY_COUNT], previous_response_id=first.id, **_CODE_EXECUTION_REQUEST, **transport
+            )
+        )
+
+    assert server.request_bodies[1].get("container") == "container_calc"

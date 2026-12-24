@@ -1076,6 +1076,13 @@ class _TextOffset(TypedDict, total=False):
     text_offset: ReadOnly[int]
 
 
+@dataclass(frozen=True, slots=True)
+class _WrittenAt:
+    text_offset: int
+    thinking_offset: int
+    block_offset: int
+
+
 class ModelResponseIterator:
     def __init__(
         self,
@@ -1153,7 +1160,7 @@ class ModelResponseIterator:
         self._current_server_tool_name: str = ""
         self._server_tool_calls: tuple[ChatCompletionToolCallChunk, ...] = ()
         self._container_id: object = None
-        self._server_tool_use_starts: Mapping[str, AnthropicCodeExecutionPosition] = MappingProxyType({})
+        self._server_tool_use_starts: Mapping[str, _WrittenAt] = MappingProxyType({})
         self._code_execution_positions: tuple[AnthropicCodeExecutionPosition, ...] = ()
         self._server_tool_blocks_started: int = 0
 
@@ -1383,32 +1390,32 @@ class ModelResponseIterator:
             tool_name=tool_name,
         )
 
-    def _written_so_far(self, step_id: str) -> AnthropicCodeExecutionPosition:
-        position: Final = AnthropicCodeExecutionPosition(
-            id=step_id,
+    def _written_so_far(self) -> _WrittenAt:
+        written_at: Final = _WrittenAt(
             text_offset=self._streamed_text_length + len(self._held_prose),
             thinking_offset=self.thinking_block_index + 1,
             block_offset=self._server_tool_blocks_started,
         )
         self._server_tool_blocks_started += 1
-        return position
+        return written_at
 
     def _code_execution_positions_after(
-        self, result: Mapping[str, object], result_written_at: AnthropicCodeExecutionPosition
+        self, result: Mapping[str, object], result_written_at: _WrittenAt
     ) -> Mapping[str, object]:
-        started: Final = self._server_tool_use_starts.get(str(result.get("tool_use_id")))
+        step_id: Final = str(result.get("tool_use_id"))
+        started: Final = self._server_tool_use_starts.get(step_id)
         if result.get("type") not in ANTHROPIC_CODE_EXECUTION_RESULT_TYPES or started is None:
             return {}
         self._code_execution_positions = (
             *self._code_execution_positions,
             AnthropicCodeExecutionPosition(
-                id=started["id"],
-                text_offset=started["text_offset"],
-                thinking_offset=started["thinking_offset"],
-                block_offset=started.get("block_offset", 0),
-                result_text_offset=result_written_at["text_offset"],
-                result_thinking_offset=result_written_at["thinking_offset"],
-                result_block_offset=result_written_at.get("block_offset", 0),
+                id=step_id,
+                text_offset=started.text_offset,
+                thinking_offset=started.thinking_offset,
+                block_offset=started.block_offset,
+                result_text_offset=result_written_at.text_offset,
+                result_thinking_offset=result_written_at.thinking_offset,
+                result_block_offset=result_written_at.block_offset,
             ),
         )
         return {CODE_EXECUTION_POSITIONS_FIELD: list(self._code_execution_positions)}
@@ -1523,7 +1530,7 @@ class ModelResponseIterator:
                         self._server_tool_use_starts = MappingProxyType(
                             {
                                 **self._server_tool_use_starts,
-                                self._current_server_tool_id: self._written_so_far(self._current_server_tool_id),
+                                self._current_server_tool_id: self._written_so_far(),
                             }
                         )
                         tool_input: Final = content_block_start["content_block"].get("input", {})
@@ -1564,9 +1571,7 @@ class ModelResponseIterator:
                 elif content_block_start["content_block"]["type"].endswith("_tool_result"):
                     # Handle all tool result types (web_search, bash_code_execution, text_editor, etc.)
                     content_type: Final = content_block_start["content_block"]["type"]
-                    result_written_at: Final = self._written_so_far(
-                        str(content_block_start["content_block"].get("tool_use_id"))
-                    )
+                    result_written_at: Final = self._written_so_far()
 
                     # Special handling for web_search_tool_result for backwards compatibility
                     if content_type == "web_search_tool_result":

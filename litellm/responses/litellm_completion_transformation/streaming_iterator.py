@@ -34,10 +34,10 @@ from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, close_asy
 from litellm.main import stream_chunk_builder
 from litellm.responses.litellm_completion_transformation.code_execution_steps import (
     CodeExecutionBlock,
+    at_text_offset,
     blocks_in_written_order,
     code_execution_blocks,
     code_execution_positions,
-    complete_position,
 )
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_output_item
 from litellm.responses.litellm_completion_transformation.compaction_trigger import CompactionSummaryStream
@@ -1409,8 +1409,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if not positions or fields is None:
             return {}
         streamed: Final = [
-            complete_position(position, order, self._streamed_code_step_cuts[position["id"]])
-            for order, position in enumerate(positions)
+            at_text_offset(position, self._streamed_code_step_cuts[position["id"]])
+            for position in positions
             if position["id"] in self._streamed_code_step_cuts
         ]
         return {"provider_specific_fields": {**fields, CODE_EXECUTION_POSITIONS_FIELD: streamed}}

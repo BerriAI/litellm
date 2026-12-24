@@ -1222,6 +1222,63 @@ async def test_a_claude_turn_with_code_execution_goes_back_to_anthropic_in_the_o
     assert follow_up[1] == {"role": "assistant", "content": list(written)}, json.dumps(follow_up[1])
 
 
+_SCRIPT_WRITTEN_THEN_RUN: Final = (
+    _editor_create("write"),
+    _editor_created("write"),
+    _bash("run", "python3 /tmp/calc.py"),
+    _bash_result("run", "3379\n"),
+    _thinking("sig-check"),
+    _INVENTORY_LOOKUP,
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_fields", "sent_container"),
+    [
+        pytest.param(MappingProxyType({}), "container_calc", id="the-container-the-turn-ran-in"),
+        pytest.param(MappingProxyType({"container": "container_own"}), "container_own", id="the-request-container"),
+    ],
+)
+async def test_a_follow_up_to_a_claude_code_turn_runs_in_the_container_that_wrote_its_files(
+    request_fields: Mapping[str, object], sent_container: str
+) -> None:
+    server: Final = _ScriptedClaudeTurn(_SCRIPT_WRITTEN_THEN_RUN)
+
+    await _claude_turn_then_follow_up(server, request_fields=request_fields)
+
+    assert server.request_bodies[1].get("container") == sent_container
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_whose_code_calls_name_no_container_sends_none() -> None:
+    server: Final = _ScriptedClaudeTurn(_SCRIPT_WRITTEN_THEN_RUN)
+    request: Final = {
+        "model": "anthropic/claude-opus-5-6",
+        "api_key": "anthropic-test-key",
+        "tools": _CODE_EXECUTION_TOOLS,
+        "reasoning": _HIGH_EFFORT,
+        "include": ["reasoning.encrypted_content"],
+        "store": False,
+        "client": AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+    }
+    first: Final = await litellm.aresponses(input=[_CALCULATION], **request)
+
+    await litellm.aresponses(
+        input=[
+            _CALCULATION,
+            *(
+                {key: value for key, value in item.model_dump(exclude_none=True).items() if key != "container_id"}
+                for item in first.output
+            ),
+            {"type": "function_call_output", "call_id": "toolu_inventory", "output": "42 units"},
+        ],
+        **request,
+    )
+
+    assert "container" not in server.request_bodies[1]
+
+
 _CODE_RUN_BETWEEN_TEXTS_BEFORE_THINKING: Final = (
     _text("Creating the script. "),
     _editor_create("write"),
@@ -1452,45 +1509,6 @@ async def test_a_code_only_reasoning_item_carries_the_empty_summary_a_streamed_o
     assert output[1].model_dump()["summary"] == []
 
 
-def test_a_code_execution_place_an_older_proxy_recorded_still_puts_the_step_back() -> None:
-    turn: Final = litellm.ModelResponse(
-        choices=[
-            {
-                "finish_reason": "tool_calls",
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": None,
-                    "thinking_blocks": [_thinking("sig-plan"), _thinking("sig-check")],
-                    "tool_calls": [
-                        {
-                            "id": "toolu_inventory",
-                            "type": "function",
-                            "function": {"name": "get_inventory", "arguments": '{"sku": "SKU-3379"}'},
-                        }
-                    ],
-                    "provider_specific_fields": {
-                        "server_tool_calls": [_bash_call("calc", '{"command": "echo 3379"}')],
-                        "tool_results": [_bash_result("calc", "3379\n")],
-                        "code_execution_positions": [{"id": "srvtoolu_calc", "text_offset": 0, "thinking_offset": 1}],
-                    },
-                },
-            }
-        ]
-    )
-
-    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
-        request_input=[_CALCULATION], responses_api_request={}, chat_completion_response=turn
-    ).output
-
-    assert json.loads(getattr(output[0], "encrypted_content", "")) == [
-        _thinking("sig-plan"),
-        _bash("calc", "echo 3379"),
-        _bash_result("calc", "3379\n"),
-        _thinking("sig-check"),
-    ]
-
-
 class _ScriptedClaudeChat:
     def __init__(self, turns: Sequence[Sequence[Mapping[str, object]]]) -> None:
         self._turns: Final = turns
@@ -1643,7 +1661,15 @@ def _responses_output_of_two_code_steps(
                         "server_tool_calls": [_bash_call("calc", '{"command": "echo 3379"}'), dict(second_call)],
                         "tool_results": [_bash_result("calc", "3379\n"), _bash_result("verify", "3367\n")],
                         "code_execution_positions": [
-                            {"id": "srvtoolu_calc", "text_offset": 0, "thinking_offset": 1},
+                            {
+                                "id": "srvtoolu_calc",
+                                "text_offset": 0,
+                                "thinking_offset": 1,
+                                "block_offset": 0,
+                                "result_text_offset": 0,
+                                "result_thinking_offset": 1,
+                                "result_block_offset": 1,
+                            },
                             dict(second_position),
                         ],
                     },
@@ -1656,7 +1682,15 @@ def _responses_output_of_two_code_steps(
     ).output
 
 
-_VERIFY_POSITION: Final = {"id": "srvtoolu_verify", "text_offset": 0, "thinking_offset": 1}
+_VERIFY_POSITION: Final = {
+    "id": "srvtoolu_verify",
+    "text_offset": 0,
+    "thinking_offset": 1,
+    "block_offset": 2,
+    "result_text_offset": 0,
+    "result_thinking_offset": 1,
+    "result_block_offset": 3,
+}
 
 
 @pytest.mark.parametrize(
@@ -1664,7 +1698,7 @@ _VERIFY_POSITION: Final = {"id": "srvtoolu_verify", "text_offset": 0, "thinking_
     [
         pytest.param(
             _bash_call("verify", '{"command": "echo $((3379 - 12))"}'),
-            {"id": "srvtoolu_verify", "text_offset": "zero", "thinking_offset": 1},
+            {**_VERIFY_POSITION, "text_offset": "zero"},
             id="position-without-a-whole-number-offset",
         ),
         pytest.param(_bash_call("verify", "echo $((3379 - 12))"), _VERIFY_POSITION, id="arguments-that-are-not-json"),

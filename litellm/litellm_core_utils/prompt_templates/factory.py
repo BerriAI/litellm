@@ -2747,13 +2747,23 @@ def awaits_code_execution_result(messages: Iterable[AllAnthropicPassThroughMessa
     return bool(caller_ids - _server_tool_result_ids(blocks))
 
 
-def replayed_container_id(messages: Sequence[object]) -> str | None:
-    last_assistant_message: Final = next(
-        (message for message in reversed(messages) if message_field(message, "role") == "assistant"), None
+def replays_code_execution_step(messages: Iterable[AllAnthropicPassThroughMessageValues]) -> bool:
+    return any(
+        message_field(block, "type") in ANTHROPIC_CODE_EXECUTION_RESULT_TYPES for block in _assistant_blocks(messages)
     )
-    container: Final = message_field(message_field(last_assistant_message, "provider_specific_fields"), "container")
+
+
+def _carried_container_id(message: object) -> str | None:
+    container: Final = message_field(message_field(message, "provider_specific_fields"), "container")
     container_id: Final = message_field(container, "id")
     return container_id if isinstance(container_id, str) else None
+
+
+def replayed_container_id(messages: Sequence[object]) -> str | None:
+    assistant_messages: Final = (
+        message for message in reversed(messages) if message_field(message, "role") == "assistant"
+    )
+    return next(filter(None, map(_carried_container_id, assistant_messages)), None)
 
 
 def _has_unknown_caller(block: object, server_tool_use_ids: frozenset[object]) -> bool:

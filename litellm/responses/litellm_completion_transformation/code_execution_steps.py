@@ -71,25 +71,15 @@ def code_execution_positions(provider_specific_fields: object) -> tuple[Anthropi
     return tuple(filter(None, map(_position, as_object_list(fields.get(CODE_EXECUTION_POSITIONS_FIELD)) or ())))
 
 
-def complete_position(
-    position: AnthropicCodeExecutionPosition, order: int, text_offset: int | None = None
-) -> AnthropicCodeExecutionPosition:
-    """
-    An older entry records only where the ``server_tool_use`` sat, and its
-    result followed it right away. ``text_offset`` moves the step and its
-    result to that place.
-    """
-    block_offset: Final = position.get("block_offset", 2 * order)
+def at_text_offset(position: AnthropicCodeExecutionPosition, text_offset: int) -> AnthropicCodeExecutionPosition:
     return AnthropicCodeExecutionPosition(
         id=position["id"],
-        text_offset=position["text_offset"] if text_offset is None else text_offset,
+        text_offset=text_offset,
         thinking_offset=position["thinking_offset"],
-        block_offset=block_offset,
-        result_text_offset=position.get("result_text_offset", position["text_offset"])
-        if text_offset is None
-        else text_offset,
-        result_thinking_offset=position.get("result_thinking_offset", position["thinking_offset"]),
-        result_block_offset=position.get("result_block_offset", block_offset + 1),
+        block_offset=position["block_offset"],
+        result_text_offset=text_offset,
+        result_thinking_offset=position["result_thinking_offset"],
+        result_block_offset=position["result_block_offset"],
     )
 
 
@@ -101,24 +91,21 @@ def _step_blocks(
             step_id=position["id"],
             text_offset=position["text_offset"],
             thinking_offset=position["thinking_offset"],
-            block_offset=position.get("block_offset", 0),
+            block_offset=position["block_offset"],
             block=use,
         ),
         CodeExecutionBlock(
             step_id=position["id"],
-            text_offset=position.get("result_text_offset", position["text_offset"]),
-            thinking_offset=position.get("result_thinking_offset", position["thinking_offset"]),
-            block_offset=position.get("result_block_offset", 0),
+            text_offset=position["result_text_offset"],
+            thinking_offset=position["result_thinking_offset"],
+            block_offset=position["result_block_offset"],
             block=result,
         ),
     )
 
 
 def code_execution_blocks(provider_specific_fields: object) -> tuple[CodeExecutionBlock, ...]:
-    positions: Final = tuple(
-        complete_position(position, order)
-        for order, position in enumerate(code_execution_positions(provider_specific_fields))
-    )
+    positions: Final = code_execution_positions(provider_specific_fields)
     if not positions:
         return ()
     fields: Final = as_str_mapping(provider_specific_fields) or {}

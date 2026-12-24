@@ -1,11 +1,15 @@
 import json
 import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from functools import reduce
+from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.responses.litellm_completion_transformation.code_execution_steps import is_code_execution_result
 from litellm.responses.utils import ResponsesAPIRequestUtils
 
@@ -14,6 +18,7 @@ WRAPPED_ENCRYPTED_CONTENT_PREFIX: Final = "litellm_enc:"
 _JSON_LIST: Final = TypeAdapter(list[object])
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _HOSTED_TOOL_RESULT_TYPES: Final = frozenset(("web_search_tool_result", "web_fetch_tool_result"))
+_CODE_RESULT_TEXT_FIELDS: Final = ("stdout", "stderr", "content")
 
 
 def mint_reasoning_item_id() -> str:
@@ -98,21 +103,125 @@ def _is_finished_code_step(block: Mapping[str, object], finished_ids: frozenset[
     return is_code_execution_result(block) and block.get("tool_use_id") in finished_ids
 
 
+def _finished_code_step_ids(blocks: Sequence[Mapping[str, object]]) -> frozenset[object]:
+    result_ids: Final = frozenset(block.get("tool_use_id") for block in blocks if is_code_execution_result(block))
+    return frozenset(
+        block.get("id") for block in blocks if _is_server_tool_use(block) and block.get("id") in result_ids
+    )
+
+
 def decode_code_execution_segment(encrypted_content: object) -> tuple[Mapping[str, object], ...] | None:
     """
     The thinking blocks and code execution steps of ``encrypted_content`` in the
     order Claude wrote them, or ``None`` when it holds no finished code step.
     """
     blocks: Final = tuple(filter(None, map(_json_object, _json_members(encrypted_content))))
-    result_ids: Final = frozenset(block.get("tool_use_id") for block in blocks if is_code_execution_result(block))
-    finished_ids: Final = frozenset(
-        block.get("id") for block in blocks if _is_server_tool_use(block) and block.get("id") in result_ids
-    )
+    finished_ids: Final = _finished_code_step_ids(blocks)
     if not finished_ids:
         return None
     return tuple(
         block for block in blocks if is_verifiable_thinking_block(block) or _is_finished_code_step(block, finished_ids)
     )
+
+
+@dataclass(frozen=True, slots=True)
+class CodeStepText:
+    step_id: str
+    block_index: int
+    path: tuple[str | int, ...]
+    text: str
+
+
+def _unwrapped_blob(encrypted_content: object) -> object:
+    if not isinstance(encrypted_content, str):
+        return encrypted_content
+    return ResponsesAPIRequestUtils.unwrap_encrypted_content_with_model_id(encrypted_content)[1]
+
+
+def _tool_input_texts(step_id: str, block_index: int, block: Mapping[str, object]) -> tuple[CodeStepText, ...]:
+    tool_input: Final = _json_object(block.get("input")) or {}
+    return tuple(
+        CodeStepText(step_id, block_index, ("input", key), value)
+        for key, value in tool_input.items()
+        if isinstance(value, str) and value
+    )
+
+
+def _result_texts(step_id: str, block_index: int, block: Mapping[str, object]) -> tuple[CodeStepText, ...]:
+    content: Final = _json_object(block.get("content")) or {}
+    lines: Final = as_object_list(content.get("lines")) or ()
+    return (
+        *(
+            CodeStepText(step_id, block_index, ("content", field), value)
+            for field in _CODE_RESULT_TEXT_FIELDS
+            if isinstance(value := content.get(field), str) and value
+        ),
+        *(
+            CodeStepText(step_id, block_index, ("content", "lines", line_index), line)
+            for line_index, line in enumerate(lines)
+            if isinstance(line, str) and line
+        ),
+    )
+
+
+def _code_step_block_texts(block_index: int, block: Mapping[str, object]) -> tuple[CodeStepText, ...]:
+    if _is_server_tool_use(block):
+        return _tool_input_texts(str(block.get("id")), block_index, block)
+    return _result_texts(str(block.get("tool_use_id")), block_index, block)
+
+
+def code_step_texts(encrypted_content: object) -> tuple[CodeStepText, ...]:
+    """
+    The texts of each finished code execution step ``encrypted_content`` carries
+    to Claude, in the order Claude wrote them: every string the call passed in,
+    then the result's output and the text it read or wrote.
+    """
+    blocks: Final = tuple(map(_json_object, _json_members(_unwrapped_blob(encrypted_content))))
+    finished_ids: Final = _finished_code_step_ids(tuple(filter(None, blocks)))
+    return tuple(
+        chain.from_iterable(
+            _code_step_block_texts(index, block)
+            for index, block in enumerate(blocks)
+            if block is not None and _is_finished_code_step(block, finished_ids)
+        )
+    )
+
+
+def _with_list_value_at(items: Sequence[object], position: int, rest: Sequence[str | int], text: str) -> object:
+    return [_with_value_at(item, rest, text) if index == position else item for index, item in enumerate(items)]
+
+
+def _with_value_at(value: object, path: Sequence[str | int], text: str) -> object:
+    if not path:
+        return text
+    head: Final = path[0]
+    if isinstance(head, int):
+        return _with_list_value_at(as_object_list(value) or (), head, path[1:], text)
+    fields: Final = _json_object(value) or {}
+    return {**fields, head: _with_value_at(fields.get(head), path[1:], text)}
+
+
+def _member_with_texts(member: object, rewrites: Sequence[CodeStepText]) -> object:
+    return reduce(lambda value, rewrite: _with_value_at(value, rewrite.path, rewrite.text), rewrites, member)
+
+
+def with_code_step_texts(encrypted_content: str, rewrites: Sequence[CodeStepText]) -> str:
+    """``encrypted_content`` with each rewritten code step text put back where it was read."""
+    original: Final = _unwrapped_blob(encrypted_content)
+    current: Final = MappingProxyType({(text.block_index, text.path): text.text for text in code_step_texts(original)})
+    changed: Final = tuple(
+        rewrite
+        for rewrite in rewrites
+        if current.get((rewrite.block_index, rewrite.path), rewrite.text) != rewrite.text
+    )
+    if not changed or not isinstance(original, str):
+        return encrypted_content
+    members: Final = _json_members(original)
+    rewritten: Final = [
+        _member_with_texts(member, tuple(rewrite for rewrite in changed if rewrite.block_index == index))
+        for index, member in enumerate(members)
+    ]
+    return encrypted_content.removesuffix(original) + json.dumps(rewritten, separators=(",", ":"))
 
 
 def _minted_blob(encrypted_content: object) -> str | None:

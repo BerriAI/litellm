@@ -5078,6 +5078,38 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
                 id="reasoning",
             ),
             pytest.param(
+                (
+                    {
+                        "type": "reasoning",
+                        "id": "rs_code",
+                        "summary": [],
+                        "encrypted_content": json.dumps(
+                            [
+                                {
+                                    "type": "server_tool_use",
+                                    "id": "srvtoolu_note",
+                                    "name": "bash_code_execution",
+                                    "input": {"command": "cat /tmp/note.txt"},
+                                },
+                                {
+                                    "type": "bash_code_execution_tool_result",
+                                    "tool_use_id": "srvtoolu_note",
+                                    "content": {
+                                        "type": "bash_code_execution_result",
+                                        "stdout": "note text\n",
+                                        "stderr": "",
+                                        "return_code": 0,
+                                        "content": [],
+                                    },
+                                },
+                            ]
+                        ),
+                    },
+                ),
+                None,
+                id="reasoning_carrying_a_code_step",
+            ),
+            pytest.param(
                 ({"type": "mcp_call", "id": "mcp_1", "name": "lookup", "arguments": "{}", "output": "tool result"},),
                 None,
                 id="mcp_call",
