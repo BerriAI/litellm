@@ -2747,11 +2747,9 @@ class TestToolPermissionGuardrailAnthropicMessages:
         )
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "tool_type", ["web_search_20260209", "web_fetch_20260209", "tool_search_tool_regex_20251119", "advisor_20260301"]
-    )
+    @pytest.mark.parametrize("tool_type", ["web_search_20260209", "web_fetch_20260209"])
     @pytest.mark.parametrize("call_type", ["acompletion", "anthropic_messages"])
-    async def test_pre_call_rewrite_lets_claude_call_a_tool_anthropic_runs_directly_when_only_code_may_call_it(
+    async def test_pre_call_rewrite_lets_claude_call_a_web_tool_directly_when_only_code_may_call_it(
         self, tool_type: str, call_type: CallTypesLiteral
     ) -> None:
         guardrail = self._pre_call([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], "rewrite")
@@ -2765,6 +2763,30 @@ class TestToolPermissionGuardrailAnthropicMessages:
     def _web_tool_request(self, tool_type: str) -> tuple[dict[str, object], dict[str, object]]:
         web_tool = {"type": tool_type, "name": tool_type.rsplit("_", 1)[0]}
         return web_tool, {"model": "claude-opus-5-6", "messages": [{"role": "user", "content": "Find it."}], "tools": [web_tool]}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("on_disallowed_action", ["block", "rewrite"])
+    @pytest.mark.parametrize(
+        "tool",
+        [
+            {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"},
+            {"type": "computer_20250124", "name": "computer", "display_width_px": 1024, "display_height_px": 768},
+            {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-5-6"},
+        ],
+        ids=["tool_search", "computer", "advisor"],
+    )
+    async def test_pre_call_leaves_a_tool_code_cannot_call_alone_whatever_its_callers(
+        self, on_disallowed_action: Literal["block", "rewrite"], tool: dict[str, object]
+    ) -> None:
+        guardrail = self._pre_call(
+            [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], on_disallowed_action
+        )
+        listed = {**tool, "allowed_callers": ["code_execution_20260120"]}
+        data = {"model": "claude-opus-5-6", "messages": [{"role": "user", "content": "Go."}], "tools": [listed]}
+
+        result = await self._run_pre_call(guardrail, copy.deepcopy(data), "acompletion")
+
+        assert result["tools"] == data["tools"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("tool_type", ["web_search_20260209", "web_search_20260318", "web_fetch_20260209"])

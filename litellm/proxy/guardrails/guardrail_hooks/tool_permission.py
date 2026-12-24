@@ -54,12 +54,7 @@ from litellm.proxy.guardrails.anthropic_sse import (
 )
 from litellm.responses.additional_tools import ADDITIONAL_TOOLS_INPUT_ITEM_TYPE
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
-from litellm.types.llms.anthropic import (
-    ANTHROPIC_ADVISOR_TOOL_TYPE,
-    ANTHROPIC_HOSTED_TOOLS,
-    ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX,
-    ANTHROPIC_TOOL_SEARCH_TOOL_NAMES,
-)
+from litellm.types.llms.anthropic import ANTHROPIC_HOSTED_TOOLS, ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.llms.vertex_ai import VertexToolName
 from litellm.types.proxy.guardrails.guardrail_hooks.tool_permission import (
     PermissionError,
@@ -96,9 +91,7 @@ _PYTHON_ONLY_CODE_EXECUTION_TYPE: Final = "code_execution_20250522"
 _ALLOWED_CALLERS_KEY: Final = "allowed_callers"
 _DIRECT_CALLER: Final = "direct"
 _WEB_TOOL_STEMS: Final = frozenset({ANTHROPIC_HOSTED_TOOLS.WEB_SEARCH.value, ANTHROPIC_HOSTED_TOOLS.WEB_FETCH.value})
-_ANTHROPIC_RUN_TOOL_STEMS: Final = frozenset(
-    {*_WEB_TOOL_STEMS, *ANTHROPIC_TOOL_SEARCH_TOOL_NAMES, _TYPE_VERSION_SUFFIX.sub("", ANTHROPIC_ADVISOR_TOOL_TYPE)}
-)
+_CODE_CALLABLE_CLIENT_TYPES: Final = frozenset({"function", "custom"})
 _CODE_CALLED_WEB_TOOLS_SINCE: Final = "20260209"
 _WEB_TOOL_DEFAULT_CALLER: Final = "code_execution_20260120"
 _GEMINI_TYPED_HOSTED_TOOLS: Final = ("computer_use", "web_search", "web_search_preview")
@@ -293,7 +286,7 @@ def _effective_callers(fields: Mapping[str, object]) -> Sequence[object]:
 
 def _code_execution_callers(tool: object) -> tuple[str, ...]:
     fields: Final = _object_mapping(tool)
-    callers: Final = _effective_callers(fields) if fields is not None else ()
+    callers: Final = _effective_callers(fields) if fields is not None and _callable_from_code(fields) else ()
     return tuple(caller for caller in callers if isinstance(caller, str) and _is_code_execution_type(caller))
 
 
@@ -312,18 +305,19 @@ def _type_stem(fields: Mapping[str, object]) -> str | None:
     return _TYPE_VERSION_SUFFIX.sub("", tool_type) if tool_type is not None else None
 
 
-def _runs_on_anthropic(fields: Mapping[str, object]) -> bool:
-    return _type_stem(fields) in _ANTHROPIC_RUN_TOOL_STEMS
+def _is_web_tool(fields: Mapping[str, object]) -> bool:
+    return _type_stem(fields) in _WEB_TOOL_STEMS
+
+
+def _callable_from_code(fields: Mapping[str, object]) -> bool:
+    tool_type: Final = _non_empty_string(fields.get("type"))
+    return tool_type is None or tool_type in _CODE_CALLABLE_CLIENT_TYPES or _is_web_tool(fields)
 
 
 def _defaults_to_code_execution(fields: Mapping[str, object]) -> bool:
     tool_type: Final = _non_empty_string(fields.get("type"))
     version: Final = _TYPE_VERSION_SUFFIX.search(tool_type) if tool_type is not None else None
-    return (
-        version is not None
-        and _type_stem(fields) in _WEB_TOOL_STEMS
-        and version.group()[1:] >= _CODE_CALLED_WEB_TOOLS_SINCE
-    )
+    return version is not None and _is_web_tool(fields) and version.group()[1:] >= _CODE_CALLED_WEB_TOOLS_SINCE
 
 
 def _implied_code_execution_tools(sent_tools: Sequence[object]) -> tuple[Mapping[str, object], ...]:
@@ -358,12 +352,14 @@ def _without_denied_callers(tool: object, denied_callers: frozenset[str]) -> tup
     members: Final = _listed_members(tool)
     if members is not None:
         return _namespace_without_callers(fields, members, denied_callers)
+    if not _callable_from_code(fields):
+        return (tool,)
     holder: Final = _callers_holder(fields) or fields
     callers: Final = _effective_callers(fields)
     kept: Final = [caller for caller in callers if caller not in denied_callers]
     if len(kept) == len(callers):
         return (tool,)
-    if not kept and not _runs_on_anthropic(fields):
+    if not kept and not _is_web_tool(fields):
         return ()
     stripped: Final = {**holder, _ALLOWED_CALLERS_KEY: kept or [_DIRECT_CALLER]}
     return (stripped if holder is fields else {**fields, "function": stripped},)
