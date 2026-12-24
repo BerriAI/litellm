@@ -3142,6 +3142,28 @@ class TestCiscoAIDefenseRedactAction:
         return _mock_inspect_response(body, url=url)
 
     @pytest.mark.asyncio
+    async def test_during_call_redaction_blocks_instead_of_rewriting_sent_request(self):
+        g = _make_guardrail(name="cisco-chat", event_hook="during_call")
+        original_content = "my email is alice@example.com"
+        data = {"messages": [{"role": "user", "content": original_content}]}
+
+        with _patch_inspection_post(
+            g,
+            AsyncMock(
+                return_value=self._redact_response(sanitized_text="my email is [EMAIL]")
+            ),
+        ):
+            with pytest.raises(HTTPException) as exc:
+                await g.async_moderation_hook(
+                    data=data,
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    call_type="completion",
+                )
+
+        assert exc.value.status_code == 400
+        assert data["messages"][0]["content"] == original_content
+
+    @pytest.mark.asyncio
     async def test_chat_request_redact_rewrites_messages_with_aligned_roles(self):
         g = _make_guardrail(name="cisco-chat")
         data = {

@@ -105,6 +105,7 @@ class _ScanContext:
     direction: str
     call_type: str | None = None
     message_order: tuple[int, ...] = ()
+    event_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -407,6 +408,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 request_data=data,
                 user_api_key_dict=user_api_key_dict,
                 call_type=call_type,
+                event_type="during_call",
             )
 
         add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
@@ -807,6 +809,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         direction: str = "input",
         response_obj: object = None,
         call_type: str | None = None,
+        event_type: str | None = None,
     ) -> object:
         url: Final = f"{self.api_base}{self.inspect_path}"
         message_order: Final = (
@@ -839,6 +842,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 direction=direction,
                 call_type=call_type,
                 message_order=message_order,
+                event_type=event_type,
             ),
             start_time=start_time,
             response_obj=response_obj,
@@ -1104,8 +1108,13 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 GuardrailEventHooks.post_call if context.direction == "output" else GuardrailEventHooks.pre_call
             )
 
-        redacted: Final = action == _ACTION_REDACT and self._apply_redaction(
-            request_data, response_obj, context, verdict
+        # A during-call scan happens after the model has already consumed the
+        # original request. Rewriting request_data here cannot undo that
+        # exposure, so a Redact verdict must block instead of returning 200.
+        redacted: Final = (
+            action == _ACTION_REDACT
+            and context.event_type != "during_call"
+            and self._apply_redaction(request_data, response_obj, context, verdict)
         )
         applied_action: Final = self._applied_action(action, redacted)
 
