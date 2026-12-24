@@ -22769,6 +22769,16 @@
         "memberRole": "Member Role",
         "submit": "Add to Team",
         "submitting": "Adding..."
+      },
+      "roles": {
+        "title": "Roles",
+        "none": "No roles assigned",
+        "add": "Add Role",
+        "remove": "Remove {{name}}",
+        "unknown": "Not available",
+        "licenseNeeded": "Adding a role needs an enterprise license.",
+        "unsupportedId": "Roles cannot be managed for this user ID.",
+        "name": "Role Name"
       }
     },
     "editView": {
@@ -22813,6 +22823,10 @@
         "cancel": "Cancel",
         "save": "Save Changes"
       }
+    },
+    "roles": {
+      "gone": "This role no longer exists.",
+      "loading": "Loading roles"
     }
   },
   "deploymentPricing": {
