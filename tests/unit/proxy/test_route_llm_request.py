@@ -1364,6 +1364,14 @@ _CUSTOM_API_DEPLOYMENT: Final = {
             "params",
             id="fallback-target-naming-a-custom-api-group",
         ),
+        pytest.param(
+            {
+                "model_list": [_user_config_deployment(), {**_user_config_deployment(), "model_name": "messages"}],
+                "fallbacks": [{"messages": [{"model": "gpt-3.5-turbo", "extra_body": _PINEAPPLE_BODY}]}],
+            },
+            "messages",
+            id="fallback-target-under-a-group-named-like-a-request-field",
+        ),
     ],
 )
 @pytest.mark.asyncio

@@ -281,7 +281,8 @@ def _config_children(node: _ConfigNode) -> tuple[_ConfigNode, ...]:
     path, value = node
     mapping: Final = as_str_mapping(value)
     if mapping is not None:
-        return tuple(((*path, key), child) for key, child in mapping.items() if key not in _REQUEST_PAYLOAD_KEYS)
+        skipped: Final[frozenset[str]] = _REQUEST_PAYLOAD_KEYS if _holds_call_settings(path, mapping) else frozenset()
+        return tuple(((*path, key), child) for key, child in mapping.items() if key not in skipped)
     return tuple(((*path, index), child) for index, child in enumerate(as_object_list(value) or ()))
 
 
