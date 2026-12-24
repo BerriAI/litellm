@@ -21,8 +21,8 @@ from litellm.proxy.management.roles.authorize import held
 from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management_endpoints import mcp_management_endpoints as endpoints
 from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
-from litellm.types.mcp import MCPTransport
 from litellm.proxy.mcp_server.memory_tools import MEMORY_ID, BuiltinMemoryServer
+from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 SECRET: Final = "zq-stored-secret"

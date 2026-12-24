@@ -43,6 +43,7 @@ from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.database_relay import NthStatementDropRelay, plaintext_database_url
 from tests.integration._support.prisma_clients import connected_proxy_prisma
 from tests.unit.proxy.agent_endpoints.agent_examples import SECRET, agents
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 _STALE: Final = "This agent changed. Reload it and review the changes."
 
@@ -58,8 +59,8 @@ def database(_migrated_database: str, monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setenv("DATABASE_URL", _migrated_database)
     monkeypatch.delenv("DIRECT_URL", raising=False)
     monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
-    monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", "true")
     monkeypatch.setattr(proxy_server, "general_settings", {})
+    switch_change_requests(monkeypatch, True)
     global_agent_registry.reset_agent_list()
     return _migrated_database
 
@@ -202,7 +203,9 @@ async def test_an_edit_is_stored_encrypted_and_leaves_the_agent_alone(proxy: Pro
     status, body = await proxy.post(_edit(team, agent))
     assert status == 201, body
     assert isinstance(body, dict)
-    assert {name: body[name] for name in body if name not in ("id", "created_at")} == {
+    shown: Final = {"id", "created_at", "note", "config", "diff", "suggested_change", "current_version", "actions"}
+    assert (body["current_version"], body["actions"], body["diff"]) == (0, ["withdraw"], None)
+    assert {name: body[name] for name in body if name not in shown} == {
         "resource_type": "agent",
         "resource_id": agent,
         "team_id": team,
@@ -310,7 +313,7 @@ async def test_an_author_removed_while_addresses_are_checked_stores_nothing(
 ) -> None:
     url: Final = proxy.database
     team, agent = _team(url), _agent(url, params={"model": "m"})
-    removal: Final = 'UPDATE "LiteLLM_TeamTable" SET members_with_roles = \'[]\' WHERE team_id = %s'
+    removal: Final = "UPDATE \"LiteLLM_TeamTable\" SET members_with_roles = '[]' WHERE team_id = %s"
 
     def remove_meanwhile(_: str) -> None:
         _sql(url, removal, team)

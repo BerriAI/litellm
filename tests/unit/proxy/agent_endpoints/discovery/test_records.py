@@ -15,14 +15,13 @@ ROW: Final[Mapping[str, object]] = {
     **dict.fromkeys(Record.model_fields),
     "provider": "aws_agentcore",
     "name": "prod",
-    "identity_ref": "qa",
+    "credential_name": "qa",
     "account": "123456789012",
     "project": None,
     "region": "us-east-1",
     "project_number": None,
     "interval_seconds": 300,
     "source_id": uuid4(),
-    "installation_id": uuid4(),
     "revision": 1,
     "inventory_revision": 0,
     "state": "active",
@@ -35,21 +34,12 @@ ROW: Final[Mapping[str, object]] = {
 
 
 def transaction(record: Record, stopped: bool = False) -> Transaction:
-    return Transaction(MagicMock(), record.installation_id, DiscoverySwitch(stopped=stopped), NOW, (record,))
+    return Transaction(MagicMock(), DiscoverySwitch(stopped=stopped), NOW, (record,))
 
 
 def test_stored_row_keeps_its_source_settings_and_scan_state() -> None:
     record: Final = Record.from_row(ROW)
     assert (record.source.account, record.source.region, record.scan_id) == ("123456789012", "us-east-1", SCAN)
-
-
-@pytest.mark.parametrize(
-    ("requested", "turn"),
-    [(None, NOW), (NOW - timedelta(seconds=1), NOW - timedelta(seconds=1)), (NOW + timedelta(seconds=1), NOW)],
-    ids=["schedule", "earlier_sync", "later_sync"],
-)
-def test_turn_is_the_earlier_of_the_schedule_and_a_sync_request(requested: datetime | None, turn: datetime) -> None:
-    assert Record.from_row({**ROW, "sync_requested": requested}).turn == turn
 
 
 @pytest.mark.parametrize(

@@ -160,6 +160,7 @@ import type {
 } from "./UsagePage/dailyActivityApi";
 import { fetchDailyActivityPages } from "./UsagePage/dailyActivityApi";
 import { resolveApiBase } from "@/lib/http/resolveApiBase";
+import { isRefusal, oauthClientMissingError } from "@/components/mcp_tools/types";
 import {
   registerAuthHeaderNameGetter,
   registerAuthTokenGetter,
@@ -3599,9 +3600,9 @@ export const testMCPSemanticFilter = async (accessToken: string, model: string, 
   }
 };
 
-export const getGuardrailsList = async (accessToken: string) => {
+const fetchGuardrailsList = async (accessToken: string, query: string) => {
   try {
-    const v2Url = proxyBaseUrl ? `${proxyBaseUrl}/v2/guardrails/list` : `/v2/guardrails/list`;
+    const v2Url = proxyBaseUrl ? `${proxyBaseUrl}/v2/guardrails/list${query}` : `/v2/guardrails/list${query}`;
     const response = await fetch(v2Url, {
       method: "GET",
       headers: {
@@ -3641,6 +3642,11 @@ export const getGuardrailsList = async (accessToken: string) => {
     }
   }
 };
+
+export const getGuardrailsList = (accessToken: string) => fetchGuardrailsList(accessToken, "");
+
+/** The guardrails that run for the person, which is what a picker offers. A role can read more than these. */
+export const getUsableGuardrailsList = (accessToken: string) => fetchGuardrailsList(accessToken, "?usable_only=true");
 
 // Team guardrail submissions (admin)
 export interface GuardrailSubmissionItem {
@@ -4659,6 +4665,24 @@ export const importMCPServers = async (accessToken: string, payload: Record<stri
   } catch (error) {
     console.error("Failed to import MCP servers:", error);
     throw error;
+  }
+};
+
+export const installMCPServers = async (
+  accessToken: string,
+  payload: { servers: string[]; access_groups: string[]; allow_all_keys: boolean },
+): Promise<components["schemas"]["MCPConnectorImportResponse"] | null> => {
+  try {
+    return await apiClient.post(`/v1/mcp/server/install`, { accessToken, body: payload });
+  } catch (error) {
+    if (isRefusal(error)) {
+      return {
+        imported: [],
+        skipped: [],
+        errors: payload.servers.map((name) => ({ name, error: error.message })),
+      };
+    }
+    return null;
   }
 };
 
@@ -6491,6 +6515,8 @@ export const registerMcpOAuthClient = async (
 
   const data = await response.json();
   if (!response.ok) {
+    const clientMissing = oauthClientMissingError(data);
+    if (clientMissing) throw clientMissing;
     const errorMessage = deriveErrorMessage(data) || data?.detail || "Failed to register OAuth client";
     throw new Error(errorMessage);
   }

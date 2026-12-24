@@ -63,6 +63,7 @@ from litellm.repositories import rust_database
 from litellm.repositories.strict_cache_refill import release_strict_cache_refill, require_strict_cache_refill
 from litellm.rust_bridge._rust import (
     RustDatabaseFailure,
+    RustJwtKeyMappingRepository,
     RustObjectPermissionRepository,
     RustTagRepository,
     RustTeamMembershipRepository,
@@ -1190,6 +1191,74 @@ async def test_a_stalled_rust_repository_read_fails_at_the_db_lookup_deadline(
         with pytest.raises(DBLookupDeadlineExceeded):
             await read()
         assert time.monotonic() - started < 2
+
+
+class _StalledTeamStore:
+    async def find_with_model_aliases(self, team_id: str, *, use_writer: bool = False) -> str | None:
+        await asyncio.Event().wait()
+        return None
+
+
+class _StalledJWTKeyMappingStore:
+    async def mapped_token(self, claim_name: str, claim_value: str, jwt_issuer: str | None = None) -> str | None:
+        await asyncio.Event().wait()
+        return None
+
+
+async def _stalled_key_read() -> object:
+    return await load_key_object("stalled", MagicMock(), None, None, user_api_key_cache=UserApiKeyCache())
+
+
+async def _stalled_key_read_behind_get_key_object() -> object:
+    return await get_key_object("stalled", MagicMock(), UserApiKeyCache())
+
+
+async def _stalled_team_read() -> object:
+    return await _get_team_db_check(team_id="stalled", prisma_client=MagicMock())
+
+
+async def _stalled_jwt_key_mapping_read() -> object:
+    return await auth_checks.get_jwt_key_mapping_object("sub", "stalled", MagicMock())
+
+
+@pytest.mark.parametrize(
+    ("read", "function_name"),
+    [
+        pytest.param(_stalled_key_read, "get_key_object", id="key"),
+        pytest.param(_stalled_key_read_behind_get_key_object, "get_key_object", id="key-behind-get_key_object"),
+        pytest.param(_stalled_team_read, "_get_team_db_check", id="team"),
+        pytest.param(_stalled_user_read, "get_user_object", id="user"),
+        pytest.param(_stalled_jwt_key_mapping_read, "get_jwt_key_mapping_object", id="jwt-key-mapping"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_auth_read_that_passes_the_db_lookup_deadline_is_reported_as_one_db_failure(
+    read: Callable[[], Awaitable[object]],
+    function_name: str,
+    _clear_db_lookup_stall: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
+
+    install_rust_auth_stores(monkeypatch, RustAuthStores(key=_StalledKeyStore(), user=_StalledUserStore()))
+    answer: Final = rust_database.repository
+    stalled: Final = MappingProxyType(
+        {RustTeamRepository: _StalledTeamStore(), RustJwtKeyMappingRepository: _StalledJWTKeyMappingStore()}
+    )
+    monkeypatch.setattr(rust_database, "repository", lambda kind: stalled[kind] if kind in stalled else answer(kind))
+    failure_hook: Final = AsyncMock()
+    monkeypatch.setattr(proxy_server.proxy_logging_obj.service_logging_obj, "async_service_failure_hook", failure_hook)
+    with (
+        patch(  # test-quality-ok: lowers the module-level lookup deadline so the stalled-read test finishes fast
+            "litellm.proxy.db.db_lookup_gate.PROXY_DB_LOOKUP_DEADLINE_SECONDS", 0.05
+        ),
+        pytest.raises(DBLookupDeadlineExceeded),
+    ):
+        await read()
+
+    assert [(event.kwargs["call_type"], type(event.kwargs["error"])) for event in failure_hook.await_args_list] == [
+        (function_name, DBLookupDeadlineExceeded)
+    ]
 
 
 @pytest.mark.asyncio
@@ -13287,6 +13356,38 @@ async def test_managed_agent_model_policy_checks_dispatched_model(
         with pytest.raises((HTTPException, ModelAccessDeniedProxyException)) as failure:
             await checks
         assert str(getattr(failure.value, "status_code", getattr(failure.value, "code", None))) == "403"
+
+
+@pytest.mark.asyncio
+async def test_managed_agent_without_model_grants_is_refused_as_a_model_access_denial() -> None:
+    from litellm.proxy.auth.auth_checks import common_checks
+    from litellm.types.agents import AgentResponse
+
+    auth: Final = UserAPIKeyAuth(token="test-token", team_id="team")
+    auth.managed_agent_policy = AgentResponse(
+        agent_id="managed", agent_name="Managed", agent_card_params={}, object_permission={"models": []}
+    )
+
+    with pytest.raises(ModelAccessDeniedProxyException) as failure:
+        await common_checks(
+            request_body={"model": "fast", "messages": [{"role": "user", "content": "hi"}]},
+            team_object=None,
+            user_object=None,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/v1/messages",
+            llm_router=None,
+            proxy_logging_obj=MagicMock(),
+            valid_token=auth,
+            request=MagicMock(spec=Request),
+        )
+
+    assert (failure.value.type, failure.value.code, failure.value.message) == (
+        ProxyErrorTypes.agent_model_access_denied,
+        "403",
+        "This agent has no model grants",
+    )
 
 
 @pytest.mark.asyncio

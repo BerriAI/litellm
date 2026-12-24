@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel
 
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
+from litellm.proxy._types import MCPApprovalStatus
 from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management.roles.untyped import is_list, is_mapping
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -68,7 +69,9 @@ _CONFIG_AS_STORED: Final = frozenset({"extra_headers", "audience", "subject_toke
 _CONFIG_NAMES_ONLY: Final = frozenset({"static_headers", "env_vars"})
 CONFIG: Final = _ADDRESSES | _CONFIG_AS_STORED | _CONFIG_NAMES_ONLY
 _REWRITTEN: Final = frozenset({"mcp_info", "health_check_error"})
-NEVER: Final = frozenset({"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding"})
+NEVER: Final = frozenset(
+    {"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding", "needs_oauth_client"}
+)
 _SHOWN_INFO: Final = frozenset(
     {
         "server_name",
@@ -84,6 +87,8 @@ _SHOWN_INFO: Final = frozenset(
 
 
 _HOST: Final = re.compile(r"[\w.-]+|[0-9a-f:.]+")
+# A word from this list cannot be a key.
+_PLAIN_PATH: Final = re.compile(r"(?:/(?:v[0-9]{1,3}|mcp|sse|api|http|stream|message|messages|server|servers))*/?")
 
 _SERVER_ERROR: Final = "Something went wrong with this server. A proxy admin can see the details."
 _TIMED_OUT: Final = "The server did not answer in time."
@@ -153,11 +158,15 @@ def _config_value(server: LiteLLM_MCPServerTable, name: str) -> object:
     return getattr(server, name)
 
 
-def _is_address(name: str, server: LiteLLM_MCPServerTable | MCPServer) -> bool:
-    """Whether a name is a URL, or the server's own address without its scheme."""
+def is_address(name: str, addresses: Iterable[str | None]) -> bool:
+    """Whether a name is a URL, or is one of ``addresses`` with or without its scheme."""
     text: Final = name.strip().rstrip("/")
-    stored: Final = (address.rstrip("/").partition("://")[2] for address in (server.url, server.spec_path) if address)
-    return "://" in text or (bool(text) and text in stored)
+    stored: Final = tuple(address.rstrip("/") for address in addresses if address)
+    return "://" in text or any(text in (address, address.partition("://")[2]) for address in stored if text)
+
+
+def _is_address(name: str, server: LiteLLM_MCPServerTable | MCPServer) -> bool:
+    return is_address(name, (server.url, server.spec_path))
 
 
 def name_for_role(name: str | None, server: LiteLLM_MCPServerTable | MCPServer) -> str | None:
@@ -254,6 +263,35 @@ def servers_shown(
         server.server_id: server_shown(server, held, today=seen.get(server.server_id)) for server in every_server
     }
     return list((seen | widened).values())
+
+
+def _judged_address(address: str | None) -> str | None:
+    host: Final = _host_only(address)
+    if not address or not host or host == HIDDEN:
+        return host
+    # A host in another alphabet can pass for one the reviewer knows.
+    if not host.isascii():
+        return HIDDEN
+    parts: Final = urlsplit(address)
+    partly: Final = "@" in parts.netloc or parts.query or parts.fragment or not _PLAIN_PATH.fullmatch(parts.path)
+    return host if partly else address
+
+
+def submission_shown(
+    server: LiteLLM_MCPServerTable, held: frozenset[Permission], *, today: LiteLLM_MCPServerTable | None = None
+) -> LiteLLM_MCPServerTable:
+    """What a reviewer gets of a submitted server. Without ``mcp.submission.read`` it is what a caller without a role
+    gets. While the submission waits its address is shown too, as that is what they judge.
+    """
+    if Permission.MCP_SUBMISSION_READ not in held:
+        return server_shown(server, frozenset(), today=today)
+    through_role: Final = server_shown(server, held | {Permission.MCP_SERVER_READ})
+    shown: Final = (
+        through_role.model_copy(update={"url": _judged_address(server.url)})
+        if server.approval_status == MCPApprovalStatus.pending_review
+        else through_role
+    )
+    return shown if today is None else _union_of_views(today, shown)
 
 
 def _inside(value: object) -> Iterable[object]:

@@ -20,6 +20,7 @@ from litellm.llms.anthropic.common_utils import DROP_UNPAIRED_ADVISOR_BLOCKS_WAR
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
 )
+from litellm.llms.anthropic.messages.native.utils import AnthropicMessagesRequestUtils
 from litellm.llms.azure_ai.anthropic.messages_transformation import AzureAnthropicMessagesConfig
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
@@ -716,6 +717,85 @@ def test_messages_headers_add_no_message_threads_beta_without_a_thread() -> None
     assert MESSAGE_THREADS_BETA not in headers.get("anthropic-beta", "")  # pyright: ignore[reportUnknownMemberType]  # bare-dict result
 
 
+RESUMPTION_BETA: Final = "resumption-2026-10-08"
+RESUMPTION_FIELDS: Final = (
+    {"resumption": {"type": "enabled"}},
+    {"server_timeout_minutes": 30},
+    {"resumption": {"type": "enabled"}, "server_timeout_minutes": 30},
+)
+
+
+@pytest.mark.parametrize("fields", RESUMPTION_FIELDS, ids=("resumption", "server_timeout_minutes", "both"))
+def test_messages_request_forwards_the_resumption_fields_to_anthropic(fields: dict[str, object]) -> None:
+    config: Final = AnthropicMessagesConfig()
+    assert set(fields) <= set(config.get_supported_anthropic_messages_params("claude-opus-4-8"))
+    request: Final = config.transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+        model="claude-opus-4-8",
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, **fields},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+    assert {key: request[key] for key in fields} == fields  # pyright: ignore[reportUnknownVariableType]  # bare-dict result
+
+
+@pytest.mark.parametrize(
+    "config",
+    (VertexAIPartnerModelsAnthropicMessagesConfig(), AzureAnthropicMessagesConfig(), DeepSeekAnthropicMessagesConfig()),  # pyright: ignore[reportUnknownArgumentType]  # the Vertex config module is untyped
+    ids=("vertex_ai", "azure_ai", "deepseek"),
+)
+def test_messages_request_drops_the_resumption_fields_where_the_beta_map_has_no_cell(
+    config: AnthropicMessagesConfig,
+) -> None:
+    request: Final = config.transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+        model="claude-opus-4-8",
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 64,
+            "resumption": {"type": "enabled"},
+            "server_timeout_minutes": 30,
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+    assert {"resumption", "server_timeout_minutes"}.isdisjoint(request)
+
+
+def test_messages_request_params_keep_the_resumption_fields_from_the_body() -> None:
+    requested: Final = AnthropicMessagesRequestUtils.get_requested_anthropic_messages_optional_param(
+        {"max_tokens": 64, "resumption": {"type": "enabled"}, "server_timeout_minutes": 30, "not_a_param": 1}
+    )
+    assert requested["resumption"] == {"type": "enabled"}
+    assert requested["server_timeout_minutes"] == 30
+    assert "not_a_param" not in requested
+
+
+@pytest.mark.parametrize("fields", RESUMPTION_FIELDS, ids=("resumption", "server_timeout_minutes", "both"))
+def test_messages_headers_add_the_resumption_beta_next_to_the_callers_betas(fields: dict[str, object]) -> None:
+    headers: Final = AnthropicMessagesConfig()._update_headers_with_anthropic_beta(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+        headers={"anthropic-beta": "context-1m-2025-08-07"}, optional_params=dict(fields), messages=[]
+    )
+    assert headers["anthropic-beta"] == f"context-1m-2025-08-07,{RESUMPTION_BETA}"
+
+
+def test_messages_headers_add_no_resumption_beta_without_the_resumption_fields() -> None:
+    headers: Final = AnthropicMessagesConfig()._update_headers_with_anthropic_beta(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+        headers={}, optional_params={"max_tokens": 64}, messages=[]
+    )
+    assert RESUMPTION_BETA not in headers.get("anthropic-beta", "")  # pyright: ignore[reportUnknownMemberType]  # bare-dict result
+
+
+@pytest.mark.parametrize("provider", ("bedrock", "vertex_ai", "azure_ai", "databricks"))
+def test_messages_headers_add_no_resumption_beta_where_the_beta_map_has_no_cell(provider: str) -> None:
+    headers: Final = AnthropicMessagesConfig()._update_headers_with_anthropic_beta(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+        headers={},
+        optional_params={"server_timeout_minutes": 30},
+        custom_llm_provider=provider,
+        messages=[],
+    )
+    assert RESUMPTION_BETA not in headers.get("anthropic-beta", "")  # pyright: ignore[reportUnknownMemberType]  # bare-dict result
+
+
 TOOL_SEARCH_TOOLS: Final = (
     {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"},
     {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-4-8"},
@@ -1128,6 +1208,19 @@ TEAM_ADVISOR_ROUTER_MODELS: Final = (
         "litellm_params": {"model": "anthropic/claude-opus-4-6"},
         "model_info": {"team_id": "team-b", "team_public_model_name": "both-wild/*"},
     },
+    {"model_name": "advisor-*", "litellm_params": {"model": "openai/*"}},
+    {"model_name": "shadowed-*", "litellm_params": {"model": "anthropic/claude-sonnet-5"}},
+    {"model_name": "shadowed-advisor", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+    {
+        "model_name": "model_name_team-a_3",
+        "litellm_params": {"model": "openai/gpt-4o"},
+        "model_info": {"team_id": "team-a", "team_public_model_name": "shadowed-advisor"},
+    },
+    {
+        "model_name": "model_name_team-b_4",
+        "litellm_params": {"model": "bedrock/us.anthropic.claude-opus-4-8"},
+        "model_info": {"team_id": "team-b", "team_public_model_name": "shadowed-advisor"},
+    },
 )
 
 
@@ -1151,6 +1244,10 @@ TEAM_ADVISOR_ROUTER_MODELS: Final = (
         (None, "advisor-group", "claude-opus-4-8"),
         ("team-a", "advisor-group", "claude-opus-4-8"),
         ("team-a", "advisor-group-alias", "claude-opus-4-8"),
+        ("team-a", "shadowed-advisor", "claude-opus-4-8"),
+        ("team-b", "shadowed-advisor", "claude-opus-4-8"),
+        ("team-a", "model_name_team-b_1", "model_name_team-b_1"),
+        ("team-a", "shadowed-by-wildcard-only", "claude-sonnet-5"),
     ],
 )
 def test_an_advisor_tool_reaches_anthropic_with_the_model_the_callers_team_serves_under_that_name(

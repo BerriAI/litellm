@@ -6,11 +6,11 @@ import { createApiClient } from "@/lib/http/client";
 import { refusal, type Refusal, type SyncResult } from "./discoveryRefusal";
 import type { Health, Inventory, SyncQueued } from "./discoveryTypes";
 
-const client = createApiClient({
+export const client = createApiClient({
   getBaseUrl: () => getProxyBaseUrl(),
   getAuthHeaderName: () => getGlobalLitellmHeaderName(),
 });
-const base = "/v1/agents/discovery";
+export const base = "/v1/agents/discovery";
 
 export type InventoryPage = Inventory & { source: string; state: "listed" | "missing" };
 
@@ -83,18 +83,24 @@ export function useDiscovery(token: string) {
   const [conflict, setConflict] = useState<string>();
   const [unknownSource, setUnknownSource] = useState<string>();
   const [revoked, setRevoked] = useState(false);
+  const refusals = useRef(0);
+  const reading = useRef<AbortController>(undefined);
   const selectionKey = JSON.stringify([source, state, cursor, refresh]);
   const healthOnly = conflict === selectionKey;
 
   const revoke = useCallback(() => {
+    refusals.current += 1;
     setPage(undefined);
+    setConflict(undefined);
     setRevoked(true);
   }, []);
   const { beginRead, ...syncRequests } = useSyncRequests(token, revoke);
 
+  // Polls go on while access is refused, since a proxy that cannot reach its database answers that way too.
+  // A change of `revoked` restarts this effect, so the next read asks for the whole inventory.
   useEffect(() => {
-    if (revoked) return;
     const controller = new AbortController();
+    reading.current = controller;
     const { signal } = controller;
     const query = { state, source_id: source || undefined, cursor: cursor || undefined };
     let loading = false;
@@ -112,6 +118,9 @@ export function useDiscovery(token: string) {
     async function load(poll = false) {
       if (loading || signal.aborted) return;
       loading = true;
+      // A read sent before access was refused must not undo the refusal.
+      const sent = refusals.current;
+      const outdated = () => signal.aborted || refusals.current !== sent;
       try {
         const observe = beginRead();
         const readRecently = shown && Date.now() - readAt < 60000;
@@ -119,19 +128,22 @@ export function useDiscovery(token: string) {
         const inventoryCurrent = healthFirst && (await refreshHealth(observe));
         if (inventoryCurrent) return;
         const data = await client.get<Inventory>(base + "/inventory", { accessToken: token, signal, query });
-        if (!signal.aborted) {
+        if (!outdated()) {
           shown = version(data);
           readAt = Date.now();
           setPage({ ...data, source, state });
           setConflict(undefined);
           setUnknownSource(undefined);
           setNotice(undefined);
+          setRevoked(false);
           observe(data);
         }
       } catch (error) {
-        if (signal.aborted) return;
+        if (outdated()) return;
         const refused = refusal(error);
         if (refused === "access_lost") return revoke();
+        // Any other refusal the proxy names shows access is back, and the user needs Refresh to get past it.
+        if (refused !== "unavailable") setRevoked(false);
         if (refused === "unknown_source" && source) setUnknownSource(source);
         if (refused === "inventory_changed") setConflict(selectionKey);
         setNotice(refused);
@@ -167,6 +179,13 @@ export function useDiscovery(token: string) {
     }
   }
 
+  function changed(change?: (old: Health) => Partial<Health>) {
+    // A read sent before the change must not undo it.
+    reading.current?.abort();
+    if (change) setPage((old) => old && { ...old, ...change(old) });
+    setRefresh((value) => value + 1);
+  }
+
   const previous = page && (page.source !== source || page.state !== state) ? page : undefined;
 
   return {
@@ -183,6 +202,8 @@ export function useDiscovery(token: string) {
     restartRequired: Boolean(previous || conflict || source === unknownSource),
     startOver,
     nextPage,
+    changed,
+    accessLost: revoke,
     ...syncRequests,
   };
 }
