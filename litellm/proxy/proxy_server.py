@@ -7177,7 +7177,7 @@ class ProxyConfig:
 
         Args:
             config_file_path (str): path to the config file
-            environment_first (bool): set the bucket file's environment_variables before resolving os.environ/ refs
+            environment_first (bool): set the config's environment_variables before resolving its os.environ/ refs
         Returns:
             dict: config
 
@@ -7243,7 +7243,7 @@ class ProxyConfig:
 
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
         if environment_first:
-            self._reload_bucket_environment(self._bucket_config_read)
+            self._reload_config_environment(self._bucket_config_read if bucket_name is not None else config)
 
         config = dict(
             keeping_refreshed_redis_passwords(
@@ -7459,7 +7459,7 @@ class ProxyConfig:
 
         config: Final[dict] = await self.get_config(
             config_file_path=config_file_path,
-            environment_first=not self._bucket_config_accepted and ProxyStartupEvent.bucket_config_reload_enabled(),
+            environment_first=not self._bucket_config_accepted,
         )
         self._bucket_config_unresolved = _unresolved_secret_names(self._bucket_config_read, config)
 
@@ -9701,7 +9701,7 @@ class ProxyConfig:
             )
             return None
         try:
-            self._reload_bucket_environment(content)
+            self._reload_config_environment(content)
         except Exception as e:  # noqa: BLE001  # unusable environment_variables must keep the last good config
             self._log_refused_bucket_config_once(content, logging.WARNING, _INVALID_BUCKET_SETTINGS, location, e)
             return None
@@ -9758,7 +9758,7 @@ class ProxyConfig:
             unresolved=unresolved,
         )
 
-    def _reload_bucket_environment(self, content: Mapping[str, object]) -> None:
+    def _reload_config_environment(self, content: Mapping[str, object]) -> None:
         if content.get("environment_variables") == self._bucket_config_accepted.get("environment_variables"):
             return
         set_by_files: Final = _environment_keys(self._bucket_config_accepted) | _environment_keys(content)

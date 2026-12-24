@@ -2088,19 +2088,32 @@ def _reload_warnings(caplog: pytest.LogCaptureFixture, phrase: str) -> tuple[str
 async def _boot_from_bucket(
     monkeypatch: pytest.MonkeyPatch, bucket: BucketConfigReader
 ) -> tuple[ProxyConfig, litellm.Router]:
-    from litellm.proxy import proxy_server
-
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "luna-configs")
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "proxy/config.yaml")
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_TYPE", "s3")
+    return await _boot(monkeypatch, ProxyConfig(read_bucket_config=bucket), "config.yaml")
+
+
+async def _boot_from_file(monkeypatch: pytest.MonkeyPatch, config_file: Path) -> tuple[ProxyConfig, litellm.Router]:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.setattr(proxy_server, "user_config_file_path", None)
+    return await _boot(monkeypatch, ProxyConfig(), str(config_file))
+
+
+async def _boot(
+    monkeypatch: pytest.MonkeyPatch, proxy_config: ProxyConfig, config_file_path: str
+) -> tuple[ProxyConfig, litellm.Router]:
+    from litellm.proxy import proxy_server
+
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     monkeypatch.setattr(proxy_server, "store_model_in_db", False)
     monkeypatch.setattr(proxy_server, "llm_router", None)
     monkeypatch.setattr(proxy_server, "llm_model_list", None)
     monkeypatch.setattr(proxy_server, "general_settings", {})
     monkeypatch.setattr(litellm, "credential_list", [])
-    proxy_config: Final = ProxyConfig(read_bucket_config=bucket)
-    router, model_list, _ = await proxy_config.load_config(router=None, config_file_path="config.yaml")
+    router, model_list, _ = await proxy_config.load_config(router=None, config_file_path=config_file_path)
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(proxy_server, "llm_model_list", model_list)
     monkeypatch.setattr(proxy_server, "general_settings", {"disable_model_info_refresh": True})
@@ -2825,7 +2838,7 @@ def _file_key_upload(*extra_models: Mapping[str, object]) -> Mapping[str, object
 
 async def _boot_from_the_file_key_upload(
     monkeypatch: pytest.MonkeyPatch,
-    bucket: _FakeBucket,
+    source: _FakeBucket | Path,
     pod_environment: Mapping[str, str] = MappingProxyType({}),
 ) -> tuple[ProxyConfig, litellm.Router]:
     for key in ("LUNA_FILE_KEY", "LUNA_DB_ONLY_KEY"):
@@ -2835,7 +2848,9 @@ async def _boot_from_the_file_key_upload(
         monkeypatch.setenv(key, value)
     monkeypatch.setenv("OPENAI_API_KEY", "luna-pod-key")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    return await _boot_from_bucket(monkeypatch, bucket)
+    if isinstance(source, Path):
+        return await _boot_from_file(monkeypatch, source)
+    return await _boot_from_bucket(monkeypatch, source)
 
 
 def _db_sync_with_a_row_setting_the_luna_keys(
@@ -2872,6 +2887,29 @@ async def test_bucket_config_boot_and_an_identical_reload_send_the_key_the_files
     assert sent_at_boot == ("Bearer luna-file-key", "Bearer luna-file-key")
     assert await _keys_sent_by_the_file_key_models(router, respx_mock) == sent_at_boot
     assert _reload_summaries(caplog) == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source",
+    [lambda config_file: config_file, lambda _config_file: _FakeBucket(_file_key_upload())],
+    ids=["a local file", "a bucket file with reload off"],
+)
+async def test_boot_and_a_db_model_sync_send_the_key_the_config_files_environment_variables_set(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    tmp_path: Path,
+    source: Callable[[Path], _FakeBucket | Path],
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(yaml.safe_dump(dict(_file_key_upload())))
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_RELOAD", "false")
+    proxy_config, router = await _boot_from_the_file_key_upload(monkeypatch, source(config_file))
+    sent_at_boot: Final = await _keys_sent_by_the_file_key_models(router, respx_mock)
+    await _db_model_sync(monkeypatch, proxy_config)()
+
+    assert sent_at_boot == ("Bearer luna-file-key", "Bearer luna-file-key")
+    assert await _keys_sent_by_the_file_key_models(router, respx_mock) == sent_at_boot
 
 
 @pytest.mark.asyncio
