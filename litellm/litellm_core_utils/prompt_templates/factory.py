@@ -2643,6 +2643,82 @@ def _answers_earlier_turn(unanswered_ids: Container[object], block: object) -> b
     )
 
 
+_SERVER_STEP_POSITIONS: Final = TypeAdapter(dict[str, tuple[int, int]])
+
+
+def _server_step_positions(positions: object) -> Mapping[str, tuple[int, int]]:
+    try:
+        return _SERVER_STEP_POSITIONS.validate_python(positions or {})
+    except ValidationError:
+        return MappingProxyType({})
+
+
+def _anthropic_turn_in_written_order(
+    text_element: AnthropicMessagesTextParam | None,
+    raw_thinking_blocks: Sequence[object],
+    thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+    server_tool_groups: Sequence[Sequence[_AnthropicToolInvokeItem]],
+    positions: object,
+) -> tuple[
+    AnthropicMessagesAssistantMessageValues | ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...
+]:
+    """
+    Claude signs each thinking block over everything written before it, so a
+    turn whose thinking follows a hosted step goes back with its text, thinking,
+    and steps where the response put them. Empty when the history does not say
+    where each step sat or no thinking follows one.
+    """
+    step_positions: Final = _server_step_positions(positions)
+    placed_groups: Final = tuple(
+        (position, group)
+        for group in server_tool_groups
+        if group and (position := step_positions.get(str(message_field(group[0], "id")))) is not None
+    )
+    if len(raw_thinking_blocks) != len(thinking_blocks) or len(placed_groups) != len(server_tool_groups):
+        return ()
+    if not any(position[1] < len(thinking_blocks) for position, _ in placed_groups):
+        return ()
+    text: Final = text_element["text"] if text_element is not None else ""
+    marks: Final = tuple(
+        sorted(
+            (
+                *(
+                    (min(_text_offset(raw), len(text)), index, 1, (block,))
+                    for index, (raw, block) in enumerate(zip(raw_thinking_blocks, thinking_blocks))
+                ),
+                *(
+                    (min(position[0], len(text)), position[1], 0, tuple(map(_as_assistant_block, group)))
+                    for position, group in placed_groups
+                ),
+            ),
+            key=lambda mark: mark[:3],
+        )
+    )
+    cuts: Final = tuple(mark[0] for mark in marks)
+    segments: Final = tuple(
+        (index, text[start:end])
+        for index, (start, end) in enumerate(zip((0, *cuts), (*cuts, len(text))))
+        if end > start
+    )
+    last_segment: Final = segments[-1][0] if segments else -1
+    text_blocks: Final[Mapping[int, AnthropicMessagesTextParam]] = MappingProxyType(
+        {
+            index: (
+                cast(AnthropicMessagesTextParam, {**text_element, "text": segment})  # cast-ok: the turn's text block
+                if index == last_segment and text_element is not None
+                else AnthropicMessagesTextParam(type="text", text=segment)
+            )
+            for index, segment in segments
+        }
+    )
+    return (
+        *itertools.chain.from_iterable(
+            (*((text_blocks[index],) if index in text_blocks else ()), *mark[3]) for index, mark in enumerate(marks)
+        ),
+        *((text_blocks[len(marks)],) if len(marks) in text_blocks else ()),
+    )
+
+
 def _has_str_tool_ids(block: Mapping[str, object]) -> bool:
     return isinstance(block.get("id", ""), str) and isinstance(block.get("tool_use_id", ""), str)
 
@@ -4463,14 +4539,29 @@ def anthropic_messages_pt(
                         _anthropic_text_content_element["cache_control"] = _content_element["cache_control"]
                     text_element = _anthropic_text_content_element
 
+                written_turn = _anthropic_turn_in_written_order(
+                    text_element,
+                    parts_of(_raw_thinking_blocks),
+                    replayed_thinking_blocks,
+                    completed_server_tool_groups,
+                    _provider_specific_fields.get("server_tool_use_positions"),
+                )
+                for written_block in written_turn:
+                    written_id = message_field(written_block, "id")
+                    if isinstance(written_id, str) and written_id in unique_tool_ids:
+                        continue
+                    if isinstance(written_id, str):
+                        unique_tool_ids.add(written_id)
+                    assistant_content.append(written_block)
+
                 # Interleave: each thinking block precedes its server tool group.
                 # Pattern: thinking[0], group[0], thinking[1], group[1], ...
                 # Any remaining thinking blocks (after all groups) go before text.
                 # Any remaining groups (after all thinking blocks) go after.
                 tb_idx = 0
                 grp_idx = 0
-                num_tb = len(replayed_thinking_blocks)
-                num_grp = len(completed_server_tool_groups)
+                num_tb = 0 if written_turn else len(replayed_thinking_blocks)
+                num_grp = 0 if written_turn else len(completed_server_tool_groups)
 
                 while tb_idx < num_tb or grp_idx < num_grp:
                     if tb_idx < num_tb and grp_idx < num_grp:
@@ -4501,7 +4592,7 @@ def anthropic_messages_pt(
                         grp_idx += 1
 
                 # Add text block (if any)
-                if text_element is not None:
+                if text_element is not None and not written_turn:
                     assistant_content.append(text_element)
 
                 for item in _unrun_server_tool_uses_around_tool_uses(

@@ -4617,3 +4617,37 @@ def test_a_resent_reply_with_thinking_after_a_code_step_reaches_claude_in_the_or
     assert [(block["type"], block.get("signature"), block.get("text")) for block in resent] == [
         (block["type"], block.get("signature"), block.get("text")) for block in written
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_previous_response_id_turn_after_thinking_around_a_code_step_reaches_claude_in_written_order(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    written: Final = (
+        _thinking("sig-1"),
+        {"type": "text", "text": "Let me run it."},
+        _CODE_EXECUTION_USE,
+        _CODE_EXECUTION_RESULT,
+        _thinking("sig-2"),
+        _CODE_EXECUTION_ANSWER,
+    )
+    stored_turn: Final = _stored_claude_turn(respx_mock, [_CODE_INTERPRETER], written)
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "Yes."})
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([stored_turn])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-search-turn",
+            input=[{"role": "user", "content": "Is that right?"}],
+            tools=[_CODE_INTERPRETER],
+            reasoning={"effort": "high"},
+            api_key="mock_api_key",
+        )
+
+    resent: Final = json.loads(route.calls.last.request.content)["messages"][1]["content"]
+    assert [(block["type"], block.get("signature"), block.get("text")) for block in resent] == [
+        (block["type"], block.get("signature"), block.get("text")) for block in written
+    ]
