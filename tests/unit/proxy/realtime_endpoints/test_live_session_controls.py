@@ -844,3 +844,75 @@ def test_a_stored_websocket_session_opened_through_a_key_alias_gets_a_token_for_
     opened: Final = _usable_session(started["session"]["litellm_session_id"], aliased, retained=True)
     assert opened is not None
     assert opened.session == _LiveSession(session_id="live_primary", model="live-group", deployment_id="deployment-1")
+
+
+@pytest.mark.parametrize(
+    ("caller", "reached"),
+    [
+        (_ADMIN, True),
+        (UserAPIKeyAuth(token="viewer-key-hash", user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY), False),
+        (_STRANGER, False),
+    ],
+    ids=["proxy-admin", "view-only-admin", "another-key"],
+)
+def test_only_a_proxy_admin_can_end_another_keys_call_by_its_token(
+    client_for: _ClientFor, caller: UserAPIKeyAuth, reached: bool
+) -> None:
+    with respx.mock(assert_all_called=False) as provider:
+        hangup: Final = provider.post(f"{_UPSTREAM}/live_upstream/hangup").mock(return_value=httpx.Response(200))
+        response: Final = client_for(caller).post(f"/v1/live/sessions/{_session_token(_SESSION, _OWNER)}/hangup")
+
+    assert (response.status_code == 200) is reached, response.text
+    assert hangup.called is reached
+
+
+@pytest.fixture
+def edited_deployment(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    edited: Final = [  # mutable-ok: Router takes a list of deployments
+        {
+            "model_name": "live-group",
+            "litellm_params": {"model": "openai/gpt-live-1", "api_key": "sk-edited"},
+            "model_info": {"id": "deployment-edited"},
+        }
+    ]
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=edited))
+    monkeypatch.setattr(proxy_server, "llm_model_list", edited)
+
+
+def test_an_http_fork_of_an_edited_away_deployment_names_the_one_that_serves_it(
+    client_for: _ClientFor, edited_deployment: None, started_sidebands: list[_LiveSession], respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post(f"{_UPSTREAM}/live_upstream/fork").mock(
+        return_value=httpx.Response(
+            201, json={"session": {"id": "live_forked"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}
+        )
+    )
+
+    response: Final = client_for(_OWNER).post(
+        f"/v1/live/sessions/{_session_token(_SESSION, _OWNER, stored=True)}/fork", json=_FORK_BODY
+    )
+
+    forked: Final = _LiveSession(session_id="live_forked", model="live-group", deployment_id="deployment-edited")
+    assert response.status_code == 201, response.text
+    opened: Final = _usable_session(response.json()["session"]["id"], _OWNER, retained=True)
+    assert opened is not None
+    assert opened.session == forked
+    assert started_sidebands == [forked]
+
+
+def test_a_socket_fork_of_an_edited_away_deployment_names_the_one_that_serves_it(
+    client_for: _ClientFor, edited_deployment: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _relay_through(monkeypatch, (_STARTED,))
+
+    with client_for(_OWNER).websocket_connect(
+        f"/v1/live/sessions/{_session_token(_SESSION, _OWNER, stored=True)}/fork"
+    ) as socket:
+        socket.send_json({"type": "session.start", "session": {}})
+        started: Final = socket.receive_json()
+
+    opened: Final = _usable_session(started["session"]["litellm_session_id"], _OWNER, retained=True)
+    assert opened is not None
+    assert opened.session.deployment_id == "deployment-edited"

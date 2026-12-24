@@ -20,7 +20,7 @@ from litellm.llms.custom_httpx.http_handler import (
     header_value,
 )
 from litellm.llms.openai.live.handler import LiveAttach, LiveUpstream
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
@@ -111,7 +111,9 @@ def _owned_session(session_token: str, user_api_key_dict: UserAPIKeyAuth) -> _Ow
         return None
     if retained_until is not None and not isinstance(retained_until, int):
         return None
-    if not payload.get("key") or payload.get("key") != user_api_key_dict.token:
+    token_key: Final = payload.get("key")
+    proxy_admin: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+    if not token_key or (token_key != user_api_key_dict.token and not proxy_admin):
         return None
     return _OwnedSession(
         session=_LiveSession(session_id=session_id, model=model, deployment_id=deployment_id),
@@ -377,7 +379,7 @@ async def _refusal_unless_metered(
     if await _ended_call(upstream, session.session_id):
         raise HTTPException(
             status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="The proxy could not join this call to meter it, so the call was ended",
+            detail="The proxy could not join this call to meter it, so it asked the provider to end the call",
         )
     verbose_proxy_logger.error(
         "Live call on deployment %s has no billing and could not be ended", session.deployment_id

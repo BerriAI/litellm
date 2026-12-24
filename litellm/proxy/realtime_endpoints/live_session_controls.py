@@ -3,7 +3,7 @@
 import json
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Annotated, Final
 
 import httpx
@@ -162,7 +162,11 @@ async def _owned_target(
     )
     if deployment is None:
         raise _unknown_session()
-    return _ControlTarget(session=owned.session, deployment=deployment, stored=owned.retained_until is not None)
+    return _ControlTarget(
+        session=replace(owned.session, deployment_id=deployment.deployment_id),
+        deployment=deployment,
+        stored=owned.retained_until is not None,
+    )
 
 
 def _sole_deployment(model: str, caller: UserAPIKeyAuth) -> Mapping[str, object] | None:
@@ -568,17 +572,19 @@ async def fork_live_session_socket(
     )
 
     owned: Final = _usable_session(session_id, user_api_key_dict, retained=True)
-    usable: Final = (
+    serving: Final = (
         None
         if owned is None
-        or (
-            _pinned_router_deployment(owned.session, user_api_key_dict)
-            or _sole_deployment(owned.session.model, user_api_key_dict)
-        )
-        is None
-        else owned
+        else _pinned_router_deployment(owned.session, user_api_key_dict)
+        or _sole_deployment(owned.session.model, user_api_key_dict)
     )
-    source: Final = usable.session if usable is not None else _UNKNOWN_SESSION_REASON
+    serving_info: Final = None if serving is None else as_str_mapping(serving.get("model_info"))
+    serving_id: Final = None if serving_info is None else serving_info.get("id")
+    source: Final = (
+        replace(owned.session, deployment_id=serving_id)
+        if owned is not None and isinstance(serving_id, str) and serving_id
+        else _UNKNOWN_SESSION_REASON
+    )
     if not await _accept_or_refuse(websocket, user_api_key_dict, source if isinstance(source, str) else None):
         return
     if isinstance(source, str):
@@ -613,7 +619,7 @@ async def fork_live_session_socket(
         raise
     overrides: Final = as_str_mapping(session_start.get("session")) or {}
     store_override: Final = overrides.get("store")
-    source_stored: Final = usable is not None and usable.retained_until is not None
+    source_stored: Final = owned is not None and owned.retained_until is not None
     stored: Final = store_override if isinstance(store_override, bool) else source_stored
     await _route_realtime_websocket_session(
         _stored_session_socket(websocket, model, source.deployment_id, session_auth)  # pyright: ignore[reportArgumentType]  # only the socket surface the session route reads

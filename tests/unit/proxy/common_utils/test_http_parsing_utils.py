@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 from python_multipart.multipart import parse_options_header
 from starlette.datastructures import FormData, Headers, UploadFile
 from starlette.requests import Request
+from starlette.routing import Route
 from starlette.types import Message
 from starlette.websockets import WebSocket
 
@@ -308,20 +309,34 @@ async def test_null_body_respects_the_dispatched_body_requirement(optional: bool
     assert await request.body() == body
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/v1/live/sessions", "/openai/v1/live/sessions/live_abc/fork"])
-async def test_read_request_body_never_hands_out_a_live_trunk_password(path: str) -> None:
-    body: Final = json.dumps(
-        {"transport": {"type": "sip", "trunk": {"uri": "sip:t", "auth": {"username": "u", "password": "trunk-secret"}}}}
-    ).encode()
-
+def _live_body_request(path: str, route_name: str, body: bytes) -> Request:
     async def _receive() -> Message:
         return {"type": "http.request", "body": body, "more_body": False}
 
-    request: Final = Request(
-        scope={"type": "http", "method": "POST", "path": path, "headers": [(b"content-type", b"application/json")]},
+    return Request(
+        scope={
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "headers": [(b"content-type", b"application/json")],
+            "route": Route(path, endpoint=lambda _request: None, name=route_name),
+        },
         receive=_receive,
     )
+
+
+_SIP_BODY: Final = json.dumps(
+    {"transport": {"type": "sip", "trunk": {"uri": "sip:t", "auth": {"username": "u", "password": "trunk-secret"}}}}
+).encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "route_name"),
+    [("/v1/live/sessions", "create_live_session"), ("/openai/v1/live/sessions/live_abc/fork", "fork_live_session")],
+)
+async def test_read_request_body_never_hands_out_a_live_trunk_password(path: str, route_name: str) -> None:
+    request: Final = _live_body_request(path, route_name, _SIP_BODY)
 
     parsed: Final = await read_request_body(request)
 
@@ -331,43 +346,18 @@ async def test_read_request_body_never_hands_out_a_live_trunk_password(path: str
 
 
 @pytest.mark.asyncio
-async def test_read_request_body_keeps_the_body_a_provider_pass_through_forwards() -> None:
-    body: Final = json.dumps({"transport": {"trunk": {"auth": {"password": "trunk-secret"}}}}).encode()
-
-    async def _receive() -> Message:
-        return {"type": "http.request", "body": body, "more_body": False}
-
-    request: Final = Request(
-        scope={
-            "type": "http",
-            "method": "POST",
-            "path": "/openai/v1/live/sessions",
-            "path_params": {"endpoint": "v1/live/sessions"},
-            "headers": [(b"content-type", b"application/json")],
-        },
-        receive=_receive,
-    )
-
-    assert (await read_request_body(request))["transport"]["trunk"]["auth"]["password"] == "trunk-secret"
-
-
-@pytest.mark.asyncio
-async def test_read_request_body_keeps_the_body_a_configured_pass_through_forwards() -> None:
-    body: Final = json.dumps({"transport": {"trunk": {"auth": {"password": "trunk-secret"}}}}).encode()
-
-    async def _receive() -> Message:
-        return {"type": "http.request", "body": body, "more_body": False}
-
-    request: Final = Request(
-        scope={
-            "type": "http",
-            "method": "POST",
-            "path": "/openai-direct/v1/live/sessions",
-            "path_params": {"subpath": "v1/live/sessions"},
-            "headers": [(b"content-type", b"application/json")],
-        },
-        receive=_receive,
-    )
+@pytest.mark.parametrize(
+    ("path", "route_name"),
+    [
+        ("/openai/v1/live/sessions", "openai_proxy_route"),
+        ("/live/sessions", "pass_through_endpoint"),
+        ("/v1/live/sessions", "pass_through_endpoint"),
+        ("/openai-direct/v1/live/sessions", "pass_through_endpoint"),
+    ],
+    ids=["built-in-openai", "configured-on-native-path", "configured-on-v1-path", "configured-elsewhere"],
+)
+async def test_read_request_body_keeps_the_body_every_pass_through_forwards(path: str, route_name: str) -> None:
+    request: Final = _live_body_request(path, route_name, _SIP_BODY)
 
     assert (await read_request_body(request))["transport"]["trunk"]["auth"]["password"] == "trunk-secret"
 
