@@ -275,6 +275,71 @@ def _bedrock_image_cost(
     )
 
 
+def _rust_xai_image_cost(
+    model: str,
+    image_response: ImageResponse,
+    quality: str | None,
+    n: int,
+    params: Mapping[str, object],
+    call_type: str | None,
+) -> float | None:
+    """The Rust cost core's price for an xAI call the provider reported no cost for."""
+    from litellm.llms.xai.common_utils import xai_reported_cost_in_usd
+
+    if xai_reported_cost_in_usd(getattr(image_response.usage, "cost_in_usd_ticks", None)) is not None or n < 0:
+        return None
+    extra_body: Final = params.get("extra_body")
+    extra: Final = _IMAGE_REQUEST_PARAMS.validate_python(extra_body) if isinstance(extra_body, Mapping) else None
+    requested: Final = {
+        key: params[key] if key in params else (extra or {}).get(key) for key in ("quality", "resolution")
+    }
+    settled_quality: Final = quality or image_response.quality or requested["quality"] or None
+    resolution: Final = requested["resolution"] or None
+    if not isinstance(settled_quality, str | None) or not isinstance(resolution, str | None):
+        return None
+    return rust_image_cost(
+        model,
+        litellm.LlmProviders.XAI.value,
+        {
+            "images": n,
+            "returned_images": len(image_response.data or ()),
+            "quality": settled_quality,
+            "resolution": resolution,
+            "edit": call_type in _IMAGE_EDIT_CALL_TYPES,
+        },
+    )
+
+
+def _xai_image_cost(
+    model: str,
+    image_response: ImageResponse,
+    quality: str | None,
+    n: int,
+    optional_params: Mapping[str, object] | None,
+    call_type: str | None,
+    pricing: ModelInfo | None,
+) -> float | None:
+    """The cost from the Rust cost core, else from the xAI calculator. None when neither prices the call."""
+    from litellm.cost.image.providers.xai import cost_calculator as xai_image_cost_calculator
+
+    rust_cost: Final = (
+        _rust_xai_image_cost(model, image_response, quality, n, optional_params or {}, call_type)
+        if pricing is None
+        else None
+    )
+    if rust_cost is not None:
+        return rust_cost
+    return xai_image_cost_calculator(
+        model=model,
+        image_response=image_response,
+        quality=quality,
+        n=n,
+        optional_params=_IMAGE_REQUEST_PARAMS.validate_python(optional_params),
+        call_type=call_type,
+        model_info=pricing,
+    )
+
+
 def _model_priced_image_cost(
     custom_llm_provider: str | None,
     model: str,
@@ -355,16 +420,8 @@ class CostCalculatorUtils:
         resolved_n: Final = n if n is not None else (len(completion_response.data) if completion_response.data else 0)
         pricing: Final = deployment_pricing(model_info)
         if custom_llm_provider == litellm.LlmProviders.XAI.value:
-            from litellm.cost.image.providers.xai import cost_calculator as xai_image_cost_calculator
-
-            xai_cost: Final = xai_image_cost_calculator(
-                model=model,
-                image_response=completion_response,
-                quality=quality,
-                n=resolved_n,
-                optional_params=_IMAGE_REQUEST_PARAMS.validate_python(optional_params),
-                call_type=call_type,
-                model_info=pricing,
+            xai_cost: Final = _xai_image_cost(
+                model, completion_response, quality, resolved_n, optional_params, call_type, pricing
             )
             if xai_cost is not None:
                 return xai_cost

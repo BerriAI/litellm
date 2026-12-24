@@ -181,7 +181,7 @@ enum Rule {
     TokensOrRequestedImages,
     /// OpenAI and Azure `gpt-image` models: token usage, and nothing without it
     TokensOnly,
-    /// xAI: a low quality 1k or 2k image at its resolution price, else the first listed unit
+    /// xAI: a low quality 1k or 2k image at its resolution price. Any other call stays in Python
     LowQualityResolution,
     /// fal.ai: every returned image at the requested resolution's price. Billable units and the quality and size
     /// keyed rows stay in Python
@@ -396,6 +396,9 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
                         Quantity::Count(images),
                     )]);
                 }
+                // any other xAI call is priced by the size and quality keyed row names Python's default
+                // calculator tries, which this handler does not walk
+                return Billed::NotPorted;
             }
             Rule::RequestedResolution => {
                 let units = quote
@@ -589,18 +592,15 @@ mod tests {
         at_resolution("xai", Some("2k")),
         Some(6.75)
     )]
-    #[case::xai_high_quality_reads_the_first_listed_unit(
+    #[case::xai_high_quality_stays_in_python(
         ImageQuery { quality: Some("high".into()), ..at_resolution("xai", Some("2k")) },
-        Some(36.0)
+        None
     )]
-    #[case::xai_edit_at_automatic_quality_reads_the_first_listed_unit(
+    #[case::xai_edit_at_automatic_quality_stays_in_python(
         ImageQuery { edit: true, ..at_resolution("xai", Some("2k")) },
-        Some(36.0)
+        None
     )]
-    #[case::xai_unlisted_resolution_reads_the_first_listed_unit(
-        at_resolution("xai", Some("4k")),
-        Some(36.0)
-    )]
+    #[case::xai_unlisted_resolution_stays_in_python(at_resolution("xai", Some("4k")), None)]
     fn a_resolution_priced_provider_reads_the_resolution_the_request_names(
         #[case] query: ImageQuery,
         #[case] expected: Option<f64>,
