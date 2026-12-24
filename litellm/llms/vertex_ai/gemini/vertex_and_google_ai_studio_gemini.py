@@ -2768,16 +2768,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
 
     _GEMINI_FINISH_REASON_KEYS: Final[frozenset[str]] = frozenset(get_args(GeminiFinishReason))
 
-    @staticmethod
-    def get_finish_reason_mapping() -> dict[str, OpenAIChatCompletionFinishReason]:
-        """
-        Return Dictionary of Gemini/Vertex AI finish reasons and their
-        OpenAI-compatible mappings.
-        """
-        from litellm.litellm_core_utils.core_helpers import _FINISH_REASON_MAP
-
-        return {k: v for k, v in _FINISH_REASON_MAP.items() if k in VertexGeminiConfig._GEMINI_FINISH_REASON_KEYS}
-
     def translate_exception_str(self, exception_string: str):
         if (
             "GenerateContentRequest.tools[0].function_declarations[0].parameters.properties: should be non-empty for OBJECT type"

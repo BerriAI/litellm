@@ -704,10 +704,6 @@ class GalileoObserve(CustomLogger):
 
         return self._prompt_to_input_text(prompt), "", prompt["messages"] or []
 
-    def get_output_str_from_response(self, response_obj: object, kwargs: Mapping[str, object]) -> str:
-        _, output_text, _ = self._get_galileo_input_output_content(kwargs=kwargs, response_obj=response_obj)
-        return output_text
-
     @staticmethod
     def _input_text_from_messages(messages: object) -> str:
         """Return a plain-string summary of the input suitable for the trace-level input field."""

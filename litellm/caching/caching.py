@@ -1047,21 +1047,6 @@ class Cache:
             if "litellm_params" in kwargs:
                 kwargs["litellm_params"]["preset_cache_key"] = preset_cache_key
 
-    @staticmethod
-    def _get_hashed_cache_key(cache_key: str) -> str:
-        """
-        Get the hashed cache key for the given cache key.
-
-        Use hashlib to create a sha256 hash of the cache key
-
-        Args:
-            cache_key (str): The cache key to hash.
-
-        Returns:
-            str: The hashed cache key.
-        """
-        return _hash_cache_key_fragments((cache_key,))
-
     def _add_namespace_to_cache_key(self, hash_hex: str, **kwargs) -> str:
         """
         If a redis namespace is provided, add it to the cache key

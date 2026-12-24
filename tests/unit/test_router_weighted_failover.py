@@ -15,8 +15,6 @@ import pytest
 import litellm
 from litellm import Router
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
-from litellm.utils import get_excluded_filtered_deployments
-
 
 # ---------------------------------------------------------------------------
 # Unit tests for get_excluded_filtered_deployments
@@ -34,44 +32,6 @@ def _make_dep(dep_id: str, weight: Optional[int] = None) -> dict:
     }
 
 
-class TestGetExcludedFilteredDeployments:
-    def test_no_excluded_returns_all(self):
-        deps = [_make_dep("a"), _make_dep("b")]
-        result = get_excluded_filtered_deployments(deps, excluded_deployment_ids=None)
-        assert len(result) == 2
-
-    def test_empty_excluded_returns_all(self):
-        deps = [_make_dep("a"), _make_dep("b")]
-        result = get_excluded_filtered_deployments(deps, excluded_deployment_ids=[])
-        assert len(result) == 2
-
-    def test_drops_excluded(self):
-        deps = [_make_dep("a"), _make_dep("b"), _make_dep("c")]
-        result = get_excluded_filtered_deployments(deps, excluded_deployment_ids=["b"])
-        ids = sorted(d["model_info"]["id"] for d in result)
-        assert ids == ["a", "c"]
-
-    def test_all_excluded_returns_empty(self):
-        # When every healthy deployment has been excluded, the helper must
-        # return an empty list so the caller raises its usual no-deployments
-        # error. Returning the original list here would re-include the
-        # just-failed deployment and let weighted failover re-pick it.
-        deps = [_make_dep("a"), _make_dep("b")]
-        result = get_excluded_filtered_deployments(deps, excluded_deployment_ids=["a", "b"])
-        assert result == []
-
-    def test_excluded_set_with_unknown_ids(self):
-        deps = [_make_dep("a"), _make_dep("b")]
-        result = get_excluded_filtered_deployments(deps, excluded_deployment_ids=["zzz"])
-        assert len(result) == 2
-
-    def test_handles_missing_model_info(self):
-        deps = [
-            {"model_name": "x", "litellm_params": {"model": "gpt-4o"}},  # no model_info
-            _make_dep("b"),
-        ]
-        result = get_excluded_filtered_deployments(deps, excluded_deployment_ids=["b"])
-        assert len(result) == 1
 
 
 # ---------------------------------------------------------------------------

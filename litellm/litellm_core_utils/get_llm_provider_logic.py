@@ -96,18 +96,6 @@ def is_non_openai_azure_model(model: str) -> bool:
 _is_non_openai_azure_model = is_non_openai_azure_model
 
 
-def _is_azure_claude_model(model: str) -> bool:
-    """
-    Check if a model name contains 'claude' (case-insensitive).
-    Used to detect Claude models that need Anthropic-specific handling.
-    """
-    try:
-        model_lower: Final = model.lower()
-        return "claude" in model_lower or model_lower.startswith("claude")
-    except Exception:
-        return False
-
-
 def handle_cohere_chat_model_custom_llm_provider(
     model: str, custom_llm_provider: str | None = None
 ) -> tuple[str, str | None]:

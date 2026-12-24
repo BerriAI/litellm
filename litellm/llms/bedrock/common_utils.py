@@ -2474,11 +2474,6 @@ class BedrockModelInfo(BaseLLMModelInfo):
         return BedrockTokenCounter()
 
     @staticmethod
-    def extract_model_name_from_arn(model: str) -> str:
-        """Wrapper for standalone function. See extract_model_name_from_bedrock_arn()."""
-        return extract_model_name_from_bedrock_arn(model)
-
-    @staticmethod
     def get_non_litellm_routing_model_name(model: str) -> str:
         """Wrapper for standalone function. See strip_bedrock_routing_prefix()."""
         return strip_bedrock_routing_prefix(model)
@@ -2607,27 +2602,6 @@ class BedrockModelInfo(BaseLLMModelInfo):
         return optional_params
 
     @staticmethod
-    def _explicit_invoke_route(model: str) -> bool:
-        """
-        Check if the model is an explicit invoke route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "invoke/")
-
-    @staticmethod
-    def _explicit_agent_route(model: str) -> bool:
-        """
-        Check if the model is an explicit agent route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "agent/")
-
-    @staticmethod
-    def _explicit_agentcore_route(model: str) -> bool:
-        """
-        Check if the model is an explicit agentcore route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "agentcore/")
-
-    @staticmethod
     def _model_has_route_prefix(model: str, prefix: str) -> bool:
         """Whether a route prefix (e.g. ``mantle/``) appears as a leading path segment.
 
@@ -2649,28 +2623,6 @@ class BedrockModelInfo(BaseLLMModelInfo):
         Check if the model is an explicit mantle route (bedrock-mantle endpoint).
         """
         return BedrockModelInfo._model_has_route_prefix(model, "mantle/")
-
-    @staticmethod
-    def _explicit_converse_like_route(model: str) -> bool:
-        """
-        Check if the model is an explicit converse like route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "converse_like/")
-
-    @staticmethod
-    def _explicit_async_invoke_route(model: str) -> bool:
-        """
-        Check if the model is an explicit async invoke route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "async_invoke/")
-
-    @staticmethod
-    def _explicit_openai_route(model: str) -> bool:
-        """
-        Check if the model is an explicit openai route.
-        Used for Bedrock imported models that use OpenAI Chat Completions format.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "openai/")
 
     @staticmethod
     def get_bedrock_provider_config_for_messages_api(

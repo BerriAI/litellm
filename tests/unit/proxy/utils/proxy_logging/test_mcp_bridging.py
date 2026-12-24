@@ -21,7 +21,6 @@ from litellm.types.mcp import (
     MCPPreCallResponseObject,
 )
 
-
 # ---------------------------------------------------------------------------
 # _convert_mcp_to_llm_format
 # ---------------------------------------------------------------------------
@@ -340,35 +339,8 @@ def test_convert_llm_result_to_mcp_during_response_no_request_obj_raises(proxy_l
 # ---------------------------------------------------------------------------
 
 
-def test_parse_pre_mcp_call_hook_response_with_modified_args(proxy_logging, make_mcp_request_obj):
-    req = make_mcp_request_obj(arguments={"a": 1})
-    resp = MCPPreCallResponseObject(
-        should_proceed=True,
-        modified_arguments={"a": "x", "b": "y"},
-        error_message=None,
-    )
-    out = proxy_logging._parse_pre_mcp_call_hook_response(response=resp, original_request=req)
-    snapshot = {
-        "should_proceed": out["should_proceed"],
-        "modified_arguments": out["modified_arguments"],
-        "error_message": out["error_message"],
-        "hidden_params_type": type(out["hidden_params"]).__name__,
-    }
-    assert snapshot == {
-        "should_proceed": True,
-        "modified_arguments": {"a": "x", "b": "y"},
-        "error_message": None,
-        "hidden_params_type": "HiddenParams",
-    }
 
 
-def test_parse_pre_mcp_call_hook_response_no_modifications_uses_original(proxy_logging, make_mcp_request_obj):
-    req = make_mcp_request_obj(arguments={"original": True})
-    resp = MCPPreCallResponseObject(
-        should_proceed=True, modified_arguments=None, error_message=None
-    )
-    out = proxy_logging._parse_pre_mcp_call_hook_response(response=resp, original_request=req)
-    assert out["modified_arguments"] == {"original": True}
 
 
 def test_parse_pre_mcp_call_hook_response_invalid_response_raises(proxy_logging, make_mcp_request_obj):

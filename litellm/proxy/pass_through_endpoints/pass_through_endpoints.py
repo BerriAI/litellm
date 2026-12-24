@@ -4930,11 +4930,6 @@ class InitPassThroughEndpointHelpers:
         _registered_pass_through_routes.clear()
 
     @staticmethod
-    def get_all_registered_pass_through_routes() -> list[str]:
-        """Get all registered pass-through endpoints from the registry"""
-        return list(_registered_pass_through_routes.keys())
-
-    @staticmethod
     def _route_for_registry_lookup(route: str) -> str:
         """
         Normalize an incoming route to the bare path stored in the registry.

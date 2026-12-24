@@ -22,7 +22,6 @@ from typing_extensions import ReadOnly
 import litellm
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
 from litellm.llms.fireworks_ai.responses.transformation import FireworksAIResponsesAPIConfig
-from litellm.responses.file_search.emulated_handler import should_use_emulated_file_search
 from litellm.types.llms.openai import InputTokensDetails, ResponseAPIUsage, ResponseInputParam, ResponsesAPIResponse
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
@@ -671,12 +670,6 @@ def test_responses_call_maps_pydantic_developer_items_and_replays_pydantic_outpu
     )
 
 
-def test_file_search_tools_take_litellm_emulated_search_not_fireworks() -> None:
-    config: Final = FireworksAIResponsesAPIConfig()
-    file_search: Final = ({"type": "file_search", "vector_store_ids": ("vs_kb",)},)
-    function_tool: Final = ({"type": "function", "name": "get_weather", "parameters": {"type": "object"}},)
-    assert should_use_emulated_file_search(tools=file_search, provider_config=config)
-    assert not should_use_emulated_file_search(tools=function_tool, provider_config=config)
 
 
 def test_responses_call_sends_session_affinity_for_caller_session_id() -> None:

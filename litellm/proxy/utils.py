@@ -3491,26 +3491,6 @@ class ProxyLogging:
             return list(global_callbacks)
         return list(dict.fromkeys(dynamic_success_callbacks + global_callbacks))
 
-    def _parse_pre_mcp_call_hook_response(
-        self,
-        response: MCPPreCallResponseObject,
-        original_request: MCPPreCallRequestObject,
-    ) -> Mapping[str, object]:
-        """
-        Parse the response from the pre_mcp_tool_call_hook
-
-        1. Check if the call should proceed
-        2. Apply any argument modifications
-        3. Handle validation errors
-        """
-        result: Final = {
-            "should_proceed": response.should_proceed,
-            "modified_arguments": response.modified_arguments or original_request.arguments,
-            "error_message": response.error_message,
-            "hidden_params": response.hidden_params,
-        }
-        return result
-
     def create_mcp_request_object_from_kwargs(self, kwargs: dict) -> "MCPPreCallRequestObject":
         """
         Helper function to create MCPPreCallRequestObject from kwargs for standard pre_call_hook.
@@ -11736,16 +11716,6 @@ def is_known_model(model: str | None, llm_router: Router | None) -> bool:
         is_in_list = True
 
     return is_in_list
-
-
-def is_known_vector_store_index(index_name: str) -> bool:
-    """
-    Returns True if the vector store index is in the llm_router vector store indexes
-    """
-
-    if litellm.vector_store_index_registry is None:
-        return False
-    return index_name in litellm.vector_store_index_registry.get_vector_store_indexes()
 
 
 def join_paths(base_path: str, route: str) -> str:

@@ -140,29 +140,6 @@ def is_anthropic_web_search_tool(tool: Mapping[str, object]) -> bool:
     )
 
 
-def create_tool_name_mapping(
-    tools: Sequence[Mapping[str, object]],
-) -> dict[str, str]:
-    """
-    Create a mapping of truncated tool names to original names.
-
-    Args:
-        tools: List of tool definitions with 'name' field
-
-    Returns:
-        Dict mapping truncated names to original names (only for truncated tools)
-    """
-    mapping: Final[dict[str, str]] = {}
-    for tool in tools:
-        original_name = tool.get("name", "")
-        if not isinstance(original_name, str):
-            continue
-        truncated_name = truncate_tool_name(original_name)
-        if truncated_name != original_name:
-            mapping[truncated_name] = original_name
-    return mapping
-
-
 from openai.types.chat.chat_completion_chunk import Choice as OpenAIStreamingChoice
 
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -1052,43 +1029,6 @@ class LiteLLMAnthropicMessagesAdapter:
             or "gemini" in model.lower()
             or bedrock_model_known_to_accept_cache_points(model)
         )
-
-    @staticmethod
-    def translate_thinking_for_model(
-        thinking: AnthropicThinkingParam,
-        model: str,
-    ) -> dict[str, object]:
-        """
-        Translate Anthropic thinking parameter based on the target model.
-
-        For Claude/Anthropic models: returns {'thinking': <original_thinking>}
-            - Preserves exact budget_tokens value
-
-        For non-Claude models: returns {'reasoning_effort': <mapped_value>}
-            - Converts thinking to reasoning_effort to avoid UnsupportedParamsError
-
-        Args:
-            thinking: Anthropic thinking dict with 'type' and 'budget_tokens'
-            model: The target model name
-
-        Returns:
-            Dict with either 'thinking' or 'reasoning_effort' key
-        """
-        if LiteLLMAnthropicMessagesAdapter.is_anthropic_claude_model(
-            model
-        ) or LiteLLMAnthropicMessagesAdapter.is_bedrock_arn_model(model):
-            return {"thinking": thinking}
-        else:
-            reasoning_effort: Final = LiteLLMAnthropicMessagesAdapter.translate_anthropic_thinking_to_reasoning_effort(
-                thinking, model=model
-            )
-            if reasoning_effort:
-                return {
-                    "reasoning_effort": LiteLLMAnthropicMessagesAdapter._apply_reasoning_summary_wrapping(
-                        reasoning_effort, thinking, model, None
-                    )
-                }
-            return {}
 
     @staticmethod
     def _apply_reasoning_summary_wrapping(

@@ -21,7 +21,6 @@ from litellm.proxy.agent_endpoints.databricks_oauth import (
     DatabricksAppOAuthTokenCache,
     has_databricks_oauth,
     parse_databricks_oauth_config,
-    resolve_databricks_app_auth_header,
     resolve_databricks_backend_auth,
     without_databricks_oauth_params,
 )
@@ -489,36 +488,8 @@ async def test_flush_cache_clears_locks():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_resolve_returns_none_when_not_configured():
-    assert await resolve_databricks_app_auth_header(None) is None
-    assert await resolve_databricks_app_auth_header({"foo": "bar"}) is None
 
 
-@pytest.mark.asyncio
-async def test_resolve_returns_bearer_header():
-    from litellm.proxy.agent_endpoints.databricks_oauth import (
-        databricks_app_oauth_token_cache,
-    )
-
-    databricks_app_oauth_token_cache.flush_cache()
-
-    litellm_params = {
-        "databricks_oauth": {
-            "client_id": "resolve-cid",
-            "client_secret": "secret",
-            "workspace_url": "https://resolve.cloud.databricks.com",
-        }
-    }
-    client = _mock_http_handler(access_token="resolved-token")
-
-    with patch(
-        "litellm.proxy.agent_endpoints.databricks_oauth.get_async_httpx_client",
-        return_value=client,
-    ):
-        header = await resolve_databricks_app_auth_header(litellm_params)
-
-    assert header == {"Authorization": "Bearer resolved-token"}
 
 
 def test_parse_builds_config_from_flat_databricks_agent_fields():

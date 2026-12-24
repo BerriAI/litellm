@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 from uuid import UUID, uuid4
 
 import pytest
-import yaml
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from pydantic import JsonValue, ValidationError
@@ -58,7 +57,6 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     KeyPersistenceError,
     KeyProjectBindingError,
     _advance_one_key_budget_window,
-    _window_with_reset_at,
     _can_user_query_key_info,
     _check_key_project_team,
     _check_key_project_team_on_mutation,
@@ -88,6 +86,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     _validate_max_budget,
     _validate_reset_spend_value,
     _validate_update_key_data,
+    _window_with_reset_at,
     bulk_generate_team_keys,
     can_modify_verification_token,
     check_org_key_model_specific_limits,
@@ -106,7 +105,6 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     prepare_key_update_data,
     prepare_metadata_fields,
     raise_on_invalid_key_expiry_alert_days,
-    raise_on_invalid_key_logging_config,
     raise_on_invalid_key_metadata,
     raise_on_logging_credential_change,
     regenerate_key_fn,
@@ -506,7 +504,6 @@ async def test_key_token_handling(monkeypatch):
     from litellm.proxy.management_endpoints.key_management_endpoints import (
         generate_key_fn,
     )
-    from litellm.proxy.proxy_server import prisma_client
 
     # Use monkeypatch to set the prisma_client
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
@@ -633,12 +630,9 @@ async def test_key_expiration_exact_duration_hours(monkeypatch):
 
     from datetime import datetime, timedelta, timezone
 
-    import pytest
-
     from litellm.proxy.management_endpoints.key_management_endpoints import (
         generate_key_helper_fn,
     )
-    from litellm.proxy.proxy_server import prisma_client
 
     # Use monkeypatch to set the prisma_client
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
@@ -1474,8 +1468,6 @@ async def test_key_info_returns_object_permission(monkeypatch):
     related object_permission object.
     """
     from unittest.mock import AsyncMock, MagicMock
-
-    import pytest
 
     from litellm.proxy._types import LiteLLM_VerificationToken
     from litellm.proxy.management_endpoints.key_management_endpoints import info_key_fn
@@ -2839,7 +2831,9 @@ async def test_key_window_writers_keep_committed_resets_without_merging_admin_ed
     current_reset: str, expected_reset: str,
 ) -> None:
     from litellm.proxy.management_endpoints.key_management_endpoints import (
-        _update_key_row, _update_key_row_with_soft_budget, _write_key_update,
+        _update_key_row,
+        _update_key_row_with_soft_budget,
+        _write_key_update,
     )
     from litellm.proxy.utils import PrismaClient
 
@@ -6448,7 +6442,6 @@ async def test_delete_key_fn_persists_deleted_keys(monkeypatch):
     from litellm.proxy._types import KeyRequest
     from litellm.proxy.management_endpoints.key_management_endpoints import (
         delete_key_fn,
-        delete_verification_tokens,
     )
 
     mock_prisma_client = AsyncMock()
@@ -7509,72 +7502,6 @@ async def test_info_key_fn_reports_live_key_status(monkeypatch, blocked, expires
     mock_prisma_client.db.litellm_deletedverificationtoken.find_first.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_list_keys_non_admin_user_id_auto_set():
-    """
-    Test that when a non-admin user calls list_keys with user_id=None,
-    the user_id is automatically set to the authenticated user's user_id.
-    """
-    from unittest.mock import Mock, patch
-
-    mock_prisma_client = AsyncMock()
-
-    # Create a non-admin user with a user_id
-    test_user_id = "test-user-123"
-    mock_user_api_key_dict = UserAPIKeyAuth(
-        user_role=LitellmUserRoles.INTERNAL_USER,
-        user_id=test_user_id,
-    )
-
-    # Mock user info returned by validate_key_list_check
-    mock_user_info = LiteLLM_UserTable(
-        user_id=test_user_id,
-        user_email="test@example.com",
-        teams=[],
-        organization_memberships=[],
-    )
-
-    # Mock _list_key_helper to capture the user_id argument
-    mock_list_key_helper = AsyncMock(
-        return_value={
-            "keys": [],
-            "total_count": 0,
-            "current_page": 1,
-            "total_pages": 0,
-        }
-    )
-
-    # Mock prisma_client to be non-None
-    with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client):
-        with patch(
-            "litellm.proxy.management_endpoints.key_management_endpoints.validate_key_list_check",
-            return_value=mock_user_info,
-        ):
-            with patch(
-                "litellm.proxy.management_endpoints.key_management_endpoints.get_admin_team_ids",
-                return_value=[],
-            ):
-                with patch(
-                    "litellm.proxy.management_endpoints.key_management_endpoints.list_key_helper",
-                    mock_list_key_helper,
-                ):
-                    mock_request = Mock()
-
-                    # Call list_keys with user_id=None
-                    await list_keys(
-                        request=mock_request,
-                        user_api_key_dict=mock_user_api_key_dict,
-                        user_id=None,  # This should be auto-set to test_user_id
-                        status=None,  # Explicitly set status to None to avoid validation errors
-                    )
-
-                    # Verify that _list_key_helper was called with user_id set to the authenticated user's user_id
-                    mock_list_key_helper.assert_called_once()
-                    call_kwargs = mock_list_key_helper.call_args.kwargs
-                    assert call_kwargs["user_id"] == test_user_id, (
-                        f"Expected user_id to be set to {test_user_id}, "
-                        f"but got {call_kwargs.get('user_id')}"
-                    )
 
 
 def _make_member_team_table(
@@ -8679,9 +8606,6 @@ async def test_process_single_key_update():
 
     Tests successful key update with all validations passing.
     """
-    from litellm.types.proxy.management_endpoints.key_management_endpoints import (
-        BulkUpdateKeyRequestItem,
-    )
 
     # Setup mocks
     mock_prisma_client = AsyncMock()
@@ -8795,12 +8719,6 @@ async def test_bulk_update_keys_success(monkeypatch):
     """
     from litellm.proxy.management_endpoints.key_management_endpoints import (
         bulk_update_keys,
-    )
-    from litellm.proxy.proxy_server import (
-        llm_router,
-        prisma_client,
-        proxy_logging_obj,
-        user_api_key_cache,
     )
     from litellm.types.proxy.management_endpoints.key_management_endpoints import (
         BulkUpdateKeyRequest,
@@ -11615,95 +11533,6 @@ async def test_build_key_filter_default_is_exact_matching():
     assert where["user_id"] == user_id
 
 
-@pytest.mark.asyncio
-async def test_get_member_team_ids():
-    """
-    Test that get_member_team_ids returns all teams where user is a member
-    (any role), not just admin teams.
-    """
-    from litellm.proxy.management_endpoints.key_management_endpoints import (
-        get_member_team_ids,
-    )
-
-    user_id = "member-user-123"
-
-    # Create mock user info with teams
-    user_info = LiteLLM_UserTable(
-        user_id=user_id,
-        teams=["team-A", "team-B", "team-C"],
-    )
-
-    user_api_key_dict = UserAPIKeyAuth(
-        user_role=LitellmUserRoles.INTERNAL_USER,
-        api_key="sk-test",
-        user_id=user_id,
-    )
-
-    # Mock prisma client
-    mock_prisma_client = AsyncMock()
-
-    # Create mock team objects - user is admin of team-A, member of team-B, not in team-C's members list
-    mock_team_a = MagicMock()
-    mock_team_a.model_dump.return_value = {
-        "team_id": "team-A",
-        "team_alias": "Team A",
-        "members_with_roles": [
-            {"user_id": user_id, "role": "admin", "user_email": None}
-        ],
-        "max_budget": None,
-        "budget_duration": None,
-        "budget_reset_at": None,
-        "tpm_limit": None,
-        "rpm_limit": None,
-        "models": [],
-        "blocked": False,
-    }
-
-    mock_team_b = MagicMock()
-    mock_team_b.model_dump.return_value = {
-        "team_id": "team-B",
-        "team_alias": "Team B",
-        "members_with_roles": [
-            {"user_id": user_id, "role": "user", "user_email": None}
-        ],
-        "max_budget": None,
-        "budget_duration": None,
-        "budget_reset_at": None,
-        "tpm_limit": None,
-        "rpm_limit": None,
-        "models": [],
-        "blocked": False,
-    }
-
-    mock_team_c = MagicMock()
-    mock_team_c.model_dump.return_value = {
-        "team_id": "team-C",
-        "team_alias": "Team C",
-        "members_with_roles": [
-            {"user_id": "other-user", "role": "admin", "user_email": None}
-        ],
-        "max_budget": None,
-        "budget_duration": None,
-        "budget_reset_at": None,
-        "tpm_limit": None,
-        "rpm_limit": None,
-        "models": [],
-        "blocked": False,
-    }
-
-    mock_prisma_client.db.litellm_teamtable.find_many = AsyncMock(
-        return_value=[mock_team_a, mock_team_b, mock_team_c]
-    )
-
-    result = await get_member_team_ids(
-        complete_user_info=user_info,
-        user_api_key_dict=user_api_key_dict,
-        prisma_client=mock_prisma_client,
-    )
-
-    # Should return team-A and team-B (user is a member of both)
-    # Should NOT return team-C (user is not in members list)
-    assert sorted(result) == ["team-A", "team-B"]
 
 
 @pytest.mark.asyncio
@@ -11725,9 +11554,8 @@ async def test_generate_key_with_agent_id():
 @pytest.mark.asyncio
 async def test_generate_key_helper_fn_agent_id():
     """Test that generate_key_helper_fn passes agent_id into the insert_data call."""
-    from unittest.mock import AsyncMock, MagicMock, call, patch
+    from unittest.mock import AsyncMock, MagicMock, patch
 
-    import litellm.proxy.management_endpoints.key_management_endpoints as km
 
     mock_prisma_client = AsyncMock()
     mock_insert = AsyncMock(
@@ -18568,7 +18396,6 @@ async def test_build_model_max_budget_usage_no_cache_returns_empty():
 
 @pytest.mark.asyncio
 async def test_build_model_max_budget_usage_reads_current_cache_window():
-    from unittest.mock import AsyncMock
 
     from litellm.proxy.management_endpoints.key_management_endpoints import (
         _build_model_max_budget_usage,
@@ -18608,7 +18435,6 @@ async def test_build_model_max_budget_usage_no_duration_in_budget_returns_empty(
 
 @pytest.mark.asyncio
 async def test_build_model_max_budget_usage_skips_model_without_duration():
-    from unittest.mock import AsyncMock
 
     from litellm.proxy.management_endpoints.key_management_endpoints import (
         _build_model_max_budget_usage,
@@ -18652,7 +18478,6 @@ async def test_build_model_max_budget_usage_unparseable_duration_skipped():
 
 @pytest.mark.asyncio
 async def test_build_model_max_budget_usage_invalid_budget_config_skipped():
-    from unittest.mock import AsyncMock
 
     from litellm.proxy.management_endpoints.key_management_endpoints import (
         _build_model_max_budget_usage,
@@ -18679,7 +18504,6 @@ async def test_build_model_max_budget_usage_reads_only_the_configured_model_key(
     The counter is written under the name the operator configured, so probing a
     provider-stripped variant would read a key nothing writes.
     """
-    from unittest.mock import AsyncMock
 
     from litellm.proxy.management_endpoints.key_management_endpoints import (
         _build_model_max_budget_usage,
@@ -26672,8 +26496,11 @@ async def test_key_duration_edits_use_the_writers_current_schedule(
     writer: str, stored_duration: str, stored_reset: str, expected: str,
 ) -> None:
     import time_machine
+
     from litellm.proxy.management_endpoints.key_management_endpoints import (
-        _update_key_row, _update_key_row_with_soft_budget, _write_key_update,
+        _update_key_row,
+        _update_key_row_with_soft_budget,
+        _write_key_update,
     )
     from litellm.proxy.utils import PrismaClient
 

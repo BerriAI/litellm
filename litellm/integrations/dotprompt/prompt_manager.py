@@ -360,29 +360,6 @@ class PromptManager:
 
         return {"content": template_content.strip(), "metadata": frontmatter}
 
-    def json_to_prompt_file(self, prompt_data: _PromptFileJson) -> str:
-        """Convert JSON prompt data to .prompt file format.
-
-        Args:
-            prompt_data: Dictionary with 'content' and 'metadata' keys
-
-        Returns:
-            String content in .prompt file format
-        """
-        content: Final = prompt_data.get("content", "")
-        metadata: Final = prompt_data.get("metadata", {})
-
-        if not metadata:
-            # No metadata, return just the content
-            return content
-
-        # Convert metadata to YAML frontmatter
-        import yaml
-
-        frontmatter_yaml: Final = yaml.dump(metadata, default_flow_style=False)
-
-        return f"---\n{frontmatter_yaml}---\n{content}"
-
     def get_all_prompts_as_json(self) -> dict[str, PromptJsonEntry]:
         """Get all loaded prompts in JSON format.
 

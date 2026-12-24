@@ -1930,24 +1930,6 @@ class BedrockJsonlFilesTransformation:
     Transforms OpenAI /v1/files/* requests to Bedrock S3 file uploads for batch processing
     """
 
-    def transform_openai_file_content_to_bedrock_file_content(
-        self, openai_file_content: FileTypes | None = None
-    ) -> tuple[str, str]:
-        """
-        Transforms OpenAI FileContentRequest to Bedrock S3 file format
-        """
-
-        if openai_file_content is None:
-            raise ValueError("contents of file are None")
-        # Read the content of the file
-        file_content: Final = self._get_content_from_openai_file(openai_file_content)
-
-        batch_input_lines: Final = _parse_batch_jsonl(file_content)
-        bedrock_jsonl_content: Final = BedrockFilesConfig().transform_batch_input_lines(batch_input_lines)
-        bedrock_jsonl_string: Final = "\n".join(json.dumps(item) for item in bedrock_jsonl_content)
-        first_model: Final = batch_input_lines[0].record.get("body", {}).get("model", "") if batch_input_lines else ""
-        return bedrock_jsonl_string, _batch_s3_object_name(first_model)
-
     def _get_content_from_openai_file(self, openai_file_content: FileTypes) -> str:
         """
         Helper to extract content from various OpenAI file types and return as string.

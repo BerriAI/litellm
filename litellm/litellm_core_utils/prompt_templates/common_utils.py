@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar, cast
 
 from pydantic import TypeAdapter
 
-import litellm
 from litellm.constants import GEMINI_FILE_INSPECTION_KEYS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
@@ -1568,40 +1567,6 @@ def filter_value_from_dict(dictionary: dict, key: str, depth: int = 0) -> Mappin
     return dictionary
 
 
-def migrate_file_to_image_url(
-    message: "ChatCompletionFileObject",
-) -> "ChatCompletionImageObject":
-    """
-    Migrate file to image_url
-    """
-    from litellm.types.llms.openai import (
-        ChatCompletionImageObject,
-        ChatCompletionImageUrlObject,
-    )
-
-    file_sub: Final = message.get("file")
-    if file_sub is None:
-        raise litellm.BadRequestError(
-            message="Content block has type='file' but is missing the required 'file' field",
-            model=None,
-            llm_provider=None,
-        )
-    file_id: Final = file_sub.get("file_id")
-    file_data: Final = file_sub.get("file_data")
-    format: Final = file_sub.get("format")
-    if not file_id and not file_data:
-        raise ValueError("file_id and file_data are both None")
-    image_url_object: Final = ChatCompletionImageObject(
-        type="image_url",
-        image_url=ChatCompletionImageUrlObject(
-            url=cast(str, file_id or file_data),
-        ),
-    )
-    if format and isinstance(image_url_object["image_url"], dict):
-        image_url_object["image_url"]["format"] = format
-    return image_url_object
-
-
 def get_last_user_message(messages: list[AllMessageValues]) -> str | None:
     """
     Get the last consecutive block of messages from the user.
@@ -1698,42 +1663,6 @@ def add_system_prompt_to_messages(
 
     system_message: Final[AllMessageValues] = {"role": "system", "content": system_prompt}
     return [system_message, *messages]
-
-
-def convert_prefix_message_to_non_prefix_messages(
-    messages: list[AllMessageValues],
-) -> list[AllMessageValues]:
-    """
-    For models that don't support {prefix: true} in messages, we need to convert the prefix message to a non-prefix message.
-
-    Use prompt:
-
-    {"role": "assistant", "content": "value", "prefix": true} -> [
-        {
-            "role": "system",
-            "content": "You are a helpful assistant. You are given a message and you need to respond to it. You are also given a generated content. You need to respond to the message in continuation of the generated content. Do not repeat the same content. Your response should be in continuation of this text: ",
-        },
-        {
-            "role": "assistant",
-            "content": message["content"],
-        },
-    ]
-
-    do this in place
-    """
-    new_messages: Final[list[AllMessageValues]] = []
-    for message in messages:
-        if message.get("prefix"):
-            new_messages.append(
-                {
-                    "role": "system",
-                    "content": "You are a helpful assistant. You are given a message and you need to respond to it. You are also given a generated content. You need to respond to the message in continuation of the generated content. Do not repeat the same content. Your response should be in continuation of this text: ",
-                }
-            )
-            new_messages.append({**{k: v for k, v in message.items() if k != "prefix"}})
-        else:
-            new_messages.append(message)
-    return new_messages
 
 
 def _extract_base64_data(image_url: str) -> str:

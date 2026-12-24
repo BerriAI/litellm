@@ -25,7 +25,6 @@ from litellm.llms.bedrock.responses.transformation import (
     _without_disabled_reasoning_effort,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-from litellm.responses.file_search.emulated_handler import should_use_emulated_file_search
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager
@@ -343,16 +342,6 @@ class TestUnsupportedToolDrop:
         assert litellm.supports_web_search(model=model) is True
 
 
-class TestFileSearchEmulation:
-    """bedrock-runtime runs no server-side tools, so a file_search tool must take the emulated path."""
-
-    def test_file_search_tool_is_routed_to_emulation(self):
-        tools = [{"type": "file_search", "vector_store_ids": ["vs_1"]}]
-        assert should_use_emulated_file_search(tools, _cfg()) is True
-
-    def test_plain_function_tools_skip_emulation(self):
-        tools = [{"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}]
-        assert should_use_emulated_file_search(tools, _cfg()) is False
 
 
 class TestCodexHistoryNormalization:

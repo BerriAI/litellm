@@ -335,17 +335,6 @@ def test_azure_ai_agents_handler_url_builders():
     assert status_url == f"{api_base}/threads/{thread_id}/runs/{run_id}?api-version={api_version}"
 
 
-def test_azure_ai_agents_is_agents_route():
-    """
-    Test the is_azure_ai_agents_route detection method.
-    """
-    from litellm.llms.azure_ai.agents.transformation import AzureAIAgentsConfig
-
-    assert AzureAIAgentsConfig.is_azure_ai_agents_route("azure_ai/agents/asst_123") is True
-    assert AzureAIAgentsConfig.is_azure_ai_agents_route("agents/asst_123") is True
-
-    assert AzureAIAgentsConfig.is_azure_ai_agents_route("azure_ai/gpt-4") is False
-    assert AzureAIAgentsConfig.is_azure_ai_agents_route("gpt-4") is False
 
 
 def test_azure_ai_agents_provider_detection():

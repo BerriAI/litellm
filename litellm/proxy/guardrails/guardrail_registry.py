@@ -1303,32 +1303,6 @@ class InMemoryGuardrailHandler:
 
         return _guardrail_callback
 
-    def update_in_memory_guardrail(
-        self,
-        guardrail_id: str,
-        guardrail: Guardrail,
-        source: Literal["db", "config"] = "db",
-        *,
-        reject_invalid_logging_only_scope: bool = False,
-    ) -> None:
-        """
-        Update a guardrail in memory: a changed name or litellm_params rebuilds the
-        live callback from the new row (fail-closed: an invalid row keeps the
-        previous instance and raises), anything else only refreshes the stored row
-        """
-        updated_guardrail: Final = cast(Guardrail, {**guardrail, "guardrail_id": guardrail_id})
-        if self._has_guardrail_params_changed(guardrail_id, updated_guardrail):
-            self.reinitialize_guardrail(
-                guardrail=updated_guardrail,
-                source=source,
-                reject_invalid_logging_only_scope=reject_invalid_logging_only_scope,
-            )
-            return
-        if reject_invalid_logging_only_scope:
-            self._reject_invalid_logging_only_scope(guardrail_id, updated_guardrail)
-        self.IN_MEMORY_GUARDRAILS[guardrail_id] = updated_guardrail
-        self._sources[guardrail_id] = source
-
     def delete_in_memory_guardrail(self, guardrail_id: str) -> None:
         """
         Delete a guardrail in memory and remove from litellm callbacks.

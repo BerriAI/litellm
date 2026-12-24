@@ -1,19 +1,26 @@
-import asyncio, importlib, json, litellm, pytest
+import asyncio
+import importlib
+import json
+from collections.abc import Iterator
+from typing import Final
+from unittest.mock import patch
+
+import pytest
 import respx
 from httpx import Response
-from typing import Final
 from pydantic import BaseModel, ConfigDict, JsonValue
 
-
+import litellm
+from litellm import completion
 from litellm.llms.bedrock.common_utils import (
-    bedrock_converse_resolves_tool_schema_defs,
     AmazonBedrockGlobalConfig,
     BedrockModelInfo,
     NativeOutputFallback,
+    bedrock_converse_resolves_tool_schema_defs,
+    bedrock_model_name_without_provider,
     bedrock_native_output_is_opt_in,
     bedrock_refuses_logit_bias,
     bedrock_strict_tools_fallback,
-    bedrock_model_name_without_provider,
     deployment_model_info,
     extract_model_name_from_bedrock_arn,
     for_bedrock_json_tool_retry,
@@ -26,11 +33,8 @@ from litellm.llms.bedrock.common_utils import (
     strip_bedrock_throughput_suffix,
     without_bedrock_native_output_opt_in,
 )
-from collections.abc import Iterator
-from litellm import completion
 from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
-from unittest.mock import patch
 
 # --------------------------------------------------------------------------- #
 # get_bedrock_response_stream_shape lazy-load tests                           #
@@ -381,57 +385,8 @@ def test_model_has_route_prefix_exercises_both_branches():
     assert BedrockModelInfo._model_has_route_prefix("bedrock_mantle/openai.gpt-5.5", "mantle/") is False
 
 
-@pytest.mark.parametrize(
-    "route_method, token",
-    [
-        (BedrockModelInfo._explicit_converse_route, "converse"),
-        (BedrockModelInfo._explicit_converse_like_route, "converse_like"),
-        (BedrockModelInfo._explicit_invoke_route, "invoke"),
-        (BedrockModelInfo._explicit_async_invoke_route, "async_invoke"),
-        (BedrockModelInfo._explicit_agent_route, "agent"),
-        (BedrockModelInfo._explicit_agentcore_route, "agentcore"),
-        (BedrockModelInfo._explicit_claude_platform_route, "claude_platform"),
-        (BedrockModelInfo._explicit_openai_route, "openai"),
-    ],
-    ids=[
-        "converse",
-        "converse_like",
-        "invoke",
-        "async_invoke",
-        "agent",
-        "agentcore",
-        "claude_platform",
-        "openai",
-    ],
-)
-def test_explicit_route_helpers_match_token_only_as_path_segment(route_method, token):
-    """Each migrated ``_explicit_*_route`` matches its token only as a path segment.
-
-    A leading segment (start of the id or right after a ``/``) matches; the token
-    glued onto a preceding segment does not. Reverting any method to the old
-    ``"<token>/" in model`` substring check makes the non-segment case return True
-    and fails this test.
-    """
-    # leading-segment forms match
-    assert route_method(f"{token}/some-model") is True
-    assert route_method(f"bedrock/{token}/some-model") is True
-    # the token only as a non-segment substring must not match
-    assert route_method(f"x{token}/y") is False
 
 
-def test_explicit_invoke_route_does_not_match_async_invoke():
-    """``invoke/`` must not substring-match ``async_invoke/`` models.
-
-    This is the concrete improvement of the segment-boundary migration: the old
-    ``"invoke/" in model`` check wrongly classified async-invoke models as the
-    invoke route.
-    """
-    async_invoke_model = "async_invoke/twelvelabs.marengo-embed-2-7-v1:0"
-    assert BedrockModelInfo._explicit_invoke_route(async_invoke_model) is False
-    assert BedrockModelInfo._explicit_invoke_route(f"bedrock/{async_invoke_model}") is False
-    # ...while async_invoke/ is still detected as its own route.
-    assert BedrockModelInfo._explicit_async_invoke_route(async_invoke_model) is True
-    assert BedrockModelInfo._explicit_async_invoke_route(f"bedrock/{async_invoke_model}") is True
 
 
 def test_capability_lookups_fall_back_to_base_model_when_regional_entry_lacks_field(monkeypatch):
@@ -1959,9 +1914,6 @@ class TestBedrockModelInfoWrappers:
         for model in test_cases:
             assert BedrockModelInfo.get_base_model(model) == get_bedrock_base_model(model)
 
-    def test_extract_model_name_from_arn_matches_standalone(self):
-        arn = "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/my-model"
-        assert BedrockModelInfo.extract_model_name_from_arn(arn) == extract_model_name_from_bedrock_arn(arn)
 
     def test_get_non_litellm_routing_model_name_matches_standalone(self):
         model = "bedrock/converse/claude-3"
@@ -2534,6 +2486,7 @@ class TestBedrockGovCloudSupport:
 @pytest.mark.parametrize("missing", ["botocore", "unrelated_dependency"])
 def test_event_decoder_reports_only_missing_aws_dependency(missing):
     from unittest.mock import patch
+
     from litellm.llms.bedrock.common_utils import BedrockEventStreamDecoderBase
 
     failure = ModuleNotFoundError("missing dependency", name=missing)

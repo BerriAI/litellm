@@ -9,13 +9,11 @@ from typing import Final
 
 import pytest
 
-
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.patterns import (
     PATTERN_CATEGORIES,
     PATTERN_DESCRIPTIONS,
     PATTERN_DISPLAY_NAMES,
     PREBUILT_PATTERNS,
-    get_all_pattern_names,
     get_compiled_pattern,
     get_pattern_metadata,
 )
@@ -66,18 +64,6 @@ def test_display_names_user_friendly():
     assert email_pattern["display_name"] == "Email Address"
 
 
-def test_pattern_compilation():
-    """
-    Test that patterns can be compiled into regex objects
-    """
-    pattern_names = get_all_pattern_names()
-
-    assert len(pattern_names) > 0
-
-    for pattern_name in pattern_names:
-        compiled_pattern = get_compiled_pattern(pattern_name)
-        assert compiled_pattern is not None
-        assert hasattr(compiled_pattern, "match")
 
 
 def test_pattern_compilation_error():

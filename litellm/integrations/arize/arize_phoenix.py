@@ -92,36 +92,6 @@ class ArizePhoenixLogger(OpenTelemetry):
             self.config.exporter,
         )
 
-    def flush_tracer_providers(self) -> None:
-        """
-        Flush all cached per-project providers and the shared span processor.
-
-        Call on graceful proxy shutdown. Do not call on LRU eviction — in-flight
-        spans may still reference evicted providers.
-        """
-        if getattr(self, "_use_injected_tracer_provider", False):
-            return
-
-        shared_processor: Final[SpanProcessor | None] = getattr(self, "_shared_span_processor", None)
-        if shared_processor is not None:
-            try:
-                shared_processor.force_flush()
-            except Exception as e:
-                verbose_logger.debug(
-                    "ArizePhoenixLogger: shared span processor force_flush failed: %s",
-                    e,
-                )
-
-        with getattr(self, "_project_providers_lock", threading.Lock()):
-            project_providers: Final[Mapping[str, TracerProvider]] = getattr(self, "_project_providers", {})
-            providers: Final = list(project_providers.values())
-
-        for provider in providers:
-            try:
-                provider.force_flush()
-            except Exception as e:
-                verbose_logger.debug("ArizePhoenixLogger: TracerProvider force_flush failed: %s", e)
-
     def _get_litellm_resource_for_project(self, project_name: str):
         """
         Build an OTEL Resource with project routing attrs that win over env detector.

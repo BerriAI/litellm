@@ -511,20 +511,6 @@ class TeamModelNameTranslator:
         return tuple(TeamModelNameTranslator._response_to_lookup_map(model_names, internal_to_public).items())
 
     @staticmethod
-    def translate_listing(
-        model_names: list[str],
-        llm_router: Router | None,
-        general_settings: Mapping[str, object],
-    ) -> list[str]:
-        """Public-name view of `model_names` (the `response_id` of each listing
-        entry). Sibling deployments sharing a public name collapse to one entry
-        while preserving order; unmapped names pass through.
-        """
-        return [
-            entry[0] for entry in TeamModelNameTranslator.listing_entries(model_names, llm_router, general_settings)
-        ]
-
-    @staticmethod
     def resolve_public_name(
         model_id: str,
         available_models: list[str],

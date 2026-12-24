@@ -37,7 +37,6 @@ from litellm.llms.anthropic.messages.adapters.handler import (
 from litellm.llms.anthropic.messages.adapters.transformation import (
     AnthropicAdapter,
     LiteLLMAnthropicMessagesAdapter,
-    create_tool_name_mapping,
     truncate_tool_name,
 )
 from litellm.llms.anthropic.messages.native.mid_conversation_system import (
@@ -2927,26 +2926,6 @@ def test_cache_control_fix_does_not_broaden_claude_detection():
     assert LiteLLMAnthropicMessagesAdapter.is_anthropic_claude_model(CACHE_CONTROL_BEDROCK_ARN_MODEL) is False
 
 
-def test_thinking_preserved_for_bedrock_arn_inference_profile():
-    """
-    Regression: opaque Bedrock Application Inference Profile ARNs hide the underlying
-    Claude model name, so on /v1/messages a `thinking` param must be preserved as
-    `thinking` (not rewritten to `reasoning_effort`). Otherwise `additional_drop_params:
-    ["thinking"]` runs after the rewrite and has nothing left to drop, and the Bedrock
-    Converse body re-expands reasoning_effort back into additionalModelRequestFields.thinking.
-    """
-    adapter = LiteLLMAnthropicMessagesAdapter()
-    thinking = {"type": "enabled", "budget_tokens": 1024}
-
-    new_kwargs = {"model": CACHE_CONTROL_BEDROCK_ARN_MODEL}
-    adapter._translate_thinking_to_openai(cast(Any, {"thinking": thinking}), cast(Any, new_kwargs))
-
-    assert new_kwargs["thinking"] == thinking
-    assert "reasoning_effort" not in new_kwargs
-
-    assert LiteLLMAnthropicMessagesAdapter.translate_thinking_for_model(thinking, CACHE_CONTROL_BEDROCK_ARN_MODEL) == {
-        "thinking": thinking
-    }
 
 
 def test_thinking_still_translated_to_reasoning_effort_for_non_claude_model():
@@ -3917,29 +3896,8 @@ def test_truncate_tool_name_avoids_collisions():
     assert result1 != result2  # Different hashes prevent collision
 
 
-def test_create_tool_name_mapping_no_long_names():
-    """Mapping should be empty when no names need truncation."""
-    tools = [
-        {"name": "get_weather"},
-        {"name": "search_web"},
-    ]
-    mapping = create_tool_name_mapping(tools)
-    assert mapping == {}
 
 
-def test_create_tool_name_mapping_with_long_names():
-    """Mapping should contain entries for truncated names."""
-    long_name = "a_very_long_tool_name_that_exceeds_the_64_character_limit_imposed_by_openai"
-    tools = [
-        {"name": "short_name"},
-        {"name": long_name},
-    ]
-    mapping = create_tool_name_mapping(tools)
-
-    assert len(mapping) == 1
-    truncated = truncate_tool_name(long_name)
-    assert truncated in mapping
-    assert mapping[truncated] == long_name
 
 
 def test_translate_anthropic_tools_with_long_names():

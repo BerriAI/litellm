@@ -119,22 +119,6 @@ class _PrismaClient(Protocol):
     def db(self) -> _PrismaDb: ...
 
 
-async def invalidate_access_group_cache(access_group_id: str) -> None:
-    """
-    Drop an access group entry from both the in-memory and Redis caches.
-
-    Uses a lazy import of user_api_key_cache and proxy_logging_obj from proxy_server
-    to avoid circular imports, following the same pattern as key_management_endpoints.
-    """
-    from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
-
-    await delete_cache_access_object(
-        access_group_id=access_group_id,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-    )
-
-
 async def invalidate_access_group_caches(access_group_ids: Sequence[str]) -> None:
     """One pipelined broadcast, so a write touching many groups cannot pass the publisher's pending cap."""
     from litellm.proxy.proxy_server import user_api_key_cache

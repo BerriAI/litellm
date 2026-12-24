@@ -736,22 +736,6 @@ async def _find_mcp_server_identifier_conflict(
     return None
 
 
-async def find_mcp_server_identifier_conflict(
-    prisma_client: PrismaClient,
-    *,
-    server_name: str | None,
-    alias: str | None,
-    exclude_server_id: str | None,
-) -> McpIdentifierConflict | None:
-    """Unlocked identifier-collision check, for callers outside a write path."""
-    return await _find_mcp_server_identifier_conflict(
-        _mcp_server_table_actions(prisma_client),
-        server_name=server_name,
-        alias=alias,
-        exclude_server_id=exclude_server_id,
-    )
-
-
 def _advisory_lock_key(name: str) -> int:
     """Signed 64-bit Postgres advisory-lock key for ``name``: BLAKE2b-64, or the
     first 8 bytes of SHA-256 when fips_mode is on."""
@@ -1057,46 +1041,6 @@ async def get_mcp_servers(prisma_client: PrismaClient, server_ids: Iterable[str]
         }
     )
     return list(_readable_mcp_servers(_mcp_servers))
-
-
-async def get_mcp_servers_by_verificationtoken(prisma_client: PrismaClient, token: str) -> list[str]:
-    """
-    Returns the mcp servers from the db for the verification token
-    """
-    verification_token_record: (
-        prisma_db_models.LiteLLM_VerificationToken | None
-    ) = await _verification_token_table_actions(prisma_client).find_unique(
-        where={
-            "token": token,
-        },
-        include={
-            "object_permission": True,
-        },
-    )
-
-    mcp_servers: list[str] | None = []
-    if verification_token_record is not None and verification_token_record.object_permission is not None:
-        mcp_servers = verification_token_record.object_permission.mcp_servers
-    return mcp_servers or []
-
-
-async def get_mcp_servers_by_team(prisma_client: PrismaClient, team_id: str) -> list[str]:
-    """
-    Returns the mcp servers from the db for the team id
-    """
-    team_record: prisma_db_models.LiteLLM_TeamTable | None = await _team_table_actions(prisma_client).find_unique(
-        where={
-            "team_id": team_id,
-        },
-        include={
-            "object_permission": True,
-        },
-    )
-
-    mcp_servers: list[str] | None = []
-    if team_record is not None and team_record.object_permission is not None:
-        mcp_servers = team_record.object_permission.mcp_servers
-    return mcp_servers or []
 
 
 async def _delete_server_row(

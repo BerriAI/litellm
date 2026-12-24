@@ -335,10 +335,6 @@ class AgentResponse(LiteLLMBaseModel):
     updated_by: str | None = None
 
 
-class ListAgentsResponse(LiteLLMBaseModel):
-    agents: list[AgentResponse]
-
-
 class AgentCreateRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 

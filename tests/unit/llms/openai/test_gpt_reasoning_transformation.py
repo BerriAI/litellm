@@ -346,15 +346,6 @@ def test_a_deployments_declared_levels_outrank_the_levels_its_row_lists(gpt5_con
     assert params["reasoning_effort"] == unlisted
 
 
-# GPT-5-Codex specific tests
-def test_gpt5_codex_model_detection(gpt5_config: OpenAIGPT5Config):
-    """Test that GPT-5-Codex models are correctly detected as GPT-5 models."""
-    assert gpt5_config.is_model_gpt_5_model("gpt-5-codex")
-    assert gpt5_config.is_model_gpt_5_codex_model("gpt-5-codex")
-
-    # Regular GPT-5 models should not be detected as codex
-    assert not gpt5_config.is_model_gpt_5_codex_model("gpt-5")
-    assert not gpt5_config.is_model_gpt_5_codex_model("gpt-5-mini")
 
 
 def test_gpt5_codex_supports_reasoning_effort(config: OpenAIConfig):
@@ -810,28 +801,6 @@ def test_gpt5_minimal_dict_accepted_for_supported_model(config: OpenAIConfig):
     assert params["reasoning_effort"] == "minimal"
 
 
-def test_gpt5_minimal_explicitly_disabled_check(gpt5_config: OpenAIGPT5Config):
-    """_is_reasoning_effort_level_explicitly_disabled returns True only for explicit False entries.
-
-    Models with supports_minimal_reasoning_effort=false → disabled.
-    Models with supports_minimal_reasoning_effort=true (or missing) → not disabled.
-    Provider-prefixed models (openai/gpt-5.4-mini) are normalized before lookup.
-    """
-    assert gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "gpt-5.4-mini", "minimal"
-    )
-    assert gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "gpt-5.4-nano", "minimal"
-    )
-    assert gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "openai/gpt-5.4-mini", "minimal"
-    )
-    assert gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "gpt-5.4", "minimal"
-    )
-    assert gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "gpt-5.4-pro", "minimal"
-    )
 
 
 def test_is_explicitly_disabled_factory_minimal():
@@ -924,20 +893,6 @@ def test_gpt5_unknown_model_passes_through_low(config: OpenAIConfig):
     assert params["reasoning_effort"] == "low"
 
 
-def test_gpt5_low_explicitly_disabled_check(gpt5_config: OpenAIGPT5Config):
-    """supports_low_reasoning_effort=false → disabled; missing/true → not disabled."""
-    assert gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "gpt-5.5-pro", "low"
-    )
-    assert gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "gpt-5.5-pro-2026-04-23", "low"
-    )
-    assert not gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "gpt-5.5", "low"
-    )
-    assert not gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "gpt-5.4", "low"
-    )
 
 
 def test_gpt5_normalizes_reasoning_effort_dict_with_summary(config: OpenAIConfig):

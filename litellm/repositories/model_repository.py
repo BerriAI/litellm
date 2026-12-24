@@ -102,11 +102,6 @@ class ModelRepository(BaseRepository[LiteLLM_ProxyModelTable]):
         records: Final = await self.table.find_many()
         return self._to_model_list(records)
 
-    async def find_unblocked(self) -> list[LiteLLM_ProxyModelTable]:
-        """Find all models that are not blocked."""
-        records: Final = await self.table.find_many(where={"blocked": False})
-        return self._to_model_list(records)
-
     async def find_all_except(self, model_id: str) -> Sequence[LiteLLM_ProxyModelTable]:
         """Find every model except the row currently being updated."""
         records: Final = await self.table.find_many(where={"model_id": {"not": model_id}})

@@ -315,48 +315,6 @@ class VectorStoreRegistry:
                 return vector_store
         return None
 
-    def pop_vector_stores_to_run(
-        self, non_default_params: MutableMapping[str, object], tools: list[dict[str, object]] | None = None
-    ) -> list[LiteLLM_ManagedVectorStore]:
-        """
-        Pops the vector stores to run with their tool parameters merged.
-
-        Primary function to use for vector store pre call hook.
-
-        Args:
-            non_default_params: Parameters dict to pop vector_store_ids from
-            tools: Optional list of tools to extract vector store params from
-
-        Returns:
-            List of vector stores with tool parameters merged into litellm_params
-        """
-        # Pop vector_store_ids from params
-        vector_store_ids: Final = [*listed_vector_store_ids(non_default_params.pop("vector_store_ids", None))]
-
-        # Extract params from tools and collect IDs
-        params_by_id = self.get_and_pop_recognised_vector_store_tools(tools=tools, vector_store_ids=vector_store_ids)
-
-        vector_stores_to_run: Final[list[LiteLLM_ManagedVectorStore]] = []
-
-        for vector_store_id in vector_store_ids:
-            for vector_store in self.vector_stores:
-                if vector_store.get("vector_store_id") == vector_store_id:
-                    # Create a copy to avoid modifying the registry
-                    vector_store_copy = vector_store.copy()
-
-                    # Merge tool params if they exist
-                    if vector_store_id in params_by_id:
-                        existing_params = vector_store_copy.get("litellm_params", {}) or {}
-                        tool_params_dict = params_by_id[vector_store_id].to_dict()
-                        # Tool params take precedence over existing params
-                        tool_params_dict.update(existing_params)
-                        vector_store_copy["litellm_params"] = tool_params_dict
-
-                    vector_stores_to_run.append(vector_store_copy)
-                    break
-
-        return vector_stores_to_run
-
     async def pop_vector_stores_to_run_with_db_fallback(
         self,
         non_default_params: MutableMapping[str, object],

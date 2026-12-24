@@ -20,7 +20,6 @@ from litellm.proxy.utils import (
     get_available_models_for_user,
     hash_token,
     is_known_model,
-    is_known_vector_store_index,
     model_dump_with_preserved_fields,
     validate_model_access,
 )
@@ -74,41 +73,10 @@ def test_is_known_model_error_path_none_router():
     assert is_known_model("gpt-4o", None) is False
 
 
-def test_is_known_vector_store_index_happy_path(monkeypatch):
-    registry = MagicMock()
-    registry.get_vector_store_indexes.return_value = ["index-a", "index-b"]
-    monkeypatch.setattr(litellm, "vector_store_index_registry", registry)
-    summary = {
-        "result": is_known_vector_store_index("index-a"),
-        "indexes": ["index-a", "index-b"],
-        "input": "index-a",
-    }
-    assert summary == {
-        "result": True,
-        "indexes": ["index-a", "index-b"],
-        "input": "index-a",
-    }
 
 
-def test_is_known_vector_store_index_returns_false_when_missing(monkeypatch):
-    registry = MagicMock()
-    registry.get_vector_store_indexes.return_value = ["index-a"]
-    monkeypatch.setattr(litellm, "vector_store_index_registry", registry)
-    summary = {
-        "result": is_known_vector_store_index("missing"),
-        "indexes": ["index-a"],
-        "input": "missing",
-    }
-    assert summary == {
-        "result": False,
-        "indexes": ["index-a"],
-        "input": "missing",
-    }
 
 
-def test_is_known_vector_store_index_error_path_no_registry(monkeypatch):
-    monkeypatch.setattr(litellm, "vector_store_index_registry", None)
-    assert is_known_vector_store_index("anything") is False
 
 
 def test_create_model_info_response_happy_path_no_metadata():

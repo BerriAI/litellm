@@ -310,11 +310,6 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         )
         return InsertedUser(rust_database.decode(LiteLLM_UserTable, payload), created)
 
-    async def find_by_email(self, user_email: str) -> LiteLLM_UserTable | None:
-        """Find a user by email."""
-        records: Final = await self.find_many(where={"user_email": user_email})
-        return records[0] if records else None
-
     async def find_by_emails(self, user_emails: Sequence[str]) -> Sequence[LiteLLM_UserTable]:
         """Every user whose email matches one of ``user_emails``, ignoring case.
 
@@ -339,10 +334,6 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
             ]
         )
         return tuple(chain.from_iterable(pages))
-
-    async def find_by_sso_id(self, sso_user_id: str) -> LiteLLM_UserTable | None:
-        """Find a user by SSO ID."""
-        return await self.find_by_id(sso_user_id, id_field="sso_user_id")
 
     async def find_by_organization_id(self, organization_id: str) -> list[LiteLLM_UserTable]:
         """Find all users in an organization."""
@@ -529,24 +520,3 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
     async def update_spend(self, user_id: str, spend: float) -> LiteLLM_UserTable | None:
         """Update user spend."""
         return await self.update(user_id, {"spend": spend}, id_field="user_id")
-
-    async def add_to_team(self, user_id: str, team_id: str) -> LiteLLM_UserTable | None:
-        """Add a user to a team using atomic array push operation."""
-        if not await self.exists(user_id, id_field="user_id"):
-            return None
-
-        return await self.update(user_id, {"teams": {"push": team_id}}, id_field="user_id")
-
-    async def remove_from_team(self, user_id: str, team_id: str) -> LiteLLM_UserTable | None:
-        """Remove a user from a team.
-
-        Note: Prisma doesn't support atomic array removal, so we use a
-        read-modify-write pattern here. For high-concurrency scenarios,
-        consider using raw SQL with array_remove().
-        """
-        user: Final = await self.find_by_id(user_id)
-        if user is None:
-            return None
-
-        teams: Final = [t for t in user.teams if t != team_id]
-        return await self.update(user_id, {"teams": teams}, id_field="user_id")

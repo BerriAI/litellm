@@ -1562,72 +1562,6 @@ def test_openai_model_with_thinking_converts_to_reasoning():
         assert "thinking" not in call_kwargs, "thinking should NOT be passed directly to litellm.responses"
 
 
-class TestThinkingParameterTransformation:
-    """Core tests for thinking parameter transformation logic."""
-
-    def test_claude_model_preserves_thinking_with_budget_tokens(self):
-        """Test that Claude models get thinking parameter passed through with exact budget_tokens."""
-        from litellm.llms.anthropic.messages.adapters.transformation import (
-            LiteLLMAnthropicMessagesAdapter,
-        )
-
-        thinking = {"type": "enabled", "budget_tokens": 5000}
-        result = LiteLLMAnthropicMessagesAdapter.translate_thinking_for_model(
-            thinking=thinking,
-            model="bedrock/converse/us.anthropic.claude-sonnet-4-20250514-v1:0",
-        )
-
-        assert result == {"thinking": thinking}
-        assert result["thinking"]["budget_tokens"] == 5000
-
-    def test_non_claude_model_converts_thinking_to_reasoning_effort(self):
-        """Test that non-Claude models convert thinking to reasoning_effort."""
-        from litellm.llms.anthropic.messages.adapters.transformation import (
-            LiteLLMAnthropicMessagesAdapter,
-        )
-
-        thinking = {"type": "enabled", "budget_tokens": 1024}
-        result = LiteLLMAnthropicMessagesAdapter.translate_thinking_for_model(
-            thinking=thinking,
-            model="openai/gpt-5.2",
-        )
-
-        # reasoning_auto_summary is False by default, so no summary key
-        assert result == {"reasoning_effort": "low"}
-        assert "thinking" not in result
-        assert "summary" not in str(result["reasoning_effort"])
-
-    def test_translate_thinking_for_model_summary_when_enabled(self):
-        """When reasoning_auto_summary is True, summary='detailed' is injected."""
-        import litellm
-        from litellm.llms.anthropic.messages.adapters.transformation import (
-            LiteLLMAnthropicMessagesAdapter,
-        )
-
-        original = litellm.reasoning_auto_summary
-        try:
-            litellm.reasoning_auto_summary = True
-            thinking = {"type": "enabled", "budget_tokens": 5000}
-            result = LiteLLMAnthropicMessagesAdapter.translate_thinking_for_model(
-                thinking=thinking,
-                model="openai/gpt-5.2",
-            )
-            assert result == {"reasoning_effort": {"effort": "high", "summary": "detailed"}}
-        finally:
-            litellm.reasoning_auto_summary = original
-
-    def test_translate_thinking_for_model_preserves_user_summary(self):
-        """User-provided summary is always preserved regardless of flag."""
-        from litellm.llms.anthropic.messages.adapters.transformation import (
-            LiteLLMAnthropicMessagesAdapter,
-        )
-
-        thinking = {"type": "enabled", "budget_tokens": 10000, "summary": "concise"}
-        result = LiteLLMAnthropicMessagesAdapter.translate_thinking_for_model(
-            thinking=thinking,
-            model="openai/gpt-5.2",
-        )
-        assert result == {"reasoning_effort": {"effort": "high", "summary": "concise"}}
 
 
 class TestThinkingSummaryPreservation:
@@ -1845,38 +1779,7 @@ class TestThinkingSummaryPreservation:
         finally:
             litellm.reasoning_auto_summary = original
 
-    def test_translate_thinking_for_model_preserves_summary(self):
-        """translate_thinking_for_model should include summary in reasoning_effort dict when user provides it."""
-        from litellm.llms.anthropic.messages.adapters.transformation import (
-            LiteLLMAnthropicMessagesAdapter,
-        )
 
-        thinking = {"type": "enabled", "budget_tokens": 5000, "summary": "concise"}
-        result = LiteLLMAnthropicMessagesAdapter.translate_thinking_for_model(
-            thinking=thinking,
-            model="openai/gpt-5.2",
-        )
-        assert result == {"reasoning_effort": {"effort": "high", "summary": "concise"}}
-
-    def test_translate_thinking_for_model_disabled_stays_plain_string_when_auto_summary_enabled(self):
-        """Disabled thinking must stay a plain string even when reasoning_auto_summary is on."""
-        import litellm
-        from litellm.llms.anthropic.messages.adapters.transformation import (
-            LiteLLMAnthropicMessagesAdapter,
-        )
-
-        original = litellm.reasoning_auto_summary
-        try:
-            litellm.reasoning_auto_summary = True
-            thinking = {"type": "disabled"}
-            result = LiteLLMAnthropicMessagesAdapter.translate_thinking_for_model(
-                thinking=thinking,
-                model="openai/gpt-5.2",
-            )
-        finally:
-            litellm.reasoning_auto_summary = original
-
-        assert result == {"reasoning_effort": "none"}
 
 
 # ---------------------------------------------------------------------------

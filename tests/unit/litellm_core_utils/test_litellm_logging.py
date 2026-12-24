@@ -3634,18 +3634,6 @@ def test_mark_logging_complete_flags_by_stream_and_event(
         assert "async_failure_logged_attempt" not in logging_obj.model_call_details
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_has_run_logging_alias_marks_logging_complete(
-    logging_obj: LitellmLogging,
-    stream: bool,
-) -> None:
-    logging_obj.stream = stream
-
-    logging_obj.has_run_logging(event_type="async_failure")
-    assert logging_obj.should_run_logging(event_type="async_failure") is False
-
-    logging_obj.has_run_logging(event_type="async_success")
-    assert logging_obj.should_run_logging(event_type="async_success") is stream
 
 
 @pytest.mark.asyncio
@@ -17162,14 +17150,12 @@ def test_cost_breakdown_in_standard_logging_payload():
     Test that cost breakdown fields are properly included in StandardLoggingPayload.
     Tests input_cost, output_cost, tool_usage_cost, and total_cost fields.
     """
-    import time
     from datetime import datetime as datetime_standard_logging
 
     from litellm.litellm_core_utils.litellm_logging import (
         Logging,
         get_standard_logging_object_payload,
     )
-    from litellm.types.utils import Usage
 
     # Create a mock logging object with cost breakdown
     logging_obj = Logging(

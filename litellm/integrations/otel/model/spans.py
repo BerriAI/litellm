@@ -62,7 +62,6 @@ if TYPE_CHECKING:
         LLMCallSpanData,
         MCPListToolsSpanData,
         MCPToolCallSpanData,
-        ProxyRequestSpanData,
         ServiceSpanData,
     )
 
@@ -192,11 +191,6 @@ def mcp_list_tools_span_name(data: "MCPListToolsSpanData") -> str:
     """``"{mcp.method.name}"`` i.e. ``"tools/list"`` — no low-cardinality target, so
     the method name alone names the span (MCP semconv)."""
     return data.method
-
-
-def proxy_request_span_name(data: "ProxyRequestSpanData") -> str:
-    """``"{method} {route}"`` (HTTP semconv)."""
-    return f"{data.http_method} {data.route}".strip()
 
 
 def guardrail_span_name(data: "GuardrailSpanData") -> str:
@@ -597,16 +591,6 @@ def service_span_name(data: "ServiceSpanData") -> str:
     if operation is None:
         return f"{data.service_name} {data.call_type or ''}".strip()
     return f"{operation} {data.target}" if data.target else operation
-
-
-def root_roles() -> list[SpanRole]:
-    """Roles with no in-process parent, i.e. they start a new trace (only the
-    instrumentor-owned ``PROXY_REQUEST`` server span today)."""
-    return [role for role, spec in SPAN_REGISTRY.items() if spec.parent is None]
-
-
-def child_roles(parent: SpanRole) -> list[SpanRole]:
-    return [role for role, spec in SPAN_REGISTRY.items() if spec.parent == parent]
 
 
 def validate_registry(

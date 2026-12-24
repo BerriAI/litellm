@@ -1401,25 +1401,6 @@ async def test_add_team_member_budget_table_budget_not_found():
     )
 
 
-def test_add_new_models_to_team():
-    """
-    Test add_new_models_to_team function
-    """
-    from litellm.proxy._types import SpecialModelNames
-    from litellm.proxy.management_endpoints.team_endpoints import add_new_models_to_team
-
-    team_obj = MagicMock(spec=LiteLLM_TeamTable)
-    team_obj.models = []
-    new_models = ["model4", "model5"]
-    updated_models = add_new_models_to_team(team_obj=team_obj, new_models=new_models)
-    assert (
-        updated_models.sort()
-        == [
-            SpecialModelNames.all_proxy_models.value,
-            "model4",
-            "model5",
-        ].sort()
-    )
 
 
 def _make_team_member_add_request(
@@ -2344,22 +2325,6 @@ async def test_add_team_members_writes_nothing_when_the_team_is_deleted_mid_requ
     prisma_client.db.litellm_teammembership.delete_many.assert_not_awaited()
 
 
-def test_add_new_models_to_team_with_existing_models():
-    """
-    Test add_new_models_to_team function with existing models
-    """
-    from litellm.proxy.management_endpoints.team_endpoints import add_new_models_to_team
-
-    team_obj = MagicMock(spec=LiteLLM_TeamTable)
-    team_obj.models = ["model1", "model2"]
-    new_models = ["model3", "model4"]
-
-    updated_models = add_new_models_to_team(
-        team_obj=team_obj,
-        new_models=new_models,
-    )
-
-    assert updated_models.sort() == ["model1", "model2", "model3", "model4"].sort()
 
 
 @pytest.mark.asyncio
@@ -17333,30 +17298,6 @@ async def test_new_team_and_delete_team_both_drive_the_mirror(
     assert sync.await_args_list[0].kwargs["team_id"] == "team-gone"
 
 
-@pytest.mark.asyncio
-async def test_invalidate_access_group_cache_deletes_the_cached_object():
-    """The mirror's cache step is what stops a revoked group granting from cache until TTL,
-    so pin that it actually reaches the delete rather than only being called."""
-    from litellm.proxy.management_helpers.access_group_team_sync import (
-        invalidate_access_group_cache,
-    )
-
-    cache, logging_obj = MagicMock(), MagicMock()
-    with (
-        patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
-        patch("litellm.proxy.proxy_server.proxy_logging_obj", logging_obj),
-        patch(
-            "litellm.proxy.management_helpers.access_group_team_sync.delete_cache_access_object",
-            new_callable=AsyncMock,
-        ) as delete_cached,
-    ):
-        await invalidate_access_group_cache("ag-1")
-
-    assert delete_cached.await_args.kwargs == {
-        "access_group_id": "ag-1",
-        "user_api_key_cache": cache,
-        "proxy_logging_obj": logging_obj,
-    }
 
 
 def test_validate_team_member_reset_spend_value_rejects_non_numeric():

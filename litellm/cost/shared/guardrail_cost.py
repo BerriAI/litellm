@@ -101,10 +101,6 @@ def guardrail_cost_total(cost_by_unit: Mapping[str, float | None] | None) -> flo
     return sum(cost for cost in cost_by_unit.values() if cost is not None) if cost_by_unit is not None else 0.0
 
 
-def bedrock_guardrail_cost(usage_units: Mapping[str, int], aws_region_name: str | None) -> float:
-    return guardrail_cost_total(bedrock_guardrail_cost_by_unit(usage_units, aws_region_name))
-
-
 _OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _OBJECT_ITEMS: Final = TypeAdapter(tuple[object, ...])
 

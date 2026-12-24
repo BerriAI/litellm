@@ -6,17 +6,16 @@ import pytest
 
 import litellm
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.types.files import (
     FILE_EXTENSIONS,
     FILE_MIME_TYPES,
     FileType,
-    get_file_extension_for_file_type,
     get_file_extension_from_mime_type,
     get_file_mime_type_for_file_type,
     get_file_mime_type_from_extension,
     get_file_type_from_extension,
 )
-from litellm.litellm_core_utils.model_cost_table import publish
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
@@ -41,9 +40,6 @@ class TestFileConsts:
         with pytest.raises(ValueError, match="Unknown file type for extension: unknown"):
             get_file_type_from_extension("unknown")
 
-    def test_get_file_extension_for_file_type(self):
-        assert get_file_extension_for_file_type(FileType.AAC) == "aac"
-        assert get_file_extension_for_file_type(FileType.PDF) == "pdf"
 
     def test_get_file_mime_type_for_file_type(self):
         assert get_file_mime_type_for_file_type(FileType.AAC) == "audio/aac"

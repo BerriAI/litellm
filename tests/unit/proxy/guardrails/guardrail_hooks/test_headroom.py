@@ -636,49 +636,6 @@ async def test_guardrails_stacked_on_one_request_each_answer_the_hashes_they_iss
     assert await _claims(guardrail_b, _asks_for(hash_b), tools, follow_up_kwargs), "b's hashes outlive a's round"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "edit",
-    [
-        {"guardrail_name": "headroom-b-renamed"},
-        {"api_base": "https://headroom-b-internal.example.com"},
-    ],
-)
-async def test_retrieve_issued_before_a_guardrail_edit_is_claimed_by_the_rebuilt_guardrail(edit: dict[str, str]):
-    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
-    from litellm.types.guardrails import Guardrail
-
-    def _row(guardrail_name: str, api_base: str) -> Guardrail:
-        return Guardrail(
-            guardrail_id="headroom-b-row",
-            guardrail_name=guardrail_name,
-            litellm_params={"guardrail": "headroom", "mode": "pre_call", "api_base": api_base, "api_key": FAKE_API_KEY},
-        )
-
-    issued_hash: Final = "b573993006976af767214fac"
-    registry: Final = InMemoryGuardrailHandler()
-    try:
-        registry.initialize_guardrail(guardrail=_row("headroom-b", "https://headroom-b.example.com"), source="db")
-        issuer: Final = registry.guardrail_id_to_custom_guardrail["headroom-b-row"]
-        assert isinstance(issuer, HeadroomGuardrail)
-        kwargs: Final[dict[str, object]] = {
-            HEADROOM_REQUEST_CONTEXT_KEY: _issued_context(issued_hash, owner=issuer.request_context_owner)
-        }
-
-        registry.update_in_memory_guardrail(
-            "headroom-b-row",
-            _row(edit.get("guardrail_name", "headroom-b"), edit.get("api_base", "https://headroom-b.example.com")),
-        )
-
-        rebuilt: Final = registry.guardrail_id_to_custom_guardrail["headroom-b-row"]
-        assert isinstance(rebuilt, HeadroomGuardrail) and rebuilt is not issuer
-        response: Final = _make_openai_response_with_tool_call(
-            tool_name=HEADROOM_RETRIEVE_TOOL_NAME, arguments={"hash": issued_hash}
-        )
-        tools: Final = [{"type": "function", "function": {"name": HEADROOM_RETRIEVE_TOOL_NAME}}]
-        assert await _claims(rebuilt, response, tools, kwargs)
-    finally:
-        registry.delete_in_memory_guardrail("headroom-b-row")
 
 
 @pytest.mark.asyncio

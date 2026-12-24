@@ -8,11 +8,9 @@ from pydantic import JsonValue
 import litellm
 from litellm.cost.shared import guardrail_cost
 from litellm.cost.shared.guardrail_cost import (
-    bedrock_guardrail_cost,
     bedrock_guardrail_cost_by_unit,
     billed_guardrail_cost_by_unit,
     cost_breakdown_with_guardrail,
-    guardrail_cost_total,
     guardrail_information_cost,
     guardrail_share_of_spend,
 )
@@ -40,50 +38,16 @@ def synthetic_cost_map(monkeypatch):
     )
 
 
-def test_bedrock_guardrail_cost_prices_each_counter(synthetic_cost_map):
-    cost = bedrock_guardrail_cost(
-        usage_units={"contentPolicyUnits": 2, "topicPolicyUnits": 1, "wordPolicyUnits": 5},
-        aws_region_name="us-east-1",
-    )
-    assert cost == pytest.approx(0.00045)
 
 
-def test_bedrock_guardrail_cost_prefers_regional_entry(synthetic_cost_map):
-    cost = bedrock_guardrail_cost(usage_units={"contentPolicyUnits": 1}, aws_region_name="eu-west-1")
-    assert cost == pytest.approx(0.0002)
 
 
-def test_bedrock_guardrail_cost_unknown_counter_is_free(synthetic_cost_map):
-    assert bedrock_guardrail_cost(usage_units={"someFutureCounter": 3}, aws_region_name="us-east-1") == 0.0
 
 
-def test_bedrock_guardrail_cost_malformed_regional_entry_falls_back(synthetic_cost_map):
-    cost = bedrock_guardrail_cost(usage_units={"contentPolicyUnits": 1}, aws_region_name="us-west-2")
-    assert cost == pytest.approx(0.00015)
 
 
-def test_bedrock_guardrail_cost_no_pricing_entry(monkeypatch):
-    monkeypatch.setattr(litellm, "model_cost", {})
-    assert bedrock_guardrail_cost(usage_units={"contentPolicyUnits": 1}, aws_region_name="us-east-1") == 0.0
 
 
-def test_bedrock_guardrail_cost_by_unit_prices_every_counter_it_was_given(synthetic_cost_map):
-    """LIT-5652: the daily rollup stores one row per counter, so pricing must come
-    back at that grain, keyed exactly like the usage. An explicit 0.0 in the cost
-    map is free; a counter the map does not list is unknown (None), never free,
-    while the scalar the spend path bills still sums only the known prices."""
-    usage = {"contentPolicyUnits": 2, "topicPolicyUnits": 1, "wordPolicyUnits": 5, "someFutureCounter": 3}
-    by_unit = bedrock_guardrail_cost_by_unit(usage_units=usage, aws_region_name="us-east-1")
-    assert by_unit is not None
-    assert by_unit.keys() == usage.keys()
-    assert by_unit["contentPolicyUnits"] == pytest.approx(0.0003)
-    assert by_unit["topicPolicyUnits"] == pytest.approx(0.00015)
-    assert by_unit["wordPolicyUnits"] == 0.0
-    assert by_unit["someFutureCounter"] is None
-    assert guardrail_cost_total(by_unit) == pytest.approx(0.00045)
-    assert guardrail_cost_total(by_unit) == pytest.approx(
-        bedrock_guardrail_cost(usage_units=usage, aws_region_name="us-east-1")
-    )
 
 
 def test_bedrock_guardrail_cost_by_unit_is_none_without_pricing_so_unpriced_is_not_free(monkeypatch):

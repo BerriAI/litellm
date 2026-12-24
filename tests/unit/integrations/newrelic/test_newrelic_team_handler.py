@@ -148,18 +148,6 @@ class TestNewRelicHandler:
         assert "newrelic_region" in _request_blocked_callback_params
 
 
-class TestDynamicCredentialDetection:
-    def test_no_credentials(self):
-        params = StandardCallbackDynamicParams()
-        assert NewRelicHandler._dynamic_newrelic_credentials_are_passed(params) is False
-
-    def test_region_only_is_not_credentials(self):
-        params = StandardCallbackDynamicParams(newrelic_region="eu")
-        assert NewRelicHandler._dynamic_newrelic_credentials_are_passed(params) is False
-
-    def test_api_key_is_credentials(self):
-        params = StandardCallbackDynamicParams(newrelic_api_key="key")
-        assert NewRelicHandler._dynamic_newrelic_credentials_are_passed(params) is True
 
 
 class TestStandardCallbackDynamicParamsIncludesNewRelic:

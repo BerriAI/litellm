@@ -3423,15 +3423,6 @@ class LiteLLMCompletionResponsesConfig:
         return _responses_file_part(item)
 
     @staticmethod
-    def _transform_input_image_item_to_image_item(
-        item: Mapping[str, object],
-    ) -> ChatCompletionImageObject:
-        """
-        Transform a Responses API input_image item to a Chat Completion image item
-        """
-        return _responses_image_part(item)
-
-    @staticmethod
     def _transform_responses_api_content_to_chat_completion_content(
         content: object,
     ) -> str | list[str | dict[str, object]]:

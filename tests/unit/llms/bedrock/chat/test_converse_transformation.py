@@ -14626,22 +14626,6 @@ def test_bedrock_openai_route_detection():
         print(f"✓ Route detection works for: {model} -> {route}")
 
 
-def test_bedrock_openai_explicit_route_check():
-    """
-    Test the explicit OpenAI route checker helper method.
-    """
-    from litellm.llms.bedrock.common_utils import BedrockModelInfo
-
-    assert BedrockModelInfo._explicit_openai_route("openai/arn:aws:bedrock:us-east-1:123:imported-model/test") is True
-    assert (
-        BedrockModelInfo._explicit_openai_route("bedrock/openai/arn:aws:bedrock:us-east-1:123:imported-model/test")
-        is True
-    )
-
-    assert BedrockModelInfo._explicit_openai_route("anthropic.claude-3-sonnet") is False
-    assert BedrockModelInfo._explicit_openai_route("arn:aws:bedrock:us-east-1:123:imported-model/test") is False
-
-    print("✓ Explicit route check works correctly")
 
 
 def test_bedrock_openai_config_initialization():

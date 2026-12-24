@@ -7469,31 +7469,6 @@ def get_order_filtered_deployments(
     return healthy_deployments
 
 
-def get_excluded_filtered_deployments(
-    healthy_deployments: list[dict],
-    excluded_deployment_ids: Iterable[str] | None = None,
-) -> list:
-    """
-    Filter out deployments whose `model_info.id` appears in `excluded_deployment_ids`.
-
-    Used by weighted-routing failover so a single logical request can re-pick
-    across the remaining deployments in the same model group after one of them
-    has failed.
-
-    If the filter would leave no deployments, an empty list is returned and the
-    caller decides what that means. Weighted failover lets it raise the usual
-    no-deployments error and fall through to the cross-group fallback path; the
-    retry skip in `async_get_healthy_deployments` deliberately falls back to the
-    unfiltered list, so a request every deployment refused still comes back with
-    the provider's own error rather than a no-deployments one.
-    """
-    if not excluded_deployment_ids:
-        return healthy_deployments
-
-    excluded_set: Final = set(excluded_deployment_ids)
-    return [d for d in healthy_deployments if (d.get("model_info") or {}).get("id") not in excluded_set]
-
-
 def _get_model_region(custom_llm_provider: str, litellm_params: LiteLLM_Params) -> str | None:
     """
     Return the region for a model, for a given provider

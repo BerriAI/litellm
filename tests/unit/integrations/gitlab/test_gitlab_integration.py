@@ -1,9 +1,9 @@
 
 
+from unittest.mock import MagicMock, patch
+
 import pytest
 
-
-from unittest.mock import MagicMock, patch
 from litellm.integrations.gitlab.gitlab_prompt_manager import GitLabPromptManager
 
 
@@ -264,30 +264,6 @@ def test_gitlab_prompt_manager_list_templates_with_prompts_path(mock_client_clas
     assert all("/prompts/chat/" not in x for x in ids)
 
 
-@patch("litellm.integrations.gitlab.gitlab_prompt_manager.GitLabClient")
-def test_gitlab_template_manager_load_all_prompts(mock_client_class):
-    """load_all_prompts should fetch all .prompt files and populate the internal cache."""
-    mock_client = MagicMock()
-    mock_client.list_files.return_value = [
-        "prompts/a.prompt",
-        "prompts/sub/b.prompt",
-    ]
-    mock_client.get_file_content.side_effect = [
-        "Hello {{x}}",  # for a.prompt
-        "---\nmodel: gpt-4\n---\nUser: {{y}}",  # for b.prompt with frontmatter
-    ]
-    mock_client_class.return_value = mock_client
-
-    config = {
-        "project": "g/s/r",
-        "access_token": "tkn",
-        "prompts_path": "prompts",
-    }
-
-    pm = GitLabPromptManager(config).prompt_manager
-    loaded = pm.load_all_prompts()
-    assert set(loaded) == {"gitlab::a", "gitlab::sub::b"}
-    assert "gitlab::a" in pm.prompts and "gitlab::sub::b" in pm.prompts
 
 
 # -----------------------------

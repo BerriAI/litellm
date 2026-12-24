@@ -4,7 +4,7 @@ import importlib
 import json
 import tracemalloc
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import Final, cast
 from unittest import mock
 
@@ -142,22 +142,6 @@ def test_add_system_prompt_to_messages_empty_list():
     assert result == [{"role": "system", "content": "You are helpful."}]
 
 
-def test_convert_prefix_message_to_non_prefix_messages():
-    from litellm.litellm_core_utils.prompt_templates.common_utils import (
-        convert_prefix_message_to_non_prefix_messages,
-    )
-
-    messages = [
-        {"role": "assistant", "content": "value", "prefix": True},
-    ]
-    result = convert_prefix_message_to_non_prefix_messages(messages)
-    assert result == [
-        {
-            "role": "system",
-            "content": "You are a helpful assistant. You are given a message and you need to respond to it. You are also given a generated content. You need to respond to the message in continuation of the generated content. Do not repeat the same content. Your response should be in continuation of this text: ",
-        },
-        {"role": "assistant", "content": "value"},
-    ]
 
 
 # ── split_concatenated_json_objects tests ──
@@ -1130,27 +1114,6 @@ def test_strip_litellm_fields_drops_generated_image_provider_fields(
     assert strip(message) == {"role": "assistant", "content": "Here is your cat.", "images": [image, unsigned_image]}
 
 
-@pytest.mark.parametrize("part_type", ["image_url", "input_image"])
-@pytest.mark.parametrize(
-    "fields",
-    [
-        {"image_url": "data:image/png;base64,IMAGE", "detail": "low"},
-        {"image_url": {"url": "data:image/png;base64,IMAGE", "detail": "high"}},
-        {"url": "data:image/png;base64,IMAGE", "detail": "low"},
-    ],
-)
-def test_shared_image_url_agrees_with_responses_normalization(
-    part_type: str,
-    fields: Mapping[str, object],
-) -> None:
-    from litellm.litellm_core_utils.prompt_templates.common_utils import as_openai_image_part
-    from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
-
-    part: Final = {"type": part_type, **fields}
-    normalized: Final = LiteLLMCompletionResponsesConfig._transform_input_image_item_to_image_item(part)
-    expected: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,IMAGE"}}
-    assert as_openai_image_part(part) == expected
-    assert as_openai_image_part(normalized) == expected
 
 
 def test_content_list_flattening_returns_new_messages_and_leaves_the_callers_untouched() -> None:

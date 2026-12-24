@@ -1,17 +1,13 @@
-import asyncio
 import copy
+import json
 import warnings
 from collections.abc import Mapping
 from itertools import chain
-from typing import Final, Optional
-from unittest.mock import AsyncMock, patch
+from typing import Final
 
 import pytest
 from pydantic import TypeAdapter
 
-import json
-
-import litellm
 from litellm.types.llms.openai import (
     ContentPartDoneEvent,
     ContentPartDonePartOutputText,
@@ -19,7 +15,6 @@ from litellm.types.llms.openai import (
     HttpxBinaryResponseContent,
     OpenAIChatCompletionLogprobsContent,
     OpenAIModerationResponse,
-    OpenAIVideoObject,
     OutputTextDeltaEvent,
     ResponseCompletedEvent,
     ResponsesAPIResponse,
@@ -287,7 +282,6 @@ class TestAssistantMessageImageUrlContent:
         TypeAdapter(ChatCompletionAssistantMessage): image_url block must survive
         validate_python → dump_python without being dropped or raising an error.
         """
-        from typing import List
 
         from pydantic import TypeAdapter
 
@@ -796,15 +790,6 @@ def test_moderation_response_hidden_params_public_accessor_preserves_identity() 
     assert response._hidden_params is replacement
 
 
-def test_openai_video_object_hidden_params_public_accessor_preserves_identity() -> None:
-    video: Final = OpenAIVideoObject(id="video_test", object="video", status="completed", created_at=1)
-
-    assert video.hidden_params is video._hidden_params
-
-    replacement: Final = {**video.hidden_params, "public_key": "visible"}
-    video.hidden_params = replacement
-    assert video._hidden_params is replacement
-    assert video.hidden_params["public_key"] == "visible"
 
 
 @pytest.mark.parametrize("extra_keys", ({}, {"created_by": "server"}), ids=("bridge-item", "openai-item"))

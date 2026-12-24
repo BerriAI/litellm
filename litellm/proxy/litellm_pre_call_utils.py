@@ -3312,18 +3312,6 @@ class LiteLLMProxyRequestSetup:
     _merge_tags = merge_tags
 
     @staticmethod
-    def add_team_based_callbacks_from_config(
-        team_id: str,
-        proxy_config: ProxyConfig,
-    ) -> TeamCallbackMetadata | None:
-        """
-        Add team-based callbacks from the config
-        """
-        return _kept_team_callback_settings(
-            LiteLLMProxyRequestSetup.team_callbacks_from_config(team_id=team_id, proxy_config=proxy_config)
-        )
-
-    @staticmethod
     def team_callbacks_from_config(
         team_id: str,
         proxy_config: ProxyConfig,

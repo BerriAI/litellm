@@ -304,10 +304,6 @@ class PassthroughEndpointRouter:
             _get_str_value(credential_values, "api_base") or litellm_params.get("api_base"),
         )
 
-    def get_vertex_credentials_from_router_deployments(self, model: str | None) -> VertexPassThroughCredentials | None:
-        found: Final = self.get_vertex_deployment_from_router(model)
-        return found[1] if found is not None else None
-
     def get_vertex_deployment_from_router(
         self, model: str | None
     ) -> tuple[DeploymentTypedDict, VertexPassThroughCredentials] | None:

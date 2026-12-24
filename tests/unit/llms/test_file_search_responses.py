@@ -707,40 +707,8 @@ class TestEmulatedFileSearchHandler:
 
     # --- Detection ---
 
-    def test_H5_should_use_emulated_for_non_native_provider(self):
-        from litellm.responses.file_search.emulated_handler import (
-            should_use_emulated_file_search,
-        )
 
-        mock_config = MagicMock()
-        mock_config.supports_native_file_search.return_value = False
-        tools = [{"type": "file_search", "vector_store_ids": ["vs_abc"]}]
 
-        assert should_use_emulated_file_search(tools, mock_config) is True
-
-    def test_H6_should_not_emulate_for_native_provider(self):
-        from litellm.llms.openai.responses.transformation import (
-            OpenAIResponsesAPIConfig,
-        )
-        from litellm.responses.file_search.emulated_handler import (
-            should_use_emulated_file_search,
-        )
-
-        config = OpenAIResponsesAPIConfig()
-        tools = [{"type": "file_search", "vector_store_ids": ["vs_abc"]}]
-
-        assert should_use_emulated_file_search(tools, config) is False
-
-    def test_H7_should_not_emulate_without_file_search_tools(self):
-        from litellm.responses.file_search.emulated_handler import (
-            should_use_emulated_file_search,
-        )
-
-        mock_config = MagicMock()
-        mock_config.supports_native_file_search.return_value = False
-        tools = [{"type": "web_search"}]
-
-        assert should_use_emulated_file_search(tools, mock_config) is False
 
     # --- Output synthesis ---
 
@@ -954,14 +922,6 @@ class TestEmulatedFileSearchHandler:
         assert _get(result.output[1], "type") == "message"
         assert "I already know" in _get(_get(result.output[1], "content")[0], "text")
 
-    def test_H13_should_use_emulated_when_provider_config_is_none(self):
-        """None provider config (chat fallback) also triggers emulation."""
-        from litellm.responses.file_search.emulated_handler import (
-            should_use_emulated_file_search,
-        )
-
-        tools = [{"type": "file_search", "vector_store_ids": ["vs_abc"]}]
-        assert should_use_emulated_file_search(tools, None) is True
 
     @pytest.mark.asyncio
     async def test_H15_sub_calls_carry_internal_call_flag(self):

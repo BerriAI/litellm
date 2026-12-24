@@ -7,9 +7,8 @@ import json
 import logging
 import os
 import time
-from collections.abc import Awaitable
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -55,7 +54,6 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     TRUSTED_CALLBACK_VARS_FIELD,
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
-from litellm.litellm_core_utils.redact_messages import _get_turn_off_message_logging_from_dynamic_params
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.fireworks_ai.common_utils import get_fireworks_session_id
@@ -12898,101 +12896,10 @@ async def test_client_supplied_inherited_session_marker_keeps_the_switchyard_ses
     assert await switchyard_session({SESSION_ID_INHERITED_METADATA_KEY: True}) == unmarked
 
 
-def test_default_team_settings_bool_turn_off_message_logging_redacts():
-    from litellm.proxy.proxy_server import ProxyConfig
-
-    pc = ProxyConfig()
-    pc.config = {
-        "litellm_settings": {
-            "default_team_settings": [
-                {
-                    "team_id": "team-redact",
-                    "success_callback": ["gcs_bucket"],
-                    "failure_callback": ["gcs_bucket"],
-                    "turn_off_message_logging": True,
-                }
-            ]
-        }
-    }
-
-    callback_metadata = LiteLLMProxyRequestSetup.add_team_based_callbacks_from_config(
-        team_id="team-redact",
-        proxy_config=pc,
-    )
-
-    assert callback_metadata is not None
-    assert callback_metadata.success_callback == ["gcs_bucket"]
-    assert callback_metadata.callback_vars == {"turn_off_message_logging": "True"}
-    assert (
-        _get_turn_off_message_logging_from_dynamic_params(
-            {"standard_callback_dynamic_params": dict(callback_metadata.callback_vars)}
-        )
-        is True
-    )
 
 
-@pytest.mark.parametrize(("env_value", "redacted"), [("false", False), ("true", True)])
-def test_default_team_settings_env_reference_turn_off_message_logging_follows_the_env_var(
-    monkeypatch: pytest.MonkeyPatch, env_value: str, redacted: bool
-) -> None:
-    from litellm.proxy.proxy_server import ProxyConfig
-
-    monkeypatch.setenv("TEAM_REDACT_FLAG", env_value)
-    proxy_config: Final = ProxyConfig()
-    proxy_config.config = {
-        "litellm_settings": {
-            "default_team_settings": [
-                {
-                    "team_id": "team-redact",
-                    "success_callback": ["langfuse"],
-                    "callback_vars": {"turn_off_message_logging": "os.environ/TEAM_REDACT_FLAG"},
-                }
-            ]
-        }
-    }
-
-    callback_metadata: Final = LiteLLMProxyRequestSetup.add_team_based_callbacks_from_config(
-        team_id="team-redact", proxy_config=proxy_config
-    )
-
-    assert callback_metadata is not None
-    assert callback_metadata.success_callback == ["langfuse"]
-    assert (
-        _get_turn_off_message_logging_from_dynamic_params(
-            {"standard_callback_dynamic_params": dict(callback_metadata.callback_vars or {})}
-        )
-        is redacted
-    )
 
 
-def test_default_team_settings_max_budget_keeps_the_team_logging_settings() -> None:
-    from litellm.proxy.proxy_server import ProxyConfig
-
-    proxy_config: Final = ProxyConfig()
-    proxy_config.config = {
-        "litellm_settings": {
-            "default_team_settings": [
-                {
-                    "team_id": "team-budget",
-                    "success_callback": ["langfuse"],
-                    "langfuse_public_key": "team-public-marker",
-                    "langfuse_secret_key": "team-secret-marker",
-                    "max_budget": 100,
-                }
-            ]
-        }
-    }
-
-    callback_metadata: Final = LiteLLMProxyRequestSetup.add_team_based_callbacks_from_config(
-        team_id="team-budget", proxy_config=proxy_config
-    )
-
-    assert callback_metadata is not None
-    assert callback_metadata.success_callback == ["langfuse"]
-    assert callback_metadata.callback_vars == {
-        "langfuse_public_key": "team-public-marker",
-        "langfuse_secret_key": "team-secret-marker",
-    }
 
 
 def _fake_chatgpt_oauth_token(account_id: str) -> str:
@@ -14865,13 +14772,13 @@ def test_stale_team_alias_bypass_flag_is_read_once_per_process(monkeypatch: pyte
 
 
 def test_key_disabled_callbacks_resolve_to_the_same_names_for_dispatch_and_otel_fan_out() -> None:
-    from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
-        initialize_standard_callback_dynamic_params,
-    )
+    from litellm.constants import X_LITELLM_DISABLE_CALLBACKS
     from litellm.enterprise.litellm_enterprise.enterprise_callbacks.callback_controls import (
         EnterpriseCallbackControls,
     )
-    from litellm.constants import X_LITELLM_DISABLE_CALLBACKS
+    from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
+        initialize_standard_callback_dynamic_params,
+    )
     from litellm.proxy.litellm_pre_call_utils import (
         _dynamically_disabled_backends,  # pyright: ignore[reportPrivateUsage]  # fan-out has no public seam
     )

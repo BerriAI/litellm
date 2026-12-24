@@ -1,7 +1,6 @@
-import asyncio
 import json
 import time
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -62,15 +61,7 @@ class TestSharedHealthCheckManager:
         key = SharedHealthCheckManager.get_health_check_cache_key()
         assert key == "health_check_results"
 
-    def test_get_model_health_check_lock_key(self):
-        """Test getting model-specific health check lock key"""
-        key = SharedHealthCheckManager.get_model_health_check_lock_key("test-model")
-        assert key == "health_check_lock:test-model"
 
-    def test_get_model_health_check_cache_key(self):
-        """Test getting model-specific health check cache key"""
-        key = SharedHealthCheckManager.get_model_health_check_cache_key("test-model")
-        assert key == "health_check_results:test-model"
 
     @pytest.mark.asyncio
     async def test_acquire_health_check_lock_success(

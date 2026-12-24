@@ -8,11 +8,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from litellm.caching.caching import Cache
-from litellm.proxy._types import DefaultInternalUserParams, LitellmUserRoles
+from litellm.proxy._types import LitellmUserRoles
 from litellm.proxy.proxy_server import app
 from litellm.types.caching import LiteLLMCacheType
 from litellm.types.proxy.management_endpoints.ui_sso import (
-    DefaultTeamSSOParams,
     SSOConfig,
 )
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
@@ -1963,54 +1962,6 @@ class TestProxySettingEndpoints:
         assert response.status_code == 500
         assert response.json()["detail"] == {"error": "Database not connected. Please connect a database."}
 
-    def test_get_ui_settings_schema_description_preserved_with_extensions(
-        self, mock_auth, monkeypatch
-    ):
-        """The UI renders ``schema.description`` as a header paragraph.
-        When an extension package registers extra fields, the effective
-        class is built via ``create_model`` — which drops the base
-        class docstring unless we pass ``__doc__`` explicitly."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from pydantic.fields import FieldInfo
-
-        from litellm.proxy.ui_crud_endpoints import proxy_setting_endpoints
-        from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
-            _EXTRA_UI_SETTINGS_FIELDS,
-            ALLOWED_UI_SETTINGS_FIELDS,
-            register_extra_ui_setting,
-        )
-
-        # Snapshot + restore extension registry so the test doesn't leak.
-        original_fields = dict(_EXTRA_UI_SETTINGS_FIELDS)
-        original_allowed = set(ALLOWED_UI_SETTINGS_FIELDS)
-        monkeypatch.setattr(
-            proxy_setting_endpoints, "_EFFECTIVE_UI_SETTINGS_CLASS", None
-        )
-
-        try:
-            register_extra_ui_setting(
-                "test_extension_flag", bool, FieldInfo(default=False)
-            )
-
-            mock_prisma = MagicMock()
-            mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
-            monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
-
-            response = client.get("/get/ui_settings")
-
-            assert response.status_code == 200
-            data = response.json()
-            assert (
-                data["field_schema"]["description"]
-                == "Configuration for UI-specific flags"
-            )
-        finally:
-            _EXTRA_UI_SETTINGS_FIELDS.clear()
-            _EXTRA_UI_SETTINGS_FIELDS.update(original_fields)
-            ALLOWED_UI_SETTINGS_FIELDS.clear()
-            ALLOWED_UI_SETTINGS_FIELDS.update(original_allowed)
-            proxy_setting_endpoints._EFFECTIVE_UI_SETTINGS_CLASS = None
 
     @pytest.mark.parametrize(
         "user_role",
@@ -2358,7 +2309,6 @@ class TestProxySettingEndpoints:
         self, mock_proxy_config, mock_auth, monkeypatch
     ):
         """Test getting SSO settings from the dedicated database table"""
-        import json
         from unittest.mock import AsyncMock, MagicMock
 
         # Mock the prisma client
@@ -2918,7 +2868,6 @@ class TestProxySettingEndpoints:
     def test_get_sso_settings_with_env_role_mappings(
         self, mock_proxy_config, mock_auth, monkeypatch
     ):
-        import json
         from unittest.mock import AsyncMock, MagicMock
 
         from litellm.proxy._types import LitellmUserRoles

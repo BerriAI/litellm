@@ -110,10 +110,6 @@ TEMPORARY_MCP_SERVER_TTL_SECONDS: Final = 300
 TEMPORARY_MCP_SERVER_REDIS_KEY_PREFIX: Final = "litellm:mcp:temporary_server"
 
 
-class _HasServerId(Protocol):
-    server_id: str
-
-
 class _TemporaryServerCacheWriter(Protocol):
     async def async_set_cache(self, *, key: str, value: str, ttl: int) -> object: ...
 
@@ -124,19 +120,6 @@ class _TemporaryServerCacheReader(Protocol):
 
 def _session_cookie_claims(claims: Mapping[str, object]) -> Mapping[str, object]:
     return claims
-
-
-def does_mcp_server_exist(mcp_server_records: Iterable[_HasServerId], mcp_server_id: str) -> bool:
-    """
-    Check if the mcp server with the given id exists in the iterable of mcp servers.
-
-    Defined at module level (outside ``if MCP_AVAILABLE``) so it can be imported
-    on Python < 3.10 where the ``mcp`` package is unavailable.
-    """
-    for mcp_server_record in mcp_server_records:
-        if mcp_server_record.server_id == mcp_server_id:
-            return True
-    return False
 
 
 DEFAULT_MCP_REGISTRY_VERSION: Final = "1.0.0"

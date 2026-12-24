@@ -8331,31 +8331,6 @@ def _get_member_team_ids_from_objects(
     ]
 
 
-async def get_admin_team_ids(
-    complete_user_info: LiteLLM_UserTable | None,
-    user_api_key_dict: UserAPIKeyAuth,
-    prisma_client: PrismaClient,
-) -> list[str]:
-    """Get all team IDs where the user is an admin."""
-    team_objects: Final = await _fetch_user_team_objects(complete_user_info, prisma_client)
-    return _get_admin_team_ids_from_objects(user_api_key_dict, team_objects)
-
-
-async def get_member_team_ids(
-    complete_user_info: LiteLLM_UserTable | None,
-    user_api_key_dict: UserAPIKeyAuth,
-    prisma_client: PrismaClient,
-) -> list[str]:
-    """
-    Get all team IDs where the user is a member (any role, including admin).
-
-    Used to determine which teams' service accounts (keys with user_id=NULL)
-    a regular team member can see.
-    """
-    team_objects: Final = await _fetch_user_team_objects(complete_user_info, prisma_client)
-    return _get_member_team_ids_from_objects(user_api_key_dict, team_objects)
-
-
 VALID_EXPIRES_FILTER_VALUES: Final = frozenset({"active", "expired"})
 
 KeyStatus = Literal["active", "expired", "revoked", "deleted"]
