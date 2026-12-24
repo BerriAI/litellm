@@ -157,9 +157,12 @@ _TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
 
 
 @pytest.fixture
-def map_ttl_probe(monkeypatch: pytest.MonkeyPatch) -> Callable[[Mapping[str, object]], None]:
-    def write(fields: Mapping[str, object]) -> None:
-        monkeypatch.setitem(litellm.model_cost, _TTL_PROBE, {"litellm_provider": "bedrock", "mode": "chat", **fields})
+def map_ttl_rows(monkeypatch: pytest.MonkeyPatch) -> Callable[[Mapping[str, Mapping[str, object]]], None]:
+    def write(rows: Mapping[str, Mapping[str, object]]) -> None:
+        for model_cost_key, fields in rows.items():
+            monkeypatch.setitem(
+                litellm.model_cost, model_cost_key, {"litellm_provider": "bedrock", "mode": "chat", **fields}
+            )
         model_cost_table.changed_in_place()
 
     return write
@@ -203,13 +206,13 @@ _STRIPPED_TTLS: Final = (_UNTIMED,) * 7
 )
 async def test_bedrock_invoke_keeps_cache_ttls_where_the_deployment_or_the_map_supports_them(
     server: RecordingServer,
-    map_ttl_probe: Callable[[Mapping[str, object]], None],
+    map_ttl_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
     model_info: Mapping[str, object] | None,
     map_row: Mapping[str, object] | None,
     sent: tuple[object, ...],
 ) -> None:
     if map_row is not None:
-        map_ttl_probe(map_row)
+        map_ttl_rows({_TTL_PROBE: map_row})
     server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
 
     await _rust(
@@ -244,6 +247,47 @@ async def test_bedrock_invoke_keeps_cache_ttls_where_the_deployment_or_the_map_s
 
     [rust_sent] = server.requests
     assert _sent_cache_controls(rust_sent.body) == sent
+    assert_served_natively(server)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("map_rows", "sent"),
+    (
+        pytest.param({f"us.{_TTL_PROBE}": {_TTL_FLAG: True}}, _HOUR, id="regional-flag-on-without-a-base-row"),
+        pytest.param(
+            {f"us.{_TTL_PROBE}": {_TTL_FLAG: False}, _TTL_PROBE: _HOUR_PRICE},
+            _UNTIMED,
+            id="regional-flag-off-over-the-base-hour-price",
+        ),
+        pytest.param({f"us.{_TTL_PROBE}": _HOUR_PRICE}, _HOUR, id="regional-hour-price-alone"),
+    ),
+)
+async def test_bedrock_invoke_reads_the_regional_row_before_the_base_row(
+    server: RecordingServer,
+    map_ttl_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    map_rows: Mapping[str, Mapping[str, object]],
+    sent: Mapping[str, object],
+) -> None:
+    map_ttl_rows(map_rows)
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+
+    await _rust(
+        server,
+        model=f"bedrock/invoke/us.{_TTL_PROBE}",
+        system=[{"type": "text", "text": "You are terse.", "cache_control": dict(_HOUR)}],
+        messages=[{"role": "user", "content": [{"type": "text", "text": "Hello", "cache_control": dict(_HOUR)}]}],
+    )
+
+    [rust_sent] = server.requests
+    body: Final = _OBJECT.validate_python(rust_sent.body)
+    [system] = _BLOCKS.validate_python(body["system"])
+    [message] = _BLOCKS.validate_python(body["messages"])
+    [text] = _content(message)
+    assert (_OBJECT.validate_python(system)["cache_control"], _OBJECT.validate_python(text)["cache_control"]) == (
+        sent,
+        sent,
+    )
     assert_served_natively(server)
 
 

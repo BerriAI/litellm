@@ -644,6 +644,22 @@ def declare_mid_conversation_system(monkeypatch: pytest.MonkeyPatch) -> Callable
 
 BEDROCK_TTL_PROBE: Final = "anthropic.claude-ttl-probe-9"
 ONE_HOUR_CACHE_WRITE_PRICE: Final = MappingProxyType({"cache_creation_input_token_cost_above_1hr": 6e-06})
+REGIONAL_ROW_TTL_VERDICTS: Final = (
+    pytest.param(
+        {f"us.{BEDROCK_TTL_PROBE}": {"bedrock_supports_prompt_cache_ttl": True}},
+        True,
+        id="regional-flag-on-without-a-base-row",
+    ),
+    pytest.param(
+        {
+            f"us.{BEDROCK_TTL_PROBE}": {"bedrock_supports_prompt_cache_ttl": False},
+            BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE,
+        },
+        False,
+        id="regional-flag-off-over-the-base-hour-price",
+    ),
+    pytest.param({f"us.{BEDROCK_TTL_PROBE}": ONE_HOUR_CACHE_WRITE_PRICE}, True, id="regional-hour-price-alone"),
+)
 
 
 @pytest.fixture

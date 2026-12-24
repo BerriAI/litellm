@@ -731,7 +731,7 @@ def _bedrock_prompt_cache_ttl_route(deployment: Deployment) -> _BedrockPromptCac
         resolved_model=resolved_model,
         base_model=next(iter(base_models), None),
         priced_models=(
-            strip_bedrock_routing_prefix(model),
+            f"{custom_llm_provider}/{model.removeprefix(f'{custom_llm_provider}/')}",
             *mantle_rows,
             *map(strip_bedrock_routing_prefix, base_models),
         ),

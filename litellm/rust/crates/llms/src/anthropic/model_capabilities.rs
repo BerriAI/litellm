@@ -226,10 +226,13 @@ pub fn bedrock_model_capabilities(
             .and_then(|ceiling| EffortLevel::deserialize(ceiling).ok()),
         supports_output_config: probe.factory(OUTPUT_CONFIG),
         supports_prompt_cache_ttl: declared(PROMPT_CACHE_TTL).unwrap_or_else(|| {
-            [model, bedrock_base_model(model)]
-                .iter()
-                .find_map(|name| catalog.get(name).and_then(prompt_cache_ttl_verdict))
-                .unwrap_or(false)
+            [
+                strip_bedrock_routing_prefix(model),
+                bedrock_base_model(model),
+            ]
+            .iter()
+            .find_map(|name| catalog.get(name).and_then(prompt_cache_ttl_verdict))
+            .unwrap_or(false)
         }),
         supports_tool_search: probe.supports("supports_tool_search"),
         supports_per_turn_control: declared(PER_TURN_CONTROL)
@@ -968,7 +971,13 @@ mod tests {
         },
         "anthropic.claude-ttl-flagged-9": {"litellm_provider": "bedrock", "mode": "chat", "bedrock_supports_prompt_cache_ttl": true},
         "eu.anthropic.claude-ttl-probe-9": {"litellm_provider": "bedrock", "mode": "chat", "cache_creation_input_token_cost": 3.75e-06},
-        "us.anthropic.claude-ttl-probe-9": {"litellm_provider": "bedrock", "mode": "chat", "bedrock_supports_prompt_cache_ttl": false}
+        "us.anthropic.claude-ttl-probe-9": {"litellm_provider": "bedrock", "mode": "chat", "bedrock_supports_prompt_cache_ttl": false},
+        "us.anthropic.claude-ttl-regional-9": {"litellm_provider": "bedrock", "mode": "chat", "bedrock_supports_prompt_cache_ttl": true},
+        "eu.anthropic.claude-ttl-regional-9": {
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+            "cache_creation_input_token_cost_above_1hr": 6e-06
+        }
     }"#;
 
     #[rstest]
@@ -999,6 +1008,21 @@ mod tests {
     #[case::declared_on_wins_over_the_regional_flag(
         "bedrock/us.anthropic.claude-ttl-probe-9",
         Some(true),
+        true
+    )]
+    #[case::routed_regional_flag_off_wins_over_the_base_price(
+        "bedrock/invoke/us.anthropic.claude-ttl-probe-9",
+        None,
+        false
+    )]
+    #[case::routed_regional_flag_on_without_a_base_row(
+        "bedrock/invoke/us.anthropic.claude-ttl-regional-9",
+        None,
+        true
+    )]
+    #[case::routed_regional_hour_price_without_a_base_row(
+        "bedrock/converse/eu.anthropic.claude-ttl-regional-9",
+        None,
         true
     )]
     fn prompt_cache_ttl_reads_the_deployment_verdict_then_the_first_row_with_one(

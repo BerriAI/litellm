@@ -1176,6 +1176,32 @@ def test_router_warns_for_a_bedrock_mantle_ttl_flag_with_no_one_hour_cache_write
     assert "'mantle-flag-without-price'" in warnings[0]
 
 
+def test_router_warns_for_a_bedrock_mantle_route_ttl_flag_only_when_its_route_row_lacks_the_hour_price(
+    caplog: pytest.LogCaptureFixture,
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+) -> None:
+    map_bedrock_rows({f"bedrock/mantle/{_HOUR_PRICED_MAPPED_MODEL}": ONE_HOUR_CACHE_WRITE_PRICE})
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        Router(
+            model_list=[
+                {
+                    "model_name": "mantle-route-flag-without-price",
+                    "litellm_params": {"model": "bedrock/mantle/anthropic.claude-ttl-unpriced-9"},
+                    "model_info": _TTL_FLAG_ON,
+                },
+                {
+                    "model_name": "mantle-route-priced-by-its-route-row",
+                    "litellm_params": {"model": f"bedrock/mantle/{_HOUR_PRICED_MAPPED_MODEL}"},
+                    "model_info": _TTL_FLAG_ON,
+                },
+            ]
+        )
+
+    warnings: Final = _unpriced_ttl_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert "'mantle-route-flag-without-price'" in warnings[0]
+
+
 def _unflagged_ttl_price_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if "prices 1-hour cache writes" in r.getMessage()]
 

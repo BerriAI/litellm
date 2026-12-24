@@ -34,7 +34,12 @@ from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_trans
     AmazonAnthropicClaudeMessagesConfig,
 )
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
-from tests.unit.conftest import BEDROCK_TTL_PROBE, ONE_HOUR_CACHE_WRITE_PRICE, write_cost_map_field
+from tests.unit.conftest import (
+    BEDROCK_TTL_PROBE,
+    ONE_HOUR_CACHE_WRITE_PRICE,
+    REGIONAL_ROW_TTL_VERDICTS,
+    write_cost_map_field,
+)
 
 REASONING_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
 
@@ -604,6 +609,31 @@ def test_bedrock_invoke_keeps_cache_ttls_where_the_deployment_or_the_map_support
         *tool_result["content"],
     )
     assert tuple(block.get("cache_control") for block in blocks) == sent
+
+
+@pytest.mark.parametrize(("map_rows", "kept"), REGIONAL_ROW_TTL_VERDICTS)
+def test_bedrock_invoke_route_reads_the_regional_row_before_the_base_row(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    map_rows: Mapping[str, Mapping[str, object]],
+    kept: bool,
+) -> None:
+    from litellm.types.router import GenericLiteLLMParams
+
+    map_bedrock_rows(map_rows)
+
+    body: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=f"invoke/us.{BEDROCK_TTL_PROBE}",
+        messages=[{"role": "user", "content": [{"type": "text", "text": "Hello", "cache_control": dict(_HOUR)}]}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 64,
+            "system": [{"type": "text", "text": "You are terse.", "cache_control": dict(_HOUR)}],
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    sent: Final = _HOUR if kept else _UNTIMED
+    assert (body["system"][0]["cache_control"], body["messages"][0]["content"][0]["cache_control"]) == (sent, sent)
 
 
 def test_remove_scope_from_cache_control():

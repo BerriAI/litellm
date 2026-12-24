@@ -33,7 +33,7 @@ from litellm.router_utils.prompt_caching_cache import PROMPT_CACHE_PIN_TTL_SECON
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import StandardLoggingPayload
 from litellm.utils import get_prompt_cache_min_tokens, is_prompt_caching_valid_prompt, token_counter
-from tests.unit.conftest import BEDROCK_TTL_PROBE, ONE_HOUR_CACHE_WRITE_PRICE
+from tests.unit.conftest import BEDROCK_TTL_PROBE, ONE_HOUR_CACHE_WRITE_PRICE, REGIONAL_ROW_TTL_VERDICTS
 
 MODEL_GROUP_ALIAS = "my-claude-group"
 OPUS_4_6_MIN_TOKENS = 4096
@@ -194,6 +194,35 @@ def test_bedrock_one_hour_pin_follows_the_deployment_ttl_verdict(
     )
 
     assert _honors_one_hour_cache_ttl(standard_logging_object, litellm_params) is honored
+
+
+@pytest.mark.parametrize(("map_rows", "honored"), REGIONAL_ROW_TTL_VERDICTS)
+@pytest.mark.parametrize("route", ["bedrock/invoke/", "bedrock/converse/", "invoke/"])
+def test_bedrock_one_hour_pin_reads_the_regional_row_of_a_routed_logged_model(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    map_rows: Mapping[str, Mapping[str, object]],
+    honored: bool,
+    route: str,
+) -> None:
+    map_bedrock_rows(map_rows)
+    standard_logging_object: Final = cast(
+        StandardLoggingPayload,
+        {"custom_llm_provider": "bedrock", "model": f"{route}us.{BEDROCK_TTL_PROBE}"},
+    )
+
+    assert _honors_one_hour_cache_ttl(standard_logging_object, {"model_info": None}) is honored
+
+
+def test_bedrock_one_hour_pin_reads_a_row_keyed_by_the_whole_logged_route_first(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+) -> None:
+    map_bedrock_rows({f"bedrock/mantle/{BEDROCK_TTL_PROBE}": ONE_HOUR_CACHE_WRITE_PRICE})
+    standard_logging_object: Final = cast(
+        StandardLoggingPayload,
+        {"custom_llm_provider": "bedrock", "model": f"bedrock/mantle/{BEDROCK_TTL_PROBE}"},
+    )
+
+    assert _honors_one_hour_cache_ttl(standard_logging_object, {"model_info": None}) is True
 
 
 @pytest.mark.parametrize("declared", [True, False])

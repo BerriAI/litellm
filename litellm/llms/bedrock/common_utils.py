@@ -2206,7 +2206,8 @@ def supports_bedrock_prompt_cache_ttl(model: str, model_info: Mapping[str, objec
     Whether Bedrock accepts a ``ttl`` ("5m"/"1h") on prompt ``cache_control`` for this model.
 
     The deployment's ``model_info`` decides only through a ``bedrock_supports_prompt_cache_ttl`` bool. Otherwise the
-    model's cost-map entry decides, then its base model's: an entry's ``bedrock_supports_prompt_cache_ttl`` bool, else
+    model's cost-map entry decides (as named, then without its route prefix, so ``invoke/us.<model>`` reads
+    ``us.<model>``), then its base model's: an entry's ``bedrock_supports_prompt_cache_ttl`` bool, else
     yes when it prices the 1h cache write (``cache_creation_input_token_cost_above_1hr``). With no verdict anywhere the
     ttl is not supported.
     """
@@ -2274,8 +2275,13 @@ _PROMPT_CACHE_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
 _ONE_HOUR_CACHE_WRITE_PRICE: Final = "cache_creation_input_token_cost_above_1hr"
 
 
+def _prompt_cache_ttl_map_keys(model: str) -> tuple[str, str, str]:
+    return (model, strip_bedrock_routing_prefix(model), get_bedrock_base_model(model))
+
+
 def _prompt_cache_ttl_map_entries(models: tuple[str, ...]) -> Iterator[Mapping[str, object] | None]:
-    return map(_model_cost_entry, chain.from_iterable((model, get_bedrock_base_model(model)) for model in models))
+    keys: Final = tuple(dict.fromkeys(chain.from_iterable(map(_prompt_cache_ttl_map_keys, models))))
+    return map(_model_cost_entry, keys)
 
 
 def _prompt_cache_ttl_supported(models: tuple[str, ...], model_info: Mapping[str, object] | None) -> bool:
