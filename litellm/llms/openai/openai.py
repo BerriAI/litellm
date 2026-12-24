@@ -1609,7 +1609,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 bypass_response: Final = await openai_aclient.post(
                     "/embeddings", body=body, options=options, cast_to=CreateEmbeddingResponse
                 )
-                assert isinstance(bypass_response, LegacyAPIResponse)
+                if not isinstance(bypass_response, LegacyAPIResponse):
+                    raise TypeError(f"Expected a raw embeddings response, got {type(bypass_response).__name__}")
                 return bypass_response
             return await openai_aclient.embeddings.with_raw_response.create(**data, timeout=timeout)
         except UnicodeEncodeError as e:
@@ -1633,7 +1634,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 bypass_response: Final = openai_client.post(
                     "/embeddings", body=body, options=options, cast_to=CreateEmbeddingResponse
                 )
-                assert isinstance(bypass_response, LegacyAPIResponse)
+                if not isinstance(bypass_response, LegacyAPIResponse):
+                    raise TypeError(f"Expected a raw embeddings response, got {type(bypass_response).__name__}")
                 return bypass_response
             return openai_client.embeddings.with_raw_response.create(**data, timeout=timeout)
         except UnicodeEncodeError as e:
