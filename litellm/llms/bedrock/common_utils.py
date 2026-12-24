@@ -1252,7 +1252,7 @@ _get_all_bedrock_regions = get_all_bedrock_regions
 
 def get_bedrock_cross_region_inference_regions() -> list[str]:
     """Abbreviations of regions AWS Bedrock supports for cross region inference."""
-    return ["global", "us", "eu", "apac", "jp", "au", "ca", "us-gov"]
+    return ["global", "us", "eu", "apac", "jp", "au", "ca", "in", "us-gov"]
 
 
 def extract_model_name_from_bedrock_arn(model: str) -> str:
@@ -2298,6 +2298,14 @@ def bedrock_model_is_unknown(model: str) -> bool:
     return BaseAWSLLM.get_bedrock_invoke_provider(model_id) is None
 
 
+_GEO_PREFIXES_ROUTED_BY_OWN_ROW: Final = ("in.",)
+"""Geo profiles that reach Converse only through their own cost map row, never their base model's.
+
+Releases before ``in`` was a known geo prefix sent these ids to InvokeModel unless the id itself was
+listed as Converse, and existing deployments keep that route.
+"""
+
+
 def _names_no_invoke_provider(model: str) -> bool:
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 
@@ -2573,7 +2581,14 @@ class BedrockModelInfo(BaseLLMModelInfo):
 
         base_model: Final = BedrockModelInfo.get_base_model(model)
         alt_model: Final = BedrockModelInfo.get_non_litellm_routing_model_name(model=model)
-        if base_model in litellm.bedrock_converse_models or alt_model in litellm.bedrock_converse_models:
+        if alt_model in litellm.bedrock_converse_models:
+            return "converse"
+        profile_id: Final = strip_bedrock_throughput_suffix(
+            extract_model_name_from_bedrock_arn(split_bedrock_region_path(model)[1])
+        )
+        if profile_id.startswith(_GEO_PREFIXES_ROUTED_BY_OWN_ROW):
+            return "converse" if profile_id in litellm.bedrock_converse_models else None
+        if base_model in litellm.bedrock_converse_models:
             return "converse"
         if _OPENAI_FAMILY_MODEL_RE.search(base_model):
             return "converse"

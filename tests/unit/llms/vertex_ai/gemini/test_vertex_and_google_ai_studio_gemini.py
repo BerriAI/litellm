@@ -12137,7 +12137,7 @@ def test_gemini_image_generation_openai_size_maps_to_google_table(
         map_openai_size_to_gemini_image_config,
     )
 
-    assert map_openai_size_to_gemini_image_config(size, "gemini-3.1-flash-image") == {
+    assert map_openai_size_to_gemini_image_config(size, "gemini-3.1-flash-image", drop_params=False) == {
         "aspectRatio": expected_aspect_ratio,
         "imageSize": expected_image_size,
     }
@@ -12161,7 +12161,7 @@ def test_gemini_image_generation_openai_size_snaps_to_nearest_option(
         map_openai_size_to_gemini_image_config,
     )
 
-    assert map_openai_size_to_gemini_image_config(size, "gemini-3.1-flash-image") == {
+    assert map_openai_size_to_gemini_image_config(size, "gemini-3.1-flash-image", drop_params=False) == {
         "aspectRatio": expected_aspect_ratio,
         "imageSize": expected_image_size,
     }
@@ -12173,7 +12173,7 @@ def test_gemini_image_generation_openai_size_auto_uses_google_defaults(size: str
         map_openai_size_to_gemini_image_config,
     )
 
-    assert map_openai_size_to_gemini_image_config(size, "gemini-3-pro-image-preview") is None
+    assert map_openai_size_to_gemini_image_config(size, "gemini-3-pro-image-preview", drop_params=False) is None
 
 
 def test_gemini_thinking_budget_0():
