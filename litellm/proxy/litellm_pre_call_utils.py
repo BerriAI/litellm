@@ -2739,6 +2739,7 @@ class LiteLLMProxyRequestSetup:
         request_data: Mapping[str, object],
         user_api_key_dict: UserAPIKeyAuth,
         general_settings: Mapping[str, object] | None = None,
+        principal: Principal | None = None,
     ) -> LitellmDataForBackendLLMCall:
         """
         - Adds user from headers
@@ -2748,7 +2749,7 @@ class LiteLLMProxyRequestSetup:
         data: Final = LitellmDataForBackendLLMCall()
 
         if general_settings and general_settings.get("forward_client_headers_to_llm_api") is True:
-            _headers: Final = LiteLLMProxyRequestSetup.add_headers_to_llm_call(headers, user_api_key_dict)
+            _headers: Final = LiteLLMProxyRequestSetup.add_headers_to_llm_call(headers, user_api_key_dict, principal)
             if _headers != {}:
                 data["headers"] = _headers
         _organization: Final = LiteLLMProxyRequestSetup.get_openai_org_id_from_headers(headers, general_settings)
@@ -2937,7 +2938,8 @@ class LiteLLMProxyRequestSetup:
         principal: Principal | None = None,
     ) -> StandardLoggingUserAPIKeyMetadata:
         first_team: Final = principal.teams[0] if principal is not None and principal.teams else None
-        user: Final = principal.user if principal is not None else None
+        user_was_remapped: Final = user_api_key_dict.user_id != user_api_key_dict.authenticated_user_id
+        user: Final = principal.user if principal is not None and not user_was_remapped else None
         organization: Final = principal.organization if principal is not None else None
         project: Final = principal.project if principal is not None else None
         end_user: Final = principal.end_user if principal is not None else None
@@ -3885,6 +3887,7 @@ async def add_litellm_data_to_request(
             request_data=data,
             user_api_key_dict=user_api_key_dict,
             general_settings=general_settings,
+            principal=_request_principal(request),
         )
     )
     _headers_after_global_forwarding: Final = _REQUEST_FIELDS.validate_python(data).get("headers")

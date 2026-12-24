@@ -4259,6 +4259,42 @@ def test_forwarded_identity_headers_match_the_logged_identity(monkeypatch, princ
     }
 
 
+def test_globally_forwarded_identity_headers_follow_the_principal(monkeypatch):
+    monkeypatch.setattr(litellm, "add_user_information_to_llm_headers", True)
+
+    forwarded: Final = LiteLLMProxyRequestSetup.add_litellm_data_for_backend_llm_call(
+        headers={},
+        request_data={},
+        user_api_key_dict=_key_with_its_own_identity(),
+        general_settings={"forward_client_headers_to_llm_api": True},
+        principal=_full_principal(),
+    )
+
+    assert forwarded["headers"]["x-litellm-user_api_key_user_id"] == "principal-user"
+
+
+@pytest.mark.asyncio
+async def test_a_user_mapped_from_a_header_is_logged_over_the_principal_resolved_before_the_mapping():
+    request: Final = _make_request_mock(
+        "/v1/chat/completions", {"Content-Type": "application/json", "x-attribution": "mapped-user"}
+    )
+    request.state.principal = _full_principal()
+
+    updated_data: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-5.4-nano"},
+        request=request,
+        user_api_key_dict=_key_with_its_own_identity(),
+        proxy_config=MagicMock(),
+        general_settings={
+            "user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]
+        },
+        version="test-version",
+    )
+
+    assert updated_data["metadata"]["user_api_key_user_id"] == "mapped-user"
+    assert updated_data["metadata"]["user_api_key_team_id"] == "principal-team"
+
+
 @pytest.mark.asyncio
 async def test_request_metadata_carries_the_principal_resolved_on_the_request():
     request: Final = _make_chat_request_mock()
