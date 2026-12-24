@@ -1,4 +1,4 @@
-from typing import Final
+from typing import Final, Literal
 
 from openai.types.responses import ResponseFunctionWebSearch
 from openai.types.responses.response_function_web_search import (
@@ -6,10 +6,11 @@ from openai.types.responses.response_function_web_search import (
     ActionOpenPage,
     ActionSearch,
 )
+from typing_extensions import ReadOnly, TypedDict
+
 from litellm.proxy.guardrails.guardrail_hooks.cisco_ai_defense.cisco_ai_defense import (
     CiscoAIDefenseGuardrailAPIError,
 )
-
 from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils import (
     CHAT_URL,
     MCP_URL,
@@ -52,10 +53,6 @@ from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils im
     patch,
     pytest,
 )
-from typing import Literal
-
-from typing_extensions import ReadOnly, TypedDict
-
 
 
 def test_cisco_ai_defense_config_via_init_v2_chat(monkeypatch):
@@ -3256,6 +3253,67 @@ class TestCiscoAIDefenseRedactAction:
         if sanitized_messages is not None:
             body["sanitized_messages"] = sanitized_messages
         return _mock_inspect_response(body, url=url)
+
+    @pytest.mark.asyncio
+    async def test_chat_redact_maps_assistant_labeled_system_message_by_position(self):
+        g = _make_guardrail(event_hook="pre_call")
+        data = {
+            "messages": [
+                {"role": "system", "content": "Policy includes SSN 123-45-6789."},
+                {"role": "user", "content": "hello"},
+            ]
+        }
+        cisco_resp = self._redact_response(
+            sanitized_messages=[
+                {"role": "assistant", "content": "Policy includes SSN [REDACTED]."},
+                {"role": "user", "content": "hello"},
+            ]
+        )
+
+        with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="completion",
+            )
+
+        assert data["messages"][0]["content"] == "Policy includes SSN [REDACTED]."
+
+    @pytest.mark.parametrize(
+        "call_type,request_route,system_field",
+        [
+            ("anthropic_messages", "/v1/messages", "system"),
+            ("responses", "/v1/responses", "instructions"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_redact_maps_assistant_labeled_top_level_system_by_position(
+        self, call_type: str, request_route: str, system_field: str
+    ):
+        g = _make_guardrail(event_hook="pre_call")
+        data = {
+            system_field: "Policy includes SSN 123-45-6789.",
+            "messages" if call_type == "anthropic_messages" else "input": (
+                [{"role": "user", "content": "hello"}]
+            ),
+        }
+        cisco_resp = self._redact_response(
+            sanitized_messages=[
+                {"role": "assistant", "content": "Policy includes SSN [REDACTED]."},
+                {"role": "user", "content": "hello"},
+            ]
+        )
+
+        with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(request_route=request_route),
+                cache=DualCache(),
+                data=data,
+                call_type=call_type,
+            )
+
+        assert data[system_field] == "Policy includes SSN [REDACTED]."
 
     @pytest.mark.asyncio
     async def test_during_call_redaction_blocks_instead_of_rewriting_sent_request(self):

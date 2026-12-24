@@ -1717,7 +1717,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             if sanitized_messages and self._has_explicit_instruction_messages(request_data):
                 inspected_messages = self._extract_inspect_messages_from_request(request_data, call_type=call_type)
                 if len(inspected_messages) != len(sanitized_messages) or any(
-                    original.get("role") != sanitized.get("role")
+                    not self._redaction_roles_match(original.get("role"), sanitized.get("role"))
                     for original, sanitized in zip(inspected_messages, sanitized_messages)
                 ):
                     # Without a complete role-aligned list, a system message
@@ -1728,7 +1728,14 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 request_data, sanitized_text, sanitized_messages, system_field=system_field
             )
             if instructions_redacted:
-                sanitized_messages = self._drop_first_instruction_message(sanitized_messages)
+                sanitized_messages = self._drop_first_instruction_message(
+                    sanitized_messages,
+                    allow_assistant_first=bool(
+                        sanitized_messages
+                        and isinstance(sanitized_messages[0].get("role"), str)
+                        and sanitized_messages[0]["role"].lower() == "assistant"
+                    ),
+                )
             if not sanitized_messages:
                 # A redacted instruction does not prove that the separate
                 # request body was rewritten too.
@@ -1805,7 +1812,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         for (index, original, scanned_content, has_tool_arguments), sanitized in zip(eligible, sanitized_messages):
             if not isinstance(sanitized, dict):
                 return None
-            if original.get("role") != sanitized.get("role"):
+            if not cls._redaction_roles_match(original.get("role"), sanitized.get("role")):
                 return None
             sanitized_content = sanitized.get("content")
             if not isinstance(sanitized_content, str):
@@ -1825,6 +1832,18 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 return None
             merged[index] = {**original, "content": content}
         return merged
+
+    @staticmethod
+    def _redaction_roles_match(original_role: object, sanitized_role: object) -> bool:
+        """Accept Cisco's assistant label for a system message by position."""
+        if original_role == sanitized_role:
+            return True
+        return (
+            isinstance(original_role, str)
+            and original_role.lower() == "system"
+            and isinstance(sanitized_role, str)
+            and sanitized_role.lower() == "assistant"
+        )
 
     @classmethod
     def _replace_single_text_part(cls, original_content: object, sanitized_text: str) -> object | None:
@@ -1969,7 +1988,10 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         system_field: str = "instructions",
     ) -> bool:
         if sanitized_messages:
-            instruction_text: Final = cls._instruction_text_from_messages(sanitized_messages)
+            instruction_text: Final = cls._instruction_text_from_messages(
+                sanitized_messages,
+                allow_assistant_first=bool(cls._normalize_message_content(request_data.get(system_field))),
+            )
             if instruction_text:
                 original_system: Final = request_data.get(system_field)
                 if cls._normalize_message_content(original_system) != instruction_text:
@@ -1994,14 +2016,19 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         return False
 
     @classmethod
-    def _instruction_text_from_messages(cls, messages: list[dict[str, object]]) -> str | None:
-        for message in messages:
+    def _instruction_text_from_messages(
+        cls, messages: list[dict[str, object]], *, allow_assistant_first: bool = False
+    ) -> str | None:
+        for index, message in enumerate(messages):
             if not isinstance(message, dict):
                 continue
             # The Responses API's top-level `instructions` value is emitted
             # first as a synthetic system message in the inspection payload.
             # Do not mistake a later developer message for that field.
-            if isinstance(message.get("role"), str) and message["role"].lower() == "system":
+            if isinstance(message.get("role"), str) and (
+                message["role"].lower() == "system"
+                or (index == 0 and allow_assistant_first and message["role"].lower() == "assistant")
+            ):
                 text = cls._normalize_message_content(message.get("content"))
                 if text:
                     return text
@@ -2009,14 +2036,16 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
 
     @classmethod
     def _drop_first_instruction_message(
-        cls, messages: list[dict[str, object]] | None
+        cls, messages: list[dict[str, object]] | None, *, allow_assistant_first: bool = False
     ) -> list[dict[str, object]] | None:
         if messages is None:
             return None
         remaining: Final = list(messages)
         for index, message in enumerate(remaining):
             if isinstance(message, dict) and isinstance(message.get("role"), str):
-                if message["role"].lower() == "system":
+                if message["role"].lower() == "system" or (
+                    index == 0 and allow_assistant_first and message["role"].lower() == "assistant"
+                ):
                     del remaining[index]
                     break
         return remaining
