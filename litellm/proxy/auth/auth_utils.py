@@ -86,6 +86,7 @@ from litellm.types.utils import (
     CallTypes,
     CustomPricingLiteLLMParams,
     LlmProviders,
+    SearchProviders,
     oauth_token_exchange_litellm_params,
 )
 from litellm.types.videos.main import DecodedVideoId
@@ -1431,6 +1432,14 @@ _KEYLESS_PROVIDER_ENV_KEYS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyT
         LlmProviders.VLLM.value: ("VLLM_API_KEY", "HOSTED_VLLM_API_KEY"),
         LlmProviders.LM_STUDIO.value: ("LM_STUDIO_API_KEY",),
         LlmProviders.LLAMAFILE.value: ("LLAMAFILE_API_KEY",),
+        LlmProviders.INFINITY.value: ("INFINITY_API_KEY",),
+        LlmProviders.DOCKER_MODEL_RUNNER.value: ("DOCKER_MODEL_RUNNER_API_KEY",),
+        LlmProviders.XINFERENCE.value: ("XINFERENCE_API_KEY",),
+        LlmProviders.LEMONADE.value: ("LEMONADE_API_KEY",),
+        LlmProviders.TRITON.value: (),
+        LlmProviders.OOBABOOGA.value: (),
+        SearchProviders.SEARXNG.value: ("SEARXNG_API_KEY",),
+        SearchProviders.DUCKDUCKGO.value: (),
     }
 )
 _PROXY_HOST_CREDENTIAL_PARAMS: Final = ("aws_profile_name", "oci_key_file")

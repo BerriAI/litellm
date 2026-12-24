@@ -563,7 +563,7 @@ _CALLER_AWS_KEYS: Final = {
     "aws_secret_access_key": "caller-secret",
     "aws_region_name": "us-east-1",
 }
-_SELF_HOSTED_KEY_ENV_VARS: Final = ("OLLAMA_API_KEY", "HOSTED_VLLM_API_KEY", "VLLM_API_KEY")
+_SELF_HOSTED_KEY_ENV_VARS: Final = ("OLLAMA_API_KEY", "HOSTED_VLLM_API_KEY", "VLLM_API_KEY", "INFINITY_API_KEY")
 
 
 def _check_user_config(request_body: Mapping[str, object], route: str = "/v1/chat/completions") -> bool:
@@ -758,6 +758,7 @@ def test_user_config_deployment_with_its_own_credential_is_allowed(request_body:
     (
         pytest.param({"model": "ollama/llama3.2", "api_base": "http://caller-host:11434"}, id="ollama"),
         pytest.param({"model": "hosted_vllm/caller-model", "api_base": "http://caller-host:8000/v1"}, id="hosted_vllm"),
+        pytest.param({"model": "infinity/caller-reranker", "api_base": "http://caller-host:7997"}, id="infinity"),
     ),
 )
 @pytest.mark.parametrize("proxy_key_source", ("env", "litellm_api_key"))
@@ -8235,3 +8236,9 @@ def test_is_request_body_safe_does_not_judge_the_deployment_params_an_admin_stor
         is_request_body_safe(request_body=body, general_settings={}, llm_router=None, model="", route="/model/new")
         is True
     )
+
+
+def test_a_search_tool_that_takes_no_key_is_allowed_without_one(proxy_holds_no_self_hosted_keys: None) -> None:
+    search_tool: Final = {"search_tool_name": "caller-search", "litellm_params": {"search_provider": "duckduckgo"}}
+
+    assert _check_user_config({"user_config": {"search_tools": [search_tool]}}, route="/v1/search") is True
