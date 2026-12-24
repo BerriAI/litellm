@@ -25,6 +25,15 @@ CALLER_RUN_ID: Final = "6f9619ff-8b86-4011-b42d-00c04fc964ff"
 OTHER_RUN_ID: Final = "0b8a2a5e-2f0b-4c0e-9f43-5d6c1b7a9e21"
 
 
+class OtherLibraryUuid:
+    """A UUID from a library such as uuid_utils, which the LangSmith SDK uses and which is no uuid.UUID subclass."""
+
+    hex: Final = CALLER_RUN_ID.replace("-", "")
+
+    def __str__(self) -> str:
+        return CALLER_RUN_ID
+
+
 @pytest.fixture
 def reset_redact_flag():
     """Reset redact_user_api_key_info between tests so global state doesn't leak."""
@@ -651,12 +660,11 @@ class TestLangsmithRootRunIdConsistency:
             {"run_id": "my-request-42"},
             {"run_id": 42},
             {"id": ["a"]},
-            {"run_id": "{" + CALLER_RUN_ID + "}"},
             {"run_id": CALLER_RUN_ID + "-extra"},
             {"run_id": int("1" * 32)},
             {"id": "my-request-42", "run_id": CALLER_RUN_ID},
         ],
-        ids=["not-a-uuid", "int", "list", "braced-uuid", "uuid-with-a-suffix", "32-digit-int", "malformed-id-wins-over-run-id"],
+        ids=["not-a-uuid", "int", "list", "uuid-with-a-suffix", "32-digit-int", "malformed-id-wins-over-run-id"],
     )
     def test_a_caller_run_id_langsmith_would_refuse_is_replaced_with_a_minted_root_run(self, run_ids):
         """LangSmith answers 422 and stores no run of the batch when one run's id is not a UUID."""
@@ -671,10 +679,13 @@ class TestLangsmithRootRunIdConsistency:
         [
             ({"run_id": CALLER_RUN_ID.upper()}, CALLER_RUN_ID),
             ({"run_id": CALLER_RUN_ID.replace("-", "")}, CALLER_RUN_ID.replace("-", "")),
+            ({"run_id": "{" + CALLER_RUN_ID + "}"}, CALLER_RUN_ID),
+            ({"run_id": "urn:uuid:" + CALLER_RUN_ID}, CALLER_RUN_ID),
             ({"run_id": uuid.UUID(CALLER_RUN_ID)}, CALLER_RUN_ID),
+            ({"run_id": OtherLibraryUuid()}, CALLER_RUN_ID),
             ({"id": CALLER_RUN_ID, "run_id": OTHER_RUN_ID}, CALLER_RUN_ID),
         ],
-        ids=["uppercase", "undashed", "uuid-object", "id-wins-over-run-id"],
+        ids=["uppercase", "undashed", "braced", "urn", "uuid-object", "other-library-uuid-object", "id-wins-over-run-id"],
     )
     def test_a_caller_run_id_langsmith_takes_names_the_run(self, run_ids, expected):
         data = json.loads(json.dumps(self._prepare(run_ids), default=str))

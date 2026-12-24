@@ -61,17 +61,33 @@ def is_serializable(value: object):
     return not isinstance(value, non_serializable_types)
 
 
+def _id_text(value: object) -> str:
+    """A string as is, a UUID object from any library (each exposes `hex`) as its text, anything else as no id."""
+    if isinstance(value, str):
+        return value
+    hex_digits: Final[object] = getattr(value, "hex", None)
+    return str(value) if isinstance(hex_digits, str) else ""
+
+
+def _canonical_uuid(text: str) -> str | None:
+    try:
+        return str(UUID(text))
+    except ValueError:
+        return None
+
+
 def _langsmith_id(value: object) -> str | None:
     """The caller's run id in the form LangSmith takes, since it refuses the whole batch over one run whose id is not a
-    lowercase UUID."""
+    lowercase UUID. A UUID in another spelling (uppercase, braces, `urn:uuid:`) keeps its value in the canonical form."""
     if value is None:
         return None
-    if isinstance(value, (UUID, uuid.UUID)):
-        return str(value)
-    if isinstance(value, str) and _LANGSMITH_ID.fullmatch(value.lower()):
-        return value.lower()
-    verbose_logger.debug("Langsmith: ignoring a metadata run id that is not a UUID")
-    return None
+    text: Final = _id_text(value)
+    if _LANGSMITH_ID.fullmatch(text):
+        return text
+    canonical: Final = _canonical_uuid(text)
+    if canonical is None:
+        verbose_logger.debug("Langsmith: ignoring a metadata run id that is not a UUID")
+    return canonical
 
 
 def _langsmith_text(metadata: SupportsGet, key: str, default: str | None, *, null_ok: bool) -> str | None:
