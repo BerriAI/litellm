@@ -1182,13 +1182,17 @@ class WebSearchInterceptionLogger(CustomLogger):
             return False, {}
 
         # Detect WebSearch tool_use in response (Anthropic format)
-        should_intercept, tool_calls = WebSearchTransformation.transform_request(
+        _, detected_tool_calls = WebSearchTransformation.transform_request(
             response=response,
             stream=stream,
             response_format="anthropic",
         )
+        client_tool_names: Final = {
+            self._tool_name(t) for t in (tools or []) if isinstance(t, dict) and not is_web_search_tool(t)
+        }
+        tool_calls: Final = [call for call in detected_tool_calls if call.get("name") not in client_tool_names]
 
-        if not should_intercept:
+        if not tool_calls:
             verbose_logger.debug("WebSearchInterception: No WebSearch tool_use detected in response")
             return False, {}
 

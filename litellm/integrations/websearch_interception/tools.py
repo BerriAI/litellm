@@ -306,8 +306,6 @@ def is_web_search_tool(tool: Mapping[str, object]) -> bool:
     if require_attributes(tool_type, _SupportsStartswith, "startswith").startswith("web_search_"):
         return True
 
-    # Claude Code's web_search with a type field. A schema means the client
-    # defined the tool and runs it itself, so it passes through.
     if tool_name == "web_search" and tool_type and "input_schema" not in tool:
         return True
 

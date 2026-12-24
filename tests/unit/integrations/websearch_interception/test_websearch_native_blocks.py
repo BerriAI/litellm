@@ -158,6 +158,37 @@ class TestLegacyWebSearchNameGate:
         assert sent["stream"] is stream
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("called_tool", "expect_intercept"),
+        [("web_search", False), ("litellm_web_search", True)],
+    )
+    async def test_client_web_search_call_is_returned_when_a_gateway_search_tool_is_also_sent(
+        self, called_tool, expect_intercept
+    ):
+        client_tool = {
+            "type": "custom",
+            "name": "web_search",
+            "input_schema": {"type": "object", "properties": {"queries": {"type": "array"}}},
+        }
+        gateway_tool = {"name": "litellm_web_search", "input_schema": {"type": "object"}}
+        response = {
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": called_tool, "input": {"query": "litellm"}}]
+        }
+        logger = WebSearchInterceptionLogger(enabled_providers=["anthropic"])
+
+        should_intercept, _ = await logger.async_should_run_agentic_loop(
+            response=response,
+            model="claude-sonnet-4-5",
+            messages=[],
+            tools=[client_tool, gateway_tool],
+            stream=False,
+            custom_llm_provider="anthropic",
+            kwargs={},
+        )
+
+        assert should_intercept is expect_intercept
+
+    @pytest.mark.asyncio
     async def test_hosted_web_search_tool_is_still_converted(self):
         kwargs = {
             "tools": [{"type": "web_search_20250305", "name": "web_search"}],
