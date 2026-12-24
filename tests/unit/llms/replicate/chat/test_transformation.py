@@ -403,6 +403,44 @@ def test_map_openai_params_renames_openai_params_to_replicate_inputs(model: str,
     }
 
 
+_LLAMA: Final = "meta/meta-llama-3-70b-instruct"
+_PROMPT_ONLY_PARAMS: Final = [
+    {"tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]},
+    {"tool_choice": "auto"},
+    {"functions": [{"name": "get_weather", "parameters": {"type": "object"}}]},
+    {"function_call": "auto"},
+]
+
+
+@pytest.mark.parametrize("params", _PROMPT_ONLY_PARAMS)
+def test_replicate_tool_calling_param_it_cannot_send_is_a_400_without_drop_params(params: dict[str, object]) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.utils.get_optional_params(model=_LLAMA, custom_llm_provider="replicate", **params)
+
+
+@pytest.mark.parametrize("params", _PROMPT_ONLY_PARAMS)
+def test_replicate_tool_calling_param_it_cannot_send_is_dropped_with_drop_params(params: dict[str, object]) -> None:
+    mapped: Final = litellm.utils.get_optional_params(
+        model=_LLAMA, custom_llm_provider="replicate", drop_params=True, **params
+    )
+
+    assert not mapped.keys() & params.keys()
+
+
+def test_replicate_seed_reaches_the_prediction_input() -> None:
+    optional_params: Final = litellm.utils.get_optional_params(model=_LLAMA, custom_llm_provider="replicate", seed=7)
+
+    request: Final = ReplicateConfig().transform_request(
+        model=_LLAMA,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={key: value for key, value in optional_params.items() if key != "stream"},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["input"]["seed"] == 7
+
+
 _SPOKEN_QUESTION: Final = [
     {
         "role": "user",

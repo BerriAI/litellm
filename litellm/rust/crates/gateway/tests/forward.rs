@@ -971,8 +971,8 @@ async fn only_a_verified_cached_key_reaches_the_provider_during_an_outage() {
 )]
 #[case::a_model_the_key_may_not_call(
     serde_json::json!({"models": ["gpt"]}),
-    StatusCode::FORBIDDEN,
-    "permission_error",
+    StatusCode::NOT_FOUND,
+    "not_found_error",
     "key_model_access_denied",
     "The requested model 'claude' is not available for this API key, or the model name is invalid. \
      Check the models available to you and try again."

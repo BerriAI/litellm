@@ -46,8 +46,8 @@ from claude_code._passthrough import foundry_extra_env, run_passthrough_cell
 
 AZURE_MODELS = [
     "claude-haiku-5-5",
-    "claude-sonnet-5-5",
-    "claude-opus-5-5",
+    "claude-sonnet-5-6",
+    "claude-opus-5-6",
     "claude-fable-5-2",
 ]
 

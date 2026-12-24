@@ -1463,6 +1463,9 @@ async def test_finalizer_with_running_loop_schedules_close_and_holds_task_ref():
     assert not session.closed
     del transport
 
+    # Handlers earlier tests left as cyclic garbage are finalized by any collection on this loop and
+    # schedule their own closes, so collect them before the baseline to leave only this handler's.
+    gc.collect()
     baseline_tasks = set(AsyncHTTPHandler._finalizer_close_tasks)
     del handler
     gc.collect()
@@ -1585,6 +1588,9 @@ async def test_finalizer_on_live_loop_disposes_foreign_loop_session_without_sche
         session = pool.submit(_mint_session_on_dead_loop, handler).result()
     assert not session.closed
 
+    # Handlers earlier tests left as cyclic garbage are finalized by any collection on this loop and
+    # schedule their own closes, so collect them before the baseline to leave only this handler's.
+    gc.collect()
     baseline_tasks = set(AsyncHTTPHandler._finalizer_close_tasks)
     del handler
     gc.collect()

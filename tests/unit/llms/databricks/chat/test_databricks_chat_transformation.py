@@ -737,6 +737,37 @@ def test_transform_request_accepts_an_openai_message_object_in_history() -> None
     assert [message.get("content") for message in outgoing] == ["Earlier question", "Earlier answer", "Next question"]
 
 
+@pytest.mark.parametrize(
+    "trailing_turns",
+    [
+        pytest.param([], id="message-object-is-the-last-message"),
+        pytest.param(
+            [{"role": "assistant", "content": "", "reasoning_content": "Plan."}],
+            id="message-object-is-exposed-by-a-dropped-reasoning-turn",
+        ),
+    ],
+)
+def test_transform_request_json_object_accepts_an_openai_message_object_in_history(
+    trailing_turns: list[AllMessageValues],
+) -> None:
+    earlier_answer: Final = ChatCompletionMessage(role="assistant", content="Earlier answer in JSON")
+
+    outgoing: Final = _outgoing_messages(
+        "databricks-gpt-oss-120b",
+        [
+            {"role": "user", "content": "Earlier question"},
+            cast(AllMessageValues, earlier_answer),  # cast-ok: SDK callers pass response messages back as history
+            *trailing_turns,
+        ],
+        _JSON_OBJECT,
+    )
+
+    assert outgoing == [
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer in JSON"},
+    ]
+
+
 def test_transform_request_json_object_keeps_earlier_turns_as_sent() -> None:
     earlier_turn: Final[AllMessageValues] = {
         "role": "user",
@@ -826,20 +857,14 @@ def _reasoning_summary_block(text: str) -> dict[str, object]:
         pytest.param(
             "databricks-gpt-oss-120b",
             {"role": "assistant", "content": "", "thinking_blocks": [_THINKING_BLOCK]},
-            [
-                {"role": "user", "content": _TWO_TEXT_BLOCKS},
-                {"role": "assistant", "content": [_reasoning_summary_block("Plan the reply.")]},
-            ],
-            id="hosted-thinking-only-turn-is-replayed-not-dropped",
+            [{"role": "user", "content": "Reply in JSON"}],
+            id="hosted-trailing-thinking-only-turn-is-dropped-not-replayed",
         ),
         pytest.param(
             "databricks-gpt-oss-120b",
             {"role": "assistant", "content": None, "reasoning_content": "Plan."},
-            [
-                {"role": "user", "content": _TWO_TEXT_BLOCKS},
-                {"role": "assistant", "content": [_reasoning_summary_block("Plan.")]},
-            ],
-            id="hosted-reasoning-only-turn-is-replayed-not-dropped",
+            [{"role": "user", "content": "Reply in JSON"}],
+            id="hosted-trailing-reasoning-only-turn-is-dropped-not-replayed",
         ),
     ],
 )
@@ -848,8 +873,8 @@ def test_transform_request_json_object_joins_the_message_before_a_dropped_assist
     dropped_turn: AllMessageValues,
     expected: list[dict[str, object]],
 ) -> None:
-    """json_object mode may only rewrite messages up to the last one that will actually be sent, so its
-    drop prediction must match `_transform_messages`: hosted models replay reasoning instead of dropping."""
+    """Databricks reads the json_object "json" check off the last message sent, so a trailing assistant turn
+    with nothing but reasoning is dropped for every model and the turn before it carries the instruction."""
     assert (
         _outgoing_messages(
             model,
@@ -3723,6 +3748,213 @@ def test_completion_sends_extra_body_tools_and_max_tokens_to_databricks_unchange
     request_body: Final = json.loads(upstream.calls[0].request.read())
     assert request_body["tools"] == tools
     assert request_body["max_tokens"] == 60
+
+
+def test_completion_forwards_logprobs_and_returns_the_reported_log_probabilities(respx_mock: respx.MockRouter) -> None:
+    reported_logprobs: Final = {
+        "content": [
+            {
+                "token": "Hi",
+                "logprob": -0.25,
+                "bytes": [72, 105],
+                "top_logprobs": [
+                    {"token": "Hi", "logprob": -0.25, "bytes": [72, 105]},
+                    {"token": "Hello", "logprob": -1.5, "bytes": [72, 101, 108, 108, 111]},
+                ],
+            }
+        ]
+    }
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "databricks-meta-llama-3-3-70b-instruct",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Hi"},
+                        "finish_reason": "stop",
+                        "logprobs": reported_logprobs,
+                    }
+                ],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="databricks/databricks-meta-llama-3-3-70b-instruct",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="<DATABRICKS_API_KEY>",
+        num_retries=0,
+        logprobs=True,
+        top_logprobs=2,
+    )
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert {key: request_body.get(key) for key in ("logprobs", "top_logprobs")} == {"logprobs": True, "top_logprobs": 2}
+    assert response.choices[0].logprobs.model_dump(exclude_none=True) == reported_logprobs
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("databricks-claude-sonnet-4-5", id="listed-without-the-logprobs-flag"),
+        pytest.param("my-custom-serving-endpoint", id="missing-from-the-cost-map"),
+    ],
+)
+def test_models_that_do_not_report_log_probabilities_still_reject_logprobs(
+    respx_mock: respx.MockRouter, model: str
+) -> None:
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions")
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="logprobs"):
+        litellm.completion(
+            model=f"databricks/{model}",
+            messages=[{"role": "user", "content": "Say hi"}],
+            api_base="https://example.databricks.test/serving-endpoints",
+            api_key="<DATABRICKS_API_KEY>",
+            num_retries=0,
+            logprobs=True,
+            top_logprobs=2,
+        )
+
+    assert upstream.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "registration",
+    [
+        pytest.param({"databricks/my-fine-tuned-endpoint": {"supports_logprobs": True}}, id="provider-prefixed-name"),
+        pytest.param(
+            {"my-fine-tuned-endpoint": {"litellm_provider": "databricks", "mode": "chat", "supports_logprobs": True}},
+            id="bare-name",
+        ),
+    ],
+)
+def test_serving_endpoint_registered_with_logprobs_support_forwards_logprobs(
+    respx_mock: respx.MockRouter, registration: dict[str, dict[str, object]]
+) -> None:
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "my-fine-tuned-endpoint",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
+
+    litellm.register_model(registration)
+
+    litellm.completion(
+        model="databricks/my-fine-tuned-endpoint",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="<DATABRICKS_API_KEY>",
+        num_retries=0,
+        logprobs=True,
+        top_logprobs=2,
+    )
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert {key: request_body.get(key) for key in ("logprobs", "top_logprobs")} == {
+        "logprobs": True,
+        "top_logprobs": 2,
+    }
+
+
+def test_text_completion_integer_logprobs_is_never_sent_to_databricks(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "databricks-meta-llama-3-3-70b-instruct",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
+
+    def send(drop_params: bool) -> None:
+        litellm.text_completion(
+            model="databricks/databricks-meta-llama-3-3-70b-instruct",
+            prompt="Say hi",
+            api_base="https://example.databricks.test/serving-endpoints",
+            api_key="<DATABRICKS_API_KEY>",
+            num_retries=0,
+            logprobs=2,
+            drop_params=drop_params,
+        )
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="logprobs"):
+        send(drop_params=False)
+    assert upstream.call_count == 0
+
+    send(drop_params=True)
+    monkeypatch.setattr(litellm, "drop_params", True)
+    send(drop_params=False)
+    assert ["logprobs" in json.loads(call.request.read()) for call in upstream.calls] == [False, False]
+
+
+def test_responses_api_keeps_rejecting_top_logprobs_the_chat_bridge_cannot_return(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "databricks-meta-llama-3-3-70b-instruct",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
+
+    def send(drop_params: bool) -> None:
+        litellm.responses(
+            model="databricks/databricks-meta-llama-3-3-70b-instruct",
+            input="Say hi",
+            api_base="https://example.databricks.test/serving-endpoints",
+            api_key="<DATABRICKS_API_KEY>",
+            num_retries=0,
+            top_logprobs=2,
+            drop_params=drop_params,
+        )
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="top_logprobs"):
+        send(drop_params=False)
+    assert upstream.call_count == 0
+
+    send(drop_params=True)
+    assert ["top_logprobs" in json.loads(call.request.read()) for call in upstream.calls] == [False]
+
+    litellm.completion(
+        model="databricks/databricks-meta-llama-3-3-70b-instruct",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="<DATABRICKS_API_KEY>",
+        num_retries=0,
+        logprobs=True,
+        top_logprobs=2,
+    )
+    assert json.loads(upstream.calls[-1].request.read())["top_logprobs"] == 2
 
 
 def test_completion_returns_the_tool_call_when_databricks_omits_content(respx_mock: respx.MockRouter) -> None:

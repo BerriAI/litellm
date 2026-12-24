@@ -18,6 +18,14 @@ const credential = (credential_name: string, display_name?: string | null): Cred
 });
 
 describe("credentialOptions", () => {
+  it("excludes local Claude logins from shared credentials", () => {
+    const personal = {
+      ...credential("local"),
+      credential_values: { anthropic_auth_type: "claude_code_per_user" },
+    };
+    expect(credentialOptions([personal, credential("shared")]).map((option) => option.value)).toEqual(["", "shared"]);
+  });
+
   it("leads with the None option whose value is the empty string", () => {
     const options = credentialOptions([]);
     expect(options[0]).toEqual({ label: "None", value: "" });
