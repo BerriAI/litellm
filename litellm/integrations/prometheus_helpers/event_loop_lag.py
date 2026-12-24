@@ -18,11 +18,9 @@ class _SettableGauge(Protocol):
     def set(self, value: float) -> object: ...
 
 
-_Clock = Callable[[], float]
-_Sleep = Callable[[float], Awaitable[object]]
-
-
-async def _timer_lateness(clock: _Clock, sleep: _Sleep, interval_seconds: float) -> float:
+async def _timer_lateness(
+    clock: Callable[[], float], sleep: Callable[[float], Awaitable[object]], interval_seconds: float
+) -> float:
     due: Final = clock() + interval_seconds
     await sleep(interval_seconds)
     return max(0.0, clock() - due)
@@ -31,8 +29,8 @@ async def _timer_lateness(clock: _Clock, sleep: _Sleep, interval_seconds: float)
 async def sample_event_loop_lag(
     gauge: _SettableGauge,
     interval_seconds: float = EVENT_LOOP_LAG_SAMPLE_INTERVAL_SECONDS,
-    clock: _Clock | None = None,
-    sleep: _Sleep = asyncio.sleep,
+    clock: Callable[[], float] | None = None,
+    sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
 ) -> None:
     loop_clock: Final = asyncio.get_running_loop().time if clock is None else clock
     while True:
