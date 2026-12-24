@@ -172,7 +172,9 @@ async def check_key_agent(
     The agent's account is used on every call of its keys. ``held`` is the agent the key is already on.
     Raises 403, or 503 when the agent's permission can't be read.
     """
-    if client is None or not agent_id or agent_id == held or caller.user_role == LitellmUserRoles.PROXY_ADMIN:
+    if client is None or not agent_id:
+        return
+    if agent_id == held or caller.user_role == LitellmUserRoles.PROXY_ADMIN:
         return
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler  # noqa: PLC0415  # import cycle
     from litellm.proxy.proxy_server import user_api_key_cache  # noqa: PLC0415  # import cycle
