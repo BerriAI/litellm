@@ -2179,17 +2179,11 @@ async def new_team(
             prisma_client=prisma_client,
         )
 
-        if data.organization_id is not None and strict_org_membership_enabled():
-            _refuse_members_naming_nobody(data.members_with_roles)
-            for member in data.members_with_roles:
-                await _validate_and_populate_member_user_info(member=member, prisma_client=prisma_client)
-            await _resolve_members_named_by_email(data.members_with_roles, prisma_client)
-            await _enforce_strict_org_membership_for_team_add(
-                organization_id=data.organization_id,
-                members=tuple(data.members_with_roles),
-                user_api_key_dict=user_api_key_dict,
-                prisma_client=prisma_client,
-            )
+        team_request: Final = (
+            await _strict_new_team_request(data, user_api_key_dict, prisma_client)
+            if data.organization_id is not None and strict_org_membership_enabled()
+            else data
+        )
 
         async with prisma_client.db.tx() as tx:
             edit: Final = TransactionDatabase(tx)
@@ -2206,7 +2200,7 @@ async def new_team(
 
                 _model_id = model_dict.id
 
-            data_json = data.json()
+            data_json = team_request.json()
 
             ## Handle Object Permission - MCP, Vector Stores etc.
             data_json = await set_object_permission(  # rebind-ok: pre-existing rebinding on a rename-only line
@@ -2564,17 +2558,40 @@ def _refuse_members_naming_nobody(members: Sequence[Member]) -> None:
         )
 
 
-async def _resolve_members_named_by_email(members: Sequence[Member], prisma_client: PrismaClient) -> None:
-    """Trim each member's email and give a member still named only by email the user id the organization step matches.
+async def _member_resolved_by_email(member: Member, prisma_client: PrismaClient) -> Member:
+    email: Final = member.user_email.strip() if member.user_email is not None else None
+    if member.user_id is not None or not email:
+        return member.model_copy(update={"user_email": email})
+    return member.model_copy(
+        update={"user_email": email, "user_id": await existing_user_id_for_email(email, prisma_client)}
+    )
+
+
+async def _members_resolved_by_email(members: Sequence[Member], prisma_client: PrismaClient) -> tuple[Member, ...]:
+    """Copies of the members with each email trimmed and a member still named only by email given the user id the
+    organization step matches.
 
     The earlier lookup matches the email as sent, so it misses a padded email of an existing user that the
     organization step would match, and that user would skip the checks made by user id.
     """
-    for member in members:
-        if member.user_email is not None:
-            member.user_email = member.user_email.strip()
-        if member.user_id is None and member.user_email:
-            member.user_id = await existing_user_id_for_email(member.user_email, prisma_client)
+    return tuple([await _member_resolved_by_email(member, prisma_client) for member in members])
+
+
+async def _strict_new_team_request(
+    data: NewTeamRequest, user_api_key_dict: UserAPIKeyAuth, prisma_client: PrismaClient
+) -> NewTeamRequest:
+    """The request with its listed members made members of the team's organization and resolved to user ids"""
+    _refuse_members_naming_nobody(data.members_with_roles)
+    for member in data.members_with_roles:
+        await _validate_and_populate_member_user_info(member=member, prisma_client=prisma_client)
+    members: Final = await _members_resolved_by_email(data.members_with_roles, prisma_client)
+    await _enforce_strict_org_membership_for_team_add(
+        organization_id=data.organization_id,
+        members=members,
+        user_api_key_dict=user_api_key_dict,
+        prisma_client=prisma_client,
+    )
+    return data.model_copy(update={"members_with_roles": list(members)})
 
 
 async def _enforce_strict_org_membership_for_team_add(
@@ -4365,11 +4382,19 @@ async def team_member_add(
                 prisma_client=prisma_client,
             )
 
-    if strict_org_membership:
-        await _resolve_members_named_by_email(requested_members, prisma_client)
+    members_to_add: Final = (
+        await _members_resolved_by_email(requested_members, prisma_client)
+        if strict_org_membership
+        else requested_members
+    )
+    add_request: Final = (
+        data.model_copy(update={"member": list(members_to_add) if isinstance(data.member, list) else members_to_add[0]})
+        if strict_org_membership
+        else data
+    )
 
     pre_existing_user_ids: Final = _pre_existing_user_ids(
-        members=requested_members,
+        members=members_to_add,
         caller_supplied_user_ids=caller_supplied_user_ids,
         existing_user_ids=existing_user_ids,
     )
@@ -4377,7 +4402,7 @@ async def team_member_add(
     current_member_ids: Final = frozenset(member.user_id for member in members_before_add if member.user_id is not None)
     await _enforce_strict_org_membership_for_team_add(
         organization_id=complete_team_data.organization_id,
-        members=tuple(member for member in requested_members if member.user_id not in current_member_ids),
+        members=tuple(member for member in members_to_add if member.user_id not in current_member_ids),
         user_api_key_dict=user_api_key_dict,
         prisma_client=prisma_client,
     )
@@ -4387,7 +4412,7 @@ async def team_member_add(
         updated_users,
         updated_team_memberships,
     ) = await _add_team_members_to_team(
-        data=data,
+        data=add_request,
         complete_team_data=complete_team_data,
         prisma_client=prisma_client,
         user_api_key_dict=user_api_key_dict,
