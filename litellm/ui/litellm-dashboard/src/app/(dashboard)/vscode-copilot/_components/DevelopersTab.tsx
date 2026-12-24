@@ -84,6 +84,8 @@ function DevelopersSkeleton() {
   );
 }
 
+const CONNECTED_SHARE_FORMAT = { style: "percent", maximumFractionDigits: 0, roundingMode: "floor" } as const;
+
 export default function DevelopersTab({ onSeeSpend }: { onSeeSpend: () => void }) {
   const { t } = useTranslation();
   const developersQuery = useVSCodeCopilotDevelopers();
@@ -105,7 +107,7 @@ export default function DevelopersTab({ onSeeSpend }: { onSeeSpend: () => void }
   const stats = developerStats(developers);
   const counts = statusCounts(developers);
   const rows = visibleDevelopers(developers, filter, search);
-  const percent = (value: number) => t("format.number", { val: value, style: "percent", maximumFractionDigits: 0 });
+  const percent = (value: number) => t("format.number", { val: value, ...CONNECTED_SHARE_FORMAT });
   const integer = (value: number) => t("format.number", { val: value });
 
   return (

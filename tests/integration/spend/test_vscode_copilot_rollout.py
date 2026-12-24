@@ -6,7 +6,7 @@ from typing import Final
 
 import pytest
 from integration._support.client import Gateway, Scenario, eventually, list_value, object_value, string_value
-from integration._support.database import write_rows
+from integration._support.database import read_rows, write_rows
 from pydantic import JsonValue
 
 from litellm.proxy._types import LiteLLM_UserTable
@@ -18,6 +18,26 @@ EXTENSION_SPEND_OF_KEY: Final = (
     'SELECT COALESCE(SUM(spend), 0)::float8 AS spend FROM "LiteLLM_SpendLogs" '
     "WHERE api_key = %s AND request_tags @> '[\"User-Agent: litellm-vscode\"]'::jsonb"
 )
+
+ROLLUP_REQUESTS: Final = (
+    "SELECT "
+    '(SELECT COALESCE(SUM(api_requests), 0) FROM "LiteLLM_DailyTagSpend" '
+    "WHERE tag = 'User-Agent: litellm-vscode' AND api_key = ANY(string_to_array(%s, ',')))::int AS tagged, "
+    '(SELECT COALESCE(SUM(api_requests), 0) FROM "LiteLLM_DailyUserSpend" '
+    "WHERE api_key = ANY(string_to_array(%s, ',')))::int AS users, "
+    '(SELECT COALESCE(SUM(api_requests), 0) FROM "LiteLLM_DailyTeamSpend" '
+    "WHERE api_key = ANY(string_to_array(%s, ',')))::int AS teams"
+)
+SHARED_READ_WINDOW_SECONDS: Final = 150
+
+
+def _await_rollups(gateway: Gateway, logged_keys: tuple[str, ...], tagged: int, total: int) -> None:
+    keys: Final = ",".join(logged_keys)
+    eventually(
+        lambda: read_rows(ROLLUP_REQUESTS, (keys, keys, keys), database_url=gateway.database_url),
+        lambda rows: (rows[0]["tagged"], rows[0]["users"], rows[0]["teams"]) == (tagged, total, total),
+        seconds=90,
+    )
 
 
 def _ask(gateway: Gateway, model: str, key: str, user_agent: str) -> int:
@@ -83,6 +103,16 @@ def test_the_rollout_page_lists_extension_developers_and_team_spend_for_sso_sess
         assert statuses[:4] == (200, 200, 200, 200)
         assert statuses[4] >= 400
 
+        _await_rollups(
+            gateway,
+            (
+                f"cli-session-{sso_developer}",
+                sha256(key.encode()).hexdigest(),
+                sha256(failing_key.encode()).hexdigest(),
+            ),
+            tagged=4,
+            total=5,
+        )
         people: Final = frozenset({sso_developer, key_developer, failing_developer})
         developers: Final = eventually(
             lambda: _rows_by(DEVELOPERS, "user_id", people, gateway),
@@ -90,7 +120,7 @@ def test_the_rollout_page_lists_extension_developers_and_team_spend_for_sso_sess
                 {user: row["requests"] for user, row in rows.items()}
                 == {sso_developer: 2, key_developer: 1, failing_developer: 1}
             ),
-            seconds=90,
+            seconds=SHARED_READ_WINDOW_SECONDS,
         )
         summary: Final = {
             user: (
@@ -140,8 +170,16 @@ def test_a_developer_without_a_connected_copilot_seat_is_reported_once_the_gatew
             models=[model],
             members_with_roles=[{"role": "user", "user_id": connected}, {"role": "user", "user_id": unconnected}],
         )
-        assert _ask(gateway, model, scenario.key(user_id=connected, team_id=team), "litellm-vscode/2.0.0") == 200
-        assert _ask(gateway, model, scenario.key(user_id=unconnected, team_id=team), "litellm-vscode/2.0.0") == 200
+        connected_key: Final = scenario.key(user_id=connected, team_id=team)
+        unconnected_key: Final = scenario.key(user_id=unconnected, team_id=team)
+        assert _ask(gateway, model, connected_key, "litellm-vscode/2.0.0") == 200
+        assert _ask(gateway, model, unconnected_key, "litellm-vscode/2.0.0") == 200
+        _await_rollups(
+            gateway,
+            (sha256(connected_key.encode()).hexdigest(), sha256(unconnected_key.encode()).hexdigest()),
+            tagged=2,
+            total=2,
+        )
         gateway.post(
             "/credentials",
             {
@@ -166,7 +204,7 @@ def test_a_developer_without_a_connected_copilot_seat_is_reported_once_the_gatew
                 body["copilot_seat_required"] is True
                 and len([row for row in list_value(body["developers"]) if object_value(row)["user_id"] in people]) == 2
             ),
-            seconds=90,
+            seconds=SHARED_READ_WINDOW_SECONDS,
         )
         statuses: Final = {
             string_value(object_value(row)["user_id"]): object_value(row)["status"]

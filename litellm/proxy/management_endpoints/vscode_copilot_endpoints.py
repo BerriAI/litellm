@@ -8,9 +8,13 @@ teams, its traffic is split by their request counts that day. Traffic logged wit
 reported under no team and no developer.
 """
 
+import asyncio
+import time
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from enum import Enum
-from typing import TYPE_CHECKING, Annotated, Final
+from typing import TYPE_CHECKING, Annotated, Final, Generic, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, TypeAdapter
@@ -29,6 +33,44 @@ VSCODE_EXTENSION_USER_AGENT_TAG: Final = "User-Agent: litellm-vscode"
 DEFAULT_PERIOD_DAYS: Final = 30
 MAX_PERIOD_DAYS: Final = 366
 _ADMIN_VIEW_ROLES: Final = frozenset({LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY})
+SHARED_READ_SECONDS: Final = 60.0
+
+_T = TypeVar("_T")
+
+
+@dataclass(frozen=True, slots=True)
+class _SharedRead(Generic[_T]):
+    started_at: float
+    task: "asyncio.Task[_T]"
+
+
+@dataclass(frozen=True, slots=True)
+class SharedReads(Generic[_T]):
+    """One load per key at a time, reused for ``fresh_seconds`` after it starts, so concurrent and repeated page
+    loads run the rollout queries once per worker instead of once per request."""
+
+    fresh_seconds: float = SHARED_READ_SECONDS
+    reads: dict[tuple[str, ...], _SharedRead[_T]] = field(  # mutable-ok: per-worker map of in-flight and recent loads
+        default_factory=dict
+    )
+
+    async def read(self, key: tuple[str, ...], load: Callable[[], Coroutine[object, object, _T]], now: float) -> _T:
+        held: Final = self.reads.get(key)
+        if held is not None and now - held.started_at < self.fresh_seconds:
+            return await asyncio.shield(held.task)
+        for stale in [k for k, read in self.reads.items() if now - read.started_at >= self.fresh_seconds]:
+            del self.reads[stale]
+        task: Final = asyncio.ensure_future(load())
+        self.reads[key] = _SharedRead(started_at=now, task=task)
+        task.add_done_callback(lambda done: self._forget_failure(key, done))
+        return await asyncio.shield(task)
+
+    def _forget_failure(self, key: tuple[str, ...], done: "asyncio.Task[_T]") -> None:
+        held: Final = self.reads.get(key)
+        if held is None or held.task is not done:
+            return
+        if done.cancelled() or done.exception() is not None:
+            del self.reads[key]
 
 
 class DeveloperStatus(str, Enum):
@@ -294,6 +336,10 @@ def _developer(row: _DeveloperRow, copilot_seat_required: bool) -> VSCodeCopilot
     )
 
 
+_DEVELOPER_READS: Final[SharedReads[VSCodeCopilotDevelopersResponse]] = SharedReads()
+_TEAM_SPEND_READS: Final[SharedReads[VSCodeCopilotTeamSpendResponse]] = SharedReads()
+
+
 @router.get(
     "/vscode-copilot/developers",
     tags=["VS Code extension rollout"],
@@ -316,9 +362,20 @@ async def list_vscode_copilot_developers(
     _require_admin_view(user_api_key_dict)
     period_start, period_end = reporting_period(start_date, end_date, datetime.now(timezone.utc).date())
     seat_credentials: Final = per_user_credential_names()
+    prisma_client: Final = _connected_prisma_client()
+    return await _DEVELOPER_READS.read(
+        (period_start, period_end, *sorted(seat_credentials)),
+        lambda: _load_developers(prisma_client, period_start, period_end, seat_credentials),
+        time.monotonic(),
+    )
+
+
+async def _load_developers(
+    prisma_client: "PrismaClient", period_start: str, period_end: str, seat_credentials: tuple[str, ...]
+) -> VSCodeCopilotDevelopersResponse:
     rows: Final = _DEVELOPER_ROWS.validate_python(
         await query_raw_rows(
-            _connected_prisma_client().db,
+            prisma_client.db,
             _DEVELOPERS_QUERY,
             VSCODE_EXTENSION_USER_AGENT_TAG,
             period_start,
@@ -354,9 +411,20 @@ async def vscode_copilot_team_spend(
     key or session with no team is reported under a row whose ``team_id`` is null."""
     _require_admin_view(user_api_key_dict)
     period_start, period_end = reporting_period(start_date, end_date, datetime.now(timezone.utc).date())
+    prisma_client: Final = _connected_prisma_client()
+    return await _TEAM_SPEND_READS.read(
+        (period_start, period_end),
+        lambda: _load_team_spend(prisma_client, period_start, period_end),
+        time.monotonic(),
+    )
+
+
+async def _load_team_spend(
+    prisma_client: "PrismaClient", period_start: str, period_end: str
+) -> VSCodeCopilotTeamSpendResponse:
     rows: Final = _TEAM_SPEND_ROWS.validate_python(
         await query_raw_rows(
-            _connected_prisma_client().db,
+            prisma_client.db,
             _TEAM_SPEND_QUERY,
             VSCODE_EXTENSION_USER_AGENT_TAG,
             period_start,

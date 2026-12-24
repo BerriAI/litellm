@@ -188,6 +188,20 @@ describe("VSCodeCopilotView", () => {
     expect(screen.queryByRole("row", { name: /Ada Lovelace/ })).not.toBeInTheDocument();
   });
 
+  it("never shows 100% connected while one developer still needs attention", async () => {
+    const [connected, , failing] = DEVELOPERS.developers;
+    const developers = [
+      ...Array.from({ length: 199 }, (_, index) => ({ ...connected, user_id: `dev-${index}`, user_alias: null })),
+      failing,
+    ];
+    proxy.developers = () => jsonResponse({ ...DEVELOPERS, developers });
+    renderWithProviders(<VSCodeCopilotView />, { searchParams: "?tab=developers" });
+
+    const card = await screen.findByRole("group", { name: "connected" });
+
+    expect(card).toHaveTextContent("99%");
+  });
+
   it("shows the gateway's error when the developers request is refused", async () => {
     proxy.developers = () => jsonResponse({ detail: "Only proxy admins can view VS Code extension rollout data" }, 403);
     renderWithProviders(<VSCodeCopilotView />, { searchParams: "?tab=developers" });

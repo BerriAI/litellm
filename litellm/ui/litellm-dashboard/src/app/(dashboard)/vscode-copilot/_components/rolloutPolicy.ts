@@ -20,7 +20,7 @@ export const POLICY_LOCATIONS = [
 ] as const;
 
 const GATEWAY_URL =
-  /^https?:\/\/(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*|\[[0-9a-f:.]+\])(?::\d{1,5})?(?:\/\S*)?$/i;
+  /^https?:\/\/(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*|\[[0-9a-f:.]+\])(?::\d{1,5})?(?:\/\S*)?$/i;
 
 export const isGatewayUrl = (value: string): boolean => {
   const root = value.trim().replace(/\/+$/, "").replace(/\/v1$/, "");

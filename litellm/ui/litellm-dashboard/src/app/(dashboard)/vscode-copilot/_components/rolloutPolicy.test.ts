@@ -44,6 +44,7 @@ describe("isGatewayUrl", () => {
     " https://gw.example.com/v1/ \n",
     "https://gw.example.com:8443/litellm",
     "http://[::1]:4000",
+    "http://litellm_proxy:4000",
   ])("accepts %j, an http or https URL", (value) => {
     expect(isGatewayUrl(value)).toBe(true);
   });
