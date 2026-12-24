@@ -5614,7 +5614,9 @@ def config_model_deployment(model_id: str, model: Mapping[str, object], *, confi
     resolve_config_model_plugins(served, config_file_path=config_file_path)
     litellm_params: Final = _str_keyed(served["litellm_params"]) or {}
     limits_beside_litellm_params: Final = {
-        limit: served[limit] for limit in ("rpm", "tpm") if served.get(limit) is not None and litellm_params.get(limit) is None
+        limit: served[limit]
+        for limit in ("rpm", "tpm")
+        if served.get(limit) is not None and litellm_params.get(limit) is None
     }
     return Deployment(
         model_name=str(served["model_name"]),
@@ -5760,6 +5762,8 @@ def _is_the_single_mapping_form(key: str, value: object) -> bool:
         return False
     _ = single_mapping.validate_python(value)
     return True
+
+
 _SECRET_REFERENCE_PREFIX: Final = "os.environ/"
 
 
