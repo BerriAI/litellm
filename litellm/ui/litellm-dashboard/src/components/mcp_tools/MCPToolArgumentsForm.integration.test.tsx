@@ -157,7 +157,7 @@ describe("MCPToolArgumentsForm", () => {
     await user.clear(screen.getByPlaceholderText("Enter ratio"));
     await user.type(screen.getByPlaceholderText("Enter ratio"), "1.5");
 
-    const expected = { city: "berlin", count: 7, ratio: 1.5, verbose: false };
+    const expected = { city: "berlin", count: 7, ratio: 1.5 };
     await expect(submit(ref)).resolves.toEqual(expected);
   });
 
@@ -281,6 +281,16 @@ describe("MCPToolArgumentsForm", () => {
     });
 
     await expect(submit(ref)).resolves.toEqual({ city: "paris", count: 3 });
+  });
+
+  it("sends no number or boolean the user never set when the schema declares no default for it", async () => {
+    const ref = renderForm({
+      type: "object",
+      properties: { limit: { type: "integer" }, max_price: { type: "number" }, include_archived: { type: "boolean" } },
+      required: [],
+    });
+
+    await expect(submit(ref)).resolves.toEqual({});
   });
 
   it("shows the empty state and submits nothing when the schema has no properties", async () => {

@@ -80,7 +80,7 @@ describe("ToolTestPanel defaults", () => {
     renderPanel(schema);
 
     expect(screen.getByLabelText("message")).toHaveValue("");
-    expect(screen.getByLabelText("attempts")).toHaveValue(0);
+    expect(screen.getByLabelText("attempts")).toHaveValue(null);
     expect(screen.getByLabelText("ratio")).toHaveValue(0.4);
     expect(screen.getByTitle("True")).toBeInTheDocument();
 
@@ -337,6 +337,20 @@ describe("ToolTestPanel argument payload", () => {
     });
 
     expect(onSubmit).toHaveBeenCalledWith({ ratio: 0.4, active: true, label: "seeded" });
+  });
+
+  it("sends no number or boolean the user never set when the schema declares no default for it", async () => {
+    const onSubmit = await submitPanel({
+      type: "object",
+      properties: {
+        limit: { type: "integer" },
+        max_price: { type: "number" },
+        include_archived: { type: "boolean" },
+        dry_run: { anyOf: [{ type: "boolean" }, { type: "null" }] },
+      },
+    });
+
+    expect(onSubmit).toHaveBeenCalledWith({});
   });
 });
 

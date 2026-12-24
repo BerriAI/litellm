@@ -212,6 +212,10 @@ export const initialArgumentValues = (fields: readonly ToolArgumentField[]): unk
   fields.map(({ prop }) => {
     const resolved = resolveSchemaProperty(prop);
     if (resolved.type === "string" && resolved.enum && resolved.default === undefined) return null;
+    if (resolved.default === undefined) {
+      if (resolved.type === "boolean") return null;
+      if (resolved.type === "integer" || resolved.type === "number") return "";
+    }
     const defaultValue = buildDefaultValue(resolved);
     if (isJsonField(resolved)) {
       return isBlank(defaultValue) ? "" : JSON.stringify(defaultValue, null, 2);

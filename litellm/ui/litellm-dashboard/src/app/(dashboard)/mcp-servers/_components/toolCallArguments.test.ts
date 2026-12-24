@@ -193,18 +193,29 @@ describe("hasNestedParamsSchema", () => {
 describe("initialArgumentValues", () => {
   const seed = (schema: InputSchema): unknown[] => initialArgumentValues(toolArgumentFields(schema));
 
-  it("seeds each primitive type with its empty value when the schema declares no default", () => {
-    expect(
-      seed({
-        type: "object",
-        properties: {
-          message: { type: "string" },
-          attempts: { type: "integer" },
-          ratio: { type: "number" },
-          active: { type: "boolean" },
-        },
-      }),
-    ).toEqual(["", 0, 0, false]);
+  it("leaves every primitive type unset when the schema declares no default, so an untouched form sends none of them", () => {
+    const fields = toolArgumentFields({
+      type: "object",
+      properties: {
+        message: { type: "string" },
+        attempts: { type: "integer" },
+        ratio: { type: "number" },
+        active: { type: "boolean" },
+      },
+    });
+
+    expect(initialArgumentValues(fields)).toEqual(["", "", "", null]);
+    expect(buildToolCallArguments(fields, initialArgumentValues(fields))).toEqual({});
+  });
+
+  it("blocks an untouched required number or boolean instead of sending 0 or false for it", () => {
+    const fields = [field("item_id", "integer", true), field("force", "boolean", true)];
+    const seeded = initialArgumentValues(fields);
+
+    expect(fields.map((entry, index) => validateToolArgument(entry, seeded[index]))).toEqual([
+      "Please enter item_id",
+      "Please enter force",
+    ]);
   });
 
   it("prefers a declared default over the empty value", () => {

@@ -173,6 +173,10 @@ function buildDefaultValue(prop?: InputSchemaProperty, overrideDefault?: any): a
 
 const getInitialValueForField = (prop: InputSchemaProperty): any => {
   if (prop.type === "string" && prop.enum && prop.default === undefined) return null;
+  if (prop.default === undefined) {
+    if (prop.type === "boolean") return null;
+    if (prop.type === "integer" || prop.type === "number") return "";
+  }
   const defaultValue = buildDefaultValue(prop);
   if (prop.type === "object" || prop.type === "array") {
     const fallback = prop.type === "array" ? [] : {};
