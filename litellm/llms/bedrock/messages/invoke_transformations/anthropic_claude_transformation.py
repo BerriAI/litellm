@@ -804,7 +804,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         if isinstance(existing_output_config, dict):
             anthropic_messages_request["output_config"] = dict(existing_output_config)
         apply_bedrock_invoke_structured_output(
-            model=model,
+            model=bedrock_capability_model(model, getattr(litellm_params, "base_model", None)),
             request_body=anthropic_messages_request,
             model_info=_MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
         )

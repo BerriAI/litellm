@@ -982,6 +982,45 @@ class TestAutoRouterBenchmarks:
         assert group.model_dump(exclude={"router_name", "router_type", "tier_turns"}) == response.totals.model_dump()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("judge_cost, compared_judge_cost", [(0.1, None), (0.0, 0.0)])
+    async def test_a_partly_compared_switchyard_router_leaves_the_spend_of_every_request_known(
+        self, judge_cost: float, compared_judge_cost: float | None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        switchyard: Final = self.ROW.model_copy(
+            update={
+                "router_name": "switchyard-auto",
+                "router_type": "switchyard",
+                "turns": 10,
+                "spend": 7.0,
+                "saved_spend": 9.0,
+                "savings_estimated_turns": 2,
+                "savings_estimated_actual_spend": 3.0,
+                "savings_estimated_saved_spend": 9.0,
+                "classifier_cost": judge_cost,
+                "classifier_cost_recorded_turns": 10,
+            }
+        )
+        quality: Final = self.ROW.model_copy(
+            update={"router_name": "quality-auto", "router_type": "quality", "spend": 5.0, "saved_spend": 0.0}
+        )
+        response: Final = await self._benchmarks(
+            monkeypatch,
+            rows=[self.ROW.model_dump(), switchyard.model_dump(), quality.model_dump()],
+            model_list=[],
+            recorded=39.0,
+        )
+        assert [
+            (group.compared_routers_turns, group.compared_routers_spend, group.compared_routers_classifier_cost)
+            for group in response.groups
+        ] == [(40, 10.0, 0.4), (10, 7.0, judge_cost), (0, 0.0, 0.0)]
+        assert response.groups[1].savings_estimated_classifier_cost == compared_judge_cost
+        totals: Final = response.totals
+        assert (totals.compared_routers_turns, totals.compared_routers_spend) == (50, 17.0)
+        assert totals.compared_routers_classifier_cost == pytest.approx(0.4 + judge_cost)
+        assert (totals.savings_estimated_turns, totals.savings_estimated_actual_spend) == (42, 13.0)
+        assert (totals.saved_spend, totals.baseline_spend, totals.saved_pct) == (39.0, 52.0, 75.0)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("recorded, unattributed", [(30.0, None), (33.0, 3.0), (27.0, -3.0)])
     async def test_the_headline_is_the_overall_daily_total_and_untracked_savings_void_the_baseline(
         self, recorded: float, unattributed: float | None, monkeypatch: pytest.MonkeyPatch

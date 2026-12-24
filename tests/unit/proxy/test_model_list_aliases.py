@@ -509,6 +509,23 @@ async def test_a_key_lists_a_team_alias_to_a_model_its_team_does_not_list(router
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("key_models", [["gpt-4.1-mini"], ["all-proxy-models"]])
+async def test_a_key_lists_its_no_default_models_team_s_alias_to_a_model_the_key_holds(
+    router: Router, key_models: list[str]
+) -> None:
+    caller: Final = _team_member(
+        models=key_models, team_models=["no-default-models"], team_model_aliases={"fast": "gpt-4.1-mini"}
+    )
+    target_caller: Final = _team_member(models=["gpt-4.1-mini"])
+
+    assert await _v1_models(caller) == ["fast"]
+    groups: Final = await _model_group_rows(caller)
+    assert groups == {"fast": {**(await _model_group_rows(target_caller))["gpt-4.1-mini"], "model_group": "fast"}}
+    target: Final = await proxy_server.model_info(model_id="gpt-4.1-mini", user_api_key_dict=target_caller)
+    assert await proxy_server.model_info(model_id="fast", user_api_key_dict=caller) == {**target, "id": "fast"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("alias", "chain", "global_aliases"),
     [

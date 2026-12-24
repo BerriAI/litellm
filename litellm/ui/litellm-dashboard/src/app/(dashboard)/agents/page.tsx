@@ -13,6 +13,7 @@ export default function Agents() {
     <AgentsPanel
       accessToken={accessToken}
       userRole={userRole}
+      isViewOnly={isViewOnly}
       teams={teams ?? null}
       // The proxy takes no proposal from a view-only user.
       proposerId={uiSettings?.enable_change_requests && !isViewOnly ? userId : null}

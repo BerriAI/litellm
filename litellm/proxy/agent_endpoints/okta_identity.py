@@ -1,4 +1,3 @@
-import re
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -9,11 +8,11 @@ from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 from litellm.types.agents import AgentResponse
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.agent_identity import (
-    OKTA_CUSTOM_ISSUER_PATTERN,
     AgentIdentityBinding,
     AgentIdentityFailure,
     AgentStamp,
     ManagedAgentContext,
+    is_okta_custom_issuer,
 )
 
 if TYPE_CHECKING:
@@ -33,7 +32,7 @@ def okta_issuers(litellm_jwtauth: "LiteLLM_JWTAuth") -> Mapping[str, OktaIssuer]
     first_by_issuer: Final = {item.issuer: item for item in reversed(litellm_jwtauth.issuers or ())}
     return MappingProxyType(
         {
-            item.issuer: OktaIssuer(item.okta_org, re.fullmatch(OKTA_CUSTOM_ISSUER_PATTERN, item.issuer) is not None)
+            item.issuer: OktaIssuer(item.okta_org, is_okta_custom_issuer(item.issuer))
             for item in first_by_issuer.values()
             if item.agent_identity_provider == "okta" and item.okta_org
         }
