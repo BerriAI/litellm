@@ -2499,9 +2499,7 @@ class TestWebSocketProjectQuotaEnforcement:
             {"model_otpm_limit": {"codex-model": 1000}}, {"model_group": "codex-model"}
         )
 
-        uncapped: Final = await handler._enforce_or_reject_frame(
-            json.dumps({"type": "response.create", "input": "hi"})
-        )
+        uncapped: Final = await handler._enforce_or_reject_frame(json.dumps({"type": "response.create", "input": "hi"}))
         capped: Final = await handler._enforce_or_reject_frame(
             json.dumps({"type": "response.create", "input": "hi", "max_output_tokens": max_output_tokens})
         )
@@ -4272,6 +4270,41 @@ class TestWebSocketTurnAdmission:
 
         assert settled == [("turn:invalid", 0, 0), ("turn:valid", 7, 7)]
 
+    async def _settled_after_other_frames_each_answered_by_an_error(
+        self, other_frames: int
+    ) -> list[tuple[str, int, int]]:
+        return await self._settled_turns(
+            (
+                *((("client", "response.cancel"),) * other_frames),
+                *((("backend", self._SOCKET_ERROR),) * other_frames),
+                ("client", "turn:invalid"),
+                ("backend", self._SOCKET_ERROR),
+                ("client", "turn:valid"),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 7)),
+            )
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_turn_gives_its_estimate_back_after_as_many_other_frames_as_are_remembered(self) -> None:
+        from litellm.responses.streaming_iterator import _MAX_OTHER_WS_FRAMES_UNANSWERED
+
+        settled: Final = await self._settled_after_other_frames_each_answered_by_an_error(
+            _MAX_OTHER_WS_FRAMES_UNANSWERED - 1
+        )
+
+        assert settled == [("turn:invalid", 0, 0), ("turn:valid", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_turn_keeps_its_estimate_after_more_other_frames_than_are_remembered(self) -> None:
+        from litellm.responses.streaming_iterator import _MAX_OTHER_WS_FRAMES_UNANSWERED
+
+        settled: Final = await self._settled_after_other_frames_each_answered_by_an_error(
+            _MAX_OTHER_WS_FRAMES_UNANSWERED + 1
+        )
+
+        assert settled == [("turn:valid", 7, 7)]
+
     @pytest.mark.asyncio
     async def test_an_error_on_another_lane_leaves_a_frame_that_is_not_a_turn_still_unanswered(self) -> None:
         settled: Final = await self._settled_turns(
@@ -5665,7 +5698,13 @@ def _deployment_defaults():
 
 
 _ASK_FOR_THE_DATE: Final = {"role": "user", "content": "Run date"}
-_DATE_CALL: Final = {"type": "function_call", "id": "fc_date", "call_id": "call_date", "name": "shell", "arguments": "{}"}
+_DATE_CALL: Final = {
+    "type": "function_call",
+    "id": "fc_date",
+    "call_id": "call_date",
+    "name": "shell",
+    "arguments": "{}",
+}
 _DATE_CALL_OUTPUT: Final = {"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"}
 _OPENAI_DEADLINE: Final = {
     "type": "reasoning_deadline",
@@ -6030,7 +6069,11 @@ class TestNativeWebSocketDeploymentDefaults:
                 {"experimental": {"persistent": {"deadline": "24h"}}},
             ),
         ],
-        ids=["reasoning-dict-with-client-effort", "persistent-with-client-effort", "persistent-without-client-reasoning"],
+        ids=[
+            "reasoning-dict-with-client-effort",
+            "persistent-with-client-effort",
+            "persistent-without-client-reasoning",
+        ],
     )
     async def test_managed_relay_sends_a_backend_that_ignores_persistence_no_clock_or_deadline(
         self,

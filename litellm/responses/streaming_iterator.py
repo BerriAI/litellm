@@ -3391,13 +3391,30 @@ def _place_ws_error(
     )
 
 
+_MAX_OTHER_WS_FRAMES_UNANSWERED: Final = 256
+
+
+def _with_other_frame_unanswered(
+    other_frame_lanes: tuple[str | None, ...], stream_id: str | None
+) -> tuple[str | None, ...]:
+    """The lanes of the frames that are not a ``response.create`` still waiting for an ``error``, once the
+    client has sent one more. The provider accepts most such frames with no reply, so no more than
+    ``_MAX_OTHER_WS_FRAMES_UNANSWERED`` are remembered."""
+    if len(other_frame_lanes) >= _MAX_OTHER_WS_FRAMES_UNANSWERED:
+        return other_frame_lanes
+    return (*other_frame_lanes, stream_id)
+
+
 def _other_frames_still_unanswered(
     other_frame_lanes: tuple[str | None, ...], error: Mapping[str, object]
 ) -> tuple[str | None, ...]:
     """The lanes of the frames that are not a ``response.create`` still waiting for an ``error``, once this one
     has arrived. It answers the oldest of them on its lane, or the oldest of all when it has no ``stream_id``
     and none is on the default lane, since the provider may not echo a ``stream_id``. An ``error`` on a lane
-    none of them is on answers none of them."""
+    none of them is on answers none of them. Once as many are waiting as are remembered, how many more the
+    client sent is unknown, so none is ever counted as answered again."""
+    if len(other_frame_lanes) >= _MAX_OTHER_WS_FRAMES_UNANSWERED:
+        return other_frame_lanes
     stream_id: Final = _ws_stream_id(error)
     answered: Final = next(
         (index for index, lane in enumerate(other_frame_lanes) if lane == stream_id),
@@ -3586,9 +3603,8 @@ class ResponsesWebSocketStreaming:
                 stream_id=_ws_stream_id(frame),
             )
         else:
-            self._other_frames_unanswered = (
-                *self._other_frames_unanswered,
-                None if frame is None else _ws_stream_id(frame),
+            self._other_frames_unanswered = _with_other_frame_unanswered(
+                self._other_frames_unanswered, None if frame is None else _ws_stream_id(frame)
             )
 
     async def _guard_frame(self, message: str) -> GuardedResponsesWsFrame | None:
