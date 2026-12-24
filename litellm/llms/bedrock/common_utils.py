@@ -1781,16 +1781,26 @@ def bedrock_service_tier_name(requested_tier: str) -> str:
     return _BEDROCK_SERVICE_TIER_ALIASES.get(tier, tier)
 
 
-def resolve_bedrock_service_tier(value: object, model: str, drop_params: bool) -> str | None:
+def bedrock_runtime_chat_completions_service_tiers(model: str) -> tuple[str, ...]:
+    priced_ultrafast: Final = any(
+        entry is not None and entry.get("input_cost_per_token_ultrafast") is not None
+        for entry in _bedrock_price_map_entries(model)
+    )
+    return (*BEDROCK_SERVICE_TIERS, "ultrafast") if priced_ultrafast else BEDROCK_SERVICE_TIERS
+
+
+def resolve_bedrock_service_tier(
+    value: object, model: str, drop_params: bool, tiers: Sequence[str] = BEDROCK_SERVICE_TIERS
+) -> str | None:
     tier: Final = bedrock_service_tier_name(value) if isinstance(value, str) else None
     if value is None or tier == "auto":
         return None
-    if tier is not None and tier in BEDROCK_SERVICE_TIERS:
+    if tier is not None and tier in tiers:
         return tier
     if not (litellm.drop_params or drop_params):
         raise litellm.utils.UnsupportedParamsError(
             message=f"{model} does not support service_tier={value!r} on this Bedrock route, which takes "
-            f"auto, standard, or one of {', '.join(BEDROCK_SERVICE_TIERS)}. {DROP_UNSUPPORTED_PARAMS_HINT}",
+            f"auto, standard, or one of {', '.join(tiers)}. {DROP_UNSUPPORTED_PARAMS_HINT}",
             status_code=400,
         )
     verbose_logger.warning("Dropping service_tier=%r for %s, since this Bedrock route does not serve it.", value, model)
@@ -1942,8 +1952,12 @@ def bedrock_converse_accepts_redacted_thinking(model: str, base_model: str | Non
     return _is_claude(_converse_target_model(model, base_model))
 
 
+def bedrock_converse_target_unidentified(model: str, base_model: str | None) -> bool:
+    return base_model is None and "." not in get_bedrock_base_model(model)
+
+
 def bedrock_converse_rejects_signed_thinking(model: str, base_model: str | None) -> bool:
-    if base_model is None and "." not in get_bedrock_base_model(model):
+    if bedrock_converse_target_unidentified(model, base_model):
         return False
     return not _is_claude_behind_any_region_prefix(_converse_target_model(model, base_model))
 

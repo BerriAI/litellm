@@ -211,6 +211,7 @@ log_raw_request_response: bool = False
 log_client_error_tracebacks: bool = False
 log_auth_failure_key_identity: bool = False
 request_correlation_in_logs: bool = False
+strip_base64_files_from_logs: bool = False
 redact_messages_in_exceptions: Optional[bool] = False
 redact_user_api_key_info: Optional[bool] = False
 # When True (default — preserves historical behavior), the Router appends
@@ -746,6 +747,7 @@ resetdata_models: Final[set[str]] = set()  # mutable-ok: populated when the shar
 wally_models: Final[Set[str]] = set()
 huawei_maas_models: Final[Set[str]] = set()
 lyceum_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+coreweave_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 zerogpu_models: Final[Set[str]] = set()
 v0_models: Set[str] = set()
 vispark_models: Final[Set[str]] = set()
@@ -788,6 +790,7 @@ eu_jev_models: Final[set[str]] = set()  # mutable-ok: populated when the shared 
 strands_decider_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 parallel_ai_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 empiriolabs_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+eevo_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 bivia_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 bedrock_mantle_models: Set[str] = set()
 anthropic_google_cloud_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
@@ -940,6 +943,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "wally": wally_models,
             "huawei_maas": huawei_maas_models,
             "lyceum": lyceum_models,
+            "coreweave": coreweave_models,
             "zerogpu": zerogpu_models,
             "v0": v0_models,
             "vispark": vispark_models,
@@ -980,6 +984,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "strands_decider": strands_decider_models,
             "parallel_ai": parallel_ai_models,
             "empiriolabs": empiriolabs_models,
+            "eevo": eevo_models,
             "bivia": bivia_models,
             "bedrock_mantle": bedrock_mantle_models,
             "anthropic_google_cloud": anthropic_google_cloud_models,
@@ -1287,6 +1292,7 @@ def _known_models() -> frozenset[str]:
         | wally_models
         | huawei_maas_models
         | lyceum_models
+        | coreweave_models
         | zerogpu_models
         | v0_models
         | vispark_models
@@ -1315,6 +1321,7 @@ def _known_models() -> frozenset[str]:
         | strands_decider_models
         | parallel_ai_models
         | empiriolabs_models
+        | eevo_models
         | bivia_models
         | bedrock_mantle_models
         | anthropic_google_cloud_models
@@ -1439,6 +1446,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "wally": wally_models,
         "huawei_maas": huawei_maas_models,
         "lyceum": lyceum_models,
+        "coreweave": coreweave_models,
         "zerogpu": zerogpu_models,
         "v0": v0_models,
         "vispark": vispark_models,
@@ -1478,6 +1486,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "strands_decider": strands_decider_models,
         "parallel_ai": parallel_ai_models,
         "empiriolabs": empiriolabs_models,
+        "eevo": eevo_models,
         "bivia": bivia_models,
         "bedrock_mantle": bedrock_mantle_models,
         "anthropic_google_cloud": anthropic_google_cloud_models,
@@ -2009,6 +2018,9 @@ if TYPE_CHECKING:
     )
     from .llms.bespoke.decisions.transformation import (
         BespokeDecisionsConfig as BespokeDecisionsConfig,
+    )
+    from .llms.eevo.decisions.transformation import (
+        EevoDecisionsConfig as EevoDecisionsConfig,
     )
     from .llms.bivia.decisions.transformation import (
         BiviaDecisionsConfig as BiviaDecisionsConfig,

@@ -8,7 +8,7 @@ import { Copy, MoreHorizontal, Pencil, Trash2 } from "lucide-react";
 import { CredentialItem } from "@/components/networking";
 import { getProviderLogoAndName } from "@/components/provider_info_helpers";
 import { DataTableSortHeader } from "@/components/shared/DataTable";
-import { credentialLabel } from "@/components/shared/credentialOptions";
+import { credentialLabel, isPersonalClaudeCredential } from "@/components/shared/credentialOptions";
 import { IdentityCell, StatusBadge } from "@/components/shared/table_cells";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
@@ -82,7 +82,7 @@ function CredentialRowActions({ credential, onEdit, onDelete }: CredentialRowAct
         )}
         <DropdownMenuItem
           data-testid="credential-action-edit"
-          disabled={configOwned}
+          disabled={configOwned || isPersonalClaudeCredential(credential)}
           onClick={() => onEdit(credential)}
         >
           <Pencil />

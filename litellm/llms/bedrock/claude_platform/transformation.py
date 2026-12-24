@@ -2,20 +2,53 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import TYPE_CHECKING, Final
 
 import litellm
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.llms.anthropic.chat.transformation import (
+    AnthropicConfig,
+    JsonModeRequest,
+    admitted_extra_body,
+    request_extra_body,
+)
+from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
 from .common_utils import (
+    CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY,
     BedrockClaudePlatformMixin,
     filter_claude_platform_request_body,
+    ignored_extra_body_settings,
     resolve_unsupported_override,
 )
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+
+def _nested_override_would_change_body(
+    extra_body: Mapping[str, object], optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
+) -> bool:
+    if extra_body.get(CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY) is None:
+        return False
+    applied: Final = resolve_unsupported_override(litellm_params, optional_params=optional_params, log_invalid=False)
+    nested: Final = resolve_unsupported_override(extra_body)
+    if nested == applied:
+        return False
+    nested_fields: Final = filter_claude_platform_request_body(extra_body, unsupported_override=frozenset())
+
+    def body(override: frozenset[str] | None) -> Mapping[str, object] | AnthropicError:
+        request: Final = filter_claude_platform_request_body(
+            optional_params, unsupported_override=override, log_dropped=False
+        )
+        admitted: Final = admitted_extra_body(
+            nested_fields, request, drops_unsupported_params(litellm_params.get("drop_params"))
+        )
+        return admitted if isinstance(admitted, AnthropicError) else {**request, **admitted}
+
+    applied_body: Final = body(applied)
+    return not isinstance(applied_body, AnthropicError) and body(nested) != applied_body
 
 
 class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
@@ -94,6 +127,57 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
             ),
             litellm_params=litellm_params,
             headers=headers,
+        )
+
+    def validate_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        headers: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+    ) -> None:
+        fields: Final = request_extra_body(extra_body)
+        if isinstance(fields, AnthropicError):
+            raise fields
+        ignored_override: Final = (
+            (CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY,)
+            if _nested_override_would_change_body(fields, optional_params, litellm_params)
+            else ()
+        )
+        conflicting: Final = (
+            *ignored_extra_body_settings(
+                fields,
+                workspace_id=headers.get("anthropic-workspace-id"),
+                aws_params=self.aws_authentication_params,
+                optional_params=optional_params,
+                litellm_params=litellm_params,
+            ),
+            *ignored_override,
+        )
+        if conflicting:
+            raise AnthropicError(
+                status_code=400,
+                message=(
+                    f"{', '.join(conflicting)} inside 'extra_body' would be ignored and does not match the settings "
+                    "this request runs with. Pass it as a top-level parameter instead."
+                ),
+            )
+
+    def transform_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        request: Mapping[str, object],
+        model: str,
+        litellm_params: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        fields: Final = request_extra_body(extra_body)
+        if isinstance(fields, AnthropicError):
+            raise fields
+        return super().transform_extra_body(
+            extra_body=filter_claude_platform_request_body(fields, unsupported_override=frozenset()),
+            request=request,
+            model=model,
+            litellm_params=litellm_params,
         )
 
     def get_model_response_iterator(

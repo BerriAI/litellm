@@ -116,6 +116,8 @@ pub enum AnthropicBeta {
     TextEditor20250124,
     #[strum(serialize = "thinking-binding-controls-2026-08-01")]
     ThinkingBindingControls20260801,
+    #[strum(serialize = "thinking-display-titles-2026-12-01")]
+    ThinkingDisplayTitles20261201,
     #[strum(serialize = "thinking-display-updates-2026-08-18")]
     ThinkingDisplayUpdates20260818,
     #[strum(serialize = "token-efficient-tools-2025-02-19")]
@@ -178,6 +180,8 @@ pub enum AnthropicBeta {
     PromptCaching20240731,
     #[strum(serialize = "redact-thinking-2026-02-12")]
     RedactThinking20260212,
+    #[strum(serialize = "resumption-2026-10-08")]
+    Resumption20261008,
     #[strum(serialize = "server-side-fallback-2026-06-01")]
     ServerSideFallback20260601,
     #[strum(serialize = "server-side-fallback-2026-07-01")]
@@ -207,7 +211,7 @@ pub enum AnthropicBeta {
 }
 
 impl AnthropicBeta {
-    pub const KNOWN: [Self; 78] = [
+    pub const KNOWN: [Self; 80] = [
         Self::Oauth20250420,
         Self::WebFetch20250910,
         Self::WebSearch20250305,
@@ -243,6 +247,7 @@ impl AnthropicBeta {
         Self::TextEditor20241022,
         Self::TextEditor20250124,
         Self::ThinkingBindingControls20260801,
+        Self::ThinkingDisplayTitles20261201,
         Self::ThinkingDisplayUpdates20260818,
         Self::TokenEfficientTools20250219,
         Self::ToolExamples20251029,
@@ -274,6 +279,7 @@ impl AnthropicBeta {
         Self::Pdfs20240925,
         Self::PromptCaching20240731,
         Self::RedactThinking20260212,
+        Self::Resumption20261008,
         Self::ServerSideFallback20260601,
         Self::ServerSideFallback20260701,
         Self::SpendLimitReads20260926,
@@ -318,7 +324,7 @@ impl AnthropicBeta {
             Self::AdvancedToolUse20251120 | Self::ToolSearchTool20251019 => {
                 &[BetaProvider::BedrockConverse, BetaProvider::Databricks]
             }
-            Self::AdvisorTool20260301 => &[
+            Self::AdvisorTool20260301 | Self::Resumption20261008 => &[
                 BetaProvider::AzureAi,
                 BetaProvider::BedrockConverse,
                 BetaProvider::Bedrock,
@@ -406,6 +412,7 @@ impl AnthropicBeta {
             | Self::Effort20251124
             | Self::FineGrainedToolStreaming20250514
             | Self::ThinkingBindingControls20260801
+            | Self::ThinkingDisplayTitles20261201
             | Self::ThinkingDisplayUpdates20260818 => &[],
             Self::InterleavedThinking20250514
             | Self::Output128k20250219
@@ -571,6 +578,7 @@ mod tests {
             AnthropicBeta::TextEditor20241022,
             AnthropicBeta::TextEditor20250124,
             AnthropicBeta::ThinkingBindingControls20260801,
+            AnthropicBeta::ThinkingDisplayTitles20261201,
             AnthropicBeta::ThinkingDisplayUpdates20260818,
             AnthropicBeta::TokenEfficientTools20250219,
             AnthropicBeta::ToolExamples20251029,
@@ -602,6 +610,7 @@ mod tests {
             AnthropicBeta::Pdfs20240925,
             AnthropicBeta::PromptCaching20240731,
             AnthropicBeta::RedactThinking20260212,
+            AnthropicBeta::Resumption20261008,
             AnthropicBeta::ServerSideFallback20260601,
             AnthropicBeta::ServerSideFallback20260701,
             AnthropicBeta::SpendLimitReads20260926,
