@@ -58,8 +58,9 @@ class ModelGroupInfoProxy(ModelGroupInfo):
     per_user_credential_required: bool | None = Field(
         default=None,
         description=(
-            "Whether every deployment in this group runs on a per-user credential, so a caller with no connection "
-            "gets an error instead of an answer from a shared deployment. Null where per_user_credentials is null"
+            "Whether every deployment in this group runs on a per-user credential. A caller with no connection then "
+            "gets an error from this group, though a router fallback to another group can still answer. "
+            "Null where per_user_credentials is null"
         ),
     )
 

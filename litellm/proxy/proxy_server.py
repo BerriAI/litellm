@@ -536,7 +536,7 @@ from litellm.proxy.auth.auth_utils import (
     model_name_holds_a_newline,
     warn_once_if_custom_auth_skips_common_checks,
 )
-from litellm.proxy.auth.client_version import MIN_CLIENT_VERSIONS_SETTING
+from litellm.proxy.auth.client_version import MIN_CLIENT_VERSIONS_SETTING, min_client_versions_problem
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck, router_fallback_budget_check
 from litellm.proxy.auth.fallback_model_access import router_fallback_access_check
 from litellm.proxy.auth.fallback_rate_limit import RouterFallbackRateLimitCheck
@@ -7979,6 +7979,11 @@ class ProxyConfig:
             initialize_sentry()
 
         typed_general_settings: Final = _GENERAL_SETTINGS_VIEW.validate_python(general_settings)
+        min_client_versions_error: Final = min_client_versions_problem(
+            typed_general_settings.get(MIN_CLIENT_VERSIONS_SETTING)
+        )
+        if min_client_versions_error is not None:
+            raise ValueError(min_client_versions_error)
         validated_general_settings: Final = ConfigGeneralSettings.model_validate(
             MappingProxyType(
                 {

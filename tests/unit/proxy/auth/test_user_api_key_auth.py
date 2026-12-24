@@ -1305,6 +1305,20 @@ async def test_a_refused_old_client_is_logged_as_a_failed_request_with_its_calle
 
 
 @pytest.mark.asyncio
+async def test_a_refusal_on_a_management_route_writes_no_failure_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    failure_hook: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", _VSCODE_MINIMUM)
+    monkeypatch.setattr(litellm.proxy.proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _authenticate_as_client("litellm-vscode/1.0.0", path="/credentials/user_connections")
+
+    assert exc_info.value.type == ProxyErrorTypes.client_version_too_old
+    failure_hook.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/public/v1/model_hub", "/public/model_hub", "/health/liveliness", "/my-open"])
 async def test_an_old_client_still_reaches_the_public_routes(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
     monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)

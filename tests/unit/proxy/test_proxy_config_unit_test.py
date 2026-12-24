@@ -344,6 +344,40 @@ async def test_load_config_rejects_unknown_mcp_disabled_capability(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("min_client_versions", "problem"),
+    [
+        ("\n    litellm-vscode: 2.10", "Quote the version"),
+        ("\n    litellm-vscode: two point oh", "which is not a version"),
+        ("\n    litellm-vscode: true", "which is not a version"),
+        (" litellm-vscode/2.0.0", "must map client names to versions"),
+    ],
+    ids=["unquoted_two_part_number", "not_a_version", "boolean", "not_a_mapping"],
+)
+async def test_load_config_refuses_a_min_client_version_it_cannot_enforce(
+    tmp_path: Path, min_client_versions: str, problem: str
+) -> None:
+    config_path: Final = tmp_path / "config.yaml"
+    config_path.write_text(f"general_settings:\n  min_client_versions:{min_client_versions}\n")
+
+    with pytest.raises(ValueError, match=problem):
+        await ProxyConfig().load_config(router=None, config_file_path=str(config_path))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("minimum", "loaded"), [('"2.0.0"', "2.0.0"), ("2", 2), ('"2.10"', "2.10")])
+async def test_load_config_accepts_a_min_client_version_it_can_enforce(
+    tmp_path: Path, minimum: str, loaded: object
+) -> None:
+    config_path: Final = tmp_path / "config.yaml"
+    config_path.write_text(f"general_settings:\n  min_client_versions:\n    litellm-vscode: {minimum}\n")
+
+    _, _, general_settings = await ProxyConfig().load_config(router=None, config_file_path=str(config_path))
+
+    assert general_settings["min_client_versions"] == {"litellm-vscode": loaded}
+
+
+@pytest.mark.asyncio
 async def test_proxy_config_model_fallbacks_never_becomes_the_sdk_global_fallback_list(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

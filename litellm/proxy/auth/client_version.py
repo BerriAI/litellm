@@ -56,6 +56,40 @@ def _minimum_for(client: str, configured: object) -> Version | None:
     return minimum
 
 
+def _entry_problem(entry: tuple[object, object]) -> str | None:
+    client, minimum = entry
+    match minimum:
+        case bool():
+            return (
+                f"general_settings.{MIN_CLIENT_VERSIONS_SETTING} sets {minimum!r} for {client}, which is not a version"
+            )
+        case int():
+            return None
+        case float():
+            return (
+                f"general_settings.{MIN_CLIENT_VERSIONS_SETTING} sets {client} to the YAML number {minimum}, and YAML "
+                f'drops trailing zeros (2.10 reads as 2.1). Quote the version, such as "{minimum}"'
+            )
+        case str() if _version(minimum) is not None:
+            return None
+        case _:
+            return (
+                f"general_settings.{MIN_CLIENT_VERSIONS_SETTING} sets {minimum!r} for {client}, which is not a version"
+            )
+
+
+def min_client_versions_problem(configured: object) -> str | None:
+    if configured is None:
+        return None
+    minimums: Final = as_str_mapping(configured)
+    if minimums is None:
+        return (
+            f"general_settings.{MIN_CLIENT_VERSIONS_SETTING} must map client names to versions, "
+            'such as {litellm-vscode: "2.0.0"}'
+        )
+    return next((problem for problem in map(_entry_problem, minimums.items()) if problem is not None), None)
+
+
 def client_version_refusal(user_agent: str | None, configured: object) -> ProxyException | None:
     if not configured or user_agent is None:
         return None

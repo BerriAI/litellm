@@ -4161,12 +4161,13 @@ async def user_api_key_auth(
         version_refusal: Final = _client_version_refusal(request, route, settings)
         if version_refusal is not None:
             request_auth.request_route = normalize_request_route(route)
-            await _record_refused_request(
-                user_api_key_dict=request_auth,
-                refusal=version_refusal,
-                error_type=ProxyErrorTypes.client_version_too_old,
-                route=route,
-            )
+            if RouteChecks.runs_inference_checks(route) or RouteChecks.is_info_route(route):
+                await _record_refused_request(
+                    user_api_key_dict=request_auth,
+                    refusal=version_refusal,
+                    error_type=ProxyErrorTypes.client_version_too_old,
+                    route=route,
+                )
             raise version_refusal
 
         # A body that never parsed is authenticated (so the trace carries identity

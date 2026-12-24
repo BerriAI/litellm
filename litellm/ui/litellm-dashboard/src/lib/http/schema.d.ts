@@ -45045,7 +45045,7 @@ export interface components {
             pass_through_path?: string | null;
             /**
              * Per User Credential Required
-             * @description Whether every deployment in this group runs on a per-user credential, so a caller with no connection gets an error instead of an answer from a shared deployment. Null where per_user_credentials is null
+             * @description Whether every deployment in this group runs on a per-user credential. A caller with no connection then gets an error from this group, though a router fallback to another group can still answer. Null where per_user_credentials is null
              */
             per_user_credential_required?: boolean | null;
             /**
