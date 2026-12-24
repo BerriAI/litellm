@@ -183,6 +183,7 @@ class StreamAttempt:
     routed: str | None = None
     refused_ids: tuple[str, ...] = ()
     provider_refused_window: bool = False
+    failover_excluded: tuple[str, ...] = ()
     # The fallback targets tried on the way to this stream. A dict target can carry an api key.
     attempted_targets: tuple[object, ...] = dataclasses.field(default=(), repr=False)
     # The params the dict targets on the way to this stream merged into the request.
@@ -249,6 +250,7 @@ class StreamAttempt:
             "routed": self.routed,
             "refused_ids": list(self.refused_ids),
             "provider_refused_window": self.provider_refused_window,
+            "failover_excluded": list(self.failover_excluded),
             "attempted_targets": list(self.attempted_targets),
             "params": self.params,
         }
@@ -298,9 +300,13 @@ class StreamAttempt:
     async def retry(self, trigger: BaseException) -> "tuple[object, int, int] | BaseException":
         """A same-group retry: the retried response with the retry count and budget, or the newest failure."""
         await self.release_stream_resources()
-        return await self.core.retry_stream(
+        retried: Final = await self.core.retry_stream(
             self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
         )
+        if len(retried) == 3:
+            return retried
+        failure, self.failover_excluded = retried
+        return failure
 
     # -- the stream's outcome, reported once when it ends --------------------------------------
 
@@ -730,7 +736,7 @@ def _next_wake_before(
     wakes: "queue.SimpleQueue[Callable[[], None] | None]", due: FirstOutputDue
 ) -> Callable[[], None] | None:
     try:
-        return wakes.get(timeout=max(0.0, due.at - time.monotonic()))
+        return wakes.get(timeout=min(threading.TIMEOUT_MAX, max(0.0, due.at - time.monotonic())))
     except queue.Empty:
         return None
 
@@ -2733,6 +2739,11 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
         self._hidden_params = {**prepared[0], "additional_headers": prepared[1]}
         self.fallback_headers_adopted = True
         return prepared
+
+    def provider_request_ids(self) -> httpx.Headers | None:
+        from litellm.responses.streaming_iterator import provider_request_id_headers_of_responses_stream
+
+        return provider_request_id_headers_of_responses_stream(self._billing_source)
 
     def record_relayed_reasoning(self, reasoning: str) -> None:
         if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):

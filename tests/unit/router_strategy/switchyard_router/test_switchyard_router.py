@@ -593,6 +593,19 @@ async def test_the_baseline_follows_an_edited_capable_deployment(monkeypatch: py
 
 
 @pytest.mark.asyncio
+async def test_the_baseline_follows_a_repointed_capable_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy: Final = priced_router({"models": {"capable": "big", "efficient": "fast"}}, judge_reply="judge")
+    _ = proxy.apply(ChangeSet(settings={"model_group_alias": {"big": "strong"}}))
+    _, before = await routed_decision(monkeypatch, proxy, HELLO)
+    _ = proxy.apply(ChangeSet(settings={"model_group_alias": {"big": "judge"}}))
+    _, after = await routed_decision(monkeypatch, proxy, HELLO)
+    assert (before["savings_baseline_deployment_id"], after["savings_baseline_deployment_id"]) == (
+        "strong-id",
+        "judge-id",
+    )
+
+
+@pytest.mark.asyncio
 async def test_the_baseline_follows_a_cost_map_price_change(monkeypatch: pytest.MonkeyPatch) -> None:
     def priced(first: float, second: float) -> Mapping[str, Mapping[str, object]]:
         return {

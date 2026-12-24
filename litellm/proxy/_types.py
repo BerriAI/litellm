@@ -111,7 +111,7 @@ from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 from litellm.types.proxy.request_tag_mappings import RequestTagMapping
 from litellm.types.proxy.skill_scanning import SkillScannerConfig
 from litellm.types.proxy.spend_capture_rate import SpendCaptureRateCheckSettings
-from litellm.types.router import AllowedModelRegion, RouterErrors, UpdateRouterConfig
+from litellm.types.router import AllowedModelRegion, CodexPriority, RouterErrors, UpdateRouterConfig
 from litellm.types.router_weights import validate_router_settings_dict
 from litellm.types.secret_managers.main import KeyManagementSystem
 from litellm.types.utils import (
@@ -192,10 +192,17 @@ class SupportedDBObjectType(str, enum.Enum):
     GUARDRAILS = "guardrails"
     POLICIES = "policies"
     VECTOR_STORES = "vector_stores"
+    VECTOR_STORE_INDEXES = "vector_store_indexes"
+    AGENTS = "agents"
     PASS_THROUGH_ENDPOINTS = "pass_through_endpoints"
     PROMPTS = "prompts"
     MODEL_COST_MAP = "model_cost_map"
+    SEARCH_TOOLS = "search_tools"
     TOOLS = "tools"
+    ANTHROPIC_BETA_HEADERS = "anthropic_beta_headers"
+    SSO_SETTINGS = "sso_settings"
+    CACHE_SETTINGS = "cache_settings"
+    SEMANTIC_FILTER_SETTINGS = "semantic_filter_settings"
     CONFIG_OVERRIDES = "config_overrides"
     WEBSEARCH_INTERCEPTION_SETTINGS = "websearch_interception_settings"
 
@@ -234,6 +241,8 @@ class LitellmTableNames(str, enum.Enum):
     AGENT_TABLE_NAME = "LiteLLM_AgentsTable"
     GUARDRAILS_TABLE_NAME = "LiteLLM_GuardrailsTable"
     MCP_SERVER_TABLE_NAME = "LiteLLM_MCPServerTable"
+    ROLE_TABLE_NAME = "LiteLLM_Role"
+    ROLE_ASSIGNMENT_TABLE_NAME = "LiteLLM_RoleAssignment"
     MCP_TOOLSET_TABLE_NAME = "LiteLLM_MCPToolsetTable"
 
 
@@ -589,6 +598,17 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/{agent_id}/rollback",
     )
 
+    # Cloud agent discovery — control-plane. Separate from agent_management_routes, which
+    # keys limited to llm_api_routes can reach.
+    agent_discovery_routes = (
+        "/v1/agents/discovery/sources",
+        "/v1/agents/discovery/sources/{source_id}",
+        "/v1/agents/discovery/sources/{source_id}/sync",
+        "/v1/agents/discovery/stop",
+        "/v1/agents/discovery/resume",
+        "/v1/agents/discovery/inventory",
+    )
+
     # Backwards-compat union — virtual keys may be configured with
     # allowed_routes=["agent_routes"], which should cover both halves.
     agent_routes = agent_inference_routes + agent_management_routes + agent_change_routes
@@ -605,6 +625,7 @@ class LiteLLMRoutes(enum.Enum):
         "/models/{model_name:path}:countTokens",
         "/models/{model_name:path}:generateContent",
         "/models/{model_name:path}:streamGenerateContent",
+        "/v1beta/decisions",
         # Google Interactions API
         "/interactions",
         "/v1beta/interactions",
@@ -775,6 +796,10 @@ class LiteLLMRoutes(enum.Enum):
             "/jwt/key/mapping/delete",
             "/jwt/key/mapping/list",
             "/jwt/key/mapping/info",
+            "/management/v1/roles",
+            "/management/v1/roles/{role_id}",
+            "/management/v1/users/{user_id:path}/roles",
+            "/management/v1/users/{user_id:path}/roles/{role_id}",
             "/management/v1/customer_organizations",
             "/management/v1/apps",
             "/management/v1/apps/{app_id}",
@@ -796,6 +821,7 @@ class LiteLLMRoutes(enum.Enum):
         + mcp_management_routes
         + list(agent_management_routes)
         + list(agent_change_routes)
+        + list(agent_discovery_routes)
         + list(skill_hub_routes)
     )
 
@@ -1063,6 +1089,7 @@ class LiteLLMRoutes(enum.Enum):
         # inside agent_endpoints/endpoints.py
         *agent_management_routes,
         *agent_change_routes,
+        *agent_discovery_routes,
         *skill_hub_routes,
     ]  # routes that manage their own allowed/disallowed logic
 
@@ -1277,6 +1304,7 @@ class ModelInfo(LiteLLMPydanticObjectBase):
         | None
     )
     discoverable: bool | None = None
+    codex_priority: CodexPriority = None
 
     model_config = ConfigDict(protected_namespaces=(), extra="allow")
 
@@ -3190,7 +3218,11 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     supported_db_objects: list[SupportedDBObjectType] | None = Field(
         None,
-        description="Fine-grained control over which object types to load from the database when store_model_in_db is True. Available types: 'models', 'mcp', 'guardrails', 'vector_stores', 'pass_through_endpoints', 'prompts', 'model_cost_map', 'tools', 'config_overrides'. If not set, all objects are loaded (default behavior).",
+        description=(
+            "Fine-grained control over which object types to load from the database when store_model_in_db is True. "
+            f"Available types: {', '.join(repr(object_type.value) for object_type in SupportedDBObjectType)}. "
+            "If not set, all objects are loaded (default behavior)."
+        ),
     )
     self_serve_budget_policy: Literal["disabled", "lower_only", "ceiling"] | None = Field(
         None,
@@ -3542,6 +3574,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "budgets and the key owner's personal max_budget does not apply "
             "(see GitHub issue #12905)."
         ),
+    )
+    enable_change_requests: bool = Field(
+        default=False,
+        description="Let team members propose changes to their team's agents, for a proxy admin to approve or reject. Admins can also restore an earlier version of an agent. Turn it on only after every server runs a version that has it.",
     )
     agent_access_default_deny: bool = Field(
         False,
@@ -3975,6 +4011,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     tool_choice: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     drop_params: bool | None = Field(default=None, validation_alias=AliasChoices("drop_params", "best_effort"))
     additional_drop_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
+    allowed_openai_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     system: Any | None = None
     thinking: JsonValue = None
     reasoning_effort: JsonValue = None

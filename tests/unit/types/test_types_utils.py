@@ -166,6 +166,32 @@ def test_empty_choices():
     Choices()
 
 
+@pytest.mark.parametrize("single_choice_form", ("streaming_choice", "dict", "openai_chunk_choice"))
+def test_model_response_stream_keeps_a_single_choice_passed_without_a_list(single_choice_form: str) -> None:
+    from openai.types.chat.chat_completion_chunk import Choice as OpenAIChunkChoice
+    from openai.types.chat.chat_completion_chunk import ChoiceDelta
+
+    from litellm.types.utils import Delta, StreamingChoices
+
+    streaming_choice: Final = StreamingChoices(
+        index=3, delta=Delta(role="assistant", content="Hello"), finish_reason="stop"
+    )
+    single_choice: Final = {
+        "streaming_choice": streaming_choice,
+        "dict": streaming_choice.model_dump(),
+        "openai_chunk_choice": OpenAIChunkChoice(
+            index=3, delta=ChoiceDelta(role="assistant", content="Hello"), finish_reason="stop"
+        ),
+    }[single_choice_form]
+
+    chunk: Final = ModelResponseStream(choices=single_choice)
+
+    assert chunk.model_dump()["choices"] == ModelResponseStream(choices=[single_choice]).model_dump()["choices"]
+    assert [(c.index, c.delta.role, c.delta.content, c.finish_reason) for c in chunk.choices] == [
+        (3, "assistant", "Hello", "stop")
+    ]
+
+
 def test_usage_dump():
     from litellm.types.utils import (
         CompletionTokensDetailsWrapper,

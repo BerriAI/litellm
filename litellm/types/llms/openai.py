@@ -624,6 +624,7 @@ class ChatCompletionThinkingBlock(TypedDict, total=False):
     signature: str | None
     cache_control: dict | ChatCompletionCachedContent | None
     index: ReadOnly[int]
+    text_offset: ReadOnly[int]
 
 
 class ChatCompletionRedactedThinkingBlock(TypedDict, total=False):
@@ -631,6 +632,7 @@ class ChatCompletionRedactedThinkingBlock(TypedDict, total=False):
     data: str
     cache_control: dict | ChatCompletionCachedContent | None
     index: ReadOnly[int]
+    text_offset: ReadOnly[int]
 
 
 class ChatCompletionReasoningSummaryTextBlock(TypedDict, total=False):
@@ -804,7 +806,7 @@ class ChatCompletionFileObjectFile(TypedDict, total=False):
     file_id: str
     filename: str
     format: str
-    detail: str  # For video/image resolution control (low, medium, high, ultra_high)
+    detail: str
     video_metadata: dict[str, object]  # For video-specific metadata (fps, start_offset, end_offset)
 
 

@@ -24,6 +24,7 @@ from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_skill_a
     resolve_skill_visibility,
     skill_visibility,
 )
+from litellm.proxy.utils import ProxyLogging
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores
 
 
@@ -463,8 +464,9 @@ def dashboard_db(
         access_group_id="team-group", access_group_name="team-group", access_skill_names=["group-skill"],
     ))
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
-    monkeypatch.setattr(proxy_server, "proxy_logging_obj", None)
+    cache: Final = UserApiKeyCache()
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=cache))
     return prisma
 
 
