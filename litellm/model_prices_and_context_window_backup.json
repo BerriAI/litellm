@@ -151050,16 +151050,17 @@
         "supports_tool_choice": true,
         "supports_vision": true
     },
-    "hiapi/claude-opus-5-5@aws": {
-        "cache_creation_input_token_cost": 3.81605e-06,
-        "cache_creation_input_token_cost_above_1hr": 6.10568e-06,
-        "cache_read_input_token_cost": 1.5264e-07,
-        "input_cost_per_token": 3.05284e-06,
+    "hiapi/claude-opus-5-6": {
+        "cache_creation_input_token_cost": 2.54403e-06,
+        "cache_creation_input_token_cost_above_1hr": 4.07045e-06,
+        "cache_read_input_token_cost": 1.01762e-07,
+        "default_reasoning_effort": "medium",
+        "input_cost_per_token": 2.03523e-06,
         "litellm_provider": "hiapi",
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
-        "output_cost_per_token": 1.526419e-05,
+        "output_cost_per_token": 1.01761e-05,
         "reasoning_effort_levels": [
             "low",
             "medium",
@@ -151075,13 +151076,53 @@
         "supported_output_modalities": [
             "text"
         ],
+        "supports_adaptive_thinking": true,
+        "supports_forced_tool_use": false,
         "supports_function_calling": true,
-        "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "supports_sampling_params": false,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "thinking_always_on": true
+    },
+    "hiapi/claude-sonnet-5-6": {
+        "cache_creation_input_token_cost": 1.2721e-06,
+        "cache_creation_input_token_cost_above_1hr": 2.0353e-06,
+        "cache_read_input_token_cost": 5.09e-08,
+        "default_reasoning_effort": "medium",
+        "input_cost_per_token": 1.0177e-06,
+        "litellm_provider": "hiapi",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 5.0881e-06,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "source": "https://hiapi.ai/en/pricing",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_adaptive_thinking": true,
+        "supports_forced_tool_use": false,
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_sampling_params": false,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "thinking_always_on": true
     },
     "hiapi/deepseek-v4-flash-vision-exp": {
         "cache_read_input_token_cost": 8.918e-08,
@@ -151111,31 +151152,6 @@
         "supports_tool_choice": true,
         "supports_vision": true
     },
-    "hiapi/deepseek-v4-flash": {
-        "cache_read_input_token_cost": 3.5e-08,
-        "input_cost_per_token": 1.4e-07,
-        "litellm_provider": "hiapi",
-        "max_input_tokens": 1000000,
-        "max_output_tokens": 384000,
-        "mode": "chat",
-        "output_cost_per_token": 2.8e-07,
-        "reasoning_effort_levels": [
-            "high",
-            "max"
-        ],
-        "source": "https://hiapi.ai/en/pricing",
-        "supported_modalities": [
-            "text"
-        ],
-        "supported_output_modalities": [
-            "text"
-        ],
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_system_messages": true,
-        "supports_tool_choice": true
-    },
     "hiapi/deepseek-v4-pro": {
         "cache_read_input_token_cost": 5e-08,
         "input_cost_per_token": 1.5e-06,
@@ -151163,162 +151179,17 @@
         "supports_tool_choice": true
     },
     "hiapi/deepseek-v4.1-flash": {
-        "cache_read_input_token_cost": 1.4e-08,
-        "input_cost_per_token": 4.4e-07,
+        "cache_read_input_token_cost": 4.5e-09,
+        "input_cost_per_token": 2.2e-07,
         "litellm_provider": "hiapi",
         "max_input_tokens": 1000000,
         "max_output_tokens": 384000,
         "mode": "chat",
-        "output_cost_per_token": 1.32e-06,
+        "output_cost_per_token": 8.8e-07,
         "reasoning_effort_levels": [
             "low",
             "high",
             "max"
-        ],
-        "source": "https://hiapi.ai/en/pricing",
-        "supported_modalities": [
-            "text",
-            "image"
-        ],
-        "supported_output_modalities": [
-            "text"
-        ],
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_system_messages": true,
-        "supports_tool_choice": true,
-        "supports_vision": true
-    },
-    "hiapi/glm-5.3": {
-        "input_cost_per_token": 8.5479e-07,
-        "litellm_provider": "hiapi",
-        "max_input_tokens": 1000000,
-        "max_output_tokens": 131072,
-        "mode": "chat",
-        "output_cost_per_token": 2.99178e-06,
-        "reasoning_effort_levels": [
-            "low",
-            "high",
-            "max"
-        ],
-        "source": "https://hiapi.ai/en/pricing",
-        "supported_modalities": [
-            "text"
-        ],
-        "supported_output_modalities": [
-            "text"
-        ],
-        "supports_function_calling": true,
-        "supports_reasoning": true,
-        "supports_system_messages": true,
-        "supports_tool_choice": true
-    },
-    "hiapi/gpt-6-astra": {
-        "cache_read_input_token_cost": 2.5e-07,
-        "input_cost_per_token": 2.5e-06,
-        "litellm_provider": "hiapi",
-        "max_input_tokens": 922000,
-        "max_output_tokens": 128000,
-        "mode": "chat",
-        "output_cost_per_token": 1.25e-05,
-        "reasoning_effort_levels": [
-            "low",
-            "medium",
-            "high"
-        ],
-        "source": "https://hiapi.ai/en/pricing",
-        "supported_modalities": [
-            "text",
-            "image"
-        ],
-        "supported_output_modalities": [
-            "text"
-        ],
-        "supports_function_calling": true,
-        "supports_pdf_input": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_system_messages": true,
-        "supports_tool_choice": true,
-        "supports_vision": true
-    },
-    "hiapi/gpt-6.1-sol": {
-        "cache_read_input_token_cost": 2.5e-08,
-        "input_cost_per_token": 5e-07,
-        "litellm_provider": "hiapi",
-        "max_input_tokens": 922000,
-        "max_output_tokens": 128000,
-        "mode": "chat",
-        "output_cost_per_token": 2.5e-06,
-        "reasoning_effort_levels": [
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-            "max"
-        ],
-        "source": "https://hiapi.ai/en/pricing",
-        "supported_modalities": [
-            "text",
-            "image"
-        ],
-        "supported_output_modalities": [
-            "text"
-        ],
-        "supports_function_calling": true,
-        "supports_pdf_input": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_system_messages": true,
-        "supports_tool_choice": true,
-        "supports_vision": true
-    },
-    "hiapi/gpt-6.1-terra": {
-        "cache_read_input_token_cost": 1.25e-08,
-        "input_cost_per_token": 2.5e-07,
-        "litellm_provider": "hiapi",
-        "max_input_tokens": 922000,
-        "max_output_tokens": 128000,
-        "mode": "chat",
-        "output_cost_per_token": 1.25e-06,
-        "reasoning_effort_levels": [
-            "none",
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-            "max"
-        ],
-        "source": "https://hiapi.ai/en/pricing",
-        "supported_modalities": [
-            "text",
-            "image"
-        ],
-        "supported_output_modalities": [
-            "text"
-        ],
-        "supports_function_calling": true,
-        "supports_pdf_input": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_system_messages": true,
-        "supports_tool_choice": true,
-        "supports_vision": true
-    },
-    "hiapi/grok-4.6": {
-        "cache_read_input_token_cost": 2.1e-07,
-        "input_cost_per_token": 8.4e-07,
-        "litellm_provider": "hiapi",
-        "max_input_tokens": 500000,
-        "max_output_tokens": 500000,
-        "mode": "chat",
-        "output_cost_per_token": 2.52e-06,
-        "reasoning_effort_levels": [
-            "low",
-            "medium",
-            "high",
-            "xhigh"
         ],
         "source": "https://hiapi.ai/en/pricing",
         "supported_modalities": [
