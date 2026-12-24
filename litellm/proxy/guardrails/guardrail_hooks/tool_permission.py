@@ -3,7 +3,7 @@ import re
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
-from itertools import chain, groupby
+from itertools import chain, compress, groupby
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias, TypeVar
 
@@ -74,6 +74,7 @@ from litellm.types.proxy.policy_engine.pipeline_types import (
     GuardrailPipeline,
     PipelineStep,
 )
+from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     CallTypes,
     CallTypesLiteral,
@@ -105,8 +106,8 @@ _IMPLICIT_CODE_EXECUTION_NAMES: Final = MappingProxyType(
     {ANTHROPIC_HOSTED_TOOLS.CODE_EXECUTION.value: _CODE_EXECUTION_CALL_NAMES}
 )
 _PIPELINE_METADATA_KEYS: Final = ("metadata", "litellm_metadata")
-_USER_FILE_ROLES: Final = frozenset({"user"})
-_SYSTEM_AS_USER_FILE_ROLES: Final = frozenset({"user", "system", "developer"})
+_SYSTEM_ROLES: Final = frozenset({"system", "developer"})
+_DEPLOYMENT_PARAM_NAMES: Final = frozenset(GenericLiteLLMParams.model_fields)
 _GEMINI_TYPED_HOSTED_TOOLS: Final = ("computer_use", "web_search", "web_search_preview")
 _NAMED_CHOICE_TYPES: Final = frozenset({"tool", "function", "custom", "allowed_tools", "any", "auto", "none"})
 _DECODED_ARGUMENTS: Final = TypeAdapter(object)
@@ -276,19 +277,36 @@ def _code_execution_call_names(tool: object) -> tuple[tuple[str, str], ...]:
     return tuple((name, call_name) for call_name in (name, *_CODE_EXECUTION_SUB_TOOL_NAMES))
 
 
-def _file_roles(data: Mapping[str, object]) -> frozenset[str]:
-    return _USER_FILE_ROLES if data.get("supports_system_message") is not False else _SYSTEM_AS_USER_FILE_ROLES
-
-
-def _parts_in_roles(message: object, roles: frozenset[str]) -> Sequence[object]:
+def _message_role(message: object) -> object:
     fields: Final = _object_mapping(message)
-    return (_object_list(fields.get("content")) or ()) if fields is not None and fields.get("role") in roles else ()
+    return fields.get("role") if fields is not None else None
+
+
+def _content_parts(message: object) -> Sequence[object]:
+    fields: Final = _object_mapping(message)
+    return (_object_list(fields.get("content")) or ()) if fields is not None else ()
+
+
+def _sent_as_a_user_message(role: object, next_role: object, system_becomes_user: bool) -> bool:
+    return role == "user" or (
+        system_becomes_user and role in _SYSTEM_ROLES and (next_role is None or next_role in _SYSTEM_ROLES)
+    )
 
 
 def _uploads_files_to_a_container(data: Mapping[str, object]) -> bool:
     messages: Final = _object_list(data.get("messages")) or ()
-    parts: Final = chain.from_iterable(map(partial(_parts_in_roles, roles=_file_roles(data)), messages))
+    roles: Final = tuple(map(_message_role, messages))
+    sent_as_user: Final = map(
+        partial(_sent_as_a_user_message, system_becomes_user=data.get("supports_system_message") is False),
+        roles,
+        (*roles[1:], None),
+    )
+    parts: Final = chain.from_iterable(map(_content_parts, compress(messages, sent_as_user)))
     return any(map(becomes_anthropic_container_upload, parts))
+
+
+def _without_deployment_params(request: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in request.items() if key not in _DEPLOYMENT_PARAM_NAMES}
 
 
 def _rejected_before_the_provider(error: _ErrorT) -> _ErrorT:
@@ -1924,7 +1942,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
                     ModifyResponseException(
                         message=message,
                         model=requested_model,
-                        request_data={**request, "model": requested_model},
+                        request_data={**_without_deployment_params(request), "model": requested_model},
                         guardrail_name=f"pipeline:{policy_name}",
                     )
                 )

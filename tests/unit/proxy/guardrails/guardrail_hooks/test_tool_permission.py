@@ -25,7 +25,9 @@ from fastapi import HTTPException
 
 from litellm.constants import PROXY_REJECTED_BEFORE_ROUTING_KEY
 from litellm.exceptions import GuardrailRaisedException, ModifyResponseException
+from litellm.litellm_core_utils.prompt_templates.factory import map_system_message_pt
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import update_messages_with_model_file_ids
+from litellm.llms.base_llm.base_utils import map_developer_role_to_system_role
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.tool_permission import (
@@ -2141,6 +2143,30 @@ class TestToolPermissionGuardrailContainerUploads:
         assert replaced.value.request_data["model"] == "claude-reviewed"
 
     @pytest.mark.asyncio
+    async def test_a_replaced_reply_hands_failure_hooks_the_request_without_the_deployment_settings(self) -> None:
+        guardrail = self._guardrail(
+            [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
+        )
+        deployment_settings = {
+            "api_key": "deployment-api-key",
+            "api_base": "https://api.anthropic.com",
+            "aws_secret_access_key": "deployment-aws-secret",
+            "oauth_client_secret": "deployment-oauth-secret",
+        }
+        request = {
+            **self._pipeline_request("pre_call", PipelineStep(guardrail="container-uploads", on_fail="modify_response")),
+            **deployment_settings,
+        }
+        guardrail.mark_pre_call_hook_ran(request)
+
+        with pytest.raises(ModifyResponseException) as replaced:
+            await self._deployment_call(guardrail, request)
+
+        assert not deployment_settings.keys() & replaced.value.request_data.keys()
+        assert replaced.value.request_data["messages"] == request["messages"]
+        assert replaced.value.request_data["metadata"] == request["metadata"]
+
+    @pytest.mark.asyncio
     async def test_logs_a_file_a_pipeline_lets_through_as_an_intervention(self) -> None:
         guardrail = self._guardrail(
             [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
@@ -2223,6 +2249,38 @@ class TestToolPermissionGuardrailContainerUploads:
         }
 
         assert await self._outcome(guardrail, request) == outcome
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("roles", "sent_as_a_user_message"),
+        [
+            (("user", "system"), True),
+            (("system", "system", "user"), True),
+            (("developer", "system", "user"), True),
+            (("user", "system", "tool"), False),
+            (("assistant", "developer", "tool"), False),
+        ],
+        ids=["last", "before_a_system_message", "developer_before_a_system_message", "before_a_tool", "developer_before_a_tool"],
+    )
+    async def test_judges_a_system_message_file_exactly_when_the_request_build_sends_it_as_a_user_message(
+        self, roles: tuple[str, ...], sent_as_a_user_message: bool
+    ) -> None:
+        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+        file_at: Final = next(index for index, role in enumerate(roles) if role in ("system", "developer"))
+        messages = [
+            {"role": role, "content": [{"type": "text", "text": "Here is the sheet."}, _CSV_UPLOAD]}
+            if index == file_at
+            else {"role": role, "content": "Sum the units column."}
+            for index, role in enumerate(roles)
+        ]
+        sent = map_system_message_pt([dict(message) for message in map_developer_role_to_system_role(messages)])
+        request = {"model": "anthropic/claude-opus-5-6", "messages": messages, "supports_system_message": False}
+
+        user_contents = [message["content"] for message in sent if message["role"] == "user"]
+        assert any(isinstance(content, list) and _CSV_UPLOAD in content for content in user_contents) is (
+            sent_as_a_user_message
+        )
+        assert (await self._outcome(guardrail, request) == "rejected") is sent_as_a_user_message
 
     @pytest.mark.asyncio
     async def test_marks_the_rejection_as_never_reaching_the_provider(self) -> None:
