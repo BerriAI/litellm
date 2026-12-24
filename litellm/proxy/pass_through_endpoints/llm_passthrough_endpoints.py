@@ -3172,6 +3172,18 @@ async def _azure_search_fallback_request(
     )
 
 
+async def _azure_messages_headers(
+    endpoint: str, request: Request, user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, str]:
+    path: Final = endpoint.strip("/").removeprefix("anthropic/")
+    if path not in {"v1/messages", "v1/messages/count_tokens"}:
+        return {}
+    incoming: Final = await caller_headers_without_litellm_secrets(
+        request, user_api_key_dict, SpecialHeaders.litellm_credential_header_names()
+    )
+    return {name: incoming[name] for name in ("anthropic-version", "anthropic-beta") if name in incoming}
+
+
 @router.api_route(
     "/azure_ai/{endpoint:path}",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -3328,6 +3340,7 @@ async def azure_proxy_route(
         base_target_url=base_target_url,
         api_key=azure_api_key,
         custom_llm_provider=litellm.LlmProviders.AZURE,
+        extra_headers=await _azure_messages_headers(endpoint, request, user_api_key_dict),
     )
 
 
