@@ -132,6 +132,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_utils import (
     get_model_from_request,
     get_request_route,
+    is_builtin_gemini_upload,
     pass_through_auth_enabled,
     request_dispatched_to_pass_through_endpoint,
 )
@@ -189,6 +190,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     filter_iap_provider_headers,
     filter_iap_provider_query,
     get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage]  # shared proxy helper, same import style as _read_request_body above
+    logging_safe_request_url,
     matches_proxy_key_header,
     passthrough_request_headers,
     prepare_custom_guardrail_billing,
@@ -580,7 +582,10 @@ def _clear_pass_through_request_state(state: object) -> None:
 
 
 def _is_provider_payload(request: Request) -> bool:
-    return is_opaque_pass_through_request(get_request_route(request), request.headers.get("content-type", ""))
+    route: Final = get_request_route(request)
+    return is_builtin_gemini_upload(route, request) or is_opaque_pass_through_request(
+        route, request.headers.get("content-type", "")
+    )
 
 
 class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
@@ -1007,7 +1012,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 LENS_LOGGING_POLICY_PARAM: lens_policy_for_auth(user_api_key_dict),
                 COMMITTED_BUDGET_SPEND_PARAM: user_api_key_dict.committed_budget_spend or CommittedBudgetSpend(),
                 "proxy_server_request": {
-                    "url": str(request.url),
+                    "url": logging_safe_request_url(request),
                     "method": request.method,
                     "body": copy.copy(_parsed_body),  # use copy instead of deepcopy
                     "headers": redact_credential_headers(request.headers),
@@ -1501,7 +1506,7 @@ def _raw_pass_through_body(request: Request) -> str | bytes | None:
 def _v2_requires_inference_controls(callback: object) -> bool:
     from litellm.integrations.custom_logger_v2 import HOOK_SPECS, CustomLoggerV2, Hook
 
-    if not isinstance(callback, CustomLoggerV2):
+    if not isinstance(callback, CustomLoggerV2) or not callback.inspects_request_content:
         return False
     return any(
         subscription.may_abort or bool(subscription.writes)
@@ -1513,6 +1518,10 @@ def _v2_requires_inference_controls(callback: object) -> bool:
 def _check_opaque_content(raw_response: bool) -> None:
     if not raw_response:
         return
+    refuse_opaque_content_under_content_checks()
+
+
+def refuse_opaque_content_under_content_checks() -> None:
     from litellm.proxy.policy_engine.policy_registry import get_policy_registry
     from litellm.proxy.utils import ProxyLogging
 
@@ -1526,6 +1535,27 @@ def _check_opaque_content(raw_response: bool) -> None:
         or any(isinstance(callback, CustomGuardrail) for callback in capabilities.resolved_callbacks)
     ):
         raise HTTPException(status_code=403, detail="Opaque passthrough cannot inspect content for guardrails")
+
+
+async def log_refused_builtin_provider_request(
+    error: Exception, user_api_key_dict: UserAPIKeyAuth, route: str, url: httpx.URL, custom_llm_provider: str
+) -> None:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # bare dict in sig
+        user_api_key_dict=user_api_key_dict,
+        original_exception=error,
+        request_data=_build_passthrough_failure_request_payload(
+            parsed_body=None,
+            kwargs=None,
+            logging_obj=None,
+            custom_llm_provider=custom_llm_provider,
+            url=url,
+            builtin_provider_route=True,
+        ),
+        route=route,
+        traceback_str=traceback.format_exc(limit=MAXIMUM_TRACEBACK_LINES_TO_LOG),
+    )
 
 
 def _caller_query_source(

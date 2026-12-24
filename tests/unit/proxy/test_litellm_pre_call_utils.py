@@ -36,6 +36,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     EXACT_CACHE_PARTITION_METADATA_KEY,
+    REDACTED_HEADER_VALUE,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     SERVER_STREAMING_CLASSIFICATION_KEY,
     SERVER_STREAMING_CLASSIFICATION_MARKER,
@@ -15569,3 +15570,56 @@ async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_ser
     )
 
     assert updated["api_key"] == _SERVICE_KEY_TEXT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query, logged_query",
+    [
+        (
+            "upload_id={session}&key={key}&q=a%20b&path=%2Fx%2Fy&tag=2&tag=1",
+            f"?upload_id={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}&q=a%20b&path=%2Fx%2Fy&tag=2&tag=1",
+        ),
+        ("k%65y={key}&upload_protocol=resumable", f"?k%65y={REDACTED_HEADER_VALUE}&upload_protocol=resumable"),
+        ("key={key}&key={key}", f"?key={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}"),
+        (
+            "upload_id={session}&q=a+b%2Bc&upload_protocol=resumable",
+            f"?upload_id={REDACTED_HEADER_VALUE}&q=a+b%2Bc&upload_protocol=resumable",
+        ),
+        ("upload_idx=u1&q=a+b%2Bc", "?upload_idx=u1&q=a+b%2Bc"),
+        (None, ""),
+    ],
+)
+async def test_logged_request_urls_hide_a_query_key_and_keep_every_other_param(
+    query: str | None, logged_query: str
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    caller_key: Final = "-".join(("sk", "upload", "caller"))
+    upload_session: Final = "-".join(("upload", "session", "a1"))
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/gemini/upload/v1beta/files",
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "headers": [],
+            **(
+                {"query_string": query.format(key=caller_key, session=upload_session).encode()}
+                if query is not None
+                else {}
+            ),
+        }
+    )
+    enriched: Final = await add_litellm_data_to_request(
+        data={},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="qa-key"),
+        proxy_config=ProxyConfig(),
+        general_settings={},
+    )
+    metadata_key: Final = get_metadata_variable_name(request, enriched)
+    logged_urls: Final = (enriched["proxy_server_request"]["url"], enriched[metadata_key]["endpoint"])
+
+    assert logged_urls == (f"http://localhost:4000/gemini/upload/v1beta/files{logged_query}",) * 2

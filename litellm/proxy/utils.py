@@ -2377,9 +2377,9 @@ def _timed_out_reading_from_provider(exception: Exception) -> bool:
     )
 
 
-def _client_disconnected(exception: Exception) -> bool:
-    """The 499 the proxy itself raises when the caller hung up while the provider was still working on the
-    request. A provider's own 499 arrives as a litellm exception and is a plain upstream failure."""
+def is_proxy_client_disconnect(exception: Exception) -> bool:
+    """The 499 the proxy itself raises when the caller hung up. A provider's own 499 arrives as a litellm
+    exception and is a plain upstream failure."""
     return isinstance(exception, HTTPException) and exception.status_code == LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED
 
 
@@ -2391,7 +2391,7 @@ def _ran_out_of_total_timeout(exception: Exception) -> bool:
 def _provider_billed_the_failure(exception: Exception) -> bool:
     return (
         _timed_out_reading_from_provider(exception)
-        or _client_disconnected(exception)
+        or is_proxy_client_disconnect(exception)
         or _ran_out_of_total_timeout(exception)
     )
 

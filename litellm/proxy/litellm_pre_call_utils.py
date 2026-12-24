@@ -20,6 +20,7 @@ from typing import (
     TypeAlias,
     cast,  # noqa: TID251  # narrows untyped deployment and credential payloads
 )
+from urllib.parse import unquote_plus
 from weakref import WeakSet
 
 from fastapi import HTTPException, Request, status
@@ -3743,6 +3744,22 @@ def logging_safe_request_headers(
     )
 
 
+_CREDENTIAL_QUERY_PARAMS: Final = frozenset({"key", "upload_id"})
+
+
+def _query_param_with_credential_redacted(param: str) -> str:
+    name, separator, _ = param.partition("=")
+    return f"{name}={REDACTED_HEADER_VALUE}" if separator and unquote_plus(name) in _CREDENTIAL_QUERY_PARAMS else param
+
+
+def logging_safe_request_url(request: Request) -> str:
+    url: Final = str(request.url)
+    path, separator, query = url.partition("?")
+    if not separator:
+        return url
+    return f"{path}?{'&'.join(_query_param_with_credential_redacted(param) for param in query.split('&'))}"
+
+
 async def add_litellm_data_to_request(
     data: dict,
     request: Request,
@@ -3850,7 +3867,7 @@ async def add_litellm_data_to_request(
     _litellm_received_at: Final[datetime | None] = getattr(request.state, "litellm_received_at", None)
     arrival_time: Final = _litellm_received_at.timestamp() if _litellm_received_at is not None else time.time()
     data["proxy_server_request"] = {
-        "url": str(request.url),
+        "url": logging_safe_request_url(request),
         "method": request.method,
         "headers": _logging_safe_headers,
         "body": None,  # filled in post-strip; see below
@@ -4192,7 +4209,7 @@ async def add_litellm_data_to_request(
         user_api_key_dict, "team_object_permission_id", None
     )
     data[_metadata_variable_name]["headers"] = _logging_safe_headers
-    data[_metadata_variable_name]["endpoint"] = str(request.url)
+    data[_metadata_variable_name]["endpoint"] = logging_safe_request_url(request)
     # Carry the proxy-receive instant via metadata (like `endpoint`) so the
     # OTel layer can compute pre-request latency, including on the failure
     # path after the logging object is popped.

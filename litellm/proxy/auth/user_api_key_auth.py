@@ -131,6 +131,7 @@ from litellm.proxy.auth.auth_utils import (
     get_request_route,
     get_request_route_template,
     google_native_path_model,
+    is_builtin_gemini_upload,
     is_invalid_virtual_key_error,
     is_request_body_safe,
     iter_request_fallback_targets,
@@ -2042,9 +2043,9 @@ async def _read_request_body_deferring_parse_failure(
     must run (resolving identity onto the request's trace) before the 400 goes
     out; the caller re-raises the returned exception once identity is seeded.
     """
-    if is_opaque_pass_through_request(
-        route=get_request_route(request=request),
-        content_type=safe_get_request_headers(request=request).get("content-type", ""),
+    route: Final = get_request_route(request=request)
+    if is_builtin_gemini_upload(route, request) or is_opaque_pass_through_request(
+        route=route, content_type=safe_get_request_headers(request=request).get("content-type", "")
     ):
         safe_set_request_parsed_body(request=request, parsed_body={})
         return {}, None
@@ -2052,7 +2053,7 @@ async def _read_request_body_deferring_parse_failure(
         parsed_body: Final = await read_request_body(request=request)
     except ProxyException as parse_exception:
         return {}, parse_exception
-    if get_request_route(request) == _PERSISTENT_CHAT_TURN_ROUTE:
+    if route == _PERSISTENT_CHAT_TURN_ROUTE:
         chat_body: Final = _CHAT_AUTH_REQUEST_BODY.validate_python(parsed_body)
         auth_body: Final = {key: value for key, value in chat_body.items() if key != "messages"}
         safe_set_request_parsed_body(request, auth_body)
@@ -2287,11 +2288,11 @@ async def _reject_from_headers_before_reading_body(
     try:
         await raise_if_over_limit_before_body(limiter, rate_limited)
     except HTTPException as rejection:
-        from litellm.proxy.litellm_pre_call_utils import logging_safe_request_headers
+        from litellm.proxy.litellm_pre_call_utils import logging_safe_request_headers, logging_safe_request_url
 
         proxy_server_request: Final = MappingProxyType(
             {
-                "url": str(request.url),
+                "url": logging_safe_request_url(request),
                 "method": request.method,
                 "headers": logging_safe_request_headers(request, proxy_server.general_settings_view(), rate_limited),
             }
@@ -3565,6 +3566,10 @@ async def _apply_key_end_user_default_budget_to_token(
         valid_token.end_user_model_rpm_limit = default_budget.model_rpm_limit  # rebind-ok: in-place like siblings
 
 
+def _reservation_reads_raw_body(route: str, request: Request | None) -> bool:
+    return route != _PERSISTENT_CHAT_TURN_ROUTE and not is_builtin_gemini_upload(route, request)
+
+
 async def _reserve_budget_after_common_checks(
     user_api_key_auth_obj: UserAPIKeyAuth,
     request_data: Mapping[str, object],
@@ -3606,7 +3611,7 @@ async def _reserve_budget_after_common_checks(
                 general_settings.get("fail_closed_budget_enforcement") is True
                 or user_api_key_auth_obj.billing_agent_policy is not None
             ),
-            raw_body=None if route == _PERSISTENT_CHAT_TURN_ROUTE else await read_raw_json_body(request=request),
+            raw_body=await read_raw_json_body(request=request) if _reservation_reads_raw_body(route, request) else None,
             path_params=reservation_path_params,
             request=request,
         )

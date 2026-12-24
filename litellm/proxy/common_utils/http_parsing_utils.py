@@ -1,7 +1,7 @@
 import json
 import re
 import sys
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import accumulate, chain, islice, repeat
 from operator import sub
@@ -25,7 +25,8 @@ from fastapi import HTTPException, Request, UploadFile, status
 from pydantic import Field, TypeAdapter, ValidationError
 from python_multipart.multipart import parse_options_header
 from starlette._utils import get_route_path
-from starlette.datastructures import FormData
+from starlette.datastructures import FormData, Headers
+from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect, HTTPConnection
 from typing_extensions import NotRequired, ReadOnly, Required, assert_never
 
@@ -684,14 +685,18 @@ async def _receive_body(request: Request) -> bytes:
     return body
 
 
+def json_object_from_bytes(body: bytes) -> Mapping[str, object] | None:
+    try:
+        return _decode_json_object(body)
+    except (ValueError, ValidationError):
+        return None
+
+
 def request_sent_json_object(request: Request) -> Mapping[str, object] | None:
     raw: Final[object] = request.scope.get(_RAW_BODY_SCOPE_KEY) if hasattr(request, "scope") else None
     if not isinstance(raw, bytes) or not raw:
         return None
-    try:
-        return _decode_json_object(raw)
-    except (ValueError, ValidationError):
-        return None
+    return json_object_from_bytes(raw)
 
 
 def route_takes_form_json_part(route: str) -> bool:
@@ -828,6 +833,52 @@ def _check_json_repair_size(body: bytes, e: Exception) -> None:
         )
 
 
+async def _single_chunk(body: bytes) -> AsyncGenerator[bytes, None]:
+    yield body
+
+
+def _form_text_field(field: str, value: str) -> object:
+    try:
+        return _parse_form_field(field, value)
+    except (ValueError, RecursionError):
+        return value
+
+
+async def multipart_form_text_fields(content_type: str, body: bytes) -> Mapping[str, object]:
+    try:
+        form: Final = await MultiPartParser(Headers({"content-type": content_type}), _single_chunk(body)).parse()
+    except MultiPartException as e:
+        raise _invalid_form_payload(e.message) from e
+    except ValueError as e:
+        raise _invalid_form_payload(str(e)) from e
+    try:
+        return MappingProxyType(
+            {field: _form_text_field(field, value) for field, value in form.items() if isinstance(value, str)}
+        )
+    finally:
+        await form.close()
+
+
+def _client_disconnected(request: Request) -> HTTPException:
+    from litellm.proxy.proxy_server import (
+        _close_dangling_otel_server_span,  # pyright: ignore[reportPrivateUsage]  # proxy_server keeps the span-close helper private; the Starlette HTTPException handler does not stamp the OTel server span opened at auth time, so the body reader must before it aborts
+    )
+
+    verbose_proxy_logger.info("Client disconnected before the request body was fully received")
+    disconnected: Final = HTTPException(
+        status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail=LITELLM_CLIENT_DISCONNECT_DETAIL
+    )
+    _close_dangling_otel_server_span(request, LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, exc=disconnected)
+    return disconnected
+
+
+async def read_raw_request_body(request: Request) -> bytes:
+    try:
+        return await request.body()
+    except ClientDisconnect as e:
+        raise _client_disconnected(request) from e
+
+
 async def read_request_body(request: Request | None, *, uncapped_form_fields: bool = False) -> dict:
     """
     Safely read the request body and parse it as JSON.
@@ -927,16 +978,7 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
         verbose_proxy_logger.error("Invalid JSON payload received: %s", e)
         raise
     except ClientDisconnect as e:
-        from litellm.proxy.proxy_server import (
-            _close_dangling_otel_server_span,  # pyright: ignore[reportPrivateUsage]  # proxy_server keeps the span-close helper private; the Starlette HTTPException handler does not stamp the OTel server span opened at auth time, so the body reader must before it aborts
-        )
-
-        verbose_proxy_logger.info("Client disconnected before the request body was fully received")
-        disconnected: Final = HTTPException(
-            status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail=LITELLM_CLIENT_DISCONNECT_DETAIL
-        )
-        _close_dangling_otel_server_span(request, LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, exc=disconnected)
-        raise disconnected from e
+        raise _client_disconnected(request) from e
     except Exception as e:
         # Catch unexpected errors to avoid crashes
         _reraise_request_size_error(e)

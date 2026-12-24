@@ -15,6 +15,7 @@ from litellm.constants import MINIMUM_CUSTOM_KEY_LENGTH
 from litellm.rust_bridge import _rust, diagnostics
 
 REDACTED: Final = "REDACTED"
+UPLOAD_SESSION_ID_VALUE: Final = re.compile(r"(?<=[?&]upload_id=)[^&#\s]*")
 _MINIMUM_TOKEN_LENGTH: Final = min(MINIMUM_CUSTOM_KEY_LENGTH, len("xoxb-") + 10)
 
 _PEM_PRIVATE_KEY_BLOCK: Final = r"-----BEGIN[A-Z \-]*PRIVATE KEY-----[\s\S]*?-----END[A-Z \-]*PRIVATE KEY-----"

@@ -13274,6 +13274,29 @@ def test_pre_call_redacts_and_masks_raw_request(logging_obj):
     assert "key=*****" in raw_api_base
 
 
+@pytest.mark.parametrize(
+    "query",
+    ["upload_id={session}&upload_protocol=resumable&key={key}", "upload_id={session}&upload_protocol=resumable"],
+    ids=["with-key", "without-key"],
+)
+def test_logged_api_base_hides_a_google_upload_session_id(logging_obj, query):
+    upload_session: Final = "-".join(("upload", "session", "a1"))
+    caller_key: Final = "-".join(("caller", "key", "value"))
+    logging_obj.model_call_details["litellm_params"] = {}
+
+    logging_obj.record_call_target(
+        api_base="https://generativelanguage.googleapis.com/upload/v1beta/files?"
+        + query.format(session=upload_session, key=caller_key),
+        api_key=None,
+        headers={},
+    )
+
+    logged: Final = logging_obj.model_call_details["litellm_params"]["api_base"]
+    assert upload_session not in logged
+    assert caller_key not in logged
+    assert logged.startswith("https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=")
+
+
 def test_pre_call_masks_the_vertex_labels_header_in_logs_but_not_on_the_wire(logging_obj):
     labels: Final = base64.b64encode(json.dumps({"user": "jane@example.com"}).encode()).decode()
     outbound_headers: Final = {"X-Vertex-AI-Labels": labels, "anthropic-version": "vertex-2023-10-16"}

@@ -31,6 +31,7 @@ from litellm.constants import (
     ADMIN_ONLY_BATCH_LIMIT_METADATA_KEYS,
     AUTHENTICATION_FAILURE_MARKER,
     EMPTY_MAPPING,
+    GEMINI_UPLOAD_PASS_THROUGH_ROUTE_PREFIX,
     INVALID_VIRTUAL_KEY_ERROR_MARKER,
     MINIMUM_CUSTOM_KEY_LENGTH,
     MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY,
@@ -1489,7 +1490,7 @@ async def pre_db_read_auth_checks(
     from litellm.proxy.proxy_server import general_settings, llm_router
 
     # Check 1. request size
-    await check_if_request_size_is_safe(request=request)
+    await check_if_request_size_is_safe(request=request, read_body=not is_builtin_gemini_upload(route, request))
 
     # Check 2. Request body is safe
     defer_model_checks: Final = (
@@ -1758,13 +1759,14 @@ def normalize_request_route(route: str) -> str:
 MAX_REQUEST_SIZE_MB_SETTING: Final = TypeAdapter[int | float | None](int | float | None)
 
 
-async def check_if_request_size_is_safe(request: Request) -> bool:
+async def check_if_request_size_is_safe(request: Request, *, read_body: bool = True) -> bool:
     """
     Enterprise Only:
         - Checks if the request size is within the limit
 
     Args:
         request (Request): The incoming request.
+        read_body (bool): Whether a request without Content-Length is read here to measure it.
 
     Returns:
         bool: True if the request size is within the limit
@@ -1801,7 +1803,7 @@ async def check_if_request_size_is_safe(request: Request) -> bool:
                     code=400,
                     param="content-length",
                 )
-        else:
+        elif read_body:
             # If Content-Length is not available, read the body
             body: Final = await request.body()
             body_size: Final = len(body)
@@ -3149,6 +3151,22 @@ def request_dispatched_to_pass_through_endpoint(request: Request | None) -> bool
     # True, and this keeps a spec'd Mock request (whose attribute access yields truthy
     # child mocks) from being misread as a pass-through dispatch.
     return getattr(endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+
+
+def is_builtin_gemini_upload(route: str, request: Request | None) -> bool:
+    """The built-in Gemini upload handler reads the file body itself, so a caller hanging up mid-upload gets its
+    quiet 499. A configured pass-through under the same prefix parses its body like any other configured route, even
+    when the built-in route serves it."""
+    if not route.startswith(f"{GEMINI_UPLOAD_PASS_THROUGH_ROUTE_PREFIX}/"):
+        return False
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass_through_endpoints imports the auth stack
+        InitPassThroughEndpointHelpers,
+    )
+
+    return not (
+        request_dispatched_to_pass_through_endpoint(request)
+        or InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=route) is not None
+    )
 
 
 def request_dispatched_to_provider_pass_through(request: Request) -> bool:

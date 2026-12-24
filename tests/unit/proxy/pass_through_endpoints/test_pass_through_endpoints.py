@@ -4283,6 +4283,22 @@ async def test_config_pass_through_without_configured_headers_preserves_no_autho
 
 
 @pytest.mark.asyncio
+async def test_config_pass_through_under_the_gemini_upload_prefix_forwards_the_client_body(tmp_path, monkeypatch):
+    proxy: Final = await _boot_db_backed_proxy(
+        tmp_path,
+        monkeypatch,
+        config_pass_through_endpoints=[{"path": "/gemini/upload/cfg", "target": "http://upstream.test/api", "auth": False}],
+        db_pass_through_endpoints=[],
+    )
+    await _run_db_sync_cycle(proxy)
+
+    response, upstream_requests = await _send_through_proxy("/gemini/upload/cfg", {})
+
+    assert response.status_code == 200
+    assert [json.loads(upstream_request.content) for upstream_request in upstream_requests] == [{"q": 1}]
+
+
+@pytest.mark.asyncio
 async def test_config_pass_through_forwards_configured_authorization_header(tmp_path, monkeypatch):
     proxy = await _boot_db_backed_proxy(
         tmp_path,

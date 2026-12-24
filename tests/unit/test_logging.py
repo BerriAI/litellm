@@ -1678,6 +1678,38 @@ def test_access_log_filter_keeps_the_query_delimiter(full_path, want):
     assert record.args[2] == want
 
 
+_UPLOAD_SESSION: Final = "-".join(("ABg5-Upload", "Session", "7d1f"))
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+@pytest.mark.parametrize(
+    "full_path, want",
+    [
+        (
+            f"/gemini/upload/v1beta/files?upload_id={_UPLOAD_SESSION}&upload_protocol=resumable",
+            "/gemini/upload/v1beta/files?upload_id=REDACTED&upload_protocol=resumable",
+        ),
+        (
+            f"/gemini/upload/v1beta/files?upload%5Fid={_UPLOAD_SESSION}&upload_protocol=resumable",
+            "/gemini/upload/v1beta/files?REDACTED",
+        ),
+        (
+            f"/gemini/upload/v1beta/files?upload_id={_UPLOAD_SESSION}&pad={'x' * 600}",
+            "/gemini/upload/v1beta/files?upload_id=REDACTED (605 more chars truncated) ...",
+        ),
+    ],
+    ids=("literal-name", "encoded-name", "truncated-target"),
+)
+def test_access_log_filter_hides_a_gemini_upload_session_id(monkeypatch, native, full_path, want):
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+    record = _access_record(full_path)
+
+    AccessLogRedactionFilter().filter(record)
+
+    assert record.args[2] == want
+
+
 @pytest.mark.parametrize(
     "full_path, want",
     [

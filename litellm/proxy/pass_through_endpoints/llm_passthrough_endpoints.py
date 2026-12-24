@@ -26,7 +26,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 import openai
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, Security, WebSocket
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, Security, WebSocket, status
 from fastapi.responses import StreamingResponse
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
 from starlette.websockets import WebSocketState
@@ -125,7 +125,12 @@ from litellm.proxy.auth.auth_checks import (
     key_model_aliases_for_auth_check,
     team_model_aliases_for_auth_check,
 )
-from litellm.proxy.auth.auth_utils import deployment_clientside_auth_params, get_request_route
+from litellm.proxy.auth.auth_utils import (
+    deployment_clientside_auth_params,
+    get_request_route,
+    is_builtin_gemini_upload,
+    is_request_body_safe,
+)
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy module exports
     _get_bearer_token,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -155,7 +160,10 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     get_request_body,
     is_assemblyai_upload,
     is_json_content_type,
+    json_object_from_bytes,
+    multipart_form_text_fields,
     parse_json_route_body,
+    read_raw_request_body,
     read_request_body,
     safe_get_request_headers,
     safe_set_request_parsed_body,
@@ -177,6 +185,7 @@ from litellm.proxy.common_utils.token_count_log import (
     logged_provider_token_count,
     rejected_token_count,
 )
+from litellm.proxy.middleware.request_size_limit_middleware import RequestEntityTooLarge
 from litellm.proxy.pass_through_endpoints.injected_stream_usage import (
     stream_usage_relay,
     without_injected_usage_frames,
@@ -197,6 +206,8 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     YieldsToConfiguredPassThroughRoute,
     create_pass_through_route,
     create_websocket_passthrough_route,
+    log_refused_builtin_provider_request,
+    refuse_opaque_content_under_content_checks,
     refuse_websocket,
     truncated_close_reason,
     websocket_passthrough_request,
@@ -206,7 +217,13 @@ from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     set_passthrough_fallback_plan,
 )
 from litellm.proxy.utils import ProxyLogging as ProxyLoggingType
-from litellm.proxy.utils import hash_token, is_known_model, normalize_route_for_root_path
+from litellm.proxy.utils import (
+    get_custom_url,
+    hash_token,
+    is_known_model,
+    is_proxy_client_disconnect,
+    normalize_route_for_root_path,
+)
 from litellm.proxy.vector_store_endpoints.endpoints import build_request_data_from_managed_vector_store
 from litellm.proxy.vector_store_endpoints.utils import (
     assert_proxy_admin_for_vector_store_index_management,
@@ -675,6 +692,143 @@ async def _without_files_denied_to_caller(
     )
 
 
+_GEMINI_UPLOAD_HEADER_PREFIX: Final = "x-goog-upload-"
+_GEMINI_UPLOAD_URL_HEADERS: Final = frozenset(("x-goog-upload-url", "x-goog-upload-control-url"))
+
+
+def _gemini_upload_request_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
+    return MappingProxyType(
+        {
+            name.lower(): value
+            for name, value in headers.items()
+            if name.lower() == "content-type" or name.lower().startswith(_GEMINI_UPLOAD_HEADER_PREFIX)
+        }
+    )
+
+
+def _gemini_forwarded_upload_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
+    pass_through: Final = {
+        name.lower().removeprefix(PASS_THROUGH_HEADER_PREFIX): value
+        for name, value in BasePassthroughUtils.pass_through_prefixed_headers(headers).items()
+    }
+    return MappingProxyType({**_gemini_upload_request_headers(headers), **_gemini_upload_request_headers(pass_through)})
+
+
+_GEMINI_MULTIPART_UPLOAD_DETAIL: Final = (
+    "Gemini multipart uploads are not supported through the proxy, use a resumable or raw upload"
+)
+
+
+def _gemini_upload_protocols(headers: Mapping[str, str], query_params: Mapping[str, str]) -> frozenset[str]:
+    return frozenset(
+        value.strip().lower()
+        for value in (
+            headers.get("x-goog-upload-protocol", ""),
+            query_params.get("uploadType", ""),
+            query_params.get("upload_protocol", ""),
+        )
+        if value.strip()
+    )
+
+
+def _google_reads_body_as_multipart(protocols: frozenset[str]) -> bool:
+    return not protocols or "multipart" in protocols
+
+
+def _media_type(headers: Mapping[str, str]) -> str:
+    return headers.get("content-type", "").split(";", 1)[0].strip().lower()
+
+
+def _is_unsupported_gemini_multipart_upload(headers: Mapping[str, str], query_params: Mapping[str, str]) -> bool:
+    media_type: Final = _media_type(headers)
+    return (
+        media_type.startswith("multipart/")
+        and media_type != "multipart/form-data"
+        and _google_reads_body_as_multipart(_gemini_upload_protocols(headers, query_params))
+    )
+
+
+def _gemini_resumable_start_metadata(
+    headers: Mapping[str, str], query_params: Mapping[str, str], body: bytes
+) -> Mapping[str, object]:
+    commands: Final = frozenset(
+        command.strip() for command in headers.get("x-goog-upload-command", "").lower().split(",")
+    )
+    if "resumable" not in _gemini_upload_protocols(headers, query_params) or "start" not in commands:
+        return {}
+    return json_object_from_bytes(body) or {}
+
+
+async def _gemini_form_fields_google_applies(
+    headers: Mapping[str, str], query_params: Mapping[str, str], body: bytes
+) -> Mapping[str, object]:
+    if _media_type(headers) != "multipart/form-data" or not _google_reads_body_as_multipart(
+        _gemini_upload_protocols(headers, query_params)
+    ):
+        return {}
+    return await multipart_form_text_fields(headers.get("content-type", ""), body)
+
+
+def _refuse_proxy_only_upload_fields(request: Request, fields: Mapping[str, object]) -> None:
+    from litellm.proxy.proxy_server import llm_router
+
+    try:
+        is_request_body_safe(
+            request_body=fields,
+            general_settings=_proxy_general_settings(),
+            llm_router=llm_router,
+            model="",
+            route=get_request_route(request),
+        )
+    except ValueError as e:
+        raise ProxyException(
+            message=f"Authentication Error, {e}",
+            type=ProxyErrorTypes.auth_error,
+            param=None,
+            code=status.HTTP_401_UNAUTHORIZED,
+        ) from e
+
+
+def _proxied_gemini_upload_url(
+    upstream_url: str, upstream_base: httpx.URL, proxy_base: httpx.URL, caller_key: str | None
+) -> str:
+    upstream: Final = httpx.URL(upstream_url)
+    upstream_base_path: Final = upstream_base.path.rstrip("/")
+    endpoint_path: Final = (
+        upstream.path.removeprefix(upstream_base_path)
+        if upstream.path.startswith(f"{upstream_base_path}/")
+        else upstream.path
+    )
+    upstream_query: Final = tuple((name, value) for name, value in upstream.params.multi_items() if name != "key")
+    caller_query: Final = (("key", caller_key),) if caller_key else ()
+    return str(
+        proxy_base.copy_with(
+            path=f"{proxy_base.path.rstrip('/')}{endpoint_path}", params=(*upstream_query, *caller_query)
+        )
+    )
+
+
+def _with_gemini_upload_urls_through_proxy(
+    response: object, request: Request, upstream_base: httpx.URL, caller_key: str | None
+) -> object:
+    if not isinstance(response, Response) or _GEMINI_UPLOAD_URL_HEADERS.isdisjoint(response.headers.keys()):
+        return response
+    proxy_base: Final = httpx.URL(get_custom_url(str(request.base_url), route="gemini"))
+    headers: Final = {
+        name: (
+            _proxied_gemini_upload_url(value, upstream_base, proxy_base, caller_key)
+            if name in _GEMINI_UPLOAD_URL_HEADERS
+            else value
+        )
+        for name, value in response.headers.items()
+    }
+    if isinstance(response, StreamingResponse):
+        return StreamingResponse(
+            response.body_iterator, status_code=response.status_code, headers=headers, background=response.background
+        )
+    return Response(response.body, status_code=response.status_code, headers=headers, background=response.background)
+
+
 _METHOD_OVERRIDE_HEADERS: Final = ("x-http-method-override", "x-pass-x-http-method-override")
 
 
@@ -703,6 +857,27 @@ def _gemini_passthrough_file_id(decoded_path: str) -> str | None:
 def _is_gemini_file_list(decoded_path: str) -> bool:
     normalized: Final = posixpath.normpath(f"/{decoded_path}".replace("\\", "/"))
     return _GEMINI_FILE_LIST_PATH.search(normalized) is not None
+
+
+async def _prepare_gemini_upload(
+    request: Request, base_url: httpx.URL, updated_url: httpx.URL, query_params: Mapping[str, str]
+) -> None:
+    if not updated_url.path.startswith(
+        HttpPassThroughEndpointHelpers.join_base_and_endpoint_path(base_url, "/upload/")
+    ):
+        raise HTTPException(status_code=400, detail="A /gemini/upload/ request must stay under the upload path")
+    refuse_opaque_content_under_content_checks()
+    forwarded_upload_headers: Final = _gemini_forwarded_upload_headers(request.headers)
+    if _is_unsupported_gemini_multipart_upload(forwarded_upload_headers, query_params):
+        raise HTTPException(status_code=400, detail=_GEMINI_MULTIPART_UPLOAD_DETAIL)
+    upload_body: Final = await read_raw_request_body(request)
+    start_metadata: Final = _gemini_resumable_start_metadata(forwarded_upload_headers, query_params, upload_body)
+    _refuse_proxy_only_upload_fields(request, start_metadata)
+    _refuse_proxy_only_upload_fields(
+        request, await _gemini_form_fields_google_applies(forwarded_upload_headers, query_params, upload_body)
+    )
+    setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, upload_body)
+    safe_set_request_parsed_body(request, start_metadata)
 
 
 async def _enforce_gemini_passthrough_file_ownership(
@@ -784,6 +959,7 @@ async def gemini_proxy_route(
     updated_url: Final = base_url.copy_with(
         path=HttpPassThroughEndpointHelpers.join_base_and_endpoint_path(base_url, encoded_endpoint)
     )
+    is_upload: Final = is_builtin_gemini_upload(get_request_route(request), request)
     file_list_guard: Final = await _enforce_gemini_passthrough_file_ownership(
         request, updated_url.path, user_api_key_dict
     )
@@ -806,10 +982,21 @@ async def gemini_proxy_route(
     if "stream" in str(updated_url):
         is_streaming_request = True
 
+    if is_upload:
+        try:
+            await _prepare_gemini_upload(request, base_url, updated_url, merged_params)
+        except Exception as e:
+            if not is_proxy_client_disconnect(e) and not isinstance(e, RequestEntityTooLarge):
+                await log_refused_builtin_provider_request(
+                    e, user_api_key_dict, get_request_route(request), updated_url, "gemini"
+                )
+            raise
+
     ## CREATE PASS-THROUGH
     endpoint_func: Final = create_pass_through_route(
         endpoint=endpoint,
         target=str(updated_url),
+        custom_headers=_gemini_upload_request_headers(request.headers) if is_upload else None,
         custom_llm_provider="gemini",
         is_streaming_request=is_streaming_request,
         query_params=merged_params,
@@ -822,10 +1009,13 @@ async def gemini_proxy_route(
         fastapi_response,
         user_api_key_dict,
     )
+    proxied_value: Final = _with_gemini_upload_urls_through_proxy(
+        received_value, request, base_url, google_ai_studio_api_key
+    )
 
     if file_list_guard is None:
-        return received_value
-    return await _without_files_denied_to_caller(received_value, file_list_guard, user_api_key_dict)
+        return proxied_value
+    return await _without_files_denied_to_caller(proxied_value, file_list_guard, user_api_key_dict)
 
 
 @router.api_route(

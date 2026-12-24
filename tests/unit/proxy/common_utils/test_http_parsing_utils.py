@@ -1912,6 +1912,26 @@ async def test_auth_never_consumes_an_otlp_upload_body(path: str) -> None:
     receive.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("path", "left_for_the_upstream"),
+    [("/gemini/upload/v1beta/files", True), ("/gemini/v1beta/models/gemini-2.5-flash:generateContent", False)],
+)
+@pytest.mark.asyncio
+async def test_auth_leaves_only_a_gemini_upload_body_unparsed(path: str, left_for_the_upstream: bool) -> None:
+    from litellm.proxy.auth.user_api_key_auth import _read_request_body_deferring_parse_failure
+
+    two_json_lines: Final = b'{"key": "r1"}\n{"key": "r2"}\n'
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": path, "headers": [(b"content-type", b"application/json")]},
+        AsyncMock(return_value={"type": "http.request", "body": two_json_lines, "more_body": False}),
+    )
+
+    parsed, parse_error = await _read_request_body_deferring_parse_failure(request)
+
+    assert parsed == {}
+    assert (parse_error is None) is left_for_the_upstream
+
+
 @pytest.fixture()
 def _vcr_outcome_gate(request, vcr):
     install_live_call_probe(request, vcr)

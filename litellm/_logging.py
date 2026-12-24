@@ -41,6 +41,7 @@ from litellm.litellm_core_utils.safe_json_dumps import UNSERIALIZABLE_OBJECT, sa
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.secret_redaction import (
     REDACTED,
+    UPLOAD_SESSION_ID_VALUE,
     python_redact_string,
     python_redact_structured_value,
     redact_internal_details,
@@ -293,6 +294,15 @@ def _drop_encoded_credential(scrubbed: str) -> str:
     return scrubbed
 
 
+def _hide_upload_session_id(scrubbed: str) -> str:
+    redacted: Final = UPLOAD_SESSION_ID_VALUE.sub(REDACTED, scrubbed)
+    path, separator, query = redacted.partition("?")
+    decoded: Final = f"?{unquote(query)}"
+    if not separator or UPLOAD_SESSION_ID_VALUE.sub(REDACTED, decoded) == decoded:
+        return redacted
+    return f"{path}?{REDACTED}"
+
+
 def _scrub_access_arg(value: str) -> str:
     """Redact one access-log positional arg, bounding the scanned length.
 
@@ -329,7 +339,7 @@ class AccessLogRedactionFilter(logging.Filter):
             scrubbed: Final = (
                 candidate if len(candidate) == len(strings) else tuple(_scrub_access_arg(arg) for arg in strings)
             )
-            values: Final = iter(scrubbed)
+            values: Final = iter(_hide_upload_session_id(arg) for arg in scrubbed)
             record.args = tuple(  # rebind-ok: a Filter scrubs records in place
                 next(values) if isinstance(arg, str) else arg for arg in record.args
             )
