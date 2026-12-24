@@ -1,0 +1,64 @@
+# Matrix, round r1 (Mac run), head e47b83481bb + tests cd4dcb096ab, base f307fe552ad
+
+| row | node id | base | head 1 | head 2 | expected | verdict |
+|---|---|---|---|---|---|---|
+| R1 | `test_no_log_redact_mode.py::test_redact_mode_reports_a_no_log_request_everywhere_without_its_prompt_or_answer[/v1/chat/completions]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R1 | `test_no_log_redact_mode.py::test_redact_mode_reports_a_no_log_request_everywhere_without_its_prompt_or_answer[/v1/responses]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R1 | `test_no_log_redact_mode.py::test_redact_mode_reports_a_no_log_request_everywhere_without_its_prompt_or_answer[/v1/messages]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R3 | `test_no_log_redact_mode.py::test_redact_mode_reports_a_failed_no_log_request_without_its_prompt[chat]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R3 | `test_no_log_redact_mode.py::test_redact_mode_reports_a_failed_no_log_request_without_its_prompt[ocr]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R3 | `test_no_log_redact_mode.py::test_redact_mode_reports_a_failed_no_log_request_without_its_prompt[gemini-format]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R4 | `test_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_from_a_key_allowed_to_opt_out_of_redaction` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R4 | `test_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_from_a_key_that_keeps_message_logging_on` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R4 | `test_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_from_a_team_that_keeps_message_logging_on` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R5 | `test_no_log_redact_mode.py::test_redact_mode_traces_a_no_log_request_in_otel_v2_without_its_prompt` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R6 | `test_no_log_redact_mode.py::test_redact_mode_keeps_the_raw_prompt_and_answer_of_a_no_log_request_out_of_a_custom_callback[non-streaming]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R6 | `test_no_log_redact_mode.py::test_redact_mode_keeps_the_raw_prompt_and_answer_of_a_no_log_request_out_of_a_custom_callback[streaming]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R7 | `test_no_log_redact_mode.py::test_redact_mode_keeps_the_answer_of_a_no_log_text_completion_out_of_a_custom_callback_and_spend_logs` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R7 | `test_no_log_redact_mode.py::test_redact_mode_keeps_a_raw_provider_payload_of_a_no_log_request_out_of_a_custom_callback_and_spend_logs[scaledown]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R7 | `test_no_log_redact_mode.py::test_redact_mode_keeps_a_raw_provider_payload_of_a_no_log_request_out_of_a_custom_callback_and_spend_logs[native-ocr]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R8 | `test_no_log_redact_mode.py::test_redact_mode_keeps_a_gemini_format_prompt_of_a_no_log_request_out_of_a_custom_callback_and_spend_logs` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R5 | `test_no_log_redact_mode.py::test_redact_mode_keeps_a_no_log_prompt_out_of_legacy_otel_spans` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R9 | `test_no_log_redact_mode.py::test_redact_mode_still_keeps_a_no_log_request_out_of_s3_which_honors_no_log` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| C1 | `test_no_log_redact_mode.py::test_no_log_request_stays_out_of_callbacks_and_metrics_by_default` | PASS | PASS | PASS | PASS / PASS | as expected |
+| C3 | `test_no_log_redact_mode.py::test_global_disable_no_log_param_keeps_logging_a_no_log_request_in_full_under_redact_mode` | PASS | PASS | PASS | PASS / PASS | as expected |
+| R2 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_from_every_sdk_client_and_endpoint[openai-sync-chat]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R2 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_from_every_sdk_client_and_endpoint[openai-async-chat-stream]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R2 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_from_every_sdk_client_and_endpoint[openai-sync-responses-stream]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R2 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_from_every_sdk_client_and_endpoint[openai-async-responses]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R2 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_from_every_sdk_client_and_endpoint[anthropic-sync-messages-openai-model]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R2 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_from_every_sdk_client_and_endpoint[anthropic-async-messages-stream-openai-model]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R2 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_from_every_sdk_client_and_endpoint[anthropic-sync-messages-anthropic-model]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R2 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_from_every_sdk_client_and_endpoint[anthropic-async-messages-stream-anthropic-model]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R2 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_from_every_sdk_client_and_endpoint[openai-sync-embeddings]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R2 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_from_every_sdk_client_and_endpoint[openai-async-text-completion]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| C4 | `test_audit_no_log_redact_mode.py::test_redact_mode_logs_a_request_whose_no_log_is_not_the_boolean_true_like_any_other[string]` | PASS | PASS | PASS | PASS / PASS | as expected |
+| C4 | `test_audit_no_log_redact_mode.py::test_redact_mode_logs_a_request_whose_no_log_is_not_the_boolean_true_like_any_other[integer]` | PASS | PASS | PASS | PASS / PASS | as expected |
+| C4 | `test_audit_no_log_redact_mode.py::test_redact_mode_logs_a_request_whose_no_log_is_not_the_boolean_true_like_any_other[null]` | PASS | PASS | PASS | PASS / PASS | as expected |
+| C4 | `test_audit_no_log_redact_mode.py::test_redact_mode_logs_a_request_whose_no_log_is_not_the_boolean_true_like_any_other[false]` | PASS | PASS | PASS | PASS / PASS | as expected |
+| C4 | `test_audit_no_log_redact_mode.py::test_redact_mode_logs_a_request_whose_no_log_is_not_the_boolean_true_like_any_other[list]` | PASS | PASS | PASS | PASS / PASS | as expected |
+| R10 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_cache_hit_served_to_a_no_log_request` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R11 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_that_falls_back_to_another_model` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R12 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_a_guardrail_blocks` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R13 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_every_attempt_row_of_a_no_log_request_whose_retries_time_out` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R14 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_stream_the_provider_cuts_mid_answer` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| C2 | `test_audit_no_log_redact_mode.py::test_an_explicit_skip_mode_keeps_a_no_log_request_out_of_callbacks_and_metrics` | PASS | PASS | PASS | PASS / PASS | as expected |
+| C3 | `test_audit_no_log_redact_mode.py::test_global_disable_no_log_param_logs_a_no_log_request_in_full_when_no_log_mode_is_unset` | PASS | PASS | PASS | PASS / PASS | as expected |
+| R15 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_when_the_spend_logs_ledger_is_off[in-process-non-stream]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R15 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_when_the_spend_logs_ledger_is_off[in-process-stream]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R15 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_failed_no_log_request_when_the_spend_logs_ledger_is_off[in-process]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R15 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_when_the_spend_logs_ledger_is_off[collector-fallback-non-stream]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R15 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_no_log_request_when_the_spend_logs_ledger_is_off[collector-fallback-stream]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R15 | `test_audit_no_log_redact_mode.py::test_redact_mode_redacts_a_failed_no_log_request_when_the_spend_logs_ledger_is_off[collector-fallback]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| X1 | `test_audit_no_log_redact_mode.py::test_redact_mode_counts_and_redacts_every_no_log_request_of_a_burst_through_a_database_outage` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R16 | `test_audit_no_log_redact_mode.py::test_redact_mode_logs_the_silent_model_shadow_of_a_no_log_request_without_its_prompt[/v1/responses]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R16 | `test_audit_no_log_redact_mode.py::test_redact_mode_logs_the_silent_model_shadow_of_a_no_log_request_without_its_prompt[/v1/messages]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R16 | `test_audit_no_log_redact_mode.py::test_redact_mode_logs_the_silent_model_shadow_of_a_no_log_request_without_its_prompt[/v1/chat/completions]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R17 | `test_audit_no_log_redact_mode.py::test_redact_mode_keeps_the_callbacks_a_no_log_request_turns_off_away_from_its_silent_model_shadow[header]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R17 | `test_audit_no_log_redact_mode.py::test_redact_mode_keeps_the_callbacks_a_no_log_request_turns_off_away_from_its_silent_model_shadow[header-and-mixed-key-list]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R17 | `test_audit_no_log_redact_mode.py::test_redact_mode_keeps_the_callbacks_a_no_log_request_turns_off_away_from_its_silent_model_shadow[chat-header]` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R18 | `test_audit_no_log_redact_mode.py::test_redact_mode_keeps_the_routing_decision_of_a_no_log_request_from_quoting_its_prompt` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R19 | `test_audit_no_log_redact_mode.py::test_redact_mode_keeps_a_no_log_prompt_out_of_the_logs_a_logging_only_guardrail_masks` | FAIL | PASS | PASS | FAIL / PASS | as expected |
+| R20 | `test_audit_no_log_redact_mode.py::test_redact_mode_hands_the_guardrail_on_a_no_log_requests_silent_model_shadow_the_clients_headers` | PASS | PASS | PASS | PASS / PASS | as expected |
+
+cells: 58, differing from the inventory: 0
