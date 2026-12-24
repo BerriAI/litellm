@@ -10367,7 +10367,7 @@ def _infer_valid_provider_from_env_vars(
 
 
 def _provider_listing_params(
-    custom_llm_provider: str, litellm_params: LiteLLM_Params | None
+    custom_llm_provider: str, litellm_params: LiteLLM_Params | None, configured_params: LiteLLM_Params | None = None
 ) -> Mapping[str, object] | None:
     if litellm_params is None:
         return None
@@ -10378,7 +10378,10 @@ def _provider_listing_params(
     return {
         **params,
         "api_key": _secret_behind_api_key_reference(
-            api_key, model=litellm_params.model, llm_provider=custom_llm_provider, upstream=params
+            api_key,
+            model=litellm_params.model,
+            llm_provider=custom_llm_provider,
+            upstream=params if configured_params is None else configured_params.model_dump(exclude_none=True),
         ),
     }
 
@@ -10387,7 +10390,7 @@ def _get_valid_models_from_provider_api(
     provider_config: BaseLLMModelInfo,
     custom_llm_provider: str,
     litellm_params: LiteLLM_Params | None = None,
-    provider_defaults: Mapping[str, object] | None = None,
+    configured_params: LiteLLM_Params | None = None,
 ) -> list[str]:
     from litellm.llms.base_llm.auth.provider_oauth import OAuthTokenTimeout
 
@@ -10397,11 +10400,8 @@ def _get_valid_models_from_provider_api(
 
             if cached_result is not None:
                 return cached_result
-            listing_params: Final = _provider_listing_params(custom_llm_provider, litellm_params)
             models: Final = provider_config.discover_models(
-                litellm_params=listing_params
-                if provider_defaults is None
-                else {**provider_defaults, **(listing_params or {})}
+                litellm_params=_provider_listing_params(custom_llm_provider, litellm_params, configured_params)
             )
 
             _model_cache.set_cached_model_info(custom_llm_provider, litellm_params, models)
@@ -10424,8 +10424,9 @@ def _coreweave_models(provider: str, params: LiteLLM_Params) -> tuple[str, ...]:
     if not api_key or not api_base or not api_base.strip():
         return bundled_provider_models(provider)
 
+    listing_params: Final = params.model_copy(update={"api_key": api_key, "api_base": api_base})
     ids: Final = _get_valid_models_from_provider_api(
-        litellm.WandbConfig(), provider, params, provider_defaults={"api_key": api_key, "api_base": api_base}
+        litellm.WandbConfig(), provider, listing_params, configured_params=params
     )
     return tuple(f"{provider}/{model_id}" for model_id in ids)
 
