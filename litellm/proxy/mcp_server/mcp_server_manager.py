@@ -135,6 +135,7 @@ from litellm.proxy.mcp_server.exceptions import (
 )
 from litellm.proxy.mcp_server.faults.list_outcomes import (
     ServerListFault,
+    classify_list_exception,
     per_user_oauth_recovery_error,
     raise_classified_list_failure,
     retry_upstream_rate_limit,
@@ -342,6 +343,7 @@ _USER_ENV_VARS_CACHE_MAX_SIZE: Final = 4096  # cap to prevent unbounded growth
 _ListedToolsByCaller: TypeAlias = Mapping[str | None, Mapping[str, MCPTool]]
 _LISTED_TOOLS_CALLERS_PER_SERVER: Final = 256
 _INITIALIZE_INSTRUCTIONS_PROBE_COOLDOWN_SECONDS: Final = 60.0
+_INITIALIZE_LISTING_FAULTS_OF_THE_UPSTREAM: Final = frozenset({"timeout", "unreachable", "upstream_error"})
 _UNTYPED_VALUE: Final = TypeAdapter(object)
 _GUARDRAIL_NAMES: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
 _TOOLSET_PERMISSIONS: Final[TypeAdapter[dict[str, list[str]] | None]] = TypeAdapter(dict[str, list[str]] | None)
@@ -2474,6 +2476,7 @@ class MCPServerManager:
         self._upstream_initialize_instructions_probed_at: dict[str, float] = {}
         # Kept across catalog reloads, which run more often than the cooldown lasts.
         self._initialize_listing_unanswered_at: Final[dict[str, float]] = {}  # mutable-ok: last time per server
+        self._abandoned_initialize_listings: Final[set[asyncio.Future[None]]] = set()  # mutable-ok: keeps tasks alive
         # Last set of config server ids found shadowed by database rows. reload_servers_from_database
         # runs on the config-reload timer, so this keeps a standing misconfiguration from re-logging
         # the same warning every interval; a change in the set logs again.
@@ -2973,7 +2976,7 @@ class MCPServerManager:
             upstream returns empty or fails),
           - a listing as an earlier caller timed out or found no instructions
             within the longer caller cooldown, so a hung upstream does not hold
-            every initialize. A listing the upstream answers with an error starts
+            every initialize. A listing the upstream answers with a 4xx starts
             no cooldown, since it says nothing about the next caller.
         """
         if server.spec_path:
@@ -3030,20 +3033,38 @@ class MCPServerManager:
             and (time.monotonic() - last_unanswered_at) < _INITIALIZE_INSTRUCTIONS_PROBE_COOLDOWN_SECONDS
         ):
             return
+        listing: Final = asyncio.ensure_future(self._list_tools_as_initialize_caller(server, caller, scope_servers))
         try:
-            await asyncio.wait_for(
-                self._list_tools_as_initialize_caller(server, caller, scope_servers),
-                timeout=MCP_HEALTH_CHECK_TIMEOUT,
-            )
-        except asyncio.TimeoutError:
+            finished, _ = await asyncio.wait({listing}, timeout=MCP_HEALTH_CHECK_TIMEOUT)
+        except asyncio.CancelledError:
+            self._abandon_initialize_listing(listing)
+            raise
+        if not finished:
             self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
+            self._abandon_initialize_listing(listing)
             return
-        except MCPServerListError as e:
-            if isinstance(e.fault, ServerListFault) and e.fault.tag == "timeout":
+        try:
+            listing.result()
+        except Exception as e:
+            fault: Final = classify_list_exception(e)
+            # A 4xx can be the upstream refusing one caller, so it never quiets the server for everyone.
+            answered_for_every_caller: Final = fault.status_code is None or fault.status_code >= 500
+            if fault.tag in _INITIALIZE_LISTING_FAULTS_OF_THE_UPSTREAM and answered_for_every_caller:
                 self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
             raise
         if not self._upstream_initialize_instructions_by_server_id.get(server.server_id):
             self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
+
+    def _abandon_initialize_listing(self, listing: asyncio.Future[None]) -> None:
+        """Cancel without awaiting: closing the upstream session can wait on the upstream again."""
+        self._abandoned_initialize_listings.add(listing)
+        listing.add_done_callback(self._forget_abandoned_initialize_listing)
+        listing.cancel()
+
+    def _forget_abandoned_initialize_listing(self, listing: asyncio.Future[None]) -> None:
+        self._abandoned_initialize_listings.discard(listing)
+        if not listing.cancelled():
+            listing.exception()
 
     _ensure_upstream_initialize_instructions_cached = ensure_upstream_initialize_instructions_cached
 
@@ -7910,6 +7931,13 @@ class MCPServerManager:
 
         Raises ValueError for an unknown tool and a 403 HTTPException for a blocked stdio server."""
         return tuple(self._resolve_mcp_server_for_tool_call(server_name, name).guardrails or ())
+
+    def server_for_tool_call(self, server_name: str, name: str) -> MCPServer | None:
+        """The server ``call_tool`` runs this tool on, or None when it would refuse the call."""
+        try:
+            return self._resolve_mcp_server_for_tool_call(server_name, name)
+        except (ValueError, HTTPException):
+            return None
 
     def _resolve_mcp_server_for_tool_call(
         self,

@@ -1133,7 +1133,7 @@ def test_streamed_thinking_blocks_accumulate_in_the_openai_sdk_and_replay_withou
     assert message["content"] == "Paris"
     assert message["thinking_blocks"] == [
         {"type": "thinking", "thinking": "Step 1. Step 2.", "signature": "sig-a", "index": 0},
-        {"type": "thinking", "thinking": "Step 3.", "signature": "sig-b", "index": 1},
+        {"type": "thinking", "thinking": "Step 3.", "signature": "sig-b", "index": 1, "text_offset": len("Paris")},
     ]
 
     next_turn: Final = {
@@ -1153,8 +1153,8 @@ def test_streamed_thinking_blocks_accumulate_in_the_openai_sdk_and_replay_withou
 
     assert replayed[1]["content"] == [
         {"type": "thinking", "thinking": "Step 1. Step 2.", "signature": "sig-a"},
-        {"type": "thinking", "thinking": "Step 3.", "signature": "sig-b"},
         {"type": "text", "text": "Paris"},
+        {"type": "thinking", "thinking": "Step 3.", "signature": "sig-b"},
     ]
 
 
@@ -5905,6 +5905,42 @@ def test_a_strict_tool_claude_rejects_is_sent_again_without_strict_under_drop_pa
     assert response.choices[0].message.tool_calls[0].function.arguments == '{"code": "foo"}'
 
 
+@pytest.mark.parametrize("callers_value", ["abc", 5, {"a": 1}, [1]])
+@pytest.mark.parametrize("tools", [None, [_strict_tool_with_pattern("^foo$")]])
+def test_a_callers_own_strict_forwarded_tool_names_field_reaches_claude_and_its_rejection_reaches_the_caller(
+    callers_value: object, tools: list[dict[str, object]] | None
+):
+    fields_claude_got: Final[list[object]] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        fields_claude_got.append(json.loads(request.content).get("litellm_strict_forwarded_tool_names"))
+        return httpx.Response(
+            400,
+            json={
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "litellm_strict_forwarded_tool_names: Extra inputs are not permitted",
+                },
+            },
+        )
+
+    client: Final = HTTPHandler()
+    client.client = httpx.Client(transport=httpx.MockTransport(reply))
+
+    with pytest.raises(litellm.BadRequestError, match="Extra inputs are not permitted"):
+        litellm.completion(
+            model="anthropic/claude-opus-5",
+            messages=[{"role": "user", "content": "save foo"}],
+            tools=tools,
+            api_key="anthropic-key",
+            client=client,
+            litellm_strict_forwarded_tool_names=callers_value,
+        )
+
+    assert fields_claude_got == [callers_value]
+
+
 @pytest.mark.asyncio
 async def test_a_strict_tool_claude_rejects_is_sent_again_without_strict_on_the_async_path():
     strict_flags_sent: Final[list[tuple[object, ...]]] = []
@@ -6116,3 +6152,91 @@ async def test_a_strict_tool_claude_rejects_is_raised_without_a_second_request_w
         _ = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
 
     assert strict_flags_sent == [(True, True)]
+
+
+_WRITTEN_WITH_THINKING_AFTER_TEXT: Final = (
+    {"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-over-nothing"},
+    {"type": "text", "text": "I will check Linz first. "},
+    {"type": "thinking", "thinking": "Linz or Graz? Linz.", "signature": "sig-over-the-plan"},
+    {"type": "text", "text": "Checking Linz now."},
+    {"type": "tool_use", "id": "toolu_linz", "name": "get_inventory", "input": {"warehouse": "Linz"}},
+)
+
+
+def _anthropic_stream_events(written: tuple[dict[str, object], ...]) -> tuple[dict[str, object], ...]:
+    def block_events(index: int, block: dict[str, object]) -> tuple[dict[str, object], ...]:
+        match block:
+            case {"type": "thinking", "thinking": thinking, "signature": signature}:
+                start = {"type": "thinking", "thinking": "", "signature": ""}
+                deltas = (
+                    {"type": "thinking_delta", "thinking": thinking},
+                    {"type": "signature_delta", "signature": signature},
+                )
+            case {"type": "text", "text": text}:
+                start = {"type": "text", "text": ""}
+                deltas = ({"type": "text_delta", "text": text},)
+            case {"type": "tool_use", "input": tool_input}:
+                start = {**block, "input": {}}
+                deltas = ({"type": "input_json_delta", "partial_json": json.dumps(tool_input)},)
+            case _:
+                raise AssertionError(block)
+        return (
+            {"type": "content_block_start", "index": index, "content_block": start},
+            *({"type": "content_block_delta", "index": index, "delta": delta} for delta in deltas),
+            {"type": "content_block_stop", "index": index},
+        )
+
+    return (
+        *chain.from_iterable(block_events(index, block) for index, block in enumerate(written)),
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+            "usage": {"output_tokens": 30},
+        },
+        {"type": "message_stop"},
+    )
+
+
+def test_streamed_thinking_written_after_text_goes_back_where_claude_wrote_it():
+    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    chunks: Final = [
+        iterator.chunk_parser(event) for event in _anthropic_stream_events(_WRITTEN_WITH_THINKING_AFTER_TEXT)
+    ]
+    user_message: Final = {"role": "user", "content": "Check a warehouse"}
+
+    assistant: Final = litellm.stream_chunk_builder(chunks=chunks, messages=[user_message]).choices[0].message
+    history: Final = json.loads(
+        json.dumps(
+            [user_message, assistant.model_dump(), {"role": "tool", "tool_call_id": "toolu_linz", "content": "42"}]
+        )
+    )
+    replayed: Final = anthropic_messages_pt(messages=history, model="claude-opus-5-6", llm_provider="anthropic")
+
+    assert assistant.thinking_blocks == [
+        {"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-over-nothing"},
+        {
+            "type": "thinking",
+            "thinking": "Linz or Graz? Linz.",
+            "signature": "sig-over-the-plan",
+            "text_offset": len("I will check Linz first. "),
+        },
+    ]
+    assert replayed[1]["content"] == list(_WRITTEN_WITH_THINKING_AFTER_TEXT)
+
+
+def test_streamed_thinking_written_before_all_text_carries_no_text_offset():
+    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    written: Final = (
+        _WRITTEN_WITH_THINKING_AFTER_TEXT[0],
+        _WRITTEN_WITH_THINKING_AFTER_TEXT[2],
+        _WRITTEN_WITH_THINKING_AFTER_TEXT[3],
+    )
+    chunks: Final = [iterator.chunk_parser(event) for event in _anthropic_stream_events(written)]
+
+    streamed_blocks: Final = [
+        block for chunk in chunks for block in (chunk.choices[0].delta.get("thinking_blocks") or [])
+    ]
+    assistant: Final = litellm.stream_chunk_builder(chunks=chunks, messages=[]).choices[0].message
+
+    assert [block for block in streamed_blocks if "text_offset" in block] == []
+    assert assistant.thinking_blocks == [written[0], written[1]]

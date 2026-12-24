@@ -61,6 +61,7 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+from litellm.cost.shared.batch_rates import carries_half_of_its_real_time_rate, flat_batch_field
 from litellm.cost.shared.model_resolution import (
     base_model_declares_rates,
     base_model_for_pricing,
@@ -199,6 +200,7 @@ _CACHE_PRICING_FIELDS: Final = (
 )
 _TIME_WINDOW_PRICING_FIELDS: Final = ("off_peak_pricing", "scheduled_pricing")
 _UPLIFT_MULTIPLIER_MARKER: Final = "_uplift_multiplier"
+_DISCOUNT_MULTIPLIER_MARKER: Final = "_discount_multiplier"
 _OFF_PEAK_BASE_RATE_FIELDS: Final = (
     "input_cost_per_token",
     "input_cost_per_second",
@@ -410,14 +412,21 @@ def _inherited_off_peak_base_rates(
 def _inherited_base_rates_for_service_tier_only(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
-    """The whole backend entry copied by an entry whose only prices are service-tier rates."""
-    declared_prices: Final = tuple(
+    """The whole backend entry copied by an entry whose only prices are service-tier rates, or that sets a discount
+    multiplier and no other price, since the discount scales rates the entry does not have."""
+    declared_fields: Final = tuple(
         field
         for field, value in model_info.items()
         if value is not None
         and (field in CustomPricingLiteLLMParams.model_fields or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field))
     )
-    if not declared_prices or not all(field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES) for field in declared_prices):
+    sets_discount: Final = any(_DISCOUNT_MULTIPLIER_MARKER in field for field in declared_fields)
+    declared_prices: Final = (
+        tuple(field for field in declared_fields if not _is_price_multiplier(field))
+        if sets_discount
+        else declared_fields
+    )
+    if not declared_fields or not all(field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES) for field in declared_prices):
         return {}
     backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
     if backend_entry is None:
@@ -427,6 +436,10 @@ def _inherited_base_rates_for_service_tier_only(
         for field, value in backend_entry.items()
         if model_info.get(field) is None and value is not None
     }
+
+
+def _is_price_multiplier(field: str) -> bool:
+    return _UPLIFT_MULTIPLIER_MARKER in field or _DISCOUNT_MULTIPLIER_MARKER in field
 
 
 def _is_token_rate(field: str) -> bool:
@@ -446,8 +459,8 @@ def _inherited_unset_prices(
     """Every token rate a token-priced entry leaves unset, read from the backend model's cost map row. An explicit 0
     is a set price and stays, and a flat rate the entry sets stands in for that direction's threshold, tier, and batch
     variants. The cost calculator bills one unit per request, so a per-image, per-second, or other non-token rate is
-    never copied beside a token price and an entry that sets one inherits nothing. An uplift multiplier scales token
-    rates and is no price of its own, so it neither blocks nor starts the fallback. A set flat rate also stands in for
+    never copied beside a token price and an entry that sets one inherits nothing. An uplift or discount multiplier
+    scales token rates and is no price of its own, so it neither blocks nor starts the fallback. A set flat rate also stands in for
     its direction's image, audio, and reasoning token rates, which would otherwise bill ahead of it, and a set batch
     rate for its direction's other batch rates. Beside a set flat input rate, a cost map cache batch rate stays only
     next to the cost map real-time rate it discounts, so a cache price the entry sets or replaces gets its batch rate
@@ -458,7 +471,7 @@ def _inherited_unset_prices(
         if value is not None
         and is_server_derived_pricing_key(field)
         and field not in _TIME_WINDOW_PRICING_FIELDS
-        and _UPLIFT_MULTIPLIER_MARKER not in field
+        and not _is_price_multiplier(field)
     )
     if not custom_prices or declares_ptu(model_info) or not all(_is_token_rate(field) for field in custom_prices):
         return {}
@@ -506,6 +519,11 @@ def _inherited_unset_prices(
         and model_info.get(field) is None
         and field not in superseded
         and not (sets_flat_input and _discounts_an_own_cache_rate(field, resolved, backend_entry))
+        and not (
+            field == flat_batch_field(field)
+            and _discounts_an_own_cache_rate(field, resolved, backend_entry)
+            and carries_half_of_its_real_time_rate(backend_entry, field)
+        )
     }
 
 

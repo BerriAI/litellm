@@ -86,7 +86,11 @@ def token_cost(
         else model
     )
     is_vertex: Final = custom_llm_provider == "vertex_ai"
-    deployment_row: Final = own_provider_row(request.deployment_model_info, candidate_provider)
+    # A Router call's own price entry that sent no price (only an uplift, or nothing) still bills what the provider stated
+    deployment_row: Final = own_provider_row(
+        request.deployment_model_info or (None if request.caller_set_prices else request.model_info_override),
+        candidate_provider,
+    )
     api_base: Final = request_api_base(request.litellm_logging_obj, request.response_api_base)
     api_key: Final = request_api_key(request.litellm_logging_obj)
     request_rates: Final = partial(

@@ -624,6 +624,25 @@ async def health_services_endpoint(
 
         if service == "slack" or service == "slack_budget_alerts":
             if "slack" in general_settings.get("alerting", []):
+                slack_alerting: Final = proxy_logging_obj.slack_alerting_instance
+                tested_alert_types: Final = (
+                    tuple(
+                        alert_type
+                        for alert_type in slack_alerting.alert_to_webhook_url
+                        if alert_type in slack_alerting.alert_types
+                    )
+                    if slack_alerting.alert_to_webhook_url is not None
+                    else (AlertType.budget_alerts,)
+                )
+                without_webhook: Final = tuple(
+                    alert_type for alert_type in tested_alert_types if not slack_alerting.has_slack_webhook(alert_type)
+                )
+                if without_webhook:
+                    missing_slack_webhook_detail: Final[_ServiceTestErrorDetail] = {
+                        "error": "Missing SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL from environment, needed for "
+                        f"{', '.join(without_webhook)}. Unable to test this."
+                    }
+                    raise HTTPException(status_code=422, detail=missing_slack_webhook_detail)
                 # test_message = f"""\n🚨 `ProjectedLimitExceededError` 💸\n\n`Key Alias:` litellm-ui-test-alert \n`Expected Day of Error`: 28th March \n`Current Spend`: $100.00 \n`Projected Spend at end of month`: $1000.00 \n`Soft Limit`: $700"""
                 # check if user has opted into unique_alert_webhooks
                 if proxy_logging_obj.slack_alerting_instance.alert_to_webhook_url is not None:

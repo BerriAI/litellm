@@ -9,6 +9,6 @@ import (
 // using the Terraform plugin SDK.
 func main() {
 	plugin.Serve(&plugin.ServeOpts{
-		ProviderFunc: litellm.Provider,
+		GRPCProviderFunc: litellm.ProviderServer,
 	})
 }
