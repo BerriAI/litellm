@@ -336,7 +336,7 @@ def test_org_removal_clears_legacy_team_references(gateway: Gateway) -> None:
         assert _user_teams(member) == [outside]
 
 
-_STRICT_SELF_JOIN_TEAM: Final = "integration-strict-self-join-team"
+_STRICT_SELF_JOIN_TEAM: Final = f"integration-strict-self-join-{uuid.uuid4().hex}"
 
 
 def _strict_membership_config(directory: Path) -> Path:
@@ -456,6 +456,7 @@ def test_strict_org_admin_cannot_pull_a_user_who_belongs_to_another_org(
             key=actors.org_admin_a_key,
         )
         assert response.status_code == 403, response.text
+        assert "organization you do not administer" in response.text
         assert actors.member_of_org_b not in _org_member_ids(actors.org_a)
 
 
@@ -509,8 +510,12 @@ def test_strict_new_team_in_org_makes_a_listed_member_an_org_member(
             },
         )
         assert response.status_code == 200, response.text
-        scenario.cleanups.callback(scenario.delete_team, string_value(response.json()["team_id"]))
-        assert newcomer in _org_member_ids(organization)
+        team_id: Final = string_value(response.json()["team_id"])
+        scenario.cleanups.callback(scenario.delete_team, team_id)
+        assert newcomer in _team_membership_user_ids(team_id)
+        assert [row for row in _membership_rows(organization) if row["user_id"] == newcomer] == [
+            {"user_id": newcomer, "user_role": "internal_user"}
+        ]
 
 
 @_STRICT_GROUP
@@ -559,7 +564,10 @@ def test_strict_bulk_create_skips_the_team_when_the_org_add_fails(
         )
         assert response.status_code == 200, response.text
         result: Final = object_value(response.json()["data"][0])
-        assert "organization" in string_value(result.get("error") or "").lower(), result
+        error: Final = string_value(result.get("error") or "")
+        assert "Failed to add user to organizations" in error, result
+        assert f"Skipped teams because the organization add failed: {standalone_team}" in error, result
+        assert result["teams"] == [], result
         assert user_id not in _team_membership_user_ids(standalone_team)
 
 
@@ -597,13 +605,14 @@ def test_strict_bulk_create_key_drops_the_team_when_the_org_add_fails(
 
 
 @_STRICT_GROUP
-def test_strict_concurrent_adds_of_one_user_to_teams_of_one_org_all_succeed(
+def test_strict_concurrent_adds_of_one_new_user_to_teams_of_one_org_all_succeed(
     gateway: Gateway, strict_membership_gateway: Gateway
 ) -> None:
     with gateway.scenario() as scenario:
         organization: Final = scenario.organization()
         teams: Final = [scenario.team(organization_id=organization) for _ in range(6)]
-        newcomer: Final = scenario.user(user_role="internal_user")
+        newcomer: Final = f"integration-{uuid.uuid4().hex}"
+        scenario.cleanups.callback(scenario.delete_user, newcomer)
 
         def add(team_id: str) -> httpx.Response:
             return strict_membership_gateway.request(
@@ -703,3 +712,47 @@ def test_strict_proxy_admin_add_of_a_user_id_that_does_not_exist_creates_both_me
         assert response.status_code == 200, response.text
         assert user_id in _team_membership_user_ids(team)
         assert user_id in _org_member_ids(organization)
+
+
+@_STRICT_GROUP
+def test_strict_refused_organization_member_list_adds_nobody(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/organization/member_add",
+            {
+                "organization_id": actors.org_a,
+                "member": [
+                    {"role": "internal_user", "user_id": actors.newcomer},
+                    {"role": "internal_user", "user_id": actors.member_of_org_b},
+                ],
+            },
+            key=actors.org_admin_a_key,
+        )
+        assert response.status_code == 403, response.text
+        assert _org_member_ids(actors.org_a).isdisjoint({actors.newcomer, actors.member_of_org_b})
+
+
+@_STRICT_GROUP
+def test_strict_team_add_naming_one_new_email_twice_adds_one_user(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        team: Final = scenario.team(organization_id=organization)
+        email: Final = f"integration-{uuid.uuid4().hex}@example.com"
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/team/member_add",
+            {"team_id": team, "member": [{"role": "user", "user_email": email}, {"role": "user", "user_email": email}]},
+        )
+        users: Final = read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_email = %s', (email,))
+        for row in users:
+            scenario.cleanups.callback(scenario.delete_user, string_value(row["user_id"]))
+        assert response.status_code == 200, response.text
+        assert len(users) == 1, users
+        assert string_value(users[0]["user_id"]) in _org_member_ids(organization)
+        assert string_value(users[0]["user_id"]) in _team_membership_user_ids(team)

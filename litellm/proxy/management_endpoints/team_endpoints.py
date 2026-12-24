@@ -202,7 +202,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
 )
 from litellm.proxy.management_endpoints.organization_endpoints import (
     add_member_to_organization,
-    cross_organization_add_refusal,
+    refuse_members_of_unadministered_organizations,
 )
 from litellm.proxy.management_endpoints.ptu_consumption import single_team_id, with_ptu_consumption
 from litellm.proxy.management_endpoints.router_weights import validate_router_settings_weights
@@ -2505,26 +2505,56 @@ async def _is_organization_member(prisma_client: PrismaClient, user_id: str, org
     return membership is not None
 
 
+async def _ensure_organization_membership(
+    member: Member,
+    organization_id: str,
+    scope: frozenset[str] | None,
+    prisma_client: PrismaClient,
+    attempts_left: int = 2,
+) -> None:
+    """Add the member to the organization, treating an insert lost to a concurrent add of the same user as done.
+
+    The loser of a race on a user that did not exist yet tries once more, since the winner may have written the
+    user and not yet the membership.
+    """
+    try:
+        await add_member_to_organization(
+            member=OrgMember(user_id=member.user_id, user_email=member.user_email, role=LitellmUserRoles.INTERNAL_USER),
+            organization_id=organization_id,
+            prisma_client=prisma_client,
+            may_match_email=scope is None,
+            caller_org_admin_scope=scope,
+        )
+    except ValueError:
+        if member.user_id is None:
+            raise
+        if await _is_organization_member(prisma_client, member.user_id, organization_id):
+            return
+        if attempts_left <= 1:
+            raise
+        await _ensure_organization_membership(member, organization_id, scope, prisma_client, attempts_left - 1)
+
+
 async def _enforce_strict_org_membership_for_team_add(
     organization_id: str | None,
     members: Sequence[Member],
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient,
 ) -> None:
-    """Make every team member an org member before the team write, when strict membership is on.
+    """Create each member's missing organization membership before the team write, when strict membership is on.
 
-    A proxy admin, or an org admin of ``organization_id``, has a missing membership created as
-    internal_user; a team admin or a self-join is refused. Creating the org membership first means a
-    later failure leaves an org member with no team, never a team member outside the organization. Does
-    nothing when the flag is off or the team has no organization, so today's behavior is unchanged.
+    The organization membership goes first, so a later failure leaves an organization member with no team and
+    never a team member outside the organization.
     """
     if organization_id is None or not strict_org_membership_enabled():
         return
 
     addable: Final = tuple(
-        member
-        for member in members
-        if (member.user_id or member.user_email) and member.user_id != SpecialProxyStrings.default_user_id.value
+        {
+            (member.user_id, member.user_email): member
+            for member in members
+            if (member.user_id or member.user_email) and member.user_id != SpecialProxyStrings.default_user_id.value
+        }.values()
     )
     if not addable:
         return
@@ -2533,51 +2563,40 @@ async def _enforce_strict_org_membership_for_team_add(
     may_create: Final = scope is None or organization_id in scope
 
     member_user_ids: Final = frozenset(member.user_id for member in addable if member.user_id is not None)
-    memberships: Final = await find_many_in(
-        OrganizationMembershipRepository(prisma_client, use_writer=True).table,
-        "user_id",
-        sorted(member_user_ids),
+    already_members: Final = frozenset(
+        row.user_id
+        for row in await find_many_in(
+            OrganizationMembershipRepository(prisma_client, use_writer=True).table,
+            "user_id",
+            sorted(member_user_ids),
+            where={"organization_id": organization_id},
+        )
     )
-    already_members: Final = frozenset(row.user_id for row in memberships if row.organization_id == organization_id)
     missing: Final = tuple(
         member for member in addable if member.user_id is None or member.user_id not in already_members
     )
-
-    for member in missing:
-        if not may_create:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": (
-                        f"Cannot add user_id {member.user_id or member.user_email} to a team in organization "
-                        f"{organization_id}. User is not a member of the organization."
-                    )
-                },
-            )
-        other_org_ids = frozenset(
-            row.organization_id for row in memberships if row.user_id == member.user_id and member.user_id is not None
+    if not missing:
+        return
+    if not may_create:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": (
+                    f"Cannot add user_id {missing[0].user_id or missing[0].user_email} to a team in organization "
+                    f"{organization_id}. User is not a member of the organization."
+                )
+            },
         )
-        if scope is not None and other_org_ids and not (other_org_ids & scope):
-            raise cross_organization_add_refusal(str(member.user_id), organization_id)
+    if scope is not None:
+        await refuse_members_of_unadministered_organizations(
+            user_ids=tuple(member.user_id for member in missing if member.user_id is not None),
+            organization_id=organization_id,
+            caller_org_admin_scope=scope,
+            prisma_client=prisma_client,
+        )
 
     for member in missing:
-        try:
-            await add_member_to_organization(
-                member=OrgMember(
-                    user_id=member.user_id,
-                    user_email=member.user_email,
-                    role=LitellmUserRoles.INTERNAL_USER,
-                ),
-                organization_id=organization_id,
-                prisma_client=prisma_client,
-                may_match_email=scope is None,
-                caller_org_admin_scope=scope,
-            )
-        except ValueError:
-            if member.user_id is None or not await _is_organization_member(
-                prisma_client=prisma_client, user_id=member.user_id, organization_id=organization_id
-            ):
-                raise
+        await _ensure_organization_membership(member, organization_id, scope, prisma_client)
 
 
 async def fetch_and_validate_organization(

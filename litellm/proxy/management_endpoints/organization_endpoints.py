@@ -1507,6 +1507,14 @@ async def organization_member_add(
             else None
         )
 
+        if cross_org_scope is not None:
+            await refuse_members_of_unadministered_organizations(
+                user_ids=tuple(member.user_id for member in members if member.user_id is not None),
+                organization_id=data.organization_id,
+                caller_org_admin_scope=cross_org_scope,
+                prisma_client=prisma_client,
+            )
+
         for member in members:
             (
                 updated_user,
@@ -1850,6 +1858,26 @@ def cross_organization_add_refusal(user_id: str, organization_id: str) -> HTTPEx
             )
         },
     )
+
+
+async def refuse_members_of_unadministered_organizations(
+    user_ids: Sequence[str],
+    organization_id: str,
+    caller_org_admin_scope: frozenset[str],
+    prisma_client: PrismaClient,
+) -> None:
+    """Refuse before any write when a listed user is in an organization the caller does not administer."""
+    memberships: Final = await find_many_in(
+        _table(OrganizationMembershipRepository(prisma_client, use_writer=True)), "user_id", user_ids
+    )
+    for user_id in user_ids:
+        other_org_ids = frozenset(
+            row.organization_id
+            for row in memberships
+            if row.user_id == user_id and row.organization_id != organization_id
+        )
+        if other_org_ids and not (other_org_ids & caller_org_admin_scope):
+            raise cross_organization_add_refusal(user_id, organization_id)
 
 
 async def _other_organization_ids(prisma_client: PrismaClient, user_id: str, organization_id: str) -> frozenset[str]:

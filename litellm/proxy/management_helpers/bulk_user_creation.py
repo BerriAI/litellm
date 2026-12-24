@@ -761,11 +761,7 @@ def _assignment_org_id(assignment: NewUserRequestTeam, teams: Mapping[str, LiteL
 def _organizations_for_user(
     user: _PreparedUser, teams: Mapping[str, LiteLLM_TeamTable], strict: bool
 ) -> tuple[str, ...]:
-    """Organizations to add the user to: the ones they asked for, plus every org-team's org under strict membership.
-
-    Keeping org membership in step with team assignment is what strict membership guarantees; a user cannot land
-    in a team's org-scoped team without the matching organization membership.
-    """
+    """The organizations the row asked for, plus the organization of each of its teams under strict membership."""
     explicit: Final = tuple(user.row.organizations or ())
     if not strict:
         return explicit
