@@ -132,7 +132,7 @@ _PATH_SETTINGS: Final = frozenset(
         "HF_HOME",
     )
 )
-_PATH_LIST_SETTINGS: Final = frozenset(("SSL_CERT_DIR", "AWS_DATA_PATH"))
+_PATH_LIST_SETTINGS: Final = frozenset(("SSL_CERT_DIR", "AWS_DATA_PATH", "PYTHONPATH"))
 _PATH_OR_VALUE_SETTINGS: Final = frozenset(
     (
         "SSL_VERIFY",
@@ -242,19 +242,23 @@ def launch_proxy(config_path: Path, port: int, log_path: Path) -> "subprocess.Po
     ``sys.path`` and the proxy also puts the folder two levels above it there, so both stay inside the log's folder.
     An empty ``.env`` there ends the proxy's upward ``.env`` search. When the search from the caller's folder would
     have reached ``~/.env``, lite hands its settings to the proxy without applying them to itself, and relative paths
-    in the caller's settings still point into the caller's folder."""
-    working_dir: Final = log_path.parent / "proxy" / "workdir"
+    in the caller's settings, a relative ``config_path`` and a relative ``log_path`` still point into the caller's
+    folder."""
+    start_folder: Final = _start_folder()
+    proxy_config_path: Final = config_path if start_folder is None else start_folder / config_path
+    proxy_log_path: Final = log_path if start_folder is None else start_folder / log_path
+    working_dir: Final = proxy_log_path.parent / "proxy" / "workdir"
     working_dir.mkdir(parents=True, exist_ok=True)
     (working_dir / ".env").write_text("")
-    environment: Final = _proxy_environment(_start_folder())
-    with open(log_path, "w") as log_file:
+    environment: Final = _proxy_environment(start_folder)
+    with open(proxy_log_path, "w") as log_file:
         return subprocess.Popen(
             [
                 sys.executable,
                 "-m",
                 "litellm.proxy.proxy_cli",
                 "--config",
-                str(config_path),
+                str(proxy_config_path),
                 "--port",
                 str(port),
                 "--host",

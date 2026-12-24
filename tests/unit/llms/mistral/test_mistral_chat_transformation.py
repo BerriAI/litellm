@@ -320,6 +320,42 @@ class TestMistralReasoningSupport:
             assert "reasoning_effort" in supported_params, f"Failed for model: {model}"
 
 
+@pytest.mark.parametrize(
+    ("model", "api_base"),
+    [
+        ("mistral/mistral-medium-latest", "https://api.mistral.ai/v1"),
+        ("codestral/codestral-latest", "https://codestral.mistral.ai/v1"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("token_params", "sent_max_tokens"),
+    [
+        ({"max_completion_tokens": 100}, 100),
+        ({"max_tokens": 50}, 50),
+        ({"max_tokens": 50, "max_completion_tokens": 100}, 100),
+    ],
+)
+def test_token_limit_is_sent_as_max_tokens_and_max_completion_tokens_wins(
+    respx_mock: respx.MockRouter, model: str, api_base: str, token_params: dict[str, int], sent_max_tokens: int
+) -> None:
+    import litellm
+
+    route: Final = respx_mock.post(f"{api_base}/chat/completions").mock(return_value=_chat_completion_reply())
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="mistral-key",
+        max_retries=0,
+        **token_params,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["max_tokens"] == sent_max_tokens
+    # https://docs.mistral.ai/api/endpoint/chat lists only max_tokens, and sending both got a 422 on 2026-12-22
+    assert "max_completion_tokens" not in sent
+
+
 def test_mistral_streaming_chunk_preserves_thinking_blocks():
     """Ensure streaming chunks keep magistral reasoning content."""
     iterator = MistralChatResponseIterator(streaming_response=iter([]), sync_stream=True, json_mode=False)

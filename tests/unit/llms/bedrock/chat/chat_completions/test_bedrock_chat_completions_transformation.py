@@ -2410,3 +2410,53 @@ def test_native_chat_completions_keeps_default_service_tier(
     )
 
     assert result["service_tier"] == "default"
+
+
+def _bedrock_openai_chat_models(priced_ultrafast: bool) -> list[str]:
+    return sorted(
+        key
+        for key, entry in litellm.model_cost.items()
+        if ".openai.gpt-" in key
+        and entry.get("litellm_provider") == "bedrock_converse"
+        and ("input_cost_per_token_ultrafast" in entry) is priced_ultrafast
+    )
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_native_chat_completions_sends_ultrafast_for_models_priced_for_it(
+    local_cost_map: object, monkeypatch: pytest.MonkeyPatch, drop_params: bool
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonBedrockRuntimeChatCompletionsConfig()
+    models: Final = _bedrock_openai_chat_models(priced_ultrafast=True)
+
+    sent: Final = {
+        model: config.map_openai_params(
+            non_default_params={"service_tier": "ultrafast"}, optional_params={}, model=model, drop_params=drop_params
+        ).get("service_tier")
+        for model in models
+    }
+
+    assert models
+    assert sent == dict.fromkeys(models, "ultrafast")
+
+
+def test_native_chat_completions_refuses_ultrafast_for_models_not_priced_for_it(
+    local_cost_map: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonBedrockRuntimeChatCompletionsConfig()
+    models: Final = _bedrock_openai_chat_models(priced_ultrafast=False)
+
+    assert models
+    for model in models:
+        dropped = config.map_openai_params(
+            non_default_params={"service_tier": "ultrafast"}, optional_params={}, model=model, drop_params=True
+        )
+        assert "service_tier" not in dropped
+        with pytest.raises(litellm.UnsupportedParamsError) as error:
+            config.map_openai_params(
+                non_default_params={"service_tier": "ultrafast"}, optional_params={}, model=model, drop_params=False
+            )
+        assert error.value.status_code == 400
+        assert "ultrafast" not in error.value.message.split("one of")[1]
