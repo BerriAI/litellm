@@ -77,12 +77,17 @@ def _starlette_request(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path, path_params", [
-    ("/claude-code/plugins/skill/archive/digest.zip", {"plugin_name": "skill"}),
-    ("/vector_stores/vs-safe/files", {}),
-])
+@pytest.mark.parametrize(
+    "path, path_params",
+    [
+        ("/claude-code/plugins/skill/archive/digest.zip", {"plugin_name": "skill"}),
+        ("/vector_stores/vs-safe/files", {}),
+    ],
+)
 async def test_request_vector_store_values_cannot_forge_debug_log_lines(
-    path: str, path_params: Mapping[str, str], caplog: pytest.LogCaptureFixture,
+    path: str,
+    path_params: Mapping[str, str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     untrusted: Final = "private-value\r\nFORGED LOG LINE"
     request: Final = _starlette_request(b"{}", "application/json", path)
@@ -157,7 +162,9 @@ async def test_json_body_nested_past_the_limit_is_rejected_by_the_fallback_parse
 @pytest.mark.asyncio
 @pytest.mark.parametrize("content_type", ["application/x-protobuf", "application/protobuf"])
 @pytest.mark.parametrize("depth", [http_parsing_utils.MAX_JSON_NESTING + 1, 2500, 50_000])
-async def test_json_body_nested_past_the_limit_under_a_protobuf_label_is_rejected(depth: int, content_type: str) -> None:
+async def test_json_body_nested_past_the_limit_under_a_protobuf_label_is_rejected(
+    depth: int, content_type: str
+) -> None:
     """Routes that decode the raw body themselves would otherwise get the deep body the binary path reads as empty."""
     with pytest.raises(ProxyException) as exc_info:
         await read_request_body(_starlette_request(_json_body_nested(depth), content_type))
@@ -271,7 +278,7 @@ def test_decoding_shallow_json_does_not_cost_python_calls_per_member() -> None:
         pytest.param("NaN", id="non-finite-number"),
         pytest.param(json.dumps("[{" * 2000), id="string-of-opening-brackets"),
         pytest.param(json.dumps('"]}' * 2000), id="string-of-quotes-and-closing-brackets"),
-        pytest.param(json.dumps("\\") + "," + json.dumps("\\\"[") + ',"\\u005b"', id="strings-of-backslashes"),
+        pytest.param(json.dumps("\\") + "," + json.dumps('\\"[') + ',"\\u005b"', id="strings-of-backslashes"),
         pytest.param(",".join(["[[]]", "{}"] * 2000), id="many-shallow-siblings"),
     ],
 )
@@ -290,7 +297,7 @@ def _stdlib_parser_out_of_stack(_text: str) -> object:
     raise RecursionError("maximum recursion depth exceeded while decoding a JSON array from a unicode string")
 
 
-def test_json_within_the_limit_that_the_stdlib_parser_cannot_recurse_through_is_not_reported_as_too_deep(
+def test_json_within_the_limit_that_the_stdlib_parser_cannot_recurse_through_is_not_reported_as_past_the_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Before Python 3.12 ``json.loads`` runs out of stack at about 994 levels, under the 1024-level limit."""
@@ -298,9 +305,7 @@ def test_json_within_the_limit_that_the_stdlib_parser_cannot_recurse_through_is_
     monkeypatch.setattr(json, "loads", _stdlib_parser_out_of_stack)
 
     assert http_parsing_utils.decode_json_within_nesting_limit("[" * limit + "]" * limit) == (
-        http_parsing_utils.UndecodableJson(
-            "maximum recursion depth exceeded while decoding a JSON array from a unicode string"
-        )
+        http_parsing_utils.JsonNestedTooDeep(reason="nested too deep for this Python version to decode")
     )
     assert http_parsing_utils.decode_json_within_nesting_limit("[" * (limit + 1) + "]" * (limit + 1)) == (
         http_parsing_utils.JsonNestedTooDeep()
@@ -382,7 +387,9 @@ async def test_read_request_body_marks_body_received_once_with_its_size(monkeypa
         events.append((name, dict(attributes)))
 
     monkeypatch.setattr(http_parsing_utils, "phase_event", record)
-    body: Final = meteorjson.dumps({"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "x" * 4096}]})
+    body: Final = meteorjson.dumps(
+        {"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "x" * 4096}]}
+    )
     request: Final = _starlette_request(body, "application/json")
 
     assert await read_request_body(request) == meteorjson.loads(body)
@@ -670,9 +677,7 @@ async def test_form_data_fallbacks_that_are_not_a_json_array_stay_as_sent(raw: s
         ("cooldown_time", "1.5", 1.5),
     ],
 )
-async def test_form_data_numeric_routing_fields_are_decoded_to_numbers(
-    field: str, raw: str, expected: float
-) -> None:
+async def test_form_data_numeric_routing_fields_are_decoded_to_numbers(field: str, raw: str, expected: float) -> None:
     result: Final = await read_request_body(_multipart_request({"model": "primary", "prompt": "1", field: raw}))
     assert result == {"model": "primary", "prompt": "1", field: expected}, result
     assert type(result[field]) is type(expected), result
@@ -1069,7 +1074,7 @@ _LONG_DIGIT_BODIES: Final = (
     ),
     pytest.param(
         b'{"spaced": 12345678901234567890123, "list":[18446744073709551616 ,\n18446744073709551617,\t'
-        b'-9223372036854775809,\r\n -12345678901234567890 ]}',
+        b"-9223372036854775809,\r\n -12345678901234567890 ]}",
         id="integers-beyond-64-bits-after-each-separator",
     ),
     pytest.param(
@@ -2127,9 +2132,7 @@ async def test_form_data_metadata_with_lone_surrogate_escape_is_rejected_like_a_
 @pytest.mark.parametrize("depth", [http_parsing_utils.MAX_JSON_NESTING + 1, 2500, 50_000])
 async def test_form_data_metadata_nested_past_the_limit_is_rejected(depth: int) -> None:
     mock_request = MagicMock()
-    mock_request.form = AsyncMock(
-        return_value=FormData({"model": "whisper-1", "metadata": "[" * depth + "]" * depth})
-    )
+    mock_request.form = AsyncMock(return_value=FormData({"model": "whisper-1", "metadata": "[" * depth + "]" * depth}))
     mock_request.headers = {"content-type": "multipart/form-data"}
     mock_request.scope = {}
     mock_request.state._cached_headers = None
@@ -2697,9 +2700,7 @@ _BOUNDARY_PADDING: Final = " " * (_CHUNK - 1)
             {},
             id="brace-then-single-quote",
         ),
-        pytest.param(
-            b"{ \n\t\x08" + _BINARY_TAIL, {}, id="brace-whitespace-then-control-byte"
-        ),
+        pytest.param(b"{ \n\t\x08" + _BINARY_TAIL, {}, id="brace-whitespace-then-control-byte"),
         pytest.param(b"{" + _BINARY_TAIL, {}, id="brace-then-binary"),
         pytest.param(_over_the_default_limit('{"a": NaN, '), _REFUSED, id="nan-utf-8"),
         pytest.param(
@@ -2778,16 +2779,12 @@ _BOUNDARY_PADDING: Final = " " * (_CHUNK - 1)
             id="brace-last-byte-of-a-chunk",
         ),
         pytest.param(
-            _over_the_default_limit(
-                f'{_BOUNDARY_PADDING[:-5]}{{{" " * _CHUNK}"a": 1, '
-            ),
+            _over_the_default_limit(f'{_BOUNDARY_PADDING[:-5]}{{{" " * _CHUNK}"a": 1, '),
             _REFUSED,
             id="whitespace-run-after-brace-spans-a-chunk",
         ),
         pytest.param(
-            _over_the_default_limit(
-                f'{" " * (_CHUNK // 2 - 1)}{{"a": 1, ', "utf-16-le"
-            ),
+            _over_the_default_limit(f'{" " * (_CHUNK // 2 - 1)}{{"a": 1, ', "utf-16-le"),
             _REFUSED,
             id="utf-16-brace-last-code-unit-of-a-chunk",
         ),
@@ -2802,9 +2799,7 @@ async def test_sign_in_over_the_default_repair_limit_refuses_only_what_json_load
     body: bytes, expected: Mapping[str, object] | str
 ) -> None:
     assert len(body) > 1024 * 1024
-    assert _stable(
-        await _signed_in(_request_with(body, "application/x-protobuf"))
-    ) == _stable(expected)
+    assert _stable(await _signed_in(_request_with(body, "application/x-protobuf"))) == _stable(expected)
 
 
 @pytest.mark.asyncio
@@ -2828,9 +2823,7 @@ async def test_large_binary_body_starting_like_a_json_object_is_not_refused(
 @pytest.mark.parametrize(
     "body, expected",
     [
-        pytest.param(
-            b"\x0a\x7b" + b"\xff\xfe\x80" * 40, {}, id="binary-prefix-at-the-limit"
-        ),
+        pytest.param(b"\x0a\x7b" + b"\xff\xfe\x80" * 40, {}, id="binary-prefix-at-the-limit"),
         pytest.param(
             b'{"a": NaN, "pad": "' + b"x" * 80 + b'"}',
             {"a": float("nan"), "pad": "x" * 80},
@@ -2846,9 +2839,7 @@ async def test_body_at_the_repair_limit_takes_the_json_read(
         "MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB",
         len(body) / (1024 * 1024),
     )
-    assert _stable(
-        await _signed_in(_request_with(body, "application/x-protobuf"))
-    ) == _stable(expected)
+    assert _stable(await _signed_in(_request_with(body, "application/x-protobuf"))) == _stable(expected)
 
     monkeypatch.setattr(
         http_parsing_utils,

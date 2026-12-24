@@ -433,6 +433,9 @@ class JsonNestedTooDeep:
     reason: str = f"nested deeper than {MAX_JSON_NESTING} levels"
 
 
+NESTED_TOO_DEEP_FOR_THIS_PYTHON: Final = "nested too deep for this Python version to decode"
+
+
 def _is_json_container(value: object) -> bool:
     return isinstance(value, (dict, list))
 
@@ -474,9 +477,9 @@ def decode_json_within_nesting_limit(text: str | bytes) -> DecodedJson | Undecod
     walks it recursively, the native bridge included, whose stack overflow kills the worker."""
     try:
         decoded: Final = _DECODED_JSON.validate_python(json.loads(text))
-    except RecursionError as e:
+    except RecursionError:
         if isinstance(text, str) and not _text_nests_deeper_than_limit(text):
-            return UndecodableJson(str(e))
+            return JsonNestedTooDeep(reason=NESTED_TOO_DEEP_FOR_THIS_PYTHON)
         return JsonNestedTooDeep()
     except (TypeError, ValueError) as e:
         return UndecodableJson(str(e))
