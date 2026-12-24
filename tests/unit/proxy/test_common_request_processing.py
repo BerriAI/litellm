@@ -10643,8 +10643,9 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
                 },
             ),
             ProxyUserAPIKeyAuth(api_key="sk-caller", aliases={"gpt-b": "gpt-team-b"}),
+            ProxyUserAPIKeyAuth(api_key="sk-caller", team_model_aliases={"gpt-b": "gpt-team-b"}),
         ],
-        ids=["saved-on-the-key", "key-alias-moves-the-fallback"],
+        ids=["saved-on-the-key", "key-alias-moves-the-fallback", "team-alias-moves-the-fallback"],
     )
     @pytest.mark.asyncio
     async def test_a_stored_credential_fallback_the_key_saved_or_redirects_stays_refused(

@@ -443,6 +443,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     refresh_proxy_server_request_body_snapshot,
     reject_url_valued_destination,
     sanitize_for_log,
+    team_alias_target,
 )
 from litellm.proxy.policy_engine.response_retrieval import attach_post_call_pipelines_to_retrieval
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
@@ -1634,7 +1635,9 @@ def _local_rate_limit_fallback_target(
         is_request_body_safe(
             request_body=(
                 {param: value for param, value in overrides.items() if param != STORED_CREDENTIAL_PARAM}
-                if admin_configured and served_model == model
+                if admin_configured
+                and served_model == model
+                and team_alias_target(model, user_api_key_dict, llm_router) is None
                 else overrides
             ),
             general_settings=general_settings,
