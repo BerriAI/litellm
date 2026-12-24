@@ -46,7 +46,7 @@ def latest_alias_versioned_models(
     versioned name. A name the router's ``model_group_alias`` maps stays itself, so the operator's alias decides.
     """
     registry: Final = llm_router.registry()
-    if model in registry.aliases():
+    if registry.resolve(model, kind="alias") is not None:
         return ()
     if not registry.deployments(model, source="named"):
         return expand_model_latest_alias(model)[1:]

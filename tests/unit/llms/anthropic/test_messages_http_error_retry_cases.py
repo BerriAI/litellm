@@ -42,6 +42,7 @@ class _RetryCase(TypedDict):
     status: ReadOnly[int]
     error_text: ReadOnly[str]
     thinking: ReadOnly[Mapping[str, object]]
+    final_retry: NotRequired[ReadOnly[bool]]
     retried: ReadOnly[bool]
     stripped: ReadOnly[bool]
 
@@ -49,6 +50,7 @@ class _RetryCase(TypedDict):
 class _RetryTable(TypedDict):
     request: ReadOnly[Mapping[str, object]]
     stripped_request: ReadOnly[Mapping[str, object]]
+    fully_stripped_request: ReadOnly[Mapping[str, object]]
     cases: ReadOnly[tuple[_RetryCase, ...]]
 
 
@@ -216,11 +218,16 @@ def test_the_http_error_retry_matches_the_shared_cases(config: BaseAnthropicMess
         e=_rejection(case), litellm_params={}, request_body=body
     )
     transformed: Final = config.transform_anthropic_messages_request_on_http_error(
-        e=_rejection(case), request_data=copy.deepcopy(body)
+        e=_rejection(case), request_data=copy.deepcopy(body), final_retry=case.get("final_retry", False)
     )
 
     assert retried is case["retried"]
-    assert transformed == (RETRY["stripped_request"] if case["stripped"] else body)
+    if not case["stripped"]:
+        assert transformed == body
+    elif is_anthropic_missing_leading_thinking_error(case["error_text"]):
+        assert transformed == RETRY["fully_stripped_request"]
+    else:
+        assert transformed == {**RETRY["stripped_request"], "thinking": case["thinking"]}
 
 
 @pytest.mark.parametrize(
@@ -300,6 +307,7 @@ def test_the_strict_tools_retry_matches_the_shared_cases(
     }
     expected: Final = {
         **copy.deepcopy(RETRY["stripped_request"] if case["stripped"] else body),
+        **({"thinking": case["thinking"]} if case["stripped"] else {}),
         "tools": list(STRICT_RETRY["tools_without_strict"] if case["strict_dropped"] else STRICT_RETRY["tools"]),
     }
 
@@ -336,4 +344,95 @@ def test_the_tool_use_id_retry_matches_the_shared_cases(
     assert retried is case["retried"]
     assert transformed == (
         {**body, "messages": list(TOOL_USE_ID_RETRY["renamed_messages"])} if case["retried"] else body
+    )
+
+
+def _signature_rejection(message_index: int) -> httpx.HTTPStatusError:
+    request: Final = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    return httpx.HTTPStatusError(
+        "rejected",
+        request=request,
+        response=httpx.Response(
+            400, text=f"messages.{message_index}.content.0: Invalid `signature` in `thinking` block", request=request
+        ),
+    )
+
+
+def _thinking_then_tool_turn(first: bool, second: bool) -> list[dict[str, object]]:
+    def opened(signature: str, kept: bool) -> list[dict[str, object]]:
+        return [{"type": "thinking", "thinking": "plan", "signature": signature}] if kept else []
+
+    return [
+        {"role": "user", "content": "Say hi."},
+        {"role": "assistant", "content": [*opened("first", first), {"type": "text", "text": "Hi!"}]},
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": [
+                *opened("second", second),
+                {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}},
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C"}]},
+    ]
+
+
+_THINKING_ENABLED: Final = {"type": "enabled", "budget_tokens": 2048}
+
+
+@pytest.mark.parametrize(
+    ("final_retry", "earlier_errors", "rejected_message", "kept_second", "thinking_after"),
+    [
+        pytest.param(
+            True, (_signature_rejection(1),), 1, False, None, id="the-final-retry-after-a-strip-turns-thinking-off"
+        ),
+        pytest.param(False, (_signature_rejection(1),), 1, False, _THINKING_ENABLED, id="an-earlier-retry-keeps-it"),
+        pytest.param(True, (), 1, True, _THINKING_ENABLED, id="the-first-strip-stays-targeted-on-the-final-retry"),
+        pytest.param(True, (), 3, False, _THINKING_ENABLED, id="the-free-first-strip-of-the-opener-keeps-thinking"),
+    ],
+)
+def test_only_a_second_thinking_retry_clears_every_block_and_only_the_final_one_turns_thinking_off(
+    final_retry: bool,
+    earlier_errors: tuple[httpx.HTTPStatusError, ...],
+    rejected_message: int,
+    kept_second: bool,
+    thinking_after: Mapping[str, object] | None,
+) -> None:
+    body: Final = {"thinking": _THINKING_ENABLED, "messages": _thinking_then_tool_turn(True, True)}
+
+    transformed: Final = AnthropicMessagesConfig().transform_anthropic_messages_request_on_http_error(
+        e=_signature_rejection(rejected_message),
+        request_data=copy.deepcopy(body),
+        final_retry=final_retry,
+        earlier_errors=earlier_errors,
+        caller_messages=_thinking_then_tool_turn(True, True),
+    )
+
+    assert (transformed["messages"], transformed.get("thinking")) == (
+        _thinking_then_tool_turn(False, kept_second),
+        thinking_after,
+    )
+
+
+@pytest.mark.parametrize(
+    ("earlier_errors", "retried"),
+    [
+        pytest.param((_signature_rejection(1),), True, id="after-an-earlier-strip-every-block-goes"),
+        pytest.param((), False, id="the-first-rejection-stands"),
+    ],
+)
+def test_a_rejection_naming_a_block_without_thinking_is_retried_only_after_an_earlier_strip(
+    earlier_errors: tuple[httpx.HTTPStatusError, ...], retried: bool
+) -> None:
+    body: Final = {"thinking": _THINKING_ENABLED, "messages": _thinking_then_tool_turn(False, True)}
+
+    assert (
+        AnthropicMessagesConfig().should_retry_anthropic_messages_on_http_error(
+            e=_signature_rejection(2),
+            litellm_params={},
+            request_body=body,
+            caller_messages=_thinking_then_tool_turn(True, True),
+            earlier_errors=earlier_errors,
+        )
+        is retried
     )

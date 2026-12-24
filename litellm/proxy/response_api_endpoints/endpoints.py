@@ -45,6 +45,7 @@ from litellm.constants import (
     SESSION_ID_OMITTED_METADATA_KEY,
     TERMINAL_RESPONSE_STATUSES,
 )
+from litellm.cost.shared.response_usage import requested_background_options
 from litellm.exceptions import EndpointNotSupportedByModelError, RateLimitError
 from litellm.integrations.custom_guardrail import (
     ModifyResponseException,
@@ -86,6 +87,7 @@ from litellm.proxy.common_request_processing import (
     cost_headers,
     create_response,
     proxy_exception_from_route_error,
+    refuse_response_vector_stores_the_key_may_not_use,
     refuse_s3_media_the_key_may_not_read,
     resolve_counted_tool_fields,
     resolve_litellm_call_id,
@@ -116,6 +118,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     client_pricing_fields_stripped_for,
     is_chat_completions_body,
     request_routing_metadata,
+    should_auto_drop_params_for_agentic_cli,
 )
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
     request_tags_from_request_data,
@@ -602,14 +605,15 @@ async def responses_api(
                             response.id,
                         )
                         raise Exception("No model_id found in response hidden params")
+                    request_data: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(processor.data)
                     await managed_files_obj.store_unified_object_id(
                         unified_object_id=response.id,
-                        file_object=response,
+                        file_object=_with_requested_background_options(response, request_data),
                         litellm_parent_otel_span=None,
                         model_object_id=decrypted_response_id(response.id),
                         file_purpose="response",
                         user_api_key_dict=user_api_key_dict,
-                        request_tags=_background_response_spend_tags(processor.data),
+                        request_tags=_background_response_spend_tags(request_data),
                         persist_attribution=True,
                     )
 
@@ -847,6 +851,7 @@ async def cursor_chat_completions(
             general_settings=general_settings,
             proxy_config=proxy_config,
             select_data_generator=cursor_data_generator,
+            read_stream_on_after_disconnect=False,
             model=None,
             user_model=user_model,
             user_temperature=user_temperature,
@@ -1247,6 +1252,19 @@ def _without_managed_background_marker(request_data: Mapping[str, object]) -> Ma
     }
 
 
+def _with_requested_background_options(
+    response: ResponsesAPIResponse, data: Mapping[str, object]
+) -> ResponsesAPIResponse:
+    """The response as it is stored for billing. The provider does not report the completion window back, and it
+    picks the rate the finished response is billed at. Only the window is kept, so nothing else the client put in
+    `background_options` can stop the row from being stored."""
+    background_options: Final = requested_background_options(data)
+    completion_window: Final = background_options.get("completion_window") if background_options else None
+    if not isinstance(completion_window, str):
+        return response
+    return response.model_copy(update={"background_options": {"completion_window": completion_window}})
+
+
 def _streamed_background_data_generator(
     select_data_generator: Callable[..., AsyncIterator[str | bytes]],
     proxy_logging_obj: "ProxyLogging",
@@ -1261,11 +1279,16 @@ def _streamed_background_data_generator(
     managed_files_hook: Final = _managed_files_hook(proxy_logging_obj)
     if managed_files_hook is None:
         return chunks
-    track_untracked: Final = partial(
-        managed_files_hook.track_untracked_background_response,
-        user_api_key_dict=user_api_key_dict,
-        request_tags=_background_response_spend_tags(request_data),
-    )
+    request_tags: Final = _background_response_spend_tags(request_data)
+
+    async def track_untracked(response_id: str, completed: ResponsesAPIResponse) -> bool:
+        return await managed_files_hook.track_untracked_background_response(
+            response_id,
+            _with_requested_background_options(completed, request_data),
+            user_api_key_dict=user_api_key_dict,
+            request_tags=request_tags,
+        )
+
     return _bill_streamed_background_response(
         response, chunks, partial(_bill_finished_stream, track_untracked=track_untracked)
     )
@@ -1955,8 +1978,18 @@ async def _responses_input_tokens(
             model_name,
         )
 
+    from litellm.proxy.proxy_server import proxy_config
+
+    auto_drop_params: Final = should_auto_drop_params_for_agentic_cli(
+        request.headers.get("user-agent", ""), "drop_params" in data, proxy_config
+    )
     counted_fields: Final = {
-        name: data[name] for name in ("model", "drop_params", "additional_drop_params", *TOOL_FIELDS) if name in data
+        **{
+            name: data[name]
+            for name in ("model", "drop_params", "additional_drop_params", *TOOL_FIELDS)
+            if name in data
+        },
+        **({"drop_params": True} if auto_drop_params else {}),
     }
     token_fields: Final = resolve_counted_tool_fields(counted_fields, llm_router, user_api_key_dict.team_id)
     if isinstance(token_fields, ProxyException):
@@ -1985,6 +2018,14 @@ async def _responses_input_tokens(
                 param=str(e.errors(include_url=False)[0]["loc"][0]),
                 code=None,
                 body_call_id=body_call_id,
+            ),
+            litellm_call_id,
+            model_name,
+        )
+    except litellm.BadRequestError as e:
+        return rejected_token_count(
+            _responses_invalid_request_response(
+                message=str(e.message), param=e.param, code=None, body_call_id=body_call_id
             ),
             litellm_call_id,
             model_name,
@@ -2176,6 +2217,16 @@ def _resolve_responses_ws_session_limit_seconds() -> float:
         return default
 
 
+_RESPONSES_WS_FIRST_FRAME_TYPES: Final = frozenset(
+    {
+        "response.create",
+        "content_part_buffer.create",
+        "content_part_buffer.append",
+        "content_part_buffer.delete",
+    }
+)
+
+
 async def _read_ws_model_from_first_frame(
     websocket: WebSocket,
     query_model: str | None = None,
@@ -2203,10 +2254,13 @@ async def _read_ws_model_from_first_frame(
         await websocket.close(code=1008, reason="Invalid JSON in first message")
         return None
 
-    if first_event is None or first_event.get("type") != "response.create":
+    first_type: Final = first_event.get("type") if first_event is not None else None
+    if not isinstance(first_type, str) or first_type not in _RESPONSES_WS_FIRST_FRAME_TYPES:
         await websocket.send_text(
             responses_ws_error_frame(
-                400, "invalid_request_error", "First message must be a response.create JSON object."
+                400,
+                "invalid_request_error",
+                "First message must be a response.create or content_part_buffer JSON object.",
             )
         )
         await websocket.close(code=1008, reason="Invalid first message")
@@ -2237,6 +2291,20 @@ def _extract_model_from_first_ws_event(first_event: object) -> str | None:
         return None
     nested: Final = first_event.get("response")
     return (nested.get("model") if isinstance(nested, dict) else None) or first_event.get("model")
+
+
+def _is_response_create(first_message: str) -> bool:
+    first_event: Final = as_str_mapping(_DECODED_JSON.validate_python(json.loads(first_message)))
+    return first_event is not None and first_event.get("type") == "response.create"
+
+
+async def _release_admission_budget_hold(user_api_key_dict: UserAPIKeyAuth) -> None:
+    """A socket that opens with a buffer event starts no turn, so nothing would settle the budget its admission
+    reserved until it closes. Every turn it runs later charges its cost directly, like the turns after the first."""
+    from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
+
+    await release_or_invalidate_budget_reservation(user_api_key_dict.budget_reservation)
+    user_api_key_dict.budget_reservation = None  # rebind-ok: the released hold must not reach the turn's metadata
 
 
 def _none_unless(*kinds: type[object]) -> BeforeValidator:
@@ -2399,6 +2467,16 @@ async def _refuse_s3_media_this_proxy_bars(data: Mapping[str, object], user_api_
     )
 
 
+async def _refuse_vector_stores_the_key_may_not_use(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    await refuse_response_vector_stores_the_key_may_not_use(
+        data, user_api_key_dict, proxy_logging_obj.get_proxy_hook("managed_files")
+    )
+
+
 def _responses_ws_frame_guard(
     admitted: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
@@ -2408,6 +2486,9 @@ def _responses_ws_frame_guard(
     team_object: Callable[[UserAPIKeyAuth], Awaitable[LiteLLM_TeamTable | None]] = _key_team_object,
     refuse_s3_media: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
         _refuse_s3_media_this_proxy_bars
+    ),
+    refuse_vector_stores: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
+        _refuse_vector_stores_the_key_may_not_use
     ),
 ) -> ResponsesWsFrameGuard:
     """Socket admission skips guardrails (the first frame's ``input`` is not part of the admitted request), so every
@@ -2483,6 +2564,7 @@ def _responses_ws_frame_guard(
         try:
             _reject_guarded_field_beside_nested_response(frame_obj, nested)
             await refuse_s3_media({**frame_obj, **body, "model": model}, user_api_key_dict)
+            await refuse_vector_stores({**frame_obj, **body, "model": model}, user_api_key_dict)
             await _check_frame_may_modify_guardrails(selection_sources, user_api_key_dict, team_object)
             frame_data: Final = {
                 **turn_data,
@@ -2902,6 +2984,8 @@ async def _responses_websocket_session(
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
             )
+        if not _is_response_create(first_message):
+            await _release_admission_budget_hold(user_api_key_dict)
         (
             data,
             litellm_logging_obj,

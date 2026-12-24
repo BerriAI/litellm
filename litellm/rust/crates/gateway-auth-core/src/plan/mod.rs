@@ -155,7 +155,7 @@ mod tests {
                 "/spend/calculate".to_owned(),
                 "/metrics".to_owned(),
                 "/metrics/".to_owned(),
-                "/v1/models*".to_owned(),
+                "/v1/model*".to_owned(),
             ]))),
             ..GeneralSettings::default()
         };
@@ -301,6 +301,11 @@ mod tests {
         "/models/gemini-text:generateContent",
         Ok(Plan::Key)
     )]
+    #[case::model_prefix_wildcard_skips_generate(
+        "/model*",
+        "/models/gemini-text:generateContent",
+        Ok(Plan::Key)
+    )]
     #[case::exact_action_stays_public(
         "/models/gemini-text:generateContent",
         "/models/gemini-text:generateContent",
@@ -308,6 +313,11 @@ mod tests {
     )]
     #[case::broader_wildcard_stays_public(
         "/*",
+        "/models/gemini-text:generateContent",
+        Ok(Plan::Public)
+    )]
+    #[case::bare_wildcard_stays_public(
+        "*",
         "/models/gemini-text:generateContent",
         Ok(Plan::Public)
     )]
