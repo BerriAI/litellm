@@ -1565,6 +1565,17 @@ async def _find_users_by_email(user_email: str, prisma_client: PrismaClient) -> 
     return [user for user in users if user.user_email == email] or users
 
 
+async def existing_user_id_for_email(user_email: str, prisma_client: PrismaClient) -> str | None:
+    """The id of the one user an organization add would match by this email, or None when it would create one"""
+    users: Final = await _find_users_by_email(user_email, prisma_client)
+    if len(users) > 1:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "Multiple users with this email found in db. Please use 'user_id' instead."},
+        )
+    return users[0].user_id if users else None
+
+
 async def find_member_if_email(user_email: str, organization_id: str, prisma_client: PrismaClient) -> LiteLLM_UserTable:
     """
     Find the one member of the organization with this email

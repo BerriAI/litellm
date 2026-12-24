@@ -202,6 +202,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
 )
 from litellm.proxy.management_endpoints.organization_endpoints import (
     add_member_to_organization,
+    existing_user_id_for_email,
     refuse_members_of_unadministered_organizations,
 )
 from litellm.proxy.management_endpoints.ptu_consumption import single_team_id, with_ptu_consumption
@@ -2179,8 +2180,10 @@ async def new_team(
         )
 
         if data.organization_id is not None and strict_org_membership_enabled():
+            _refuse_members_naming_nobody(data.members_with_roles)
             for member in data.members_with_roles:
                 await _validate_and_populate_member_user_info(member=member, prisma_client=prisma_client)
+            await _resolve_members_named_by_email(data.members_with_roles, prisma_client)
             await _enforce_strict_org_membership_for_team_add(
                 organization_id=data.organization_id,
                 members=tuple(data.members_with_roles),
@@ -2539,6 +2542,41 @@ async def _ensure_organization_membership(
         await _ensure_organization_membership(member, organization_id, scope, prisma_client, attempts_left - 1)
 
 
+def _names_nobody(member: Member) -> bool:
+    identity: Final = member.user_email if member.user_id is None else member.user_id
+    return not (identity or "").strip()
+
+
+def _refuse_members_naming_nobody(members: Sequence[Member]) -> None:
+    """Refuse a member with a blank user id, or with no user id and a blank email, before any lookup or write.
+
+    Neither names a user, and the team write would still add one.
+    """
+    if any(_names_nobody(member) for member in members):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": (
+                    "A member's user_id cannot be blank, and a member with no user_id needs a user_email "
+                    "that is not blank."
+                )
+            },
+        )
+
+
+async def _resolve_members_named_by_email(members: Sequence[Member], prisma_client: PrismaClient) -> None:
+    """Trim each member's email and give a member still named only by email the user id the organization step matches.
+
+    The earlier lookup matches the email as sent, so it misses a padded email of an existing user that the
+    organization step would match, and that user would skip the checks made by user id.
+    """
+    for member in members:
+        if member.user_email is not None:
+            member.user_email = member.user_email.strip()
+        if member.user_id is None and member.user_email:
+            member.user_id = await existing_user_id_for_email(member.user_email, prisma_client)
+
+
 async def _enforce_strict_org_membership_for_team_add(
     organization_id: str | None,
     members: Sequence[Member],
@@ -2553,15 +2591,11 @@ async def _enforce_strict_org_membership_for_team_add(
     if organization_id is None or not strict_org_membership_enabled():
         return
 
-    for member in members:
-        if member.user_email is not None:
-            member.user_email = member.user_email.strip()
-
     addable: Final = tuple(
         {
             (member.user_id, member.user_email): member
             for member in members
-            if (member.user_id or member.user_email) and member.user_id != SpecialProxyStrings.default_user_id.value
+            if member.user_id != SpecialProxyStrings.default_user_id.value
         }.values()
     )
     if not addable:
@@ -4303,6 +4337,9 @@ async def team_member_add(
     )
 
     requested_members: Final = tuple(data.member) if isinstance(data.member, list) else (data.member,)
+    strict_org_membership: Final = complete_team_data.organization_id is not None and strict_org_membership_enabled()
+    if strict_org_membership:
+        _refuse_members_naming_nobody(requested_members)
     caller_supplied_user_ids = frozenset(member.user_id for member in requested_members if member.user_id is not None)
     existing_user_ids: Final = await _resolve_existing_member_user_ids(
         members=requested_members,
@@ -4327,6 +4364,9 @@ async def team_member_add(
                 member=m,
                 prisma_client=prisma_client,
             )
+
+    if strict_org_membership:
+        await _resolve_members_named_by_email(requested_members, prisma_client)
 
     pre_existing_user_ids: Final = _pre_existing_user_ids(
         members=requested_members,

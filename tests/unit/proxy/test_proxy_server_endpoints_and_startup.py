@@ -9259,6 +9259,19 @@ async def test_update_general_settings_disable_auto_add_proxy_admin_to_teams(db_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("db_value", "expected"), [(True, True), (False, False), ("true", True), ("false", False)])
+async def test_update_general_settings_applies_strict_organization_membership_from_the_database(
+    db_value: bool | str, expected: bool
+) -> None:
+    with patch("litellm.proxy.proxy_server.general_settings", {}):
+        await proxy_server_module.ProxyConfig()._update_general_settings(
+            db_general_settings={"strict_organization_membership": db_value}
+        )
+
+        assert proxy_server_module.general_settings["strict_organization_membership"] is expected
+
+
+@pytest.mark.asyncio
 async def test_update_general_settings_store_model_in_db_string_normalization():
     """
     Verify _update_general_settings normalizes string values for store_model_in_db.

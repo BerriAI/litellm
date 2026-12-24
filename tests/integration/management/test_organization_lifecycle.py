@@ -877,3 +877,133 @@ def test_strict_add_of_a_new_email_with_spaces_around_it_adds_one_user_to_both(
         assert string_value(users[0]["user_id"]) in _org_member_ids(organization)
         assert string_value(users[0]["user_id"]) in _team_membership_user_ids(team)
 
+
+@_STRICT_GROUP
+@pytest.mark.parametrize(
+    "member",
+    [
+        pytest.param({"user_email": ""}, id="empty_email"),
+        pytest.param({"user_email": "   "}, id="spaces_only_email"),
+        pytest.param({"user_id": "", "user_email": "nobody@example.com"}, id="empty_user_id"),
+    ],
+)
+def test_strict_team_admin_add_of_a_member_naming_nobody_to_an_org_team_is_refused_and_adds_nobody(
+    gateway: Gateway, strict_membership_gateway: Gateway, member: dict[str, JsonValue]
+) -> None:
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        members_before: Final = _team_membership_user_ids(actors.team_in_org_a)
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/team/member_add",
+            {"team_id": actors.team_in_org_a, "member": {"role": "user", **member}},
+            key=actors.team_admin_key,
+        )
+        added: Final = _team_membership_user_ids(actors.team_in_org_a) - members_before
+        for user_id in added:
+            scenario.cleanups.callback(scenario.delete_user, user_id)
+        assert response.status_code == 400, response.text
+        assert "user_email that is not blank" in response.text
+        assert added == set()
+
+
+@_STRICT_GROUP
+def test_strict_new_org_team_listing_a_blank_email_is_refused_and_creates_no_team(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        alias: Final = f"integration-{uuid.uuid4().hex}"
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/team/new",
+            {
+                "team_alias": alias,
+                "organization_id": organization,
+                "members_with_roles": [{"role": "user", "user_email": "   "}],
+            },
+        )
+        teams: Final = read_rows('SELECT team_id FROM "LiteLLM_TeamTable" WHERE team_alias = %s', (alias,))
+        for row in teams:
+            scenario.cleanups.callback(scenario.delete_team, string_value(row["team_id"]))
+            for user_id in _team_membership_user_ids(string_value(row["team_id"])) - {"default_user_id"}:
+                scenario.cleanups.callback(scenario.delete_user, user_id)
+        assert response.status_code == 400, response.text
+        assert "user_email that is not blank" in response.text
+        assert teams == []
+
+
+@_STRICT_GROUP
+@pytest.mark.parametrize("caller", ["proxy_admin", "org_admin"])
+def test_strict_add_of_an_org_member_by_their_email_with_spaces_around_it_puts_them_on_the_team(
+    gateway: Gateway, strict_membership_gateway: Gateway, caller: str
+) -> None:
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        email: Final = f"integration-{uuid.uuid4().hex}@example.com"
+        org_member: Final = scenario.user(user_role="internal_user", user_email=email)
+        gateway.post(
+            "/organization/member_add",
+            {"organization_id": actors.org_a, "member": {"role": "internal_user", "user_id": org_member}},
+        )
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/team/member_add",
+            {"team_id": actors.team_in_org_a, "member": {"role": "user", "user_email": f" {email} "}},
+            key=actors.org_admin_a_key if caller == "org_admin" else None,
+        )
+        users: Final = read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE trim(user_email) = %s', (email,))
+        for row in users:
+            if row["user_id"] != org_member:
+                scenario.cleanups.callback(scenario.delete_user, string_value(row["user_id"]))
+        assert response.status_code == 200, response.text
+        assert users == [{"user_id": org_member}]
+        assert org_member in _team_membership_user_ids(actors.team_in_org_a)
+
+
+@_STRICT_GROUP
+def test_strict_refused_member_list_naming_another_orgs_member_by_a_spaced_email_adds_nobody(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        email: Final = f"integration-{uuid.uuid4().hex}@example.com"
+        member_of_org_b: Final = scenario.user(user_role="internal_user", user_email=email)
+        gateway.post(
+            "/organization/member_add",
+            {"organization_id": actors.org_b, "member": {"role": "internal_user", "user_id": member_of_org_b}},
+        )
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/team/member_add",
+            {
+                "team_id": actors.team_in_org_a,
+                "member": [
+                    {"role": "user", "user_id": actors.newcomer},
+                    {"role": "user", "user_email": f" {email} "},
+                ],
+            },
+            key=actors.org_admin_a_key,
+        )
+        assert response.status_code == 403, response.text
+        assert "organization you do not administer" in response.text
+        assert _org_member_ids(actors.org_a).isdisjoint({actors.newcomer, member_of_org_b})
+        assert _team_membership_user_ids(actors.team_in_org_a).isdisjoint({actors.newcomer, member_of_org_b})
+
+
+@_STRICT_GROUP
+def test_strict_proxy_admin_can_add_another_orgs_member_to_an_organization(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/organization/member_add",
+            {
+                "organization_id": actors.org_a,
+                "member": {"role": "internal_user", "user_id": actors.member_of_org_b},
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert actors.member_of_org_b in _org_member_ids(actors.org_a)
