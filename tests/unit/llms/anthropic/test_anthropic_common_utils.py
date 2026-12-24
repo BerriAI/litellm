@@ -5597,36 +5597,50 @@ async def test_send_dropping_mismatched_thinking_sends_the_drop_only_where_the_m
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize(
-    ("model", "fields", "sent_thinking"),
+    ("model", "custom_llm_provider", "fields", "sent_thinking"),
     [
         (
             "claude-fable-5-2",
+            "anthropic",
             {"reasoning_effort": "high"},
             {"type": "adaptive", "display": "summarized", "block_binding": _DROP_BLOCK},
         ),
         (
             "claude-sonnet-4-6",
+            "anthropic",
             {"reasoning_effort": "low"},
             {"type": "adaptive", "display": "summarized", "block_binding": _DROP_BLOCK},
         ),
-        ("claude-fable-5-2", {"thinking": {"type": "disabled"}}, {"type": "adaptive", "block_binding": _DROP_BLOCK}),
-        ("claude-sonnet-5-5", {"thinking": {"type": "disabled"}}, {"type": "disabled"}),
+        (
+            "claude-fable-5-2",
+            "anthropic",
+            {"thinking": {"type": "disabled"}},
+            {"type": "adaptive", "block_binding": _DROP_BLOCK},
+        ),
+        ("claude-sonnet-5-5", "anthropic", {"thinking": {"type": "disabled"}}, {"type": "disabled"}),
+        ("anthropic/claude-sonnet-5", "deepinfra", {"reasoning_effort": "high"}, None),
+        ("anthropic/claude-fable-5", "deepinfra", {}, None),
+        ("anthropic/claude-sonnet-5", "deepinfra", {"thinking": {"type": "adaptive"}}, {"type": "adaptive"}),
     ],
     ids=[
         "effort_on_model_thinking_by_default",
         "effort_on_model_thinking_when_asked",
         "disabled_on_model_that_cannot_turn_thinking_off",
         "disabled_on_model_that_thinks_between_tools",
+        "effort_through_a_chat_adapter",
+        "omitted_through_a_chat_adapter",
+        "adaptive_through_a_chat_adapter",
     ],
 )
 async def test_send_dropping_mismatched_thinking_drops_on_the_thinking_the_call_sends(
     model: str,
+    custom_llm_provider: str,
     fields: dict[str, object],
     sent_thinking: dict[str, object] | None,
 ) -> None:
     request_body: Final = {
         "model": model,
-        "custom_llm_provider": "anthropic",
+        "custom_llm_provider": custom_llm_provider,
         "messages": list(_STALE_THINKING_TURN),
         **fields,
     }

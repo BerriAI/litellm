@@ -3130,12 +3130,22 @@ def _thinking_the_call_sends(
     return _ADAPTIVE_THINKING if AnthropicModelInfo.thinks_by_default(model, custom_llm_provider) else None
 
 
+def _sent_on_native_messages(model: str, custom_llm_provider: str) -> bool:
+    from litellm.llms.anthropic.messages.native.utils import provider_messages_config
+
+    config: Final = provider_messages_config(model, custom_llm_provider or inferred_provider(model), None)
+    return config is not None and config.is_native_messages_route()
+
+
 def anthropic_request_dropping_mismatched_thinking(
     request: Mapping[str, object], model: str, custom_llm_provider: str
 ) -> Mapping[str, object]:
     """The provider drops only the thinking blocks bound to another prefix, keeping a binding the caller set. Only
-    adaptive thinking models check the prefix."""
-    if not AnthropicModelInfo.is_adaptive_thinking_model(model, custom_llm_provider):
+    adaptive thinking models check the prefix, and only a native Messages route sends the setting as written, since a
+    chat adapter rejects or rewrites ``thinking``."""
+    if not AnthropicModelInfo.is_adaptive_thinking_model(model, custom_llm_provider) or not _sent_on_native_messages(
+        model, custom_llm_provider
+    ):
         return request
     thinking: Final = _thinking_the_call_sends(request, model, custom_llm_provider)
     if thinking is None or thinking.get("type") not in ("adaptive", "enabled") or "block_binding" in thinking:
