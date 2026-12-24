@@ -245,8 +245,6 @@ _CONTAINER_CLIENT_STATUSES_KEPT: Final = frozenset((400, 413, 422, 429))
 
 def _container_status(original_status_code: int | None) -> int:
     match original_status_code:
-        case httpx.codes.FAILED_DEPENDENCY:
-            return 500
         case int() if original_status_code in _CONTAINER_CLIENT_STATUSES_KEPT:
             return original_status_code
         case int() if httpx.codes.is_client_error(original_status_code):

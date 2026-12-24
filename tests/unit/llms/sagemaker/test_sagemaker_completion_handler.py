@@ -875,7 +875,7 @@ async def test_completion_sagemaker_error_statuses_keep_their_retry_and_failover
 @pytest.mark.usefixtures("httpx_transport")
 @pytest.mark.usefixtures("fake_provider_credentials")
 @pytest.mark.parametrize("provider", ["sagemaker", "sagemaker_chat"])
-@pytest.mark.parametrize("container_status", [401, 404, 409])
+@pytest.mark.parametrize("container_status", [401, 404, 409, 424])
 async def test_a_containers_own_client_error_keeps_its_only_deployment_in_rotation(
     respx_mock: respx.MockRouter, provider: str, container_status: int
 ) -> None:
@@ -916,47 +916,6 @@ _CHAT_REPLY: Final = {
     "model": "my-endpoint",
     "choices": [{"index": 0, "message": {"role": "assistant", "content": "SageMaker reply"}, "finish_reason": "stop"}],
 }
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("httpx_transport")
-@pytest.mark.usefixtures("fake_provider_credentials")
-@pytest.mark.parametrize(
-    ("provider", "reply"),
-    [("sagemaker", {"generated_text": "SageMaker reply"}), ("sagemaker_chat", _CHAT_REPLY)],
-)
-async def test_a_request_whose_batch_failed_during_generation_is_retried(
-    respx_mock: respx.MockRouter, provider: str, reply: Mapping[str, object]
-) -> None:
-    route: Final = respx_mock.post(url__startswith=_ENDPOINT_URL).mock(
-        side_effect=[
-            _sagemaker_error_response(
-                424,
-                "ModelError",
-                {
-                    "Message": "Received client error (424) from primary",
-                    "OriginalStatusCode": 424,
-                    "OriginalMessage": '{"error":"Request failed during generation: Server error: ","error_type":"generation"}',
-                },
-            ),
-            httpx.Response(200, json=reply),
-        ]
-    )
-    router: Final = litellm.Router(
-        model_list=[
-            {
-                "model_name": "sm",
-                "litellm_params": {"model": f"{provider}/my-endpoint", "aws_region_name": "us-east-1"},
-            }
-        ],
-        num_retries=1,
-        retry_after=0,
-    )
-
-    response: Final = await router.acompletion(model="sm", messages=[{"role": "user", "content": "hi"}])
-
-    assert response.choices[0].message.content == "SageMaker reply"
-    assert route.call_count == 2
 
 
 @pytest.mark.asyncio
