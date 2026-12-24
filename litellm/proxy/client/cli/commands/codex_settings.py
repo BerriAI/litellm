@@ -240,13 +240,15 @@ def with_codex_tables(document: TOMLDocument, section: str, tables: Mapping[str,
     return updated
 
 
-def write_codex_settings(
-    settings_path: Path, document: TOMLDocument, *, commit: Callable[[str, str], None] = commit_staged_json
+def stage_codex_settings(settings_path: Path, document: TOMLDocument) -> str:
+    return _stage_settings(settings_path.resolve(), document)
+
+
+def land_codex_settings(
+    settings_path: Path, staged: str, commit: Callable[[str, str], None] = commit_staged_json
 ) -> None:
-    target: Final = settings_path.resolve()
-    staged: Final = _stage_settings(target, document)
     try:
-        commit(staged, str(target))
+        commit(staged, str(settings_path.resolve()))
     except OSError as error:
         discard_staged_json(staged)
         raise CodexSettingsError(f"Could not write Codex settings at {settings_path}") from error

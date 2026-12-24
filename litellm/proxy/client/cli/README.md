@@ -625,6 +625,8 @@ Run the command again whenever servers are added on the gateway. A rerun adds en
 
 A tool that is not installed (no executable on your `PATH` and no config directory) is skipped and named in the output. Codex is looked up by full path in the scripts folder of the Python running `lite` and then in each folder your `PATH` lists, with empty entries skipped, and `codex --version` runs the file found there. So a `codex` that a repository keeps in its own folder is never run unless your `PATH` lists that folder, for example as `.`. Codex is also skipped unless `codex --version` reports a stable release that honors the entry: [0.148.0 or newer](https://github.com/openai/codex/releases/tag/rust-v0.148.0) for a login, since older versions ignore `http_headers_helper`, and 0.129.0 or newer for a virtual key, the same floor `lite configure codex` applies before saving a gateway key
 
+Both tools' new settings are staged beside the real files before either file is replaced, so when one tool's settings cannot be staged, on a read-only or full directory for example, the run stops with neither tool changed. When two servers are listed under one name, one entry is written for it and the output says the other server gets none, since the gateway routes that name to a single server
+
 #### Routed model and savings in the status line
 
 `lite configure claude`, `lite login --config-claude`, `lite up` and `lite autoroute start` also install a status line (`~/.litellm/statusline.py`, registered as `statusLine` in `~/.claude/settings.json` unless you already run one) that shows which model the auto-router actually served the last turn and, once the proxy has recorded the session, what the session cost against the router's savings baseline:

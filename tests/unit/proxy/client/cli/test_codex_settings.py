@@ -23,11 +23,12 @@ from litellm.proxy.client.cli.commands.codex_settings import (
     _with,
     codex_configure_state_path,
     configure_codex_settings,
+    land_codex_settings,
     preflight_codex_settings,
     read_codex_section,
+    stage_codex_settings,
     unconfigure_codex_settings,
     with_codex_tables,
-    write_codex_settings,
 )
 
 GATEWAY: Final = "https://gateway.example.com/team"
@@ -388,7 +389,7 @@ def test_a_section_write_that_cannot_land_leaves_the_settings_as_they_were_and_n
     updated: Final = with_codex_tables(document, "mcp_servers", {"docs": {"url": "https://x.example/mcp"}})
 
     with pytest.raises(CodexSettingsError, match="Could not write Codex settings"):
-        write_codex_settings(settings, updated, commit=refuse)
+        land_codex_settings(settings, stage_codex_settings(settings, updated), commit=refuse)
 
     assert settings.read_text() == 'model = "kept"\n'
     assert list(settings.parent.iterdir()) == [settings]

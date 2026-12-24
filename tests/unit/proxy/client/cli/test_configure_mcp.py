@@ -653,6 +653,65 @@ def test_a_codex_file_this_cannot_merge_into_is_refused_before_claude_code_is_wr
     assert not tools.claude.exists()
 
 
+def test_codex_settings_that_cannot_be_staged_stop_the_run_before_claude_code_is_written(tools: _Tools) -> None:
+    tools.codex.parent.write_text("a file where the Codex directory would go")
+
+    with pytest.raises(CodexSettingsError, match="no settings were changed"):
+        configure_mcp_servers(
+            _context(api_key=VIRTUAL_KEY),
+            FakeSecretVault(),
+            get=_serving("github"),
+            codex_version=_codex_with_helpers,
+            codex_login=_login_readable,
+        )
+
+    assert list(tools.claude.parent.iterdir()) == []
+
+
+def test_a_claude_code_write_that_cannot_land_changes_neither_tool_and_leaves_no_staged_copy(tools: _Tools) -> None:
+    def refuse(staged: str, target: str) -> None:
+        raise OSError("read-only file system")
+
+    with pytest.raises(ClaudeSettingsError, match="Could not write"):
+        configure_mcp_servers(
+            _context(api_key=VIRTUAL_KEY),
+            FakeSecretVault(),
+            get=_serving("github"),
+            codex_version=_codex_with_helpers,
+            codex_login=_login_readable,
+            commit=refuse,
+        )
+
+    assert list(tools.claude.parent.iterdir()) == []
+    assert list(tools.codex.parent.iterdir()) == []
+
+
+def test_a_codex_write_that_cannot_land_reports_claude_code_as_written_and_leaves_no_staged_copy(
+    tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def land_only_claude_code(staged: str, target: str) -> None:
+        if Path(target).name == tools.codex.name:
+            raise OSError("read-only file system")
+        os.replace(staged, target)
+
+    with pytest.raises(CodexSettingsError) as refused:
+        configure_mcp_servers(
+            _context(api_key=VIRTUAL_KEY),
+            FakeSecretVault(),
+            get=_serving("github"),
+            codex_version=_codex_with_helpers,
+            codex_login=_login_readable,
+            commit=land_only_claude_code,
+        )
+
+    assert "Could not write Codex settings" in str(refused.value) and "no settings were changed" not in str(
+        refused.value
+    )
+    assert tools.claude_servers() == {"github": _static("github")}
+    assert f"Claude Code ({tools.claude}):\n  added: github" in capsys.readouterr().out
+    assert list(tools.codex.parent.iterdir()) == []
+
+
 def test_a_server_is_named_by_its_alias_then_its_name_then_its_id_and_one_with_a_slash_is_skipped(
     tools: _Tools, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -681,6 +740,29 @@ def test_a_server_is_named_by_its_alias_then_its_name_then_its_id_and_one_with_a
     assert {name: entry["url"] for name, entry in tools.claude_servers().items()} == expected
     assert {name: entry["url"] for name, entry in tools.codex_servers().items()} == expected
     assert "Skipped team/wiki, org/team/wiki, since the gateway rejects non-admin keys" in capsys.readouterr().out
+
+
+def test_a_name_listed_for_two_servers_is_written_once_and_the_user_is_told_the_other_gets_no_entry(
+    tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows: Final = [
+        {"server_id": "docs", "server_name": None, "alias": None},
+        {"server_id": "id-2", "server_name": "internal name", "alias": "docs"},
+        {"server_id": "id-3", "server_name": None, "alias": "jira"},
+        {"server_id": "sse", "server_name": None, "alias": None},
+        {"server_id": "id-5", "server_name": None, "alias": "sse"},
+    ]
+
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_Gateway(_Answer(200, rows)),
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+
+    assert tools.claude_servers() == {"docs": _static("docs"), "jira": _static("jira")}
+    assert "More than one MCP server is listed as docs. " in capsys.readouterr().out
 
 
 def test_a_gateway_that_lists_only_names_with_a_slash_writes_nothing_and_reports_no_credential(
@@ -1009,10 +1091,13 @@ def test_codex_that_is_not_installed_is_skipped_without_creating_its_config(
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="the planted codex is a sh script")
-@pytest.mark.parametrize(("config_dirs", "skip_note"), [
-    ((".claude",), "Codex is not installed."),
-    ((".claude", ".codex"), "Codex 0.129.0 or newer (stable) must be installed"),
-])
+@pytest.mark.parametrize(
+    ("config_dirs", "skip_note"),
+    [
+        ((".claude",), "Codex is not installed."),
+        ((".claude", ".codex"), "Codex 0.129.0 or newer (stable) must be installed"),
+    ],
+)
 def test_a_codex_planted_in_the_current_directory_is_neither_detected_nor_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

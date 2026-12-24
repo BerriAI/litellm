@@ -5,7 +5,9 @@ import re
 import shlex
 import shutil
 import sys
-from collections.abc import Callable, Mapping
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial, reduce
 from pathlib import Path
@@ -21,6 +23,7 @@ from tomlkit.items import InlineTable
 
 from litellm.litellm_core_utils.cli_keyring import SecretVault, keyring_disabled
 from litellm.litellm_core_utils.cli_token_utils import cli_token_file_holds_secret
+from litellm.litellm_core_utils.private_json import commit_staged_json, discard_staged_json
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
 from .auth import MCP_API_KEY_HEADER, MCP_HEADERS_FLAG, get_stored_api_key, load_token
@@ -32,18 +35,20 @@ from .claude_settings import (
     StaticToken,
     claude_settings_path,
     installed_executable,
+    land_claude_settings,
     lite_api_key_helper,
     load_json_or_empty,
-    write_claude_settings,
+    stage_claude_settings,
 )
 from .codex_settings import (
     CodexSettingsError,
     codex_is_at_least,
     installed_codex_version,
+    land_codex_settings,
     read_codex_section,
     require_safe_codex,
+    stage_codex_settings,
     with_codex_tables,
-    write_codex_settings,
 )
 from .config import get_config_value
 from .configure_profiles import settings_path_for
@@ -112,7 +117,8 @@ class _Plan:
     label: str
     path: Path
     sync: McpSync
-    write: Callable[[], None]
+    stage: Callable[[], str]
+    land: Callable[[str, Callable[[str, str], None]], None]
 
 
 def claude_mcp_path(environ: Mapping[str, str]) -> Path:
@@ -338,7 +344,9 @@ def _plan_claude(path: Path, urls: Mapping[str, str], credential: ClaudeCredenti
         )
     entries: Final = {name: _claude_entry(urls[name], credential, servers.get(name)) for name in sync.written}
     merged: Final = {**settings, _CLAUDE_SERVERS_KEY: {**servers, **entries}}
-    return _Plan("Claude Code", path, sync, partial(write_claude_settings, path, merged))
+    return _Plan(
+        "Claude Code", path, sync, partial(stage_claude_settings, path, merged), partial(land_claude_settings, path)
+    )
 
 
 def _plan_codex(path: Path, urls: Mapping[str, str], credential: ClaudeCredential, names: _CodexNames) -> _Plan:
@@ -353,7 +361,7 @@ def _plan_codex(path: Path, urls: Mapping[str, str], credential: ClaudeCredentia
     )
     tables: Final = {name: _codex_entry(urls[name], credential, servers.get(name)) for name in sync.written}
     updated: Final = with_codex_tables(document, _CODEX_SERVERS_KEY, tables)
-    return _Plan("Codex", path, sync, partial(write_codex_settings, path, updated))
+    return _Plan("Codex", path, sync, partial(stage_codex_settings, path, updated), partial(land_codex_settings, path))
 
 
 def codex_login_refusal(
@@ -464,6 +472,24 @@ def _report(plan: _Plan) -> None:
         click.echo(f"  not added, since another entry already points at its URL: {present}")
 
 
+def _staged(plan: _Plan, staged_copies: ExitStack, commit: Callable[[str, str], None]) -> Callable[[], None]:
+    if not plan.sync.written:
+        return lambda: None
+    staged: Final = plan.stage()
+    _ = staged_copies.callback(discard_staged_json, staged)
+    return partial(plan.land, staged, commit)
+
+
+def _write(plans: Sequence[_Plan], commit: Callable[[str, str], None]) -> None:
+    """Every tool's settings are staged before any land, so a tool whose settings cannot be staged stops the run
+    with nothing changed. A staged copy can hold the key, so none outlives the run."""
+    with ExitStack() as staged_copies:
+        landings: Final = tuple(_staged(plan, staged_copies, commit) for plan in plans)
+        for plan, land in zip(plans, landings, strict=True):
+            land()
+            _report(plan)
+
+
 def configure_mcp_servers(
     ctx: click.Context,
     vault: SecretVault,
@@ -472,6 +498,7 @@ def configure_mcp_servers(
     helper: Callable[[str], ApiKeyHelper | None] = lite_api_key_helper,
     codex_version: Callable[[], str | None] = installed_codex_version,
     codex_login: Callable[[], str | None] = codex_login_refusal,
+    commit: Callable[[str, str], None] = commit_staged_json,
 ) -> None:
     settings: Final = ConnectionSettings.model_validate(ctx.find_object(object))
     explicit: Final = None if settings.api_key_from_token_file else settings.api_key
@@ -500,11 +527,14 @@ def configure_mcp_servers(
         for name in listed
         if name not in unroutable and name not in misrouted
     }
+    shared: Final = tuple(name for name, count in Counter(listed).items() if count > 1 and name in urls)
+    if shared:
+        click.echo(
+            f"More than one MCP server is listed as {', '.join(shared)}. The gateway routes each of those names to "
+            "one server, so the others get no entry."
+        )
     plans: Final = _plans(urls, credential, codex_version, codex_login) if urls else ()
-    for plan in plans:
-        if plan.sync.written:
-            plan.write()
-        _report(plan)
+    _write(plans, commit)
     if not plans:
         return
     match credential:

@@ -353,6 +353,10 @@ def _stage(path: Path, document: Mapping[str, object]) -> str:
         raise ClaudeSettingsError(f"Could not write {path}: {e}") from e
 
 
+def stage_claude_settings(settings_path: Path, settings: Mapping[str, JsonValue]) -> str:
+    return _stage(_write_target(settings_path), settings)
+
+
 def _land(
     path: Path,
     staged: str | None,
@@ -372,6 +376,12 @@ def _land(
             if other is not None:
                 discard_staged_json(other)
         raise ClaudeSettingsError(f"Could not {'remove' if staged is None else 'write'} {path}: {e}") from e
+
+
+def land_claude_settings(
+    settings_path: Path, staged: str, commit: Callable[[str, str], None] = commit_staged_json
+) -> None:
+    _land(_write_target(settings_path), staged, commit=commit)
 
 
 def installed_executable(
