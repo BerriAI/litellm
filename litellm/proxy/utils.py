@@ -80,7 +80,11 @@ from litellm.constants import (
     VLLM_CHOICE_FIELDS,
 )
 from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
-from litellm.cost.shared.model_resolution import base_model_for_pricing, base_model_pricing_provider
+from litellm.cost.shared.model_resolution import (
+    base_model_for_pricing,
+    base_model_own_pricing_provider,
+    base_model_pricing_provider,
+)
 from litellm.cost.shared.ptu import is_covered_by_ptu
 from litellm.cost.shared.response_usage import served_service_tier
 from litellm.decisions.call import log_caller_request
@@ -2011,6 +2015,8 @@ def _candidate_pricing_provider(
 ) -> str | None:
     if pricing_model != base_model or looks_up_model_info_at_runtime(pricing_model, None):
         return custom_llm_provider
+    if looks_up_model_info_at_runtime(None, custom_llm_provider):
+        return base_model_own_pricing_provider(pricing_model) or custom_llm_provider
     return base_model_pricing_provider(pricing_model, custom_llm_provider) or custom_llm_provider
 
 

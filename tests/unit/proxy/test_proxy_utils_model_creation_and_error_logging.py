@@ -3739,6 +3739,7 @@ def _azure_ai_alias_failure_input_cost(
     prompt_tokens: int,
     logged_model: str,
     deployment_model: str = "azure_ai/custom-deployment-alias",
+    custom_llm_provider: str = "azure_ai",
 ) -> float:
     from litellm.proxy.utils import _estimated_input_cost
 
@@ -3759,7 +3760,7 @@ def _azure_ai_alias_failure_input_cost(
     return _estimated_input_cost(
         model_call_details={
             "model": logged_model,
-            "custom_llm_provider": "azure_ai",
+            "custom_llm_provider": custom_llm_provider,
             "call_type": call_type,
             "litellm_params": {"metadata": {"model_group": "azure-ai-alias"}},
         },
@@ -3829,6 +3830,43 @@ def test_a_failed_chat_keeps_the_deployment_providers_rate_for_a_base_model_both
 
     assert cost == pytest.approx(finished_cost)
     assert cost == pytest.approx(1_000 * 0.25)
+
+
+@pytest.mark.parametrize(
+    "deployment_provider, server_env, server_base",
+    [
+        ("ollama", "OLLAMA_API_BASE", "http://ollama.invalid"),
+        ("ollama_chat", "OLLAMA_API_BASE", "http://ollama.invalid"),
+        ("lemonade", "LEMONADE_API_BASE", "http://lemonade.invalid/api/v1"),
+    ],
+)
+def test_a_failure_on_a_deployment_whose_provider_serves_model_info_bills_the_base_model_without_asking_that_server(
+    monkeypatch: pytest.MonkeyPatch, deployment_provider: str, server_env: str, server_base: str
+) -> None:
+    import respx
+
+    monkeypatch.setenv(server_env, server_base)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "failure-pricing-probe-sol",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 2e-06, "output_cost_per_token": 8e-06},
+    )
+    base_model: Final = "openai/failure-pricing-probe-sol"
+
+    with respx.mock(assert_all_called=False) as server:
+        model_info_lookup: Final = server.route(url__startswith=server_base).respond(404, json={"error": "not found"})
+        cost: Final = _azure_ai_alias_failure_input_cost(
+            monkeypatch,
+            "acompletion",
+            base_model,
+            36,
+            "azure-ai-alias",
+            deployment_model=f"{deployment_provider}/failure-pricing-probe",
+            custom_llm_provider=deployment_provider,
+        )
+
+    assert not model_info_lookup.called
+    assert cost == pytest.approx(36 * litellm.model_cost["failure-pricing-probe-sol"]["input_cost_per_token"])
 
 
 @pytest.mark.parametrize("call_type", ["acompletion", "arerank"])
