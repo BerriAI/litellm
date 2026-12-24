@@ -132,6 +132,26 @@ def claude_code_view_ids(
 
 
 @dataclass(frozen=True, slots=True)
+class AnthropicListing:
+    rows: tuple[ModelInfoResponse, ...]
+    listed_ids: Mapping[str, str]
+
+
+def anthropic_listing(
+    rows: Sequence[ModelInfoResponse],
+    entries: Sequence[tuple[str, str]],
+    headers: Mapping[str, str],
+    routing_names: ClaudeCodeRoutingNames,
+) -> AnthropicListing:
+    """The rows and ids of the Anthropic-shaped listing. A row already named like another row's
+    `anthropic_model_name`, an alias kept for the same model, gives way to that row."""
+    names: Final = routing_names.listed_anthropic_names(entries)
+    taken: Final = frozenset(names.values())
+    kept: Final = tuple(row for row in rows if row["id"] in names or row["id"] not in taken)
+    return AnthropicListing(kept, claude_code_view_ids(kept, headers, routing_names, names))
+
+
+@dataclass(frozen=True, slots=True)
 class _AnthropicNamed:
     deployment: DeploymentTypedDict
     public_id: str

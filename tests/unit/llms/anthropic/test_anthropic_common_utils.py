@@ -4361,29 +4361,6 @@ def test_create_anthropic_model_list_response_lists_ids_as_told():
     assert (response["first_id"], response["last_id"]) == ("claude-router-gpt-4o[1m]", "claude-haiku-4-5")
 
 
-def test_create_anthropic_model_list_response_keeps_the_first_row_of_an_id_listed_twice():
-    from litellm.llms.anthropic.common_utils import (
-        create_anthropic_model_list_response,
-    )
-
-    response = create_anthropic_model_list_response(
-        [
-            {"id": "claude-sonnet-5-6-eu", "object": "model", "created": 0, "owned_by": "openai"},
-            {"id": "Claude Sonnet 5.6 – EU", "object": "model", "created": 0, "owned_by": "openai"},
-            {"id": "gpt-4o", "object": "model", "created": 0, "owned_by": "openai"},
-            {"id": "gpt-4o-mini", "object": "model", "created": 0, "owned_by": "openai"},
-        ],
-        display_names={"Claude Sonnet 5.6 – EU": "Sonnet 5.6 (EU)"},
-        listed_ids={"Claude Sonnet 5.6 – EU": "claude-sonnet-5-6-eu", "gpt-4o-mini": "gpt-4o"},
-    )
-
-    assert [(m["id"], m["display_name"], m.get("source_model")) for m in response["data"]] == [
-        ("claude-sonnet-5-6-eu", "claude-sonnet-5-6-eu", None),
-        ("gpt-4o", "gpt-4o", None),
-    ]
-    assert (response["first_id"], response["last_id"]) == ("claude-sonnet-5-6-eu", "gpt-4o")
-
-
 class TestMalformedContentListItems:
     @pytest.mark.parametrize(
         "content",

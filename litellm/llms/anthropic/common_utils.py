@@ -3948,16 +3948,14 @@ def create_anthropic_model_list_response(
     display_names maps a listed model id to a configured human-readable name; ids
     without an entry fall back to the id itself, matching the vendor behavior.
     listed_ids maps a model id to the id the caller should see it under (the Claude
-    Code view); ids without an entry are listed as they are, and an id listed twice keeps only its first row
+    Code view); ids without an entry are listed as they are
     """
     created_at: Final = (
         datetime.fromtimestamp(DEFAULT_MODEL_CREATED_AT_TIME, tz=timezone.utc).isoformat().replace("+00:00", "Z")
     )
-    entries: Final = tuple(
+    data: Final = [
         _anthropic_model_entry(model, created_at, display_names, listed_ids, descriptions) for model in models
-    )
-    first_by_id: Final = {entry["id"]: entry for entry in reversed(entries)}
-    data: Final = [entry for entry in entries if first_by_id[entry["id"]] is entry]
+    ]
     return {
         "data": data,
         "has_more": False,

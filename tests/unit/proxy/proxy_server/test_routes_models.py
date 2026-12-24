@@ -494,19 +494,30 @@ def test_a_team_key_lists_its_team_model_under_its_anthropic_model_name(
     ]
 
 
-def test_anthropic_shape_lists_a_visible_alias_named_like_an_anthropic_model_name_once(
-    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"anthropic-version": "2023-06-01"},
+        {"anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.358 (external, cli)"},
+    ],
+    ids=["anthropic", "claude-code"],
+)
+@pytest.mark.parametrize("params", [{}, {"scope": "expand"}], ids=["default", "expanded"])
+def test_a_visible_alias_named_like_an_anthropic_model_name_gives_way_to_the_named_model(
+    client: TestClient,
+    auth_as: _AuthAs,
+    monkeypatch: pytest.MonkeyPatch,
+    headers: Mapping[str, str],
+    params: Mapping[str, str],
 ) -> None:
     _anthropic_named_router(monkeypatch, aliases={"claude-sonnet-5-6-eu": SONNET_EU})
     with auth_as():
-        openai_shape = client.get("/v1/models")
-        anthropic_shape = client.get("/v1/models", headers={"anthropic-version": "2023-06-01"})
+        openai_shape = client.get("/v1/models", params=params)
+        anthropic_shape = client.get("/v1/models", params=params, headers=headers)
 
     assert {SONNET_EU, "claude-sonnet-5-6-eu"} <= {row["id"] for row in openai_shape.json()["data"]}
-    body = anthropic_shape.json()
-    ids = [row["id"] for row in body["data"]]
-    assert sorted(ids) == sorted(["claude-sonnet-5-6-eu", "fast-eu", "gpt-plain"])
-    assert (body["first_id"], body["last_id"]) == (ids[0], ids[-1])
+    rows = [row for row in anthropic_shape.json()["data"] if row["id"] == "claude-sonnet-5-6-eu"]
+    assert [(row["display_name"], row["source_model"]) for row in rows] == [("Sonnet 5.6 (EU)", SONNET_EU)]
 
 
 @pytest.mark.parametrize("path", ["/v1/models", "/models"])
