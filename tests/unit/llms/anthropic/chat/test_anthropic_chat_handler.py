@@ -5809,7 +5809,6 @@ def _unsigned_reasoning_request(gateway_base: str, stream: bool) -> dict[str, ob
     [
         pytest.param(_rate_limited, id="429"),
         pytest.param(_server_error, id="500"),
-        pytest.param(partial(_rejection, "Invalid request: the resend was rejected too"), id="400"),
         pytest.param(partial(httpx.ReadTimeout, "The read operation timed out"), id="timeout"),
     ],
 )
@@ -5830,6 +5829,44 @@ async def test_anthropic_chat_raises_the_hosts_first_answer_when_the_guessed_res
 
     assert raised.value.status_code == 400
     assert _IMAGE_REJECTION in str(raised.value)
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == [["thinking", "tool_use"], ["tool_use"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
+@pytest.mark.parametrize(
+    ("resend_rejection", "raised"),
+    [
+        pytest.param(
+            partial(_rejection, "Could not process image"), litellm.BadRequestError, id="400-for-another-reason"
+        ),
+        pytest.param(
+            partial(_rejection, "prompt is too long: 250000 tokens > 200000 maximum"),
+            litellm.ContextWindowExceededError,
+            id="prompt-too-long",
+        ),
+    ],
+)
+async def test_anthropic_chat_raises_the_resends_own_rejection_when_the_guessed_resend_is_rejected_again(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    stream: bool,
+    resend_rejection: Callable[[], httpx.Response],
+    raised: type[litellm.BadRequestError],
+    gateway_base: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    resend_answer: Final = resend_rejection()
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[_rejection("Upstream rejected the request"), resend_answer]
+        )
+        with pytest.raises(raised) as caught:
+            _ = await _replies(_unsigned_reasoning_request(gateway_base, stream), is_async=is_async, stream=stream)
+
+    assert json.loads(resend_answer.content)["error"]["message"] in str(caught.value)
+    assert "Upstream rejected the request" not in str(caught.value)
     assert [_sent_assistant_block_types(call.request) for call in route.calls] == [["thinking", "tool_use"], ["tool_use"]]
 
 
