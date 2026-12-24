@@ -338,7 +338,7 @@ def _openai_cyber_policy_body(original_exception: object) -> Mapping[str, object
     return error if error is not None and error.get("code") == "cyber_policy" else None
 
 
-_OPENAI_IMAGE_CALL_TYPES: Final = frozenset(
+_IMAGE_CALL_TYPES: Final = frozenset(
     {
         CallTypes.image_generation.value,
         CallTypes.aimage_generation.value,
@@ -346,9 +346,10 @@ _OPENAI_IMAGE_CALL_TYPES: Final = frozenset(
         CallTypes.aimage_edit.value,
     }
 )
+_IMAGE_MODERATION_PROVIDERS: Final = frozenset({"openai", "azure"})
 
 
-def _openai_moderation_blocked(
+def _image_moderation_blocked(
     original_exception: object,
     response: httpx.Response | None,
     custom_llm_provider: str,
@@ -357,7 +358,7 @@ def _openai_moderation_blocked(
     call_type: Final[object] = getattr(
         request_kwargs.get("litellm_logging_obj"), "call_type", None
     ) or request_kwargs.get("call_type")
-    if custom_llm_provider != "openai" or call_type not in _OPENAI_IMAGE_CALL_TYPES:
+    if custom_llm_provider not in _IMAGE_MODERATION_PROVIDERS or call_type not in _IMAGE_CALL_TYPES:
         return False
     if getattr(original_exception, "status_code", None) != 400:
         return False
@@ -597,7 +598,7 @@ def _map_openai_exception(
         ("invalid_request_error" in error_str and "content_policy_violation" in error_str)
         or ("Invalid prompt" in error_str and "violating our usage policy" in error_str)
         or ("request was rejected as a result of the safety system" in error_str.lower())
-        or _openai_moderation_blocked(original_exception, response, custom_llm_provider, request_kwargs)
+        or _image_moderation_blocked(original_exception, response, custom_llm_provider, request_kwargs)
     ):
         raise ContentPolicyViolationError(
             message=f"ContentPolicyViolationError: {exception_provider} - {message}",
@@ -2377,6 +2378,7 @@ def _map_azure_exception(
     exception_type: str,
     exception_provider: str,
     extra_information: str,
+    request_kwargs: Mapping[str, object],
 ) -> None:
     response: Final = _without_credentials(getattr(original_exception, "response", None))
     message = get_error_message(error_obj=original_exception)
@@ -2473,6 +2475,15 @@ def _map_azure_exception(
             llm_provider=custom_llm_provider,
             model=model,
             litellm_debug_info=extra_information,
+        )
+    elif _image_moderation_blocked(original_exception, response, custom_llm_provider, request_kwargs):
+        raise ContentPolicyViolationError(
+            message=f"AzureException - {message}",
+            llm_provider="azure",
+            model=model,
+            litellm_debug_info=extra_information,
+            response=response,
+            body=getattr(original_exception, "body", None),
         )
     elif hasattr(original_exception, "status_code"):
         if original_exception.status_code == 400:
@@ -3265,6 +3276,7 @@ def exception_type(
                     exception_type=exception_type,
                     exception_provider=exception_provider,
                     extra_information=extra_information,
+                    request_kwargs=as_str_mapping(extra_kwargs) or _NO_LITELLM_PARAMS,
                 )
             if custom_llm_provider == "bigmodel":
                 raise_bigmodel_business_error(model, f"{exception_provider} - {error_str}", original_exception)  # pyright: ignore[reportUnknownArgumentType]  # exception_type takes untyped parameters

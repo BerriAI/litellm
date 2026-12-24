@@ -1189,7 +1189,7 @@ if MCP_AVAILABLE:
         UnsubscribeRequestParams,
     )
 
-    from litellm.proxy.mcp_server.artifact_tools import artifact_database_connected, artifact_tool_definitions
+    from litellm.proxy.mcp_server.artifact_tools import artifact_database_connected, granted_artifact_tools
     from litellm.proxy.mcp_server.subscriptions import GatewaySubscriptions, SubscriptionAuthorization
 
     subscriptions: Final = GatewaySubscriptions()
@@ -1246,7 +1246,7 @@ if MCP_AVAILABLE:
                     # A caller whose only tools are the gateway's own artifact tools has no upstream to listen to.
                     if (
                         artifact_database_connected()
-                        and await artifact_tool_definitions((await authorization()).user_api_key_auth)
+                        and await granted_artifact_tools((await authorization()).user_api_key_auth)
                         and not await subscriptions.has_targets(authorization)
                     ):
                         return
