@@ -677,8 +677,10 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
     if (!selectedCreateKeyTeam || filterTeam(selectedCreateKeyTeam)) return;
     setSelectedCreateKeyTeam(null);
     setSelectedProjectId(null);
+    setSelectedOrganizationId(null);
     form.setValue("team_id", null);
     form.setValue("project_id", null);
+    form.setValue("organization_id", null);
   }, [selectedCreateKeyTeam, filterTeam, form]);
 
   useEffect(() => {

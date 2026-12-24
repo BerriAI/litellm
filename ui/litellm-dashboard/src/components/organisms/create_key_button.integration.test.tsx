@@ -988,35 +988,49 @@ describe("CreateKey", () => {
       expect(vi.mocked(keyCreateServiceAccountCall).mock.calls[0][1]).toMatchObject({ team_id: "service-team" });
     });
 
-    it("drops a prefilled team the caller does not administer once member ownership loads", async () => {
-      state.authorized = { ...state.authorized, userRole: "Internal User" };
-      const memberTeam = {
-        team_id: "team-member",
-        team_alias: "Member Team",
-        models: [],
-        members_with_roles: [{ user_id: state.authorized.userId, user_email: null, role: "user" }],
-        team_member_permissions: ["/key/generate"],
-      };
-      const adminTeam = {
-        team_id: "team-admin",
-        team_alias: "Admin Team",
-        models: [],
-        members_with_roles: [{ user_id: state.authorized.userId, user_email: null, role: "admin" }],
-      };
-      state.teams = [memberTeam, adminTeam];
-      const props = {
-        teams: state.teams as Team[],
-        autoOpenCreate: true,
-        prefillData: { owned_by: "another_user", team_id: memberTeam.team_id },
-      };
-      const view = renderCreateKey(props);
-      expect(await screen.findByLabelText("Team")).toHaveValue("Member Team");
+    it.each(["deep link", "team dropdown"])(
+      "drops a team from the %s that the caller does not administer once member ownership loads",
+      async (source) => {
+        state.authorized = { ...state.authorized, userRole: "Internal User" };
+        const memberTeam = {
+          team_id: "team-member",
+          team_alias: "Member Team",
+          organization_id: "scope-silver",
+          models: [],
+          members_with_roles: [{ user_id: state.authorized.userId, user_email: null, role: "user" }],
+          team_member_permissions: ["/key/generate"],
+        };
+        const adminTeam = {
+          team_id: "team-admin",
+          team_alias: "Admin Team",
+          models: [],
+          members_with_roles: [{ user_id: state.authorized.userId, user_email: null, role: "admin" }],
+        };
+        state.organizations = [{ organization_id: "scope-silver", organization_alias: "Silver" }];
+        state.teams = [memberTeam, adminTeam];
+        const props = {
+          teams: state.teams as Team[],
+          autoOpenCreate: true,
+          prefillData: {
+            owned_by: "another_user",
+            ...(source === "deep link" ? { team_id: memberTeam.team_id } : {}),
+          },
+        };
+        const view = renderCreateKey(props);
+        if (source === "team dropdown") {
+          await userEvent.click(await screen.findByLabelText("Team"));
+          await userEvent.click(await screen.findByRole("option", { name: /Member Team/ }));
+          expect(screen.getByLabelText("Organization")).toHaveValue("Silver");
+        }
+        expect(await screen.findByLabelText("Team")).toHaveValue("Member Team");
 
-      state.uiSettings = { team_admin_editable_team_fields: ["create_member_keys"] };
-      view.rerender(<CreateKey team={null} data={[]} addKey={vi.fn()} {...props} />);
+        state.uiSettings = { team_admin_editable_team_fields: ["create_member_keys"] };
+        view.rerender(<CreateKey team={null} data={[]} addKey={vi.fn()} {...props} />);
 
-      await waitFor(() => expect(screen.getByLabelText(/^Team/)).toHaveValue(""));
-    });
+        await waitFor(() => expect(screen.getByLabelText(/^Team/)).toHaveValue(""));
+        expect(screen.getByLabelText("Organization")).toHaveValue("");
+      },
+    );
 
     it.each(["initial team", "deep link"])("ignores an ineligible team supplied through %s", async (source) => {
       state.authorized = { ...state.authorized, userRole: "Internal User" };
