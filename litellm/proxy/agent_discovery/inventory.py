@@ -60,7 +60,7 @@ async def inventory(tx: Transaction, source_id: UUID | None, missing: bool, curs
             """SELECT * FROM "LiteLLM_ResourceDiscoveryInventory"
         WHERE source_id=ANY(%s::uuid[]) AND resource_type='agent' AND (missing_since IS NOT NULL)=%s
         AND (%s::uuid IS NULL OR (source_id,external_id)>(%s::uuid,%s::text))
-        ORDER BY source_id,external_id LIMIT 26""",
+        ORDER BY source_id,external_id LIMIT 101""",
             (
                 ids,
                 missing,
@@ -92,11 +92,11 @@ async def inventory(tx: Transaction, source_id: UUID | None, missing: bool, curs
                 ),
             }
         )
-        for row in rows[:25]
+        for row in rows[:100]
     )
     token: Final = (
-        Cursor(snapshot=snapshot, source_id=UUID(str(rows[24]["source_id"])), external_id=str(rows[24]["external_id"]))
-        if len(rows) > 25
+        Cursor(snapshot=snapshot, source_id=UUID(str(rows[99]["source_id"])), external_id=str(rows[99]["external_id"]))
+        if len(rows) > 100
         else None
     )
     status: Final = health(tx)
