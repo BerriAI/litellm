@@ -7,7 +7,6 @@ Common utilities used across bedrock chat/embedding/image generation
 import contextlib
 import functools
 import json
-import os
 import re
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -1252,7 +1251,7 @@ _get_all_bedrock_regions = get_all_bedrock_regions
 
 def get_bedrock_cross_region_inference_regions() -> list[str]:
     """Abbreviations of regions AWS Bedrock supports for cross region inference."""
-    return ["global", "us", "eu", "apac", "jp", "au", "ca", "us-gov"]
+    return ["global", "us", "eu", "apac", "jp", "au", "ca", "in", "us-gov"]
 
 
 def extract_model_name_from_bedrock_arn(model: str) -> str:
@@ -2298,6 +2297,14 @@ def bedrock_model_is_unknown(model: str) -> bool:
     return BaseAWSLLM.get_bedrock_invoke_provider(model_id) is None
 
 
+_GEO_PREFIXES_ROUTED_BY_OWN_ROW: Final = ("in.",)
+"""Geo profiles that reach Converse only through their own cost map row, never their base model's.
+
+Releases before ``in`` was a known geo prefix sent these ids to InvokeModel unless the id itself was
+listed as Converse, and existing deployments keep that route.
+"""
+
+
 def _names_no_invoke_provider(model: str) -> bool:
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 
@@ -2477,11 +2484,6 @@ class BedrockModelInfo(BaseLLMModelInfo):
         return BedrockTokenCounter()
 
     @staticmethod
-    def extract_model_name_from_arn(model: str) -> str:
-        """Wrapper for standalone function. See extract_model_name_from_bedrock_arn()."""
-        return extract_model_name_from_bedrock_arn(model)
-
-    @staticmethod
     def get_non_litellm_routing_model_name(model: str) -> str:
         """Wrapper for standalone function. See strip_bedrock_routing_prefix()."""
         return strip_bedrock_routing_prefix(model)
@@ -2490,11 +2492,6 @@ class BedrockModelInfo(BaseLLMModelInfo):
     def get_base_model(model: str) -> str:
         """Wrapper for standalone function. See get_bedrock_base_model()."""
         return get_bedrock_base_model(model)
-
-    @staticmethod
-    def _supported_cross_region_inference_region() -> list[str]:
-        """Wrapper for standalone function. See get_bedrock_cross_region_inference_regions()."""
-        return get_bedrock_cross_region_inference_regions()
 
     @staticmethod
     def get_bedrock_route(
@@ -2573,7 +2570,14 @@ class BedrockModelInfo(BaseLLMModelInfo):
 
         base_model: Final = BedrockModelInfo.get_base_model(model)
         alt_model: Final = BedrockModelInfo.get_non_litellm_routing_model_name(model=model)
-        if base_model in litellm.bedrock_converse_models or alt_model in litellm.bedrock_converse_models:
+        if alt_model in litellm.bedrock_converse_models:
+            return "converse"
+        profile_id: Final = strip_bedrock_throughput_suffix(
+            extract_model_name_from_bedrock_arn(split_bedrock_region_path(model)[1])
+        )
+        if profile_id.startswith(_GEO_PREFIXES_ROUTED_BY_OWN_ROW):
+            return "converse" if profile_id in litellm.bedrock_converse_models else None
+        if base_model in litellm.bedrock_converse_models:
             return "converse"
         if _OPENAI_FAMILY_MODEL_RE.search(base_model):
             return "converse"
@@ -2615,27 +2619,6 @@ class BedrockModelInfo(BaseLLMModelInfo):
         return optional_params
 
     @staticmethod
-    def _explicit_invoke_route(model: str) -> bool:
-        """
-        Check if the model is an explicit invoke route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "invoke/")
-
-    @staticmethod
-    def _explicit_agent_route(model: str) -> bool:
-        """
-        Check if the model is an explicit agent route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "agent/")
-
-    @staticmethod
-    def _explicit_agentcore_route(model: str) -> bool:
-        """
-        Check if the model is an explicit agentcore route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "agentcore/")
-
-    @staticmethod
     def _model_has_route_prefix(model: str, prefix: str) -> bool:
         """Whether a route prefix (e.g. ``mantle/``) appears as a leading path segment.
 
@@ -2657,28 +2640,6 @@ class BedrockModelInfo(BaseLLMModelInfo):
         Check if the model is an explicit mantle route (bedrock-mantle endpoint).
         """
         return BedrockModelInfo._model_has_route_prefix(model, "mantle/")
-
-    @staticmethod
-    def _explicit_converse_like_route(model: str) -> bool:
-        """
-        Check if the model is an explicit converse like route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "converse_like/")
-
-    @staticmethod
-    def _explicit_async_invoke_route(model: str) -> bool:
-        """
-        Check if the model is an explicit async invoke route.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "async_invoke/")
-
-    @staticmethod
-    def _explicit_openai_route(model: str) -> bool:
-        """
-        Check if the model is an explicit openai route.
-        Used for Bedrock imported models that use OpenAI Chat Completions format.
-        """
-        return BedrockModelInfo._model_has_route_prefix(model, "openai/")
 
     @staticmethod
     def get_bedrock_provider_config_for_messages_api(
@@ -3146,20 +3107,6 @@ class CommonBatchFilesUtils:
     def __init__(self, aws: BaseAWSLLM) -> None:
         self._base_aws = aws
 
-    def get_bedrock_model_id_from_litellm_model(self, model: str) -> str:
-        """
-        Extract the actual Bedrock model ID from LiteLLM model name.
-
-        Args:
-            model: LiteLLM model name (e.g., "bedrock/anthropic.claude-3-sonnet-20240229-v1:0")
-
-        Returns:
-            Bedrock model ID (e.g., "anthropic.claude-3-sonnet-20240229-v1:0")
-        """
-        if model.startswith("bedrock/"):
-            return model[8:]  # Remove "bedrock/" prefix
-        return model
-
     def parse_s3_uri(self, s3_uri: str) -> tuple[str, str]:
         """
         Parse S3 URI into bucket and key components.
@@ -3261,43 +3208,6 @@ class CommonBatchFilesUtils:
         job_name: Final = f"{prefix}-batch-{unique_id}"
 
         return job_name
-
-    def get_s3_bucket_and_key_from_config(
-        self,
-        litellm_params: Mapping[str, object],
-        optional_params: Mapping[str, object],
-        bucket_env_var: str = "AWS_S3_BUCKET_NAME",
-        key_prefix: str = "litellm",
-    ) -> tuple[object, str]:
-        """
-        Get S3 bucket and generate a unique key from configuration.
-
-        Args:
-            litellm_params: LiteLLM parameters
-            optional_params: Optional parameters
-            bucket_env_var: Environment variable name for bucket
-            key_prefix: Prefix for the S3 key
-
-        Returns:
-            Tuple of (bucket_name, object_key)
-        """
-        import time
-
-        from litellm._uuid import uuid
-
-        # Get bucket name
-        bucket_name: Final = (
-            litellm_params.get("s3_bucket_name") or optional_params.get("s3_bucket_name") or os.getenv(bucket_env_var)
-        )
-        if not bucket_name:
-            raise ValueError(f"S3 bucket name is required. Set 's3_bucket_name' parameter or {bucket_env_var} env var")
-
-        # Generate unique object key
-        timestamp: Final = int(time.time())
-        unique_id: Final = str(uuid.uuid4())[:8]
-        object_key: Final = f"{key_prefix}-{timestamp}-{unique_id}"
-
-        return bucket_name, object_key
 
     def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
         """

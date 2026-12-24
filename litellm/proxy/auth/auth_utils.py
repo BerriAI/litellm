@@ -2377,62 +2377,11 @@ def get_team_model_tpm_limit(
     return None
 
 
-def get_key_mcp_rpm_limit(
-    user_api_key_dict: UserAPIKeyAuth,
-) -> dict[str, int] | None:
-    """
-    Get the per-MCP-server rpm limit for a given api key.
-
-    Priority order (returns first found):
-    1. Key metadata (mcp_rpm_limit)
-    2. Team metadata (mcp_rpm_limit)
-
-    The returned dict is keyed by MCP server name (alias if set, else the
-    configured server name).
-    """
-    if user_api_key_dict.metadata:
-        result: Final = user_api_key_dict.metadata.get("mcp_rpm_limit")
-        if result is not None:
-            return result
-
-    return get_team_mcp_rpm_limit(user_api_key_dict)
-
-
 def get_team_mcp_rpm_limit(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> dict[str, int] | None:
     if user_api_key_dict.team_metadata:
         return user_api_key_dict.team_metadata.get("mcp_rpm_limit")
-    return None
-
-
-def get_key_tag_rpm_limit(
-    user_api_key_dict: UserAPIKeyAuth,
-) -> dict[str, int] | None:
-    """
-    Get the per-request-tag rpm limit configured on a given api key.
-
-    The returned dict is keyed by request tag, so each tag/group tracked on
-    the key gets its own independent RPM counter.
-    """
-    if user_api_key_dict.metadata:
-        return user_api_key_dict.metadata.get("tag_rpm_limit")
-    return None
-
-
-def get_project_model_rpm_limit(
-    user_api_key_dict: UserAPIKeyAuth,
-) -> dict[str, int] | None:
-    if user_api_key_dict.project_metadata:
-        return user_api_key_dict.project_metadata.get("model_rpm_limit")
-    return None
-
-
-def get_project_model_tpm_limit(
-    user_api_key_dict: UserAPIKeyAuth,
-) -> dict[str, int] | None:
-    if user_api_key_dict.project_metadata:
-        return user_api_key_dict.project_metadata.get("model_tpm_limit")
     return None
 
 
@@ -2491,19 +2440,6 @@ def log_once_if_budget_reservation_disabled(
         "hard per-request budget enforcement."
     )
     constants.budget_reservation_disabled_info_emitted = True
-
-
-def is_pass_through_provider_route(route: str) -> bool:
-    PROVIDER_SPECIFIC_PASS_THROUGH_ROUTES: Final = [
-        "vertex-ai",
-    ]
-
-    # check if any of the prefixes are in the route
-    for prefix in PROVIDER_SPECIFIC_PASS_THROUGH_ROUTES:
-        if prefix in route:
-            return True
-
-    return False
 
 
 def has_user_setup_sso() -> bool:
