@@ -109,7 +109,7 @@ def test_an_address_that_may_hold_a_key_is_left_out_and_takes_an_admin_to_approv
     params: Final = {"guardrail": "generic_guardrail_api", "api_base": stored}
 
     assert "api_base" not in guardrail_for_role({"litellm_params": params}, reviewing=True)["litellm_params"]
-    asked: Final = {"in_team": False, "approving": True}
+    asked: Final = {"in_team": False, "approving": True, "every_team": False}
     assert decide_needs(params, "someone", "reviewer", **asked) == NeedsProxyAdmin()
 
 
@@ -209,7 +209,10 @@ def test_only_guardrails_that_run_inside_the_gateway_can_be_created() -> None:
 def test_a_type_that_is_not_text_needs_an_admin(kind: object) -> None:
     assert _create({"guardrail": kind, "mode": "pre_call"}) == ADMIN
     assert patch_needs({}, None, {"guardrail": kind}, None, renames=False) == ADMIN
-    assert decide_needs({"guardrail": kind}, "someone", "reviewer", in_team=False, approving=True) == ADMIN
+    assert (
+        decide_needs({"guardrail": kind}, "someone", "reviewer", in_team=False, approving=True, every_team=False)
+        == ADMIN
+    )
 
 
 def test_a_role_sets_exactly_these_settings() -> None:
@@ -424,14 +427,19 @@ REMOTE: Final = {"guardrail": "generic_guardrail_api", "api_base": "https://guar
 @pytest.mark.parametrize("submitted_by", [None, "", "reviewer"])
 @pytest.mark.parametrize("approving", [True, False])
 def test_nobody_decides_their_own_or_an_unknown_persons_submission(submitted_by: object, approving: bool) -> None:
-    assert decide_needs(REMOTE, submitted_by, "reviewer", in_team=False, approving=approving) == ADMIN
-    assert decide_needs(REMOTE, "someone", "reviewer", in_team=False, approving=approving) == APPROVE
+    assert decide_needs(REMOTE, submitted_by, "reviewer", in_team=False, approving=approving, every_team=False) == ADMIN
+    assert decide_needs(REMOTE, "someone", "reviewer", in_team=False, approving=approving, every_team=False) == APPROVE
+
+
+def test_a_submission_that_will_run_for_every_team_is_an_admins_to_approve() -> None:
+    assert decide_needs(REMOTE, "someone", "reviewer", in_team=False, approving=True, every_team=True) == ADMIN
+    assert decide_needs(REMOTE, "someone", "reviewer", in_team=False, approving=False, every_team=True) == APPROVE
 
 
 @pytest.mark.parametrize("caller_id", [None, ""])
 @pytest.mark.parametrize("approving", [True, False])
 def test_a_caller_nobody_can_name_decides_nothing(caller_id: str | None, approving: bool) -> None:
-    assert decide_needs(REMOTE, "someone", caller_id, in_team=False, approving=approving) == ADMIN
+    assert decide_needs(REMOTE, "someone", caller_id, in_team=False, approving=approving, every_team=False) == ADMIN
 
 
 @pytest.mark.parametrize(
@@ -445,13 +453,13 @@ def test_a_caller_nobody_can_name_decides_nothing(caller_id: str | None, approvi
     ],
 )
 def test_a_submission_that_can_harm_the_gateway_is_approved_only_by_an_admin(params: dict[str, object]) -> None:
-    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=True) == ADMIN
-    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=False) == APPROVE
+    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=True, every_team=False) == ADMIN
+    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=False, every_team=False) == APPROVE
 
 
 @pytest.mark.parametrize("approving", [True, False])
 def test_a_member_of_the_submitting_team_cannot_decide_its_submission(approving: bool) -> None:
-    assert decide_needs(REMOTE, "someone", "reviewer", in_team=True, approving=approving) == ADMIN
+    assert decide_needs(REMOTE, "someone", "reviewer", in_team=True, approving=approving, every_team=False) == ADMIN
 
 
 @pytest.mark.parametrize(
@@ -508,8 +516,8 @@ def test_a_saved_tag_does_not_free_words_that_match_the_default_one(word: str) -
 )
 def test_a_reviewer_cannot_approve_a_file_read_or_a_tag_of_their_own(unsafe: dict[str, object]) -> None:
     params: Final = {**REMOTE, **unsafe}
-    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=True) == ADMIN
-    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=False) == APPROVE
+    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=True, every_team=False) == ADMIN
+    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=False, every_team=False) == APPROVE
 
 
 @pytest.mark.parametrize("length, needs", [(200, UPDATE), (201, ADMIN)])
@@ -555,7 +563,7 @@ _SETTING_NAMES: Final = sorted({*LitellmParams.model_fields, "extra_headers", "z
 @given(extra=st.dictionaries(st.sampled_from(_SETTING_NAMES), _SENT_VALUES, max_size=4))
 def test_a_role_approves_only_what_it_was_shown(extra: dict[str, object]) -> None:
     params: Final = {**REMOTE, **extra}
-    if decide_needs(params, "someone", "reviewer", in_team=False, approving=True) != APPROVE:
+    if decide_needs(params, "someone", "reviewer", in_team=False, approving=True, every_team=False) != APPROVE:
         return
     seen: Final = guardrail_for_role({"litellm_params": params}, reviewing=True)["litellm_params"]
     in_force: Final = {
@@ -572,14 +580,14 @@ def test_a_role_approves_only_what_it_was_shown(extra: dict[str, object]) -> Non
 )
 def test_any_one_setting_a_reviewer_is_not_shown_takes_an_admin_to_approve(name: str) -> None:
     params: Final = {**REMOTE, name: ["zqvalue"]}
-    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=True) == ADMIN
-    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=False) == APPROVE
+    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=True, every_team=False) == ADMIN
+    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=False, every_team=False) == APPROVE
 
 
 def test_a_setting_left_at_its_default_and_the_submitters_key_do_not_need_an_admin() -> None:
     defaults: Final = {name: field.get_default() for name, field in LitellmParams.model_fields.items()}
     params: Final = {**defaults, **REMOTE, "mode": "pre_call", "api_key": "zqvalue"}
-    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=True) == APPROVE
+    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=True, every_team=False) == APPROVE
 
 
 @pytest.mark.parametrize("name", ["submitted_by_user_id", "note", "zqunknown"])

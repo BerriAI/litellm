@@ -21,11 +21,19 @@ type Stale =
 
 export interface Source {
   readonly source_id: string;
+  readonly provider: "aws_agentcore" | "azure_foundry" | "vertex_ai";
+  readonly account: string | null;
+  readonly region: string | null;
+  readonly project: string | null;
   readonly name: string;
+  readonly revision: number;
   readonly scope: string;
   readonly state: "active" | "paused" | "retired";
   readonly inventory_revision: number;
-  readonly sync_requested: string | null;
+  readonly due: string;
+  readonly attempted: string | null;
+  readonly eligible: string | null;
+  readonly result: "succeeded" | "failed" | "cancelled" | null;
   readonly successful_finish: string | null;
   readonly retry_after: string | null;
   readonly scanning: boolean;

@@ -402,7 +402,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
           t("loggingAndAlerts.loggingCallbacks.toasts.configsLoadFailed", { error: parseErrorMessage(error) }),
         );
       });
-  }, [accessToken, t]);
+  }, [accessToken, t, alertsLoad.attempt]);
 
   useEffect(() => {
     if (showEditCallback && selectedEditCallback) {

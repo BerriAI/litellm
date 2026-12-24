@@ -30625,6 +30625,21 @@ export interface components {
              */
             classifier_cost: number | null;
             /**
+             * Compared Routers Classifier Cost
+             * @description Classifier cost included in compared_routers_spend; null when any of those requests predate subtotal recording
+             */
+            compared_routers_classifier_cost: number | null;
+            /**
+             * Compared Routers Spend
+             * @description Actual spend, including classifier cost, for compared_routers_turns
+             */
+            compared_routers_spend: number;
+            /**
+             * Compared Routers Turns
+             * @description Every request on the complexity and Switchyard routers that recorded savings, including the Switchyard requests with no savings estimate
+             */
+            compared_routers_turns: number;
+            /**
              * Router Name
              * @description The auto-router alias requests were sent to
              */
@@ -30724,6 +30739,21 @@ export interface components {
              * @description Recorded LLM classifier cost already included in spend; null when any session turns predate subtotal recording, and zero for an empty window
              */
             classifier_cost: number | null;
+            /**
+             * Compared Routers Classifier Cost
+             * @description Classifier cost included in compared_routers_spend; null when any of those requests predate subtotal recording
+             */
+            compared_routers_classifier_cost: number | null;
+            /**
+             * Compared Routers Spend
+             * @description Actual spend, including classifier cost, for compared_routers_turns
+             */
+            compared_routers_spend: number;
+            /**
+             * Compared Routers Turns
+             * @description Every request on the complexity and Switchyard routers that recorded savings, including the Switchyard requests with no savings estimate
+             */
+            compared_routers_turns: number;
             /**
              * Saved Pct
              * @description Recorded savings over baseline_spend, as a percentage
@@ -41200,6 +41230,8 @@ export interface components {
             aws_batch_role_arn?: string | null;
             /** Aws Bedrock Control Plane Endpoint */
             aws_bedrock_control_plane_endpoint?: string | null;
+            /** Aws Bedrock Control Plane Regional Fallback */
+            aws_bedrock_control_plane_regional_fallback?: boolean | null;
             /** Aws Bedrock Project Id */
             aws_bedrock_project_id?: string | null;
             /** Aws Bedrock Runtime Endpoint */
@@ -55854,6 +55886,7 @@ export interface components {
         /** TokenCountRequest */
         TokenCountRequest: {
             additional_drop_params?: components["schemas"]["JsonValue"];
+            allowed_openai_params?: components["schemas"]["JsonValue"];
             /** Contents */
             contents?: {
                 [key: string]: unknown;
@@ -59653,6 +59686,8 @@ export interface components {
             aws_batch_role_arn?: string | null;
             /** Aws Bedrock Control Plane Endpoint */
             aws_bedrock_control_plane_endpoint?: string | null;
+            /** Aws Bedrock Control Plane Regional Fallback */
+            aws_bedrock_control_plane_regional_fallback?: boolean | null;
             /** Aws Bedrock Project Id */
             aws_bedrock_project_id?: string | null;
             /** Aws Bedrock Runtime Endpoint */

@@ -1058,9 +1058,14 @@ PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS: Final = frozenset({"ollama", "ollama_
 FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS: Final = 60
 RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS: Final = 2.0
 RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS: Final = 1.0
+RUNTIME_MODEL_INFO_LATE_ANSWER_TIMEOUT_SECONDS: Final = 30.0
 RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS: Final = 32
 RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE: Final = 1024
-MODEL_INFO_CACHE_SIZE: Final = get_env_int("MODEL_INFO_CACHE_SIZE", 8192)
+MODEL_INFO_CACHE_SIZE: Final = get_env_int(
+    "MODEL_INFO_CACHE_SIZE",
+    DEFAULT_MAX_LRU_CACHE_SIZE if (os.getenv("DEFAULT_MAX_LRU_CACHE_SIZE") or "").strip() else 8192,
+)
+PROVIDERS_WHOSE_MODEL_INFO_COMES_FROM_A_SERVER: Final = PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS | {"huggingface"}
 
 SUBSCRIPTION_BACKED_PROVIDERS: Final = frozenset({"chatgpt"})
 PROVIDERS_WHOSE_ROW_DESCRIBES_AN_UNPREFIXED_BASE_MODEL: Final = frozenset({"github_copilot"})
@@ -1405,6 +1410,7 @@ _openai_like_providers: Final[list[str]] = [
     "lemonade",
     "watsonx",
     "inferenceapis",
+    "cysuo",
 ]  # private helper. similar to openai but require some custom auth / endpoint handling, so can't use the openai sdk
 # well supported replicate llms
 replicate_models: Final[set[str]] = set(
@@ -1958,6 +1964,7 @@ TYPESAFE_DANGER_ZONE_HEADER_PREFIX: Final = "typesafe-danger-zone-"
 INTERNAL_KWARG_PREFIX: Final = "_litellm_"
 CONTROL_OPTIONS_KEY: Final = f"{INTERNAL_KWARG_PREFIX}control"
 SESSION_ID_FROM_TRACE_ID_PARAM_KEY: Final = f"{INTERNAL_KWARG_PREFIX}session_id_from_trace_id"
+SENT_SESSION_ID_PARAM_KEY: Final = f"{INTERNAL_KWARG_PREFIX}sent_session_id"
 
 AZURE_SPEECH_CUSTOM_LLM_PROVIDER: Final = "azure_speech"
 AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX: Final = "/azure_speech"

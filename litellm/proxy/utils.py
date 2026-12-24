@@ -164,7 +164,7 @@ from litellm import (
     ModelResponseStream,
     Router,
 )
-from litellm._internal_context import service_target
+from litellm._internal_context import is_tool_error_answered_to_model, service_target
 from litellm._logging import redact_string, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm._uuid import uuid
@@ -5405,7 +5405,11 @@ class ProxyLogging:
 
         ### ALERTING ###
         await self.update_request_status(litellm_call_id=request_data.get("litellm_call_id", ""), status="fail")
-        if AlertType.llm_exceptions in self.alert_types and not _is_client_error_exception(original_exception):
+        if (
+            AlertType.llm_exceptions in self.alert_types
+            and not _is_client_error_exception(original_exception)
+            and not is_tool_error_answered_to_model(original_exception)
+        ):
             """
             Just alert on LLM API exceptions. Do not alert on user errors
 
