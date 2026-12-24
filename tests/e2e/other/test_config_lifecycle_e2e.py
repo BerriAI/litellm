@@ -219,6 +219,12 @@ def _write_alias(
     repointed at a different model group, stops the test with a message naming the
     difference instead of being quietly overwritten with a stale value. Nothing is
     written once the map has moved, so the other writer's state stands.
+
+    The write only returns once the live router reports it. In a split deployment
+    /config/update lands on the control plane while /get/config/callbacks is
+    answered by the data plane, which picks the change up on its next reload; a
+    follow-up write built from a read taken before that reload would drop the
+    alias this one just added.
     """
     live = config.live_router_settings().model_group_alias
     _assert_unmoved(_foreign_aliases(live, owned), baseline, when=f"before writing {alias!r}")
@@ -226,7 +232,17 @@ def _write_alias(
     keep = _foreign_aliases(live, owned) | {name: live[name] for name in owned if name in live and name != alias}
     config.set_model_group_alias(keep if target is None else {**keep, alias: target})
 
-    settled = config.live_router_settings().model_group_alias
+    settled = _poll(
+        lambda: (lambda current: current if current.get(alias) == target else None)(
+            config.live_router_settings().model_group_alias
+        ),
+        deadline_seconds=config.proxy.poll_timeout,
+        interval=2.0,
+        failure=(
+            f"the live router never reported model_group_alias {alias!r} as {target!r} after /config/update, "
+            "so the update only reached the DB and would need a restart to take effect"
+        ),
+    )
     _assert_unmoved(_foreign_aliases(settled, owned), baseline, when=f"after writing {alias!r}")
 
 
@@ -346,19 +362,6 @@ class TestRuntimeConfigUpdate:
 
         resources.defer(lambda: _release_alias(config, alias))
         _write_alias(config, alias=alias, target=CHEAP_OPENAI_MODEL, owned=owned, baseline=baseline)
-
-        applied = _poll(
-            lambda: (lambda live: live if live.model_group_alias.get(alias) == CHEAP_OPENAI_MODEL else None)(
-                config.live_router_settings()
-            ),
-            deadline_seconds=config.proxy.poll_timeout,
-            interval=5.0,
-            failure=(
-                f"the live router never picked up model_group_alias {alias!r} after /config/update, so the "
-                "update only reached the DB and would need a restart to take effect"
-            ),
-        )
-        assert applied.model_group_alias[alias] == CHEAP_OPENAI_MODEL
 
         routed = config.chat_status(scoped_key, alias, f"reply with one word {unique_marker()}")
         assert routed.status_code == 200, (
