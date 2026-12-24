@@ -4,14 +4,17 @@ A2A Protocol Transformation for LiteLLM
 
 import uuid
 from collections.abc import AsyncIterator, Iterator, Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
+import litellm
 from litellm.llms.azure_ai.common_utils import AZURE_ENTRA_LITELLM_PARAM_KEYS, get_azure_ai_agent_entra_token
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
-from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import Choices, Message, ModelResponse, Usage
 
@@ -132,6 +135,10 @@ class A2AConfig(BaseConfig):
 
         return api_base, api_key, headers
 
+    @property
+    def supports_stream_param_in_request_body(self) -> bool:
+        return False
+
     def get_supported_openai_params(self, model: str) -> list[str]:
         """Return list of supported OpenAI parameters"""
         return [
@@ -143,11 +150,11 @@ class A2AConfig(BaseConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Map OpenAI parameters to A2A parameters.
 
@@ -163,14 +170,14 @@ class A2AConfig(BaseConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, object],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Validate environment and set headers for A2A requests.
 
@@ -197,8 +204,8 @@ class A2AConfig(BaseConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
         """
@@ -230,10 +237,10 @@ class A2AConfig(BaseConfig):
         self,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:
         """
         Transform OpenAI request to A2A JSON-RPC 2.0 format.
 
@@ -274,7 +281,7 @@ class A2AConfig(BaseConfig):
         params: Final = (
             {"message": a2a_message} if stream else {"message": a2a_message, "configuration": {"blocking": True}}
         )
-        request_data: Final = {
+        request_data: Final[dict[str, object]] = {
             "jsonrpc": "2.0",
             "id": request_id,
             "method": method,
@@ -289,10 +296,10 @@ class A2AConfig(BaseConfig):
         raw_response: httpx.Response,
         model_response: ModelResponse,
         logging_obj: "LiteLLMLoggingObj",
-        request_data: dict,
+        request_data: Mapping[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -358,9 +365,10 @@ class A2AConfig(BaseConfig):
         # A2A agents don't return token usage; estimate it so per-token pricing
         # produces real cost and callers don't receive usage of 0/0/0.
         try:
+            from litellm.litellm_core_utils.token_counter import without_input_audio
             from litellm.utils import token_counter
 
-            prompt_tokens: Final = token_counter(model="gpt-3.5-turbo", messages=messages)
+            prompt_tokens: Final = token_counter(model="gpt-3.5-turbo", messages=without_input_audio(messages))
             completion_tokens: Final = token_counter(model="gpt-3.5-turbo", text=text, count_response_tokens=True)
             setattr(
                 model_response,
@@ -427,3 +435,20 @@ class A2AConfig(BaseConfig):
             message=error_message,
             headers=headers_dict,
         )
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        api_base, api_key, headers = self.resolve_agent_config_from_registry(
+            agent_name=target.model,
+            api_base=target.api_base,
+            api_key=target.api_key,
+            headers=target.headers,
+            optional_params=target.optional_params,
+        )
+        resolved_api_base: Final = api_base or litellm.api_base or get_secret_str("A2A_API_BASE")
+        if resolved_api_base is None:
+            raise Exception(
+                "api_base is required for A2A provider. "
+                "Either provide api_base parameter, set A2A_API_BASE environment variable, "
+                "or register the agent in the proxy with model='a2a/<agent-name>'."
+            )
+        return replace(target, api_base=resolved_api_base, api_key=api_key, headers=headers or litellm.headers)

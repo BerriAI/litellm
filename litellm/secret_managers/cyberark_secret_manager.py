@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import os
+from collections.abc import Mapping, Sequence
 from typing import Final
 from urllib.parse import quote
 
@@ -16,6 +17,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_httpx_client,
     httpxSpecialProvider,
 )
+from litellm.secret_managers.cache_write_guard import CacheWriteGuard
 from litellm.types.secret_managers.main import KeyManagementSystem
 
 from .base_secret_manager import BaseSecretManager, raise_if_unsafe_secret_name
@@ -57,6 +59,7 @@ class CyberArkSecretManager(BaseSecretManager):
         # Tokens expire after ~8 minutes, so we cache for 5 minutes to be safe
         _refresh_interval: Final = int(os.environ.get("CYBERARK_REFRESH_INTERVAL", "300"))
         self.cache = InMemoryCache(default_ttl=_refresh_interval)
+        self._cache_guard: Final = CacheWriteGuard()
 
         if premium_user is not True:
             raise ValueError(
@@ -113,7 +116,7 @@ class CyberArkSecretManager(BaseSecretManager):
         except Exception as e:
             raise RuntimeError(f"Could not authenticate to CyberArk Conjur: {e}")
 
-    def _get_request_headers(self) -> dict:
+    def _get_request_headers(self) -> dict[str, str]:
         """
         Get headers for CyberArk API requests including authentication.
 
@@ -184,7 +187,7 @@ class CyberArkSecretManager(BaseSecretManager):
     async def async_read_secret(
         self,
         secret_name: str,
-        optional_params: dict | None = None,
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> str | None:
         """
@@ -198,6 +201,7 @@ class CyberArkSecretManager(BaseSecretManager):
         Returns:
             Optional[str]: The secret value if found, None otherwise
         """
+        epoch: Final = self._cache_guard.read_started(secret_name)
         # Check cache first
         if self.cache.get_cache(secret_name) is not None:
             return self.cache.get_cache(secret_name)
@@ -214,7 +218,7 @@ class CyberArkSecretManager(BaseSecretManager):
 
             # CyberArk Conjur returns the raw secret value as text
             secret_value: Final = response.text
-            self.cache.set_cache(secret_name, secret_value)
+            self._cache_guard.store_if_current(self.cache, secret_name, epoch, secret_value)
             return secret_value
 
         except httpx.HTTPStatusError as e:
@@ -227,10 +231,13 @@ class CyberArkSecretManager(BaseSecretManager):
             verbose_logger.exception("Error reading secret from CyberArk Conjur: %s", e)
             return None
 
+    def forget_cached_secret(self, secret_name: str) -> None:
+        self._cache_guard.forget(self.cache, secret_name)
+
     def sync_read_secret(
         self,
         secret_name: str,
-        optional_params: dict | None = None,
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
     ) -> str | None:
         """
@@ -244,6 +251,7 @@ class CyberArkSecretManager(BaseSecretManager):
         Returns:
             Optional[str]: The secret value if found, None otherwise
         """
+        epoch: Final = self._cache_guard.read_started(secret_name)
         # Check cache first
         if self.cache.get_cache(secret_name) is not None:
             return self.cache.get_cache(secret_name)
@@ -257,7 +265,7 @@ class CyberArkSecretManager(BaseSecretManager):
 
             # CyberArk Conjur returns the raw secret value as text
             secret_value: Final = response.text
-            self.cache.set_cache(secret_name, secret_value)
+            self._cache_guard.store_if_current(self.cache, secret_name, epoch, secret_value)
             return secret_value
 
         except httpx.HTTPStatusError as e:
@@ -275,9 +283,9 @@ class CyberArkSecretManager(BaseSecretManager):
         secret_name: str,
         secret_value: str,
         description: str | None = None,
-        optional_params: dict | None = None,
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
-        tags: dict | list | None = None,
+        tags: Mapping[str, object] | Sequence[object] | None = None,
     ) -> dict[str, object]:
         """
         Writes a secret to CyberArk Conjur using an async HTTPX client.
@@ -322,9 +330,9 @@ class CyberArkSecretManager(BaseSecretManager):
         self,
         secret_name: str,
         recovery_window_in_days: int | None = 7,
-        optional_params: dict | None = None,
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
-    ) -> dict:
+    ) -> dict[str, str]:
         """
         CyberArk Conjur does not support direct secret deletion via API.
         Secrets can only be removed through policy updates.
@@ -357,7 +365,7 @@ class CyberArkSecretManager(BaseSecretManager):
         new_secret_value: str,
         optional_params: dict | None = None,
         timeout: float | httpx.Timeout | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         return await super().async_rotate_secret(
             current_secret_name,
             new_secret_name,

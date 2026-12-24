@@ -129,7 +129,7 @@ class SkillPromptInjectionHandler:
 
     def inject_skill_content_to_messages(
         self, data: dict, skill_contents: list[str], use_anthropic_format: bool = False
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Inject skill content into the system prompt.
 
@@ -156,7 +156,9 @@ class SkillPromptInjectionHandler:
         if use_anthropic_format:
             # Anthropic messages API: use top-level 'system' parameter
             current_system: Final = data.get("system", "")
-            if current_system:
+            if isinstance(current_system, list) and current_system:
+                return {**data, "system": [*current_system, {"type": "text", "text": skill_section.strip()}]}
+            if current_system and not isinstance(current_system, list):
                 data["system"] = current_system + skill_section
             else:
                 data["system"] = skill_section.strip()
@@ -199,7 +201,7 @@ class SkillPromptInjectionHandler:
             OpenAI-style tool definition
         """
         # Format module list for description
-        module_examples: Final = []
+        module_examples: Final[list[str]] = []
         for mod in skill_modules[:5]:  # Limit to 5 examples
             if mod.endswith(".py"):
                 # Convert path to import: "core/gif_builder.py" -> "from core.gif_builder import ..."

@@ -7,11 +7,11 @@ import pytest
 
 from litellm import Router
 from litellm._internal_context import current_service_target
-from litellm.caching.redis_batch import drain_post_call_redis_batches, request_redis_batch_scope
+from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.caching.redis_cache import RedisCache
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
-from litellm.rust_bridge._native import NativeRedisClient
+from litellm.rust_bridge._rust import RedisClient
 from litellm.types.utils import ModelResponse
 from tests.unit.caching.redis_batch_double import FakeNatives, fake_send
 
@@ -30,7 +30,7 @@ class FakeUsage:
     counts: dict[UsageCounter, float] = field(default_factory=dict)
     calls: list[tuple[str, object, str | None]] = field(default_factory=list)
 
-    def attach(self, client: NativeRedisClient, /) -> bool:
+    def attach(self, client: RedisClient, /) -> bool:
         attached: Final = not self.has_redis
         self.has_redis = True
         return attached
@@ -106,6 +106,10 @@ async def test_counters_cross_the_bridge_as_domain_tuples_under_the_router_usage
             "dep:openai/gpt-5.4-nano:rpm:12-34",
         ),
         (UsageCounter.for_deployment(f"{7}", f"{None}", "tpd", "2026-11-10"), "7:None:tpd:2026-11-10"),
+        (
+            UsageCounter.for_deployment("azure:eu", "openai/m:free", "rpm", "12-34"),
+            "azure%3Aeu:openai/m:free:rpm:12-34",
+        ),
     ],
 )
 def test_counters_count_under_mains_keys(counter: UsageCounter, key: str) -> None:
@@ -158,9 +162,9 @@ async def test_inside_a_request_deployment_increments_go_out_on_their_own_trip_l
     natives: Final = FakeNatives()
 
     await store.increment_deployment("dep", "model", "12-34", 7.5, 1)
-    with request_redis_batch_scope(post_call_deadline=60, native_factory=natives, native_send_factory=fake_send):  # pyright: ignore[reportArgumentType]  # test double
+    with request_redis_batch_scope(post_call_deadline=60, native_factory=natives, native_send_factory=fake_send) as request:  # pyright: ignore[reportArgumentType]  # test double
         await store.increment_deployment("dep", "model", "12-34", 2, 1)
-    await drain_post_call_redis_batches()
+        await request.flush_post_call()
 
     assert [call[0] for call in handle.calls] == ["deployment", "deployment"]
     assert all(not native.events for native in natives.built)

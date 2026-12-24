@@ -23,8 +23,8 @@ interface ModelGroupInfo {
 
 const DECISION_AND_CHAT_MODELS: ModelGroupInfo[] = [
   { model_group: "gpt-5.5", mode: "chat" },
-  { model_group: "jev-latest", mode: "evaluation" },
-  { model_group: "pplx-decider", mode: "evaluation" },
+  { model_group: "jev-latest", mode: "decisions" },
+  { model_group: "pplx-decider", mode: "decisions" },
 ];
 
 const responseBody: SystemOneResponse = {
@@ -229,6 +229,38 @@ describe("SystemOneUI integration", () => {
       model: "jev-latest",
       questions: { has_repro_steps: { type: "noul" } },
     });
+  });
+
+  it("shows every selected choice of a multi-select answer", async () => {
+    const user = userEvent.setup();
+    mockModelLookup.mockResolvedValue(modelGroupInfoResponse(DECISION_AND_CHAT_MODELS));
+    mockFetch.mockResolvedValueOnce(
+      createResponse({
+        model: "eevo-1.4",
+        answers: {
+          defects: {
+            type: "choice",
+            multiple: true,
+            choices: ["scratch", "dent"],
+            probabilities: { scratch: 0.91, dent: 0.66, stain: 0.08 },
+          },
+        },
+      }),
+    );
+    await renderPopulated(<SystemOneUI accessToken="session-key" />);
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Decision model" })).toHaveValue("jev-latest"));
+    await user.click(screen.getByRole("button", { name: "Send" }));
+
+    expect(await screen.findByText("Selected choices")).toBeInTheDocument();
+    expect(screen.getAllByText("scratch")).toHaveLength(2);
+    expect(screen.getAllByText("dent")).toHaveLength(2);
+    expect(screen.getAllByText("stain")).toHaveLength(1);
+    expect(screen.getByRole("meter", { name: "scratch probability" })).toHaveAttribute(
+      "aria-valuetext",
+      "91%, selected",
+    );
+    expect(screen.getByRole("meter", { name: "dent probability" })).toHaveAttribute("aria-valuetext", "66%, selected");
+    expect(screen.getByRole("meter", { name: "stain probability" })).toHaveAttribute("aria-valuetext", "8%");
   });
 
   it("sends each endpoint's real shape and switches existing responses between cards and JSON without resending", async () => {
@@ -473,7 +505,7 @@ describe("SystemOneUI integration", () => {
   it("routes a configured TypeSafe model through the same proxy endpoint", async () => {
     const user = userEvent.setup();
     mockModelLookup.mockResolvedValue(
-      modelGroupInfoResponse([{ model_group: "typesafe/jev-latest", mode: "evaluation" }]),
+      modelGroupInfoResponse([{ model_group: "typesafe/jev-latest", mode: "decisions" }]),
     );
     await renderPopulated(<SystemOneUI accessToken="session-key" />);
     await waitFor(() =>

@@ -35,15 +35,15 @@ class AzureFoundryFlux2ImageEditConfig(OpenAIImageEditConfig):
     with the image passed as base64 in JSON body.
     """
 
-    def get_supported_openai_params(self, model: str) -> list:
-        return AzureFoundryFluxImageGenerationConfig().get_supported_openai_params(model)
+    def get_supported_openai_params(self, model: str) -> list[str]:  # mutable-ok: BaseImageEditConfig contract
+        return [*AzureFoundryFluxImageGenerationConfig().get_supported_openai_params(model)]
 
     def map_openai_params(
         self,
         image_edit_optional_params: ImageEditOptionalRequestParams,
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Map OpenAI params to FLUX 2 params.
         FLUX 2 uses the same param names as OpenAI for supported params.
@@ -63,19 +63,19 @@ class AzureFoundryFlux2ImageEditConfig(OpenAIImageEditConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         api_key: str | None = None,
-        litellm_params: dict | None = None,
+        litellm_params: Mapping[str, object] | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Validate Azure AI Foundry environment and set up authentication
         """
         headers.update(
             {
                 **get_azure_ai_auth_headers(
-                    api_key=AzureFoundryModelInfo.get_api_key(api_key),
+                    api_key=AzureFoundryModelInfo.get_api_key(api_key, litellm_params=litellm_params),
                     litellm_params=litellm_params,
                     api_key_header="Api-Key",
                 ),
@@ -88,11 +88,11 @@ class AzureFoundryFlux2ImageEditConfig(OpenAIImageEditConfig):
         self,
         model: str,
         prompt: str | None,
-        image: FileTypes | Sequence[FileTypes] | None,
-        image_edit_optional_request_params: dict,
+        image: FileTypes | Sequence[FileTypes | None] | None,
+        image_edit_optional_request_params: Mapping[str, object],
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> tuple[dict, RequestFiles]:
+        headers: Mapping[str, str],
+    ) -> tuple[dict[str, object], RequestFiles]:
         """
         Transform image edit request for FLUX 2.
 
@@ -100,21 +100,23 @@ class AzureFoundryFlux2ImageEditConfig(OpenAIImageEditConfig):
         with the image passed as base64 in the JSON body.
         """
         if prompt is None:
-            raise ValueError("FLUX 2 image edit requires a prompt.")
+            raise self._bad_request("FLUX 2 image edit requires a prompt.", model)
 
         if image is None:
-            raise ValueError("FLUX 2 image edit requires an image.")
+            raise self._bad_request("FLUX 2 image edit requires an image.", model)
 
         images: Final[Sequence[object]] = [*image] if isinstance(image, list) else [image]
         if not images:
-            raise ValueError("FLUX 2 image edit requires at least one image.")
+            raise self._bad_request("FLUX 2 image edit requires at least one image.", model)
         max_reference_images: Final = 10 if "flex" in model.lower() else 8
         if len(images) > max_reference_images:
-            raise ValueError(f"{model} supports at most {max_reference_images} reference images.")
+            raise self._bad_request(f"{model} supports at most {max_reference_images} reference images.", model)
 
         reference_images: Final[Mapping[str, str]] = MappingProxyType(
             {
-                "input_image" if index == 1 else f"input_image_{index}": self._convert_image_to_base64(reference_image)
+                "input_image" if index == 1 else f"input_image_{index}": self._convert_image_to_base64(
+                    reference_image, model
+                )
                 for index, reference_image in enumerate(images, start=1)
             }
         )
@@ -126,7 +128,11 @@ class AzureFoundryFlux2ImageEditConfig(OpenAIImageEditConfig):
         }
         return request_body, []
 
-    def _convert_image_to_base64(self, image: object) -> str:
+    @staticmethod
+    def _bad_request(message: str, model: str) -> litellm.BadRequestError:
+        return litellm.BadRequestError(message=message, model=model, llm_provider="azure_ai")
+
+    def _convert_image_to_base64(self, image: object, model: str) -> str:
         """Convert image file to base64 string"""
         if isinstance(image, BufferedReader):
             image_bytes = image.read()
@@ -136,7 +142,7 @@ class AzureFoundryFlux2ImageEditConfig(OpenAIImageEditConfig):
         elif has_attributes(image, _BinaryReadable, "read"):
             image_bytes = image.read()
         else:
-            raise ValueError(f"Unsupported image type: {type(image)}")
+            raise self._bad_request(f"Unsupported image type: {type(image)}", model)
 
         return base64.b64encode(image_bytes).decode("utf-8")
 

@@ -251,6 +251,143 @@ async fn rejects_description_that_would_replace_the_secret_value(token_values: V
 
 #[rstest]
 #[tokio::test]
+async fn hcp_vault_data_key_names_the_field_read_and_written_unless_the_context_overrides_it() {
+    let server: MockServer = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/secret/data/name"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(read_response(json!({
+                "api_key": "global",
+                "alternate": "override"
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/secret/data/name"))
+        .and(body_json(json!({"data": {"api_key": "value"}})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(write_response(2)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let manager: HashicorpVault = manager(
+        &server,
+        &[
+            ("HCP_VAULT_TOKEN", "token"),
+            ("HCP_VAULT_DATA_KEY", " api_key "),
+        ],
+    );
+    let alternate = HashicorpOperationContext {
+        data_key: Some("alternate".to_owned()),
+        ..HashicorpOperationContext::default()
+    };
+
+    assert_eq!(
+        manager
+            .async_read_secret("name")
+            .await
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "global"
+    );
+    assert_eq!(
+        BaseSecretManager::async_read_secret(&manager, "name", &alternate)
+            .await
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "override"
+    );
+    manager
+        .async_write_secret("name", SecretValue::new("value".to_owned()), None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn primary_secret_reads_return_the_reference_field_from_the_configured_location() {
+    let server: MockServer = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/secret/data/litellm/provider-keys"))
+        .and(header("X-Vault-Namespace", "teams/a"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(read_response(json!({
+                "api_key": "decoy",
+                "FIRST_KEY": "first",
+                "WANTED_KEY": "wanted"
+            }))),
+        )
+        .mount(&server)
+        .await;
+    let manager: HashicorpVault = manager(
+        &server,
+        &[
+            ("HCP_VAULT_TOKEN", "token"),
+            ("HCP_VAULT_SECRET_NAMESPACE", "teams/a"),
+            ("HCP_VAULT_PATH_PREFIX", "litellm"),
+            ("HCP_VAULT_DATA_KEY", "api_key"),
+        ],
+    );
+
+    let wanted = manager
+        .async_read_primary_secret_field("provider-keys", "WANTED_KEY")
+        .await
+        .unwrap();
+    let absent = manager
+        .async_read_primary_secret_field("provider-keys", "ABSENT_KEY")
+        .await
+        .unwrap();
+
+    assert_eq!(wanted.as_ref().map(SecretValue::expose), Some("wanted"));
+    assert!(absent.is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn primary_secret_fields_come_from_one_cached_version_of_the_secret() {
+    let server: MockServer = MockServer::start().await;
+    let serve = |fields: serde_json::Value| {
+        Mock::given(method("GET"))
+            .and(path("/v1/secret/data/provider-keys"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(read_response(fields)))
+    };
+    serve(json!({
+        "AWS_ACCESS_KEY_ID": "old-id",
+        "AWS_SECRET_ACCESS_KEY": "old-secret"
+    }))
+    .mount(&server)
+    .await;
+    let manager: HashicorpVault = manager(&server, &[("HCP_VAULT_TOKEN", "token")]);
+    let first_id = manager
+        .async_read_primary_secret_field("provider-keys", "AWS_ACCESS_KEY_ID")
+        .await
+        .unwrap();
+
+    server.reset().await;
+    serve(json!({
+        "AWS_ACCESS_KEY_ID": "new-id",
+        "AWS_SECRET_ACCESS_KEY": "new-secret",
+        "AWS_SESSION_TOKEN": "new-token"
+    }))
+    .mount(&server)
+    .await;
+    let token = manager
+        .async_read_primary_secret_field("provider-keys", "AWS_SESSION_TOKEN")
+        .await
+        .unwrap();
+    let secret = manager
+        .async_read_primary_secret_field("provider-keys", "AWS_SECRET_ACCESS_KEY")
+        .await
+        .unwrap();
+
+    assert_eq!(first_id.as_ref().map(SecretValue::expose), Some("old-id"));
+    assert!(token.is_none());
+    assert_eq!(secret.as_ref().map(SecretValue::expose), Some("old-secret"));
+}
+
+#[rstest]
+#[tokio::test]
 async fn reads_cache_each_data_key_for_the_same_vault_path(token_values: Vec<(&str, &str)>) {
     let server: MockServer = MockServer::start().await;
     Mock::given(method("GET"))
