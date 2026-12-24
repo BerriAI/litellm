@@ -4591,6 +4591,7 @@ class LiteLLMCompletionResponsesConfig:
             message.model_copy(
                 update={
                     "id": message.id if index == 0 else f"msg_{uuid.uuid4()}",
+                    "status": message.status if index == len(texts) - 1 and written[-1][0] else "completed",
                     "content": [
                         OutputText(
                             type="output_text",

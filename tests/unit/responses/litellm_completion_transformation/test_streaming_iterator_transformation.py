@@ -2983,3 +2983,53 @@ async def test_a_refusal_right_after_thinking_written_after_text_completes_as_it
         ["output_text"],
         ["refusal"],
     ]
+
+
+_PLAN: Final = "I will check Linz first. "
+
+
+@pytest.mark.parametrize(
+    ("chunks_after_the_plan", "message_statuses"),
+    [
+        pytest.param(
+            (
+                _thinking_chunk("Linz or Graz? Linz.", "sig-over-the-plan", len(_PLAN)),
+                _chunk("Checking Linz", finish_reason="length"),
+            ),
+            ["completed", "incomplete"],
+            id="cut_on_the_text_after_the_thinking",
+        ),
+        pytest.param(
+            (_thinking_chunk("Linz or Graz? Li", "sig-cut", len(_PLAN)), _chunk("", finish_reason="length")),
+            ["completed"],
+            id="cut_on_the_thinking",
+        ),
+        pytest.param(
+            (
+                _thinking_chunk("Linz or Graz? Linz.", "sig-over-the-plan", len(_PLAN)),
+                _refusal_chunk("I can't help."),
+                _chunk("", finish_reason="content_filter"),
+            ),
+            ["completed", "incomplete"],
+            id="refused_after_the_thinking",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_cut_turn_that_wrote_thinking_after_text_marks_only_its_last_written_message_incomplete(
+    chunks_after_the_plan: tuple[ModelResponseStream, ...], message_statuses: list[str]
+) -> None:
+    iterator: Final = _build_iterator(
+        [_thinking_chunk("Which warehouse first?", "sig-over-nothing", None), _chunk(_PLAN), *chunks_after_the_plan]
+    )
+
+    events: Final = [event async for event in iterator]
+
+    done_messages: Final = [
+        (event.item.id, event.item.status)
+        for event in events
+        if event.type == "response.output_item.done" and event.item.type == "message"
+    ]
+    finished: Final = next(event.response.output for event in events if event.type == "response.incomplete")
+    assert done_messages == [(item.id, item.status) for item in finished if item.type == "message"]
+    assert [status for _, status in done_messages] == message_statuses
