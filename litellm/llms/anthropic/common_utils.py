@@ -177,7 +177,7 @@ _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
 _CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
-_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d{1,8}")
+_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"[0-9]{1,8}")
 _CLAUDE_CODE_TAG_WORD: Final = r"[A-Za-z]{1,16}[0-9]{0,3}"
 _CLAUDE_CODE_TAG_PATTERN: Final = rf"(?=.{{1,32}}\Z){_CLAUDE_CODE_TAG_WORD}(?:[_.-]{_CLAUDE_CODE_TAG_WORD})*"
 _CLAUDE_CODE_TAG_RE: Final = re.compile(_CLAUDE_CODE_TAG_PATTERN)
@@ -201,9 +201,13 @@ _CLAUDE_CODE_BILLING_FIELD_VALUES: Final = MappingProxyType(
         "cc_turn_origin": re.compile("|".join(map(re.escape, _CLAUDE_CODE_TURN_ORIGINS))),
         "cc_prompt_index": _CLAUDE_CODE_COUNTER_RE,
         "cc_turn_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_prev_prompt_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_prev_turn_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_expect_cached": _CLAUDE_CODE_COUNTER_RE,
         "cc_entrypoint": re.compile(rf"claude-desktop-3p|{_CLAUDE_CODE_TAG_PATTERN}"),
         "cc_gateway": re.compile(r"1|env"),
         "cc_prev_req": re.compile(rf"req_01[0-9A-Za-z]{{20,24}}|{_CLAUDE_CODE_TAG_PATTERN}"),
+        "cc_prev_msg": re.compile(rf"msg_01[0-9A-Za-z]{{20,24}}|{_CLAUDE_CODE_TAG_PATTERN}"),
         "cc_project": re.compile(rf"claude_proj_01[0-9A-Za-z]{{20,24}}|{_CLAUDE_CODE_TAG_PATTERN}"),
     }
 )
