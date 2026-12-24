@@ -5349,17 +5349,11 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
             failure_spend_rows.append((provider_finished.is_set(), getattr(usage, "completion_tokens", None)))
 
     limiter: Final = ParallelRequestLimiterHook(InternalUsageCache(DualCache()))
+    slot_limiters: Final = () if max_parallel_requests is None else (native_parallel_request_limiter(limiter), limiter)
     monkeypatch.setattr(
         litellm,
         "callbacks",
-        [
-            RefusingHook(),
-            SpendRowRecorder(),
-            FailureHook(),
-            native_parallel_request_limiter(limiter),
-            limiter,
-            *usage_callbacks,
-        ],
+        [RefusingHook(), SpendRowRecorder(), FailureHook(), *slot_limiters, *usage_callbacks],
     )
     spend_rows: Final = _SpendRows()
     logging_obj: Final = _refused_stream_logging_obj(spend_rows, custom_llm_provider, model)
@@ -5425,7 +5419,8 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
     proxy_logging_obj: Final = SlotRecordingProxyLogging(
         user_api_key_cache=DualCache(), price_read_messages_stream=price_read_messages_stream
     )
-    proxy_logging_obj.proxy_hook_mapping["parallel_request_limiter"] = limiter
+    if slot_limiters:
+        proxy_logging_obj.proxy_hook_mapping["parallel_request_limiter"] = limiter
     if customer_spend_webhook is not None:
         proxy_logging_obj.slack_alerting_instance.update_values(alerting=["webhook"])
         monkeypatch.setattr(proxy_logging_obj.slack_alerting_instance, "send_webhook_alert", customer_spend_webhook)
