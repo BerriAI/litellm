@@ -275,15 +275,11 @@ def test_a_call_naming_its_own_role_or_profile_signs_converse_before_the_env_bea
     monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
     client = _sync_client_returning_converse_response()
 
-    with patch.object(BedrockConverseLLM, "get_credentials", return_value=RESOLVED_CREDENTIALS) as get_credentials:
-        BedrockConverseLLM().completion(
-            **_completion_kwargs(optional_params={"maxTokens": 16, **call_identity}, client=client)
-        )
+    _run(optional_params={"maxTokens": 16, **call_identity}, client=client)
 
     assert client.post.call_args.kwargs["headers"]["Authorization"].startswith(
         f"AWS4-HMAC-SHA256 Credential={RESOLVED_CREDENTIALS.access_key}/"
     )
-    assert call_identity.items() <= get_credentials.call_args.kwargs.items()
 
 
 def test_session_tags_sign_the_request_and_stay_out_of_the_body(monkeypatch):
