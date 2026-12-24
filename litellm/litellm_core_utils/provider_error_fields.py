@@ -46,10 +46,11 @@ _LITELLM_ADDED_LINE: Final = re.compile(
     + r"|During handling of the above exception, another exception occurred):\n"
 )
 _FALLBACK_SKIPPED_SENTENCE: Final = (
-    r" Fallback to [^\n]*? was skipped because (?:the caller is not authorized to call (?:it|them)"
+    r" Fallback to [^ ,\n]+(?:, [^ ,\n]+)* was skipped because (?:the caller is not authorized to call (?:it|them)"
     r"|the caller is over budget for (?:it|them)|the caller is over its per-model rate limit for (?:it|them)"
     r"|(?:it|they) cannot serve this call type)\."
 )
+_TRUNCATED_DETAIL_NOTE_LEAD: Final = re.compile(r"\.\.\. \[truncated ")
 _TRUNCATED_DETAIL_NOTE: Final = re.compile(
     r"\.\.\. \[truncated \d+ characters\](?:" + _FALLBACK_SKIPPED_SENTENCE + r")*\Z"
 )
@@ -175,8 +176,8 @@ def _backslash_run(text: str, position: int) -> int:
 
 
 def _cut_off_end(text: str, start: int, limit: int) -> int:
-    note: Final = _TRUNCATED_DETAIL_NOTE.search(text, start, limit)
-    return limit if note is None else note.start()
+    leads: Final = tuple(lead.start() for lead in _TRUNCATED_DETAIL_NOTE_LEAD.finditer(text, start, limit))
+    return next((lead for lead in reversed(leads) if _TRUNCATED_DETAIL_NOTE.match(text, lead, limit)), limit)
 
 
 def _bracket_value_end(text: str, start: int, opening: str, skip: re.Pattern[str], limit: int) -> int:

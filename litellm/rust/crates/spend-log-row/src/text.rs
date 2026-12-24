@@ -35,8 +35,8 @@ static LITELLM_ADDED_LINE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static TRUNCATED_DETAIL_NOTE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"\.\.\. \[truncated \d+ characters\]",
-        r"(?: Fallback to [^\n]*? was skipped because (?:the caller is not authorized to call (?:it|them)",
+        r"\A\.\.\. \[truncated \d+ characters\]",
+        r"(?: Fallback to [^ ,\n]+(?:, [^ ,\n]+)* was skipped because (?:the caller is not authorized to call (?:it|them)",
         r"|the caller is over budget for (?:it|them)|the caller is over its per-model rate limit for (?:it|them)",
         r"|(?:it|they) cannot serve this call type)\.)*\z",
     ))
@@ -147,10 +147,14 @@ fn bracket_end(text: &[u8], start: usize, opening: u8, quoting: Quoting) -> Opti
     None
 }
 
+const TRUNCATED_DETAIL_NOTE_LEAD: &str = "... [truncated ";
+
 fn cut_off_end(text: &str, start: usize, limit: usize) -> usize {
-    TRUNCATED_DETAIL_NOTE
-        .find(&text[start..limit])
-        .map_or(limit, |note| start + note.start())
+    text[start..limit]
+        .rmatch_indices(TRUNCATED_DETAIL_NOTE_LEAD)
+        .map(|(offset, _)| start + offset)
+        .find(|&lead| TRUNCATED_DETAIL_NOTE.is_match(&text[lead..limit]))
+        .unwrap_or(limit)
 }
 
 fn next_added_line(added_lines: &[usize], position: usize, text_end: usize) -> usize {
@@ -549,6 +553,14 @@ mod tests {
     )]
     #[case::cut_string_quoting_the_truncation_note_and_a_skip_sentence_runs_to_the_end(
         "{\"input\": \"pasted ... [truncated 9 characters] Fallback to x was skipped because it cannot serve this call type. then secret tail",
+        "{\"input\": \"REDACTED_BY_LITELM\""
+    )]
+    #[case::string_quoting_the_truncation_note_before_the_router_note_and_a_skipped_fallback(
+        "{\"input\": \"pasted ... [truncated 9 characters] Fallback to secret-a secret secret... [truncated 812 characters] Fallback to s-4.1 was skipped because the caller is not authorized to call it.",
+        "{\"input\": \"REDACTED_BY_LITELM\"... [truncated 812 characters] Fallback to s-4.1 was skipped because the caller is not authorized to call it."
+    )]
+    #[case::cut_string_with_words_between_quoted_skip_sentences_runs_to_the_end(
+        "{\"input\": \"x ... [truncated 9 characters] Fallback to y was skipped because it cannot serve this call type. secret tail Fallback to z was skipped because it cannot serve this call type.",
         "{\"input\": \"REDACTED_BY_LITELM\""
     )]
     fn ends_a_cut_off_value_where_litellm_adds_text(#[case] text: &str, #[case] redacted: &str) {

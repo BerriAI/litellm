@@ -5093,13 +5093,18 @@ TRUNCATION_NOTE: Final = TRUNCATED_ECHO[TRUNCATED_ECHO.rindex("... [truncated ")
 
 def _skipped_fallbacks(per_reason: int) -> tuple[SkippedFallbackTarget, ...]:
     return tuple(
-        SkippedFallbackTarget(f"{reason.value}-{index}", reason)
+        SkippedFallbackTarget(f"{reason.value}-4.{index}", reason)
         for reason, index in itertools.product(FallbackSkipReason, range(per_reason))
     )
 
 
 def _outcome_after_skips(detail: str, skipped: tuple[SkippedFallbackTarget, ...]) -> str:
     return format_fallback_outcome_message("m", ["f", *(target.target for target in skipped)], detail, skipped=skipped)
+
+
+QUOTED_NOTE_ECHO: Final = truncate_fallback_error_detail(
+    '{"input": "pasted ... [truncated 9 characters] Fallback to secret-a ' + "secret " * 400
+)
 
 
 def _chained_traceback(cause_message: str) -> str:
@@ -5178,6 +5183,18 @@ def _chained_traceback(cause_message: str) -> str:
             "type. then secret tail",
             '{"input": "REDACTED_BY_LITELM"',
         ),
+        (
+            _outcome_after_skips(QUOTED_NOTE_ECHO, _skipped_fallbacks(1)),
+            _outcome_after_skips(
+                '{"input": "REDACTED_BY_LITELM"' + QUOTED_NOTE_ECHO[QUOTED_NOTE_ECHO.rindex("... [truncated ") :],
+                _skipped_fallbacks(1),
+            ),
+        ),
+        (
+            '{"input": "x ... [truncated 9 characters] Fallback to y was skipped because it cannot serve this call type. '
+            "secret tail Fallback to z was skipped because it cannot serve this call type.",
+            '{"input": "REDACTED_BY_LITELM"',
+        ),
     ],
     ids=[
         "string_before_the_router_line",
@@ -5197,6 +5214,8 @@ def _chained_traceback(cause_message: str) -> str:
         "string_before_the_router_truncation_note_and_one_skipped_fallback_per_reason",
         "string_before_the_router_truncation_note_and_two_skipped_fallbacks_per_reason",
         "cut_string_quoting_the_truncation_note_and_a_skip_sentence_runs_to_the_end",
+        "string_quoting_the_truncation_note_before_the_router_note_and_a_skipped_fallback",
+        "cut_string_with_words_between_quoted_skip_sentences_runs_to_the_end",
     ],
 )
 def test_redact_prompt_leaks_ends_a_cut_off_value_where_litellm_adds_text(error_text: str, redacted: str) -> None:
