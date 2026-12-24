@@ -666,6 +666,8 @@ class TestLangsmithRootRunIdConsistency:
             {"run_id": " " + CALLER_RUN_ID.replace("-", "")[1:]},
             {"run_id": "+" + CALLER_RUN_ID.replace("-", "")[1:]},
             {"run_id": CALLER_RUN_ID.replace("-", "")[:4] + "_" + CALLER_RUN_ID.replace("-", "")[5:]},
+            {"id": "", "run_id": CALLER_RUN_ID},
+            {"id": None, "run_id": CALLER_RUN_ID},
         ],
         ids=[
             "not-a-uuid",
@@ -677,6 +679,8 @@ class TestLangsmithRootRunIdConsistency:
             "space-and-31-hex-digits",
             "plus-and-31-hex-digits",
             "underscore-in-31-hex-digits",
+            "empty-id-beside-a-valid-run-id",
+            "null-id-beside-a-valid-run-id",
         ],
     )
     def test_a_caller_run_id_langsmith_would_refuse_is_replaced_with_a_minted_root_run(self, run_ids):
@@ -699,7 +703,6 @@ class TestLangsmithRootRunIdConsistency:
             ({"run_id": OtherLibraryUuid()}, CALLER_RUN_ID),
             ({"id": CALLER_RUN_ID, "run_id": OTHER_RUN_ID}, CALLER_RUN_ID),
             ({"id": "my-request-42", "run_id": CALLER_RUN_ID}, CALLER_RUN_ID),
-            ({"id": "", "run_id": CALLER_RUN_ID}, CALLER_RUN_ID),
         ],
         ids=[
             "uppercase",
@@ -710,7 +713,6 @@ class TestLangsmithRootRunIdConsistency:
             "other-library-uuid-object",
             "id-wins-over-run-id",
             "malformed-id-falls-back-to-run-id",
-            "empty-id-falls-back-to-run-id",
         ],
     )
     def test_a_caller_run_id_langsmith_takes_names_the_run(self, run_ids, expected):

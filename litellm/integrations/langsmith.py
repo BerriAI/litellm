@@ -44,6 +44,7 @@ _RUN_RESPONSE: Final = TypeAdapter(object)
 # A finished script should not stay open for the full request timeout when LangSmith does not answer
 EXIT_FLUSH_TIMEOUT_SECONDS: Final = 10.0
 _LANGSMITH_ID: Final = re.compile(r"[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_NO_ID: Final = object()
 _UUID_SPELLING: Final = re.compile(rf"(?:urn:uuid:)?(\{{)?({_LANGSMITH_ID.pattern})(?(1)\}})")
 
 
@@ -87,6 +88,16 @@ def _langsmith_id(value: object) -> str | None:
     if canonical is None:
         verbose_logger.debug("Langsmith: ignoring a metadata run id that is not a UUID")
     return canonical
+
+
+def _caller_run_id(metadata: SupportsGet) -> str | None:
+    """A malformed `id` counts as not sent, so `run_id` names the run, while an empty one still gets a fresh id."""
+    explicit_id: Final = metadata.get("id", _NO_ID)
+    if explicit_id is _NO_ID:
+        return _langsmith_id(metadata.get("run_id"))
+    if not explicit_id:
+        return None
+    return _langsmith_id(explicit_id) or _langsmith_id(metadata.get("run_id"))
 
 
 def _langsmith_text(metadata: SupportsGet, key: str, default: str | None, *, null_ok: bool) -> str | None:
@@ -210,7 +221,7 @@ class LangsmithLogger(CustomBatchLogger):
         return {
             "project_name": _langsmith_text(metadata, "project_name", credentials["LANGSMITH_PROJECT"], null_ok=True),
             "run_name": _langsmith_text(metadata, "run_name", self.langsmith_default_run_name, null_ok=False),
-            "run_id": _langsmith_id(metadata.get("id")) or _langsmith_id(metadata.get("run_id")),
+            "run_id": _caller_run_id(metadata),
             "parent_run_id": metadata.get("parent_run_id", None),
             "trace_id": metadata.get("trace_id", None),
             "session_id": metadata.get("session_id", None),
