@@ -1469,6 +1469,17 @@ _ORG_TEAM_ALLOCATION_LOCK_SQL: Final = (
     "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext('org_team_allocation'), hashtext($1))"
 )
 
+_ORG_TEAM_ALLOCATIONS_SQL: Final = """
+SELECT team_id, tpm_limit, rpm_limit,
+       jsonb_strip_nulls(jsonb_build_object(
+           'model_rpm_limit', metadata -> 'model_rpm_limit',
+           'model_tpm_limit', metadata -> 'model_tpm_limit'
+       )) AS metadata
+FROM "LiteLLM_TeamTable"
+WHERE organization_id = $1
+"""
+_TEAM_ALLOCATION_ROWS: Final = TypeAdapter(list[LiteLLM_TeamTable])
+
 
 def _requests_guaranteed_throughput(data: NewTeamRequest | UpdateTeamRequest) -> bool:
     metadata: Final[Mapping[str, object]] = data.metadata or {}
@@ -1492,9 +1503,11 @@ async def _recheck_org_guaranteed_throughput_locked(
     data: NewTeamRequest | UpdateTeamRequest,
 ) -> None:
     """Holds the organization's allocation lock until `tx` ends, so the team write that follows on `tx` is
-    checked against every allocation committed before it."""
+    checked against every allocation committed before it. Saves queue on that lock inside the transaction
+    timeout, so the read under it fetches only the columns the check sums."""
     await tx.query_raw(_ORG_TEAM_ALLOCATION_LOCK_SQL, org_table.organization_id)
-    await _check_org_guaranteed_throughput(org_table, data, tx.litellm_teamtable)
+    rows: Final = await tx.query_raw(_ORG_TEAM_ALLOCATIONS_SQL, org_table.organization_id)
+    _check_org_guaranteed_throughput_against(org_table, data, _TEAM_ALLOCATION_ROWS.validate_python(rows))
 
 
 async def _check_org_guaranteed_throughput(
@@ -1505,11 +1518,18 @@ async def _check_org_guaranteed_throughput(
     teams: Final = await team_table.find_many(
         where={"organization_id": org_table.organization_id},
     )
+    _check_org_guaranteed_throughput_against(
+        org_table, data, [LiteLLM_TeamTable.model_validate(team.model_dump()) for team in teams]
+    )
 
+
+def _check_org_guaranteed_throughput_against(
+    org_table: LiteLLM_OrganizationTable,
+    data: NewTeamRequest | UpdateTeamRequest,
+    teams: Sequence[LiteLLM_TeamTable],
+) -> None:
     updated_team_id: Final = data.team_id if isinstance(data, UpdateTeamRequest) else None
-    team_objs: Final = [
-        LiteLLM_TeamTable.model_validate(team.model_dump()) for team in teams if team.team_id != updated_team_id
-    ]
+    team_objs: Final = [team for team in teams if team.team_id != updated_team_id]
 
     check_org_team_model_specific_limits(
         teams=team_objs,
