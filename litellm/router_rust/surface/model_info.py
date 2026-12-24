@@ -30,9 +30,9 @@ from functools import cache, lru_cache, partial
 from itertools import groupby
 from operator import itemgetter
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Any, Final, Union, cast  # noqa: TID251  # the core's own signatures
+from typing import TYPE_CHECKING, Any, Final, Union, cast  # noqa: TID251  # the core's own signatures, ported unchanged
 
-from pydantic import BaseModel, Strict, TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import overload
 
 import litellm
@@ -159,10 +159,29 @@ def _without_unpriced_bedrock_base_model(entry: object) -> object:
     return without(mapping, "base_model")
 
 
+_GROUP_FIELDS: Final = tuple(ModelGroupInfo.model_fields)
+
+
 @cache
 def _group_field_adapter(field: str) -> TypeAdapter[object]:
-    annotation: Final = ModelGroupInfo.model_fields[field].annotation
-    return TypeAdapter(Annotated[bool, Strict()] if annotation is bool else annotation)
+    return TypeAdapter(ModelGroupInfo.model_fields[field].annotation)
+
+
+def _wire_form(value: object) -> object:
+    return list(value) if isinstance(value, tuple) else value
+
+
+def _already_readable(model_info: Mapping[str, object]) -> bool:
+    """Whether every ``ModelGroupInfo`` field of ``model_info`` already holds the value its validation gives,
+    checked in one validator call so a clean deployment costs no per-field work."""
+    given: Final = {field: model_info[field] for field in _GROUP_FIELDS if model_info.get(field) is not None}
+    if not given:
+        return True
+    try:
+        validated: Final = ModelGroupInfo.model_validate({"model_group": "", "providers": [], **given})
+    except ValidationError:
+        return False
+    return {field: _wire_form(getattr(validated, field)) for field in given} == given
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -171,15 +190,16 @@ class _Readable:
 
 
 def _as_group_field(field: str, value: object) -> _Readable | None:
-    """``value`` as ``ModelGroupInfo`` validates ``field``, or ``None`` when it cannot. A boolean field reads only
-    a JSON boolean. A value validation leaves equal is kept as given, so one that was already valid reaches
-    router-core unchanged."""
+    """``value`` as ``ModelGroupInfo`` validates ``field``, or ``None`` when it cannot. A boolean the validation
+    accepts, and any value it leaves equal, is kept as given, so a value that was already valid reaches
+    router-core as it does without this step."""
     try:
         validated: Final = _group_field_adapter(field).validate_python(value)
     except ValidationError:
         return None
-    readable: Final = list(validated) if isinstance(validated, tuple) else validated
-    return _Readable(value if readable == value else readable)
+    readable: Final = _wire_form(validated)
+    as_given: Final = readable == value or ModelGroupInfo.model_fields[field].annotation is bool
+    return _Readable(value if as_given else readable)
 
 
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
@@ -203,8 +223,10 @@ def _configured_field(field: str, value: object) -> tuple[str, object] | None:
 def _with_model_info_the_group_reads(deployment: Mapping[str, object]) -> Mapping[str, object]:
     """A stored deployment as router-core reads its usage limits and mode, with each ``ModelGroupInfo`` field of
     its ``model_info`` validated and one that does not validate left out, as if it were not set."""
-    configured: Final = _configured_model_info(deployment).items()
-    readable: Final = (_configured_field(field, value) for field, value in configured)
+    configured: Final = as_str_mapping(deployment.get("model_info")) or {}
+    if _already_readable(configured):
+        return deployment
+    readable: Final = (_configured_field(field, value) for field, value in configured.items())
     return {**deployment, "model_info": dict(entry for entry in readable if entry is not None)}
 
 
@@ -708,11 +730,13 @@ class HostModelInfo:
 
     def _model_info_the_group_reads(
         self, model_group: str, merged_info: Mapping[str, object], litellm_model: str, llm_provider: str
-    ) -> dict[str, object]:  # mutable-ok: the wire reads only a dict
+    ) -> Mapping[str, object]:
         """A deployment's merged model info with each ``ModelGroupInfo`` field validated. A value that does not
         validate, whether the deployment set it or it reached the deployment through a cost-map row it shares,
         reads as if the deployment had not set it: the loaded catalog's value, the provider's supported params for
         ``supported_openai_params``, or nothing."""
+        if _already_readable(merged_info):
+            return merged_info
         catalog_key: Final = merged_info.get(COST_MAP_LOOKUP_KEY)
         catalog_row: Final = (
             GetModelCostMap.loaded_model_cost_map().get(catalog_key) if isinstance(catalog_key, str) else None
