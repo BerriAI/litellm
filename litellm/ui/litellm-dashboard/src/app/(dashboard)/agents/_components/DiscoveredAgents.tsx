@@ -108,6 +108,21 @@ function TurnOn({ controls }: { controls: Controls }) {
   );
 }
 
+function Outdated({ onRetry }: { onRetry: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <Alert variant="warning" className="items-center *:[svg]:row-span-1 *:[svg]:translate-y-0 *:[svg]:self-center">
+      <Info />
+      <AlertTitle className="leading-7">{t("agents.discovery.errors.unavailable")}</AlertTitle>
+      <AlertAction>
+        <Button variant="outline" size="sm" className="text-foreground" onClick={onRetry}>
+          {t("shared.errorState.retry")}
+        </Button>
+      </AlertAction>
+    </Alert>
+  );
+}
+
 function SyncAll({ sources, discovery }: { sources: readonly Source[]; discovery: Discovery }) {
   const { t } = useTranslation();
   const active = sources.filter((s) => s.state === "active");
@@ -280,6 +295,7 @@ export function DiscoveredAgents({ token, canWrite, agents, teams, onOpenAgent, 
   return (
     <section className="flex flex-col gap-4">
       {health?.stopped && <ScanningOff controls={controls} />}
+      {failed && !unreachable && <Outdated onRetry={() => discovery.changed()} />}
       <DataTable
         data={rows}
         columns={columns}

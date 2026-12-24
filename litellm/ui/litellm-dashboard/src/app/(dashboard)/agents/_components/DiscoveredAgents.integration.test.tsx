@@ -421,6 +421,25 @@ describe("Loading the list", () => {
   });
 });
 
+describe("A refresh that fails", () => {
+  it("keeps the list, says the gateway cannot be reached and offers Retry", async () => {
+    const server = serve({ listed: [agent("fraud_review")] });
+    open();
+    await rowOf("fraud_review");
+    server.answer = () => failure("unavailable", 503);
+    const later = Date.now() + 10 * 60_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(later);
+    fireEvent(document, new Event("visibilitychange"));
+    expect(await screen.findByText("Can't reach the gateway")).toBeVisible();
+    expect(await rowOf("fraud_review")).toBeVisible();
+    clock.mockRestore();
+    server.answer = undefined;
+    await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByText("Can't reach the gateway")).not.toBeInTheDocument());
+    expect(await rowOf("fraud_review")).toBeVisible();
+  });
+});
+
 describe("Before there is anything to show", () => {
   it("points to the docs when there are no accounts", async () => {
     serve({ sources: [{ ...aws, state: "retired" }] });
