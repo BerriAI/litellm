@@ -1535,6 +1535,17 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         )
 
     @staticmethod
+    def ignores_disabled_thinking(thinking: Mapping[str, object] | None, model: str, custom_llm_provider: str) -> bool:
+        return (
+            thinking is not None
+            and thinking.get("type") == "disabled"
+            and AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider)
+            and not AnthropicModelInfo.supports_model_capability(
+                model, "supports_between_tools_thinking", custom_llm_provider
+            )
+        )
+
+    @staticmethod
     def map_disabled_thinking(
         model: str,
         optional_params: MutableMapping[str, object],  # mutable-ok: in-place out-param, as in _maybe_drop_speed_param
@@ -3095,20 +3106,43 @@ def anthropic_messages_request_without_thinking(request: Mapping[str, object]) -
     )
 
 
+_ADAPTIVE_THINKING: Final[Mapping[str, object]] = MappingProxyType({"type": "adaptive"})
+
+
+def _thinking_the_call_sends(
+    request: Mapping[str, object], model: str, custom_llm_provider: str
+) -> Mapping[str, object] | None:
+    """A request that sets no thinking sends what its ``reasoning_effort`` maps to, and a model that thinks by default
+    reads a missing setting, or a ``disabled`` one it cannot honor, as adaptive."""
+    requested: Final = request.get("thinking")
+    thinking: Final = as_str_mapping(requested)
+    if requested is not None and not AnthropicModelInfo.ignores_disabled_thinking(thinking, model, custom_llm_provider):
+        return thinking
+    reasoning_effort: Final = request.get("reasoning_effort")
+    if requested is None and isinstance(reasoning_effort, str):
+        from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+        return (
+            None
+            if reasoning_effort == "none"
+            else AnthropicConfig.map_reasoning_effort(reasoning_effort, model, custom_llm_provider)
+        )
+    return _ADAPTIVE_THINKING if AnthropicModelInfo.thinks_by_default(model, custom_llm_provider) else None
+
+
 def anthropic_request_dropping_mismatched_thinking(
     request: Mapping[str, object], model: str, custom_llm_provider: str
 ) -> Mapping[str, object]:
     """The provider drops only the thinking blocks bound to another prefix, keeping a binding the caller set. Only
-    adaptive thinking models check the prefix, and one that thinks by default reads an omitted setting as adaptive."""
+    adaptive thinking models check the prefix."""
     if not AnthropicModelInfo.is_adaptive_thinking_model(model, custom_llm_provider):
         return request
-    drop_block: Final = {"prefix_mismatch_behavior": "drop_block"}
-    if request.get("thinking") is None and AnthropicModelInfo.thinks_by_default(model, custom_llm_provider):
-        return MappingProxyType({**request, "thinking": {"type": "adaptive", "block_binding": drop_block}})
-    thinking: Final = validated_object_mapping(request.get("thinking"))
+    thinking: Final = _thinking_the_call_sends(request, model, custom_llm_provider)
     if thinking is None or thinking.get("type") not in ("adaptive", "enabled") or "block_binding" in thinking:
         return request
-    return MappingProxyType({**request, "thinking": {**thinking, "block_binding": drop_block}})
+    return MappingProxyType(
+        {**request, "thinking": {**thinking, "block_binding": {"prefix_mismatch_behavior": "drop_block"}}}
+    )
 
 
 def _litellm_params_of(deployment: Mapping[str, object]) -> Mapping[str, object]:

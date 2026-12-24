@@ -5592,3 +5592,46 @@ async def test_send_dropping_mismatched_thinking_sends_the_drop_only_where_the_m
     assert await send_dropping_mismatched_thinking(send, request_body, caller_request=request_body) == "sent"
 
     assert send.await_args.args[0].get("thinking") == sent_thinking
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("model", "fields", "sent_thinking"),
+    [
+        (
+            "claude-fable-5-2",
+            {"reasoning_effort": "high"},
+            {"type": "adaptive", "display": "summarized", "block_binding": _DROP_BLOCK},
+        ),
+        (
+            "claude-sonnet-4-6",
+            {"reasoning_effort": "low"},
+            {"type": "adaptive", "display": "summarized", "block_binding": _DROP_BLOCK},
+        ),
+        ("claude-fable-5-2", {"thinking": {"type": "disabled"}}, {"type": "adaptive", "block_binding": _DROP_BLOCK}),
+        ("claude-sonnet-5-5", {"thinking": {"type": "disabled"}}, {"type": "disabled"}),
+    ],
+    ids=[
+        "effort_on_model_thinking_by_default",
+        "effort_on_model_thinking_when_asked",
+        "disabled_on_model_that_cannot_turn_thinking_off",
+        "disabled_on_model_that_thinks_between_tools",
+    ],
+)
+async def test_send_dropping_mismatched_thinking_drops_on_the_thinking_the_call_sends(
+    model: str,
+    fields: dict[str, object],
+    sent_thinking: dict[str, object] | None,
+) -> None:
+    request_body: Final = {
+        "model": model,
+        "custom_llm_provider": "anthropic",
+        "messages": list(_STALE_THINKING_TURN),
+        **fields,
+    }
+    send: Final = AsyncMock(return_value="sent")
+
+    assert await send_dropping_mismatched_thinking(send, request_body, caller_request=request_body) == "sent"
+
+    assert send.await_args.args[0].get("thinking") == sent_thinking

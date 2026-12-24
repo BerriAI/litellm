@@ -405,9 +405,15 @@ pub fn dropping_mismatched_thinking(
         return request;
     }
     let thinking = match request.params.thinking {
-        None if capabilities.thinking_on_by_default => Some(Recognized::Known(
-            dropping_mismatched_blocks(ThinkingConfig::adaptive(None)),
-        )),
+        None => thinking_without_a_setting(request.params.reasoning_effort.as_ref(), capabilities)
+            .map(|thinking| Recognized::Known(dropping_mismatched_blocks(thinking))),
+        Some(Recognized::Known(ThinkingConfig::Disabled(_)))
+            if ignores_disabled_thinking(capabilities) =>
+        {
+            Some(Recognized::Known(dropping_mismatched_blocks(
+                ThinkingConfig::adaptive(None),
+            )))
+        }
         thinking => thinking.map(|thinking| thinking.map_known(dropping_mismatched_blocks)),
     };
     MessagesRequest {
@@ -417,6 +423,27 @@ pub fn dropping_mismatched_thinking(
         },
         ..request
     }
+}
+
+fn thinking_without_a_setting(
+    reasoning_effort: Option<&Recognized<ReasoningEffort>>,
+    capabilities: &MessagesModelCapabilities,
+) -> Option<ThinkingConfig> {
+    match reasoning_effort {
+        Some(Recognized::Known(ReasoningEffort::None)) => None,
+        Some(Recognized::Known(_)) => Some(effort_thinking()),
+        _ => capabilities
+            .thinking_on_by_default
+            .then(|| ThinkingConfig::adaptive(None)),
+    }
+}
+
+fn ignores_disabled_thinking(capabilities: &MessagesModelCapabilities) -> bool {
+    capabilities.thinking_always_on && !capabilities.supports_between_tools_thinking
+}
+
+fn effort_thinking() -> ThinkingConfig {
+    ThinkingConfig::adaptive(Some(ThinkingDisplay::Summarized))
 }
 
 fn dropping_mismatched_blocks(thinking: ThinkingConfig) -> ThinkingConfig {
@@ -537,7 +564,7 @@ fn translate_reasoning_effort(
         if !accepts_effort(capabilities, level) {
             return Err(unsupported_effort(level, &request.model));
         }
-        let adaptive = ThinkingConfig::adaptive(Some(ThinkingDisplay::Summarized));
+        let adaptive = effort_thinking();
         return Ok(MessagesRequest {
             params: MessagesOptionalParams {
                 thinking: Some(

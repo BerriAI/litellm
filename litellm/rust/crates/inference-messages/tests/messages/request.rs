@@ -695,6 +695,60 @@ async fn a_tool_litellm_runs_lets_the_provider_drop_thinking_bound_to_another_pr
     assert_eq!(sent.header("anthropic-beta"), beta);
 }
 
+fn adaptive_model_that_cannot_turn_thinking_off() -> MessagesModelCapabilities {
+    MessagesModelCapabilities {
+        supports_adaptive_thinking: true,
+        thinking_always_on: true,
+        thinking_on_by_default: true,
+        ..MessagesModelCapabilities::default()
+    }
+}
+
+#[rstest]
+#[case::effort_on_a_model_that_thinks_by_default(
+    adaptive_model_thinking_by_default(),
+    json!({"reasoning_effort": "high"}),
+    json!({"type": "adaptive", "display": "summarized", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+)]
+#[case::effort_on_a_model_that_thinks_only_when_asked(
+    adaptive_model(),
+    json!({"reasoning_effort": "low"}),
+    json!({"type": "adaptive", "display": "summarized", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+)]
+#[case::disabled_on_a_model_that_cannot_turn_thinking_off(
+    adaptive_model_that_cannot_turn_thinking_off(),
+    json!({"thinking": {"type": "disabled"}}),
+    json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+)]
+#[tokio::test]
+async fn a_tool_litellm_runs_drops_thinking_on_the_setting_the_call_sends(
+    call: MessagesCall,
+    #[case] capabilities: MessagesModelCapabilities,
+    #[case] fields: Value,
+    #[case] sent_thinking: Value,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        api_key: Some("sk".into()),
+        api_base: Some(upstream.uri()),
+        shaping: MessagesShaping {
+            settings: MessagesSettings {
+                litellm_runs_a_tool: true,
+                ..MessagesSettings::default()
+            },
+            capabilities,
+            ..MessagesShaping::default()
+        },
+        ..with_fields(with_fields(call, json!({"max_tokens": 4096})), fields)
+    })
+    .await;
+
+    let sent = only_request(&upstream).await;
+    assert_eq!(sent.json()["thinking"], sent_thinking);
+    assert_eq!(sent.header("anthropic-beta"), Some(BINDING_BETA));
+}
+
 #[rstest]
 #[case::thinking(
     adaptive_model_thinking_by_default(),
