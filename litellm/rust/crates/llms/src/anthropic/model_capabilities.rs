@@ -74,13 +74,16 @@ pub fn anthropic_model_capabilities(
     let probe = Probe::new(catalog, model, name, provider, declared);
     let thinking_always_on = probe.supports("thinking_always_on");
     let supports_reasoning = probe.supports("supports_reasoning");
+    let supports_between_tools_thinking = probe.supports("supports_between_tools_thinking");
     let capabilities = MessagesModelCapabilities {
         supports_reasoning,
         known_non_reasoning: !supports_reasoning
             && (probe.info.is_some() || declared("supports_reasoning").is_some()),
         supports_adaptive_thinking: probe.supports("supports_adaptive_thinking"),
         thinking_always_on,
-        supports_between_tools_thinking: probe.supports("supports_between_tools_thinking"),
+        supports_between_tools_thinking,
+        known_without_between_tools_thinking: !supports_between_tools_thinking
+            && probe.info.is_some(),
         thinking_on_by_default: thinking_always_on || probe.supports("thinking_on_by_default"),
         supports_legacy_thinking: probe.supports("supports_legacy_thinking"),
         supports_output_config: probe.supports("supports_output_config"),
@@ -665,6 +668,33 @@ mod tests {
             anthropic_model_capabilities(&catalog, model, None, None, &declared)
                 .known_non_reasoning,
             expected
+        );
+    }
+
+    #[rstest]
+    #[case::listed_without_it("anthropic/claude-listed-5", false, true)]
+    #[case::listed_with_it("anthropic/claude-between-5", true, false)]
+    #[case::unlisted("anthropic/my-claude-alias", false, false)]
+    fn only_a_listed_model_is_known_to_lack_between_tools_thinking(
+        #[case] model: &str,
+        #[case] supports: bool,
+        #[case] known_without: bool,
+    ) {
+        let catalog = Catalog::parse(
+            br#"{
+                "claude-listed-5": {"litellm_provider": "anthropic", "mode": "chat", "thinking_always_on": true},
+                "claude-between-5": {"litellm_provider": "anthropic", "mode": "chat", "thinking_always_on": true, "supports_between_tools_thinking": true}
+            }"#,
+        )
+        .unwrap()
+        .value;
+        let capabilities = anthropic_model_capabilities(&catalog, model, None, None, &|_| None);
+        assert_eq!(
+            (
+                capabilities.supports_between_tools_thinking,
+                capabilities.known_without_between_tools_thinking
+            ),
+            (supports, known_without)
         );
     }
 

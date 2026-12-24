@@ -573,20 +573,22 @@ fn drop_unsupported_between_tools_thinking(
     context: &ThinkingContext,
 ) -> MessagesRequest {
     let capabilities = &context.capabilities;
-    if !context.drop_params || capabilities.supports_between_tools_thinking {
+    if !context.drop_params || !capabilities.known_without_between_tools_thinking {
         return request;
     }
     tracing::warn!(
         "Dropping `thinking={{'type': 'between_tools'}}` for model={} (drop_params=True): the model does not support it, so the provider would answer 400. LiteLLM sends `disabled` instead when the model can turn thinking off, and otherwise the model thinks the way it does by default.",
         request.model
     );
-    let thinking = (capabilities.thinking_on_by_default && !capabilities.thinking_always_on)
-        .then(|| Recognized::Known(ThinkingConfig::Disabled(DisabledThinking::default())));
+    let disabled = (capabilities.thinking_on_by_default && !capabilities.thinking_always_on)
+        .then(DisabledThinking::default);
     MessagesRequest {
-        params: MessagesOptionalParams {
-            thinking,
-            ..request.params
-        },
+        params: with_thinking_off(
+            request.params,
+            disabled,
+            ThinkingOff::RequestedByClient,
+            context,
+        ),
         ..request
     }
 }
@@ -1261,6 +1263,21 @@ mod tests {
         serde_json::json!({"max_tokens": 8192, "thinking": {"type": "disabled"}, "output_config": {"effort": "high"}}),
         true
     )]
+    #[case::default_thinking_model_drops_edit_when_unsupported_between_tools_turns_disabled(
+        MessagesModelCapabilities { known_without_between_tools_thinking: true, ..sonnet_5() },
+        serde_json::json!({"max_tokens": 8192, "thinking": {"type": "between_tools"}}),
+        false
+    )]
+    #[case::optional_thinking_model_drops_edit_when_unsupported_between_tools_is_dropped(
+        MessagesModelCapabilities { known_without_between_tools_thinking: true, ..haiku_4_5() },
+        serde_json::json!({"max_tokens": 8192, "thinking": {"type": "between_tools"}}),
+        false
+    )]
+    #[case::always_on_model_keeps_edit_when_unsupported_between_tools_is_dropped(
+        MessagesModelCapabilities { known_without_between_tools_thinking: true, ..fable_5_1() },
+        serde_json::json!({"max_tokens": 8192, "thinking": {"type": "between_tools"}}),
+        true
+    )]
     fn clear_thinking_edit_is_kept_exactly_when_the_request_still_thinks(
         #[case] capabilities: MessagesModelCapabilities,
         #[case] fields: Value,
@@ -1631,20 +1648,29 @@ mod tests {
     }
 
     #[rstest]
-    #[case::dropped_on_always_on_model(fable_5_1(), true, None)]
+    #[case::dropped_on_always_on_model(
+        MessagesModelCapabilities { known_without_between_tools_thinking: true, ..fable_5_1() },
+        true,
+        None
+    )]
     #[case::disabled_on_model_that_thinks_by_default(
-        sonnet_5(),
+        MessagesModelCapabilities { known_without_between_tools_thinking: true, ..sonnet_5() },
         true,
         Some(serde_json::json!({"type": "disabled"}))
     )]
-    #[case::dropped_on_model_that_does_not_think_by_default(haiku_4_5(), true, None)]
+    #[case::dropped_on_model_that_does_not_think_by_default(
+        MessagesModelCapabilities { known_without_between_tools_thinking: true, ..haiku_4_5() },
+        true,
+        None
+    )]
     #[case::kept_on_model_that_has_it(
         MessagesModelCapabilities { supports_between_tools_thinking: true, ..fable_5_1() },
         true,
         Some(serde_json::json!({"type": "between_tools"}))
     )]
+    #[case::kept_on_unlisted_model(fable_5_1(), true, Some(serde_json::json!({"type": "between_tools"})))]
     #[case::kept_without_drop_params(
-        fable_5_1(),
+        MessagesModelCapabilities { known_without_between_tools_thinking: true, ..fable_5_1() },
         false,
         Some(serde_json::json!({"type": "between_tools"}))
     )]

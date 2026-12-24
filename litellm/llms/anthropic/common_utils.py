@@ -1546,6 +1546,18 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         )
 
     @staticmethod
+    def _known_without_between_tools_thinking(
+        model: str, custom_llm_provider: str, deployment_capabilities: Container[str]
+    ) -> bool:
+        from litellm.utils import ModelInfoLookupMiss, lookup_catalog_model_info
+
+        if "supports_between_tools_thinking" in deployment_capabilities or AnthropicModelInfo.supports_model_capability(
+            model, "supports_between_tools_thinking", custom_llm_provider
+        ):
+            return False
+        return not isinstance(lookup_catalog_model_info(model, custom_llm_provider), ModelInfoLookupMiss)
+
+    @staticmethod
     def _drop_unsupported_between_tools_thinking(
         model: str,
         optional_params: MutableMapping[str, object],  # mutable-ok: in-place out-param, as in map_disabled_thinking
@@ -1553,10 +1565,8 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         deployment_capabilities: Container[str],
         drop_params: bool,
     ) -> None:
-        if not (drop_params or litellm.drop_params):
-            return
-        if "supports_between_tools_thinking" in deployment_capabilities or AnthropicModelInfo.supports_model_capability(
-            model, "supports_between_tools_thinking", custom_llm_provider
+        if not (drop_params or litellm.drop_params) or not AnthropicModelInfo._known_without_between_tools_thinking(
+            model, custom_llm_provider, deployment_capabilities
         ):
             return
         litellm.verbose_logger.warning(DROP_BETWEEN_TOOLS_THINKING_WARNING, model)
@@ -1564,8 +1574,9 @@ class AnthropicModelInfo(BaseLLMModelInfo):
             model, custom_llm_provider
         ):
             optional_params["thinking"] = AnthropicThinkingParam(type="disabled")  # rebind-ok: in-place out-param
-            return
-        optional_params.pop("thinking", None)
+        else:
+            optional_params.pop("thinking", None)
+        drop_clear_thinking_edits_for_model(optional_params, model, custom_llm_provider)
 
     @staticmethod
     def map_disabled_thinking(

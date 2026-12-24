@@ -568,6 +568,7 @@ def test_disabled_thinking_becomes_between_tools_or_is_omitted_messages(
         ("claude-sonnet-5-6", True, None),
         ("claude-haiku-5-5", True, {"type": "disabled"}),
         ("claude-sonnet-5-5", True, {"type": "between_tools"}),
+        ("my-claude-gateway-alias", True, {"type": "between_tools"}),
         ("claude-sonnet-5-6", False, {"type": "between_tools"}),
     ],
 )

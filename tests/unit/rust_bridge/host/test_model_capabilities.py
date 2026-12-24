@@ -65,6 +65,25 @@ def test_unmapped_model_keeps_sampling_params_and_no_reasoning_features() -> Non
     assert capabilities["effort_tiers"] == dict.fromkeys(("minimal", "low", "medium", "high", "xhigh", "max"), False)
 
 
+@pytest.mark.parametrize(
+    ("model", "flags", "known_without"),
+    [
+        pytest.param("claude-test-listed-without", {}, True, id="listed-without-it"),
+        pytest.param("claude-test-listed-with", {"supports_between_tools_thinking": True}, False, id="listed-with-it"),
+        pytest.param("my-claude-gateway-alias", None, False, id="unlisted"),
+    ],
+)
+def test_only_a_listed_model_is_projected_as_lacking_between_tools_thinking(
+    monkeypatch: pytest.MonkeyPatch, model: str, flags: dict[str, bool] | None, known_without: bool
+) -> None:
+    if flags is not None:
+        _flag_model(monkeypatch, model, thinking_always_on=True, **flags)
+
+    capabilities: Final = anthropic_model_capabilities(model, "anthropic")
+
+    assert capabilities["known_without_between_tools_thinking"] is known_without
+
+
 def test_capability_source_observes_runtime_registration_changes(monkeypatch: pytest.MonkeyPatch) -> None:
     model: Final = "claude-test-runtime-registration"
     _flag_model(monkeypatch, model, supports_reasoning=True, supports_output_config=True)

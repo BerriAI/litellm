@@ -98,6 +98,9 @@ def _capabilities(fingerprint: _Fingerprint, resolved_model: str, provider: str)
         "supports_adaptive_thinking": supports("supports_adaptive_thinking"),
         "thinking_always_on": supports("thinking_always_on"),
         "supports_between_tools_thinking": supports("supports_between_tools_thinking"),
+        "known_without_between_tools_thinking": AnthropicModelInfo._known_without_between_tools_thinking(  # pyright: ignore[reportPrivateUsage]  # same probe the Python transform runs
+            model, provider, frozenset[str]()
+        ),
         "thinking_on_by_default": AnthropicModelInfo.thinks_by_default(model, provider),
         "supports_legacy_thinking": supports("supports_legacy_thinking"),
         "supports_output_config": supports("supports_output_config"),
