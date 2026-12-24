@@ -222,8 +222,12 @@ v3_blocked_turns: Final = DualCache(
 )
 
 
-def _v3_blocked_turn_key(account: str, agent: str, scope: str, prefix: str) -> str:
-    return _V3_BLOCKED_TURN_KEY_PREFIX + hashlib.sha256(f"{account}\0{agent}\0{scope}\0{prefix}".encode()).hexdigest()
+def _v3_blocked_turn_key(owner: str, scope: str, prefix: str) -> str:
+    return _V3_BLOCKED_TURN_KEY_PREFIX + hashlib.sha256(f"{owner}\0{scope}\0{prefix}".encode()).hexdigest()
+
+
+def _v3_configured_agent(agent_ref: str | None, custom_headers: Mapping[str, str]) -> str:
+    return agent_ref or next((value for name, value in custom_headers.items() if name.lower() == V3_AGENT_HEADER), "")
 
 
 def _v3_remembered_block(value: object) -> _RememberedBlock | None:
@@ -1202,10 +1206,13 @@ class StraikerGuardrail(CustomGuardrail):
         # turn is blocked again here: Straiker de-duplicates turns it has already scored per
         # session and answers a replay `allow`, whatever the original verdict was (measured
         # 2026-09-20). Shared across workers and pods through the proxy's coordination Redis, and
-        # scoped to the Straiker account and the agent a turn is scored under, since Straiker
-        # de-duplicates per agent: another agent scores the same turn afresh.
+        # owned by the Straiker account plus the agent this guardrail is configured with, since
+        # Straiker de-duplicates per agent (measured 2026-12-23): copies of one guardrail share
+        # blocks, two guardrails configured for different agents never answer for each other.
         self._v3_blocked_turns = blocked_turns if blocked_turns is not None else v3_blocked_turns
-        self._v3_account = hashlib.sha256(f"{self.api_base}\0{api_key}".encode()).hexdigest()
+        self._v3_memory_owner = hashlib.sha256(
+            f"{self.api_base}\0{api_key}\0{_v3_configured_agent(self.agent_ref, custom_headers or {})}".encode()
+        ).hexdigest()
         self.source = source
         self.max_retries = max(0, int(max_retries))
         self.initial_backoff = max(0.0, float(initial_backoff))
@@ -1597,7 +1604,6 @@ class StraikerGuardrail(CustomGuardrail):
             )
             payload: Final = _v3_payload(envelope, inputs, request_data, input_type, request_body)
             headers: Final = _v3_headers(request_data, self.agent_ref, self.client, self.format_hint)
-            agent: Final = headers.get(V3_AGENT_HEADER) or ""
             # The memory is scoped by the principal (the user, else the key) and the session
             # together; a request that has neither is never remembered, so two callers never
             # share a block.
@@ -1617,7 +1623,7 @@ class StraikerGuardrail(CustomGuardrail):
                 is_unreachable=False,
             )
 
-        replayed: Final = await self._v3_replayed_block(agent, scope, prefixes) if input_type == "request" else None
+        replayed: Final = await self._v3_replayed_block(scope, prefixes) if input_type == "request" else None
         if replayed is not None:
             self._log_v3_phase(
                 request_data=request_data,
@@ -1669,7 +1675,7 @@ class StraikerGuardrail(CustomGuardrail):
             # not remembered: the question that produced it may be harmless.
             if input_type == "request" and prefixes and parsed.blocked_by:
                 await self._v3_blocked_turns.async_set_cache(
-                    _v3_blocked_turn_key(self._v3_account, agent, scope, prefixes[-1]),
+                    _v3_blocked_turn_key(self._v3_memory_owner, scope, prefixes[-1]),
                     {"message": message, "blocked_by": list(parsed.blocked_by), "turn_id": parsed.turn_id},
                 )
             self._block(
@@ -1681,13 +1687,14 @@ class StraikerGuardrail(CustomGuardrail):
             )
         return inputs
 
-    async def _v3_replayed_block(self, agent: str, scope: str, prefixes: tuple[str, ...]) -> _RememberedBlock | None:
+    async def _v3_replayed_block(self, scope: str, prefixes: tuple[str, ...]) -> _RememberedBlock | None:
         """The block a conversation already earned, when this request repeats or extends a
-        conversation blocked in the same scope (session or principal) for this Straiker account and agent.
+        conversation blocked in the same scope (session or principal) by a guardrail on this
+        Straiker account and configured agent.
         This worker's own copy is read first, so a block it already holds costs no Redis round trip."""
         if not prefixes:
             return None
-        keys: Final = [_v3_blocked_turn_key(self._v3_account, agent, scope, prefix) for prefix in prefixes]
+        keys: Final = [_v3_blocked_turn_key(self._v3_memory_owner, scope, prefix) for prefix in prefixes]
         hit: Final = _v3_first_remembered(
             prefixes, await self._v3_blocked_turns.async_batch_get_cache(keys, local_only=True)
         ) or _v3_first_remembered(
