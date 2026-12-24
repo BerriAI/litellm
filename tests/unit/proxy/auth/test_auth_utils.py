@@ -7356,6 +7356,16 @@ async def test_a_non_numeric_max_request_size_mb_is_ignored_with_one_error_that_
     assert stored_value not in errors[0]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_limit", ["0", "-1", 0, -1.5])
+async def test_a_zero_or_negative_max_request_size_mb_turns_the_limit_off(stored_limit: str | float):
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"max_request_size_mb": stored_limit}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+    ):
+        assert await check_if_request_size_is_safe(request=_request_with_content_length(1024)) is True
+
+
 @pytest.mark.parametrize("allow_client_side_credentials", [False, True])
 @pytest.mark.parametrize("route", ["/model/new", "/model/update", "/model/account-a/update", "/health/test_connection"])
 def test_chatgpt_model_configuration_reaches_role_authorization(

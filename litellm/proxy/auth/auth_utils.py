@@ -23,7 +23,7 @@ from typing import (
 )
 
 from fastapi import HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, PlainValidator, PositiveInt, TypeAdapter, ValidationError
+from pydantic import AllowInfNan, BaseModel, ConfigDict, PlainValidator, PositiveInt, TypeAdapter, ValidationError
 
 import litellm
 from litellm import Router, constants, provider_list
@@ -1756,19 +1756,20 @@ def normalize_request_route(route: str) -> str:
     return route
 
 
-_MAX_REQUEST_SIZE_MB_NUMBER: Final = TypeAdapter[int | float | None](int | float | None)
+_MAX_REQUEST_SIZE_MB_NUMBER: Final = TypeAdapter[int | float | None](int | Annotated[float, AllowInfNan(False)] | None)
 
 
 @lru_cache(maxsize=16)
 def _max_request_size_mb_or_none(raw: float | str | None) -> int | float | None:
     try:
-        return _MAX_REQUEST_SIZE_MB_NUMBER.validate_python(raw)
+        limit: Final = _MAX_REQUEST_SIZE_MB_NUMBER.validate_python(raw)
     except ValidationError:
         verbose_proxy_logger.error(
-            "Ignoring general_settings.max_request_size_mb because its value is not a number. Requests have no "
-            "global size limit until it is set to a number of MB."
+            "Ignoring general_settings.max_request_size_mb because its value is not a finite number. Requests have "
+            "no global size limit until it is set to a number of MB."
         )
         return None
+    return limit if limit is not None and limit > 0 else None
 
 
 def _max_request_size_mb_setting(raw: object) -> int | float | None:

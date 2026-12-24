@@ -5202,10 +5202,11 @@ def test_raw_bytes_given_to_an_organization_member_request_model_raise_a_validat
 
 
 @pytest.mark.parametrize("premium_user", [True, False])
+@pytest.mark.parametrize("stored_limit", ["not-a-number", "inf"])
 def test_a_non_numeric_max_request_size_mb_leaves_every_request_served(
-    premium_user: bool, monkeypatch: pytest.MonkeyPatch
+    stored_limit: str, premium_user: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {"max_request_size_mb": "not-a-number"})
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {"max_request_size_mb": stored_limit})
     monkeypatch.setattr(litellm.proxy.proxy_server, "premium_user", premium_user)
 
     client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
