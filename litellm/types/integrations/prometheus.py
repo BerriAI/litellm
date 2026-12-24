@@ -1040,7 +1040,7 @@ class PrometheusMetricLabels:
     litellm_check_batch_cost_errors_total: list[str] = []  # label: error_type (custom)
 
     litellm_check_batch_cost_last_run_timestamp: list[str] = []
-    litellm_event_loop_lag_seconds: list[str] = []
+    litellm_event_loop_lag_seconds: tuple[str, ...] = ()
 
     # MCP tool call metrics
     litellm_mcp_tool_calls_total: list[str] = [
