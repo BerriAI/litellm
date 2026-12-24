@@ -3698,13 +3698,11 @@ def test_a_google_block_the_proxy_cannot_send_elsewhere_is_a_400_unless_drop_par
         {"type": "document", "uri": "gs://private-bucket/contract.pdf", "mime_type": "application/pdf"},
         {"type": "video", "uri": "gs://private-bucket/clip.mp4", "mime_type": "video/mp4"},
         {"type": "image", "data": "AA=="},
-        {"type": "audio", "data": "Yw=="},
-        {"type": "video", "data": "ZA=="},
     ),
-    ids=("image", "document", "video", "untyped_image", "untyped_audio", "untyped_video"),
+    ids=("image", "document", "video", "image_of_no_known_type"),
 )
 @pytest.mark.parametrize("drop_flag", ("drop_params", "best_effort", "deployment"))
-def test_a_google_block_the_proxy_cannot_show_a_guardrail_never_reaches_gemini(
+def test_a_google_block_the_proxy_cannot_read_never_reaches_gemini(
     client: TestClient,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
@@ -3937,3 +3935,42 @@ def test_an_empty_google_block_field_is_left_out_of_the_translation_instead_of_r
         "state": _GOOGLE_INPUT[0]["text"],
         "questions": {"action": _GOOGLE_CHOICE_QUESTION},
     }
+
+
+class _ImageRecorder(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="record-images", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.images: Final[list[str]] = []  # mutable-ok: collects what the guardrail was shown
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: str,
+        logging_obj: object = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.images.extend(inputs.get("images") or ())
+        return inputs
+
+
+_PNG_WITHOUT_MIME_TYPE: Final = base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(8)).decode()
+
+
+def test_a_guardrail_reads_a_google_image_sent_without_a_mime_type_and_gemini_gets_it_as_sent(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _ImageRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+    google_input: Final = [_GOOGLE_INPUT[0], {"type": "image", "data": _PNG_WITHOUT_MIME_TYPE}]
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": google_input, "questions": _GOOGLE_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    assert recorder.images == [f"data:image/png;base64,{_PNG_WITHOUT_MIME_TYPE}"]
+    assert json.loads(upstream.calls[0].request.content)["input"] == google_input

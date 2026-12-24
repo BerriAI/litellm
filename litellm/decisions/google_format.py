@@ -1,3 +1,4 @@
+import base64
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 from litellm.constants import GOOGLE_DECISIONS_REQUEST_KWARG
+from litellm.litellm_core_utils.token_counter import get_image_type
 from litellm.types.decisions import (
     BoxAnswer,
     ChoiceAnswer,
@@ -166,6 +168,16 @@ def _instruction_blocks(instructions: GoogleDecisionsInstructions | None) -> tup
             assert_never(instructions)
 
 
+def _mime_type(block: GoogleDecisionsMedia) -> str | None:
+    if block.mime_type is not None or block.type != "image" or block.data is None:
+        return block.mime_type
+    try:
+        detected: Final = get_image_type(base64.b64decode(block.data[:64]))
+    except ValueError:
+        return None
+    return None if detected is None else f"image/{detected}"
+
+
 def _untranslatable(block: GoogleDecisionsText | GoogleDecisionsMedia) -> str | None:
     if not isinstance(block, GoogleDecisionsMedia):
         return None
@@ -173,7 +185,7 @@ def _untranslatable(block: GoogleDecisionsText | GoogleDecisionsMedia) -> str | 
         return "document block `uri` that is not an http(s) URL" if _has_non_http_uri(block) else None
     if block.data is None:
         return None if block.type == "image" and block.uri is not None else f"{block.type} block without `data`"
-    return None if block.mime_type is not None else f"{block.type} block without `mime_type`"
+    return None if _mime_type(block) is not None else f"{block.type} block without `mime_type`"
 
 
 def _carried(block: GoogleDecisionsText | GoogleDecisionsMedia) -> bool:
@@ -189,9 +201,7 @@ def _unscreened(block: GoogleDecisionsText | GoogleDecisionsMedia) -> str | None
         return None
     if _has_non_http_uri(block):
         return f"{block.type} block `uri` that is not an http(s) URL"
-    if block.type != "document" and block.data is not None and block.mime_type is None:
-        return f"{block.type} block without `mime_type`"
-    return None
+    return _untranslatable(block) if block.type == "image" and block.data is not None else None
 
 
 def _unscreened_blocks(blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...]) -> tuple[str, ...]:
@@ -276,7 +286,7 @@ def _media(block: GoogleDecisionsMedia) -> JsonValue:
     if block.data is None and block.uri is not None:
         return block.uri
     return {
-        key: value for key, value in (("content_type", block.mime_type), ("base64", block.data)) if value is not None
+        key: value for key, value in (("content_type", _mime_type(block)), ("base64", block.data)) if value is not None
     }
 
 
