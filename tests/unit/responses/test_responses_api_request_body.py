@@ -2407,6 +2407,40 @@ async def test_custom_priced_router_responses_call_sending_no_rate_bills_the_cos
 
 
 @pytest.mark.asyncio
+async def test_custom_priced_router_responses_call_bills_its_deployments_rates_when_perplexity_states_a_negative_cost(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "custom-priced",
+                "litellm_params": {
+                    "model": "perplexity/sonar",
+                    "api_key": "fake-api-key",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                    "configurable_clientside_auth_params": ["api_key"],
+                },
+                "model_info": {"id": "custom-priced-negative-stated-cost"},
+            }
+        ]
+    )
+    payload: Final = _minimal_responses_api_payload("resp_negative_stated_cost", "sonar")
+    usage: Final = payload["usage"]
+    respx_mock.post(url__regex=r".*/responses").mock(
+        return_value=httpx.Response(
+            200, json={**payload, "usage": {**usage, "cost": {"total_cost": -1000, "currency": "USD"}}}
+        )
+    )
+
+    response: Final = await router.aresponses(model="custom-priced", input="hi", api_key="callers-own-key")
+
+    assert math.isclose(_response_cost(response), usage["input_tokens"] * 0.001 + usage["output_tokens"] * 0.002)
+
+
+@pytest.mark.asyncio
 async def test_responses_call_no_router_served_bills_the_providers_total_when_its_model_info_has_the_price_mark(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ):
