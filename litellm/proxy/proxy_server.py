@@ -5644,7 +5644,11 @@ def _names_unset_without_the_db(
     references: Final = _secret_references(
         "litellm_params", raw_model.get("litellm_params"), model.get("litellm_params")
     )
-    return frozenset(name for name, is_set in references if not is_set or name in set_only_by_the_db)
+    return frozenset(name for name, is_set in references if not is_set or _only_the_db_sets(name, set_only_by_the_db))
+
+
+def _only_the_db_sets(name: str, set_only_by_the_db: frozenset[str]) -> bool:
+    return name in set_only_by_the_db and not secret_manager_would_be_consulted(_SECRET_REFERENCE_PREFIX + name)
 
 
 def _config_model_id_with_references(

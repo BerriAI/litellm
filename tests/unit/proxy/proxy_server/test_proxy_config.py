@@ -3130,6 +3130,33 @@ async def test_bucket_config_models_send_the_db_key_when_the_boot_db_sync_cannot
 
 
 @pytest.mark.asyncio
+async def test_bucket_config_model_keeps_its_id_when_the_db_stores_a_variable_the_secret_manager_answers_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LUNA_MANAGED_KEY", "unset")
+    monkeypatch.delenv("LUNA_MANAGED_KEY")
+    read_secret: Final = proxy_server.get_secret
+    monkeypatch.setattr(
+        proxy_server,
+        "get_secret",
+        lambda name, *args, **kwargs: "luna-manager-key"
+        if name == "os.environ/LUNA_MANAGED_KEY"
+        else read_secret(name, *args, **kwargs),
+    )
+    monkeypatch.setattr(proxy_server, "secret_manager_would_be_consulted", lambda name: name.endswith("LUNA_MANAGED_KEY"))
+    proxy_config, router = await _boot_from_bucket(
+        monkeypatch, _FakeBucket({"model_list": [_luna_entry("luna-managed", {"api_key": "os.environ/LUNA_MANAGED_KEY"})]})
+    )
+    ids_at_boot: Final = _deployment_ids_named(router, "luna-managed")
+
+    await _db_sync_with_an_environment_row(monkeypatch, proxy_config, {"LUNA_MANAGED_KEY": "luna-db-key"})()
+
+    assert _deployment_ids_named(router, "luna-managed") == ids_at_boot
+
+
+@pytest.mark.asyncio
 async def test_bucket_config_models_keep_the_pods_own_value_for_a_variable_the_db_also_sets(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
