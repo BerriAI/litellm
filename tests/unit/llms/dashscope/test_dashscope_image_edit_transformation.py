@@ -9,7 +9,6 @@ import pytest
 
 import litellm
 from litellm.cost.image.dispatch import CostCalculatorUtils
-from litellm.cost.shared.image_pricing import default_image_cost_calculator
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.dashscope.image_edit.transformation import DashScopeImageEditConfig
 from litellm.llms.dashscope.text_to_speech.transformation import DashScopeTextToSpeechConfig
@@ -472,24 +471,31 @@ def test_a_deployment_that_copies_both_image_prices_bills_edited_and_input_image
     assert cost == pytest.approx(2 * 0.04 + 3 * 0.004)
 
 
+@pytest.mark.parametrize("provider", ("dashscope", "qwencloud", "qwen_ai_platform"))
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_a_generated_qwen_image_3_is_billed_the_output_image_price_not_the_input_image_price(provider: str) -> None:
+    cost: Final = litellm.completion_cost(
+        completion_response=litellm.ImageResponse(data=[{"url": "https://a.example/1.png"}] * 2),
+        model=f"{provider}/qwen-image-3.0",
+        call_type="aimage_generation",
+        custom_llm_provider=provider,
+    )
+
+    assert cost == pytest.approx(2 * litellm.model_cost[f"{provider}/qwen-image-3.0"]["output_cost_per_image"])
+
+
 @pytest.mark.parametrize("provider", ("qwencloud", "qwen_ai_platform"))
 @pytest.mark.usefixtures("local_model_cost_map")
-def test_routing_alias_edits_leaves_alias_image_generation_billing_on_the_default_calculator(provider: str) -> None:
-    prices: Final = ModelInfo(input_cost_per_image=0.004, output_cost_per_image=0.04)
-
+def test_an_alias_image_generation_with_deployment_image_prices_is_billed_the_output_image_price(provider: str) -> None:
     cost: Final = CostCalculatorUtils.route_image_generation_cost_calculator(
         model="qwen-image-3.0",
         completion_response=litellm.ImageResponse(data=[{"url": "https://a.example/1.png"}] * 2),
         custom_llm_provider=provider,
         call_type="aimage_generation",
-        model_info=prices,
+        model_info=ModelInfo(input_cost_per_image=0.004, output_cost_per_image=0.04),
     )
 
-    assert cost == pytest.approx(
-        default_image_cost_calculator(
-            model="qwen-image-3.0", custom_llm_provider=provider, n=2, size="1024-x-1024", model_info=prices
-        )
-    )
+    assert cost == pytest.approx(2 * 0.04)
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
@@ -550,7 +556,9 @@ def test_a_qwen_image_3_edit_with_no_deployment_price_also_bills_the_input_image
     input_images_cost: Final = cost_of_an_edit(input_images=3) - cost_of_an_edit(input_images=0)
 
     assert input_images_cost > 0
-    assert input_images_cost == pytest.approx(3 * litellm.model_cost[f"{provider}/qwen-image-3.0"]["input_cost_per_image"])
+    assert input_images_cost == pytest.approx(
+        3 * litellm.model_cost[f"{provider}/qwen-image-3.0"]["input_cost_per_image"]
+    )
 
 
 @pytest.mark.parametrize("provider", ("dashscope", "qwencloud", "qwen_ai_platform"))

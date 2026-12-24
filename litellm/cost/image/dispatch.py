@@ -15,7 +15,6 @@ from litellm.types.utils import CallTypes, ImageResponse, ModelInfo
 _IMAGE_REQUEST_PARAMS: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 
 _FLAT_OUTPUT_IMAGE_PRICE: Final[frozenset[str]] = frozenset({"output_cost_per_image"})
-_IMAGE_EDIT_CALL_TYPES: Final[frozenset[str]] = frozenset({CallTypes.image_edit.value, CallTypes.aimage_edit.value})
 _VOLCENGINE_OUTPUT_IMAGE_PRICES: Final[frozenset[str]] = frozenset(
     {"output_cost_per_image", "output_cost_per_image_1K", "output_cost_per_image_2K"}
 )
@@ -83,7 +82,6 @@ def _model_priced_image_cost_calculator(
     model: str,
     pricing: ModelInfo | None,
     report_token_cost: ImageTokenCostReporter | None,
-    call_type: str | None,
 ) -> _ModelPricedImageCostCalculator | None:
     match custom_llm_provider:
         case litellm.LlmProviders.RECRAFT.value:
@@ -121,7 +119,7 @@ def _model_priced_image_cost_calculator(
             litellm.LlmProviders.DASHSCOPE.value
             | litellm.LlmProviders.QWENCLOUD.value
             | litellm.LlmProviders.QWEN_AI_PLATFORM.value
-        ) if custom_llm_provider == litellm.LlmProviders.DASHSCOPE.value or call_type in _IMAGE_EDIT_CALL_TYPES:
+        ):
             if _deployment_prices_images_without_an_output_price(pricing):
                 return None
             from litellm.cost.image.providers.dashscope import (
@@ -218,7 +216,7 @@ class CostCalculatorUtils:
             if xai_cost is not None:
                 return xai_cost
         model_priced_calculator: Final = _model_priced_image_cost_calculator(
-            custom_llm_provider, model, pricing, report_token_cost, call_type
+            custom_llm_provider, model, pricing, report_token_cost
         )
 
         if model_priced_calculator is not None:
