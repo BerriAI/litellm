@@ -4255,6 +4255,42 @@ class TestWebSocketTurnAdmission:
         assert settled == [("turn:valid", 7, 7)]
 
     @pytest.mark.asyncio
+    async def test_a_turn_rejected_after_the_error_for_an_earlier_frame_that_is_not_a_turn_gives_its_estimate_back(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "response.cancel"),
+                ("backend", self._SOCKET_ERROR),
+                ("client", "turn:invalid"),
+                ("backend", self._SOCKET_ERROR),
+                ("client", "turn:valid"),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 7)),
+            )
+        )
+
+        assert settled == [("turn:invalid", 0, 0), ("turn:valid", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_turns_on_a_stream_lane_settle_to_their_usage_when_the_provider_never_echoes_the_stream_id(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:first@a"),
+                ("backend", self._backend_event("response.created", "resp_first")),
+                ("backend", json.dumps({"type": "response.output_text.delta", "delta": "hi"})),
+                ("backend", self._backend_event("response.completed", "resp_first", 3)),
+                ("client", "turn:second@a"),
+                ("backend", self._backend_event("response.created", "resp_second")),
+                ("backend", self._backend_event("response.completed", "resp_second", 9)),
+            )
+        )
+
+        assert settled == [("turn:first@a", 3, 3), ("turn:second@a", 9, 9)]
+
+    @pytest.mark.asyncio
     async def test_a_queued_turn_still_takes_its_own_response_after_an_error_arrived_while_another_turn_ran(
         self,
     ) -> None:

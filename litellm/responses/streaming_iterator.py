@@ -3303,14 +3303,26 @@ def _lane_indexes(turns: Sequence[_ResponsesWsTurn], event: Mapping[str, object]
     return tuple(index for index, turn in enumerate(turns) if turn.stream_id == _ws_stream_id(event))
 
 
-def _turn_index_for_event(turns: Sequence[_ResponsesWsTurn], event: Mapping[str, object]) -> int | None:
+def _turn_index_for_event(
+    turns: Sequence[_ResponsesWsTurn], event: Mapping[str, object], answered_lanes: frozenset[str]
+) -> int | None:
     """The open turn a response event belongs to, or None when no open turn can take it.
 
-    A response nobody is waiting for goes to a turn held on an ``error`` that another frame may have caused."""
-    lane: Final = _lane_indexes(turns, event)
+    A response nobody is waiting for goes to a turn held on an ``error`` that another frame may have caused. An
+    event with no ``stream_id`` that no turn on the default lane can take goes to a turn on a lane the provider
+    has not answered on yet, since an OpenAI-compatible upstream can accept a ``stream_id`` without echoing it."""
+    own_lane: Final = _lane_indexes(turns, event)
+    unechoed_lanes: Final = tuple(
+        index
+        for index, turn in enumerate(turns)
+        if _ws_stream_id(event) is None and turn.stream_id is not None and turn.stream_id not in answered_lanes
+    )
+    lane: Final = (*own_lane, *unechoed_lanes)
     waiting: Final = (
-        *(index for index in lane if turns[index].unanswered),
-        *(index for index in lane if turns[index].held_on_an_error),
+        *(index for index in own_lane if turns[index].unanswered),
+        *(index for index in own_lane if turns[index].held_on_an_error),
+        *(index for index in unechoed_lanes if turns[index].unanswered),
+        *(index for index in unechoed_lanes if turns[index].held_on_an_error),
     )
     response_id: Final = _ws_event_response_id(event)
     if response_id is None:
@@ -3335,7 +3347,7 @@ def _place_ws_error(
     turns: tuple[_ResponsesWsTurn, ...],
     event: Mapping[str, object],
     *,
-    other_frames_sent: bool,
+    other_frames_unanswered: bool,
     answered_lanes: frozenset[str],
 ) -> _WsErrorPlacement:
     """Decide which open turn a socket ``error`` ends, if any.
@@ -3345,9 +3357,9 @@ def _place_ws_error(
     ``stream_id`` is answered that way. The provider answers the
     turns of one lane in order, so the oldest of them caused the error when nothing else could have. Something
     else could have when a turn is running on the lane, when one of them is on another lane or already held on
-    an earlier ``error``, or when the client has sent a frame that is not a ``response.create``, which the
-    provider answers without waiting for the turns sent before it. Then every turn that could have caused the
-    error keeps its estimate charged and none is ended at zero tokens."""
+    an earlier ``error``, or when the client has sent a frame that is not a ``response.create`` and no ``error``
+    has arrived since, as the provider answers such a frame without waiting for the turns sent before it. Then
+    every turn that could have caused the error keeps its estimate charged and none is ended at zero tokens."""
     stream_id: Final = _ws_stream_id(event)
     running: Final = next(
         (index for index in _lane_indexes(turns, event) if turns[index].response_id is not None), None
@@ -3359,7 +3371,7 @@ def _place_ws_error(
         and (turn.stream_id == stream_id or (stream_id is None and turn.stream_id not in answered_lanes))
     )
     answered_in_order: Final = all(not turns[index].held and turns[index].stream_id == stream_id for index in suspects)
-    answered_out_of_turn: Final = running is not None or other_frames_sent
+    answered_out_of_turn: Final = running is not None or other_frames_unanswered
     if suspects and answered_in_order and not answered_out_of_turn:
         closed: Final = turns[suspects[0]].with_event(event)
         return _WsErrorPlacement((*turns[: suspects[0]], closed, *turns[suspects[0] + 1 :]), closed=closed)
@@ -3481,9 +3493,10 @@ class ResponsesWebSocketStreaming:
         self.custom_llm_provider: str | None = custom_llm_provider
         self._open_turns: tuple[_ResponsesWsTurn, ...] = ()
         self._answered_lanes: frozenset[str] = frozenset()
-        self._other_frames_sent = False
-        """True once the client has sent the provider a frame that is not a ``response.create``. The provider
-        answers such a frame out of turn, so from then on no ``error`` is taken as one turn's answer."""
+        self._other_frames_unanswered = 0
+        """How many frames that are not a ``response.create`` the client has sent the provider with no ``error``
+        seen for them yet. The provider answers such a frame out of turn, so while one is outstanding no
+        ``error`` is taken as one turn's answer, and each ``error`` accounts for one of them."""
         self._failure: Exception | None = None
         self.first_message = first_message
         self.guardrail_callbacks: Sequence[PresidioGuardrailCallback] = guardrail_callbacks or []
@@ -3558,7 +3571,7 @@ class ResponsesWebSocketStreaming:
                 stream_id=_ws_stream_id(frame),
             )
         else:
-            self._other_frames_sent = True
+            self._other_frames_unanswered += 1
 
     async def _guard_frame(self, message: str) -> GuardedResponsesWsFrame | None:
         """Run the proxy's pre_call guardrails on one ``response.create`` frame.
@@ -3640,7 +3653,7 @@ class ResponsesWebSocketStreaming:
             self._log_error_alone(turn.unmatched_error)
 
     def _turn_taking_response_event(self, event: Mapping[str, object]) -> _ResponsesWsTurn:
-        matched: Final = _turn_index_for_event(self._open_turns, event)
+        matched: Final = _turn_index_for_event(self._open_turns, event, self._answered_lanes)
         if matched is None:
             self._start_turn(None, stream_id=_ws_stream_id(event))
         index: Final = len(self._open_turns) - 1 if matched is None else matched
@@ -3652,9 +3665,10 @@ class ResponsesWebSocketStreaming:
         placement: Final = _place_ws_error(
             self._open_turns,
             error,
-            other_frames_sent=self._other_frames_sent,
+            other_frames_unanswered=self._other_frames_unanswered > 0,
             answered_lanes=self._answered_lanes,
         )
+        self._other_frames_unanswered = max(0, self._other_frames_unanswered - 1)
         self._open_turns = placement.turns
         if placement.logged_alone:
             self._log_error_alone(error)
