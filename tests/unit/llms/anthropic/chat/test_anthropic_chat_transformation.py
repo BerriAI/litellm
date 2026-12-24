@@ -14482,8 +14482,8 @@ def test_a_turn_goes_back_to_anthropic_with_thinking_and_text_where_claude_wrote
 def test_json_tool_answer_after_prose_and_thinking_stays_one_parseable_message() -> None:
     from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 
-    answer = {"city": "Paris", "population": 2}
-    response = AnthropicConfig().transform_parsed_response(
+    answer: Final = {"city": "Paris", "population": 2}
+    response: Final = AnthropicConfig().transform_parsed_response(
         completion_response={
             "id": "msg_1",
             "type": "message",
@@ -14502,7 +14502,7 @@ def test_json_tool_answer_after_prose_and_thinking_stays_one_parseable_message()
         json_mode=True,
     )
 
-    output = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
         request_input="Which city?", responses_api_request={}, chat_completion_response=response
     ).output
 

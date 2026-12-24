@@ -21,7 +21,7 @@ from typing_extensions import ReadOnly
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
-from litellm.litellm_core_utils.prompt_templates.common_utils import without_text_offsets
+from litellm.litellm_core_utils.prompt_templates.common_utils import with_forwarded_text_offsets, without_text_offsets
 from litellm.litellm_core_utils.prompt_templates.factory import (
     anthropic_process_openai_file_message,
     assistant_content_in_written_order,
@@ -235,7 +235,11 @@ def _replayable_thinking_blocks(msg: object) -> tuple[Mapping[str, object], ...]
     Only signed blocks round-trip: Cortex rejects a thinking block whose signature is
     missing, which is what an unsigned block from a non-thinking turn would produce.
     """
-    blocks: Final = msg.get("thinking_blocks") if isinstance(msg, dict) else getattr(msg, "thinking_blocks", None)
+    fields: Final = {
+        name: msg.get(name) if isinstance(msg, dict) else getattr(msg, name, None)
+        for name in ("thinking_blocks", "provider_specific_fields")
+    }
+    blocks: Final = with_forwarded_text_offsets(fields, fields["thinking_blocks"])
     if not isinstance(blocks, list):
         return ()
     mappings: Final = tuple(filter(None, map(as_str_mapping, blocks)))

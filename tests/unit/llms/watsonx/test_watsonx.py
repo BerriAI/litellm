@@ -14,6 +14,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.watsonx.chat.transformation import IBMWatsonXChatConfig
 from litellm.types.utils import ModelResponseStream
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
+from tests.thinking_after_text import FIRST, SECOND, TURN, assistant_turn_sent_upstream
 
 
 @pytest.mark.parametrize("tokenizer_config_cached", [False, True], ids=["tokenizer_config", "cached_config_jinja"])
@@ -712,3 +713,9 @@ def test_watsonx_chat_global_drop_params_drops_a_logit_bias_watsonx_rejects(monk
     )
 
     assert optional_params == {"stream": False}
+
+
+def test_watsonx_gets_replayed_thinking_blocks_without_text_offset() -> None:
+    sent: Final = assistant_turn_sent_upstream("watsonx/ibm/granite", token="x", project_id="p")
+
+    assert sent == {**TURN, "thinking_blocks": [FIRST, SECOND]}

@@ -1593,7 +1593,7 @@ def strip_litellm_internal_message_fields(message: AllMessageValues) -> AllMessa
 
 
 _TEXT_OFFSET_KEY: Final = "text_offset"
-_FORWARDED_TEXT_OFFSETS_KEY: Final = "thinking_text_offsets"
+FORWARDED_TEXT_OFFSETS_KEY: Final = "thinking_text_offsets"
 _NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
@@ -1642,19 +1642,21 @@ def with_text_offsets_beside_thinking_blocks(message: AllMessageValues) -> AllMe
     move to ``provider_specific_fields``, which every LiteLLM version ignores or drops
     before a provider call, so only a proxy that reads them restores the written order.
     """
-    offsets: Final = _text_offsets(message)
+    offsets: Final = _text_offsets(
+        {"thinking_blocks": with_forwarded_text_offsets(message, message.get("thinking_blocks"))}
+    )
     plain: Final = without_text_offsets(message)
     if all(offset is None for offset in offsets):
         return plain
     return cast(  # cast-ok: the same message with one more provider_specific_fields entry
         AllMessageValues,
-        {**plain, "provider_specific_fields": {**_provider_fields(plain), _FORWARDED_TEXT_OFFSETS_KEY: list(offsets)}},
+        {**plain, "provider_specific_fields": {**_provider_fields(plain), FORWARDED_TEXT_OFFSETS_KEY: list(offsets)}},
     )
 
 
 def with_forwarded_text_offsets(message: Mapping[str, object], thinking_blocks: object) -> object:
     """The thinking blocks with the offsets ``with_text_offsets_beside_thinking_blocks`` moved off them."""
-    offsets: Final = as_object_list(_provider_fields(message).get(_FORWARDED_TEXT_OFFSETS_KEY))
+    offsets: Final = as_object_list(_provider_fields(message).get(FORWARDED_TEXT_OFFSETS_KEY))
     blocks: Final = as_object_list(thinking_blocks)
     if offsets is None or blocks is None or len(offsets) != len(blocks):
         return thinking_blocks
