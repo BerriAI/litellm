@@ -1394,3 +1394,30 @@ def test_claude_code_tool_blocks_preserved_unless_non_native_and_opted_in(
     )
 
     assert request["messages"] == original_messages
+
+
+def test_flatten_claude_code_tool_blocks_bounds_deep_nesting() -> None:
+    deep_tool: dict = {"type": "tool_reference", "tool_name": "leaf_tool"}
+    for _ in range(1500):
+        deep_tool = {"type": "tool_addition", "tool": deep_tool}
+
+    deep_result: dict = {"type": "tool_reference", "tool_name": "inner_tool"}
+    for _ in range(1500):
+        deep_result = {"type": "tool_result", "tool_use_id": "toolu_nested", "content": [deep_result]}
+
+    config: Final = AnthropicMessagesConfig()
+    litellm_params: Final = GenericLiteLLMParams(
+        api_base="https://my-backend:8000",
+        flatten_claude_code_tool_blocks=True,
+    )
+    request: Final = config.transform_anthropic_messages_request(
+        model="glm-5.3-flash",
+        messages=[{"role": "user", "content": [deep_tool, deep_result]}],
+        anthropic_messages_optional_request_params={"max_tokens": 16},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    content = request["messages"][0]["content"]
+    assert content[0] == {"type": "text", "text": "[tool_addition]"}
+    assert content[1]["type"] == "tool_result"

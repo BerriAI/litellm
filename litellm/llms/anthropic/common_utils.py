@@ -3035,16 +3035,20 @@ def strip_unsignable_thinking_blocks_for_claude(
 _CLAUDE_CODE_TOOL_BLOCK_TYPES: Final = frozenset(
     {"tool_reference", "tool_addition", "tool_removal", "tool_search_tool_result"}
 )
+_MAX_TOOL_BLOCK_DEPTH: Final = 16
 
 
 def _extract_tool_block_name(block: Mapping[str, object]) -> str | None:
-    for key in ("tool_name", "name"):
-        val = block.get(key)
-        if isinstance(val, str) and val:
-            return val
-    nested_tool = block.get("tool")
-    if isinstance(nested_tool, Mapping):
-        return _extract_tool_block_name(nested_tool)
+    current: Mapping[str, object] | None = block
+    for _ in range(_MAX_TOOL_BLOCK_DEPTH):
+        if current is None:
+            return None
+        for key in ("tool_name", "name"):
+            val = current.get(key)
+            if isinstance(val, str) and val:
+                return val
+        nested_tool = current.get("tool")
+        current = nested_tool if isinstance(nested_tool, Mapping) else None
     return None
 
 
@@ -3066,14 +3070,14 @@ def _flatten_tool_search_result_text(block: Mapping[str, object]) -> str:
     return "[tool_search_tool_result]"
 
 
-def _flatten_claude_code_tool_block(block: object) -> object:
-    if not isinstance(block, dict):
+def _flatten_claude_code_tool_block(block: object, _depth: int = 0) -> object:
+    if not isinstance(block, dict) or _depth >= _MAX_TOOL_BLOCK_DEPTH:
         return block
     block_type = block.get("type")
     if block_type == "tool_result":
         inner = block.get("content")
         if isinstance(inner, list):
-            flattened_inner = [_flatten_claude_code_tool_block(item) for item in inner]
+            flattened_inner = [_flatten_claude_code_tool_block(item, _depth + 1) for item in inner]
             if any(new is not old for new, old in zip(flattened_inner, inner)):
                 return {**block, "content": flattened_inner}
         return block
