@@ -20,7 +20,15 @@ import litellm
 from litellm._uuid import uuid
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
-from litellm.llms.anthropic.chat.handler import ModelResponseIterator, _envelope_verdict, make_call, make_sync_call
+from litellm.llms.anthropic.chat.handler import (
+    ModelResponseIterator,
+    _asend_repairing_rejected_requests,
+    _envelope_verdict,
+    _RequestTarget,
+    _send_repairing_rejected_requests,
+    make_call,
+    make_sync_call,
+)
 from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.base_llm.base_utils import response_format_schema, unwrap_response_format_envelope
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
@@ -4785,3 +4793,212 @@ async def test_anthropic_chat_tells_the_admin_to_set_base_model_when_it_resends_
     assert len(base_model_hints) == 1
     assert "house-model" in base_model_hints[0]
     assert gateway_base.removeprefix("http://") in base_model_hints[0]
+
+
+_IMAGE_REJECTION: Final = "Invalid request: failed to decode image: invalid or unsupported image format"
+
+
+def _rate_limited() -> httpx.Response:
+    return httpx.Response(
+        429, json={"type": "error", "error": {"type": "rate_limit_error", "message": "Rate limit reached for requests"}}
+    )
+
+
+def _server_error() -> httpx.Response:
+    return httpx.Response(500, json={"type": "error", "error": {"type": "api_error", "message": "Internal server error"}})
+
+
+def _unsigned_reasoning_request(gateway_base: str, stream: bool) -> dict[str, object]:
+    return {
+        "model": "anthropic/kimi-prod",
+        "messages": [
+            _KIMI_TOOL_ROUND[0],
+            {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+            _KIMI_TOOL_ROUND[2],
+        ],
+        "tools": [_BASH_TOOL],
+        "api_base": gateway_base,
+        "api_key": "sk-test",
+        "stream": stream,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
+@pytest.mark.parametrize(
+    "resend_failure",
+    [
+        pytest.param(_rate_limited, id="429"),
+        pytest.param(_server_error, id="500"),
+        pytest.param(partial(httpx.ReadTimeout, "The read operation timed out"), id="timeout"),
+    ],
+)
+async def test_anthropic_chat_raises_the_hosts_first_answer_when_the_guessed_resend_without_unsigned_thinking_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    stream: bool,
+    resend_failure: Callable[[], httpx.Response | Exception],
+    gateway_base: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[_rejection(_IMAGE_REJECTION), resend_failure()]
+        )
+        with pytest.raises(litellm.BadRequestError) as raised:
+            _ = await _replies(_unsigned_reasoning_request(gateway_base, stream), is_async=is_async, stream=stream)
+
+    assert raised.value.status_code == 400
+    assert _IMAGE_REJECTION in str(raised.value)
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == [["thinking", "tool_use"], ["tool_use"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
+@pytest.mark.parametrize(
+    ("resend_rejection", "raised"),
+    [
+        pytest.param(
+            partial(_rejection, "Could not process image"), litellm.BadRequestError, id="400-for-another-reason"
+        ),
+        pytest.param(
+            partial(_rejection, "prompt is too long: 250000 tokens > 200000 maximum"),
+            litellm.ContextWindowExceededError,
+            id="prompt-too-long",
+        ),
+    ],
+)
+async def test_anthropic_chat_raises_the_resends_own_rejection_when_the_guessed_resend_is_rejected_again(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    stream: bool,
+    resend_rejection: Callable[[], httpx.Response],
+    raised: type[litellm.BadRequestError],
+    gateway_base: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    resend_answer: Final = resend_rejection()
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[_rejection("Upstream rejected the request"), resend_answer]
+        )
+        with pytest.raises(raised) as caught:
+            _ = await _replies(_unsigned_reasoning_request(gateway_base, stream), is_async=is_async, stream=stream)
+
+    assert json.loads(resend_answer.content)["error"]["message"] in str(caught.value)
+    assert "Upstream rejected the request" not in str(caught.value)
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == [["thinking", "tool_use"], ["tool_use"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("rejection", "sent_blocks"),
+    [
+        pytest.param(_TOOL_USE_ID_REJECTION, [["thinking", "tool_use"], ["thinking", "tool_use"]], id="tool-use-ids"),
+        pytest.param(_MISSING_SIGNATURE_REJECTION, [["thinking", "tool_use"], ["tool_use"]], id="named-signature"),
+    ],
+)
+async def test_anthropic_chat_raises_the_resends_own_error_after_a_repair_the_hosts_rejection_named(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, rejection: str, sent_blocks: list[list[str]], gateway_base: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[_rejection(rejection), _rate_limited()]
+        )
+        with pytest.raises(litellm.RateLimitError):
+            _ = await _replies(_unsigned_reasoning_request(gateway_base, stream=False), is_async=is_async, stream=False)
+
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == sent_blocks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("third_reply", "raised"),
+    [
+        pytest.param(_rate_limited, litellm.RateLimitError, id="renamed-resend-429"),
+        pytest.param(partial(httpx.Response, 200, json=_DONE_MESSAGE), None, id="renamed-resend-answers"),
+    ],
+)
+async def test_anthropic_chat_keeps_the_later_outcome_when_the_guessed_resend_is_rejected_for_tool_use_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    third_reply: Callable[[], httpx.Response],
+    raised: type[Exception] | None,
+    gateway_base: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[_rejection("Upstream rejected the request"), _rejection(_TOOL_USE_ID_REJECTION), third_reply()]
+        )
+        request: Final = _unsigned_reasoning_request(gateway_base, stream=False)
+        if raised is None:
+            replies: Final = await _replies(request, is_async=is_async, stream=False)
+            assert replies[0].choices[0].message.content == "done"
+        else:
+            with pytest.raises(raised):
+                _ = await _replies(request, is_async=is_async, stream=False)
+
+    assert [_sent_tool_use_ids(call.request)[0] for call in route.calls] == [
+        "functions.Bash:0",
+        "functions.Bash:0",
+        "functions_Bash_0",
+    ]
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == [
+        ["thinking", "tool_use"],
+        ["tool_use"],
+        ["tool_use"],
+    ]
+
+
+_ANTHROPIC_REQUEST_WITH_UNSIGNED_THINKING: Final = {
+    "model": "kimi-prod",
+    "max_tokens": 64,
+    "messages": [
+        {"role": "user", "content": "run ls"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "I should list the files.", "signature": ""},
+                {"type": "tool_use", "id": "toolu_ls", "name": "Bash", "input": {"command": "ls"}},
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_ls", "content": "README.md"}]},
+    ],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_a_litellm_error_reading_the_guessed_resends_answer_is_raised_instead_of_the_hosts_first_answer(
+    is_async: bool, gateway_base: str
+) -> None:
+    sent: Final[list[Mapping[str, object]]] = []
+
+    def send(request: Mapping[str, object]) -> litellm.ModelResponse:
+        sent.append(request)
+        if len(sent) == 1:
+            raise AnthropicError(status_code=400, message=_IMAGE_REJECTION)
+        raise RuntimeError("bug while reading the resend's answer")
+
+    async def asend(request: Mapping[str, object]) -> litellm.ModelResponse:
+        return send(request)
+
+    target: Final = _RequestTarget(api_base=gateway_base, model="kimi-prod", custom_llm_provider="anthropic")
+
+    async def send_repairing() -> object:
+        if is_async:
+            return await _asend_repairing_rejected_requests(
+                asend, _ANTHROPIC_REQUEST_WITH_UNSIGNED_THINKING, target
+            )
+        return _send_repairing_rejected_requests(send, _ANTHROPIC_REQUEST_WITH_UNSIGNED_THINKING, target)
+
+    with pytest.raises(RuntimeError, match="bug while reading"):
+        _ = await send_repairing()
+
+    assert len(sent) == 2
