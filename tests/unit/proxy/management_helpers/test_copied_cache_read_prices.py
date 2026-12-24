@@ -2,10 +2,12 @@ import json
 import logging
 import re
 from collections.abc import Callable, Mapping
+from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
 import pytest
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils import model_cost_table
@@ -36,6 +38,11 @@ INPUT_RATE: Final = 1.5e-06
 SHORT_TIER_CACHE_RATE: Final = 1e-07
 LONG_TIER_CACHE_RATE: Final = 3e-07
 OWN_LONG_PROMPT_RATE: Final = 5e-06
+LOWER_LONG_PROMPT_RATE: Final = 1.8e-06
+EARLIER_FLAT_ONLY_RATE: Final = 4e-06
+ROUND_TRIP_LISTED_RATE: Final = 6.2503e-07
+ROUND_TRIP_SAVED_RATE: Final = 6.250300000000001e-07
+LOWER_LONG_CONTEXT_FIELD: Final = "cache_read_input_token_cost_above_200k_tokens"
 FLAT_FIELD: Final = "cache_read_input_token_cost"
 LONG_CONTEXT_FIELD: Final = "cache_read_input_token_cost_above_272k_tokens"
 SHORT_TIER_LABEL: Final = "tiered_pricing 0-200000 token tier cache_read_input_token_cost"
@@ -64,6 +71,23 @@ FIXTURE_CATALOG: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
                 "cache_read_input_token_cost_above_272k_tokens_batches": LONG_PROMPT_RATE,
             }
         ),
+        "acme-two-thresholds": MappingProxyType(
+            {
+                FLAT_FIELD: SHORT_PROMPT_RATE,
+                LOWER_LONG_CONTEXT_FIELD: LOWER_LONG_PROMPT_RATE,
+                LONG_CONTEXT_FIELD: LONG_PROMPT_RATE,
+            }
+        ),
+        "acme-round-trip": MappingProxyType({FLAT_FIELD: ROUND_TRIP_LISTED_RATE, LONG_CONTEXT_FIELD: LONG_PROMPT_RATE}),
+        "acme-flat-and-tiered": MappingProxyType(
+            {
+                FLAT_FIELD: SHORT_PROMPT_RATE,
+                "tiered_pricing": (
+                    {"range": (0, 200000.0), "input_cost_per_token": 1e-06, FLAT_FIELD: SHORT_TIER_CACHE_RATE},
+                    {"range": (200000.0, 1e6), "input_cost_per_token": 2e-06, FLAT_FIELD: LONG_TIER_CACHE_RATE},
+                ),
+            }
+        ),
         "acme-tiered": MappingProxyType(
             {
                 "tiered_pricing": (
@@ -77,13 +101,15 @@ FIXTURE_CATALOG: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
 )
 FIXTURE_LISTED: Final = MappingProxyType(
     {
-        "acme-long-context": frozenset((SHORT_PROMPT_RATE, EARLIER_SHORT_PROMPT_RATE)),
+        "acme-long-context": frozenset((SHORT_PROMPT_RATE, EARLIER_SHORT_PROMPT_RATE, ROUND_TRIP_LISTED_RATE)),
+        "acme-short-context": frozenset((SHORT_PROMPT_RATE, EARLIER_FLAT_ONLY_RATE)),
         "acme-latest": frozenset((ALIAS_SHORT_PROMPT_RATE,)),
     }
 )
 FIXTURE_ALIASES: Final = MappingProxyType({"acme-latest": "acme-long-context"})
 
 _LONG_CONTEXT_CACHE_READ_FIELD: Final = re.compile(r"cache_read_input_token_cost_above_\d+k_tokens")
+_RATE_PAIRS: Final = TypeAdapter(tuple[tuple[float, float | None], ...])
 
 
 def _fixture_row(deployment: Deployment) -> CatalogRow | None:
@@ -164,20 +190,53 @@ def test_a_copy_whose_billing_lost_the_long_context_rate_is_named_with_only_that
 
 
 @pytest.mark.parametrize(
-    ("billed_prices", "still_billed"),
+    "billed_prices",
     (
-        pytest.param(_billed_with(None), None, id="billed-as-none"),
-        pytest.param(_billed_with(SHORT_PROMPT_RATE), None, id="billed-at-stored"),
-        pytest.param(_billed_with_cost_map_cache_rates, LONG_PROMPT_RATE, id="catalog"),
-        pytest.param(_billed_with(OWN_LONG_PROMPT_RATE), OWN_LONG_PROMPT_RATE, id="own-rate"),
+        pytest.param(_billed_with(None), id="billed-as-none"),
+        pytest.param(_billed_with(SHORT_PROMPT_RATE), id="at-stored"),
     ),
 )
-def test_a_copy_is_named_with_the_long_context_rate_its_billing_still_charges(
-    billed_prices: Callable[[Deployment], Mapping[str, object]], still_billed: float | None
+def test_a_copy_is_named_when_its_billing_charges_the_stored_price_above_the_threshold(
+    billed_prices: Callable[[Deployment], Mapping[str, object]],
 ) -> None:
     named: Final = _named(_deployment("openai/acme-long-context", SHORT_PROMPT_RATE), billed_prices)
 
-    assert tuple(copied.rates for copied in named) == ((_long_context_rate(still_billed),),)
+    assert tuple(copied.rates for copied in named) == ((_long_context_rate(None),),)
+
+
+@pytest.mark.parametrize(
+    "billed_prices",
+    (
+        pytest.param(_billed_with_cost_map_cache_rates, id="catalog-rate"),
+        pytest.param(_billed_with(OWN_LONG_PROMPT_RATE), id="own-rate"),
+    ),
+)
+def test_a_copy_of_todays_price_whose_billing_still_charges_every_listed_rate_is_not_named(
+    billed_prices: Callable[[Deployment], Mapping[str, object]],
+) -> None:
+    assert _named(_deployment("openai/acme-long-context", SHORT_PROMPT_RATE), billed_prices) == ()
+
+
+def _billed_keeping_the_lower_threshold(deployment: Deployment) -> Mapping[str, object]:
+    return {**_billed_without_cost_map_cache_rates(deployment), LOWER_LONG_CONTEXT_FIELD: LOWER_LONG_PROMPT_RATE}
+
+
+def test_a_copy_that_replaces_one_threshold_names_both_with_their_billing() -> None:
+    named: Final = _named(
+        _deployment("openai/acme-two-thresholds", SHORT_PROMPT_RATE), _billed_keeping_the_lower_threshold
+    )
+
+    assert tuple(copied.rates for copied in named) == (
+        (
+            CacheReadRate(
+                kind="long_context",
+                label=LOWER_LONG_CONTEXT_FIELD,
+                listed=LOWER_LONG_PROMPT_RATE,
+                still_billed=LOWER_LONG_PROMPT_RATE,
+            ),
+            _long_context_rate(None),
+        ),
+    )
 
 
 def test_a_price_the_cost_map_listed_before_is_named_with_the_short_prompt_rate_it_replaces() -> None:
@@ -185,6 +244,14 @@ def test_a_price_the_cost_map_listed_before_is_named_with_the_short_prompt_rate_
 
     assert tuple((copied.source, copied.listed_by, copied.rates) for copied in named) == (
         ("earlier_cost_map", "acme-long-context", (_flat_rate(SHORT_PROMPT_RATE), _long_context_rate(None))),
+    )
+
+
+def test_a_stale_copy_on_a_row_with_only_a_flat_rate_is_named_with_the_current_rate() -> None:
+    named: Final = _named(_deployment("openai/acme-short-context", EARLIER_FLAT_ONLY_RATE))
+
+    assert tuple((copied.source, copied.rates) for copied in named) == (
+        ("earlier_cost_map", (_flat_rate(SHORT_PROMPT_RATE),)),
     )
 
 
@@ -199,47 +266,52 @@ def test_a_price_an_alias_listed_is_named_under_the_alias_but_not_for_the_row_it
 
 
 @pytest.mark.parametrize(
-    ("model", "billed_prices", "rates"),
+    ("model", "source", "rates"),
     (
+        pytest.param("openai/acme-round-trip", "cost_map", (_long_context_rate(None),), id="todays-price"),
         pytest.param(
-            "openai/acme-tiered",
-            _billed_without_cost_map_cache_rates,
-            (
-                CacheReadRate(kind="tier", label=SHORT_TIER_LABEL, listed=SHORT_TIER_CACHE_RATE, still_billed=None),
-                CacheReadRate(kind="tier", label=LONG_TIER_LABEL, listed=LONG_TIER_CACHE_RATE, still_billed=None),
-            ),
-            id="tiers-billed-at-stored",
-        ),
-        pytest.param(
-            "openai/acme-tiered",
-            _billed_with_cost_map_cache_rates,
-            (
-                CacheReadRate(
-                    kind="tier",
-                    label=SHORT_TIER_LABEL,
-                    listed=SHORT_TIER_CACHE_RATE,
-                    still_billed=SHORT_TIER_CACHE_RATE,
-                ),
-                CacheReadRate(
-                    kind="tier", label=LONG_TIER_LABEL, listed=LONG_TIER_CACHE_RATE, still_billed=LONG_TIER_CACHE_RATE
-                ),
-            ),
-            id="tiers-still-billed",
-        ),
-        pytest.param(
-            "openai/acme-short-context",
-            _billed_without_cost_map_cache_rates,
-            (_flat_rate(SHORT_PROMPT_RATE),),
-            id="flat-rate",
+            "openai/acme-long-context",
+            "earlier_cost_map",
+            (_flat_rate(SHORT_PROMPT_RATE), _long_context_rate(None)),
+            id="earlier-price",
         ),
     ),
 )
-def test_a_cache_read_price_equal_to_the_own_input_price_is_named_with_the_cost_map_rates_it_replaces(
-    model: str, billed_prices: Callable[[Deployment], Mapping[str, object]], rates: tuple[CacheReadRate, ...]
+def test_a_price_the_old_page_round_tripped_through_per_million_display_still_matches(
+    model: str, source: str, rates: tuple[CacheReadRate, ...]
 ) -> None:
-    named: Final = _named(_deployment(model, INPUT_RATE, input_cost_per_token=INPUT_RATE), billed_prices)
+    named: Final = _named(_deployment(model, ROUND_TRIP_SAVED_RATE))
 
-    assert tuple((copied.source, copied.rates) for copied in named) == (("input_price", rates),)
+    assert ROUND_TRIP_SAVED_RATE != ROUND_TRIP_LISTED_RATE
+    assert tuple((copied.source, copied.rates) for copied in named) == ((source, rates),)
+
+
+@pytest.mark.parametrize(
+    ("billed_prices", "still_billed"),
+    (
+        pytest.param(_billed_without_cost_map_cache_rates, (None, None), id="tiers-billed-at-stored"),
+        pytest.param(
+            _billed_with_cost_map_cache_rates, (SHORT_TIER_CACHE_RATE, LONG_TIER_CACHE_RATE), id="tiers-still-billed"
+        ),
+    ),
+)
+def test_a_copy_on_a_row_with_tiered_cache_reads_is_named_only_while_billing_replaces_a_tier(
+    billed_prices: Callable[[Deployment], Mapping[str, object]], still_billed: tuple[float | None, ...]
+) -> None:
+    named: Final = _named(_deployment("openai/acme-flat-and-tiered", SHORT_PROMPT_RATE), billed_prices)
+    expected: Final = (
+        CacheReadRate(kind="tier", label=SHORT_TIER_LABEL, listed=SHORT_TIER_CACHE_RATE, still_billed=still_billed[0]),
+        CacheReadRate(kind="tier", label=LONG_TIER_LABEL, listed=LONG_TIER_CACHE_RATE, still_billed=still_billed[1]),
+    )
+
+    assert tuple(copied.rates for copied in named) == (() if all(still_billed) else ((expected),))
+
+
+@pytest.mark.parametrize(
+    "model", ("openai/acme-tiered", "openai/acme-short-context", "openai/acme-long-context", "openai/acme-no-cache")
+)
+def test_a_cache_read_price_equal_to_the_own_input_price_is_not_named(model: str) -> None:
+    assert _named(_deployment(model, INPUT_RATE, input_cost_per_token=INPUT_RATE)) == ()
 
 
 def test_a_team_model_is_reported_by_its_public_name() -> None:
@@ -301,12 +373,12 @@ def test_only_the_copied_deployments_are_named_in_order_and_once_per_model_id() 
     ),
 )
 def test_a_deployment_that_does_not_store_a_copied_rate_is_not_named(deployment: Deployment) -> None:
-    assert _named(deployment, _billed_with_cost_map_cache_rates) == ()
+    assert _named(deployment, _billed_without_cost_map_cache_rates) == ()
 
 
 def _billed_by_model_id(deployment: Deployment) -> Mapping[str, object]:
-    if deployment.model_info.id == "dep-still-long":
-        return _billed_with_cost_map_cache_rates(deployment)
+    if deployment.model_info.id == "dep-mixed":
+        return _billed_keeping_the_lower_threshold(deployment)
     return _billed_without_cost_map_cache_rates(deployment)
 
 
@@ -323,18 +395,20 @@ def test_the_warning_puts_each_copy_on_its_own_line_with_its_billing_and_ends_wi
 ) -> None:
     deployments: Final = (
         _deployment("openai/acme-long-context", SHORT_PROMPT_RATE, model_info={"id": "dep-already-short"}),
-        _deployment("openai/acme-long-context", EARLIER_SHORT_PROMPT_RATE, model_info={"id": "dep-still-long"}),
-        _deployment("openai/acme-tiered", INPUT_RATE, input_cost_per_token=INPUT_RATE, model_info={"id": "dep-input"}),
+        _deployment("openai/acme-long-context", EARLIER_SHORT_PROMPT_RATE, model_info={"id": "dep-stale-long"}),
+        _deployment("openai/acme-short-context", EARLIER_FLAT_ONLY_RATE, model_info={"id": "dep-stale-flat"}),
+        _deployment("openai/acme-two-thresholds", SHORT_PROMPT_RATE, model_info={"id": "dep-mixed"}),
     )
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         named: Final = warn_on_copied_cache_read_prices(deployments, _fixture_row, _billed_by_model_id)
 
     warnings: Final = _copied_price_warnings(caplog)
-    assert len(named) == 3
+    assert len(named) == 4
     assert len(warnings) == 1
-    header, already_short, still_long, input_copy, closing = warnings[0].split("\n")
-    assert header.startswith("Found 3 DB model(s)")
+    header, already_short, stale_long, stale_flat, mixed, closing = warnings[0].split("\n")
+    assert header.startswith("Found 4 DB model(s)")
     assert "when an admin edited the model's Input Cost" in header
+    assert "input price" not in header
     assert already_short.startswith("'acme-edited' (id dep-already-short)")
     assert f"{FLAT_FIELD}={SHORT_PROMPT_RATE}, which is the short-prompt cache read rate" in already_short
     assert (
@@ -342,18 +416,21 @@ def test_the_warning_puts_each_copy_on_its_own_line_with_its_billing_and_ends_wi
         in already_short
     )
     assert "still bill" not in already_short
-    assert still_long.startswith("'acme-edited' (id dep-still-long)")
-    assert "which cost map name 'acme-long-context' listed as its short-prompt cache read rate" in still_long
+    assert stale_long.startswith("'acme-edited' (id dep-stale-long)")
+    assert "which cost map name 'acme-long-context' listed as its short-prompt cache read rate" in stale_long
     assert (
         "Short-prompt cache reads bill at this stored price instead of the cost map's current "
-        f"{FLAT_FIELD}={SHORT_PROMPT_RATE}" in still_long
+        f"{FLAT_FIELD}={SHORT_PROMPT_RATE}" in stale_long
     )
-    assert f"still bill the long-context rate {LONG_CONTEXT_FIELD}={LONG_PROMPT_RATE}" in still_long
-    assert input_copy.startswith("'acme-edited' (id dep-input)")
-    assert "which equals its own input_cost_per_token" in input_copy
+    assert stale_flat.startswith("'acme-edited' (id dep-stale-flat)")
     assert (
-        "Cache reads in each tiered_pricing tier already bill at this stored price instead of the cost map's "
-        f"{SHORT_TIER_LABEL}={SHORT_TIER_CACHE_RATE} and {LONG_TIER_LABEL}={LONG_TIER_CACHE_RATE}" in input_copy
+        f"Its cache reads bill at this stored price instead of the cost map's current {FLAT_FIELD}={SHORT_PROMPT_RATE}."
+        in stale_flat
+    )
+    assert mixed.startswith("'acme-edited' (id dep-mixed)")
+    assert f"still bill the long-context rate {LOWER_LONG_CONTEXT_FIELD}={LOWER_LONG_PROMPT_RATE}" in mixed
+    assert (
+        f"already bill at this stored price instead of the cost map's {LONG_CONTEXT_FIELD}={LONG_PROMPT_RATE}" in mixed
     )
     assert f"PATCH /model/<id>/update and the body {CLEAR_COPIED_CACHE_READ_PRICE_BODY}" in closing
 
@@ -400,6 +477,10 @@ def _expected_long_context_rates(deployment: Deployment, key: str, stored: float
         for field, value in GetModelCostMap.loaded_model_cost_map()[key].items()
         if _LONG_CONTEXT_CACHE_READ_FIELD.fullmatch(field) and value != stored
     }
+
+
+def _replaces_a_rate(rates: Mapping[str, object]) -> bool:
+    return any(still_billed is None for _, still_billed in _RATE_PAIRS.validate_python(tuple(rates.values())))
 
 
 def _router_deployments(entries: tuple[Mapping[str, object], ...]) -> tuple[Deployment, ...]:
@@ -456,7 +537,7 @@ def test_the_production_lookups_name_every_copy_with_the_billing_the_cost_calcul
 
     assert {
         copied.model_id: {rate.label: (rate.listed, rate.still_billed) for rate in copied.rates} for copied in named
-    } == expected
+    } == {model_id: rates for model_id, rates in expected.items() if _replaces_a_rate(rates)}
     catalog: Final = GetModelCostMap.loaded_model_cost_map()
     assert all(catalog[copied.cost_map_key][FLAT_FIELD] == copied.cache_read_input_token_cost for copied in named)
 
@@ -492,7 +573,7 @@ def _resolved_row(model: str) -> CatalogRow | None:
 def _price_only_an_alias_listed(name: str, row: CatalogRow | None) -> tuple[str, str, frozenset[float]] | None:
     if row is None or row.key == name:
         return None
-    own: Final = LISTED_SHORT_PROMPT_CACHE_READ_PRICES.get(row.key, frozenset())
+    own: Final = LISTED_SHORT_PROMPT_CACHE_READ_PRICES.get(row.key, frozenset()) | {row.entry.get(FLAT_FIELD)}
     return name, row.key, LISTED_SHORT_PROMPT_CACHE_READ_PRICES.get(name, frozenset()) - own
 
 
@@ -569,7 +650,7 @@ def _tiered_row_with_cache_reads() -> tuple[str, tuple[float, ...]] | None:
     return next(resolvable, None)
 
 
-def test_the_production_lookups_name_an_input_price_copy_on_a_tiered_row_with_its_billing() -> None:
+def test_the_production_lookups_do_not_name_an_input_price_copy_on_a_tiered_row() -> None:
     found: Final = _tiered_row_with_cache_reads()
     if found is None:
         pytest.skip("the loaded cost map has no resolvable tiered_pricing row with cache read rates")
@@ -583,14 +664,85 @@ def test_the_production_lookups_name_an_input_price_copy_on_a_tiered_row_with_it
             ),
         )
     )
-    billed_rates: Final = _tier_cache_reads(_billed_by_the_cost_calculation(deployments[0]).get("tiered_pricing"))
+
+    assert warn_on_copied_cache_read_prices(deployments) == ()
+
+
+def _has_no_long_context_cache_read_rate(entry: Mapping[str, object]) -> bool:
+    return not any(_LONG_CONTEXT_CACHE_READ_FIELD.fullmatch(field) for field in entry) and not _tier_cache_reads(
+        entry.get("tiered_pricing")
+    )
+
+
+def _stale_price_of_a_flat_only_row() -> tuple[str, float, float] | None:
+    catalog: Final = GetModelCostMap.loaded_model_cost_map()
+    flat_only: Final = (
+        (key, catalog[key], LISTED_SHORT_PROMPT_CACHE_READ_PRICES[key])
+        for key in sorted(LISTED_SHORT_PROMPT_CACHE_READ_PRICES)
+        if key in catalog and _has_no_long_context_cache_read_rate(catalog[key])
+    )
+    stale: Final = (
+        (key, today, min(prices - {today}))
+        for key, entry, prices in flat_only
+        if isinstance(today := entry.get(FLAT_FIELD), float) and prices - {today}
+    )
+    return next(
+        (
+            (key, today, price)
+            for key, today, price in stale
+            if (row := _resolved_row(key)) is not None and row.key == key
+        ),
+        None,
+    )
+
+
+def test_the_production_lookups_name_a_stale_copy_on_a_row_with_only_a_flat_cache_read_rate() -> None:
+    found: Final = _stale_price_of_a_flat_only_row()
+    if found is None:
+        pytest.skip("no flat-only cost map row listed another short-prompt cache read price")
+    key, today, price = found
+    deployments: Final = _router_deployments((_db_entry("dep-stale-flat", {"model": key, FLAT_FIELD: price}),))
 
     named: Final = warn_on_copied_cache_read_prices(deployments)
 
-    assert tuple((copied.source, copied.cost_map_key) for copied in named) == (("input_price", key),)
-    assert tuple(rate.listed for rate in named[0].rates if rate.kind == "tier") == tier_rates
-    assert tuple(rate.still_billed for rate in named[0].rates if rate.kind == "tier") == tuple(
-        None if billed in (None, copied_input_price) else billed for billed in billed_rates
+    assert tuple((copied.source, copied.cost_map_key, copied.rates) for copied in named) == (
+        (
+            "earlier_cost_map",
+            key,
+            (CacheReadRate(kind="short_prompt", label=FLAT_FIELD, listed=today, still_billed=None),),
+        ),
+    )
+
+
+def _listed_price_the_old_page_round_tripped() -> tuple[str, float] | None:
+    listed: Final = chain.from_iterable(
+        ((key, price) for price in sorted(prices))
+        for key, prices in sorted(LISTED_SHORT_PROMPT_CACHE_READ_PRICES.items())
+    )
+    return next(
+        (
+            (key, price)
+            for key, price in listed
+            if price * 1_000_000 / 1_000_000 != price and (row := _resolved_row(key)) is not None and row.key == key
+        ),
+        None,
+    )
+
+
+def test_the_production_lookups_name_a_copy_the_old_page_round_tripped_through_per_million_display() -> None:
+    found: Final = _listed_price_the_old_page_round_tripped()
+    if found is None:
+        pytest.skip("no listed price changes in the per-million round trip")
+    key, listed = found
+    saved: Final = listed * 1_000_000 / 1_000_000
+    today: Final = GetModelCostMap.loaded_model_cost_map()[key][FLAT_FIELD]
+    deployments: Final = _router_deployments((_db_entry("dep-round-trip", {"model": key, FLAT_FIELD: saved}),))
+
+    named: Final = warn_on_copied_cache_read_prices(deployments)
+
+    assert saved != listed
+    assert tuple((copied.cost_map_key, copied.source) for copied in named) == (
+        (key, "cost_map" if today == listed else "earlier_cost_map"),
     )
 
 
