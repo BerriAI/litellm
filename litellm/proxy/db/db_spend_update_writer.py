@@ -116,6 +116,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.transaction_buffer import TransactionBufferStore
 from litellm.repositories.accounting_delivery_repository import GroupLockTimeout
+from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.prisma_protocols import BatchTable
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.proxy.auth.customer_hierarchy import (
@@ -909,9 +910,7 @@ def _tag_creation_times_reader(prisma_client: PrismaClient) -> ReadTagCreationTi
     """Reads from the writer, since a tag missing on a lagging replica would have its spend dropped."""
 
     async def read(tag_names: Sequence[str]) -> Mapping[str, datetime]:
-        rows: Final = await writer_wrapper(prisma_client.db).litellm_tagtable.find_many(
-            where={"tag_name": {"in": list(tag_names)}}
-        )
+        rows: Final = await find_many_in(writer_wrapper(prisma_client.db).litellm_tagtable, "tag_name", tag_names)
         return {row.tag_name: row.created_at for row in rows}
 
     return read
