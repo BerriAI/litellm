@@ -4635,8 +4635,9 @@ def _health_check_failure(
         status: Final = getattr(probed, "status_code", 500)
         return model_id, probed, status if isinstance(status, int) else 500
     saved_status: Final = endpoint.get("exception_status")
-    exception_status: Final = saved_status if isinstance(saved_status, int) else 500
-    return model_id, _exception_for_saved_status(endpoint, exception_status), exception_status
+    if not isinstance(saved_status, int):
+        return None
+    return model_id, _exception_for_saved_status(endpoint, saved_status), saved_status
 
 
 def _write_health_state_to_router_cache(
