@@ -31,7 +31,10 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
 )
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
-from litellm.litellm_core_utils.clientside_credential_handler import UPSTREAM_BOUND_PARAMS
+from litellm.litellm_core_utils.clientside_credential_handler import (
+    UPSTREAM_BOUND_PARAMS,
+    blank_request_credentials_over_configured,
+)
 from litellm.litellm_core_utils.core_helpers import (
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
     without,
@@ -831,6 +834,33 @@ def plan_for(endpoint: str) -> Plan:
     return plan
 
 
+_RESPONSE_LOOKUP_ENDPOINTS: Final = frozenset(
+    {"aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"}
+)
+
+
+def response_not_found(plan: Plan, request: Mapping[str, object], refusal: BaseException) -> BaseException:
+    """``refusal``, or the 404 a response id that names no deployment gets when the router refused ``model=None``."""
+    from litellm.exceptions import BadRequestError, NotFoundError
+    from litellm.types.router import RouterErrors
+
+    response_id: Final = request.get("response_id")
+    if plan.endpoint not in _RESPONSE_LOOKUP_ENDPOINTS or response_id is None or request.get("model") is not None:
+        return refusal
+    if not isinstance(refusal, BadRequestError) or refusal.llm_provider:
+        return refusal
+    if not refusal.message.endswith(f"model=None. {RouterErrors.no_healthy_deployments.value}"):
+        return refusal
+    return NotFoundError(
+        message=(
+            f"Response '{response_id}' not found. LiteLLM cannot tell which deployment holds this response id, "
+            "so it was not sent to a provider"
+        ),
+        model=None,
+        llm_provider="",
+    )
+
+
 def generic_plan(endpoint: str) -> Plan | None:
     if endpoint in PLANS:
         return PLANS[endpoint]
@@ -1303,7 +1333,9 @@ def _generic_attempt(
     return AttemptCall(plan.host_op, without(final, "silent_model"), kwargs, model_name, group)
 
 
-_SEARCH_PROTECTED_PARAMS: Final = frozenset({"search_provider", "api_key", "api_base", "search_tool_name"})
+_SEARCH_PROTECTED_PARAMS: Final = frozenset(
+    {"search_provider", "api_key", "api_base", "search_tool_name", "litellm_credential_name"}
+)
 
 
 def _search_attempt(
@@ -1329,11 +1361,15 @@ def _search_attempt(
         for key, value in source.items()
         if key not in _SEARCH_PROTECTED_PARAMS and value is not None
     }  # comprehension-ok: the tool's params, then the request's
+    tool_credential: Final = {
+        key: value for key, value in params.items() if key == "litellm_credential_name" and value is not None
+    }
     final: Final = {
         "search_provider": search_provider,
         "api_key": params.get("api_key"),
         "api_base": params.get("api_base"),
         "search_tool_name": params.get("search_tool_name"),
+        **tool_credential,
         **search_params,
     }
     return AttemptCall(plan.host_op, final, kwargs, group, group)
@@ -1802,9 +1838,10 @@ def _silent_kwargs(kwargs: Mapping[str, object]) -> dict[str, object]:  # mutabl
     """`_get_silent_experiment_kwargs`."""
     from litellm.litellm_core_utils.core_helpers import (
         safe_deep_copy,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+        with_parent_otel_span_hidden,
     )
 
-    silent: Final = safe_deep_copy(dict(kwargs))  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    silent: Final = safe_deep_copy(with_parent_otel_span_hidden(kwargs))  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     original_metadata: Final = kwargs.get("metadata")
     if original_metadata is not None and silent.get("metadata") is original_metadata:  # pyright: ignore[reportUnknownMemberType]  # litellm's untyped helpers and request values
         silent["metadata"] = dict(original_metadata)  # pyright: ignore[reportArgumentType, reportCallIssue]  # the request's metadata dict
@@ -2779,8 +2816,12 @@ class RustEndpoints:
         deployments: Final = self._group(model)
 
         async def try_list(deployment: Mapping[str, object]) -> object:
+            params: Final = as_dict(deployment.get("litellm_params"))
+            blank: Final = blank_request_credentials_over_configured(
+                kwargs, params, self._core.shaping.default_litellm_params
+            )
             try:
-                return await self._direct("alist_batches", {**as_dict(deployment.get("litellm_params")), **kwargs})
+                return await self._direct("alist_batches", {**params, **without(kwargs, *blank)})
             except Exception:  # noqa: BLE001  # a failing deployment is left out, as the Python router does
                 return None
 

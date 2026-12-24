@@ -2,9 +2,12 @@
 
 `dataplane_routes.json` lists every HTTP route a dataplane serves with the category its route metadata declares.
 `python -m litellm.proxy.control_plane.proxy.allowlist` regenerates it from the proxy app, and the route parity test
-fails when the committed copy differs or a mounted route declares no category. A request is decided by the routes that
-match it with the most literal segments, read left to right, the way a literal route shadows a path parameter, and is
-allowed only when all of them are management routes.
+fails when the committed copy differs or a mounted route declares no category. A switched route is carried only
+when it names the dataplane setting that reports its switch, and the entry records that setting: the passthrough
+asks the dataplane for it before each call, because while the switch is off the dataplane hands the path to whatever
+pass-through the customer configured there. A switched route that names no setting is left out. A request
+is decided by the routes that match it with the most literal segments, read left to right, the way a literal route
+shadows a path parameter, and is allowed only when all of them are management routes.
 """
 
 import json
@@ -20,6 +23,7 @@ from fastapi.routing import APIRoute
 from pydantic import TypeAdapter
 from starlette.routing import compile_path
 
+from litellm.proxy.common_utils.switched_route import SwitchedRoute
 from litellm.proxy.route_metadata import RouteCategory, category_of
 
 if TYPE_CHECKING:
@@ -61,6 +65,7 @@ class DataplaneRoute:
     path: str
     methods: tuple[str, ...]
     category: RouteCategory
+    switch: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +77,7 @@ class UnmarkedRoute:
 @dataclass(frozen=True, slots=True)
 class Allowed:
     path: str
+    switches: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +101,12 @@ def route_table(routes: Iterable["BaseRoute"]) -> tuple[DataplaneRoute, ...]:
     return tuple(
         sorted(
             {
-                DataplaneRoute(route.path, tuple(sorted(route.methods)), category)
+                DataplaneRoute(
+                    route.path,
+                    tuple(sorted(route.methods)),
+                    category,
+                    route.ui_setting if isinstance(route, SwitchedRoute) else None,
+                )
                 for route in routes
                 if isinstance(route, APIRoute) and (category := category_of(route)) is not None
             },
@@ -109,7 +120,7 @@ def load_route_table(file: Path = ROUTE_TABLE_FILE) -> tuple[DataplaneRoute, ...
 
 
 def dump_route_table(table: tuple[DataplaneRoute, ...]) -> str:
-    entries: Final = (json.dumps(entry) for entry in _ROUTE_TABLE.dump_python(table, mode="json"))
+    entries: Final = (json.dumps(entry) for entry in _ROUTE_TABLE.dump_python(table, mode="json", exclude_none=True))
     return "[\n" + ",\n".join(entries) + "\n]\n"
 
 
@@ -119,6 +130,7 @@ class _CompiledRoute:
     literal_segments: tuple[bool, ...]
     methods: frozenset[str]
     category: RouteCategory
+    switch: str | None
 
 
 def compile_route_table(table: Iterable[DataplaneRoute]) -> tuple[_CompiledRoute, ...]:
@@ -128,6 +140,7 @@ def compile_route_table(table: Iterable[DataplaneRoute]) -> tuple[_CompiledRoute
             tuple("{" not in segment for segment in entry.path.split("/")),
             frozenset(entry.methods),
             entry.category,
+            entry.switch,
         )
         for entry in table
     )
@@ -159,9 +172,15 @@ def decide(method: str, raw_path: str, routes: tuple[_CompiledRoute, ...] = _DAT
     if not matching:
         return Denied(path, NOT_SERVED)
     most_literal: Final = max(route.literal_segments for route in matching)
-    serving: Final = (route.category for route in matching if route.literal_segments == most_literal)
-    denied: Final = next((category for category in serving if category is not RouteCategory.MANAGEMENT), None)
-    return Allowed(path) if denied is None else Denied(path, DENIAL_REASONS[denied])
+    serving: Final = tuple(route for route in matching if route.literal_segments == most_literal)
+    denied: Final = next((route.category for route in serving if route.category is not RouteCategory.MANAGEMENT), None)
+    if denied is not None:
+        return Denied(path, DENIAL_REASONS[denied])
+    switches: Final = frozenset(route.switch for route in serving if route.switch is not None)
+    # A dataplane does not answer HEAD on a switched route itself, so a pass-through on that path would.
+    if switches and not all(method in route.methods for route in serving):
+        return Denied(path, NOT_SERVED)
+    return Allowed(path, switches)
 
 
 def mounted_dataplane_routes() -> tuple["BaseRoute", ...]:
@@ -175,7 +194,12 @@ def mounted_dataplane_routes() -> tuple["BaseRoute", ...]:
     lazy: Final = FastAPI()
     for feature in LAZY_FEATURES:
         register_feature_routes(lazy, feature, importlib.import_module(feature.module_path))
-    return (*app.routes, *lazy.routes)
+    # A switched off route leaves its path to a customer pass-through, so one whose switch cannot be read stays out.
+    return tuple(
+        route
+        for route in (*app.routes, *lazy.routes)
+        if not isinstance(route, SwitchedRoute) or route.ui_setting is not None
+    )
 
 
 def main() -> None:

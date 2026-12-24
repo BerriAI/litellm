@@ -11,29 +11,19 @@ These endpoints use optimized single SQL queries with joins to efficiently calcu
 user metrics from tag activity data and return time series for dashboard visualization.
 """
 
-from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Final, Protocol, TypeVar, overload
+from typing import TYPE_CHECKING, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import TypeAdapter
+from pydantic import ConfigDict, TypeAdapter
 
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
-    from prisma.models import LiteLLM_DailyTagSpend as PrismaDailyTagSpendRow
-    from prisma.models import LiteLLM_UserTable as PrismaUserRow
-    from prisma.models import LiteLLM_VerificationToken as PrismaVerificationTokenRow
-
     from litellm.proxy.utils import PrismaClient
 
 from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.repositories.table_repositories import DailyTagSpendRepository
-from litellm.repositories.user_repository import UserRepository
-from litellm.repositories.verification_token_repository import (
-    VerificationTokenRepository,
-)
 
 # Constants for analytics periods
 MAX_DAYS: Final = 7  # Number of days to show in DAU analytics
@@ -135,26 +125,47 @@ class _TagSummaryRow(LiteLLMBaseModel):
     total_spend: float | int | str | None = None
 
 
+class _PerUserRow(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    user_id: str
+    user_email: str | None = None
+    user_agent: str | None = None
+    successful_requests: float | int | str | None = None
+    failed_requests: float | int | str | None = None
+    total_requests: float | int | str | None = None
+    total_tokens: float | int | str | None = None
+    spend: float | int | str | None = None
+
+
 _DISTINCT_TAG_ROWS: Final = TypeAdapter(list[_DistinctTagRow])
 _ACTIVE_USERS_ROWS: Final = TypeAdapter(list[_ActiveUsersRow])
 _TAG_SUMMARY_ROWS: Final = TypeAdapter(list[_TagSummaryRow])
+_PER_USER_ROWS: Final = TypeAdapter(list[_PerUserRow])
 
-_RowT_co = TypeVar("_RowT_co", covariant=True)
+_USER_TOTALS: Final = """
+    SELECT
+        vt.user_id,
+        SUM(rollup.successful_requests) AS successful_requests,
+        SUM(rollup.failed_requests) AS failed_requests,
+        SUM(rollup.api_requests) AS total_requests,
+        SUM(rollup.prompt_tokens + rollup.completion_tokens) AS total_tokens,
+        SUM(rollup.spend) AS spend
+    FROM {rollup}
+    JOIN "LiteLLM_VerificationToken" vt ON vt.token = rollup.api_key
+    WHERE rollup.date >= $1 AND rollup.date <= $2 AND vt.user_id IS NOT NULL AND vt.user_id <> ''{tag_condition}
+    GROUP BY vt.user_id
+"""
 
-if TYPE_CHECKING:
 
-    class _TableOps(Protocol[_RowT_co]):
-        async def find_many(self, where: Mapping[str, object] | None = None) -> Sequence[_RowT_co]: ...
-
-
-@overload
-def _typed_table(repo: DailyTagSpendRepository) -> "_TableOps[PrismaDailyTagSpendRow]": ...
-@overload
-def _typed_table(repo: VerificationTokenRepository) -> "_TableOps[PrismaVerificationTokenRow]": ...
-@overload
-def _typed_table(repo: UserRepository) -> "_TableOps[PrismaUserRow]": ...
-def _typed_table(repo: DailyTagSpendRepository | VerificationTokenRepository | UserRepository) -> object:
-    return repo.table
+def _per_user_tag_condition(tag_filter: str | None, tag_filters: list[str] | None) -> tuple[str | None, list[str]]:
+    if tag_filters:
+        return "(" + " OR ".join(
+            f"rollup.tag = ${index}" for index in range(3, 3 + len(tag_filters))
+        ) + ")", tag_filters
+    if tag_filter:
+        return "strpos(rollup.tag, $3) > 0", [tag_filter]
+    return None, []
 
 
 async def _query_raw(prisma_client: "PrismaClient", sql_query: str, *params: object) -> object:
@@ -675,8 +686,10 @@ async def get_per_user_analytics(
     """
     Get per-user analytics including successful requests, tokens, and spend by individual users.
 
-    This endpoint provides usage metrics broken down by individual users based on their
-    tag activity during the last 30 days ending on UTC today + 1 day.
+    This endpoint provides usage metrics broken down by individual users during the last 30 days
+    ending on UTC today + 1 day. Without a tag filter each request is counted once. With a tag
+    filter a request is counted once per selected tag it carries, since the daily tag rollup
+    keeps no per-request data.
 
     Args:
         tag_filter: Optional filter to specific tag (legacy)
@@ -706,82 +719,55 @@ async def get_per_user_analytics(
         start_dt: Final = end_dt - timedelta(days=30)
         start_date: Final = start_dt.strftime("%Y-%m-%d")
 
-        # Build where clause with date range
-        where_clause: Final[dict[str, object]] = {"date": {"gte": start_date, "lte": end_date}}
+        tag_condition, tag_params = _per_user_tag_condition(tag_filter, tag_filters)
+        params: Final = [start_date, end_date, *tag_params]
 
-        # Add tag filtering if provided
-        if tag_filters and len(tag_filters) > 0:
-            where_clause["tag"] = {"in": tag_filters}
-        elif tag_filter:
-            where_clause["tag"] = {"contains": tag_filter}
+        user_totals: Final = (
+            _USER_TOTALS.format(rollup='"LiteLLM_DailyUserSpend" rollup', tag_condition="")
+            if tag_condition is None
+            else _USER_TOTALS.format(rollup='"LiteLLM_DailyTagSpend" rollup', tag_condition=f" AND {tag_condition}")
+        )
+        sql_query: Final = f"""
+        WITH user_totals AS ({user_totals}),
+        top_tag AS (
+            SELECT DISTINCT ON (vt.user_id) vt.user_id, rollup.tag
+            FROM "LiteLLM_DailyTagSpend" rollup
+            JOIN "LiteLLM_VerificationToken" vt ON vt.token = rollup.api_key
+            WHERE rollup.date >= $1 AND rollup.date <= $2 AND {tag_condition or "rollup.tag LIKE 'User-Agent:%'"}
+            GROUP BY vt.user_id, rollup.tag
+            ORDER BY vt.user_id, SUM(rollup.api_requests) DESC, rollup.tag
+        )
+        SELECT
+            ut.user_id,
+            u.user_email,
+            tt.tag AS user_agent,
+            ut.successful_requests,
+            ut.failed_requests,
+            ut.total_requests,
+            ut.total_tokens,
+            ut.spend
+        FROM user_totals ut
+        LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = ut.user_id
+        JOIN top_tag tt ON tt.user_id = ut.user_id
+        """
 
-        # Get all tag records in the date range with optional tag filtering
-        tag_records: Final = await _typed_table(DailyTagSpendRepository(prisma_client)).find_many(where=where_clause)
+        db_response: Final = _PER_USER_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))
 
-        # Get unique api_keys
-        api_keys: Final = set(record.api_key for record in tag_records if record.api_key)
-
-        if not api_keys:
-            return PerUserAnalyticsResponse(
-                results=[],
-                total_count=0,
-                page=page,
-                page_size=page_size,
-                total_pages=0,
+        user_metrics: Final = [
+            PerUserMetrics(
+                user_id=row.user_id,
+                user_email=row.user_email,
+                user_agent=row.user_agent,
+                successful_requests=int(row.successful_requests or 0),
+                failed_requests=int(row.failed_requests or 0),
+                total_requests=int(row.total_requests or 0),
+                total_tokens=int(row.total_tokens or 0),
+                spend=float(row.spend or 0.0),
             )
+            for row in db_response
+        ]
 
-        # Lookup user_id for each api_key
-        api_key_records: Final = await _typed_table(VerificationTokenRepository(prisma_client)).find_many(
-            where={"token": {"in": list(api_keys)}}
-        )
-
-        # Create mapping from api_key to user_id
-        api_key_to_user_id: Final = {record.token: record.user_id for record in api_key_records if record.user_id}
-
-        # Get user emails for the user_ids
-        user_ids: Final = list(set(api_key_to_user_id.values()))
-        user_records: Final = await _typed_table(UserRepository(prisma_client)).find_many(
-            where={"user_id": {"in": user_ids}}
-        )
-
-        # Create mapping from user_id to user_email
-        user_id_to_email: Final = {record.user_id: record.user_email for record in user_records}
-
-        # Aggregate metrics by user
-        user_metrics: Final[dict[str, PerUserMetrics]] = {}
-
-        for record in tag_records:
-            if record.api_key in api_key_to_user_id:
-                user_id = api_key_to_user_id[record.api_key]
-                tag = record.tag  # Use the full tag as user_agent
-
-                if user_id not in user_metrics:
-                    user_metrics[user_id] = PerUserMetrics(
-                        user_id=user_id,
-                        user_email=user_id_to_email.get(user_id),
-                        user_agent=tag,
-                    )
-                else:
-                    # If tag is different, keep the first one or prioritize certain ones
-                    if tag and not user_metrics[user_id].user_agent:
-                        user_metrics[user_id].user_agent = tag
-
-                # Aggregate metrics
-                user_metrics[user_id].successful_requests += record.successful_requests or 0
-                user_metrics[user_id].failed_requests += record.failed_requests or 0
-                user_metrics[user_id].total_requests += record.api_requests or 0
-                # Calculate total_tokens from prompt_tokens + completion_tokens
-                prompt_tokens = record.prompt_tokens or 0
-                completion_tokens = record.completion_tokens or 0
-                user_metrics[user_id].total_tokens += int(prompt_tokens + completion_tokens)
-                user_metrics[user_id].spend += record.spend or 0.0
-
-        # Convert to list and sort by successful requests (descending)
-        results: Final = sorted(
-            list(user_metrics.values()),
-            key=lambda x: x.successful_requests,
-            reverse=True,
-        )
+        results: Final = sorted(user_metrics, key=lambda x: (-x.successful_requests, x.user_id))
 
         # Apply pagination
         total_count: Final = len(results)

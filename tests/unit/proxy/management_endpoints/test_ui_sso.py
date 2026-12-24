@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from types import SimpleNamespace
@@ -1722,6 +1723,12 @@ def test_get_user_email_and_id_resolves_identity(result: CustomOpenID, expected_
     assert parsed.get("user_id") == expected_user_id
 
 
+def _prisma_client_with_stored_user(stored_user: LiteLLM_UserTable | None) -> MagicMock:
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_usertable.find_unique = AsyncMock(return_value=stored_user)
+    return prisma_client
+
+
 def _empty_identity_redirect_patches(
     custom_sso: Callable[[CustomOpenID], Awaitable[Mapping[str, object] | None]] | None,
     user_info_from_db: AsyncMock,
@@ -2791,86 +2798,6 @@ async def test_get_generic_sso_response_ignores_opaque_and_empty_token_claims(mo
     assert received_response == userinfo
 
 
-class TestCLISSOCallbackFunction:
-    """Test the cli_sso_callback function specifically"""
-
-    def test_cli_sso_callback_validation_invalid_key(self):
-        """Test CLI SSO callback input validation for invalid key format"""
-        # Test the validation logic without hitting the database
-        invalid_keys = [
-            None,
-            "",
-            "invalid-key",
-            "not-sk-key",
-            "sk",  # too short
-        ]
-
-        for invalid_key in invalid_keys:
-            # This should fail validation before any database operations
-            # We can test this by checking if the key starts with 'sk-'
-            if not invalid_key or not invalid_key.startswith("sk-"):
-                # This would trigger the validation error
-                assert True  # Validation works as expected
-
-
-class TestCLIPollingFunction:
-    """Test the cli_poll_key function specifically"""
-
-    def test_cli_poll_key_validation_invalid_format(self):
-        """Test CLI polling key format validation"""
-        # Test key format validation logic
-        invalid_keys = [
-            "invalid-key",
-            "not-sk-key",
-            "",
-            "sk",  # too short
-        ]
-
-        for invalid_key in invalid_keys:
-            # Validation logic: key must start with 'sk-'
-            if not invalid_key.startswith("sk-"):
-                # This would trigger the validation error in the actual function
-                assert True  # Validation works as expected
-
-
-class TestAuthCallbackRouting:
-    """Test the auth_callback function routing logic"""
-
-    def test_cli_state_detection_and_routing(self):
-        """Test that CLI states are properly detected and would route to CLI callback"""
-        from litellm.constants import LITELLM_CLI_SESSION_TOKEN_PREFIX
-
-        # Test CLI state detection logic
-        cli_state = f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:cli-test1234567890"
-
-        # This mimics the logic in auth_callback
-        if cli_state and cli_state.startswith(f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:"):
-            # Extract the login ID from the state
-            key_id = cli_state.split(":", 1)[1]
-            assert key_id == "cli-test1234567890"
-        else:
-            pytest.fail("CLI state should have been detected")
-
-    def test_non_cli_state_routing(self):
-        """Test that non-CLI states don't trigger CLI routing"""
-        from litellm.constants import LITELLM_CLI_SESSION_TOKEN_PREFIX
-
-        non_cli_states = [
-            "regular_oauth_state",
-            "some_random_string",
-            None,
-            "",
-            "not_session_token:something",
-        ]
-
-        for state in non_cli_states:
-            # This mimics the routing logic in auth_callback
-            should_route_to_cli = state and state.startswith(
-                f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:"
-            )
-            assert not should_route_to_cli, f"State '{state}' should not route to CLI"
-
-
 class TestGoogleLoginCLIIntegration:
     """Test the google_login function with CLI parameters"""
 
@@ -3070,66 +2997,6 @@ class TestSSOStateHandling:
         assert state.count(":") == 1  # Only one colon separator
 
 
-class TestStateRouting:
-    """Test state parameter routing logic"""
-
-    def test_cli_state_detection(self):
-        """Test detection of CLI state parameters"""
-        from litellm.constants import LITELLM_CLI_SESSION_TOKEN_PREFIX
-
-        # Test CLI state format
-        cli_state = f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:cli-test1234567890"
-        assert cli_state.startswith(f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:")
-
-        # Test extraction of key from state
-        key_id = cli_state.split(":", 1)[1]
-        assert key_id == "cli-test1234567890"
-
-    def test_cli_state_parsing_uses_single_login_id(self):
-        """Test parsing CLI state with a single login ID"""
-        from litellm.constants import LITELLM_CLI_SESSION_TOKEN_PREFIX
-
-        cli_state = f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:cli-new-key-456123"
-
-        # Parse as done in auth_callback
-        state_parts = cli_state.split(":", 1)
-        key_id = state_parts[1] if len(state_parts) > 1 else None
-
-        assert key_id == "cli-new-key-456123"
-
-    def test_cli_state_parsing_without_extra_segments(self):
-        """Test parsing CLI state uses a single login ID"""
-        from litellm.constants import LITELLM_CLI_SESSION_TOKEN_PREFIX
-
-        # State format: {PREFIX}:{key}
-        cli_state = f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:cli-new-key-999123"
-
-        # Parse as done in auth_callback
-        state_parts = cli_state.split(":", 1)
-        key_id = state_parts[1] if len(state_parts) > 1 else None
-
-        assert key_id == "cli-new-key-999123"
-
-    def test_non_cli_state_detection(self):
-        """Test detection of non-CLI state parameters"""
-        from litellm.constants import LITELLM_CLI_SESSION_TOKEN_PREFIX
-
-        # Test various non-CLI states
-        test_states = [
-            "regular_oauth_state",
-            "some_random_string",
-            None,
-            "",
-            "not_session_token:something",
-        ]
-
-        for state in test_states:
-            if state:
-                assert not state.startswith(f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:")
-            else:
-                assert state != f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:"
-
-
 class TestHTMLIntegration:
     """Test HTML rendering integration with CLI flow"""
 
@@ -3199,45 +3066,29 @@ class TestCustomUISSO:
         with pytest.raises(HTTPException, match="Denied by custom sign-in handler"):
             await google_login(request)
 
-    def test_enterprise_import_error_handling(self):
-        """Test that proper error is raised when enterprise module is not available"""
-        from unittest.mock import MagicMock, patch
+    @pytest.mark.asyncio
+    async def test_custom_handler_without_the_enterprise_package_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.management_endpoints.ui_sso import google_login
 
-        # Mock request
-        mock_request = MagicMock()
-        mock_request.base_url = "https://test.example.com/"
+        request: Final = Request({
+            "type": "http",
+            "scheme": "https",
+            "path": "/sso/key/generate",
+            "headers": [(b"host", b"example.test")],
+            "client": ("127.0.0.1", 4000),
+        })
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex)
+        monkeypatch.setattr(proxy_server, "prisma_client", prisma_over(UserTable()))
+        monkeypatch.setattr(proxy_server, "general_settings", {})
+        monkeypatch.setattr(proxy_server, "user_custom_ui_sso_sign_in_handler", MagicMock())
+        monkeypatch.setitem(sys.modules, "litellm_enterprise.proxy.auth.custom_sso_handler", None)
 
-        # Mock user_custom_ui_sso_sign_in_handler to exist but make enterprise import fail
-        with patch("litellm.proxy.proxy_server.premium_user", True):
-            with patch(
-                "litellm.proxy.proxy_server.user_custom_ui_sso_sign_in_handler",
-                MagicMock(),
-            ):
-                with patch.dict(
-                    "sys.modules",
-                    {"litellm_enterprise.proxy.auth.custom_sso_handler": None},
-                ):
-                    # Temporarily mock the google_login function call to test the import error path
-                    async def mock_google_login():
-                        # This mimics the relevant part of google_login that would trigger the import error
-                        try:
-                            from litellm_enterprise.proxy.auth.custom_sso_handler import (  # noqa: F401
-                                EnterpriseCustomSSOHandler,
-                            )
-
-                            return "success"
-                        except ImportError:
-                            raise ValueError(
-                                "Enterprise features are not available. Custom UI SSO sign-in requires LiteLLM Enterprise."
-                            )
-
-                    # Test that the ValueError is raised with the correct message
-                    import pytest
-
-                    with pytest.raises(
-                        ValueError, match="Enterprise features are not available"
-                    ):
-                        asyncio.run(mock_google_login())
+        with pytest.raises(ValueError, match="Enterprise features are not available"):
+            await google_login(request)
 
     @pytest.mark.asyncio
     async def test_handle_custom_ui_sso_sign_in_success(self):
@@ -9941,7 +9792,7 @@ async def test_redirect_from_openid_persists_assertion_under_canonical_user_id()
 
     retain_mock = AsyncMock()
     with (
-        patch("litellm.proxy.utils.get_prisma_client_or_throw", return_value=MagicMock()),
+        patch("litellm.proxy.utils.get_prisma_client_or_throw", return_value=_prisma_client_with_stored_user(None)),
         patch("litellm.proxy.proxy_server.master_key", "sk-master"),
         patch("litellm.proxy.proxy_server.general_settings", {}),
         patch("litellm.proxy.proxy_server.premium_user", False),
@@ -10014,7 +9865,7 @@ async def test_redirect_from_openid_persists_the_login_exchanged_assertion():
     exchanged = assertion.model_copy(update={"exchanged_refresh_token": SecretStr("rt-from-login")})
     exchange_mock = AsyncMock(return_value=exchanged)
     with (
-        patch("litellm.proxy.utils.get_prisma_client_or_throw", return_value=MagicMock()),
+        patch("litellm.proxy.utils.get_prisma_client_or_throw", return_value=_prisma_client_with_stored_user(None)),
         patch("litellm.proxy.proxy_server.master_key", "sk-master"),
         patch("litellm.proxy.proxy_server.general_settings", {}),
         patch("litellm.proxy.proxy_server.premium_user", False),
@@ -10460,7 +10311,7 @@ async def test_browser_funnel_reports_an_uncaptured_assertion(monkeypatch, caplo
 
     with (
         patch(  # test-quality-ok: endpoint test stubs the Prisma client lookup
-            "litellm.proxy.utils.get_prisma_client_or_throw", return_value=MagicMock()
+            "litellm.proxy.utils.get_prisma_client_or_throw", return_value=_prisma_client_with_stored_user(None)
         ),
         patch("litellm.proxy.proxy_server.master_key", "sk-master"),  # test-quality-ok: endpoint reads proxy globals
         patch("litellm.proxy.proxy_server.general_settings", {}),  # test-quality-ok: endpoint reads proxy globals
@@ -12337,3 +12188,85 @@ async def test_microsoft_sso_readiness_login_and_callback_read_secret_from_secre
             assert fallback_readiness.status_code == 200, fallback_readiness.text
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize(
+    ("key_generation_settings", "user_role", "disabled"),
+    [
+        (None, "internal_user", False),
+        ({"personal_key_generation": {}}, "internal_user", False),
+        ({"team_key_generation": {"allowed_team_member_roles": ["admin"]}}, "internal_user", False),
+        ({"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}}, "proxy_admin", False),
+        ({"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}}, "internal_user", True),
+        ({"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}}, None, True),
+        ({"personal_key_generation": {"allowed_user_roles": ["internal_user"]}}, "internal_user", False),
+        ({"personal_key_generation": {"allowed_user_roles": ["proxy_admin", "internal_user"]}}, "internal_user", False),
+        (
+            {"personal_key_generation": {"allowed_user_roles": ["proxy_admin", "internal_user"]}},
+            "internal_user_viewer",
+            True,
+        ),
+        ({"personal_key_generation": {"allowed_user_roles": ["internal_user"]}}, "proxy_admin", False),
+        ({"personal_key_generation": {"allowed_user_roles": ["internal_user"]}}, "internal_user_viewer", False),
+        ({"personal_key_generation": {"allowed_user_roles": []}}, "proxy_admin", False),
+        ({"personal_key_generation": {"allowed_user_roles": []}}, "internal_user", False),
+        ({"personal_key_generation": {"allowed_user_roles": "proxy_admin"}}, None, True),
+    ],
+)
+def test_personal_key_creation_is_disabled_only_for_roles_outside_the_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+    key_generation_settings: dict[str, object] | None,
+    user_role: str | None,
+    disabled: bool,
+) -> None:
+    from litellm.proxy.management_endpoints.ui_sso import get_disabled_non_admin_personal_key_creation
+
+    monkeypatch.setattr(litellm, "key_generation_settings", key_generation_settings)
+
+    assert get_disabled_non_admin_personal_key_creation(user_role) is disabled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_role", "sso_role", "disabled"),
+    [
+        (None, None, True),
+        ("internal_user", "internal_user_viewer", True),
+        ("internal_user_viewer", None, False),
+        ("proxy_admin", None, False),
+    ],
+)
+async def test_sso_session_disables_personal_key_creation_by_the_stored_role_key_generate_enforces(
+    monkeypatch: pytest.MonkeyPatch, stored_role: str | None, sso_role: str | None, disabled: bool
+) -> None:
+    import jwt
+
+    stored_user: Final = LiteLLM_UserTable(user_id="sso-user", user_email="sso-user@example.com", user_role=stored_role)
+    prisma_client: Final = _prisma_client_with_stored_user(stored_user)
+    generate_key: Final = AsyncMock(return_value={"token": "ui-session-key", "user_id": "sso-user"})
+    mock_request, stack = _empty_identity_redirect_patches(None, AsyncMock(return_value=stored_user), generate_key)
+    monkeypatch.setattr(
+        litellm,
+        "key_generation_settings",
+        {"personal_key_generation": {"allowed_user_roles": ["proxy_admin", "internal_user_viewer"]}},
+    )
+    result: Final = CustomOpenID(
+        id="sso-user", email="sso-user@example.com", provider="generic", team_ids=[], user_role=sso_role
+    )
+
+    with stack, patch("litellm.proxy.utils.get_prisma_client_or_throw", MagicMock(return_value=prisma_client)):
+        response: Final = await SSOAuthenticationHandler.get_redirect_response_from_openid(
+            result=result,
+            request=mock_request,
+            received_response=None,
+            generic_client_id=None,
+            ui_access_mode=None,
+        )
+
+    session_cookie: Final = next(
+        value.decode().split(";")[0].removeprefix("token=")
+        for name, value in response.raw_headers
+        if name == b"set-cookie" and value.startswith(b"token=")
+    )
+    claims: Final = jwt.decode(session_cookie, options={"verify_signature": False})
+    assert claims["disabled_non_admin_personal_key_creation"] is disabled, claims

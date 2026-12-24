@@ -6,9 +6,11 @@ import asyncio
 import contextlib
 import functools
 import json
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import accumulate, chain, takewhile
 from typing import TYPE_CHECKING, Final, TypeVar
 from weakref import WeakKeyDictionary
 
@@ -36,8 +38,15 @@ ALLOW_LITELLM_CHANGED_BY_HEADER_METADATA_KEY: Final = "allow_litellm_changed_by_
 _AUDIT_JSON: Final = TypeAdapter(JsonValue)
 _AUDIT_WRITE_RETRY_DELAYS_SECONDS: Final = (0.5, 1.0, 2.0, 4.0, 8.0, 8.0, 5.0)
 _AUDIT_WRITE_RETRY_BUDGET_SECONDS: Final = 30.0
+_AUDIT_WRITE_CALLER_WAIT_SECONDS: Final = 10.0
+_MAX_PENDING_AUDIT_WRITES: Final = 10_000
+_MAX_ROWS_PER_AUDIT_INSERT: Final = 1_000
 _AUDIT_DATABASE_CALLBACK_NAME: Final = "audit_log_database"
 _AUDIT_LOG_PRIMARY_KEY: Final = "LiteLLM_AuditLog_pkey"
+
+
+class AuditBacklogFull(Exception):
+    """Too many audit writes are already waiting on the database to hold another one in memory."""
 
 
 class _AuditValues(BaseModel):
@@ -186,16 +195,38 @@ _T = TypeVar("_T")
 
 
 class AuditTaskRegistry:
-    __slots__ = ("_database_unavailable_at", "_drain_signals", "_pending_tasks", "_retry_locks")
+    __slots__ = (
+        "_database_unavailable_at",
+        "_drain_signals",
+        "_pending_tasks",
+        "_queued_writes",
+        "_retry_locks",
+        "_write_locks",
+        "_write_slots",
+    )
 
     def __init__(self) -> None:
         self._pending_tasks: Final[set[asyncio.Task[object]]] = set()  # mutable-ok: background task tracking
         self._retry_locks: Final[WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]] = WeakKeyDictionary()
+        self._write_locks: Final[WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]] = WeakKeyDictionary()
+        self._write_slots: Final[WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]] = WeakKeyDictionary()
+        self._queued_writes: Final[WeakKeyDictionary[asyncio.AbstractEventLoop, _AuditWriteQueue]] = WeakKeyDictionary()
         self._drain_signals: Final[WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Event]] = WeakKeyDictionary()
         self._database_unavailable_at: Final[WeakKeyDictionary[asyncio.AbstractEventLoop, float]] = WeakKeyDictionary()
 
     def retry_lock(self) -> asyncio.Lock:
         return self._retry_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+
+    def write_lock(self) -> asyncio.Lock:
+        """Held by every audit insert, so a stuck audit table keeps one Rust pool connection and not those auth needs."""
+        return self._write_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+
+    def write_slots(self) -> asyncio.Semaphore:
+        """One slot per audit write whose first attempt has not finished, so a stuck table holds a bounded backlog."""
+        return self._write_slots.setdefault(asyncio.get_running_loop(), asyncio.Semaphore(_MAX_PENDING_AUDIT_WRITES))
+
+    def queued_writes(self) -> "_AuditWriteQueue":
+        return self._queued_writes.setdefault(asyncio.get_running_loop(), _AuditWriteQueue())
 
     def database_unavailable_since(self, moment: float) -> bool:
         unavailable_at: Final = self._database_unavailable_at.get(asyncio.get_running_loop())
@@ -353,18 +384,72 @@ async def create_object_audit_log(
 class _AuditWrite:
     insert: Callable[[], Awaitable[object]]
     rows: tuple[LiteLLM_AuditLogs, ...]
+    prisma_client: object
 
 
 def _audit_write_label(write: _AuditWrite) -> str:
     return _audit_row_label(write.rows[0]) if len(write.rows) == 1 else f"{len(write.rows)} audit logs"
 
 
-async def _attempt_audit_write(write: _AuditWrite) -> Exception | None:
+@dataclass(frozen=True, slots=True)
+class _QueuedAuditWrite:
+    write: _AuditWrite
+    outcome: asyncio.Future[Exception | None]
+
+
+async def _insert_failure(insert: Callable[[], Awaitable[object]]) -> Exception | None:
     try:
-        await write.insert()
+        await insert()
     except Exception as e:
         return e
     return None
+
+
+class _AuditWriteQueue:
+    """Audit writes waiting for their turn at the database, oldest first."""
+
+    __slots__ = ("_entries",)
+
+    def __init__(self) -> None:
+        self._entries: Final[deque[_QueuedAuditWrite]] = deque()  # mutable-ok: writes join and leave as they are stored
+
+    def add(self, entry: _QueuedAuditWrite) -> None:
+        self._entries.append(entry)
+
+    def put_back(self, entries: Sequence[_QueuedAuditWrite]) -> None:
+        self._entries.extendleft(reversed(entries))
+
+    def take_next(self) -> tuple[_QueuedAuditWrite, ...]:
+        """The oldest write plus those right behind it that fit in one insert."""
+        row_totals: Final = accumulate(len(entry.write.rows) for entry in self._entries)
+        fitting: Final = sum(1 for _ in takewhile(lambda total: total <= _MAX_ROWS_PER_AUDIT_INSERT, row_totals))
+        return tuple(self._entries.popleft() for _ in range(max(fitting, 1)))
+
+
+async def _insert_queued_audit_writes(queue: _AuditWriteQueue, queued: tuple[_QueuedAuditWrite, ...]) -> None:
+    """Stores the writes that queued up behind the last insert in one statement, not one round trip per row."""
+    try:
+        if len(queued) > 1:
+            rows: Final = tuple(chain.from_iterable(entry.write.rows for entry in queued))
+            failure: Final = await _insert_failure(lambda: _insert_audit_log_batch(queued[0].write.prisma_client, rows))
+            if failure is None or _is_retryable_audit_failure(failure):
+                for entry in queued:
+                    entry.outcome.set_result(failure)
+                return
+        for entry in queued:
+            entry.outcome.set_result(await _insert_failure(entry.write.insert))
+    finally:
+        queue.put_back(tuple(entry for entry in queued if not entry.outcome.done()))
+
+
+async def _attempt_audit_write(write: _AuditWrite) -> Exception | None:
+    queue: Final = _audit_task_registry.queued_writes()
+    queued: Final = _QueuedAuditWrite(write, asyncio.get_running_loop().create_future())
+    queue.add(queued)
+    async with _audit_task_registry.write_lock():
+        while not queued.outcome.done():
+            await _insert_queued_audit_writes(queue, queue.take_next())
+    return queued.outcome.result()
 
 
 def _is_retryable_audit_failure(failure: Exception) -> bool:
@@ -434,8 +519,15 @@ async def _retry_audit_write(
     await _retry_audit_write(write, next_failure, () if _audit_task_registry.draining() else delays[1:], deadline)
 
 
+async def _first_audit_attempt(write: _AuditWrite) -> Exception | None:
+    try:
+        return await _attempt_audit_write(write)
+    finally:
+        _audit_task_registry.write_slots().release()
+
+
 async def _insert_audit_logs(write: _AuditWrite) -> None:
-    failure: Final = await _attempt_audit_write(write)
+    failure: Final = await _first_audit_attempt(write)
     if failure is None:
         return
     if not _is_retryable_audit_failure(failure):
@@ -506,6 +598,28 @@ async def _insert_audit_log_batch(prisma_client: object, encoded: Sequence[LiteL
     await AuditLogRepository(prisma_client).insert_many(tuple(_audit_log_row(row) for row in encoded))
 
 
+async def _audit_write_slot(write: _AuditWrite) -> bool:
+    """Takes a backlog slot without yielding when one is free, so the write is tracked before a shutdown drain can run."""
+    slots: Final = _audit_task_registry.write_slots()
+    if not slots.locked():
+        return await slots.acquire()
+    try:
+        return await asyncio.wait_for(slots.acquire(), timeout=_AUDIT_WRITE_CALLER_WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        _report_failed_audit_write(write, AuditBacklogFull(f"{_MAX_PENDING_AUDIT_WRITES} audit writes are waiting"))
+        return False
+
+
+async def _start_audit_write(write: _AuditWrite, name: str) -> None:
+    """Starts the write and waits for it briefly. A write that finds the backlog full waits that long for room first."""
+    loop: Final = asyncio.get_running_loop()
+    deadline: Final = loop.time() + _AUDIT_WRITE_CALLER_WAIT_SECONDS
+    if not await _audit_write_slot(write):
+        return
+    task: Final = track_audit_task(asyncio.create_task(_insert_audit_logs(write), name=name))
+    await asyncio.wait((task,), timeout=max(deadline - loop.time(), 0.0))
+
+
 async def create_audit_log_for_update(request_data: LiteLLM_AuditLogs):
     """
     Create an audit log for an object.
@@ -528,11 +642,11 @@ async def create_audit_log_for_update(request_data: LiteLLM_AuditLogs):
         verbose_proxy_logger.error("prisma_client is None, cannot write audit log to DB")
         return
 
-    await track_audit_task(
-        asyncio.create_task(
-            _insert_audit_logs(_AuditWrite(insert=lambda: _insert_audit_log(prisma_client, encoded), rows=(encoded,))),
-            name=_audit_task_name(encoded, "the database"),
-        )
+    await _start_audit_write(
+        _AuditWrite(
+            insert=lambda: _insert_audit_log(prisma_client, encoded), rows=(encoded,), prisma_client=prisma_client
+        ),
+        _audit_task_name(encoded, "the database"),
     )
 
 
@@ -554,11 +668,9 @@ async def create_audit_logs_for_updates(rows: Sequence[LiteLLM_AuditLogs]) -> No
         verbose_proxy_logger.error("prisma_client is None, cannot write audit log to DB")
         return
 
-    await track_audit_task(
-        asyncio.create_task(
-            _insert_audit_logs(
-                _AuditWrite(insert=lambda: _insert_audit_log_batch(prisma_client, encoded), rows=encoded)
-            ),
-            name=f"{len(encoded)} audit logs to the database",
-        )
+    await _start_audit_write(
+        _AuditWrite(
+            insert=lambda: _insert_audit_log_batch(prisma_client, encoded), rows=encoded, prisma_client=prisma_client
+        ),
+        f"{len(encoded)} audit logs to the database",
     )
