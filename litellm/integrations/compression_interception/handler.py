@@ -69,9 +69,9 @@ def _text_blocks_streamed_before_first_tool_use(response: object) -> tuple[Mappi
     return tuple({"type": "text", "text": text} for text in texts if isinstance(text, str) and text)
 
 
-# The local token count reads up to about a quarter below Claude's own tokenizer, so a request whose local count
-# passes three quarters of the window can already be over it.
-_COUNTED_SHARE_OF_CONTEXT_WINDOW: Final = 0.75
+# The local token count reads up to 40% below Claude 5.x's own tokenizer, so a request whose local count passes
+# half the window can already be over it.
+_COUNTED_SHARE_OF_CONTEXT_WINDOW: Final = 0.5
 
 
 def _streams_thinking(model: str, kwargs: Mapping[str, object]) -> bool:

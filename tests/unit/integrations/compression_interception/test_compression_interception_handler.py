@@ -949,7 +949,7 @@ async def test_a_bridged_request_whole_exchanges_would_overflow_falls_back_to_st
 
 
 @pytest.mark.asyncio
-async def test_a_bridged_request_within_a_quarter_of_its_window_falls_back_to_stubs() -> None:
+async def test_a_bridged_request_past_half_its_window_falls_back_to_stubs() -> None:
     whole: Final = compress(
         list(_LONG_SESSION),
         model="openai/gpt-5.5",
@@ -958,10 +958,10 @@ async def test_a_bridged_request_within_a_quarter_of_its_window_falls_back_to_st
         compression_target=500,
         retrieval_available=False,
     )
-    window_the_local_count_fills_85_percent_of: Final = int(whole["compressed_tokens"] / 0.85)
+    window_the_local_count_fills_60_percent_of: Final = int(whole["compressed_tokens"] / 0.6)
 
     sent_result, offers_retrieval = await _left_out_weather_result(
-        {"model": "openai/gpt-5.5", "model_info": {"max_input_tokens": window_the_local_count_fills_85_percent_of}}
+        {"model": "openai/gpt-5.5", "model_info": {"max_input_tokens": window_the_local_count_fills_60_percent_of}}
     )
 
     assert offers_retrieval is True
