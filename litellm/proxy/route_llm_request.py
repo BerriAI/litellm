@@ -173,8 +173,7 @@ _ConfigNode: TypeAlias = tuple[_ConfigPath, object]
 @dataclass(frozen=True, slots=True)
 class _UserConfigScope:
     custom_groups: frozenset[str]
-    request_drops: tuple[str, ...] | None
-    default_drops: tuple[str, ...]
+    shared_drop_lists: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,21 +181,22 @@ class _CallerExtraBody:
     path: _ConfigPath
     model: object
     fields: tuple[str, ...]
+    undropped: tuple[str, ...]
     drops: bool
 
 
 def _user_config_extra_body_checked(
     config: Mapping[str, object], request: Mapping[str, object]
 ) -> Mapping[str, object]:
-    """``config`` without the request fields its extra_bodies set when drop_params applies, else a 400 naming them,
-    since the caller wrote every extra_body in a user_config the same as a request's own."""
+    """``config`` without the request fields its extra_bodies set when drop_params or a drop list covers them, else a
+    400 naming them, since the caller wrote every extra_body in a user_config the same as a request's own."""
     defaults: Final = as_str_mapping(config.get("default_litellm_params")) or {}
     scope: Final = _UserConfigScope(
         custom_groups=_custom_api_groups(config),
-        request_drops=None
-        if request.get("additional_drop_params") is None
-        else _strings(request["additional_drop_params"]),
-        default_drops=_strings(defaults.get("additional_drop_params")),
+        shared_drop_lists=(
+            *_strings(request.get("additional_drop_params")),
+            *_strings(defaults.get("additional_drop_params")),
+        ),
     )
     found: Final = tuple(
         each for node in _config_nodes(config) if (each := _caller_extra_body(node, scope)) is not None
@@ -207,16 +207,16 @@ def _user_config_extra_body_checked(
         drops_unsupported_params(request.get("drop_params"))
         or normalize_drop_params(defaults.get("drop_params")) is True
     )
-    refused: Final = next((each for each in found if not (drops_everywhere or each.drops)), None)
+    refused: Final = next((each for each in found if each.undropped and not (drops_everywhere or each.drops)), None)
     if refused is not None:
         raise UnsupportedParamsError(
             status_code=400,
             llm_provider="",
             model=str(refused.model or ""),
-            message=extra_body_request_fields_error(refused.fields),
+            message=extra_body_request_fields_error(refused.undropped),
         )
     verbose_proxy_logger.warning(
-        "drop_params dropped user_config extra_body keys %s, since litellm builds them",
+        "dropped user_config extra_body keys %s under drop_params or additional_drop_params, since litellm builds them",
         sorted(set(chain.from_iterable(each.fields for each in found))),
     )
     return functools.reduce(_without_caller_fields, found, config)
@@ -227,22 +227,19 @@ def _caller_extra_body(node: _ConfigNode, scope: _UserConfigScope) -> _CallerExt
     params: Final = as_str_mapping(value)
     if params is None or "extra_body" not in params or not _holds_call_settings(path, params):
         return None
-    model: Final = params.get("model")
-    fields: Final = extra_body_request_fields(
-        params["extra_body"], _reaches_custom_api(params, scope.custom_groups), _dropped_by(params, scope)
+    custom_api: Final = _reaches_custom_api(params, scope.custom_groups)
+    fields: Final = extra_body_request_fields(params["extra_body"], custom_api, None)
+    undropped: Final = extra_body_request_fields(
+        params["extra_body"],
+        custom_api,
+        (*_strings(params.get("additional_drop_params")), *scope.shared_drop_lists),
     )
     drops: Final = normalize_drop_params(params.get("drop_params")) is True
-    return _CallerExtraBody(path, model, fields, drops) if fields else None
+    return _CallerExtraBody(path, params.get("model"), fields, undropped, drops) if fields else None
 
 
 def _holds_call_settings(path: _ConfigPath, params: Mapping[str, object]) -> bool:
     return "model" in params or (bool(path) and path[-1] in ("litellm_params", "default_litellm_params"))
-
-
-def _dropped_by(params: Mapping[str, object], scope: _UserConfigScope) -> tuple[str, ...]:
-    if "additional_drop_params" not in params and scope.request_drops is None:
-        return scope.default_drops
-    return (*_strings(params.get("additional_drop_params")), *(scope.request_drops or ()))
 
 
 def _custom_api_groups(config: Mapping[str, object]) -> frozenset[str]:

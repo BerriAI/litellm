@@ -1364,16 +1364,6 @@ _CUSTOM_API_DEPLOYMENT: Final = {
             "params",
             id="fallback-target-naming-a-custom-api-group",
         ),
-        pytest.param(
-            {
-                "model_list": [
-                    _user_config_deployment(extra_body=_PINEAPPLE_BODY, additional_drop_params=["stream_options"])
-                ],
-                "default_litellm_params": {"additional_drop_params": ["extra_body.messages"]},
-            },
-            "messages",
-            id="deployment-drop-list-over-the-default-one",
-        ),
     ],
 )
 @pytest.mark.asyncio
@@ -1395,18 +1385,32 @@ async def test_route_request_refuses_user_config_extra_body_messages(
     assert upstream.call_count == 0
 
 
-@pytest.mark.parametrize("default_drops", [["extra_body.messages"], ["extra_body"]])
+@pytest.mark.parametrize(
+    "deployment_drops, default_drops, request_drops",
+    [
+        pytest.param(None, ["extra_body.messages"], None, id="default-list"),
+        pytest.param(None, ["extra_body"], None, id="default-list-dropping-all-of-extra-body"),
+        pytest.param(["stream_options"], ["extra_body.messages"], None, id="default-list-beside-a-deployment-list"),
+        pytest.param(["extra_body.messages"], None, ["extra_body.n"], id="deployment-list-beside-a-request-list"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_route_request_sends_the_requests_messages_when_user_config_defaults_drop_extra_body_messages(
-    monkeypatch: pytest.MonkeyPatch, default_drops: list[str]
+async def test_route_request_sends_the_requests_messages_when_a_drop_list_names_user_config_extra_body_messages(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_drops: list[str] | None,
+    default_drops: list[str] | None,
+    request_drops: list[str] | None,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    deployment_params: Final = {} if deployment_drops is None else {"additional_drop_params": deployment_drops}
+    defaults: Final = {} if default_drops is None else {"default_litellm_params": {"additional_drop_params": default_drops}}
     data: Final = {
         "model": "gpt-3.5-turbo",
         "messages": list(_HELLO_MESSAGES),
+        **({} if request_drops is None else {"additional_drop_params": request_drops}),
         "user_config": {
-            "model_list": [_user_config_deployment(extra_body=_PINEAPPLE_BODY)],
-            "default_litellm_params": {"additional_drop_params": default_drops},
+            "model_list": [_user_config_deployment(extra_body=_PINEAPPLE_BODY, **deployment_params)],
+            **defaults,
         },
     }
 
