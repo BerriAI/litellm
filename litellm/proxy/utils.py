@@ -81,7 +81,7 @@ from litellm.constants import (
     VLLM_CHOICE_FIELDS,
 )
 from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
-from litellm.cost.shared.model_resolution import base_model_for_pricing
+from litellm.cost.shared.model_resolution import base_model_for_pricing, billed_base_model
 from litellm.cost.shared.ptu import is_covered_by_ptu
 from litellm.cost.shared.response_usage import served_service_tier
 from litellm.decisions.call import log_caller_request
@@ -1889,7 +1889,15 @@ def _estimated_input_cost(
     model or, when the cost map cannot price that, at the logged model."""
     if _failed_attempt_is_covered_by_ptu(deployment_id, response_headers):
         return 0.0
-    priced_base_model: Final = base_model_for_pricing(base_model)
+    provider: Final = model_call_details.get("custom_llm_provider")
+    priced_base_model: Final = base_model_for_pricing(
+        billed_base_model(
+            str(model_call_details.get("model") or "") or None,
+            base_model,
+            provider if isinstance(provider, str) else None,
+            None,
+        )
+    )
     pricing_details: Final = _routed_deployment_pricing_details(model_call_details, deployment_id)
     query_rate: Final = (
         _input_cost_per_query(pricing_details, deployment_id, priced_base_model)

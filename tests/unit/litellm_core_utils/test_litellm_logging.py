@@ -2901,6 +2901,38 @@ class TestGetRouterDeploymentModelInfo:
             litellm.model_cost.pop(deployment_id, None)
 
 
+    def test_a_bedrock_profile_batch_with_no_base_model_is_priced_at_the_profile_its_lookup_found(self) -> None:
+        from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
+        from litellm.llms.bedrock.application_inference_profile import FOUND_PROFILE_MODELS, FoundationModelFound
+
+        FOUND_PROFILE_MODELS.set_cache(
+            UNPRICED_PROFILE_ARN,
+            FoundationModelFound(
+                model_id="anthropic.claude-haiku-5-5", regions=frozenset({"us-east-1", "us-east-2", "us-west-2"})
+            ),
+            ttl=float("inf"),
+        )
+
+        found: Final = batch_pricing_model_info(
+            model_id="profile-batch-deployment",
+            deployment_model=f"bedrock/{UNPRICED_PROFILE_ARN}",
+            custom_llm_provider="bedrock",
+        )
+        named: Final = batch_pricing_model_info(
+            model_id="named-batch-deployment",
+            deployment_model="bedrock/us.anthropic.claude-haiku-5-5",
+            base_model="us.anthropic.claude-haiku-5-5",
+            custom_llm_provider="bedrock",
+        )
+
+        assert found is not None
+        assert named is not None
+        assert (found["input_cost_per_token"], found["output_cost_per_token"]) == (
+            named["input_cost_per_token"],
+            named["output_cost_per_token"],
+        )
+
+
 class TestRetrieveBatchCostPassesModelIdentity:
     """Regression: retrieving a batch priced it with no model identity at all.
 

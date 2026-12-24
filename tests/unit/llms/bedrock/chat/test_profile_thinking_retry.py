@@ -719,6 +719,40 @@ def test_profile_with_no_base_model_is_billed_as_the_model_its_lookup_found(
     assert (retried, later_without_thinking) == pytest.approx((named, named))
 
 
+def _control_plane_listing(*regions: str) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        model_id: Final = next(
+            (model for arn, model in PROFILE_MODELS.items() if _raw_path(request) == _profile_path(arn)), None
+        )
+        if model_id is None:
+            return httpx.Response(404, json={"message": f"no inference profile at {request.url}"})
+        listed: Final = [{"modelArn": f"arn:aws:bedrock:{region}::foundation-model/{model_id}"} for region in regions]
+        return httpx.Response(200, json={"models": listed})
+
+    return answer
+
+
+@pytest.mark.parametrize(
+    ("regions", "copied_from"),
+    [
+        pytest.param((REGION,), HAIKU_5_5, id="copy_of_the_model"),
+        pytest.param(("us-east-1", "us-east-2", "us-west-2"), f"us.{HAIKU_5_5}", id="copy_of_the_us_profile"),
+        pytest.param(("ap-northeast-1", "ap-northeast-3"), f"jp.{HAIKU_5_5}", id="copy_of_the_jp_profile"),
+        pytest.param(("us-gov-west-1", "us-gov-east-1"), f"us-gov.{HAIKU_5_5}", id="copy_of_the_us_gov_profile"),
+    ],
+)
+def test_profile_with_no_base_model_is_billed_as_the_profile_it_was_copied_from(
+    router: respx.MockRouter, regions: tuple[str, ...], copied_from: str
+) -> None:
+    _bedrock(router, _control_plane_listing(*regions))
+
+    retried: Final = _cost(f"bedrock/converse/{HAIKU_PROFILE_ARN}", BUDGET_THINKING)
+    named: Final = _cost(f"bedrock/converse/{copied_from}", {})
+
+    assert named > 0
+    assert retried == pytest.approx(named)
+
+
 def test_profile_lookup_never_outprices_the_deployment_price_or_base_model_or_the_profile_row(
     router: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

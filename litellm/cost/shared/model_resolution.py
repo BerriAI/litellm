@@ -208,11 +208,16 @@ def billed_base_model(
         return base_model
     if get_provider_for_cost_calc(model, custom_llm_provider) != "bedrock":
         return base_model
-    from litellm.llms.bedrock.application_inference_profile import found_profile_model
+    from litellm.llms.bedrock.application_inference_profile import found_profile_pricing_models
     from litellm.llms.bedrock.common_utils import strip_bedrock_routing_prefix
 
     profile: Final = strip_bedrock_routing_prefix(model)
-    return (found_profile_model(profile) if unpriced_bedrock_arn(profile) else None) or base_model
+    if not unpriced_bedrock_arn(profile):
+        return base_model
+    priced: Final = (
+        candidate for candidate in found_profile_pricing_models(profile) if _resolves_to_rates(candidate, "bedrock")
+    )
+    return next(priced, base_model)
 
 
 def base_model_pricing_provider(base_model: str, custom_llm_provider: str | None) -> str | None:
@@ -711,13 +716,10 @@ def pricing_entry_for_cost_calc(
     deployment_key: Final = router_model_id or model
     if deployment_entry is not None and deployment_key is not None:
         return deployment_key, deployment_entry
-    billed: Final = billed_base_model(
-        model or _get_response_model(completion_response), base_model, custom_llm_provider, custom_pricing
-    )
     selected_model: Final = select_model_name_for_cost_calc(
         model=model,
         completion_response=completion_response,
-        base_model=billed,
+        base_model=base_model,
         custom_pricing=custom_pricing,
         custom_llm_provider=custom_llm_provider,
         router_model_id=router_model_id,
@@ -728,7 +730,7 @@ def pricing_entry_for_cost_calc(
         model or _get_response_model(completion_response),
         invoked,
         get_provider_for_cost_calc(model, custom_llm_provider),
-        custom_pricing is True or base_model_for_pricing(billed) is not None,
+        custom_pricing is True or base_model_for_pricing(base_model) is not None,
     )
     if bedrock_model_info is not None:
         key: Final = bedrock_model_info["key"]

@@ -54,6 +54,20 @@ _APPLICATION_INFERENCE_PROFILE_ARN: Final = re.compile(
     r"arn:aws[a-z-]*:bedrock:(?P<region>[a-z0-9-]+):\d{12}:application-inference-profile/[A-Za-z0-9._:-]+"
 )
 _FOUNDATION_MODEL_MARKER: Final = ":foundation-model/"
+_GLOBAL_PROFILE_PREFIX: Final = "global"
+_ASIA_PACIFIC: Final = "apac"
+_GEOGRAPHY_BY_REGION_PREFIX: Final = (
+    ("us-gov-", "us-gov"),
+    ("us-", "us"),
+    ("eu-", "eu"),
+    ("ca-", "ca"),
+    ("ap-", _ASIA_PACIFIC),
+)
+_ASIA_PACIFIC_GEOGRAPHIES: Final = (
+    ("jp", frozenset({"ap-northeast-1", "ap-northeast-3"})),
+    ("au", frozenset({"ap-southeast-2", "ap-southeast-4"})),
+    ("in", frozenset({"ap-south-1", "ap-south-2"})),
+)
 _LOOKUP_TIMEOUTS: Final = httpx.Timeout(PROFILE_LOOKUP_TIMEOUT, connect=PROFILE_LOOKUP_CONNECT_TIMEOUT)
 _LOOKUP_CLAIMS: Final = threading.Lock()
 
@@ -79,6 +93,7 @@ class _AwsErrorBody(BaseModel):
 @dataclass(frozen=True, slots=True)
 class FoundationModelFound:
     model_id: str
+    regions: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,11 +194,14 @@ class ApplicationInferenceProfileLookup(BaseAWSLLM):
             profile: Final = _InferenceProfile.model_validate_json(response.content)
         except ValidationError:
             return ProfileLookupFailed(reason="the response body is not an inference profile")
-        model_ids: Final = (model.arn.partition(_FOUNDATION_MODEL_MARKER)[2] for model in profile.models)
-        model_id: Final = next((model_id for model_id in model_ids if model_id), None)
+        model_arns: Final = tuple(model.arn.partition(_FOUNDATION_MODEL_MARKER) for model in profile.models)
+        model_id: Final = next((model_id for _, _, model_id in model_arns if model_id), None)
         if model_id is None:
             return ProfileLookupFailed(reason="the profile lists no foundation model")
-        return FoundationModelFound(model_id=model_id)
+        return FoundationModelFound(
+            model_id=model_id,
+            regions=frozenset(_arn_region(arn_head) for arn_head, _, listed in model_arns if listed == model_id),
+        )
 
     def _auth_headers(self, url: str) -> Mapping[str, str] | ProfileLookupFailed:
         if self._bearer_token is not None:
@@ -201,6 +219,10 @@ class ApplicationInferenceProfileLookup(BaseAWSLLM):
         except (AwsAuthError, BotoCoreError, ClientError, ValueError) as error:
             return ProfileLookupFailed(reason=type(error).__name__)
         return MappingProxyType({name: str(value) for name, value in request.prepare().headers.items()})
+
+
+def _arn_region(arn_head: str) -> str:
+    return arn_head.split(":")[3] if arn_head.count(":") >= 3 else ""
 
 
 def _http_failure(response: httpx.Response) -> ProfileLookupFailed:
@@ -254,12 +276,36 @@ def _credential_fingerprint(aws_params: Mapping[str, object], bearer_token: str 
     return hashlib.sha256(json.dumps(signing_inputs, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def found_profile_model(model: str, found_models: ProfileLookupCache = FOUND_PROFILE_MODELS) -> str | None:
-    return _model_id(_found_model(found_models, strip_bedrock_routing_prefix(model)))
-
-
 def found_claude_profile_model(model: str, found_models: ProfileLookupCache = FOUND_PROFILE_MODELS) -> str | None:
-    return _claude_only(found_profile_model(model, found_models))
+    return _claude_only(_model_id(_found_model(found_models, strip_bedrock_routing_prefix(model))))
+
+
+def found_profile_pricing_models(
+    model: str, found_models: ProfileLookupCache = FOUND_PROFILE_MODELS
+) -> tuple[str, ...]:
+    found: Final = _found_model(found_models, strip_bedrock_routing_prefix(model))
+    if found is None:
+        return ()
+    geography: Final = _copied_geography(found.regions)
+    return (found.model_id,) if geography is None else (f"{geography}.{found.model_id}", found.model_id)
+
+
+def _copied_geography(regions: frozenset[str]) -> str | None:
+    if "" in regions:
+        return _GLOBAL_PROFILE_PREFIX
+    if len(regions) < 2:
+        return None
+    geographies: Final = frozenset(_region_geography(region) for region in regions)
+    if len(geographies) != 1 or None in geographies:
+        return None
+    geography: Final = next(iter(geographies))
+    if geography != _ASIA_PACIFIC:
+        return geography
+    return next((name for name, members in _ASIA_PACIFIC_GEOGRAPHIES if regions <= members), _ASIA_PACIFIC)
+
+
+def _region_geography(region: str) -> str | None:
+    return next((geography for prefix, geography in _GEOGRAPHY_BY_REGION_PREFIX if region.startswith(prefix)), None)
 
 
 def _claude_only(model_id: str | None) -> str | None:
