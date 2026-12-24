@@ -25,8 +25,10 @@ from pydantic import Field, TypeAdapter, ValidationError
 from python_multipart.multipart import parse_options_header
 from starlette._utils import get_route_path
 from starlette.datastructures import FormData
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect, HTTPConnection
-from typing_extensions import NotRequired, ReadOnly, Required, assert_never
+from typing_extensions import NotRequired, ReadOnly, Required, assert_never, override
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -767,12 +769,54 @@ def _invalid_form_payload(reason: str) -> ProxyException:
     )
 
 
+OPENAI_ENCRYPTED_EDIT_STATE_MAX_LENGTH: Final = 33_555_456
+_ENCRYPTED_EDIT_STATE_FIELD: Final = "encrypted_edit_state"
+
+
+class _EditStateFormParser(MultiPartParser):
+    @override
+    def on_part_data(self, data: bytes, start: int, end: int) -> None:
+        part: Final = self._current_part
+        if part.file is not None or part.field_name != _ENCRYPTED_EDIT_STATE_FIELD:
+            super().on_part_data(data, start, end)
+            return
+        received: Final = sum(
+            len(value) for name, value in self.items if name == _ENCRYPTED_EDIT_STATE_FIELD and isinstance(value, str)
+        )
+        if received + len(part.data) + end - start > OPENAI_ENCRYPTED_EDIT_STATE_MAX_LENGTH:
+            raise MultiPartException(
+                f"{_ENCRYPTED_EDIT_STATE_FIELD} exceeded its maximum length of "
+                f"{OPENAI_ENCRYPTED_EDIT_STATE_MAX_LENGTH} characters."
+            )
+        part.data.extend(data[start:end])
+
+
+async def read_form_allowing_edit_state(request: Request) -> FormData:
+    """Read the request's form once, letting ``encrypted_edit_state`` run to OpenAI's documented length.
+
+    OpenAI image edits take back a per-image edit state of about a megabyte or more as a multipart text field, while
+    every other text field keeps Starlette's 1 MiB limit. The parsed form is cached where ``request.form()`` reads it,
+    so FastAPI's own body parsing and later reads reuse it.
+    """
+    parsed: Final = request._form  # pyright: ignore[reportPrivateUsage]  # Starlette keeps the parsed form here with no public read
+    if parsed is not None or parse_options_header(request.headers.get("content-type"))[0] != b"multipart/form-data":
+        return await request.form()
+    try:
+        form: Final = await _EditStateFormParser(request.headers, request.stream()).parse()
+    except MultiPartException as error:
+        raise StarletteHTTPException(status_code=400, detail=error.message) from error
+    request._form = form  # pyright: ignore[reportPrivateUsage]  # rebind-ok: Starlette has no public way to hand a request a parsed form
+    return form
+
+
 async def _read_form_data(request: Request, uncapped_fields: bool) -> FormData:
     earlier_failure: Final[object] = request.scope.get(_FORM_PAYLOAD_FAILURE_SCOPE_KEY)
     if isinstance(earlier_failure, str):
         raise _invalid_form_payload(earlier_failure)
     try:
-        form_data: Final = await (request.form(max_part_size=sys.maxsize) if uncapped_fields else request.form())
+        form_data: Final = await (
+            request.form(max_part_size=sys.maxsize) if uncapped_fields else read_form_allowing_edit_state(request)
+        )
         _record_body_sent(request, len(form_data) > 0)
         _mark_body_received(_declared_content_length(request.headers))
     except ClientDisconnect:

@@ -45,6 +45,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     dispatches_url_model,
     is_multipart_content_type,
     numeric_form_fields,
+    read_form_allowing_edit_state,
     read_json_route_body,
     resolve_inference_model,
 )
@@ -54,23 +55,14 @@ from litellm.types.images.main import ImageEditRequestParams
 from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.utils import CallTypes, ImageResponse
 
-OPENAI_ENCRYPTED_EDIT_STATE_MAX_LENGTH: Final = 33_555_456
-_ENCRYPTED_EDIT_STATE_FIELD: Final = "encrypted_edit_state"
-_FORM_FIELD_MAX_BYTES: Final = 1024 * 1024
-
 
 async def _read_form_allowing_edit_state(request: Request) -> None:
     try:
-        form: Final = await request.form(max_part_size=OPENAI_ENCRYPTED_EDIT_STATE_MAX_LENGTH)
+        await read_form_allowing_edit_state(request)
     except StarletteHTTPException:
         raise
     except Exception as error:  # noqa: BLE001  # FastAPI answers 400 for any body it cannot parse
         raise HTTPException(status_code=400, detail="There was an error parsing the body") from error
-    if any(
-        name != _ENCRYPTED_EDIT_STATE_FIELD and isinstance(value, str) and len(value.encode()) > _FORM_FIELD_MAX_BYTES
-        for name, value in form.multi_items()
-    ):
-        raise HTTPException(status_code=400, detail=f"Part exceeded maximum size of {_FORM_FIELD_MAX_BYTES // 1024}KB.")
 
 
 class _ImageFormRoute(APIRoute):

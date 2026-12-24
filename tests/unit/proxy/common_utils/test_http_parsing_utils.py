@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Final, Literal, get_type_hints
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import meteorjson
 import pytest
 from fastapi import HTTPException
@@ -29,6 +30,7 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.proxy._types import ProxyException
 from litellm.proxy.common_utils.http_parsing_utils import (
+    OPENAI_ENCRYPTED_EDIT_STATE_MAX_LENGTH,
     _safe_get_request_parsed_body,
     coerce_numeric_form_fields,
     convert_upload_files_to_file_data,
@@ -2247,6 +2249,53 @@ def _request_with(body: bytes, content_type: str | None) -> Request:
         "query_string": b"",
     }
     return Request(scope, receive)
+
+
+_ONE_MEBIBYTE_AND_MORE: Final = "edit-state-" * 100_000
+
+
+def _multipart_edit_body(fields: Mapping[str, str | list[str]]) -> tuple[bytes, str]:
+    encoded: Final = httpx.Request(
+        "POST",
+        "http://proxy.test/openai/v1/images/edits",
+        data=dict(fields),
+        files={"image": ("fox.png", b"\x89PNG\r\n\x1a\nfox", "image/png")},
+    )
+    return encoded.read(), encoded.headers["content-type"]
+
+
+@pytest.mark.asyncio
+async def test_form_body_keeps_an_openai_image_edit_state_over_one_mebibyte() -> None:
+    body, content_type = _multipart_edit_body(
+        {"model": "gpt-image-2.6-sunburst", "encrypted_edit_state": _ONE_MEBIBYTE_AND_MORE}
+    )
+
+    result: Final = await read_request_body(_request_with(body, content_type))
+
+    assert result["encrypted_edit_state"] == _ONE_MEBIBYTE_AND_MORE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({"prompt": _ONE_MEBIBYTE_AND_MORE}, id="other-field-over-one-mebibyte"),
+        pytest.param(
+            {"encrypted_edit_state": "s" * (OPENAI_ENCRYPTED_EDIT_STATE_MAX_LENGTH + 1)}, id="edit-state-past-maximum"
+        ),
+        pytest.param(
+            {"encrypted_edit_state": ["s" * (OPENAI_ENCRYPTED_EDIT_STATE_MAX_LENGTH // 2 + 1)] * 2},
+            id="repeated-edit-state-past-maximum-together",
+        ),
+    ],
+)
+async def test_form_body_refuses_a_text_field_past_its_limit(fields: Mapping[str, str | list[str]]) -> None:
+    body, content_type = _multipart_edit_body({"model": "gpt-image-2.6-sunburst", **fields})
+
+    with pytest.raises(ProxyException) as exc_info:
+        await read_request_body(_request_with(body, content_type))
+
+    assert exc_info.value.code == "400"
 
 
 async def _form_values(body: bytes, content_type: str | None) -> object:
