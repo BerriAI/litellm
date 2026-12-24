@@ -46,6 +46,10 @@ from litellm.integrations.prometheus_helpers.bounded_prometheus_series_tracker i
     BoundedPrometheusSeriesTracker,
     PrometheusSeriesLimits,
 )
+from litellm.integrations.prometheus_helpers.event_loop_lag import (
+    EVENT_LOOP_LAG_METRIC,
+    start_event_loop_lag_sampler,
+)
 from litellm.integrations.prometheus_helpers.metrics_export_mode import (
     DEFAULT_PUSHED_ONLY_GAUGE_TTL_SECONDS,
     metrics_export_mode,
@@ -1509,6 +1513,10 @@ class PrometheusLogger(CustomLogger):
                 labelnames=[],
             )
 
+            self._event_loop_lag_sampler: Final = (
+                start_event_loop_lag_sampler(Gauge) if self._is_metric_enabled(EVENT_LOOP_LAG_METRIC) else None
+            )
+
             ########################################
             # MCP Tool Call Metrics
             ########################################
@@ -1831,6 +1839,8 @@ class PrometheusLogger(CustomLogger):
         return metric_name in self.enabled_metrics
 
     async def async_close_proxy(self) -> None:
+        if self._event_loop_lag_sampler is not None:
+            self._event_loop_lag_sampler.cancel()
         if self.otlp_metrics_pusher is not None:
             await asyncio.to_thread(self.otlp_metrics_pusher.stop)
 

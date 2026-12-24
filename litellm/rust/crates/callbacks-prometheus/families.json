@@ -2006,6 +2006,7 @@
     ],
     "litellm_check_batch_cost_errors_total": [],
     "litellm_check_batch_cost_last_run_timestamp": [],
+    "litellm_event_loop_lag_seconds": [],
     "litellm_mcp_tool_calls_total": [
       "mcp_tool_name",
       "mcp_server_name",
