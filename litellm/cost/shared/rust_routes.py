@@ -282,6 +282,12 @@ def rust_returned_image_cost(
     return None if receipt is None else receipt.total
 
 
+def rust_image_cost(model: str, custom_llm_provider: str, facts: Mapping[str, object]) -> float | None:
+    """The cost of an image call from the facts its provider's rule reads off the request and the response."""
+    receipt: Final = price_query("image", _header(model, custom_llm_provider), facts)
+    return None if receipt is None else receipt.total
+
+
 def rust_vector_store_search_cost(model: str, custom_llm_provider: str) -> tuple[float, float] | None:
     """The cost of one vector store search, the query price on the store's cost map row."""
     return _split(price_query("vector_store_search", _header(model, custom_llm_provider), {}))

@@ -6,6 +6,7 @@ import litellm
 from litellm.cost.shared.rust_routes import (
     rust_azure_assistant_tools_cost,
     rust_guardrail_cost_by_unit,
+    rust_image_cost,
     rust_returned_image_cost,
     rust_vector_store_search_cost,
     rust_rerank_cost,
@@ -137,3 +138,12 @@ def test_dashscope_deployment_bills_billable_input_images_too() -> None:
     )
 
     assert cost == pytest.approx(3 * 0.5 + 2 * 0.1)
+
+
+@pytest.mark.parametrize(("ratio", "tier"), [("1280:720", "720p"), ("1920:1080", "1080p")])
+def test_runwayml_bills_each_returned_image_at_its_resolution_tier(ratio: str, tier: str) -> None:
+    tier_prices: Final = litellm.model_cost["runwayml/gen4_image"]["provider_specific_entry"]["runwayml_image"]
+
+    cost: Final = rust_image_cost("gen4_image", "runwayml", {"returned_images": 2, "ratio": ratio})
+
+    assert cost == 2 * tier_prices[f"output_cost_per_image_{tier}"]

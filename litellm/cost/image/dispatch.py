@@ -6,12 +6,14 @@ from typing import Final, Protocol
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.constants import RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM
 from litellm.cost.shared.constants import IMAGE_CALL_TYPES
 from litellm.cost.shared.image_pricing import default_image_cost_calculator, prices_image_units
 from litellm.cost.shared.image_token_cost import ImageTokenCostReporter, prices_tokens, resolve_image_model_info
 from litellm.cost.shared.rate_keys import deployment_pricing
-from litellm.cost.shared.rust_routes import rust_returned_image_cost
-from litellm.types.utils import CallTypes, ImageResponse, ModelInfo
+from litellm.cost.shared.rust_routes import rust_image_cost, rust_returned_image_cost
+from litellm.types.utils import CallTypes, ImageObject, ImageResponse, ModelInfo
+from litellm.utils import provider_matched_runtime_model_cost_registrations
 
 _IMAGE_REQUEST_PARAMS: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 
@@ -173,6 +175,79 @@ def _rust_returned_image_cost(
     )
 
 
+def _rust_volcengine_image_cost(model: str, image_response: ImageResponse, pricing: ModelInfo | None) -> float | None:
+    """The Rust cost core's price for a Volcengine call: each returned image at its own size tier, plus the input
+    images beyond the free ones. None when the deployment sets its own prices, which Python lays over the row."""
+    if pricing is not None:
+        return None
+    input_images: Final[object] = (
+        None if image_response.usage is None else image_response.usage.model_dump().get("input_images")
+    )
+    if input_images is not None and (type(input_images) is not int or input_images < 0):
+        return None
+    fields: Final = tuple(
+        image.provider_specific_fields if isinstance(image, ImageObject) else None
+        for image in image_response.data or ()
+        if image.url or image.b64_json
+    )
+    sizes: Final = tuple(None if not isinstance(each, Mapping) else each.get("size") for each in fields)
+    layers: Final = tuple(None if not isinstance(each, Mapping) else each.get("z_index") for each in fields)
+    return rust_image_cost(
+        model,
+        litellm.LlmProviders.VOLCENGINE.value,
+        {
+            "billable_input_images": 0 if input_images is None else input_images,
+            "returned": [
+                {"size": size if isinstance(size, str) else None, "layer": isinstance(layer, int) and layer > 0}
+                for size, layer in zip(sizes, layers, strict=True)
+            ],
+        },
+    )
+
+
+def _rust_runwayml_image_cost(
+    model: str,
+    image_response: ImageResponse,
+    pricing: ModelInfo | None,
+    optional_params: Mapping[str, object] | None,
+    size: str | None,
+) -> float | None:
+    """The Rust cost core's price for a RunwayML call: each returned image at its resolution tier. None when the
+    deployment or a runtime registration sets its own prices, which Python reads ahead of the row."""
+    if pricing is not None or provider_matched_runtime_model_cost_registrations(
+        model, litellm.LlmProviders.RUNWAYML.value
+    ):
+        return None
+    ratio: Final = (optional_params or {}).get("ratio") or image_response.hidden_params.get(
+        RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM
+    )
+    if ratio and not isinstance(ratio, str):
+        return None
+    return rust_image_cost(
+        model,
+        litellm.LlmProviders.RUNWAYML.value,
+        {"returned_images": len(image_response.data or ()), "ratio": ratio or None, "requested_size": size},
+    )
+
+
+def _runwayml_image_cost(
+    model: str,
+    image_response: ImageResponse,
+    pricing: ModelInfo | None,
+    optional_params: Mapping[str, object] | None,
+    size: str | None,
+) -> float:
+    """The cost from the Rust cost core, else from the RunwayML calculator."""
+    from litellm.cost.image.providers.runwayml import cost_calculator as runwayml_image_cost_calculator
+
+    rust_cost: Final = _rust_runwayml_image_cost(model, image_response, pricing, optional_params, size)
+    if rust_cost is not None:
+        return rust_cost
+    return runwayml_image_cost_calculator(
+        model=model, image_response=image_response, optional_params=optional_params, model_info=pricing, size=size
+    )
+
+
 def _model_priced_image_cost(
     custom_llm_provider: str | None,
     model: str,
@@ -182,7 +257,11 @@ def _model_priced_image_cost(
     call_type: str | None,
 ) -> float | None:
     """The cost from the Rust cost core, else from the provider's own calculator. None when the provider has neither."""
-    rust_cost: Final = _rust_returned_image_cost(model, custom_llm_provider, image_response, pricing)
+    rust_cost: Final = (
+        _rust_volcengine_image_cost(model, image_response, pricing)
+        if custom_llm_provider == litellm.LlmProviders.VOLCENGINE.value
+        else _rust_returned_image_cost(model, custom_llm_provider, image_response, pricing)
+    )
     if rust_cost is not None:
         return rust_cost
     calculator: Final = _model_priced_image_cost_calculator(
@@ -336,14 +415,12 @@ class CostCalculatorUtils:
                 model_info=pricing,
             )
         elif custom_llm_provider == litellm.LlmProviders.RUNWAYML.value:
-            from litellm.cost.image.providers.runwayml import cost_calculator as runwayml_image_cost_calculator
-
-            return runwayml_image_cost_calculator(
-                model=model,
-                image_response=completion_response,
-                optional_params=optional_params,
-                model_info=pricing,
-                size=size or completion_response.size or _requested_image_size(optional_params),
+            return _runwayml_image_cost(
+                model,
+                completion_response,
+                pricing,
+                optional_params,
+                size or completion_response.size or _requested_image_size(optional_params),
             )
         elif (
             custom_llm_provider == litellm.LlmProviders.OPENAI.value
