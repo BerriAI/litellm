@@ -23,7 +23,13 @@ from litellm.litellm_core_utils.get_retry_from_policy import get_num_retries_fro
 from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
-from litellm.llms.anthropic.chat.handler import ModelResponseIterator, _envelope_verdict, make_call, make_sync_call
+from litellm.llms.anthropic.chat.handler import (
+    AnthropicChatCompletion,
+    ModelResponseIterator,
+    _envelope_verdict,
+    make_call,
+    make_sync_call,
+)
 from litellm.llms.anthropic.common_utils import AnthropicError, anthropic_server_tool_call_params
 from litellm.llms.base_llm.base_utils import response_format_schema, unwrap_response_format_envelope
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
@@ -33,7 +39,13 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.responses.main import OutputCodeInterpreterCall
 from litellm.types.router import RetryPolicy
-from litellm.types.utils import ChatCompletionDeltaToolCall, ChatCompletionMessageToolCall, Choices, ModelResponseStream
+from litellm.types.utils import (
+    ChatCompletionDeltaToolCall,
+    ChatCompletionMessageToolCall,
+    Choices,
+    ModelResponse,
+    ModelResponseStream,
+)
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
 
 
@@ -6172,3 +6184,71 @@ def test_streamed_thinking_written_before_all_text_carries_no_text_offset():
 
     assert [block for block in streamed_blocks if "text_offset" in block] == []
     assert assistant.thinking_blocks == [written[0], written[1]]
+
+
+def test_streaming_completion_preserves_custom_llm_provider():
+    response = MagicMock()
+    response.status_code = 200
+    response.headers = {}
+    response.iter_lines.return_value = iter(())
+    client = MagicMock(spec=HTTPHandler)
+    client.post.return_value = response
+    logging_obj = MagicMock()
+    logging_obj.model_call_details = {
+        "custom_llm_provider": "vertex_ai",
+        "litellm_params": {},
+    }
+
+    result = AnthropicChatCompletion().completion(
+        model="claude-sonnet-4-5@20250929",
+        messages=[{"role": "user", "content": "Hello"}],
+        api_base="https://example.com/v1/messages",
+        custom_llm_provider="vertex_ai",
+        custom_prompt_dict={},
+        model_response=ModelResponse(),
+        print_verbose=MagicMock(),
+        encoding=None,
+        api_key="test-key",
+        logging_obj=logging_obj,
+        optional_params={"stream": True, "max_tokens": 16, "is_vertex_request": True},
+        timeout=60.0,
+        litellm_params={},
+        client=client,
+    )
+
+    assert result.custom_llm_provider == "vertex_ai"
+
+
+@pytest.mark.asyncio
+async def test_async_streaming_completion_preserves_custom_llm_provider():
+    response = MagicMock()
+    response.headers = {}
+    response.aiter_lines.return_value = iter(())
+    client = MagicMock(spec=AsyncHTTPHandler)
+    client.post = AsyncMock(return_value=response)
+    logging_obj = MagicMock()
+    logging_obj.model_call_details = {
+        "custom_llm_provider": "vertex_ai",
+        "litellm_params": {},
+    }
+
+    completion = AnthropicChatCompletion().completion(
+        model="claude-sonnet-4-5@20250929",
+        messages=[{"role": "user", "content": "Hello"}],
+        api_base="https://example.com/v1/messages",
+        custom_llm_provider="vertex_ai",
+        custom_prompt_dict={},
+        model_response=ModelResponse(),
+        print_verbose=MagicMock(),
+        encoding=None,
+        api_key="test-key",
+        logging_obj=logging_obj,
+        optional_params={"stream": True, "max_tokens": 16, "is_vertex_request": True},
+        timeout=60.0,
+        litellm_params={},
+        acompletion=True,
+        client=client,
+    )
+    result = await completion
+
+    assert result.custom_llm_provider == "vertex_ai"
