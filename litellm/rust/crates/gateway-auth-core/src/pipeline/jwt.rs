@@ -1929,6 +1929,7 @@ mod tests {
         );
     }
 
+    #[rstest]
     #[tokio::test]
     async fn a_withheld_join_still_refuses_link_only_without_a_key_to_reuse() {
         let (outcome, _) = first_request_of_a_new_team_user(
