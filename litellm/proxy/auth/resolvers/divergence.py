@@ -65,8 +65,14 @@ def spend_identity_divergence(resolved: SpendIdentity, consumed: SpendIdentity) 
     )
 
 
+def divergence_the_request_left_unset(divergences: tuple[FieldDivergence, ...]) -> tuple[FieldDivergence, ...]:
+    return tuple(d for d in divergences if d.consumed_value is None)
+
+
 def log_identity_divergence(resolved_key: UserAPIKeyAuth, consumed: SpendIdentity) -> None:
-    divergences: Final = spend_identity_divergence(resolved_identity_from_key(resolved_key), consumed)
+    divergences: Final = divergence_the_request_left_unset(
+        spend_identity_divergence(resolved_identity_from_key(resolved_key), consumed)
+    )
     if not divergences:
         return
     fields: Final = ", ".join(

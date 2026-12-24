@@ -7,6 +7,7 @@ from litellm.proxy.auth.resolvers.divergence import (
     ConsumedSpendMetadata,
     SpendIdentity,
     consumed_identity_from_metadata,
+    divergence_the_request_left_unset,
     log_identity_divergence,
     spend_identity_divergence,
 )
@@ -73,9 +74,9 @@ def test_empty_consumed_metadata_against_populated_key_warns_naming_fields(caplo
     assert "user_id" in message and "team_id" in message and "org_id" in message
 
 
-def test_different_consumed_user_id_warns(caplog):
+def test_request_level_user_attribution_is_reported_by_the_comparator_but_not_logged(caplog):
     key = _key()
-    consumed = _consumed(user_id="u-OTHER")
+    consumed = _consumed(user_id="u-FROM-HEADER")
 
     diverged = spend_identity_divergence(
         SpendIdentity(user_id="u-1", team_id="t-1", org_id="o-1"),
@@ -83,14 +84,34 @@ def test_different_consumed_user_id_warns(caplog):
     )
     by_field = {d.field: (d.resolved_value, d.consumed_value) for d in diverged}
 
-    assert by_field == {"user_id": ("u-1", "u-OTHER")}
+    assert by_field == {"user_id": ("u-1", "u-FROM-HEADER")}
+    assert divergence_the_request_left_unset(diverged) == ()
+
+    with caplog.at_level(logging.WARNING):
+        log_identity_divergence(key, consumed)
+    assert caplog.records == []
+
+
+def test_team_stamped_on_a_teamless_key_is_not_logged(caplog):
+    key = _key(team_id=None)
+    consumed = _consumed(team_id="t-PASSTHROUGH")
+
+    with caplog.at_level(logging.WARNING):
+        log_identity_divergence(key, consumed)
+    assert caplog.records == []
+
+
+def test_only_the_fields_the_request_left_unset_are_logged(caplog):
+    key = _key()
+    consumed = _consumed(user_id="u-FROM-HEADER", team_id=None)
 
     with caplog.at_level(logging.WARNING):
         log_identity_divergence(key, consumed)
 
     assert len(caplog.records) == 1
     message = caplog.records[0].getMessage()
-    assert "user_id" in message and "u-1" in message and "u-OTHER" in message
+    assert "team_id (resolved='t-1', consumed=None)" in message
+    assert "user_id" not in message and "org_id" not in message
 
 
 def test_consumed_identity_reads_spend_metadata_and_drops_non_string_values():
