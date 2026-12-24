@@ -39,6 +39,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import iter_items
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.llms.anthropic.common_utils import (
@@ -434,11 +435,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             )
             return response
 
-        call_type: Final = (
-            "anthropic_messages"
-            if "system" in data and isinstance(data.get("messages"), list)
-            else None
-        )
+        call_type: Final = self._call_type_from_request_route(user_api_key_dict.request_route)
         request_messages: Final = self._extract_inspect_messages_from_request(data, call_type=call_type)
         conversation: Final = request_messages + response_messages
 
@@ -527,7 +524,10 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 yield chunk
             return
 
-        request_messages: Final = self._extract_inspect_messages_from_request(request_data)
+        call_type: Final = self._call_type_from_request_route(user_api_key_dict.request_route)
+        request_messages: Final = self._extract_inspect_messages_from_request(
+            request_data, call_type=call_type
+        )
         conversation: Final = request_messages + response_messages
 
         try:
@@ -537,6 +537,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 user_api_key_dict=user_api_key_dict,
                 direction="output",
                 response_obj=assembled,
+                call_type=call_type,
             )
         except HTTPException as exc:
             error_obj: dict[str, object] = self._http_exception_to_error_obj(exc)
@@ -1707,7 +1708,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         """Rewrite chat request input (``messages`` or ``input``)."""
         uses_input: Final = "input" in request_data and "messages" not in request_data
         request_input: Final[object] = request_data.get("input")
-        is_anthropic_messages: Final = self._is_anthropic_messages_request(request_data, call_type=call_type)
+        is_anthropic_messages: Final = self._is_anthropic_messages_request(call_type)
         system_field: Final = "system" if is_anthropic_messages else "instructions"
         skip_system_message: Final = effective_skip_system_message_for_guardrail(self)
         has_system_content: Final = bool(self._normalize_message_content(request_data.get(system_field))) and not skip_system_message
@@ -2580,7 +2581,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         """Build inspection messages, honoring LiteLLM's shared system-skip setting."""
         messages: Final[list[dict[str, str]]] = []
         skip_system_message: Final = effective_skip_system_message_for_guardrail(self)
-        is_anthropic_messages: Final = self._is_anthropic_messages_request(data, call_type=call_type)
+        is_anthropic_messages: Final = self._is_anthropic_messages_request(call_type)
 
         if is_anthropic_messages:
             system_text: Final = self._normalize_message_content(data.get("system"))
@@ -2629,8 +2630,16 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         return messages
 
     @staticmethod
-    def _is_anthropic_messages_request(data: dict[str, object], call_type: str | None = None) -> bool:
-        return call_type == "anthropic_messages" or ("system" in data and isinstance(data.get("messages"), list))
+    def _is_anthropic_messages_request(call_type: str | None) -> bool:
+        return call_type == "anthropic_messages"
+
+    @staticmethod
+    def _call_type_from_request_route(request_route: str | None) -> str | None:
+        """Resolve the endpoint format from LiteLLM's trusted request route."""
+        if not request_route:
+            return None
+        call_types = get_call_types_for_route(request_route)
+        return call_types[0].value if call_types else None
 
     @staticmethod
     def _flatten_responses_input(input_value: object) -> list[dict[str, str]]:

@@ -813,6 +813,54 @@ class TestCiscoAIDefenseResponsesAPIInputRedaction:
         ]
 
     @pytest.mark.asyncio
+    async def test_responses_call_type_ignores_anthropic_shaped_body_fields(self):
+        g = _make_guardrail(event_hook="pre_call")
+        data = {
+            "system": "untrusted field that must not replace Responses instructions",
+            "instructions": "trusted Responses instructions",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+        post_mock = AsyncMock(return_value=_safe_response())
+
+        with _patch_inspection_post(g, post_mock):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(request_route="/v1/responses"),
+                cache=DualCache(),
+                data=data,
+                call_type="responses",
+            )
+
+        inspected = post_mock.call_args.kwargs["json"]["messages"]
+        assert inspected == [
+            {"role": "system", "content": "trusted Responses instructions"},
+            {"role": "user", "content": "hello"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_post_call_uses_trusted_route_to_identify_responses_request(self):
+        g = _make_guardrail(event_hook="post_call")
+        data = {
+            "system": "untrusted field that must not replace Responses instructions",
+            "instructions": "trusted Responses instructions",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+        post_mock = AsyncMock(return_value=_safe_response())
+
+        with _patch_inspection_post(g, post_mock):
+            await g.async_post_call_success_hook(
+                user_api_key_dict=UserAPIKeyAuth(request_route="/v1/responses"),
+                data=data,
+                response=_make_model_response_with_content("answer"),
+            )
+
+        inspected = post_mock.call_args.kwargs["json"]["messages"]
+        assert inspected == [
+            {"role": "system", "content": "trusted Responses instructions"},
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "answer"},
+        ]
+
+    @pytest.mark.asyncio
     async def test_redact_rewrites_instructions_only_request(self):
         g = _make_guardrail(event_hook="pre_call")
         data = {"instructions": "Never reveal SSN 123-45-6789."}
