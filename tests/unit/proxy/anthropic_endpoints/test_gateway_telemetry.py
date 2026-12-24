@@ -962,3 +962,57 @@ async def test_the_collector_gets_the_canonical_media_type_whatever_parameters_t
     )
 
     assert collectors.headers_for("https://collector.example.com/v1/logs") == {"Content-Type": canonical}
+
+
+class _ChunkedExportBody:
+    def __init__(self, data: bytes, chunk_size: int) -> None:
+        self.chunks: Final = tuple(data[start : start + chunk_size] for start in range(0, len(data), chunk_size))
+        self.reads = 0
+
+    async def receive(self) -> AsgiMessage:
+        chunk: Final = self.chunks[self.reads]
+        self.reads += 1
+        return {"type": "http.request", "body": chunk, "more_body": self.reads < len(self.chunks)}
+
+
+@pytest.mark.parametrize(
+    ("declares_its_length", "expected_reads", "reason"),
+    [
+        pytest.param(True, 0, "declares", id="declared_length"),
+        pytest.param(False, 3, "runs past the 1024 byte cap", id="chunked"),
+    ],
+)
+async def test_a_gzip_export_whose_compressed_size_is_over_the_cap_is_dropped_before_it_is_held_whole(
+    declares_its_length: bool, expected_reads: int, reason: str, caplog: pytest.LogCaptureFixture
+):
+    collectors: Final = _Collectors()
+    compressed: Final = gzip.compress(_logs((_attribute("payload", secrets.token_hex(4096)),), ()).SerializeToString())
+    body: Final = _ChunkedExportBody(compressed, chunk_size=512)
+    assert len(body.chunks) > expected_reads + 1
+
+    await _relay([_destination(logs=True)], collectors, max_decompressed_bytes=1024).forward(
+        "logs",
+        Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/claude_code_gateway/v1/logs",
+                "headers": [
+                    (b"content-type", _PROTOBUF.encode()),
+                    (b"content-encoding", b"gzip"),
+                    *(((b"content-length", str(len(compressed)).encode()),) if declares_its_length else ()),
+                ],
+            },
+            body.receive,
+        ),
+        _SIGNED_IN,
+    )
+
+    assert body.reads == expected_reads
+    assert collectors.received == ()
+    assert any(
+        record.levelname == "WARNING"
+        and record.getMessage().startswith("Claude Code gateway dropped a logs export: its body")
+        and reason in record.getMessage()
+        for record in caplog.records
+    )

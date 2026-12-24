@@ -437,9 +437,7 @@ class OtlpRelay:
         if isinstance(export_format, _Dropped):
             verbose_proxy_logger.warning("Claude Code gateway dropped a %s export: %s", signal, export_format.reason)
             return
-        body: Final = (
-            await request.body() if export_format.gzipped else await _capped_body(request, self.max_decompressed_bytes)
-        )
+        body: Final = await _capped_body(request, self.max_decompressed_bytes)
         if isinstance(body, _Dropped):
             verbose_proxy_logger.warning("Claude Code gateway dropped a %s export: %s", signal, body.reason)
             return
