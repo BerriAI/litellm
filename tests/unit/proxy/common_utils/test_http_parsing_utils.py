@@ -241,6 +241,72 @@ async def test_json_body_at_the_nesting_limit_still_parses_through_the_fallback(
     assert innermost == []
 
 
+def _python_calls_to_decode(text: str) -> int:
+    calls: Final[list[object]] = []
+    sys.setprofile(lambda _frame, event, _arg: calls.append(event) if event == "call" else None)
+    try:
+        decoded: Final = http_parsing_utils.decode_json_within_nesting_limit(text)
+    finally:
+        sys.setprofile(None)
+    assert isinstance(decoded, http_parsing_utils.DecodedJson), decoded
+    return len(calls)
+
+
+def test_decoding_shallow_json_does_not_cost_python_calls_per_member() -> None:
+    """A large metadata string or spend-logs header is decoded on every request that carries one, so the depth
+    check must not walk each member in Python when the text is already within the limit."""
+    few_members: Final = json.dumps([{"a": [i]} for i in range(10)])
+    many_members: Final = json.dumps([{"a": [i]} for i in range(5_000)])
+
+    assert _python_calls_to_decode(many_members) == _python_calls_to_decode(few_members)
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason="json.loads counts nesting against the Python recursion limit before 3.12 (What's New in Python 3.12)",
+)
+@pytest.mark.parametrize(
+    "member",
+    [
+        pytest.param("NaN", id="non-finite-number"),
+        pytest.param(json.dumps("[{" * 2000), id="string-of-opening-brackets"),
+        pytest.param(json.dumps('"]}' * 2000), id="string-of-quotes-and-closing-brackets"),
+        pytest.param(json.dumps("\\") + "," + json.dumps("\\\"[") + ',"\\u005b"', id="strings-of-backslashes"),
+        pytest.param(",".join(["[[]]", "{}"] * 2000), id="many-shallow-siblings"),
+    ],
+)
+def test_nesting_limit_counts_only_the_brackets_that_nest(member: str) -> None:
+    limit: Final = http_parsing_utils.MAX_JSON_NESTING
+    at_limit: Final = '{"a":[' * ((limit - 2) // 2) + member + "]}" * ((limit - 2) // 2)
+    past_limit: Final = "[[[" + at_limit + "]]]"
+
+    assert http_parsing_utils.decode_json_within_nesting_limit(at_limit) == http_parsing_utils.DecodedJson(
+        json.loads(at_limit)
+    )
+    assert http_parsing_utils.decode_json_within_nesting_limit(past_limit) == http_parsing_utils.JsonNestedTooDeep()
+
+
+def _stdlib_parser_out_of_stack(_text: str) -> object:
+    raise RecursionError("maximum recursion depth exceeded while decoding a JSON array from a unicode string")
+
+
+def test_json_within_the_limit_that_the_stdlib_parser_cannot_recurse_through_is_not_reported_as_too_deep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before Python 3.12 ``json.loads`` runs out of stack at about 994 levels, under the 1024-level limit."""
+    limit: Final = http_parsing_utils.MAX_JSON_NESTING
+    monkeypatch.setattr(json, "loads", _stdlib_parser_out_of_stack)
+
+    assert http_parsing_utils.decode_json_within_nesting_limit("[" * limit + "]" * limit) == (
+        http_parsing_utils.UndecodableJson(
+            "maximum recursion depth exceeded while decoding a JSON array from a unicode string"
+        )
+    )
+    assert http_parsing_utils.decode_json_within_nesting_limit("[" * (limit + 1) + "]" * (limit + 1)) == (
+        http_parsing_utils.JsonNestedTooDeep()
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "body, invalid_unicode",
