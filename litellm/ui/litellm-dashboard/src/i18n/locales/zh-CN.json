@@ -22434,11 +22434,25 @@
       },
       "toasts": {
         "notDeleted": "角色未删除",
-        "deleted": "已删除 {{name}}"
+        "deleted": "已删除 {{name}}",
+        "saved": "已保存 {{name}}"
       },
+      "create": "创建角色",
+      "edit": "编辑",
+      "licenseNeeded": "创建角色需要企业许可证。",
       "editor": {
+        "createTitle": "创建角色",
+        "editTitle": "编辑角色",
         "name": "名称",
-        "description": "描述"
+        "description": "描述",
+        "permissions": "权限",
+        "nameRequired": "请输入名称",
+        "changed": "编辑期间此角色已被他人修改。重新加载会用已保存的版本替换您输入的内容。",
+        "permissionsRequired": "请至少选择一项权限",
+        "reload": "重新加载角色",
+        "cancel": "取消",
+        "save": "保存",
+        "selected": "已选 {{selected}} / {{total}}"
       },
       "title": "角色",
       "custom": "自定义",

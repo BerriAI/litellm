@@ -11,10 +11,10 @@ const AREA_BY_PREFIX: readonly (readonly [string, PermissionArea])[] = [
   ["guardrail.", "guardrails"],
 ];
 
-const areaOf = (name: string): PermissionArea =>
+export const areaOf = (name: string): PermissionArea =>
   AREA_BY_PREFIX.find(([prefix]) => name.startsWith(prefix))?.[1] ?? "other";
 
-const groupByArea = <T>(items: readonly T[], areaOfItem: (item: T) => PermissionArea) =>
+export const groupByArea = <T>(items: readonly T[], areaOfItem: (item: T) => PermissionArea) =>
   PERMISSION_AREAS.map((area) => ({ area, items: items.filter((item) => areaOfItem(item) === area) })).filter(
     (group) => group.items.length > 0,
   );

@@ -22846,11 +22846,25 @@
       },
       "toasts": {
         "notDeleted": "Role not deleted",
-        "deleted": "Deleted {{name}}"
+        "deleted": "Deleted {{name}}",
+        "saved": "Saved {{name}}"
       },
+      "create": "Create Role",
+      "edit": "Edit",
+      "licenseNeeded": "Creating a role needs an enterprise license.",
       "editor": {
+        "createTitle": "Create Role",
+        "editTitle": "Edit Role",
         "name": "Name",
-        "description": "Description"
+        "description": "Description",
+        "permissions": "Permissions",
+        "nameRequired": "Enter a name",
+        "changed": "This role changed while you were editing it. Reloading replaces what you typed with the saved version.",
+        "permissionsRequired": "Choose at least one permission",
+        "reload": "Reload Role",
+        "cancel": "Cancel",
+        "save": "Save",
+        "selected": "{{selected}} of {{total}}"
       },
       "title": "Roles",
       "custom": "Custom",

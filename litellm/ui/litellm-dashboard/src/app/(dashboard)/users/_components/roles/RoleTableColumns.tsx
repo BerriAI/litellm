@@ -1,7 +1,7 @@
 import type { ColumnDef } from "@tanstack/react-table";
 import type { TFunction } from "i18next";
 import { Fragment } from "react";
-import { Eye, MoreHorizontal, Trash2 } from "lucide-react";
+import { Eye, MoreHorizontal, Pencil, Trash2 } from "lucide-react";
 
 import { DataTableSortHeader } from "@/components/shared/DataTable";
 import { IdentityCell } from "@/components/shared/table_cells";
@@ -21,11 +21,12 @@ import { roleAreas } from "./permissionAreas";
 
 interface RoleTableColumnsDeps {
   readonly onView: (role: Role) => void;
+  readonly onEdit: (role: CustomRole) => void;
   readonly onDelete: (role: CustomRole) => void;
   readonly t: TFunction;
 }
 
-export const getRoleTableColumns = ({ onView, onDelete, t }: RoleTableColumnsDeps): ColumnDef<Role>[] => [
+export const getRoleTableColumns = ({ onView, onEdit, onDelete, t }: RoleTableColumnsDeps): ColumnDef<Role>[] => [
   {
     id: "name",
     accessorKey: "name",
@@ -95,6 +96,10 @@ export const getRoleTableColumns = ({ onView, onDelete, t }: RoleTableColumnsDep
             </DropdownMenuItem>
             {!role.built_in && (
               <>
+                <DropdownMenuItem onClick={() => onEdit(role)}>
+                  <Pencil />
+                  {t("users.roles.edit")}
+                </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem variant="destructive" onClick={() => onDelete(role)}>
                   <Trash2 />
