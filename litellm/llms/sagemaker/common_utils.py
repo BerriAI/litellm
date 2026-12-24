@@ -256,6 +256,12 @@ def _container_status(original_status_code: int | None) -> int:
 
 
 _INFERENCE_COMPONENT_WITHOUT_CAPACITY: Final = "Inference Component has no capacity to process this request"
+_REDACTED_VALUE: Final = "[REDACTED_API_KEY]"
+_NAMED_KEY_VALUE: Final = re.compile(rf"""(?<=key=)(?!{re.escape(_REDACTED_VALUE)})[^&,\s"'\\<>]+""", re.IGNORECASE)
+
+
+def _masked_error_text(text: str) -> str:
+    return _NAMED_KEY_VALUE.sub(_REDACTED_VALUE, mask_key_values(text))
 
 
 def _caller_status(
@@ -297,7 +303,7 @@ def http_error_details(status_code: int, headers: httpx.Headers, body: str) -> t
     caller_status: Final = _caller_status(
         status_code, _error_type(headers), parsed.error_code, parsed.original_status_code, parsed.message
     )
-    return caller_status, mask_key_values(parsed.original_message or parsed.message or body)
+    return caller_status, _masked_error_text(parsed.original_message or parsed.message or body)
 
 
 def client_error_details(error: Exception) -> tuple[int, str]:
@@ -326,7 +332,7 @@ def _boto_client_error_details(error: Exception) -> tuple[int, str]:
         response.original_status_code,
         response.error.message,
     )
-    return status_code, mask_key_values(response.original_message or response.error.message or str(error))
+    return status_code, _masked_error_text(response.original_message or response.error.message or str(error))
 
 
 class _EventStreamMessage(Protocol):

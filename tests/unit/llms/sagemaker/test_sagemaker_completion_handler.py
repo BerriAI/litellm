@@ -979,7 +979,8 @@ async def test_a_key_in_the_models_message_is_masked_without_losing_the_containe
             {
                 "Message": "Received client error (422) from primary",
                 "OriginalStatusCode": 422,
-                "OriginalMessage": '{"error":"could not fetch https://files.example/doc?key=sk-secret-123 in us-east-1"}',
+                "OriginalMessage": '{"error":"could not fetch https://files.example/doc?key=sk-secret-1'
+                '&api_key=sk-secret-2&x-api-key=sk-secret-3 in us-east-1"}',
             },
         )
     )
@@ -989,8 +990,9 @@ async def test_a_key_in_the_models_message_is_masked_without_losing_the_containe
 
     assert exc_info.value.status_code == 422
     assert "could not fetch https://files.example/doc?key=" in exc_info.value.message
+    assert "&api_key=" in exc_info.value.message
     assert " in us-east-1" in exc_info.value.message
-    assert "sk-secret-123" not in exc_info.value.message
+    assert "sk-secret" not in exc_info.value.message
 
 
 async def _drain_stream(request: Mapping[str, object], sync_mode: bool) -> None:
