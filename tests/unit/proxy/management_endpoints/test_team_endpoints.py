@@ -4795,10 +4795,18 @@ async def test_list_team_v1_org_admin_own_query_keeps_memberships_in_other_orgs(
     async def find_many(where=None, **kwargs):
         if where is None:
             return all_teams
+        if "team_id" in where:
+            return [t for t in all_teams if t.team_id in where["team_id"]["in"]]
         return [t for t in all_teams if t.organization_id in where["organization_id"]["in"]]
+
+    async def team_ids_with_member(_sql: str, member_id: str) -> list[dict[str, str]]:
+        return [
+            {"team_id": t.team_id} for t in all_teams if any(m["user_id"] == member_id for m in t.members_with_roles)
+        ]
 
     prisma_client = MagicMock()
     prisma_client.db.litellm_teamtable.find_many = AsyncMock(side_effect=find_many)
+    prisma_client.db.query_raw = AsyncMock(side_effect=team_ids_with_member)
 
     async def list_teams(user_id):
         teams = await _authorize_and_filter_teams(
@@ -6640,6 +6648,42 @@ async def test_new_team_max_budget_exceeds_user_max_budget():
             exc_info.value.message
         )  # User's user_max_budget should be mentioned
         assert LitellmUserRoles.INTERNAL_USER.value in str(exc_info.value.message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("license_data", "expected_counts", "expected_code", "expected_message"),
+    [
+        (None, 0, "400", "already exists"),
+        ({}, 0, "400", "already exists"),
+        ({"max_users": 1}, 0, "400", "already exists"),
+        ({"max_teams": 10_000}, 1, "400", "already exists"),
+        ({"max_teams": 9_999}, 1, "403", "License is over limit"),
+    ],
+)
+async def test_new_team_counts_teams_only_when_the_license_sets_a_team_limit(
+    license_data: dict[str, int] | None, expected_counts: int, expected_code: str, expected_message: str
+) -> None:
+    from litellm.proxy.auth.litellm_license import LicenseCheck
+
+    license_check: Final = LicenseCheck()
+    license_check.airgapped_license_data = license_data
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
+        patch("litellm.proxy.proxy_server._license_check", license_check),
+    ):
+        mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=10_000)
+        mock_prisma.get_data = AsyncMock(return_value=MagicMock())
+
+        with pytest.raises(ProxyException) as rejected:
+            await new_team(
+                data=NewTeamRequest(team_id="taken-team-id"),
+                http_request=MagicMock(spec=Request),
+                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+            )
+
+        assert (rejected.value.code, expected_message in str(rejected.value.message)) == (expected_code, True)
+        assert mock_prisma.db.litellm_teamtable.count.await_count == expected_counts
 
 
 @pytest.mark.asyncio
@@ -20658,6 +20702,8 @@ def test_team_logging_shape_preserves_empty_and_previously_accepted_object_confi
         (["openai/*"], ["openai/gpt-*"], False),
         (["foo[bar*"], ["foo[bar*"], True),
         (["foo[bar*"], ["model-A"], False),
+        (["model-A"], ["no-default-models"], True),
+        (["model-A"], ["no-default-models", "model-B"], False),
     ],
     ids=[
         "concrete-model-in-org-access-group",
@@ -20672,6 +20718,8 @@ def test_team_logging_shape_preserves_empty_and_previously_accepted_object_confi
         "sub-wildcard-not-exact-in-org-rejected",
         "exact-match-with-unbalanced-regex-bracket-allowed",
         "non-matching-model-under-unbalanced-regex-bracket-rejected",
+        "no-default-models-allowed-under-restricted-org",
+        "no-default-models-does-not-excuse-other-models",
     ],
 )
 async def test_check_org_team_limits_expands_org_access_groups(
@@ -20725,7 +20773,7 @@ async def test_check_org_team_limits_expands_org_access_groups(
                 llm_router=router,
             )
         assert exc_info.value.status_code == 400
-        assert team_models[0] in str(exc_info.value.detail)
+        assert team_models[-1] in str(exc_info.value.detail)
 
 
 @pytest.mark.asyncio

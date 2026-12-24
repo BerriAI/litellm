@@ -86,7 +86,7 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
         Permission.MCP_LOGS_READ: PermissionInfo("See everyone's tool calls, without arguments or results"),
         Permission.MCP_AUDIT_READ: PermissionInfo("See who changed MCP servers and toolsets"),
         Permission.GUARDRAIL_READ: PermissionInfo("See every guardrail and submission, without settings"),
-        Permission.GUARDRAIL_TEST: PermissionInfo("Run any guardrail, or sandboxed guardrail code", trusted=True),
+        Permission.GUARDRAIL_TEST: PermissionInfo("Run any saved guardrail", trusted=True),
         Permission.GUARDRAIL_CREATE: PermissionInfo("Add guardrails that run inside the gateway", trusted=True),
         Permission.GUARDRAIL_UPDATE: PermissionInfo("Change when a guardrail runs and what it blocks", trusted=True),
         Permission.GUARDRAIL_DELETE: PermissionInfo("Delete a guardrail"),

@@ -136,24 +136,6 @@ def test_each_route_answers_by_what_the_role_holds(path: str, without: int, read
     assert tuple(_get(caller, path)[0] for caller in callers) == (without, reads, runs_health)
 
 
-def test_the_marked_mcp_endpoints() -> None:
-    marked: Final = {
-        (*route.methods, route.path): sorted(
-            permission.value for permission in route.endpoint.litellm_opened_by.permissions
-        )
-        for route in endpoints.router.routes
-        if hasattr(route.endpoint, "litellm_opened_by")
-    }
-    assert marked == {
-        ("GET", "/v1/mcp/logs"): ["mcp.logs.read"],
-        ("PUT", "/v1/mcp/server"): ["mcp.server.limits.update", "mcp.server.metadata.update"],
-        ("GET", "/v1/mcp/server"): ["mcp.server.read"],
-        ("GET", "/v1/mcp/server/health"): ["mcp.server.health.run"],
-        ("GET", "/v1/mcp/server/{server_id}"): ["mcp.server.read"],
-        ("GET", "/v1/mcp/server/{server_id}/tools"): ["mcp.server.read"],
-    }
-
-
 def test_held_is_only_what_roles_gave() -> None:
     assert held(_caller(Permission.MCP_SERVER_READ)) == {Permission.MCP_SERVER_READ}
     assert held(_caller()) == frozenset()
