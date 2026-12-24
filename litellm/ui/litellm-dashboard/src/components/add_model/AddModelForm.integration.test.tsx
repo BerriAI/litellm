@@ -124,6 +124,18 @@ vi.mock("@/app/(dashboard)/hooks/providers/useProviderFields", () => ({
   useProviderFields: vi.fn().mockReturnValue({
     data: [
       {
+        provider: "COREWEAVE",
+        provider_display_name: "CoreWeave",
+        litellm_provider: "coreweave",
+        credential_fields: [],
+      },
+      {
+        provider: "WANDB",
+        provider_display_name: "CoreWeave (wandb)",
+        litellm_provider: "wandb",
+        credential_fields: [],
+      },
+      {
         provider: "LITELLM_PROXY",
         provider_display_name: "LiteLLM Gateway",
         litellm_provider: "litellm_proxy",
@@ -336,6 +348,18 @@ describe("AddModelForm", () => {
     renderWithProviders(<AddModelForm {...props} />);
 
     expect(await screen.findByRole("heading", { name: "Add Model" })).toBeInTheDocument();
+  });
+
+  it("offers one CoreWeave option and selects the native route for new models", async () => {
+    const authorized = vi.mocked(await import("@/app/(dashboard)/hooks/useAuthorized"));
+    authorized.default.mockReturnValue(mockAuthorizedUser("proxy_admin", "user-1", true));
+    const user = userEvent.setup();
+    const props = createTestProps();
+    renderWithProviders(<AddModelForm {...props} />);
+
+    await user.type(screen.getByRole("combobox", { name: /provider/i }), "CoreWeave");
+    await user.click(await screen.findByRole("option", { name: /CoreWeave/ }));
+    expect(props.form.getValues("custom_llm_provider")).toBe("COREWEAVE");
   });
 
   it("creates a plugin deployment from the provider and model pickers", async () => {

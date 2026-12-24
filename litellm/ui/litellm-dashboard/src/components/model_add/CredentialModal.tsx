@@ -19,7 +19,7 @@ import {
 import { readDeploymentDraft } from "../add_model/deployment-form/mapper";
 import type { FieldValidation } from "../add_model/deployment-form/schema";
 import { CredentialItem } from "../networking";
-import { getProviderLogoAndName, Providers } from "../provider_info_helpers";
+import { getProviderLogoAndName, getProviderPickerOptions, Providers } from "../provider_info_helpers";
 import { Logo } from "@/components/molecules/logo/Logo";
 import {
   displayNameChange,
@@ -268,7 +268,7 @@ function CredentialModalForm({
                     <SearchSelect
                       inputId={control.id}
                       placeholder={t("modelAdd.credentialModal.selectProvider")}
-                      options={providerOptions}
+                      options={getProviderPickerOptions(providerOptions, storedProvider ?? initialProvider)}
                       value={selectedOption?.value ?? provider}
                       disabled={providerLocked}
                       onValueChange={(value) => {

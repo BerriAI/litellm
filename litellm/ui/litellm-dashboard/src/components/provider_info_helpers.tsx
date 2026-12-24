@@ -1,3 +1,4 @@
+import type { SearchSelectOption } from "@/components/shared/SearchSelect";
 import { resolveLogoSrc } from "@/lib/assetPaths";
 import a2aAgentLogo from "../../public/assets/logos/a2a_agent.png";
 import ai21Logo from "../../public/assets/logos/ai21.svg";
@@ -12,6 +13,7 @@ import cerebrasLogo from "../../public/assets/logos/cerebras.svg";
 import cloudflareLogo from "../../public/assets/logos/cloudflare.svg";
 import cohereLogo from "../../public/assets/logos/cohere.svg";
 import cometapiLogo from "../../public/assets/logos/cometapi.svg";
+import coreweaveLogo from "../../public/assets/logos/coreweave.png";
 import cursorLogo from "../../public/assets/logos/cursor.svg";
 import databricksLogo from "../../public/assets/logos/databricks.svg";
 import deepgramLogo from "../../public/assets/logos/deepgram.png";
@@ -401,6 +403,7 @@ export const providerLogoMap: Partial<Record<Providers, string>> = {
   [Providers.Cohere]: cohereLogo.src,
   [Providers.COHERE_CHAT]: cohereLogo.src,
   [Providers.COMETAPI]: cometapiLogo.src,
+  [Providers.COREWEAVE]: coreweaveLogo.src,
   [Providers.Cursor]: cursorLogo.src,
   [Providers.Databricks]: databricksLogo.src,
   [Providers.Dashscope]: qwenLogo.src,
@@ -478,6 +481,7 @@ export const providerLogoMap: Partial<Record<Providers, string>> = {
   [Providers.VLLM]: vllmLogo.src,
   [Providers.VolcEngine]: volcengineLogo.src,
   [Providers.Voyage]: voyageLogo.src,
+  [Providers.WANDB]: coreweaveLogo.src,
   [Providers.WATSONX]: watsonxLogo.src,
   [Providers.WATSONX_TEXT]: watsonxLogo.src,
   [Providers.xAI]: xaiLogo.src,
@@ -513,6 +517,20 @@ export const getProviderLogoAndName = (providerValue: string): { logo: string; d
 
   return { logo, displayName };
 };
+
+const isWandb = (provider: string | null) => provider?.toLowerCase() === "wandb";
+
+export const getCredentialProviderInfo = (provider: string) =>
+  getProviderLogoAndName(isWandb(provider) ? "coreweave" : provider);
+
+export function getProviderPickerOptions(options: SearchSelectOption[], provider: string | null): SearchSelectOption[] {
+  const hasCoreWeave = options.some(({ value }) => value === "COREWEAVE");
+  const route = isWandb(provider) || !hasCoreWeave ? "WANDB" : "COREWEAVE";
+  return options.flatMap((option) => {
+    if (option.value !== "COREWEAVE" && option.value !== "WANDB") return option;
+    return option.value === route ? { ...option, label: Providers.COREWEAVE, keywords: ["wandb", "w&b"] } : [];
+  });
+}
 
 const providerPlaceholderMap: Partial<Record<Providers, string>> = {
   [Providers.AIML]: "aiml/flux-pro/v1.1",
