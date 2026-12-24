@@ -480,6 +480,7 @@ reject_server_owned_wif_params = _reject_server_owned_wif_params
 
 _CREDENTIAL_VALUES: Final = TypeAdapter(dict[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
+_REQUEST_BODY: Final = TypeAdapter(Mapping[str, object])
 _LIST_ENTRIES: Final = TypeAdapter(tuple[object, ...])
 
 
@@ -930,10 +931,9 @@ def client_side_s3_bucket_check(general_settings: Mapping[str, object]) -> Calla
 def _banned_param_error(param: str) -> ValueError:
     if param == STORED_CREDENTIAL_PARAM:
         return ValueError(
-            f"Rejected Request: {param} is not allowed in request body. Naming a stored credential in a request "
-            "requires `general_settings.allow_client_side_credentials = true` in your proxy config.yaml, since a "
-            "per-deployment opt-in cannot follow the aliases and fallbacks that pick the serving deployment after "
-            "this check."
+            f"Rejected Request: {param} is not allowed in request body. Clientside passthrough of a stored "
+            "credential requires `general_settings.allow_client_side_credentials = true` in your proxy config.yaml. "
+            "This proxy-wide setting also permits other credential and endpoint overrides."
         )
     setting: Final = _PROXY_ALLOWLIST_SETTING_BY_PARAM.get(param)
     team_hint: Final = (
@@ -1422,7 +1422,16 @@ def carries_client_side_overrides(request_body: object) -> bool:
     if not isinstance(request_body, dict):
         return False
     try:
-        return not is_request_body_safe(request_body=request_body, general_settings={}, llm_router=None, model="")
+        return not is_request_body_safe(
+            request_body={
+                param: value
+                for param, value in _REQUEST_BODY.validate_python(request_body).items()
+                if param != STORED_CREDENTIAL_PARAM
+            },
+            general_settings={},
+            llm_router=None,
+            model="",
+        )
     except ValueError:
         return True
 

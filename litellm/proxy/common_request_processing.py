@@ -186,6 +186,7 @@ from litellm.proxy.auth.auth_checks import (
     vector_store_access_check_for_request,
 )
 from litellm.proxy.auth.auth_utils import (
+    STORED_CREDENTIAL_PARAM,
     check_response_size_is_safe,
     client_side_s3_bucket_check,
     get_request_route,
@@ -1618,6 +1619,7 @@ def _local_rate_limit_fallback_target(
     original_model: str,
     user_api_key_dict: UserAPIKeyAuth,
     group_alias: object,
+    admin_configured: bool,
 ) -> tuple[str, str, Mapping[str, object]] | None:
     model: Final = fallback_target_name(target)
     if model is None or model == original_model:
@@ -1630,7 +1632,11 @@ def _local_rate_limit_fallback_target(
     overrides: Final = _REQUEST_FIELDS.validate_python(target)
     try:
         is_request_body_safe(
-            request_body=overrides,
+            request_body=(
+                {param: value for param, value in overrides.items() if param != STORED_CREDENTIAL_PARAM}
+                if admin_configured and served_model == model
+                else overrides
+            ),
             general_settings=general_settings,
             llm_router=llm_router,
             model=served_model,
@@ -4332,6 +4338,7 @@ class ProxyBaseLLMRequestProcessing:
                             original_model=original_model,
                             user_api_key_dict=user_api_key_dict,
                             group_alias=group_alias,
+                            admin_configured=router_settings is None or router_settings.get("fallbacks") is None,
                         )
                     ) is None:
                         continue

@@ -1451,7 +1451,11 @@ def _request_for(method: str, path: str, body: bytes):
 )
 @pytest.mark.parametrize(
     "read_body, billed_input_tokens, deployment_fetches",
-    [(b"", 1000, 0), (b'{"api_base": "https://caller.example/v1"}', 100, 1)],
+    [
+        (b"", 1000, 0),
+        (b'{"litellm_credential_name": "team-b-key"}', 1000, 0),
+        (b'{"api_base": "https://caller.example/v1"}', 100, 1),
+    ],
 )
 async def test_a_finished_read_or_cancel_bills_usage_only_the_configured_deployment_reported(
     monkeypatch: pytest.MonkeyPatch,
