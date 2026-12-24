@@ -1869,7 +1869,8 @@ mod tests {
             config: JwtAuthSettings {
                 team_ids_jwt_field: Some("groups".into()),
                 virtual_key_claim_field: Some("sub".into()),
-                auto_register_map_existing_key: reusable_key.is_some(),
+                auto_register_map_existing_key: reusable_key.is_some()
+                    && matches!(behavior, UnregisteredJwtClientBehavior::AutoRegister),
                 ..mapped.config.clone()
             },
             ..mapped
@@ -1896,18 +1897,24 @@ mod tests {
         assert_eq!(
             (
                 matches!(outcome, Ok(JwtOutcome::AutoRegistered(_))),
+                matches!(outcome, Ok(JwtOutcome::Jwt(_))),
                 calls.contains(&"add_member u1 t1".to_owned()),
                 calls.contains(&"create_mapping sub=u1 existing=-".to_owned()),
             ),
-            (registers, registers, registers)
+            (registers, !registers, registers, registers)
         );
     }
 
+    #[rstest]
+    #[case::auto_register_map_existing_key(UnregisteredJwtClientBehavior::AutoRegister)]
+    #[case::link_only(UnregisteredJwtClientBehavior::LinkOnly)]
     #[tokio::test]
-    async fn a_withheld_join_still_maps_the_key_the_user_already_owns() {
+    async fn a_withheld_join_still_maps_the_key_the_user_already_owns(
+        #[case] behavior: UnregisteredJwtClientBehavior,
+    ) {
         let (outcome, calls) = first_request_of_a_new_team_user(
             FINE_TUNING_JOB_BY_PROVIDER_ID,
-            UnregisteredJwtClientBehavior::AutoRegister,
+            behavior,
             Some("minted"),
         )
         .await;
