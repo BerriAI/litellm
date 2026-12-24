@@ -8746,7 +8746,7 @@ def _validate_sort_params(
 
     direction: Final = sort_order.lower()
     nullable_sort_columns: Final = ("user_id", "expires", "last_active", "budget_reset_at", "tpm_limit", "rpm_limit")
-    if sort_by not in (*nullable_sort_columns, "total_spend"):
+    if sort_by == "token":
         return {sort_by: direction}
     return [
         {sort_by: {"sort": direction, "nulls": "last"}} if sort_by in nullable_sort_columns else {sort_by: direction},
