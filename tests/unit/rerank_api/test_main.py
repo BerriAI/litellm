@@ -845,8 +845,18 @@ def test_nvidia_nim_rerank_callbacks_receive_request_params_without_the_provider
     assert recorder.optional_params == {"pre_call": expected_params, event: expected_params}, recorder.optional_params
 
 
+@pytest.mark.parametrize(
+    ("caller_fields", "expected_fields"),
+    [
+        (("extra_headers", "organization"), ("extra_headers", "organization")),
+        (("unknown",), ("*******",)),
+    ],
+)
 def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentials_masked(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caller_fields: tuple[str, ...],
+    expected_fields: tuple[str, ...],
 ) -> None:
     recorder: Final = _RerankCallbackParamsRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
@@ -862,11 +872,22 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         "user_api_key_alias": "search-team-key",
         "user_api_key_team_id": "team-1",
         "user_api_key_user_id": "user-1",
+        "user_api_key_object_permission_id": "key-permission-1",
+        "user_api_key_team_object_permission_id": "team-permission-1",
         "user_api_key_request_route": "/v1/rerank",
     }
-    metadata: Final = {"session_id": "thread-1", **proxy_identity, "headers": {"authorization": credential}}
+    metadata: Final = {
+        "session_id": "thread-1",
+        "cache_key": "search-results",
+        "token_count": "7",
+        "token_limit": "256",
+        "return_token_count": "false",
+        **proxy_identity,
+        "headers": {"authorization": credential},
+    }
     proxy_server_request: Final = {
         "method": "POST",
+        "caller_credential_fields": caller_fields,
         "headers": {"x-api-key": credential, "content-type": "application/json"},
         "token": credential,
         "body": {
@@ -884,6 +905,12 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         documents=documents,
         api_key=credential,
         api_base="https://nim.example",
+        model_info={"access_groups": ["search-team"]},
+        sort_key="score",
+        partition_key="region",
+        token_count=13,
+        token_limit=128,
+        return_token_count=True,
         metadata=metadata,
         proxy_server_request=proxy_server_request,
         extra_headers={"x-gateway-auth": credential},
@@ -897,9 +924,16 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         "query": "hello",
         "documents": documents,
         "api_base": "https://nim.example",
-        "metadata": {"session_id": "thread-1", **proxy_identity, "headers": {"authorization": masked}},
+        "model_info": {"access_groups": ["search-team"]},
+        "sort_key": "score",
+        "partition_key": "region",
+        "token_count": 13,
+        "token_limit": 128,
+        "return_token_count": True,
+        "metadata": {**metadata, "headers": {"authorization": masked}},
         "proxy_server_request": {
             "method": "POST",
+            "caller_credential_fields": expected_fields,
             "headers": {"x-api-key": masked, "content-type": "application/json"},
             "token": masked,
             "body": {

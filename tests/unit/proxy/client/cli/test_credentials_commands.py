@@ -1,4 +1,6 @@
 import json
+import os
+from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
@@ -409,3 +411,102 @@ def test_connect_reports_a_lost_connection_while_waiting_and_asks_to_rerun(cli_r
     assert result.exit_code == 1
     assert "ABCD-1234" in result.output
     assert f"could not reach the proxy at {PROXY} (ConnectionError). Run the command again" in result.output
+
+
+def _claude_status(org="personal"):
+    return json.dumps(
+        {
+            "loggedIn": True,
+            "authMethod": "claude.ai",
+            "apiProvider": "firstParty",
+            "email": "owner@example.com",
+            "orgId": org,
+            "subscriptionType": "max",
+        }
+    ).encode()
+
+
+def _claude_result(overage=False, key="none"):
+    return b"\n".join(
+        json.dumps(event).encode()
+        for event in (
+            {"type": "system", "subtype": "init", "session_id": "s", "apiKeySource": key, "tools": []},
+            {"type": "rate_limit_event", "rate_limit_info": {"isUsingOverage": overage}},
+            {
+                "type": "result",
+                "session_id": "s",
+                "is_error": False,
+                "subtype": "success",
+                "usage": {"output_tokens": 1},
+                "result": "pong",
+            },
+        )
+    )
+
+
+@responses.activate
+def test_personal_claude_sends_only_an_identity_check_to_proxy(monkeypatch, cli_runner):
+    from litellm.proxy.client.cli.commands import claude_connection
+
+    invoke: Final = MagicMock(side_effect=[_claude_status(), _claude_status(), _claude_result(), _claude_status()])
+    monkeypatch.setattr(claude_connection, "_invoke", invoke)
+    responses.add(responses.POST, f"{CONNECT_URL}/claude_code", json={"connected": True})
+    auth: Final = ["--base-url", PROXY, "--api-key", "sk-user"]
+    linked: Final = cli_runner.invoke(cli, [*auth, "credentials", "connect", "--claude-code", "team/copilot"])
+    assert linked.exit_code == 0, linked.output
+    reply: Final = cli_runner.invoke(cli, [*auth, "claude", "--user-connection", "team/copilot"], input="private question")
+    assert reply.exit_code == 0 and reply.output.strip() == "pong", reply.output
+    sent: Final = [json.loads(call.request.body) for call in responses.calls]
+    assert [body["action"] for body in sent] == ["connect", "check", "check"]
+    assert all(set(body) == {"account_hash", "action"} for body in sent)
+    assert len({body["account_hash"] for body in sent}) == 1
+    assert "owner@example.com" not in str(sent) and "private question" not in str(sent)
+
+
+@pytest.mark.parametrize(
+    "connected,frames,org",
+    [
+        (False, _claude_result(), "personal"),
+        (True, _claude_result(True), "personal"),
+        (True, _claude_result(key="apiKey"), "personal"),
+        (True, _claude_result(), "other"),
+        (True, b"malformed response", "personal"),
+    ],
+)
+@responses.activate
+def test_personal_claude_fails_closed(monkeypatch, cli_runner, connected, frames, org):
+    from litellm.proxy.client.cli.commands import claude_connection
+
+    invoke: Final = MagicMock(side_effect=[_claude_status(), frames, _claude_status(org)])
+    monkeypatch.setattr(claude_connection, "_invoke", invoke)
+    responses.add(responses.POST, f"{CONNECT_URL}/claude_code", json={"connected": connected})
+    args: Final = ["--base-url", PROXY, "--api-key", "sk-user", "claude", "--user-connection", "team/copilot"]
+    reply: Final = cli_runner.invoke(cli, args, input="private question")
+    assert reply.exit_code != 0 and "pong" not in reply.output
+    assert len(responses.calls) == 1
+    if not connected:
+        invoke.assert_called_once_with(("auth", "status", "--json"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Tests a Unix npm executable")
+def test_personal_claude_preserves_node_and_relative_config(monkeypatch, tmp_path):
+    from litellm.proxy.client.cli.commands import claude_connection
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "profile").mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "profile")
+    node_dir: Final = tmp_path / "node-bin"
+    node_dir.mkdir()
+    node: Final = node_dir / "node"
+    node.write_text(
+        "#!/bin/sh\n"
+        '[ -d "$CLAUDE_CONFIG_DIR" ] || exit 1\n'
+        "[ -z \"$ANTHROPIC_API_KEY\" ] && printf 'node found'\n"
+    )
+    node.chmod(0o700)
+    claude: Final = tmp_path / "claude"
+    claude.write_text("#!/usr/bin/env node\n")
+    claude.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{node_dir}")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "unused")
+    assert claude_connection._invoke(("auth", "status")) == b"node found"

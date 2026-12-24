@@ -482,6 +482,10 @@ pub struct MessagesOptionalParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumption: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_timeout_minutes: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Value>,
     #[serde(flatten)]
     #[field_names_as_slice(skip)]
@@ -632,6 +636,8 @@ mod tests {
     #[case::safeguards(json!({"safeguards": [{"type": "dangerous_tool_use"}]}))]
     #[case::thread(json!({"thread": {"type": "continue", "previous_message_id": "msg_1"}}))]
     #[case::thread_of_any_shape(json!({"thread": "opaque"}))]
+    #[case::resumption(json!({"resumption": {"type": "enabled"}}))]
+    #[case::server_timeout_minutes(json!({"server_timeout_minutes": 30}))]
     fn a_typed_param_of_any_shape_is_sent_on_as_given(#[case] params: Value) {
         let body = with_required_fields(&params);
 
@@ -650,6 +656,8 @@ mod tests {
     #[case::cache_control("cache_control")]
     #[case::safeguards("safeguards")]
     #[case::thread("thread")]
+    #[case::resumption("resumption")]
+    #[case::server_timeout_minutes("server_timeout_minutes")]
     fn a_null_param_is_left_out_of_the_body(#[case] name: &str) {
         let request: MessagesRequest =
             serde_json::from_value(with_required_fields(&json!({name: null}))).unwrap();

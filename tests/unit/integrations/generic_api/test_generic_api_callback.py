@@ -942,6 +942,34 @@ async def test_v1_payload_of_a_chat_row_never_shows_the_committed_spend_auth_rea
     assert str(counter_keys.team) not in payload["metadata"]
 
 
+_TEXT_PART: Final = {"type": "text", "text": "What is in this picture?"}
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("strip_files", "logged_content"),
+    [(True, [_TEXT_PART]), (False, [_TEXT_PART, _IMAGE_PART])],
+)
+async def test_v1_payload_messages_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip_files: bool, logged_content: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip_files)
+    generic_logger: Final = GenericAPILogger(endpoint="https://example.com/api/logs", flush_interval=3600)
+
+    payload: Final = generic_logger._get_v1_logging_payload(
+        kwargs={
+            "messages": [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}],
+            "litellm_params": {"metadata": {}},
+        },
+        response_obj={"usage": {}},
+        start_time=None,
+        end_time=None,
+    )
+
+    assert payload["messages"] == str([{"role": "user", "content": logged_content}])
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("log_format", ("json_array", "ndjson", "single"))
 async def test_shutdown_finishes_in_flight_batch_and_drains_remaining_logs(log_format: LOG_FORMAT_TYPES) -> None:

@@ -9,17 +9,23 @@ Fixtures mirror what a live proxy run recorded on the callback, including the pr
 spelling of prompt-cache counts (`prompt_tokens_details.cached_tokens`).
 """
 
+import asyncio
 import json
 import os
+import threading
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any, Final
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+import respx
 
 import litellm
 from litellm.integrations.datadog.datadog_llm_obs import DataDogLLMObsLogger
+from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import StandardLoggingGuardrailInformation
@@ -122,6 +128,28 @@ async def test_batch_tags_leave_dd_tags_to_each_span(logger: DataDogLLMObsLogger
     assert [tag for tag in [*attributes["tags"], *attributes["spans"][0]["tags"]] if tag.startswith("team:")] == [
         "team:payments"
     ]
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "expected"),
+    [
+        ({"litellm_session_id": "conversation-1", "metadata": {}}, {"session_id": "conversation-1"}),
+        ({"metadata": {"session_id": "conversation-1"}}, {"session_id": "conversation-1"}),
+        ({"metadata": {}}, {}),
+        ({"litellm_session_id": "", "metadata": {}}, {}),
+        (get_litellm_params(metadata={"trace_id": "trace-1"}), {}),
+    ],
+    ids=["request-session", "metadata-session", "no-session", "empty-session", "trace-id-only"],
+)
+def test_a_span_carries_the_session_id_only_when_the_request_has_one(
+    logger: DataDogLLMObsLogger, litellm_params: dict[str, object], expected: dict[str, str]
+) -> None:
+    kwargs: Final = {**build_payload(), "litellm_params": litellm_params}
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+
+    span: Final = json.loads(safe_dumps(logger.create_llm_obs_payload(kwargs, start, start + timedelta(seconds=2))))
+
+    assert {key: value for key, value in span.items() if key == "session_id"} == expected
 
 
 @pytest.mark.parametrize("choices", [["hello"], [None], [], "hello"], ids=["text", "null", "empty", "not-a-list"])
@@ -541,6 +569,89 @@ def test_redacted_payload_keeps_metrics_and_removes_sensitive_fields(logger: Dat
     assert "tool_definitions" not in result["meta"]
     assert result["metrics"]["cache_read_input_tokens"] == 128.0
     assert result["metrics"]["total_cost"] == 0.02
+
+
+SYSTEM_ONE_ANSWERS: Final[dict[str, Any]] = {
+    "defect": {"type": "noul", "noul": 0.93},
+    "severity": {"type": "choice", "choice": "high", "confidence": 0.8, "probabilities": {"low": 0.2, "high": 0.8}},
+    "urgency": {"type": "score", "score": 0.0, "confidence": 0.0, "legend": {}, "probabilities": {}},
+}
+OPENAI_ANSWERS: Final[tuple[dict[str, Any], ...]] = (
+    {"type": "predicate", "name": "defect", "probability": 0.93},
+    {"type": "choice", "name": "severity", "choice": "high", "confidence": 0.8, "probabilities": ()},
+    {"type": "score", "name": "urgency", "score": 1.0, "confidence": 0.7, "probabilities": ()},
+    {"type": "box", "name": "mug", "box": None, "confidence": None},
+)
+
+
+def _choice(name: str | None, confidence: float) -> dict[str, Any]:
+    return {"type": "choice", "name": name, "choice": "high", "confidence": confidence, "probabilities": ()}
+
+
+def _decision_payload(call_type: str, answers: object) -> dict[str, Any]:
+    payload = build_payload()
+    payload["standard_logging_object"]["call_type"] = call_type
+    payload["standard_logging_object"]["response"] = {"model": "jev-latest", "answers": answers}
+    return payload
+
+
+@pytest.mark.parametrize("call_type", ("decisions", "adecisions", "systemone", "asystemone"))
+@pytest.mark.parametrize(
+    ("answers", "confidence"),
+    (
+        (SYSTEM_ONE_ANSWERS, {"severity": 0.8, "urgency": 0.0}),
+        (OPENAI_ANSWERS, {"severity": 0.8, "urgency": 0.7}),
+        ((_choice("1", 0.9), _choice(None, 0.4)), {"0": 0.9, "1": 0.4}),
+        ((_choice("severity", 0.9), _choice("severity", 0.4)), {"0": 0.9, "1": 0.4}),
+        ((_choice("", 0.9), _choice("severity", 0.4)), {"": 0.9, "severity": 0.4}),
+    ),
+    ids=("system-one", "openai", "unnamed-question", "repeated-name", "empty-name"),
+)
+def test_decision_answers_and_confidence_reach_the_span(
+    logger: DataDogLLMObsLogger, call_type: str, answers: object, confidence: dict[str, float]
+) -> None:
+    meta = _span_json(logger, _decision_payload(call_type, answers))["meta"]
+
+    (message,) = meta["output"]["messages"]
+    assert message["role"] == "assistant"
+    assert json.loads(message["content"]) == json.loads(json.dumps(answers))
+    assert meta["metadata"]["decision_confidence"] == confidence
+
+
+def test_a_non_finite_confidence_never_reaches_the_batch(logger: DataDogLLMObsLogger) -> None:
+    answers = (_choice("severity", float("nan")), _choice("urgency", 0.4))
+    meta = _span_json(logger, _decision_payload("adecisions", answers))["meta"]
+
+    assert meta["metadata"]["decision_confidence"] == {"urgency": 0.4}
+
+
+def test_a_redacted_decision_span_keeps_answers_and_confidence_out() -> None:
+    meta = _span_json(
+        _redacting_logger(turn_off_message_logging=True), _decision_payload("asystemone", SYSTEM_ONE_ANSWERS)
+    )["meta"]
+
+    assert meta["output"]["messages"] == [{"role": "assistant", "content": "redacted-by-litellm"}]
+    assert "decision_confidence" not in meta["metadata"]
+    assert "severity" not in json.dumps(meta)
+
+
+@pytest.mark.parametrize(
+    "response", (None, {}, {"answers": {}}, {"text": "redacted-by-litellm"}, "redacted-by-litellm")
+)
+def test_a_decision_without_answers_ships_a_span_with_no_output(logger: DataDogLLMObsLogger, response: object) -> None:
+    payload = _decision_payload("asystemone", {})
+    payload["standard_logging_object"]["response"] = response
+    meta = _span_json(logger, payload)["meta"]
+
+    assert meta["output"]["messages"] == []
+    assert "decision_confidence" not in meta["metadata"]
+
+
+def test_answers_on_another_call_type_are_left_alone(logger: DataDogLLMObsLogger) -> None:
+    meta = _span_json(logger, _decision_payload("aextraction", SYSTEM_ONE_ANSWERS))["meta"]
+
+    assert meta["output"]["messages"] == []
+    assert "decision_confidence" not in meta["metadata"]
 
 
 def test_redaction_drops_the_routing_record_carried_in_metadata(logger: DataDogLLMObsLogger) -> None:
@@ -1249,3 +1360,334 @@ def test_tool_arguments_ship_as_an_object_only_when_they_decode_to_one(
     )
 
     assert payload["meta"]["output"]["messages"][0]["tool_calls"][0]["arguments"] == shipped
+
+
+INTAKE_URL: Final = "https://api.us5.datadoghq.com/api/intake/llm-obs/v1/trace/spans"
+
+
+@pytest.fixture
+def logger_built_without_event_loop(monkeypatch: pytest.MonkeyPatch) -> DataDogLLMObsLogger:
+    monkeypatch.setenv("DD_API_KEY", "k")
+    monkeypatch.setenv("DD_SITE", "us5.datadoghq.com")
+    monkeypatch.delenv("LITELLM_DD_AGENT_HOST", raising=False)
+    monkeypatch.delenv("DD_BASE_URL", raising=False)
+    return DataDogLLMObsLogger(flush_interval=0.01)
+
+
+@pytest.fixture
+def sync_sends(monkeypatch: pytest.MonkeyPatch) -> Iterator[ThreadPoolExecutor]:
+    from litellm.integrations.datadog import datadog_llm_obs
+
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        monkeypatch.setattr(datadog_llm_obs, "executor", threads)
+        yield threads
+
+
+@pytest.mark.parametrize(
+    ("status", "span_status"),
+    [("success", "ok"), ("failure", "error")],
+)
+def test_sync_sdk_call_sends_its_span_without_an_event_loop(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    status: str,
+    span_status: str,
+    sync_sends: ThreadPoolExecutor,
+) -> None:
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    kwargs: Final = build_payload()
+    kwargs["standard_logging_object"]["call_type"] = "completion"
+    kwargs["standard_logging_object"]["status"] = status
+    if status == "failure":
+        kwargs["standard_logging_object"]["error_information"] = {
+            "error_message": "provider refused the request",
+            "error_class": "BadRequestError",
+        }
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    log_event: Final = (
+        logger_built_without_event_loop.log_success_event
+        if status == "success"
+        else logger_built_without_event_loop.log_failure_event
+    )
+
+    log_event(kwargs, None, start, start + timedelta(seconds=2))
+    sync_sends.shutdown(wait=True)
+
+    assert intake.call_count == 1
+    spans: Final = json.loads(intake.calls[0].request.content)["data"]["attributes"]["spans"]
+    assert [(span["status"], span["metrics"]["total_tokens"]) for span in spans] == [(span_status, 4954)]
+
+
+@pytest.mark.parametrize("hook", ["log_success_event", "log_failure_event"])
+def test_async_sdk_call_is_not_sent_a_second_time_by_the_sync_hook(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    hook: str,
+    sync_sends: ThreadPoolExecutor,
+) -> None:
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    kwargs: Final = build_payload()
+    kwargs["litellm_params"]["acompletion"] = True
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+
+    getattr(logger_built_without_event_loop, hook)(kwargs, None, start, start + timedelta(seconds=2))
+    sync_sends.shutdown(wait=True)
+
+    assert intake.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_logger_built_without_event_loop_still_flushes_async_spans_on_the_interval(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: Final = asyncio.Event()
+    interval_elapsed: Final = asyncio.Event()
+
+    async def sleep_until_the_test_ends_the_interval(_: float) -> None:
+        await interval_elapsed.wait()
+        interval_elapsed.clear()
+
+    monkeypatch.setattr(asyncio, "sleep", sleep_until_the_test_ends_the_interval)
+
+    def accept(_: httpx.Request) -> httpx.Response:
+        sent.set()
+        return httpx.Response(202)
+
+    intake: Final = respx_mock.post(INTAKE_URL).mock(side_effect=accept)
+    logger_built_without_event_loop.async_client = httpx.AsyncClient()
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+
+    await logger_built_without_event_loop.async_log_success_event(
+        build_payload(), None, start, start + timedelta(seconds=2)
+    )
+    assert intake.call_count == 0, "one span is below the batch size, so only the interval may send it"
+    interval_elapsed.set()
+    await sent.wait()
+
+    assert len(json.loads(intake.calls[0].request.content)["data"]["attributes"]["spans"]) == 1
+
+
+def test_sync_sdk_call_gives_up_on_a_stalled_intake_within_seconds(
+    logger_built_without_event_loop: DataDogLLMObsLogger, respx_mock: respx.MockRouter, sync_sends: ThreadPoolExecutor
+) -> None:
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+
+    logger_built_without_event_loop.log_success_event(build_payload(), None, start, start + timedelta(seconds=2))
+    sync_sends.shutdown(wait=True)
+
+    timeouts: Final = intake.calls[0].request.extensions["timeout"]
+    assert all(0 < seconds <= 10 for seconds in timeouts.values())
+
+
+@pytest.mark.parametrize("hook", ["log_success_event", "log_failure_event"])
+def test_sync_sdk_call_returns_to_the_caller_before_a_slow_intake_replies(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    sync_sends: ThreadPoolExecutor,
+    hook: str,
+) -> None:
+    caller_resumed: Final = threading.Event()
+    caller_resumed_before_reply: Final[list[bool]] = []
+
+    def reply_slowly(_: httpx.Request) -> httpx.Response:
+        caller_resumed_before_reply.append(caller_resumed.wait(timeout=5))
+        return httpx.Response(202)
+
+    _ = respx_mock.post(INTAKE_URL).mock(side_effect=reply_slowly)
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+
+    getattr(logger_built_without_event_loop, hook)(build_payload(), None, start, start + timedelta(seconds=2))
+    caller_resumed.set()
+    sync_sends.shutdown(wait=True)
+
+    assert caller_resumed_before_reply == [True]
+
+
+@pytest.mark.parametrize("hook", ["log_success_event", "log_failure_event"])
+def test_sync_sdk_span_is_still_sent_when_the_script_is_already_exiting(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    sync_sends: ThreadPoolExecutor,
+    hook: str,
+) -> None:
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    sync_sends.shutdown(wait=True)
+
+    getattr(logger_built_without_event_loop, hook)(build_payload(), None, start, start + timedelta(seconds=2))
+
+    assert intake.call_count == 1
+
+
+def test_sync_sdk_span_is_still_sent_when_the_logging_backlog_is_full(
+    logger_built_without_event_loop: DataDogLLMObsLogger, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.integrations.datadog import datadog_llm_obs
+    from litellm.litellm_core_utils.thread_pool_executor import BoundedLoggingThreadPoolExecutor
+
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    release: Final = threading.Event()
+    with BoundedLoggingThreadPoolExecutor(max_workers=1, max_pending_tasks=1) as threads:
+        monkeypatch.setattr(datadog_llm_obs, "executor", threads)
+        _ = threads.submit(release.wait, 5)
+
+        logger_built_without_event_loop.log_success_event(build_payload(), None, start, start + timedelta(seconds=2))
+        sent_while_backlog_was_full: Final = intake.call_count
+        release.set()
+
+    assert sent_while_backlog_was_full == 1
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_mock_mode_keeps_sync_sdk_spans_off_the_network(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, sync_sends: ThreadPoolExecutor
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+
+    for owner in (HTTPHandler, AsyncHTTPHandler, httpx.Client):
+        monkeypatch.setattr(owner, "post", owner.post)
+    monkeypatch.setenv("DATADOG_MOCK", "true")
+    monkeypatch.setenv("DD_API_KEY", "k")
+    monkeypatch.setenv("DD_SITE", "us5.datadoghq.com")
+    monkeypatch.delenv("LITELLM_DD_AGENT_HOST", raising=False)
+    monkeypatch.delenv("DD_BASE_URL", raising=False)
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+
+    DataDogLLMObsLogger().log_success_event(build_payload(), None, start, start + timedelta(seconds=2))
+    sync_sends.shutdown(wait=True)
+
+    assert intake.call_count == 0
+
+
+@pytest.mark.parametrize("hook", ["log_success_event", "log_failure_event"])
+def test_sync_sdk_span_leaves_out_fields_the_operator_excluded(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    hook: str,
+    sync_sends: ThreadPoolExecutor,
+) -> None:
+    monkeypatch.setattr(litellm, "standard_logging_payload_excluded_fields", ["messages"])
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    kwargs: Final = build_payload()
+    kwargs["standard_logging_object"]["messages"] = [{"role": "user", "content": "the excluded prompt"}]
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+
+    getattr(logger_built_without_event_loop, hook)(kwargs, None, start, start + timedelta(seconds=2))
+    sync_sends.shutdown(wait=True)
+
+    assert intake.call_count == 1
+    assert "the excluded prompt" not in intake.calls[0].request.content.decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+async def test_sync_stream_read_with_async_for_is_sent_once_when_both_hooks_run(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    outcome: str,
+    sync_sends: ThreadPoolExecutor,
+) -> None:
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    logger_built_without_event_loop.async_client = httpx.AsyncClient()
+    kwargs: Final = build_payload()
+    kwargs["litellm_call_id"] = "call-read-with-async-for"
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    end: Final = start + timedelta(seconds=2)
+
+    await getattr(logger_built_without_event_loop, f"async_log_{outcome}_event")(kwargs, None, start, end)
+    getattr(logger_built_without_event_loop, f"log_{outcome}_event")(kwargs, None, start, end)
+    sync_sends.shutdown(wait=True)
+    await logger_built_without_event_loop.async_send_batch()
+
+    assert intake.call_count == 1
+    assert len(json.loads(intake.calls[0].request.content)["data"]["attributes"]["spans"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_sync_hook_called_on_the_event_loop_batches_its_span_with_the_async_spans(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    sync_sends: ThreadPoolExecutor,
+) -> None:
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    logger_built_without_event_loop.async_client = httpx.AsyncClient()
+    failed_tool_call: Final = build_payload()
+    failed_tool_call["litellm_call_id"] = "failed-mcp-tool-call"
+    async_call: Final = build_payload()
+    async_call["litellm_call_id"] = "async-chat-completion"
+    async_call["litellm_params"] = {"acompletion": True}
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    end: Final = start + timedelta(seconds=2)
+
+    logger_built_without_event_loop.log_failure_event(failed_tool_call, None, start, end)
+    sync_sends.shutdown(wait=True)
+    sends_from_the_hook: Final = intake.call_count
+    await logger_built_without_event_loop.async_log_success_event(async_call, None, start, end)
+    await logger_built_without_event_loop.async_send_batch()
+
+    assert sends_from_the_hook == 0
+    assert intake.call_count == 1
+    assert len(json.loads(intake.calls[0].request.content)["data"]["attributes"]["spans"]) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first", "second"), [("log", "async_log"), ("async_log", "log")])
+async def test_call_whose_first_hook_could_not_build_its_span_is_still_sent_by_the_second_hook(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    first: str,
+    second: str,
+    sync_sends: ThreadPoolExecutor,
+) -> None:
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    logger_built_without_event_loop.async_client = httpx.AsyncClient()
+    kwargs: Final = build_payload()
+    kwargs["litellm_call_id"] = "span-build-fails-once"
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    end: Final = start + timedelta(seconds=2)
+
+    async def run_hook(name: str, hook_kwargs: dict[str, object]) -> None:
+        result: Final = getattr(logger_built_without_event_loop, f"{name}_failure_event")(hook_kwargs, None, start, end)
+        if name == "async_log":
+            await result
+
+    try:
+        await run_hook(first, {key: value for key, value in kwargs.items() if key != "standard_logging_object"})
+    except Exception:  # noqa: BLE001  # the sync hook raises to LiteLLM's logging, the async hook logs
+        pass
+    await run_hook(second, kwargs)
+    sync_sends.shutdown(wait=True)
+    await logger_built_without_event_loop.async_send_batch()
+
+    assert intake.call_count == 1
+    assert len(json.loads(intake.calls[0].request.content)["data"]["attributes"]["spans"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+async def test_call_logged_through_the_sync_hook_first_is_not_sent_again_by_the_async_hook(
+    logger_built_without_event_loop: DataDogLLMObsLogger,
+    respx_mock: respx.MockRouter,
+    outcome: str,
+    sync_sends: ThreadPoolExecutor,
+) -> None:
+    intake: Final = respx_mock.post(INTAKE_URL).respond(202)
+    logger_built_without_event_loop.async_client = httpx.AsyncClient()
+    kwargs: Final = build_payload()
+    kwargs["litellm_call_id"] = "failed-mcp-tool-call"
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+    end: Final = start + timedelta(seconds=2)
+
+    getattr(logger_built_without_event_loop, f"log_{outcome}_event")(kwargs, None, start, end)
+    await getattr(logger_built_without_event_loop, f"async_log_{outcome}_event")(kwargs, None, start, end)
+    sync_sends.shutdown(wait=True)
+    await logger_built_without_event_loop.async_send_batch()
+
+    assert intake.call_count == 1
+    assert len(json.loads(intake.calls[0].request.content)["data"]["attributes"]["spans"]) == 1

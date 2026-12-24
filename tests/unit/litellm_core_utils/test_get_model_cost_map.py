@@ -34,7 +34,12 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     registration_rows,
 )
 from litellm.rust_bridge._rust import ModelCostMap, RustInstalled, RustRegistered
-from litellm.utils import catalog_with_runtime_registrations, get_model_cost_key, runtime_model_cost_registrations
+from litellm.utils import (
+    catalog_with_runtime_registrations,
+    get_model_cost_key,
+    model_cost_registration_batch,
+    runtime_model_cost_registrations,
+)
 
 FALLBACK_GENERALIZATIONS_KEY: Final = "fallback_generalizations"
 _BUNDLED: Final = GetModelCostMap.read_local_model_cost_map_bytes()
@@ -594,6 +599,60 @@ def test_a_registration_finds_a_key_swapped_in_by_hand_without_moving_the_last_k
     assert get_model_cost_key("lit-swapped-in-by-hand") == "Lit-Swapped-In-By-Hand"
 
 
+def _swap_a_key_in_by_hand(swapped_in: str) -> None:
+    """Replaces the first key with ``swapped_in``, keeping the dict's length and last key."""
+    removed, *_, last = litellm.model_cost
+    del litellm.model_cost[removed]
+    last_row: Final = litellm.model_cost.pop(last)
+    litellm.model_cost[swapped_in] = {"litellm_provider": "openai", "mode": "chat"}
+    litellm.model_cost[last] = last_row
+
+
+@pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds")
+def test_only_the_first_registration_of_a_batch_drops_the_name_index():
+    install_model_cost_map(_BUNDLED)
+    first, *_ = litellm.model_cost
+    assert get_model_cost_key(first.upper()) == first
+    _swap_a_key_in_by_hand("Lit-Swapped-Before-The-Batch")
+
+    with model_cost_registration_batch():
+        litellm.register_model({"lit-registered-first-in-the-batch": {"litellm_provider": "openai", "mode": "chat"}})
+        assert get_model_cost_key("lit-swapped-before-the-batch") == "Lit-Swapped-Before-The-Batch"
+        _swap_a_key_in_by_hand("Lit-Swapped-Inside-The-Batch")
+        litellm.register_model({"lit-registered-second-in-the-batch": {"litellm_provider": "openai", "mode": "chat"}})
+        assert get_model_cost_key("LIT-REGISTERED-SECOND-IN-THE-BATCH") == "lit-registered-second-in-the-batch"
+        assert get_model_cost_key("lit-swapped-inside-the-batch") is None
+
+    litellm.register_model({"lit-registered-after-the-batch": {"litellm_provider": "openai", "mode": "chat"}})
+    assert get_model_cost_key("lit-swapped-inside-the-batch") == "Lit-Swapped-Inside-The-Batch"
+
+
+@pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds")
+def test_a_batch_that_registers_nothing_keeps_the_name_index():
+    install_model_cost_map(_BUNDLED)
+    first, *_ = litellm.model_cost
+    assert get_model_cost_key(first.upper()) == first
+    _swap_a_key_in_by_hand("Lit-Swapped-Before-The-Batch")
+
+    with model_cost_registration_batch():
+        pass
+
+    assert get_model_cost_key("lit-swapped-before-the-batch") is None
+
+
+@pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds")
+def test_an_empty_registration_in_a_batch_leaves_the_drop_to_the_first_one_with_entries():
+    install_model_cost_map(_BUNDLED)
+    first, *_ = litellm.model_cost
+    assert get_model_cost_key(first.upper()) == first
+    _swap_a_key_in_by_hand("Lit-Swapped-Before-The-Batch")
+
+    with model_cost_registration_batch():
+        litellm.register_model({})
+        litellm.register_model({"lit-registered-in-the-batch": {"litellm_provider": "openai", "mode": "chat"}})
+        assert get_model_cost_key("lit-swapped-before-the-batch") == "Lit-Swapped-Before-The-Batch"
+
+
 @pytest.mark.usefixtures("own_model_cost")
 def test_install_hands_the_fallback_rules_to_the_generalization_lookup():
     rules: Final = [{"name": "lit-rule", "pattern": "^lit-family-", "model_info": {"litellm_provider": "openai"}}]
@@ -868,3 +927,155 @@ def test_main_cost_map_helpers_keep_their_side_effects(monkeypatch: pytest.Monke
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     with pytest.warns(DeprecationWarning, match="ignored"):
         asyncio.run(refetch_model_cost_map(url="http://127.0.0.1:9/unused.json", sleep=asyncio.sleep))
+
+
+def test_catalog_model_info_is_built_once_per_model_across_a_listing_wider_than_the_default_lru_cache():
+    from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+
+    models: Final = tuple(
+        name for name, entry in litellm.model_cost.items() if entry.get("litellm_provider") == "openai"
+    )[: DEFAULT_MAX_LRU_CACHE_SIZE + 1]
+    assert len(models) == DEFAULT_MAX_LRU_CACHE_SIZE + 1
+    litellm.utils.get_catalog_model_info.cache_clear()
+
+    def list_models() -> tuple[object, ...]:
+        return tuple(litellm.utils.get_catalog_model_info(model, "openai") for model in models)
+
+    first_listing: Final = list_models()
+    built_by_first_listing: Final = litellm.utils.get_catalog_model_info.cache_info().misses
+
+    assert list_models() == first_listing
+    assert litellm.utils.get_catalog_model_info.cache_info().misses == built_by_first_listing
+
+
+def _other_models_wider_than_the_default_lru_cache(skipped: str) -> tuple[str, ...]:
+    from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+
+    return tuple(
+        name
+        for name, entry in litellm.model_cost.items()
+        if entry.get("litellm_provider") == "openai" and entry.get("mode") == "chat" and name != skipped
+    )[: DEFAULT_MAX_LRU_CACHE_SIZE + 1]
+
+
+def test_a_price_edited_in_place_is_charged_after_a_listing_wider_than_the_default_lru_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import changed_in_place
+
+    others: Final = _other_models_wider_than_the_default_lru_cache("gpt-4o")
+    litellm.get_model_info("gpt-4o")
+    try:
+        monkeypatch.setitem(litellm.model_cost["gpt-4o"], "input_cost_per_token", 0.5)
+        for other in others:
+            litellm.get_model_info(other)
+
+        prompt_cost, _ = litellm.cost_per_token(model="gpt-4o", prompt_tokens=1000, completion_tokens=0)
+
+        assert litellm.get_model_info("gpt-4o")["input_cost_per_token"] == 0.5
+        assert litellm.utils.get_catalog_model_info("gpt-4o")["input_cost_per_token"] == 0.5
+        assert prompt_cost == pytest.approx(500.0)
+    finally:
+        monkeypatch.undo()
+        changed_in_place()
+
+
+class _HuggingFaceConfigs:
+    """Stands in for huggingface.co, answering every model's ``config.json`` with ``max_position_embeddings``."""
+
+    def __init__(self, max_position_embeddings: int) -> None:
+        self.max_position_embeddings = max_position_embeddings
+        self.down = False
+
+    def get(self, url: str, **_: object) -> object:
+        import httpx
+
+        request: Final = httpx.Request("GET", url)
+        if self.down:
+            raise httpx.ConnectError("huggingface.co is down", request=request)
+        return httpx.Response(200, json={"max_position_embeddings": self.max_position_embeddings}, request=request)
+
+
+_HUGGINGFACE_MODELS: Final = tuple(f"huggingface/example-org/model-{number}" for number in range(65))
+
+
+def _huggingface_max_tokens() -> set[int | None]:
+    return {litellm.get_model_info(model)["max_tokens"] for model in _HUGGINGFACE_MODELS}
+
+
+def test_a_changed_upstream_value_is_read_again_across_more_server_described_models_than_the_default_lru_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = _HuggingFaceConfigs(max_position_embeddings=4096)
+    monkeypatch.setattr(litellm.module_level_client, "get", upstream.get)
+    litellm.get_model_info.cache_clear()
+    assert _huggingface_max_tokens() == {4096}
+
+    upstream.max_position_embeddings = 8192
+
+    assert _huggingface_max_tokens() == {8192}
+    litellm.get_model_info.cache_clear()
+
+
+def test_server_described_models_wider_than_the_default_lru_cache_recover_once_an_upstream_outage_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = _HuggingFaceConfigs(max_position_embeddings=4096)
+    upstream.down = True
+    monkeypatch.setattr(litellm.module_level_client, "get", upstream.get)
+    litellm.get_model_info.cache_clear()
+    assert _huggingface_max_tokens() == {None}
+
+    upstream.down = False
+
+    assert _huggingface_max_tokens() == {4096}
+    litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("environment", "expected_size"),
+    [
+        ({}, 8192),
+        ({"DEFAULT_MAX_LRU_CACHE_SIZE": "   "}, 8192),
+        ({"DEFAULT_MAX_LRU_CACHE_SIZE": "0"}, 0),
+        ({"DEFAULT_MAX_LRU_CACHE_SIZE": "128"}, 128),
+        ({"DEFAULT_MAX_LRU_CACHE_SIZE": "128", "MODEL_INFO_CACHE_SIZE": "512"}, 512),
+    ],
+)
+def test_default_max_lru_cache_size_still_sizes_the_model_info_caches_when_an_operator_sets_it(
+    monkeypatch: pytest.MonkeyPatch, environment: Mapping[str, str], expected_size: int
+) -> None:
+    import importlib.util
+
+    import litellm.constants
+
+    monkeypatch.delenv("DEFAULT_MAX_LRU_CACHE_SIZE", raising=False)
+    monkeypatch.delenv("MODEL_INFO_CACHE_SIZE", raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    spec: Final = importlib.util.spec_from_file_location("constants_under_test", litellm.constants.__file__)
+    assert spec is not None and spec.loader is not None
+    constants: Final = importlib.util.module_from_spec(spec)
+
+    spec.loader.exec_module(constants)
+
+    assert constants.MODEL_INFO_CACHE_SIZE == expected_size
+
+
+def test_a_price_edited_in_place_is_charged_on_the_next_call_while_the_model_is_still_cached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import changed_in_place
+
+    litellm.get_model_info("gpt-4o")
+    litellm.cost_per_token(model="gpt-4o", prompt_tokens=1000, completion_tokens=0)
+    try:
+        monkeypatch.setitem(litellm.model_cost["gpt-4o"], "input_cost_per_token", 0.5)
+
+        prompt_cost, _ = litellm.cost_per_token(model="gpt-4o", prompt_tokens=1000, completion_tokens=0)
+
+        assert litellm.get_model_info("gpt-4o")["input_cost_per_token"] == 0.5
+        assert prompt_cost == pytest.approx(500.0)
+    finally:
+        monkeypatch.undo()
+        changed_in_place()

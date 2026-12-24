@@ -9,6 +9,7 @@ This is a Proxy
 import asyncio
 import datetime
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -59,7 +60,7 @@ from mcp.types import (
     ResourceTemplate,
 )
 from mcp.types import Tool as MCPTool
-from pydantic import AnyUrl, BaseModel, ConfigDict, Field, SecretStr, StrictStr, TypeAdapter, ValidationError
+from pydantic import AnyUrl, BaseModel, ConfigDict, Field, JsonValue, SecretStr, StrictStr, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, Self, assert_never
 
 import litellm
@@ -75,7 +76,7 @@ from litellm.constants import (
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.litellm_core_utils.core_helpers import as_object_list, decoded_json_object
-from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_get, validate_url
+from litellm.litellm_core_utils.url_utils import SSRFError, async_get_configured_url, async_safe_get, validate_url
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.mcp_client.client import (
     SESSION_CLEANUP_TIMEOUT_MESSAGE,
@@ -117,7 +118,13 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401 
     is_mcp_admitted_user_subject,
 )
 from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server, verify_profile_token
-from litellm.proxy.mcp_server.catalog import _configuration_identity, _DiscoveryCache, _DiscoveryKey
+from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, parse_auth_profiles, profile_credentials_error
+from litellm.proxy.mcp_server.catalog import (
+    _configuration_identity,
+    _DiscoveryCache,
+    _DiscoveryKey,
+    prepare_tool_listing_headers,
+)
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.elicitation_handler import (
     MCP_ELICITATION_AVAILABLE,
@@ -128,6 +135,7 @@ from litellm.proxy.mcp_server.exceptions import (
 )
 from litellm.proxy.mcp_server.faults.list_outcomes import (
     ServerListFault,
+    classify_list_exception,
     per_user_oauth_recovery_error,
     raise_classified_list_failure,
     retry_upstream_rate_limit,
@@ -142,16 +150,27 @@ from litellm.proxy.mcp_server.legacy_callbacks import (
 )
 from litellm.proxy.mcp_server.lens import BuiltinLensServer, configured_lens_server
 from litellm.proxy.mcp_server.mcp_debug import describe_upstream_http_failure, record_auth_resolution
+from litellm.proxy.mcp_server.memory_tools import (
+    MEMORY_ID,
+    MEMORY_NAMES,
+    BuiltinMemoryServer,
+    configured_memory_server,
+    dispatch_memory_tool,
+    memory_tools_for_caller,
+)
 from litellm.proxy.mcp_server.oauth2_token_cache import (
     MCPPerUserTokenCache,
     mcp_per_user_token_cache,
 )
 from litellm.proxy.mcp_server.oauth_utils import (  # noqa: F401  # legacy module exports
     _redact_mcp_resource_url,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    admin_trusted_oauth_urls_from_info,
     canonicalize_url_identity,
     get_byok_www_authenticate,
     needs_cimd_discovery,
     redact_mcp_resource_url,
+    strip_admin_oauth_url_trust,
+    validate_discovered_oauth_endpoint,
 )
 from litellm.proxy.mcp_server.outbound_credentials import (
     Error,
@@ -261,8 +280,10 @@ from litellm.types.mcp import (
     MCPUpstreamProtocol,
     without_header,
 )
+from litellm.types.mcp_server.auth_profile import ClientCredentialsAuthProfile, MCPAuthProfile
 from litellm.types.mcp_server.mcp_server_manager import (
     MAX_TOOLS_LIST_CACHE_TTL_SECONDS,
+    BuiltinToolServer,
     MCPInfo,
     MCPOAuthMetadata,
     MCPServer,
@@ -275,6 +296,7 @@ from litellm.types.utils import CallTypes
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestRateLimiterStash
     from litellm.proxy.mcp_server.contracts import CatalogListRequest, CatalogListResult
     from litellm.types.mcp_server.mcp_toolset import MCPToolset
 
@@ -320,6 +342,8 @@ _USER_ENV_VARS_CACHE_MAX_SIZE: Final = 4096  # cap to prevent unbounded growth
 
 _ListedToolsByCaller: TypeAlias = Mapping[str | None, Mapping[str, MCPTool]]
 _LISTED_TOOLS_CALLERS_PER_SERVER: Final = 256
+_INITIALIZE_INSTRUCTIONS_PROBE_COOLDOWN_SECONDS: Final = 60.0
+_INITIALIZE_LISTING_FAULTS_OF_THE_UPSTREAM: Final = frozenset({"timeout", "unreachable", "upstream_error"})
 _UNTYPED_VALUE: Final = TypeAdapter(object)
 _GUARDRAIL_NAMES: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
 _TOOLSET_PERMISSIONS: Final[TypeAdapter[dict[str, list[str]] | None]] = TypeAdapter(dict[str, list[str]] | None)
@@ -444,6 +468,7 @@ class MCPServerConfig(TypedDict, total=False):
     whatever the admin wrote, and each read applies its own default."""
 
     server_id: ReadOnly[str]
+    additional_auth: ReadOnly[Sequence[Mapping[str, JsonValue]]]
     protocol_version: ReadOnly[MCPUpstreamProtocol]
     alias: str
     description: str
@@ -715,6 +740,34 @@ def _validate_config_server_names(mcp_servers_config: Mapping[str, MCPServerConf
         validate_mcp_server_name(server_name)
 
 
+def _config_auth_profiles(name: str, config: MCPServerConfig) -> tuple[MCPAuthProfile, ...]:
+    profiles: Final = parse_auth_profiles(name, config.get("additional_auth"))
+    if isinstance(profiles, InvalidAuthProfiles):
+        raise _invalid_profile_config(name, profiles.message)
+    if not profiles:
+        return ()
+    if _pinned_config_server_id(config.get("server_id"), name) is None:
+        raise _invalid_profile_config(name, "additional_auth requires a pinned server_id")
+    proxy_managed: Final = config.get("auth_type") == MCPAuth.oauth2 and not config.get("delegate_auth_to_upstream")
+    remote_mcp: Final = config.get("transport", MCPTransport.http) in (
+        MCPTransport.http,
+        MCPTransport.sse,
+    ) and not config.get("spec_path")
+    if not proxy_managed or not remote_mcp or _mapping_value(config, "is_byok", False):
+        raise _invalid_profile_config(name, "additional_auth requires proxy-managed OAuth over HTTP or SSE")
+    error: Final = profile_credentials_error(name, profiles)
+    if error is not None:
+        raise _invalid_profile_config(name, error.message)
+    for profile in profiles:
+        if not isinstance(profile, ClientCredentialsAuthProfile):
+            raise _invalid_profile_config(name, "additional_auth requires client_credentials profiles")
+    return profiles
+
+
+def _invalid_profile_config(name: str, reason: str) -> ValueError:
+    return ValueError(f"Invalid config for MCP server '{name}': {reason}")
+
+
 def _config_identifier_owners(
     mcp_servers_config: Mapping[str, MCPServerConfig],
     mcp_aliases: Mapping[str, str] | None,
@@ -888,6 +941,21 @@ def _normalized_authorize_endpoint(url: str) -> str:
     ``https://IDP.example.com:443/authorize/`` and ``https://idp.example.com/authorize`` are the same
     identity, while query, fragment and a trailing slash are dropped."""
     return canonicalize_url_identity(url)
+
+
+async def _without_refused_endpoints(metadata: MCPOAuthMetadata | None) -> MCPOAuthMetadata | None:
+    if metadata is None:
+        return None
+    refused: Final[dict[str, None]] = {}  # mutable-ok: collects the fields to blank
+    for field, url in (("token_url", metadata.token_url), ("registration_url", metadata.registration_url)):
+        if not url:
+            continue
+        try:
+            await validate_discovered_oauth_endpoint(url)
+        except SSRFError as exc:
+            verbose_logger.warning("MCP OAuth discovery: discarding the discovered %s: %s", field, exc)
+            refused[field] = None
+    return metadata.model_copy(update=refused) if refused else metadata
 
 
 def _issuer_matches(claimed_issuer: object, configured_issuer: str) -> bool:
@@ -1791,6 +1859,7 @@ def _consumes_caller_authorization(server: MCPServer) -> bool:
 
 _REGISTRY_DUMP_SECRET_FIELDS: Final = frozenset(
     {
+        "additional_auth",
         "authentication_token",
         "client_secret",
         "client_private_key",
@@ -1855,6 +1924,16 @@ def _extract_upstream_auth_failure(
 def _upstream_failure_suffix(exc: BaseException) -> str:
     detail: Final = describe_upstream_http_failure(exc)
     return f"\n  upstream exchange: {detail}" if detail else ""
+
+
+def _challenge_rejected_forwarded_read(server: MCPServer, error: BaseException) -> None:
+    """Ask the client to sign in again when the upstream answered a read with 401 to its own token."""
+    if not server.is_client_forwarded_token or server.spec_path:
+        return
+    response: Final = get_scope_response()
+    failure: Final = _extract_upstream_auth_failure(error)
+    if response is not None and failure is not None and failure[0] == 401:
+        response.deny(MCPUpstreamAuthError(401, None, server.name, client_reauth=True))
 
 
 async def _note_scope_refusal(
@@ -2070,6 +2149,20 @@ def _deserialize_json_list(data: object) -> _EnvVarList | None:
     return [item.model_dump(mode="json") if hasattr(item, "model_dump") else item for item in data]
 
 
+def _config_description_as_text(raw_description: object) -> str | None:
+    """Return a config file ``description`` as text.
+
+    YAML parses unquoted values like ``2024``, ``true`` or a date as
+    non-string types, which ``MCPServer`` rejects. A ``!!binary`` value
+    arrives as bytes and is decoded, since ``str()`` would give ``b'...'``.
+    """
+    if raw_description is None:
+        return None
+    if isinstance(raw_description, bytes):
+        return raw_description.decode("utf-8", errors="replace")
+    return str(raw_description)
+
+
 def _normalize_mcp_server_cost_info(mcp_info: MCPInfo) -> None:
     """Coerce ``mcp_server_cost_info`` numeric fields to ``float`` at ingest.
 
@@ -2121,12 +2214,13 @@ def _create_sampling_callback(
     raw_headers: Mapping[str, str] | None = None,
     client_ip: str | None = None,
     operation_context: OperationContext | None = None,
+    slot_lender: "RequestRateLimiterStash | None" = None,
 ):
     if not MCP_SAMPLING_AVAILABLE:
         return None
     from litellm.proxy.mcp_server.legacy_callbacks import create_sampling_callback
 
-    return create_sampling_callback(user_api_key_auth, raw_headers, client_ip, operation_context)
+    return create_sampling_callback(user_api_key_auth, raw_headers, client_ip, operation_context, slot_lender)
 
 
 def _create_elicitation_callback(timeout: float | None = None):
@@ -2374,11 +2468,15 @@ class MCPServerManager:
         """
         self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
+        self._known_tool_prefixes_of: tuple[Mapping[str, MCPServer], frozenset[str]] | None = None
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
         # Per-server monotonic timestamp of last upstream prefetch attempt (success,
         # empty result, or failure). Used to throttle re-probes for servers that do
         # not return instructions, and to apply a short cooldown after failures.
         self._upstream_initialize_instructions_probed_at: dict[str, float] = {}
+        # Kept across catalog reloads, which run more often than the cooldown lasts.
+        self._initialize_listing_unanswered_at: Final[dict[str, float]] = {}  # mutable-ok: last time per server
+        self._abandoned_initialize_listings: Final[set[asyncio.Future[None]]] = set()  # mutable-ok: keeps tasks alive
         # Last set of config server ids found shadowed by database rows. reload_servers_from_database
         # runs on the config-reload timer, so this keeps a standing misconfiguration from re-logging
         # the same warning every interval; a change in the set logs again.
@@ -2498,16 +2596,18 @@ class MCPServerManager:
             manual_authorization_url=manual_authorization_url,
             manual_token_url=manual_token_url,
         )
-        metadata: Final = await (
-            self._discover_delegate_endpoints(server)
-            if server.upstream_resource_metadata_url
-            else self._fetch_issuer_anchored_oauth_metadata(manual_issuer, server.url)
-            if use_issuer_anchor and manual_issuer is not None
-            else self._descovery_metadata(
-                server_url=server.url or "",
-                allow_origin_fallback=is_discovery_auth_type,
-                warn_when_no_metadata=warn_on_empty_discovery,
-            )
+        metadata: Final = await _without_refused_endpoints(
+            await (
+                self._discover_delegate_endpoints(server)
+                if server.upstream_resource_metadata_url
+                else self._fetch_issuer_anchored_oauth_metadata(manual_issuer, server.url)
+                if use_issuer_anchor and manual_issuer is not None
+                else self._descovery_metadata(
+                    server_url=server.url or "",
+                    allow_origin_fallback=is_discovery_auth_type,
+                    warn_when_no_metadata=warn_on_empty_discovery,
+                )
+            ),
         )
         if use_issuer_anchor:
             return metadata
@@ -2819,22 +2919,65 @@ class MCPServerManager:
         if raw and str(raw).strip() and not server.uses_auth_profile:
             self._upstream_initialize_instructions_by_server_id[server.server_id] = str(raw).strip()
 
-    async def ensure_upstream_initialize_instructions_cached(self, server: MCPServer) -> None:
+    def _initialize_probe_needs_caller_credentials(self, server: MCPServer) -> bool:
+        return (
+            server.requires_per_user_auth
+            or self._references_per_user_env_var(server)
+            or bool(
+                server.auth_type
+                and server.auth_type != MCPAuth.none
+                and server.auth_type != MCPAuth.aws_sigv4
+                and not server.authentication_token
+            )
+        )
+
+    async def _list_tools_as_initialize_caller(
+        self, server: MCPServer, caller: OperationContext, scope_servers: Sequence[MCPServer]
+    ) -> None:
+        auth_header, headers, catalog_auth_header = await prepare_tool_listing_headers(
+            server, caller, scope_servers, None
+        )
+        user_api_key_auth, _, _, _, oauth2_headers, raw_headers, client_ip = caller.legacy_auth()
+        await self.get_tools_page(
+            server,
+            mcp_auth_header=dict(auth_header) if isinstance(auth_header, Mapping) else auth_header,
+            extra_headers=dict(headers) if headers is not None else None,
+            raw_headers=raw_headers,
+            user_api_key_auth=user_api_key_auth,
+            oauth2_headers=oauth2_headers,
+            client_ip=client_ip,
+            catalog_auth_header=(
+                dict(catalog_auth_header) if isinstance(catalog_auth_header, Mapping) else catalog_auth_header
+            ),
+        )
+
+    async def ensure_upstream_initialize_instructions_cached(
+        self,
+        server: MCPServer,
+        *,
+        caller: OperationContext | None = None,
+        scope_servers: Sequence[MCPServer] = (),
+    ) -> None:
         """
         Open one upstream session and cache InitializeResult.instructions if missing.
+
+        A server that only the caller's credentials can reach is listed as `caller`, the way
+        tools/list does, so its instructions reach the first gateway initialize. Without a
+        `caller` it is skipped, matching health_check_server's skip rules.
 
         No-op when:
           - YAML/DB instructions are set on the server record,
           - server is OpenAPI (spec_path),
           - non-empty upstream instructions are already cached,
-          - auth preconditions match health_check_server's skip rules
-            (per-user auth / missing static auth token / static headers that
-            reference a per-user env var),
           - a prior probe attempt for this server is within
             MCP_HEALTH_CHECK_TIMEOUT seconds (the probe is a health-check-shaped
             op and already uses this knob for its inner call timeout; reusing it
             as the cooldown avoids reconnecting on every gateway initialize when
-            upstream returns empty or fails).
+            upstream returns empty or fails),
+          - a listing as an earlier caller timed out or found no instructions
+            within the longer caller cooldown, so a hung upstream does not hold
+            every initialize. A listing the upstream answers with a 4xx starts
+            no cooldown, since it says nothing about the next caller.
         """
         if server.spec_path:
             return
@@ -2842,16 +2985,9 @@ class MCPServerManager:
             return
         if self._upstream_initialize_instructions_by_server_id.get(server.server_id):
             return
-        if server.requires_per_user_auth:
-            return
-        if self._references_per_user_env_var(server):
-            return
-        if (
-            server.auth_type
-            and server.auth_type != MCPAuth.none
-            and server.auth_type != MCPAuth.aws_sigv4
-            and not server.authentication_token
-        ):
+        if self._initialize_probe_needs_caller_credentials(server):
+            if caller is not None:
+                await self._cache_initialize_instructions_listing_as(server, caller, scope_servers)
             return
 
         last_probed_at: Final = self._upstream_initialize_instructions_probed_at.get(server.server_id)
@@ -2888,7 +3024,65 @@ class MCPServerManager:
                 e,
             )
 
+    async def _cache_initialize_instructions_listing_as(
+        self, server: MCPServer, caller: OperationContext, scope_servers: Sequence[MCPServer]
+    ) -> None:
+        last_unanswered_at: Final = self._initialize_listing_unanswered_at.get(server.server_id)
+        if (
+            last_unanswered_at is not None
+            and (time.monotonic() - last_unanswered_at) < _INITIALIZE_INSTRUCTIONS_PROBE_COOLDOWN_SECONDS
+        ):
+            return
+        listing: Final = asyncio.ensure_future(self._list_tools_as_initialize_caller(server, caller, scope_servers))
+        try:
+            finished, _ = await asyncio.wait({listing}, timeout=MCP_HEALTH_CHECK_TIMEOUT)
+        except asyncio.CancelledError:
+            self._abandon_initialize_listing(listing)
+            raise
+        if not finished:
+            self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
+            self._abandon_initialize_listing(listing)
+            return
+        try:
+            listing.result()
+        except Exception as e:
+            fault: Final = classify_list_exception(e)
+            # A 4xx can be the upstream refusing one caller, so it never quiets the server for everyone.
+            answered_for_every_caller: Final = fault.status_code is None or fault.status_code >= 500
+            if fault.tag in _INITIALIZE_LISTING_FAULTS_OF_THE_UPSTREAM and answered_for_every_caller:
+                self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
+            raise
+        if not self._upstream_initialize_instructions_by_server_id.get(server.server_id):
+            self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
+
+    def _abandon_initialize_listing(self, listing: asyncio.Future[None]) -> None:
+        """Cancel without awaiting: closing the upstream session can wait on the upstream again."""
+        self._abandoned_initialize_listings.add(listing)
+        listing.add_done_callback(self._forget_abandoned_initialize_listing)
+        listing.cancel()
+
+    def _forget_abandoned_initialize_listing(self, listing: asyncio.Future[None]) -> None:
+        self._abandoned_initialize_listings.discard(listing)
+        if not listing.cancelled():
+            listing.exception()
+
     _ensure_upstream_initialize_instructions_cached = ensure_upstream_initialize_instructions_cached
+
+    def _known_server_tool_prefixes(self) -> frozenset[str]:
+        """Every tool name prefix a registered server answers to, built once per registry snapshot so a
+        listing fan-out does not rebuild it for each server."""
+        registry: Final = self.get_registry()
+        cached: Final = self._known_tool_prefixes_of
+        if cached is not None and cached[0] is registry:
+            return cached[1]
+        prefixes: Final = frozenset(
+            map(
+                normalize_server_name,
+                itertools.chain.from_iterable(map(iter_known_server_prefixes, registry.values())),
+            )
+        )
+        self._known_tool_prefixes_of = (registry, prefixes)
+        return prefixes
 
     def get_registry(self) -> Mapping[str, MCPServer]:
         """
@@ -2908,29 +3102,34 @@ class MCPServerManager:
             self.catalog.invalidate_snapshot()
 
     def live_registry(self) -> Mapping[str, MCPServer]:
-        return self.with_artifacts_fallback(self.with_lens_fallback(self.config_mcp_servers | self.registry))
+        servers: Final = self.with_artifacts_fallback(self.with_lens_fallback(self.config_mcp_servers | self.registry))
+        return self._with_native_server(servers, configured_memory_server())
 
     def with_artifacts_fallback(self, servers: Mapping[str, MCPServer]) -> Mapping[str, MCPServer]:
-        artifacts: Final = configured_artifacts_server()
-        if artifacts is None or artifacts.server_id in servers or artifacts.name in servers:
+        return self._with_native_server(servers, configured_artifacts_server())
+
+    def _with_native_server(
+        self, servers: Mapping[str, MCPServer], native: MCPServer | None
+    ) -> Mapping[str, MCPServer]:
+        if native is None or native.server_id in servers or native.name in servers:
             return servers
         if any(
-            server.name in (artifacts.name, artifacts.server_id)
-            or server_answers_to(server, artifacts.name)
-            or server_answers_to(server, artifacts.server_id)
+            server.name in (native.name, native.server_id)
+            or server_answers_to(server, native.name)
+            or server_answers_to(server, native.server_id)
             for server in servers.values()
         ):
             return servers
-        prefix_taken: Final = artifacts.short_prefix and any(
-            server.short_prefix == artifacts.short_prefix for server in servers.values()
+        prefix_taken: Final = native.short_prefix and any(
+            server.short_prefix == native.short_prefix for server in servers.values()
         )
         prefix: Final = (
-            self._unique_short_prefix(artifacts, servers)
-            if prefix_taken or not artifacts.short_prefix
-            else artifacts.short_prefix
+            self._unique_short_prefix(native, servers)
+            if prefix_taken or not native.short_prefix
+            else native.short_prefix
         )
         candidate: Final = (
-            artifacts.model_copy(update={"short_prefix": prefix}) if prefix != artifacts.short_prefix else artifacts
+            native.model_copy(update={"short_prefix": prefix}) if prefix != native.short_prefix else native
         )
         return {**servers, candidate.server_id: candidate}
 
@@ -3004,6 +3203,12 @@ class MCPServerManager:
             mcp_servers_config: Dictionary of MCP server configurations
             mcp_aliases: Optional dictionary mapping aliases to server names from litellm_settings
         """
+        _validate_config_server_names(mcp_servers_config)
+        profiles: Final = {
+            name: _config_auth_profiles(name, config)
+            for name, config in mcp_servers_config.items()
+            if config.get("additional_auth") is not None
+        }
         verbose_logger.debug("Loading MCP Servers from config-----")
         self._upstream_initialize_instructions_by_server_id.clear()
         self._upstream_initialize_instructions_probed_at.clear()
@@ -3013,7 +3218,6 @@ class MCPServerManager:
         # server_id -> the config server_name that claimed it, so a pinned id cannot silently
         # overwrite another server's entry in self.config_mcp_servers.
         assigned_server_ids: MutableMapping[str, str] = {}  # mutable-ok: per-load collision index
-        _validate_config_server_names(mcp_servers_config)
         identifier_owners: Final = _config_identifier_owners(mcp_servers_config, mcp_aliases)
 
         for server_name, raw_server_config in mcp_servers_config.items():
@@ -3024,8 +3228,9 @@ class MCPServerManager:
             # Set default values for core fields if not present
             if "server_name" not in mcp_info:
                 mcp_info["server_name"] = server_name
-            if "description" not in mcp_info and server_config.get("description"):
-                mcp_info["description"] = server_config.get("description")
+            config_description: str | None = _config_description_as_text(server_config.get("description"))
+            if "description" not in mcp_info and config_description:
+                mcp_info["description"] = config_description
             _normalize_mcp_server_cost_info(mcp_info)
 
             # Use alias for name if present, else server_name
@@ -3124,6 +3329,7 @@ class MCPServerManager:
                     allow_origin_fallback=is_discovery_auth_type,
                     warn_when_no_metadata=warn_on_empty_discovery,
                 )
+            mcp_oauth_metadata = await _without_refused_endpoints(mcp_oauth_metadata)
 
             if use_issuer_anchor:
                 configured_authorization_url = None if explicit_metadata else configured_authorization_url
@@ -3252,12 +3458,14 @@ class MCPServerManager:
                 configured_authorization_url=configured_authorization_url,
                 configured_token_url=configured_token_url,
                 configured_registration_url=configured_registration_url,
+                oauth_endpoints_from_config=True,
                 token_endpoint_auth_method=server_config.get("token_endpoint_auth_method", None),
                 # TODO: utility fn the default values
                 transport=server_config.get("transport", MCPTransport.http),
                 auth_type=auth_type,
                 authentication_token=server_config.get("authentication_token", server_config.get("auth_value", None)),
                 mcp_info=mcp_info,
+                description=config_description,
                 extra_headers=server_config.get("extra_headers", None),
                 allowed_tools=server_config.get("allowed_tools", None),
                 disallowed_tools=server_config.get("disallowed_tools", None),
@@ -3303,7 +3511,7 @@ class MCPServerManager:
                     "subject_token_type",
                     DEFAULT_SUBJECT_TOKEN_TYPE,
                 ),
-                upstream_resource=server_config.get("upstream_resource", None),
+                upstream_resource=server_config.get("upstream_resource"),
                 upstream_token_header=server_config.get("upstream_token_header", None),
                 # ID-JAG fields
                 id_jag_resource_token_endpoint=server_config.get("id_jag_resource_token_endpoint", None),
@@ -3323,6 +3531,7 @@ class MCPServerManager:
                 rpm=server_config.get("rpm", None),
                 token_validation=server_config.get("token_validation", None),
                 oauth_identity_binding=server_config.get("oauth_identity_binding", None),
+                additional_auth=profiles.get(server_name) or None,
             )
             self.assign_unique_short_prefix(new_server)
             _warn_overlapping_tool_policies(new_server)
@@ -3401,8 +3610,14 @@ class MCPServerManager:
             spec: Final = await load_openapi_spec_async(spec_path)
 
             # Use base_url from config if provided, otherwise extract from spec
+            explicit_base_url: Final = base_url
             if not base_url:
                 base_url = get_openapi_base_url(spec, spec_path)
+            configured_urls: Final = (
+                tuple(url for url in (spec_path, explicit_base_url) if url)
+                if spec_path.startswith(("http://", "https://"))
+                else (base_url,)
+            )
             verbose_logger.info("Registering OpenAPI tools for server %s with base URL: %s", server.name, base_url)
 
             # Get server prefix for tool naming
@@ -3482,6 +3697,7 @@ class MCPServerManager:
                         resolved_operation,
                         base_url,
                         headers=headers,
+                        configured_urls=configured_urls,
                         server_label=server.name or server.server_name or server.alias or server.server_id,
                         relays_upstream_auth=server.is_client_forwarded_token,
                         auth_type=server.auth_type,
@@ -3549,8 +3765,9 @@ class MCPServerManager:
         )
 
     def server_exposes_tool(self, server: MCPServer, tool_name: str) -> bool:
-        if isinstance(server, BuiltinArtifactsServer):
-            return any(match_known_tool_name(bare, server, (tool_name,)) is not None for bare in ARTIFACT_TOOL_NAMES)
+        if isinstance(server, BuiltinToolServer):
+            names: Final = MEMORY_NAMES if isinstance(server, BuiltinMemoryServer) else ARTIFACT_TOOL_NAMES
+            return any(match_known_tool_name(bare, server, (tool_name,)) is not None for bare in names)
         owned: Final = self.owned_mapping_values(server)
         mapped_owners: Final = (
             self.tool_name_to_mcp_server_name_mapping.get(spelling)
@@ -3689,6 +3906,7 @@ class MCPServerManager:
         credentials_are_encrypted: bool = True,
         env_vars_are_encrypted: bool | None = None,
         register_oauth_discovery: bool = True,
+        for_registry: bool = False,
     ) -> MCPServer:
         _mcp_info: Final[MCPInfo] = mcp_server.mcp_info or {}
         env_dict: Final = _deserialize_json_dict(getattr(mcp_server, "env", None))
@@ -3801,7 +4019,26 @@ class MCPServerManager:
             manual_registration_url,
             mcp_server.alias or mcp_server.server_name or mcp_server.server_id,
         )
-        gated_oauth_metadata, _ = await self._resolve_table_oauth_metadata(
+        is_admin_admitted: Final = (
+            for_registry
+            and mcp_server.approval_status == "active"
+            and mcp_server.submitted_by is None
+            and mcp_server.submitted_at is None
+        )
+        raw_admin_oauth_urls: Final = admin_trusted_oauth_urls_from_info(_mcp_info) if is_admin_admitted else {}
+        current_oauth_url_values: Final = {
+            "token_url": configured_token_url,
+            "registration_url": configured_registration_url,
+            "token_exchange_endpoint": token_exchange_endpoint
+            or _blank_to_none(credentials_dict.get("token_exchange_endpoint") if credentials_dict else None),
+            "id_jag_resource_token_endpoint": _blank_to_none(
+                credentials_dict.get("id_jag_resource_token_endpoint") if credentials_dict else None
+            ),
+        }
+        admin_trusted_oauth_urls: Final = {
+            field: val for field, val in raw_admin_oauth_urls.items() if current_oauth_url_values.get(field) == val
+        }
+        discovered_oauth_metadata, _ = await self._resolve_table_oauth_metadata(
             mcp_server=mcp_server,
             auth_type=auth_type,
             server_url=server_url,
@@ -3813,6 +4050,7 @@ class MCPServerManager:
             scopes=scopes,
             token_exchange_endpoint=token_exchange_endpoint,
         )
+        gated_oauth_metadata: Final = await _without_refused_endpoints(discovered_oauth_metadata)
 
         resolved_scopes: Final = scopes or (gated_oauth_metadata.scopes if gated_oauth_metadata else None)
         discovered_issuer: Final = (
@@ -3831,11 +4069,13 @@ class MCPServerManager:
             alias=getattr(mcp_server, "alias", None),
             server_name=getattr(mcp_server, "server_name", None),
             url=mcp_server.url,
+            admin_trusted_oauth_urls=admin_trusted_oauth_urls,
             spec_path=getattr(mcp_server, "spec_path", None),
             transport=cast(MCPTransportType, mcp_server.transport),
             auth_type=auth_type,
             authentication_token=auth_value,
-            mcp_info=mcp_info,
+            mcp_info=strip_admin_oauth_url_trust(mcp_info),
+            description=mcp_server.description,
             extra_headers=getattr(mcp_server, "extra_headers", None),
             static_headers=static_headers_dict,
             env_vars=env_vars_list,
@@ -3975,7 +4215,9 @@ class MCPServerManager:
                 # Re-decrypting plaintext would zero the values, so build with
                 # env_vars_are_encrypted=False.
                 self.warn_if_newly_blocked_stdio(mcp_server, None)
-                new_server: Final = await self.build_mcp_server_from_table(mcp_server, env_vars_are_encrypted=False)
+                new_server: Final = await self.build_mcp_server_from_table(
+                    mcp_server, env_vars_are_encrypted=False, for_registry=True
+                )
                 self.assign_unique_short_prefix(new_server)
                 self.invalidate_server_definition_caches(mcp_server.server_id)
                 self.registry[mcp_server.server_id] = new_server
@@ -4005,7 +4247,9 @@ class MCPServerManager:
             if mcp_server.server_id in self.registry:
                 # See add_server: db.py helpers already decrypted env var
                 # values, so don't decrypt them a second time here.
-                new_server: Final = await self.build_mcp_server_from_table(mcp_server, env_vars_are_encrypted=False)
+                new_server: Final = await self.build_mcp_server_from_table(
+                    mcp_server, env_vars_are_encrypted=False, for_registry=True
+                )
                 # Carry the previously-resolved short prefix across so the
                 # tool names stay stable for clients holding cached lists.
                 existing_prefix: Final = self.registry[mcp_server.server_id].short_prefix
@@ -4173,7 +4417,7 @@ class MCPServerManager:
         skipped_sign_in: Final = user_api_key_auth is None or isinstance(user_api_key_auth, MCPUnsignedCaller)
         return not skipped_sign_in or has_upstream_auth_boundary(server)
 
-    def _filter_builtin_artifacts_for_caller(
+    def _filter_native_tools_for_caller(
         self,
         server_ids: Sequence[str],
         user_api_key_auth: UserAPIKeyAuth | None,
@@ -4182,8 +4426,9 @@ class MCPServerManager:
             return tuple(
                 server_id
                 for server_id in server_ids
-                if server_id != ARTIFACTS_MCP_ID
-                or not isinstance(self.get_mcp_server_by_id(server_id), BuiltinArtifactsServer)
+                if server_id not in (ARTIFACTS_MCP_ID, MEMORY_ID)
+                or (server_id == MEMORY_ID and managed_agent_policy(user_api_key_auth) is not None)
+                or not isinstance(self.get_mcp_server_by_id(server_id), BuiltinToolServer)
             )
         return tuple(server_ids)
 
@@ -4207,7 +4452,7 @@ class MCPServerManager:
             access=access,
             general_settings=general_settings,
         )
-        return list(self._filter_builtin_artifacts_for_caller(allowed, user_api_key_auth))
+        return list(self._filter_native_tools_for_caller(allowed, user_api_key_auth))
 
     async def _get_allowed_mcp_servers_unfiltered(
         self,
@@ -4913,6 +5158,7 @@ class MCPServerManager:
         client_ip: str | None = None,
         protocol_version_override: MCPUpstreamProtocol | None = None,
         for_tool_listing: bool = False,
+        slot_lender: "RequestRateLimiterStash | None" = None,
     ) -> MCPClient:
         self.catalog.assert_current(server)
         record_auth_resolution(server.server_id, AuthResolution.unresolved)
@@ -4935,7 +5181,8 @@ class MCPServerManager:
                         _caller=user_api_key_auth,
                         raw_headers=raw_headers,
                         client_ip=client_ip,
-                    )
+                    ),
+                    slot_lender=slot_lender,
                 )
                 if resolved_server.allow_sampling
                 else None
@@ -4966,6 +5213,7 @@ class MCPServerManager:
         catalog_auth_header: str | dict[str, str] | None | EllipsisType = ...,
         record_listing: bool = False,
         use_tool_list_cache: bool = True,
+        register_tool_names: bool = True,
     ) -> list[MCPTool]:
         result: Final = await self.get_tools_page(
             server=server,
@@ -4980,6 +5228,7 @@ class MCPServerManager:
             catalog_auth_header=catalog_auth_header,
             record_listing=record_listing,
             use_tool_list_cache=use_tool_list_cache,
+            register_tool_names=register_tool_names,
         )
         return result.tools
 
@@ -4990,12 +5239,22 @@ class MCPServerManager:
         server: MCPServer,
         user_api_key_auth: UserAPIKeyAuth | None,
         params: PaginatedRequestParams | None,
+        add_prefix: bool,
+        register_tool_names: bool,
     ) -> ListToolsResult | None:
-        if isinstance(server, BuiltinArtifactsServer):
+        if isinstance(server, BuiltinToolServer):
             if params is not None and params.cursor is not None:
                 raise RuntimeError("Upstream catalog is unavailable")
+            if isinstance(server, BuiltinMemoryServer):
+                memory_tools: Final = await memory_tools_for_caller(user_api_key_auth, server)
+                return ListToolsResult(
+                    tools=self._create_prefixed_tools(
+                        memory_tools, server, add_prefix, register_bare_names=False, register=register_tool_names
+                    )
+                )
             tools: Final = await builtin_artifact_tools_for_caller(user_api_key_auth)
-            self._register_tool_spellings(tools, server, register_bare_names=False)
+            if register_tool_names:
+                self._register_tool_spellings(tools, server, register_bare_names=False)
             return ListToolsResult(tools=list(tools))
         if self._skip_blocked_stdio_listing(server, "tool"):
             if params is not None and params.cursor is not None:
@@ -5020,12 +5279,15 @@ class MCPServerManager:
         record_listing: bool = False,
         listing_updates: ExitStack | None = None,
         use_tool_list_cache: bool = True,
+        register_tool_names: bool = True,
     ) -> ListToolsResult:
         from litellm.proxy.mcp_server.tool_registry import (
             global_mcp_tool_registry,
         )
 
-        local_page: Final = await self._local_tools_page(server, user_api_key_auth, params)
+        local_page: Final = await self._local_tools_page(
+            server, user_api_key_auth, params, add_prefix, register_tool_names
+        )
         if local_page is not None:
             return local_page
 
@@ -5070,7 +5332,7 @@ class MCPServerManager:
             if user_api_key_auth is not None and not server.spec_path:
                 from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
                     get_mcp_jwt_signer,
-                    inject_mcp_jwt_headers_for_upstream,
+                    inject_mcp_jwt_headers_for_listing,
                 )
                 from litellm.proxy.mcp_server.upstream import checks_forwarded_token
 
@@ -5090,11 +5352,13 @@ class MCPServerManager:
                     and not _server_key_occupies_authorization(server)
                     and not checks_forwarded_token(server)
                 ):
-                    extra_headers = await inject_mcp_jwt_headers_for_upstream(
-                        user_api_key_dict=user_api_key_auth,
+                    extra_headers = await inject_mcp_jwt_headers_for_listing(
+                        await MCPRequestHandler.guardrail_auths_for_listing(user_api_key_auth, server),
                         extra_headers=extra_headers,
                         raw_headers=raw_headers,
-                        for_list_tools=True,
+                        server_guardrails=server.guardrails or (),
+                        server_tool_prefixes=tuple(iter_known_server_prefixes(server)),
+                        known_server_tool_prefixes=self._known_server_tool_prefixes(),
                     )
 
             stdio_env: Final = self.build_stdio_env(server, raw_headers)
@@ -5177,6 +5441,7 @@ class MCPServerManager:
                 add_prefix=add_prefix,
                 register_bare_names=params is None or (params.cursor is None and not page.next_cursor),
                 listing_updates=listing_updates,
+                register=register_tool_names,
             )
             self.record_listed_tools(
                 server, guarded_tools, listed_caller, listed_generation, record_listing=record_listing
@@ -5277,7 +5542,7 @@ class MCPServerManager:
         fetch: Callable[[], Awaitable[_UpstreamToolListing]],
         use_cache: bool,
     ) -> _UpstreamToolListing:
-        if isinstance(server, (BuiltinLensServer, BuiltinArtifactsServer)):
+        if isinstance(server, (BuiltinLensServer, BuiltinToolServer)):
             return await fetch()
         if not use_cache or (params is not None and params.cursor is not None):
             return await fetch()
@@ -5321,6 +5586,7 @@ class MCPServerManager:
     def invalidate_discovery_lists(self, server_id: str) -> None:
         self._upstream_initialize_instructions_by_server_id.pop(server_id, None)
         self._upstream_initialize_instructions_probed_at.pop(server_id, None)
+        self._initialize_listing_unanswered_at.pop(server_id, None)
         self._prompt_discovery_cache.invalidate(server_id)
         self._resource_discovery_cache.invalidate(server_id)
         self._template_discovery_cache.invalidate(server_id)
@@ -5490,7 +5756,7 @@ class MCPServerManager:
     ) -> "CatalogListResult":
         from mcp.types import ListPromptsResult, ListResourcesResult, ListResourceTemplatesResult
 
-        if isinstance(server, BuiltinArtifactsServer) or self._skip_blocked_stdio_listing(server, "catalog"):
+        if isinstance(server, BuiltinToolServer) or self._skip_blocked_stdio_listing(server, "catalog"):
             if request.params is not None and request.params.cursor is not None:
                 raise RuntimeError("Upstream catalog is unavailable")
             match request:
@@ -5552,7 +5818,7 @@ class MCPServerManager:
         raw_headers: dict[str, str] | None = None,
         client_ip: str | None = None,
     ) -> list[Prompt]:
-        if isinstance(server, BuiltinArtifactsServer) or self._skip_blocked_stdio_listing(server, "prompt"):
+        if isinstance(server, BuiltinToolServer) or self._skip_blocked_stdio_listing(server, "prompt"):
             return []
         try:
             headers: Final = (
@@ -5634,7 +5900,7 @@ class MCPServerManager:
         *,
         for_owner_lookup: bool = False,
     ) -> tuple[Resource, ...] | ResourceListingFailed:
-        if isinstance(server, BuiltinArtifactsServer) or self._skip_blocked_stdio_listing(server, "resource"):
+        if isinstance(server, BuiltinToolServer) or self._skip_blocked_stdio_listing(server, "resource"):
             return ()
         auth_header: Final = dict(mcp_auth_header) if isinstance(mcp_auth_header, Mapping) else mcp_auth_header
         try:
@@ -5693,7 +5959,7 @@ class MCPServerManager:
         raw_headers: dict[str, str] | None = None,
         client_ip: str | None = None,
     ) -> list[ResourceTemplate]:
-        if isinstance(server, BuiltinArtifactsServer) or self._skip_blocked_stdio_listing(server, "resource template"):
+        if isinstance(server, BuiltinToolServer) or self._skip_blocked_stdio_listing(server, "resource template"):
             return []
         try:
             headers: Final = (
@@ -5784,6 +6050,7 @@ class MCPServerManager:
                 allow_input_required=allow_input_required,
             )
         except Exception as error:
+            _challenge_rejected_forwarded_read(server, error)
             await _note_scope_refusal(server, user_api_key_auth, error)
             raise
         return bind_target(result, server) if isinstance(result, InputRequiredResult) else result
@@ -5837,21 +6104,14 @@ class MCPServerManager:
                 get_prompt_request_params, allow_input_required=allow_input_required
             )
         except Exception as error:
+            _challenge_rejected_forwarded_read(server, error)
             await _note_scope_refusal(server, user_api_key_auth, error)
             raise
         return bind_target(result, server) if isinstance(result, InputRequiredResult) else result
 
     @staticmethod
     def _is_same_authority_metadata_url(url: str, server_url: str) -> bool:
-        """
-        Whether ``url`` shares scheme, host, and port with ``server_url``.
-
-        Same-authority metadata URLs are produced by our well-known discovery
-        construction and by resource servers that publish protected-resource
-        metadata on the resource origin. These must keep working for
-        administrator-configured internal MCP servers, so they are fetched
-        directly. Cross-origin URLs are fetched through ``async_safe_get``.
-        """
+        """Whether the metadata URL shares the server's scheme, host and port."""
         try:
             target: Final = urlparse(url)
             base: Final = urlparse(server_url)
@@ -5869,17 +6129,11 @@ class MCPServerManager:
             and base_port == target_port
         )
 
-    async def _fetch_oauth_discovery_url(self, url: str, server_url: str) -> httpx.Response:
+    async def _fetch_oauth_discovery_url(self, url: str) -> httpx.Response:
         client: Final = get_async_httpx_client(
             llm_provider=httpxSpecialProvider.MCP,
             params={"timeout": MCP_METADATA_TIMEOUT},
         )
-        if self._is_same_authority_metadata_url(url, server_url):
-            # Same-authority URLs may point at administrator-configured
-            # internal MCP servers. Do not run them through user URL
-            # validation, but also do not follow redirects because the
-            # redirect target would not inherit the same-authority guarantee.
-            return await client.get(url, follow_redirects=False)
         return await async_safe_get(client, url)
 
     async def _descovery_metadata(
@@ -5927,7 +6181,7 @@ class MCPServerManager:
                 llm_provider=httpxSpecialProvider.MCP,
                 params={"timeout": MCP_METADATA_TIMEOUT},
             )
-            response: Final = await client.get(server_url)
+            response: Final = await async_get_configured_url(client, server_url)
             response.raise_for_status()
             (
                 authorization_servers,
@@ -6071,7 +6325,7 @@ class MCPServerManager:
             return [], None
 
         try:
-            response: Final = await self._fetch_oauth_discovery_url(resource_metadata_url, server_url)
+            response: Final = await self._fetch_oauth_discovery_url(resource_metadata_url)
             response.raise_for_status()
             decoded: Final = _UNTYPED_VALUE.validate_python(response.json())
         except SSRFError as exc:
@@ -6150,8 +6404,7 @@ class MCPServerManager:
         issuer (RFC 8414 §3.3). Because the trust anchor is the pinned issuer rather than anything the
         MCP resource advertises, the endpoints are authoritative for that issuer and cannot be
         substituted by a compromised resource. Fails closed (returns None) on a §3.3 mismatch or a
-        fetch failure. The issuer is passed as its own ``server_url`` so the endpoint fetch is treated
-        as same-authority and is not subject to the resource-scoped SSRF shortcut.
+        fetch failure.
 
         Scopes are NOT taken from the issuer document. Per the MCP authorization spec Scope Selection
         Strategy and RFC 9728, the scopes a client requests are resource-driven (the WWW-Authenticate
@@ -6212,7 +6465,7 @@ class MCPServerManager:
         for index, url in enumerate(candidate_urls):
             try:
                 with anyio.fail_after(_discovery_time_share(deadline, len(candidate_urls) - index)):
-                    response = await self._fetch_oauth_discovery_url(url, server_url)
+                    response = await self._fetch_oauth_discovery_url(url)
                 response.raise_for_status()
                 data = decoded_json_object(_UNTYPED_VALUE.validate_python(response.json()))
             except SSRFError as exc:
@@ -6578,9 +6831,10 @@ class MCPServerManager:
         *,
         register_bare_names: bool = True,
         listing_updates: ExitStack | None = None,
+        register: bool = True,
     ) -> list[MCPTool]:
         """
-        Create prefixed tools and update tool mapping.
+        Create prefixed tools and update tool mapping, unless ``register`` is False.
 
         Args:
             tools: List of original tools from server
@@ -6590,10 +6844,13 @@ class MCPServerManager:
             List of tools with prefixed names
         """
         prefix: Final = get_server_prefix(server)
-        defer_bare_names: Final = register_bare_names and listing_updates is not None
+        defer_bare_names: Final = register and register_bare_names and listing_updates is not None
         if defer_bare_names and listing_updates is not None:
             listing_updates.callback(self._register_tool_spellings, tools, server, register_bare_names=True)
-        self._register_tool_spellings(tools, server, register_bare_names=register_bare_names and not defer_bare_names)
+        if register:
+            self._register_tool_spellings(
+                tools, server, register_bare_names=register_bare_names and not defer_bare_names
+            )
         prefixed_tools: Final = [
             to_gateway_tool(tool, add_server_prefix_to_name(tool.name, prefix) if add_prefix else tool.name)
             for tool in tools
@@ -7211,7 +7468,7 @@ class MCPServerManager:
             ),
             None,
         )
-        if isinstance(mcp_server, (BuiltinLensServer, BuiltinArtifactsServer)):
+        if isinstance(mcp_server, (BuiltinLensServer, BuiltinToolServer)):
             return None
         if (
             not has_active_mcp_request_context()
@@ -7336,6 +7593,8 @@ class MCPServerManager:
                 if spec is not None:
                     await self._cred_provider.invalidate_credentials(to_subject(user_api_key_auth, subject_token), spec)
                 self._drop_upstream_session(persistent_session)
+            from litellm.proxy.hooks.parallel_request_limiter_v3 import get_request_stash
+
             retry_client: Final = await self.create_mcp_client(
                 server=mcp_server,
                 mcp_auth_header=server_auth_header,
@@ -7345,6 +7604,7 @@ class MCPServerManager:
                 user_api_key_auth=user_api_key_auth,
                 raw_headers=raw_headers,
                 client_ip=client_ip,
+                slot_lender=get_request_stash(),
             )
             retry_persistent_session: Final = await self._upstream_session_for(retry_client, mcp_server, raw_headers)
             async with self._outbound_limit(mcp_server, retry_persistent_session):
@@ -7498,6 +7758,8 @@ class MCPServerManager:
 
         stdio_env: Final = self.build_stdio_env(mcp_server, raw_headers)
 
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import get_request_stash
+
         client: Final = await self.create_mcp_client(
             server=mcp_server,
             mcp_auth_header=server_auth_header,
@@ -7507,6 +7769,7 @@ class MCPServerManager:
             user_api_key_auth=user_api_key_auth,
             raw_headers=raw_headers,
             client_ip=client_ip,
+            slot_lender=get_request_stash(),
         )
         if mcp_server.transport not in (MCPTransport.http, MCPTransport.sse):
             scope_response: Final = get_scope_response()
@@ -7622,6 +7885,7 @@ class MCPServerManager:
                             status_code=401,
                             www_authenticate=www_authenticate,
                             server_name=server_label,
+                            client_reauth=True,
                         ) from e
 
             tool_call_coro = _call_tool_via_client(client, call_tool_params)
@@ -7668,6 +7932,13 @@ class MCPServerManager:
         Raises ValueError for an unknown tool and a 403 HTTPException for a blocked stdio server."""
         return tuple(self._resolve_mcp_server_for_tool_call(server_name, name).guardrails or ())
 
+    def server_for_tool_call(self, server_name: str, name: str) -> MCPServer | None:
+        """The server ``call_tool`` runs this tool on, or None when it would refuse the call."""
+        try:
+            return self._resolve_mcp_server_for_tool_call(server_name, name)
+        except (ValueError, HTTPException):
+            return None
+
     def _resolve_mcp_server_for_tool_call(
         self,
         server_name: str,
@@ -7686,7 +7957,7 @@ class MCPServerManager:
                 candidate.alias,
                 candidate.server_name,
                 candidate.name,
-                candidate.server_id if isinstance(candidate, BuiltinArtifactsServer) else None,
+                candidate.server_id if isinstance(candidate, BuiltinToolServer) else None,
             ):
                 if identifier and normalize_server_name(identifier) == (normalized_server_name):
                     return True
@@ -7866,7 +8137,7 @@ class MCPServerManager:
             raise e
 
     @staticmethod
-    def _builtin_artifacts_scope(
+    def _native_tool_scope(
         server_name: str,
         raw_headers: Mapping[str, str] | None,
     ) -> tuple[str, ...] | None:
@@ -7878,8 +8149,9 @@ class MCPServerManager:
                         return parsed
         return (server_name,) if server_name else None
 
-    async def _call_builtin_artifacts_tool(
+    async def _call_native_tool(
         self,
+        server: BuiltinToolServer,
         server_name: str,
         name: str,
         arguments: _ToolArguments | None,
@@ -7890,18 +8162,19 @@ class MCPServerManager:
     ) -> CallToolResult:
         from mcp.types import TextContent
 
-        result: Final = await dispatch_artifact_tool(
+        dispatch: Final = dispatch_memory_tool if isinstance(server, BuiltinMemoryServer) else dispatch_artifact_tool
+        result: Final = await dispatch(
             name,
             arguments,
             user_api_key_auth,
-            scoped_to=self._builtin_artifacts_scope(server_name, raw_headers),
+            scoped_to=self._native_tool_scope(server_name, raw_headers),
             raw_headers=raw_headers,
             client_ip=client_ip,
         )
         if result is not None:
             return result
         return CallToolResult(
-            content=[TextContent(type="text", text=f"Unknown artifact tool: {name}")],
+            content=[TextContent(type="text", text=f"Unknown {server.name} tool: {name}")],
             is_error=True,
         )
 
@@ -7954,8 +8227,9 @@ class MCPServerManager:
         mcp_server: Final = await resolve_usable_server(
             self._resolve_mcp_server_for_tool_call(server_name, name), user_api_key_auth, preflight_token=False
         )
-        if isinstance(mcp_server, BuiltinArtifactsServer):
-            return await self._call_builtin_artifacts_tool(
+        if isinstance(mcp_server, BuiltinToolServer):
+            return await self._call_native_tool(
+                mcp_server,
                 server_name,
                 name,
                 arguments,
@@ -8037,6 +8311,7 @@ class MCPServerManager:
                 and mcp_server.transport in (MCPTransport.http, MCPTransport.sse)
             )
             or checks_forwarded_token(mcp_server)
+            or scope_response.awaits_forwarded_token
         ):
             scope_response.allow()
 
@@ -8071,7 +8346,7 @@ class MCPServerManager:
                 forwarded_headers=openapi_forwarded_headers,
                 authorization=auth_header_value,
             )
-            if scope_response is not None:
+            if scope_response is not None and not scope_response.awaits_forwarded_token:
                 scope_response.allow()
 
             async def _call_openapi_via_handler():
@@ -8138,7 +8413,7 @@ class MCPServerManager:
         """
         for server in self.get_registry().values():
             if (
-                isinstance(server, (BuiltinLensServer, BuiltinArtifactsServer))
+                isinstance(server, (BuiltinLensServer, BuiltinToolServer))
                 or self.oauth_discovery_slot(server.server_id) is not None
             ):
                 continue
@@ -8504,7 +8779,7 @@ class MCPServerManager:
             )
 
         status: Literal["healthy", "reachable", "unhealthy", "unknown"] = (
-            "healthy" if isinstance(server, BuiltinArtifactsServer) else "unknown"
+            "healthy" if isinstance(server, BuiltinToolServer) else "unknown"
         )
         health_check_error = None
 
@@ -8514,7 +8789,7 @@ class MCPServerManager:
             and server.auth_type not in (MCPAuth.none, MCPAuth.aws_sigv4)
             and not server.authentication_token
         )
-        if isinstance(server, BuiltinArtifactsServer):
+        if isinstance(server, BuiltinToolServer):
             pass
         elif needs_caller or missing_credentials or self._references_per_user_env_var(server):
             status, health_check_error = await _mcp_server_reachability(server, timeout=MCP_HEALTH_CHECK_TIMEOUT)
@@ -8563,7 +8838,7 @@ class MCPServerManager:
             server_id=server.server_id,
             server_name=server.server_name,
             alias=server.alias,
-            description=(server.mcp_info.get("description") if server.mcp_info else None),
+            description=(server.mcp_info or {}).get("description") or server.description,
             url=server.url,
             transport=server.transport,
             auth_type=server.auth_type,
@@ -8583,9 +8858,9 @@ class MCPServerManager:
             args=getattr(server, "args", None) or [],
             env=getattr(server, "env", None) or {},
             issuer=server.issuer,
-            authorization_url=server.configured_authorization_url or server.authorization_url,
-            token_url=server.configured_token_url or server.token_url,
-            registration_url=server.configured_registration_url or server.registration_url,
+            authorization_url=server.configured_authorization_url,
+            token_url=server.configured_token_url,
+            registration_url=server.configured_registration_url,
             oauth2_flow=server.oauth2_flow,
             dcr_bridge=server.dcr_bridge,
             per_server_oauth_discovery=server.per_server_oauth_discovery,
@@ -8678,7 +8953,7 @@ class MCPServerManager:
             is_config=self.is_config_declared_server(server.server_id) and server.server_id not in self.registry,
             server_name=server.server_name,
             alias=server.alias,
-            description=(server.mcp_info.get("description") if server.mcp_info else None),
+            description=(server.mcp_info or {}).get("description") or server.description,
             url=server.url,
             spec_path=server.spec_path,
             transport=server.transport,
@@ -8703,9 +8978,9 @@ class MCPServerManager:
             args=getattr(server, "args", None) or [],
             env=getattr(server, "env", None) or {},
             issuer=server.issuer,
-            authorization_url=server.configured_authorization_url or server.authorization_url,
-            token_url=server.configured_token_url or server.token_url,
-            registration_url=server.configured_registration_url or server.registration_url,
+            authorization_url=server.configured_authorization_url,
+            token_url=server.configured_token_url,
+            registration_url=server.configured_registration_url,
             oauth2_flow=server.oauth2_flow,
             token_exchange_endpoint=server.token_exchange_endpoint,
             audience=server.audience,
