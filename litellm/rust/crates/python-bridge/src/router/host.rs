@@ -25,7 +25,7 @@ use litellm_router_core::{
     DeploymentBuildCall, Error, HealthState, LimitCounter, Outcomes, PreRoute, PreRouted, Provided,
     Randomness, RegistryHost, RouterCache, RouterEvent, RouterHost, RouterResponse, RoutingContext,
     SecretRef, SelectStage, Served, ThreadRandomness, UsageCounts, UsageWindow,
-    build::BuiltDeployment, health::CooldownValue, host::ModelInfoLookup,
+    build::BuiltDeployment, fallback::FallbackTarget, health::CooldownValue, host::ModelInfoLookup,
     model_info::MergedModelInfo, precall::PreCallFacts, shape::AttemptShape,
 };
 use pyo3::{PyResult, Python, types::PyAnyMethods};
@@ -261,6 +261,7 @@ pub(crate) enum HostCall {
         shape: AttemptShape,
         refused_ids: Vec<String>,
         provider_refused_window: bool,
+        attempted_targets: Vec<FallbackTarget>,
     },
     Sleep {
         seconds: f64,
@@ -891,6 +892,7 @@ impl RouterHost for PythonRouterHost {
             shape: AttemptShape::of(attempt),
             refused_ids: attempt.refused_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
+            attempted_targets: attempt.attempted_targets.clone(),
         };
         let (result, cached_tokens, blocked, deferred, tracks_usage) = match call_host(call).await {
             HostCallResponse::Attempt(result) => (result, 0, None, false, None),

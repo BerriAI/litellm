@@ -186,11 +186,15 @@ def _without_disabled_reasoning_effort(
     return {**without_reasoning, "reasoning": rest} if rest else without_reasoning
 
 
+def is_kimi_k3(model: str) -> bool:
+    return re.search(r"moonshotai\.kimi-k3", model) is not None
+
+
 def _without_top_p_kimi_k3_rejects(
     params: Mapping[str, object], model: str, drop_params: bool
 ) -> dict[str, object]:  # mutable-ok: becomes the map_openai_params return value
     top_p: Final = params.get("top_p")
-    if top_p is None or top_p == KIMI_K3_TOP_P or re.search(r"moonshotai\.kimi-k3", model) is None:
+    if top_p is None or top_p == KIMI_K3_TOP_P or not is_kimi_k3(model):
         return dict(params)
     if not (drop_params or litellm.drop_params):
         raise litellm.UnsupportedParamsError(

@@ -16,7 +16,7 @@ use crate::{
     cache::RouterCache,
     config::{Op, RetryPolicy},
     error::{AttemptError, Error, FailureKind},
-    fallback::Fallbacks,
+    fallback::{FallbackTarget, Fallbacks},
     mock::MockFailure,
     outcome::OutcomeCallbacks,
     precall::PreCallFacts,
@@ -326,6 +326,8 @@ pub struct Attempt {
     pub model_group_size: usize,
     pub refused_ids: Vec<String>,
     pub provider_refused_window: bool,
+    /// The targets the fallback chain tried on the way here, this attempt's own included.
+    pub attempted_targets: Vec<FallbackTarget>,
 }
 
 /// What a successful attempt returns: the host's own response, which the core hands back
@@ -623,7 +625,8 @@ pub enum RouterEvent {
     /// `async_function_with_fallbacks_common_utils`' order path, with no outcome message: what the
     /// chain's last hop raised when `last_hop`, else its own error (a context window error, a
     /// refusal with its own status raised while picking when no tier reached a deployment and the
-    /// last one had none to try, or a chain no hop of which ran). Weighted failover raising what it does not catch
+    /// last one had none to try, a deployment's own answer when the last tier had none to try and
+    /// none cooling down, or a chain no hop of which ran). Weighted failover raising what it does not catch
     /// (`_maybe_run_weighted_failover`) ends the level the same way.
     OrderChainFailed {
         level: u32,

@@ -1005,6 +1005,46 @@ def test_drop_params_keeps_top_p_kimi_k3_rejects_off_a_pinned_responses_deployme
     assert [(request.get("max_output_tokens"), "top_p" in request) for request in requests] == [(64, False)]
 
 
+@pytest.mark.parametrize("drop_params", [True, False])
+@pytest.mark.parametrize("prefix, model_info", [("bedrock/responses/", None), ("bedrock/", {"mode": "responses"})])
+@pytest.mark.parametrize(
+    "model, inference_config",
+    [
+        ("us.moonshotai.kimi-k3.1", {"maxTokens": 64}),
+        ("us-gov-west-1/moonshotai.kimi-k3", {"maxTokens": 64}),
+        ("us.amazon.nova-lite-v1:0", {"maxTokens": 64, "topP": 0.95}),
+    ],
+)
+def test_responses_call_that_ends_on_converse_sends_only_the_sampling_params_the_model_takes(
+    respx_mock: respx.MockRouter,
+    model: str,
+    inference_config: dict[str, float],
+    prefix: str,
+    model_info: dict[str, str] | None,
+    drop_params: bool,
+) -> None:
+    converse: Final = respx_mock.post(
+        url__regex=r"https://bedrock-runtime\.us-(east|gov-west)-1\.amazonaws\.com/.*/converse"
+    ).respond(
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "Hi"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        }
+    )
+    litellm.completion(
+        model=f"{prefix}{model}",
+        model_info=model_info,
+        aws_region_name="us-east-1",
+        api_key="synthetic-bedrock-token",
+        messages=[{"role": "user", "content": "Say hi."}],
+        max_tokens=64,
+        top_p=0.95,
+        drop_params=drop_params,
+    )
+    assert json.loads(converse.calls.last.request.content)["inferenceConfig"] == inference_config
+
+
 def test_top_p_reaches_a_bedrock_responses_model_other_than_kimi_k3() -> None:
     mapped: Final = BedrockOpenAIResponsesConfig().map_openai_params(
         response_api_optional_params={"top_p": 0.5}, model="us.deepseek.v3.2", drop_params=False

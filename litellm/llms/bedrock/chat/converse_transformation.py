@@ -8,7 +8,7 @@ import re
 import time
 import types
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from itertools import chain, takewhile
+from itertools import accumulate, chain, takewhile
 from typing import TYPE_CHECKING, Final, Literal, cast, overload
 
 import httpx
@@ -168,6 +168,7 @@ from litellm.utils import (
     token_counter,
 )
 
+from ..application_inference_profile import found_claude_profile_model, rejects_budget_thinking
 from ..common_utils import (
     DROP_DISABLED_REASONING_EFFORT_WARNING,
     BedrockError,
@@ -2221,8 +2222,8 @@ class AmazonConverseConfig(BaseConfig):
                 model=model, custom_llm_provider=self.custom_llm_provider
             ) and AnthropicModelInfo.response_format_tool_can_be_forced(model, "bedrock", request_params)
             schema_description: Final = description if isinstance(description, str) else None
-            instructs_unforced_tool: Final = not tool_is_forced and BedrockModelInfo.get_base_model(model).startswith(
-                "anthropic"
+            instructs_unforced_tool: Final = not tool_is_forced and (
+                BedrockModelInfo.get_base_model(model).startswith("anthropic") or rejects_budget_thinking(model)
             )
             _tool: Final = self._create_json_tool_call_for_response_format(
                 json_schema=json_schema,
@@ -2276,7 +2277,7 @@ class AmazonConverseConfig(BaseConfig):
         self, model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
     ) -> bool:
         return bedrock_native_output_retry_requested(
-            bedrock_capability_model(model, litellm_params.get("base_model")),
+            bedrock_capability_model(model, litellm_params.get("base_model") or found_claude_profile_model(model)),
             optional_params,
             self.custom_llm_provider or "bedrock_converse",
             deployment_model_info(litellm_params),
@@ -2943,10 +2944,9 @@ class AmazonConverseConfig(BaseConfig):
         thinking_betas: Final = AnthropicModelInfo().thinking_betas(
             additional_request_params.get("thinking"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
         )
+        fronts_claude: Final = base_model.startswith("anthropic") or rejects_budget_thinking(model)
         missing_thinking_betas: Final = (
-            tuple(beta for beta in thinking_betas if beta not in client_beta_list)
-            if base_model.startswith("anthropic")
-            else ()
+            tuple(beta for beta in thinking_betas if beta not in client_beta_list) if fronts_claude else ()
         )
         anthropic_beta_list: Final = [*client_beta_list, *eager_beta, *missing_thinking_betas]
 
@@ -3059,7 +3059,8 @@ class AmazonConverseConfig(BaseConfig):
 
         # Set anthropic_beta in additional_request_params if we have any beta features
         # ONLY apply to Anthropic/Claude models - other models (e.g., Qwen, Llama) don't support this field
-        if anthropic_beta_list and base_model.startswith("anthropic"):
+        sends_betas: Final = base_model.startswith("anthropic") or (fronts_claude and bool(thinking_betas))
+        if anthropic_beta_list and sends_betas:
             additional_request_params["anthropic_beta"] = anthropic_beta_list
 
         return bedrock_tools, anthropic_beta_list
@@ -3608,6 +3609,76 @@ class AmazonConverseConfig(BaseConfig):
         return thinking_blocks_list
 
     @staticmethod
+    def _text_length(content: ContentBlock) -> int:
+        if "text" not in content:
+            return 0
+        return len(parse_content_for_reasoning(content["text"])[1] or "")
+
+    @staticmethod
+    def _citation_text_length(content: ContentBlock) -> int:
+        if "citationsContent" not in content:
+            return 0
+        return sum(
+            len(text)
+            for part in content["citationsContent"].get("content") or ()
+            if isinstance(text := part.get("text"), str)
+        )
+
+    @staticmethod
+    def _text_written_before_reasoning(content_blocks: Sequence[ContentBlock]) -> tuple[int, ...]:
+        """
+        For each ``reasoningContent`` block, the length of the response text written before it.
+        """
+        written_before: Final = tuple(
+            accumulate(
+                (
+                    AmazonConverseConfig._text_length(content) + AmazonConverseConfig._citation_text_length(content)
+                    for content in content_blocks
+                ),
+                initial=0,
+            )
+        )
+        return tuple(
+            before + AmazonConverseConfig._text_length(content)
+            for content, before in zip(content_blocks, written_before)
+            if "reasoningContent" in content
+        )
+
+    @staticmethod
+    def _at_text_offset(
+        block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, text_offset: int
+    ) -> ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock:
+        if not text_offset:
+            return block
+        if block["type"] == "thinking":
+            return {**block, "text_offset": text_offset}
+        return {**block, "text_offset": text_offset}
+
+    @staticmethod
+    def _written_after_text(
+        thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+        content_blocks: Sequence[ContentBlock],
+    ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
+        """
+        A thinking block is signed over the text written before it, so a block
+        that follows text carries the length of that text as ``text_offset``.
+        """
+        signed_positions: Final = tuple(
+            index
+            for index, block in enumerate(
+                content["reasoningContent"] for content in content_blocks if "reasoningContent" in content
+            )
+            if "reasoningText" in block or "redactedContent" in block
+        )
+        offsets: Final = AmazonConverseConfig._text_written_before_reasoning(content_blocks)
+        if len(signed_positions) != len(thinking_blocks):
+            return tuple(thinking_blocks)
+        return tuple(
+            AmazonConverseConfig._at_text_offset(block, offsets[position])
+            for block, position in zip(thinking_blocks, signed_positions)
+        )
+
+    @staticmethod
     def _parse_cache_details(usage: ConverseTokenUsageBlock) -> "CacheCreationTokenDetails | None":
         """Split ``cacheDetails`` into 5m/1h buckets, or ``None`` unless the split fully
         accounts for ``cacheWriteInputTokens``, since a partial or unrecognized-ttl
@@ -4103,7 +4174,11 @@ class AmazonConverseConfig(BaseConfig):
 
         if reasoningContentBlocks is not None:
             chat_completion_message["reasoning_content"] = self._transform_reasoning_content(reasoningContentBlocks)
-            chat_completion_message["thinking_blocks"] = self._transform_thinking_blocks(reasoningContentBlocks)
+            chat_completion_message["thinking_blocks"] = list(
+                self._written_after_text(
+                    self._transform_thinking_blocks(reasoningContentBlocks), message["content"] if message else ()
+                )
+            )
         chat_completion_message["content"] = content_str
         sent_tools: Final = _with_extra_body_fields(optional_params, True).get("tools")
         tools_as_sent: Final = None if sent_tools is None else _TOOLS_AS_SENT.validate_python(sent_tools)

@@ -155,11 +155,15 @@ def _config_value(server: LiteLLM_MCPServerTable, name: str) -> object:
     return getattr(server, name)
 
 
-def _is_address(name: str, server: LiteLLM_MCPServerTable | MCPServer) -> bool:
-    """Whether a name is a URL, or the server's own address with or without its scheme."""
+def is_address(name: str, addresses: Iterable[str | None]) -> bool:
+    """Whether a name is a URL, or is one of ``addresses`` with or without its scheme."""
     text: Final = name.strip().rstrip("/")
-    stored: Final = tuple(address.rstrip("/") for address in (server.url, server.spec_path) if address)
+    stored: Final = tuple(address.rstrip("/") for address in addresses if address)
     return "://" in text or any(text in (address, address.partition("://")[2]) for address in stored if text)
+
+
+def _is_address(name: str, server: LiteLLM_MCPServerTable | MCPServer) -> bool:
+    return is_address(name, (server.url, server.spec_path))
 
 
 def name_for_role(name: str | None, server: LiteLLM_MCPServerTable | MCPServer) -> str | None:
