@@ -11,6 +11,7 @@ All /team management endpoints
 
 import asyncio
 import copy
+import functools
 import itertools
 import json
 import math
@@ -5134,56 +5135,66 @@ def _updated_user_named_by(
     return next((user for user in updated_users if user.user_email == trimmed_email), None)
 
 
-def _updated_user_stored_in_another_letter_case(
-    member: Member, updated_users_no_member_names: Sequence[LiteLLM_UserTable]
+async def _updated_user_matched_in_another_letter_case(
+    member: Member,
+    updated_users: Sequence[LiteLLM_UserTable],
+    user_id_for_email: Callable[[str], Awaitable[str | None]],
 ) -> LiteLLM_UserTable | None:
-    """The updated user a member named by email alone was matched to in another letter case.
+    """The updated user the add matched a member named by email alone to, when it is stored in another letter case.
 
-    The add prefers the user stored in the letter case sent. When that user was already on the team, a user stored
-    in another letter case can still be in the updated users because another member names it, so only updated users
-    that no member names are looked at.
+    The add matches the trimmed email to the user stored in the letter case sent, and only without one to a user
+    stored in another. The user stored in the letter case sent can be on the team already and so missing from the
+    updated users, so the add's own lookup decides which user the member names.
     """
     if member.user_id is not None or member.user_email is None:
         return None
-    trimmed_email: Final = member.user_email.strip().lower()
-    return next(
-        (
-            user
-            for user in updated_users_no_member_names
-            if user.user_email is not None and user.user_email.lower() == trimmed_email
-        ),
-        None,
+    email: Final = member.user_email.strip()
+    stored_in_another_letter_case: Final = tuple(
+        user for user in updated_users if user.user_email is not None and user.user_email.lower() == email.lower()
+    )
+    if not stored_in_another_letter_case:
+        return None
+    try:
+        matched_user_id: Final = await user_id_for_email(email)
+    except HTTPException:
+        return None
+    return next((user for user in stored_in_another_letter_case if user.user_id == matched_user_id), None)
+
+
+async def _updated_users_named_by(
+    members: Sequence[Member],
+    updated_users: Sequence[LiteLLM_UserTable],
+    match_trimmed_emails: bool,
+    user_id_for_email: Callable[[str], Awaitable[str | None]],
+) -> tuple[LiteLLM_UserTable | None, ...]:
+    """The updated user each member names, in the order of the members"""
+    named_users: Final = tuple(
+        _updated_user_named_by(member, updated_users, match_trimmed_emails) for member in members
+    )
+    if not match_trimmed_emails:
+        return named_users
+    return tuple(
+        [
+            named_user
+            if named_user is not None
+            else await _updated_user_matched_in_another_letter_case(member, updated_users, user_id_for_email)
+            for member, named_user in zip(members, named_users, strict=True)
+        ]
     )
 
 
 def _create_results_from_response(
     members: Sequence[Member],
     response: TeamAddMemberResponse,
-    match_trimmed_emails: bool,
+    named_users: Sequence[LiteLLM_UserTable | None],
 ) -> list[TeamMemberAddResult]:
     """
     Convert TeamAddMemberResponse into individual TeamMemberAddResult objects
     """
     results: Final[list[TeamMemberAddResult]] = []
-    named_users: Final = tuple(
-        _updated_user_named_by(member, response.updated_users, match_trimmed_emails) for member in members
-    )
-    named_user_ids: Final = frozenset(member.user_id for member in members if member.user_id is not None) | frozenset(
-        user.user_id for user in named_users if user is not None
-    )
-    updated_users_no_member_names: Final = (
-        tuple(user for user in response.updated_users if user.user_id not in named_user_ids)
-        if match_trimmed_emails
-        else ()
-    )
 
     for member, named_user in zip(members, named_users, strict=True):
-        row_user = (
-            named_user
-            if named_user is not None
-            else _updated_user_stored_in_another_letter_case(member, updated_users_no_member_names)
-        )
-        updated_user = row_user.model_dump() if row_user is not None else None
+        updated_user = named_user.model_dump() if named_user is not None else None
 
         # Find corresponding updated team membership
         updated_team_membership = None
@@ -5319,7 +5330,12 @@ async def bulk_team_member_add(
         results = _create_results_from_response(
             data.members,
             response,
-            match_trimmed_emails=response.organization_id is not None and strict_org_membership_enabled(),
+            await _updated_users_named_by(
+                data.members,
+                response.updated_users,
+                match_trimmed_emails=response.organization_id is not None and strict_org_membership_enabled(),
+                user_id_for_email=functools.partial(existing_user_id_for_email, prisma_client=prisma_client),
+            ),
         )
 
         return BulkTeamMemberAddResponse(

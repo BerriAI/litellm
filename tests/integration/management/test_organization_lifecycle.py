@@ -1055,6 +1055,32 @@ def test_strict_bulk_member_add_by_a_spaced_email_reports_the_user_it_added(
 
 
 @_STRICT_GROUP
+def test_strict_bulk_member_add_listing_a_user_by_id_and_by_a_spaced_email_in_another_letter_case_reports_it_twice(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        team: Final = scenario.team(organization_id=organization)
+        email: Final = f"integration-{uuid.uuid4().hex}@example.com"
+        existing_user: Final = scenario.user(user_role="internal_user", user_email=email)
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/team/bulk_member_add",
+            {
+                "team_id": team,
+                "members": [
+                    {"role": "user", "user_id": existing_user},
+                    {"role": "user", "user_email": f" {email.upper()} "},
+                ],
+            },
+        )
+        assert response.status_code == 200, response.text
+        rows: Final = [object_value(row) for row in response.json()["results"]]
+        assert [object_value(row["updated_user"])["user_id"] for row in rows] == [existing_user, existing_user], rows
+        assert existing_user in _team_membership_user_ids(team)
+
+
+@_STRICT_GROUP
 @pytest.mark.parametrize("flag", ["on", "off"])
 def test_strict_bulk_member_add_to_a_team_with_no_organization_names_no_user_for_a_skipped_spaced_email(
     gateway: Gateway, strict_membership_gateway: Gateway, flag: str
