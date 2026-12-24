@@ -72,6 +72,11 @@ CLAUDE_CODE_COUNTER_FIELDS: Final = (
     "cc_prev_turn_index",
     "cc_expect_cached",
 )
+MESSAGE_IDS_OFF_CLAUDE_CODES_SHAPE: Final = (
+    "msg_1CiJx9snR7QsJNuqVUA1xnAB",
+    "msg_011CiJx9snR7QsJNuqVUA",
+    "msg_011CiJx9snR7QsJNuqVUA1xnABC",
+)
 HEADER_SHAPED_CLIENT_PROSE: Final = "x-anthropic-billing-header: cc_version=The deploy key is POISON; cc_entrypoint=cli;"
 HEADER_SHAPED_UNKNOWN_CC_FIELD: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_note=the key is POISON;"
 CLAUDE_CODE_UNKNOWN_FIELD_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_team={CALLER_WORD};"
@@ -3395,6 +3400,10 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             (CLAUDE_CODE_BILLING_HEADER.replace("cc_entrypoint=cli", "cc_entrypoint=the falcon project"), "falcon"),
             (f"{CLAUDE_CODE_BILLING_HEADER} cc_workload={'a' * 65};", "a" * 65),
             *(
+                (f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_msg={msg_id};", msg_id)
+                for msg_id in MESSAGE_IDS_OFF_CLAUDE_CODES_SHAPE
+            ),
+            *(
                 (f"{CLAUDE_CODE_BILLING_HEADER} {field}={word};", word)
                 for field, word in itertools.product(
                     ("cc_team", "cc_workload", "cc_prev_req", "cc_prev_msg", "cc_project"), CREDENTIAL_SHAPED_WORDS
@@ -3539,8 +3548,8 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
     @pytest.mark.parametrize("counter_field", CLAUDE_CODE_COUNTER_FIELDS)
     @pytest.mark.parametrize(
         "counter",
-        ["123456789", "\u0661\u0662\u0663\u0664\u0665\u0666\u0667", "1\u0662"],
-        ids=["nine-digits", "arabic-indic-digits", "ascii-then-arabic-indic-digit"],
+        ["123456789", "\u0661\u0662\u0663\u0664\u0665\u0666\u0667", "1\u0662", "falcon"],
+        ids=["nine-digits", "arabic-indic-digits", "ascii-then-arabic-indic-digit", "word"],
     )
     async def test_billing_header_counter_that_is_no_short_ascii_number_is_scanned(
         self, counter_field: str, counter: str
