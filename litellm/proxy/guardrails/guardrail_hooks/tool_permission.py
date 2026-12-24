@@ -54,7 +54,12 @@ from litellm.proxy.guardrails.anthropic_sse import (
 )
 from litellm.responses.additional_tools import ADDITIONAL_TOOLS_INPUT_ITEM_TYPE
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
-from litellm.types.llms.anthropic import ANTHROPIC_HOSTED_TOOLS, ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
+from litellm.types.llms.anthropic import (
+    ANTHROPIC_ADVISOR_TOOL_TYPE,
+    ANTHROPIC_HOSTED_TOOLS,
+    ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX,
+    ANTHROPIC_TOOL_SEARCH_TOOL_NAMES,
+)
 from litellm.types.llms.vertex_ai import VertexToolName
 from litellm.types.proxy.guardrails.guardrail_hooks.tool_permission import (
     PermissionError,
@@ -90,8 +95,9 @@ _CODE_EXECUTION_SUB_TOOL_NAMES: Final = ("bash_code_execution", "text_editor_cod
 _PYTHON_ONLY_CODE_EXECUTION_TYPE: Final = "code_execution_20250522"
 _ALLOWED_CALLERS_KEY: Final = "allowed_callers"
 _DIRECT_CALLER: Final = "direct"
+_WEB_TOOL_STEMS: Final = frozenset({ANTHROPIC_HOSTED_TOOLS.WEB_SEARCH.value, ANTHROPIC_HOSTED_TOOLS.WEB_FETCH.value})
 _ANTHROPIC_RUN_TOOL_STEMS: Final = frozenset(
-    {ANTHROPIC_HOSTED_TOOLS.WEB_SEARCH.value, ANTHROPIC_HOSTED_TOOLS.WEB_FETCH.value}
+    {*_WEB_TOOL_STEMS, *ANTHROPIC_TOOL_SEARCH_TOOL_NAMES, _TYPE_VERSION_SUFFIX.sub("", ANTHROPIC_ADVISOR_TOOL_TYPE)}
 )
 _CODE_CALLED_WEB_TOOLS_SINCE: Final = "20260209"
 _WEB_TOOL_DEFAULT_CALLER: Final = "code_execution_20260120"
@@ -301,15 +307,23 @@ def _caller_tools(tool: object) -> Sequence[object]:
     return (tool,) if members is None else members
 
 
-def _runs_on_anthropic(fields: Mapping[str, object]) -> bool:
+def _type_stem(fields: Mapping[str, object]) -> str | None:
     tool_type: Final = _non_empty_string(fields.get("type"))
-    return tool_type is not None and _TYPE_VERSION_SUFFIX.sub("", tool_type) in _ANTHROPIC_RUN_TOOL_STEMS
+    return _TYPE_VERSION_SUFFIX.sub("", tool_type) if tool_type is not None else None
+
+
+def _runs_on_anthropic(fields: Mapping[str, object]) -> bool:
+    return _type_stem(fields) in _ANTHROPIC_RUN_TOOL_STEMS
 
 
 def _defaults_to_code_execution(fields: Mapping[str, object]) -> bool:
     tool_type: Final = _non_empty_string(fields.get("type"))
     version: Final = _TYPE_VERSION_SUFFIX.search(tool_type) if tool_type is not None else None
-    return version is not None and _runs_on_anthropic(fields) and version.group()[1:] >= _CODE_CALLED_WEB_TOOLS_SINCE
+    return (
+        version is not None
+        and _type_stem(fields) in _WEB_TOOL_STEMS
+        and version.group()[1:] >= _CODE_CALLED_WEB_TOOLS_SINCE
+    )
 
 
 def _implied_code_execution_tools(sent_tools: Sequence[object]) -> tuple[Mapping[str, object], ...]:

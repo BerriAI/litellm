@@ -2747,9 +2747,11 @@ class TestToolPermissionGuardrailAnthropicMessages:
         )
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("tool_type", ["web_search_20260209", "web_fetch_20260209"])
+    @pytest.mark.parametrize(
+        "tool_type", ["web_search_20260209", "web_fetch_20260209", "tool_search_tool_regex_20251119", "advisor_20260301"]
+    )
     @pytest.mark.parametrize("call_type", ["acompletion", "anthropic_messages"])
-    async def test_pre_call_rewrite_lets_claude_call_a_web_tool_only_code_execution_may_call_directly(
+    async def test_pre_call_rewrite_lets_claude_call_a_tool_anthropic_runs_directly_when_only_code_may_call_it(
         self, tool_type: str, call_type: CallTypesLiteral
     ) -> None:
         guardrail = self._pre_call([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], "rewrite")
