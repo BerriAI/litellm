@@ -74,7 +74,11 @@ def _as_proxy_exception(e: Exception, general_settings: Mapping[str, object] = E
     if isinstance(e, HTTPException):
         return ProxyException(
             message=getattr(e, "detail", f"Authentication Error({e})"),
-            type=ProxyErrorTypes.auth_error,
+            type=(
+                "invalid_request_error"
+                if getattr(e, "status_code", None) == status.HTTP_400_BAD_REQUEST
+                else ProxyErrorTypes.auth_error
+            ),
             param=openai_error_param(e),
             code=getattr(e, "status_code", status.HTTP_401_UNAUTHORIZED),
         )

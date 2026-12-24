@@ -1451,7 +1451,7 @@ def enforce_team_s3_bucket_allowlist(
             team_id=team_id,
         )
     except ValueError as rejection:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=f"Authentication Error, {rejection}")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(rejection))
 
 
 def request_fields_for_body_check(request: Request, request_data: Mapping[str, object]) -> Mapping[str, object]:
@@ -1496,15 +1496,21 @@ async def pre_db_read_auth_checks(
         defer_team_checks and llm_router is not None and bool(llm_router.registry().index("team_model"))
     )
     request.state.deferred_model_body_check = defer_model_checks  # rebind-ok: hand state to auth
-    is_request_body_safe(
-        request_body=request_fields_for_body_check(request, request_data),
-        general_settings=general_settings,
-        llm_router=llm_router,
-        model=request_data.get("model") or _model_from_route_path(route) or "",
-        route=route,
-        defer_model_checks=defer_model_checks,
-        defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
-    )
+    try:
+        is_request_body_safe(
+            request_body=request_fields_for_body_check(request, request_data),
+            general_settings=general_settings,
+            llm_router=llm_router,
+            model=request_data.get("model") or _model_from_route_path(route) or "",
+            route=route,
+            defer_model_checks=defer_model_checks,
+            defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
+        )
+    except ValueError as rejection:
+        # A rejected body param is a bad request, not an auth failure: the
+        # key may be perfectly valid. Surface 400 so clients can tell the
+        # difference (see #60990).
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(rejection))
 
     # Check 3. Check if IP address is allowed
     is_valid_ip, passed_in_ip = _check_valid_ip(
