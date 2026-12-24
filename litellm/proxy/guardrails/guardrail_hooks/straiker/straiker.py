@@ -63,6 +63,7 @@ from litellm.types.utils import (
 )
 
 if TYPE_CHECKING:
+    from litellm.caching.redis_cache import RedisCache
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 GUARDRAIL_NAME: Final = "straiker"
@@ -111,6 +112,7 @@ V3_BLOCK_DECISIONS: Final = frozenset({"block", "deny"})
 V3_UNDECIDED: Final = frozenset({"ask"})
 V3_BLOCKED_TURN_MEMORY: Final = 10_000
 V3_BLOCKED_TURN_TTL_SECONDS: Final = 24 * 60 * 60
+V3_BLOCKED_TURN_LOCAL_TTL_SECONDS: Final = 60
 # An allowlist: the hook's request dict merges the client body with proxy state (`deployment`
 # carries the resolved credential), so only fields named here are relayed.
 _V3_PROVIDER_BODY_KEYS: Final = frozenset(
@@ -220,6 +222,13 @@ v3_blocked_turns: Final = DualCache(
     default_in_memory_ttl=V3_BLOCKED_TURN_TTL_SECONDS,
     default_redis_ttl=V3_BLOCKED_TURN_TTL_SECONDS,
 )
+
+
+def attach_redis_to_v3_blocked_turns(redis_cache: RedisCache, blocked_turns: DualCache = v3_blocked_turns) -> None:
+    """With Redis attached, Redis holds each block for its full lifetime and a worker keeps its own
+    copy only briefly, so deleting a block from Redis lifts it on every worker within that time."""
+    blocked_turns.attach_redis_cache(redis_cache)
+    blocked_turns.update_cache_ttl(default_in_memory_ttl=V3_BLOCKED_TURN_LOCAL_TTL_SECONDS, default_redis_ttl=None)
 
 
 def _v3_blocked_turn_key(owner: str, scope: str, prefix: str) -> str:
