@@ -369,3 +369,63 @@ describe("callWithSession", () => {
     expect(await callWithSession(sessions("sso", undefined), ROOT, async () => "expired", () => true)).toEqual({ kind: "signed_out", renewalFailed: true });
   });
 });
+
+describe("a refresh that finishes after the sign-in changed", () => {
+  const heldRefresh = (): { readonly tokens: TokenClient; readonly release: () => void; readonly revoked: SsoSession[] } => {
+    const gate = { open: (): void => undefined };
+    const opened = new Promise<void>((resolve) => {
+      gate.open = resolve;
+    });
+    const revoked: SsoSession[] = [];
+    return {
+      revoked,
+      release: () => gate.open(),
+      tokens: {
+        refresh: async (session) => {
+          await opened;
+          return rotated(session);
+        },
+        revoke: async (session) => {
+          revoked.push(session);
+        },
+      },
+    };
+  };
+
+  const managerWith = (tokens: TokenClient, secrets: MemorySecrets): SessionManager =>
+    new SessionManager({
+      secrets,
+      tokens,
+      now: () => NOW,
+      sleep: async () => undefined,
+      log: { info: () => undefined, warn: () => undefined, error: () => undefined },
+      onDidChange: () => undefined,
+    });
+
+  it("does not bring back a session the developer signed out of, and revokes the tokens it got", async () => {
+    const secrets = new MemorySecrets();
+    const held = heldRefresh();
+    const manager = managerWith(held.tokens, secrets);
+    await manager.save(ROOT, expiringSoon);
+    const pending = manager.credential(ROOT);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await manager.signOut(ROOT);
+    held.release();
+    expect(await pending).toEqual({ kind: "signed_out" });
+    expect(secrets.values.has(sessionKey(ROOT))).toBe(false);
+    expect(held.revoked.map((session) => session.refreshToken)).toContain("refresh-2");
+  });
+
+  it("keeps a new sign-in made while the old session was refreshing", async () => {
+    const secrets = new MemorySecrets();
+    const held = heldRefresh();
+    const manager = managerWith(held.tokens, secrets);
+    await manager.save(ROOT, expiringSoon);
+    const pending = manager.credential(ROOT);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await manager.save(ROOT, { kind: "key", apiKey: "sk-new" });
+    held.release();
+    expect(await pending).toEqual({ kind: "ok", apiKey: "sk-new", mode: "key" });
+    expect(stored(secrets)).toEqual({ kind: "key", apiKey: "sk-new" });
+  });
+});

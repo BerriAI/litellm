@@ -185,14 +185,23 @@ export class SessionManager implements SessionAccess {
     const result = await this.deps.tokens.refresh(session);
     switch (result.kind) {
       case "ok":
-        await this.deps.secrets.store(sessionKey(root), JSON.stringify(result.session));
-        return { kind: "settled", lookup: usable(result.session) };
+        return { kind: "settled", lookup: await this.storeRenewal(root, session, result.session) };
       case "invalid_grant":
         return { kind: "settled", lookup: await this.afterInvalidGrant(root, session) };
       case "failed":
         this.deps.log.warn(`Could not renew the LiteLLM sign-in for ${root}, keeping it: ${result.reason}`);
         return { kind: "failed", reason: result.reason };
     }
+  }
+
+  private async storeRenewal(root: string, renewed: SsoSession, refreshed: SsoSession): Promise<CredentialLookup> {
+    const current = await this.session(root);
+    if (current?.kind === "sso" && current.refreshToken === renewed.refreshToken) {
+      await this.deps.secrets.store(sessionKey(root), JSON.stringify(refreshed));
+      return usable(refreshed);
+    }
+    void this.deps.tokens.revoke(refreshed);
+    return current === undefined ? SIGNED_OUT : usable(current);
   }
 
   private async afterInvalidGrant(root: string, spent: SsoSession): Promise<CredentialLookup> {

@@ -201,7 +201,7 @@ const harness = (overrides: Partial<ProviderDeps> & { readonly connection?: () =
   const provider = new LiteLLMChatProvider({
     gateway: fakeGateway(),
     sessions: new FakeSessions(undefined),
-    connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
+    connection: () => ({ requiredSignIn: undefined, blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
     notifier: { error: (notice) => errors.push(notice), warning: (notice) => warnings.push(notice) },
     account: () => ({ teamName: "Payments Platform", budgetResets: { user: "2027-01-01T00:00:00Z", team: "2027-02-01T00:00:00Z" } }),
     onRequestFinished: (summary) => finished.push(summary),
@@ -313,7 +313,7 @@ describe("provideLanguageModelChatInformation for a manually configured provider
     const client = fakeGateway();
     const locked = harness({
       gateway: client,
-      connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: SESSION_ROOT, organization: "Platform Engineering" }),
+      connection: () => ({ requiredSignIn: undefined, blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: SESSION_ROOT, organization: "Platform Engineering" }),
     });
     const refusal = `Platform Engineering manages the LiteLLM connection and only allows the gateway at ${SESSION_ROOT}`;
     await expect(
@@ -338,7 +338,7 @@ describe("provideLanguageModelChatInformation for the default group", () => {
     const { provider } = harness({
       gateway: client,
       sessions: new FakeSessions("sso-token"),
-      connection: () => ({ blocked: undefined, gatewayRoot: undefined, lockedGateway: undefined, organization: undefined }),
+      connection: () => ({ requiredSignIn: undefined, blocked: undefined, gatewayRoot: undefined, lockedGateway: undefined, organization: undefined }),
     });
     expect(await provider.provideLanguageModelChatInformation(prepare(undefined), token())).toEqual([]);
     expect(client.listCalls).toEqual([]);
@@ -557,7 +557,7 @@ describe("provideLanguageModelChatResponse", () => {
     const client = fakeGateway();
     const { provider } = harness({
       gateway: client,
-      connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: SESSION_ROOT, organization: undefined }),
+      connection: () => ({ requiredSignIn: undefined, blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: SESSION_ROOT, organization: undefined }),
     });
     await expect(collect(provider, model({ route: { kind: "manual", gateway: { baseUrl: SESSION_ROOT, apiKey: "sk-any" } } })).run).rejects.toThrow(
       `Your organization manages the LiteLLM connection and only allows the gateway at ${SESSION_ROOT}`,
@@ -956,7 +956,7 @@ describe("a mid-chat rejection with the real session store", () => {
     const provider = new LiteLLMChatProvider({
       gateway: client,
       sessions,
-      connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
+      connection: () => ({ requiredSignIn: undefined, blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
       notifier: { error: (notice) => errors.push(notice), warning: () => undefined },
       account: () => ({ teamName: undefined, budgetResets: {} }),
       onRequestFinished: () => undefined,
@@ -990,7 +990,7 @@ describe("a session model after the gateway setting or policy changed", () => {
     const { provider } = harness({
       gateway: client,
       sessions,
-      connection: () => ({ blocked: undefined, gatewayRoot: "https://new.example.com", lockedGateway: undefined, organization: undefined }),
+      connection: () => ({ requiredSignIn: undefined, blocked: undefined, gatewayRoot: "https://new.example.com", lockedGateway: undefined, organization: undefined }),
     });
     await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(
       `This model comes from ${SESSION_ROOT}, but LiteLLM is now set to https://new.example.com. Pick a model again`,
@@ -1004,7 +1004,7 @@ describe("a session model after the gateway setting or policy changed", () => {
     const { provider } = harness({
       gateway: client,
       sessions: new FakeSessions("sso"),
-      connection: () => ({ blocked: undefined, gatewayRoot: "https://locked.example.com", lockedGateway: "https://locked.example.com", organization: "Platform Engineering" }),
+      connection: () => ({ requiredSignIn: undefined, blocked: undefined, gatewayRoot: "https://locked.example.com", lockedGateway: "https://locked.example.com", organization: "Platform Engineering" }),
     });
     await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(
       "Platform Engineering only allows the LiteLLM gateway at https://locked.example.com",
@@ -1017,7 +1017,7 @@ describe("a session model after the gateway setting or policy changed", () => {
     const { provider } = harness({
       gateway: client,
       sessions: new FakeSessions("sso"),
-      connection: () => ({ blocked: undefined, gatewayRoot: `${SESSION_ROOT}/v1/`, lockedGateway: `${SESSION_ROOT}/`, organization: undefined }),
+      connection: () => ({ requiredSignIn: undefined, blocked: undefined, gatewayRoot: `${SESSION_ROOT}/v1/`, lockedGateway: `${SESSION_ROOT}/`, organization: undefined }),
     });
     await collect(provider, model({ route: sessionRoute })).run;
     expect(client.streamRequests).toHaveLength(1);
@@ -1099,7 +1099,13 @@ describe("a token endpoint outage", () => {
 
 describe("a managed policy that cannot be read", () => {
   const blocked = "Your organization's LiteLLM policy at /etc/litellm/vscode-policy.json could not be read (EACCES: permission denied). Ask your admin to fix it";
-  const blockedConnection = (): ConnectionSettings => ({ blocked, gatewayRoot: "https://mine.example.com", lockedGateway: undefined, organization: undefined });
+  const blockedConnection = (): ConnectionSettings => ({
+    requiredSignIn: undefined,
+    blocked,
+    gatewayRoot: "https://mine.example.com",
+    lockedGateway: undefined,
+    organization: undefined,
+  });
 
   it("lists nothing from any group and sends no request, saying why", async () => {
     const client = fakeGateway();
@@ -1163,7 +1169,7 @@ describe("waiting for the first policy read", () => {
       gateway: client,
       sessions: new FakeSessions("sso"),
       ready: () => firstRead,
-      connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: policy.lockedGateway, organization: undefined }),
+      connection: () => ({ requiredSignIn: undefined, blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: policy.lockedGateway, organization: undefined }),
     });
     const listing = provider.provideLanguageModelChatInformation(prepare({ baseUrl: "https://mine.example.com", apiKey: "sk" }), token());
     const request = collect(provider, model({ route: { kind: "manual", gateway: { baseUrl: "https://mine.example.com", apiKey: "sk" } } })).run;
@@ -1240,7 +1246,7 @@ describe("a policy that breaks after this window listed models", () => {
     const { provider } = harness({
       gateway: client,
       sessions: new FakeSessions("sso"),
-      connection: () => ({ blocked: policy.blocked, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
+      connection: () => ({ requiredSignIn: undefined, blocked: policy.blocked, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
     });
     const [listed] = await provider.provideLanguageModelChatInformation(prepare(undefined), token());
     policy.blocked = blocked;
@@ -1255,7 +1261,7 @@ describe("a policy that breaks after this window listed models", () => {
   it("throws the reason from listing when this window never listed any session models", async () => {
     const { provider } = harness({
       sessions: new FakeSessions("sso"),
-      connection: () => ({ blocked, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
+      connection: () => ({ requiredSignIn: undefined, blocked, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
     });
     await expect(provider.provideLanguageModelChatInformation(prepare(undefined), token())).rejects.toThrow(blocked);
   });
@@ -1351,5 +1357,46 @@ describe("a blocked team", () => {
     expect(errors.map((notice) => notice.message)).toEqual([
       "You were signed out of LiteLLM: Authentication Error, Team=team-payments is blocked. Update via /team/unblock if you're an admin. Your chat is kept",
     ]);
+  });
+});
+
+describe("a stored session of a sign-in mode the policy does not allow", () => {
+  const requireSso = (): ConnectionSettings => ({
+    requiredSignIn: "sso",
+    blocked: undefined,
+    gatewayRoot: SESSION_ROOT,
+    lockedGateway: SESSION_ROOT,
+    organization: "Platform Engineering",
+  });
+  const refusal = "Platform Engineering requires SSO sign-in for LiteLLM, so the saved virtual key is not used. Sign in with SSO";
+
+  it("lists nothing and sends nothing with a virtual key saved before the policy required SSO", async () => {
+    const client = fakeGateway();
+    const { provider, errors } = harness({ gateway: client, sessions: new FakeSessions("sk-old", undefined, "key"), connection: requireSso });
+    expect(await provider.provideLanguageModelChatInformation(prepare(undefined), token())).toEqual([]);
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(refusal);
+    expect(client.listCalls).toEqual([]);
+    expect(client.streamRequests).toEqual([]);
+    expect(errors).toEqual([{ message: refusal, action: { label: "Sign in", command: Commands.signIn } }]);
+  });
+
+  it("refuses a saved SSO sign-in when the policy requires a virtual key", async () => {
+    const client = fakeGateway();
+    const { provider } = harness({
+      gateway: client,
+      sessions: new FakeSessions("sso-token"),
+      connection: () => ({ ...requireSso(), requiredSignIn: "key", lockedGateway: undefined }),
+    });
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(
+      "Platform Engineering requires a LiteLLM virtual key, so the saved SSO sign-in is not used. Sign in with a virtual key",
+    );
+    expect(client.streamRequests).toEqual([]);
+  });
+
+  it("still sends with a session of the required mode", async () => {
+    const client = fakeGateway();
+    const { provider } = harness({ gateway: client, sessions: new FakeSessions("sso-token"), connection: requireSso });
+    await collect(provider, model({ route: sessionRoute })).run;
+    expect(client.streamRequests).toHaveLength(1);
   });
 });

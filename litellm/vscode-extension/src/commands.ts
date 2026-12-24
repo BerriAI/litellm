@@ -99,7 +99,7 @@ const offerCopilotSeat = async (deps: CommandDeps): Promise<void> => {
 };
 
 const signInWithoutSso = async (deps: CommandDeps, root: string): Promise<boolean> => {
-  const next = noSsoNext(deps.settings.current().signInFromPolicy);
+  const next = noSsoNext(deps.settings.current().requiredSignIn === "sso");
   deps.log.info(`${root} has no SSO sign-in (its /.well-known/litellm-cli-auth answered 404)`);
   switch (next.kind) {
     case "ask_for_key":

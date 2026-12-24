@@ -38,7 +38,7 @@ export interface EffectiveSettings {
   readonly gatewayRoot: string | undefined;
   readonly gatewaySource: GatewaySource | undefined;
   readonly signIn: SignInMode;
-  readonly signInFromPolicy: boolean;
+  readonly requiredSignIn: SignInMode | undefined;
   readonly connectCopilotSeat: boolean;
   readonly lockedGateway: string | undefined;
   readonly organization: string | undefined;
@@ -297,7 +297,7 @@ export const effectiveSettings = (load: PolicyLoad, user: UserSettings, location
     gatewayRoot: gateway,
     gatewaySource: policyGateway !== undefined ? "policy" : ownGateway !== undefined ? "user" : undefined,
     signIn: policy?.signIn ?? (locked || !isSignInMode(user.signIn) ? "sso" : user.signIn),
-    signInFromPolicy: policy?.signIn !== undefined,
+    requiredSignIn: policy?.signIn ?? (locked ? "sso" : undefined),
     connectCopilotSeat: policy?.connectCopilotSeat ?? (typeof user.connectCopilotSeat === "boolean" ? user.connectCopilotSeat : true),
     lockedGateway: locked ? policyGateway : undefined,
     organization: policy?.organization,
@@ -312,6 +312,18 @@ export const manualGroupRefusal = (settings: Pick<EffectiveSettings, "lockedGate
   settings.lockedGateway === undefined
     ? undefined
     : `${organizationName(settings)} manages the LiteLLM connection and only allows the gateway at ${settings.lockedGateway}, so provider groups added by hand are turned off. Remove this provider group and sign in with LiteLLM: Sign In instead`;
+
+export const signInModeRefusal = (
+  settings: Pick<EffectiveSettings, "requiredSignIn" | "organization">,
+  storedMode: SignInMode,
+): string | undefined => {
+  if (settings.requiredSignIn === undefined || settings.requiredSignIn === storedMode) {
+    return undefined;
+  }
+  return settings.requiredSignIn === "sso"
+    ? `${organizationName(settings)} requires SSO sign-in for LiteLLM, so the saved virtual key is not used. Sign in with SSO`
+    : `${organizationName(settings)} requires a LiteLLM virtual key, so the saved SSO sign-in is not used. Sign in with a virtual key`;
+};
 
 export const lockRefusal = (
   settings: Pick<EffectiveSettings, "lockedGateway" | "organization">,

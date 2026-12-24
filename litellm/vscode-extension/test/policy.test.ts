@@ -183,7 +183,7 @@ describe("effectiveSettings", () => {
       gatewayRoot: "https://litellm.corp.example.com",
       gatewaySource: "policy",
       signIn: "sso",
-      signInFromPolicy: true,
+      requiredSignIn: "sso",
       connectCopilotSeat: false,
       lockedGateway: "https://litellm.corp.example.com",
       organization: "Platform Engineering",
@@ -224,7 +224,7 @@ describe("effectiveSettings", () => {
       gatewayRoot: undefined,
       gatewaySource: undefined,
       signIn: "sso",
-      signInFromPolicy: false,
+      requiredSignIn: undefined,
       connectCopilotSeat: true,
       lockedGateway: undefined,
       organization: undefined,
@@ -239,8 +239,11 @@ describe("effectiveSettings", () => {
   });
 
   it("says when the policy pins SSO, so a gateway without SSO is not quietly switched to a key", () => {
-    expect(effectiveSettings(parsePolicy('{"litellm.signIn": "sso"}'), user, "/p").signInFromPolicy).toBe(true);
-    expect(effectiveSettings({ kind: "absent" }, user, "/p").signInFromPolicy).toBe(false);
+    expect(effectiveSettings(parsePolicy('{"litellm.signIn": "sso"}'), user, "/p").requiredSignIn).toBe("sso");
+    expect(effectiveSettings(parsePolicy('{"litellm.signIn": "key"}'), user, "/p").requiredSignIn).toBe("key");
+    expect(effectiveSettings({ kind: "absent" }, user, "/p").requiredSignIn).toBeUndefined();
+    const lockedWithoutSignIn = parsePolicy(JSON.stringify({ "litellm.gatewayUrl": "https://litellm.corp.example.com", "litellm.lockConnection": true }));
+    expect(effectiveSettings(lockedWithoutSignIn, user, "/p").requiredSignIn).toBe("sso");
   });
 });
 

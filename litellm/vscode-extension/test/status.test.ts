@@ -228,3 +228,61 @@ describe("the budget that stopped the last request", () => {
     expect(controller.lastBlockedBy).toBeUndefined();
   });
 });
+
+describe("an older status refresh that finishes late", () => {
+  it("does not redraw the previous account as signed in after a sign-out", async () => {
+    const gate = { open: (): void => undefined };
+    const opened = new Promise<void>((resolve) => {
+      gate.open = resolve;
+    });
+    const sessions = new SwitchableSessions({ kind: "key", apiKey: "sk-first" });
+    const signIns: number[] = [];
+    const controller = new StatusController({
+      fetch: async (input) => {
+        await opened;
+        const path = new URL(String(input)).pathname;
+        return path === "/key/info"
+          ? new Response(JSON.stringify({ info: { user_id: "u-1", spend: 1, max_budget: 10 } }))
+          : new Response('{"detail":"Not Found"}', { status: 404 });
+      },
+      settings: { current: () => effectiveSettings({ kind: "absent" }, { gatewayUrl: ROOT, signIn: "key", connectCopilotSeat: true }, "/p") },
+      sessions,
+      log: { info: () => undefined, warn: () => undefined, error: () => undefined },
+      onSignedIn: () => signIns.push(1),
+      now: () => 0,
+      schedule: () => ({ cancel: () => undefined }),
+    });
+    controllers.push(controller);
+    const item = createdStatusBarItems.at(-1);
+    const older = controller.refresh();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    sessions.current = undefined;
+    await controller.refresh();
+    expect(item?.text).toBe("LiteLLM: Sign in");
+    gate.open();
+    await older;
+    expect(item?.text).toBe("LiteLLM: Sign in");
+    expect(controller.snapshot).toBeUndefined();
+  });
+
+  it("treats a stored session of a mode the policy does not allow as signed out", async () => {
+    const sessions = new SwitchableSessions({ kind: "key", apiKey: "sk-old" });
+    const lockedSettings = effectiveSettings(
+      { kind: "loaded", policy: { gatewayUrl: ROOT, signIn: undefined, lockConnection: true, connectCopilotSeat: undefined, hideModelsOutsideGateway: undefined, organization: undefined }, warnings: [] },
+      { gatewayUrl: undefined, signIn: "key", connectCopilotSeat: true },
+      "/p",
+    );
+    const controller = new StatusController({
+      fetch: async () => new Response("{}", { status: 404 }),
+      settings: { current: () => lockedSettings },
+      sessions,
+      log: { info: () => undefined, warn: () => undefined, error: () => undefined },
+      onSignedIn: () => undefined,
+      now: () => 0,
+      schedule: () => ({ cancel: () => undefined }),
+    });
+    controllers.push(controller);
+    await controller.refresh();
+    expect(createdStatusBarItems.at(-1)?.text).toBe("LiteLLM: Sign in");
+  });
+});

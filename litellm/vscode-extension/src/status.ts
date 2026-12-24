@@ -75,6 +75,7 @@ export class StatusController implements vscode.Disposable {
   private pendingBudget: Cancel | undefined;
   private renderedRoot: string | undefined;
   private blockedBy: NamedBudget | undefined;
+  private generation = 0;
 
   constructor(private readonly deps: StatusDeps) {
     this.item.name = "LiteLLM";
@@ -114,6 +115,9 @@ export class StatusController implements vscode.Disposable {
   }
 
   async refresh(options: RefreshOptions = ON_CHANGE): Promise<void> {
+    this.generation += 1;
+    const generation = this.generation;
+    const current = (): boolean => generation === this.generation;
     const settings = this.deps.settings.current();
     if (settings.blocked !== undefined) {
       await this.updateSignedIn(false);
@@ -122,10 +126,17 @@ export class StatusController implements vscode.Disposable {
       return;
     }
     const root = settings.gatewayRoot;
-    const session = root === undefined ? undefined : await this.deps.sessions.session(root);
+    const stored = root === undefined ? undefined : await this.deps.sessions.session(root);
+    if (!current()) {
+      return;
+    }
+    const session = stored !== undefined && (settings.requiredSignIn === undefined || stored.kind === settings.requiredSignIn) ? stored : undefined;
     const identity = root === undefined ? undefined : sessionIdentity(root, session);
     this.trackSession(identity);
     await this.updateSignedIn(session !== undefined);
+    if (!current()) {
+      return;
+    }
     if (root === undefined || session === undefined || identity === undefined) {
       this.account = undefined;
       this.budgetRead = undefined;
@@ -138,13 +149,18 @@ export class StatusController implements vscode.Disposable {
       this.budgetFor(identity, root, session, options.budget).result,
       this.seatFor(identity, root, options.seat).result,
     ]);
+    if (!current()) {
+      return;
+    }
     if (account.kind === "ok") {
       this.account = account.value;
     } else {
       this.deps.log.warn(`Could not read your LiteLLM budget from ${root}: ${JSON.stringify(account.failure)}`);
     }
     await setContext(ContextKeys.copilotSeatReady, connections.kind === "ok" ? seatReady(connections.value) : connections.status === 404);
-    this.renderSignedIn(settings, root);
+    if (current()) {
+      this.renderSignedIn(settings, root);
+    }
   }
 
   dispose(): void {
