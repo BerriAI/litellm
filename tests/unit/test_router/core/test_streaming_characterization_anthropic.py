@@ -957,7 +957,7 @@ async def test_a_context_window_error_raised_before_content_raises_when_its_chai
     host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
     host.answer("openai/b", fallback_ok())
     core: Final = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["a"]}], num_retries=0)
-    seen: list[object] = []
+    seen: Final[list[object]] = []
     stream: Final = await open_stream(core)
     with pytest.raises(litellm.ContextWindowExceededError):
         await drain_into(stream, seen)
