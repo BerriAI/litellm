@@ -598,15 +598,23 @@ async def _insert_audit_log_batch(prisma_client: object, encoded: Sequence[LiteL
     await AuditLogRepository(prisma_client).insert_many(tuple(_audit_log_row(row) for row in encoded))
 
 
+async def _audit_write_slot(write: _AuditWrite) -> bool:
+    """Takes a backlog slot without yielding when one is free, so the write is tracked before a shutdown drain can run."""
+    slots: Final = _audit_task_registry.write_slots()
+    if not slots.locked():
+        return await slots.acquire()
+    try:
+        return await asyncio.wait_for(slots.acquire(), timeout=_AUDIT_WRITE_CALLER_WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        _report_failed_audit_write(write, AuditBacklogFull(f"{_MAX_PENDING_AUDIT_WRITES} audit writes are waiting"))
+        return False
+
+
 async def _start_audit_write(write: _AuditWrite, name: str) -> None:
     """Starts the write and waits for it briefly. A write that finds the backlog full waits that long for room first."""
     loop: Final = asyncio.get_running_loop()
     deadline: Final = loop.time() + _AUDIT_WRITE_CALLER_WAIT_SECONDS
-    slots: Final = _audit_task_registry.write_slots()
-    try:
-        await asyncio.wait_for(slots.acquire(), timeout=_AUDIT_WRITE_CALLER_WAIT_SECONDS)
-    except asyncio.TimeoutError:
-        _report_failed_audit_write(write, AuditBacklogFull(f"{_MAX_PENDING_AUDIT_WRITES} audit writes are waiting"))
+    if not await _audit_write_slot(write):
         return
     task: Final = track_audit_task(asyncio.create_task(_insert_audit_logs(write), name=name))
     await asyncio.wait((task,), timeout=max(deadline - loop.time(), 0.0))

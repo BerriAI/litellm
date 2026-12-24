@@ -1190,7 +1190,8 @@ async def test_a_burst_of_audit_writes_larger_than_the_waiting_limit_is_all_stor
     audit_failure_metric: _RecordedFailureMetric,
 ) -> None:
     writes: Final = tuple(
-        _audit_log(datetime.now(timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"}) for n in range(5)
+        _audit_log(datetime(2026, 1, 1, tzinfo=timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"})
+        for n in range(5)
     )
     with patch("litellm.proxy.management_helpers.audit_logs._MAX_PENDING_AUDIT_WRITES", 2):
         await asyncio.gather(*(create_audit_log_for_update(write) for write in writes))
@@ -1206,7 +1207,8 @@ async def test_audit_writes_that_waited_behind_an_insert_are_stored_together_in_
     audit_failure_metric: _RecordedFailureMetric,
 ) -> None:
     writes: Final = tuple(
-        _audit_log(datetime.now(timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"}) for n in range(5)
+        _audit_log(datetime(2026, 1, 1, tzinfo=timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"})
+        for n in range(5)
     )
     audit_log_store.during_attempt = functools.partial(asyncio.sleep, 0)
 
@@ -1225,7 +1227,8 @@ async def test_a_row_the_database_rejects_does_not_lose_the_writes_stored_in_the
     audit_log_store.during_attempt = functools.partial(asyncio.sleep, 0)
     audit_log_store.next_errors.extend((_database_failure(unavailable=True), _database_failure(unavailable=False)))
     writes: Final = tuple(
-        _audit_log(datetime.now(timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"}) for n in range(3)
+        _audit_log(datetime(2026, 1, 1, tzinfo=timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"})
+        for n in range(3)
     )
 
     await asyncio.gather(*(create_audit_log_for_update(write) for write in writes))
