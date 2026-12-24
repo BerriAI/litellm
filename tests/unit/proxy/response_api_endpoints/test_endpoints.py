@@ -3291,9 +3291,12 @@ class TestResponsesWSFirstFrameModelAuth:
         assert [record.exc_info is not None for record in recorder.records] == [logged_traceback]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(("socket_end_user", "billed_as"), [(None, "eu-frame"), ("eu-auth-bound", None)])
-    async def test_endpoint_lets_frames_name_their_end_user_only_on_a_socket_opened_without_one(
-        self, socket_end_user: str | None, billed_as: str | None
+    @pytest.mark.parametrize(
+        ("socket_end_user", "virtual_key", "billed_as"),
+        [(None, True, "eu-frame"), ("eu-query", True, "eu-frame"), ("eu-query", False, None)],
+    )
+    async def test_endpoint_lets_frames_name_their_end_user_where_an_http_body_would(
+        self, socket_end_user: str | None, virtual_key: bool, billed_as: str | None
     ) -> None:
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
@@ -3311,6 +3314,8 @@ class TestResponsesWSFirstFrameModelAuth:
             return_value=({"model": "gpt-4o-mini", "litellm_metadata": {}}, MagicMock())
         )
         admitted_as = []
+        socket_auth = UserAPIKeyAuth(api_key="sk-socket", end_user_id=socket_end_user)
+        socket_auth.via_virtual_key = virtual_key
 
         async def turn_auth_for_end_user(request, socket_auth, end_user_id, model):
             admitted_as.append(end_user_id)
@@ -3337,7 +3342,7 @@ class TestResponsesWSFirstFrameModelAuth:
             await responses_websocket_endpoint(
                 websocket=ws,
                 model="gpt-4o-mini",
-                user_api_key_dict=UserAPIKeyAuth(api_key="sk-socket", end_user_id=socket_end_user),
+                user_api_key_dict=socket_auth,
             )
             guard = mock_route_request.await_args.kwargs["data"]["responses_ws_frame_guard"]
             guarded = await guard(json.dumps({"type": "response.create", "input": "hi", "user": "eu-frame"}))
@@ -3697,6 +3702,8 @@ class TestResponsesWSFirstFrameModelAuth:
         ("socket_end_user", "frame_fields", "billed_as"),
         [
             (None, {"user": "eu-frame"}, "eu-frame"),
+            ("eu-query", {"user": "eu-frame"}, "eu-frame"),
+            ("eu-query", {"user": "eu-query"}, None),
             (None, {}, None),
             (None, {"metadata": {"user_id": "eu-metadata"}}, "eu-metadata"),
             (None, {"safety_identifier": "eu-safety"}, "eu-safety"),
@@ -3732,16 +3739,25 @@ class TestResponsesWSFirstFrameModelAuth:
         assert guardrail_auth.end_user_id == (billed_as or socket_end_user)
 
     @pytest.mark.parametrize(
-        ("headers", "socket_end_user", "frames_may_name"),
+        ("headers", "socket_end_user", "virtual_key", "jwt_claims", "query_end_user", "frames_may_name"),
         [
-            ([], None, True),
-            ([], "eu-query-or-auth-bound", False),
-            ([(b"x-litellm-end-user-id", b"eu-header")], None, False),
-            ([(b"x-litellm-end-user-id", b"eu-header")], "eu-header", False),
+            ([], None, True, None, None, True),
+            ([], "eu-query", True, None, "eu-query", True),
+            ([], "eu-bound", True, None, None, False),
+            ([], "eu-bound", False, None, "eu-bound", False),
+            ([], "eu-bound", True, {"sub": "caller"}, "eu-bound", False),
+            ([(b"x-litellm-end-user-id", b"eu-header")], None, True, None, None, False),
+            ([(b"x-litellm-end-user-id", b"eu-header")], "eu-header", True, None, "eu-header", False),
         ],
     )
-    def test_socket_frames_name_their_end_user_only_when_the_socket_opened_without_one(
-        self, headers: list[tuple[bytes, bytes]], socket_end_user: str | None, frames_may_name: bool
+    def test_socket_frames_name_their_end_user_only_where_an_http_body_would(
+        self,
+        headers: list[tuple[bytes, bytes]],
+        socket_end_user: str | None,
+        virtual_key: bool,
+        jwt_claims: dict[str, object] | None,
+        query_end_user: str | None,
+        frames_may_name: bool,
     ) -> None:
         from starlette.requests import Request
 
@@ -3749,8 +3765,10 @@ class TestResponsesWSFirstFrameModelAuth:
         from litellm.proxy.response_api_endpoints.endpoints import _frames_may_name_end_user
 
         request = Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": headers})
+        socket_auth = UserAPIKeyAuth(end_user_id=socket_end_user, jwt_claims=jwt_claims)
+        socket_auth.via_virtual_key = virtual_key
 
-        assert _frames_may_name_end_user(request, UserAPIKeyAuth(end_user_id=socket_end_user)) is frames_may_name
+        assert _frames_may_name_end_user(request, socket_auth, query_end_user) is frames_may_name
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

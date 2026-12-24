@@ -2586,7 +2586,9 @@ def _responses_ws_frame_guard(
         try:
             turn_auth: Final = (
                 rejected_frame_auth
-                if turn_end_user_auth is None or frame_end_user is None
+                if turn_end_user_auth is None
+                or frame_end_user is None
+                or frame_end_user == user_api_key_dict.end_user_id
                 else await turn_end_user_auth(rejected_frame_auth, frame_end_user, model)
             )
         except Exception as e:
@@ -2682,13 +2684,15 @@ _END_USER_TOKEN_FIELDS: Final = MappingProxyType(
 )
 
 
-def _frames_may_name_end_user(request: Request, user_api_key_dict: UserAPIKeyAuth) -> bool:
-    """A socket that opened with an end user keeps it for every turn, wherever it came from, since the socket cannot
-    tell a client's ``?user=`` from one its auth bound. A header that named an end user the proxy then dropped keeps
-    the frames from naming one too, as HTTP keeps the body's ``user`` behind any header"""
-    return (
-        user_api_key_dict.end_user_id is None
-        and get_end_user_id_from_request_body({}, safe_get_request_headers(request)) is None
+def _frames_may_name_end_user(request: Request, user_api_key_dict: UserAPIKeyAuth, query_end_user: str | None) -> bool:
+    """HTTP keeps an end user that a header, the JWT or custom auth named over the body's ``user``, and lets a body
+    ``user`` override the query string's. A socket cannot see which of those set its end user, so it reads one as the
+    query string's only when the query names it and a virtual or master key with no JWT opened the socket"""
+    if get_end_user_id_from_request_body({}, safe_get_request_headers(request)) is not None:
+        return False
+    end_user_id: Final = user_api_key_dict.end_user_id
+    return end_user_id is None or (
+        end_user_id == query_end_user and user_api_key_dict.via_virtual_key and user_api_key_dict.jwt_claims is None
     )
 
 
@@ -3184,7 +3188,7 @@ async def _responses_websocket_session(
             refused_turns.add,
             turn_end_user_auth=(
                 partial(_turn_auth_for_end_user, request)
-                if _frames_may_name_end_user(request, user_api_key_dict)
+                if _frames_may_name_end_user(request, user_api_key_dict, websocket.query_params.get("user"))
                 else None
             ),
         ),
