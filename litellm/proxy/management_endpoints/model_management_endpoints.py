@@ -1166,15 +1166,20 @@ def _merged_litellm_params(
     return MappingProxyType({key: sent.get(key, stored.get(key)) for key in keys})
 
 
+def _written_routing_params(
+    incoming: GenericLiteLLMParams | None, existing: GenericLiteLLMParams | None
+) -> Mapping[str, object]:
+    return _merged_litellm_params(incoming, existing, _ROUTING_KEYS)
+
+
 def _routing_value(value: object) -> object:
     return get_secret_str(value) if isinstance(value, str) and value.startswith("os.environ/") else value
 
 
-def _written_routing_params(
-    incoming: GenericLiteLLMParams | None, existing: GenericLiteLLMParams | None
-) -> Mapping[str, object]:
-    merged: Final = _merged_litellm_params(incoming, existing, _ROUTING_KEYS)
-    return MappingProxyType({key: _routing_value(value) for key, value in merged.items()})
+def _resolved_routing_params(params: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    if params is None:
+        return None
+    return MappingProxyType({key: _routing_value(value) for key, value in params.items()})
 
 
 def _quota_policy(general_settings: Mapping[str, object], setting: str) -> ModelQuotaPolicy | None:
@@ -1302,26 +1307,23 @@ async def _raise_if_team_write_leaves_projects_short(
     policy: Final = _quota_policy(general_settings, ENFORCE_PROJECT_MODEL_QUOTA_SETTING)
     if policy is None or not exempts_any_route(policy):
         return
+    from litellm.proxy import proxy_server
+
     projects: Final = await ProjectRepository(prisma_client).table.find_many(where={"team_id": team_id})
     listed: Final = frozenset(itertools.chain.from_iterable(_models_short_in(project) for project in projects))
-    if not listed:
+    if not any(team_write_serves(proxy_server.llm_router, team_id, public_name, model) for model in listed):
         return
-    written_team_id: Final = team_id
-
-    def serves_written_name(reloaded: Router | None, model: str) -> bool:
-        return team_write_serves(reloaded, written_team_id, public_name, model)
-
-    llm_router: Final = await model_router_reconciled_with_db(
-        listed, team_id, replaced_id, requested_at, judges=serves_written_name
-    )
-    served: Final = sorted(model for model in listed if serves_written_name(llm_router, model))
+    llm_router: Final = await model_router_reconciled_with_db(requested_at)
+    served: Final = sorted(model for model in listed if team_write_serves(llm_router, team_id, public_name, model))
+    written: Final = _resolved_routing_params(written_params)
+    stored: Final = _resolved_routing_params(stored_params)
     shortfall: Final = next(
         (
             (model, added, short)
             for model in served
             if (
                 added := limits_added_by_team_write(
-                    policy, llm_router, team_id, public_name, replaced_id, written_params, stored_params, model
+                    policy, llm_router, team_id, public_name, replaced_id, written, stored, model
                 )
             )
             and (short := _projects_short_on(projects, model, added))

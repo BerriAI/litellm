@@ -275,35 +275,10 @@ def _routable_name(llm_router: "Router | None", model: str) -> str:
     return model if llm_router is None else llm_router.registry().resolve(model)
 
 
-def _names_behind(llm_router: "Router | None", model: str) -> frozenset[str]:
-    target: Final = _routable_name(llm_router, model)
-    group: Final = None if llm_router is None else llm_router.registry().routing_group(target)
-    return frozenset((model, target, *(() if group is None else group.models)))
-
-
-def _wildcard_serves(name: str, served: frozenset[str]) -> bool:
-    return "*" in name and any(_wildcard_matches(name, model) for model in served)
-
-
-def _wildcards_reach(llm_router: "Router | None", model: str, team_id: str | None) -> bool:
-    return llm_router is None or not _named_deployments(llm_router, _routable_name(llm_router, model), team_id)
-
-
 def _wildcard_spellings(served: frozenset[str]) -> frozenset[str]:
     return served | frozenset(
         f"{provider}/{model}" for model in served if (provider := inferred_provider(model)) is not None
     )
-
-
-def model_routes_through(llm_router: "Router | None", model: str, names: frozenset[str], team_id: str | None) -> bool:
-    served: Final = _names_behind(llm_router, model)
-    if not names.isdisjoint(served):
-        return True
-    wildcards: Final = tuple(name for name in names if "*" in name)
-    if not wildcards or not _wildcards_reach(llm_router, model, team_id):
-        return False
-    spellings: Final = _wildcard_spellings(served)
-    return any(_wildcard_serves(name, spellings) for name in wildcards)
 
 
 def _patterns_tried_before(patterns: Sequence[str], regex: str) -> Sequence[str]:

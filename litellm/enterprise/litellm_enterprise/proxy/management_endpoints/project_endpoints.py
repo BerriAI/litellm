@@ -363,16 +363,19 @@ def _raise_on_project_models_expanding_at_request_time(
 
 
 async def _router_for_quota_check(
-    policy: ModelQuotaPolicy,
-    llm_router: "Router | None",
-    models: Sequence[str],
-    metadata: Mapping[str, object],
-    team_id: str | None,
+    policy: ModelQuotaPolicy, llm_router: "Router | None", models: Sequence[str], metadata: Mapping[str, object]
 ) -> "Router | None":
-    judged_models: Final = models_short_of_a_limit(models, metadata)
-    if not judged_models or not exempts_any_route(policy):
+    if not models_short_of_a_limit(models, metadata) or not exempts_any_route(policy):
         return llm_router
-    return await model_router_reconciled_with_db(judged_models, team_id)
+    return await model_router_reconciled_with_db()
+
+
+def _update_changes_project_quota(data: UpdateProjectRequest, existing_project: object) -> bool:
+    return (
+        data.models is not None
+        or data.metadata is not None
+        or (data.team_id is not None and data.team_id != getattr(existing_project, "team_id", None))
+    )
 
 
 def _models_after_update(data: UpdateProjectRequest, existing_project: object) -> list[str]:
@@ -802,7 +805,7 @@ async def new_project(
         quota_policy: Final = _project_model_quota_policy(general_settings_view())
         if quota_policy is not None:
             quota_router: Final = await _router_for_quota_check(
-                quota_policy, llm_router, data.models or (), data.metadata or {}, data.team_id
+                quota_policy, llm_router, data.models or (), data.metadata or {}
             )
             _raise_on_missing_project_model_quota(
                 data,
@@ -1066,12 +1069,15 @@ async def update_project(
 
         quota_policy: Final = _project_model_quota_policy(general_settings_view())
         if quota_policy is not None:
-            quota_router: Final = await _router_for_quota_check(
-                quota_policy,
-                llm_router,
-                _models_after_update(merged_request, existing_project),
-                _metadata_after_update(merged_request, existing_project),
-                target_team_id,
+            quota_router: Final = (
+                await _router_for_quota_check(
+                    quota_policy,
+                    llm_router,
+                    _models_after_update(merged_request, existing_project),
+                    _metadata_after_update(merged_request, existing_project),
+                )
+                if _update_changes_project_quota(data, existing_project)
+                else llm_router
             )
             _raise_on_missing_project_model_quota_on_update(
                 merged_request,

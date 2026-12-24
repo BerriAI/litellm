@@ -181,15 +181,8 @@ class ReconcileOutcome(NamedTuple):
     live_after: frozenset[str] | None
 
 
-class UnloadedDbModel(NamedTuple):
-    model_id: str
-    names: frozenset[str]
-    team_id: str | None
-
-
 class ModelRoutesReload(NamedTuple):
     routes_current: bool
-    unloaded: frozenset[UnloadedDbModel] = frozenset()
 
 
 class DbModelsReload(NamedTuple):

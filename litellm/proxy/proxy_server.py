@@ -143,7 +143,6 @@ from litellm.litellm_core_utils.token_counter import (
     offload_token_count,
     sends_function_tools,
 )
-from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.bedrock.count_tokens.kimi_k3 import (
     HUGGING_FACE_SOURCE,
     KimiK3Encodings,
@@ -192,7 +191,6 @@ from litellm.proxy._types import (
     TeamDefaultSettings,
     TokenCountRequest,
     TransformRequestBody,
-    UnloadedDbModel,
     UserAPIKeyAuth,
 )
 from litellm.proxy.common_utils.callback_utils import (
@@ -2943,32 +2941,6 @@ class _InvitationAcceptTxManager(Protocol):
 _ProxyModelRow: TypeAlias = "prisma_models.LiteLLM_ProxyModelTable"
 
 
-def _db_model_names(row: _ProxyModelRow) -> frozenset[str]:
-    public_name: Final = row.model_info.get("team_public_model_name") if is_str_keyed_mapping(row.model_info) else None
-    return frozenset((row.model_name, public_name)) if isinstance(public_name, str) else frozenset((row.model_name,))
-
-
-def _db_model_team(row: _ProxyModelRow) -> str | None:
-    team_id: Final = row.model_info.get("team_id") if is_str_keyed_mapping(row.model_info) else None
-    return team_id if isinstance(team_id, str) else None
-
-
-def _unloaded_db_row(row: _ProxyModelRow) -> UnloadedDbModel:
-    return UnloadedDbModel(model_id=row.model_id, names=_db_model_names(row), team_id=_db_model_team(row))
-
-
-def _unloaded_served_deployment(model_id: str, deployment: Deployment) -> UnloadedDbModel:
-    public_name: Final = deployment.model_info.team_public_model_name
-    names: Final = (deployment.model_name,) if public_name is None else (deployment.model_name, public_name)
-    return UnloadedDbModel(model_id=model_id, names=frozenset(names), team_id=deployment.model_info.team_id)
-
-
-@dataclass(frozen=True, slots=True)
-class _DbModelLoad:
-    unloaded: tuple[UnloadedDbModel, ...]
-    changed: bool
-
-
 @dataclass(frozen=True, slots=True)
 class _LoadedDbRows:
     router: "weakref.ref[Router]"
@@ -2990,17 +2962,6 @@ _DB_MODEL_VERSIONS_SQL: Final = 'SELECT model_id, updated_at FROM "LiteLLM_Proxy
 class _DbModelsRead:
     versions: Mapping[str, str]
     changed: Sequence[_ProxyModelRow]
-
-
-def _first_router_reload(rows: Sequence[_ProxyModelRow]) -> ModelRoutesReload:
-    router: Final = llm_router
-    if router is None:
-        return ModelRoutesReload(routes_current=not rows or master_key is None)
-    held: Final = router.registry()
-    return ModelRoutesReload(
-        routes_current=True,
-        unloaded=frozenset(_unloaded_db_row(row) for row in rows if not held.has_deployment(row.model_id)),
-    )
 
 
 def _is_db_deployment(deployment: Deployment | None) -> bool:
@@ -10494,11 +10455,9 @@ class ProxyConfig:
             return ModelRoutesReload(routes_current=False)
         self._evict_db_models_missing_from(router, frozenset(read.versions))
         with model_cost_registration_batch():
-            loads: Final = tuple(self._load_db_model(router, row) for row in read.changed)
-        if any(load.changed for load in loads):
+            changed: Final = tuple(self._load_db_model(router, row) for row in read.changed)
+        if any(changed):
             self._schedule_model_info_refresh()
-        unloaded: Final = frozenset(itertools.chain.from_iterable(load.unloaded for load in loads))
-        unloaded_ids: Final = frozenset(model.model_id for model in unloaded)
         fetched_ids: Final = frozenset(row.model_id for row in read.changed)
         self._db_rows_loaded = _LoadedDbRows(
             router=weakref.ref(router),
@@ -10506,11 +10465,11 @@ class ProxyConfig:
                 {
                     model_id: version
                     for model_id, version in read.versions.items()
-                    if model_id not in unloaded_ids and (model_id in fetched_ids or loaded.get(model_id) == version)
+                    if model_id in fetched_ids or loaded.get(model_id) == version
                 }
             ),
         )
-        return ModelRoutesReload(routes_current=True, unloaded=unloaded)
+        return ModelRoutesReload(routes_current=True)
 
     async def _build_router_from_db_models(
         self, prisma_client: PrismaClient, proxy_logging_obj: ProxyLogging
@@ -10522,9 +10481,9 @@ class ProxyConfig:
             return ModelRoutesReload(routes_current=False)
         await self._update_llm_router(new_models=rows, proxy_logging_obj=proxy_logging_obj)
         built: Final = llm_router
-        if built is not None and not await self._reload_db_router_settings(built, prisma_client):
-            return ModelRoutesReload(routes_current=False)
-        return _first_router_reload(rows)
+        if built is None:
+            return ModelRoutesReload(routes_current=not rows or master_key is None)
+        return ModelRoutesReload(routes_current=await self._reload_db_router_settings(built, prisma_client))
 
     def _rows_still_loaded_on(self, router: Router) -> Mapping[str, str]:
         loaded: Final = self._db_rows_loaded
@@ -10541,11 +10500,11 @@ class ProxyConfig:
         try:
             stored: Final = _DB_MODEL_VERSIONS.validate_python(await query_raw_rows(writer.db, _DB_MODEL_VERSIONS_SQL))
             versions: Final = MappingProxyType({row.model_id: row.updated_at.isoformat() for row in stored})
-            changed_ids: Final = [model_id for model_id, version in versions.items() if loaded.get(model_id) != version]
+            changed_ids: Final = tuple(
+                model_id for model_id, version in versions.items() if loaded.get(model_id) != version
+            )
             changed: Final = (
-                await ModelRepository(writer).table.find_many(where={"model_id": {"in": changed_ids}})
-                if changed_ids
-                else ()
+                await find_many_in(ModelRepository(writer).table, "model_id", changed_ids) if changed_ids else ()
             )
         except (PrismaError, httpx.HTTPError, asyncio.TimeoutError, ValueError) as e:
             verbose_proxy_logger.warning("Could not read the models from the database: %s", e)
@@ -10584,25 +10543,13 @@ class ProxyConfig:
         if missing:
             router.apply(ChangeSet(delete=missing))
 
-    def _load_db_model(self, router: Router, row: _ProxyModelRow) -> _DbModelLoad:
-        served: Final = router.registry().deployment(row.model_id)
-        applied: Final = self._apply_db_model(router, row)
-        if applied is not None and not applied.rejected:
-            return _DbModelLoad(unloaded=(), changed=applied.upserted[0] is not None)
-        return _DbModelLoad(
-            unloaded=(
-                _unloaded_db_row(row),
-                *(() if served is None else (_unloaded_served_deployment(row.model_id, served),)),
-            ),
-            changed=False,
-        )
-
-    def _apply_db_model(self, router: Router, row: _ProxyModelRow) -> ApplyResult | None:
+    def _load_db_model(self, router: Router, row: _ProxyModelRow) -> bool:
         try:
-            return self._add_db_model(router, row)
+            applied: Final = self._add_db_model(router, row)
         except Exception as e:
             verbose_proxy_logger.exception("Could not load model %s from the database: %s", row.model_name, e)
-            return None
+            return False
+        return applied is not None and applied.upserted[0] is not None
 
     async def _reload_db_router_settings(self, router: Router, prisma_client: PrismaClient) -> bool:
         from prisma.errors import PrismaError

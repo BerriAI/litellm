@@ -47,7 +47,6 @@ from litellm.proxy._types import (
     Member,
     ModelRoutesReload,
     ProxyException,
-    UnloadedDbModel,
 )
 from litellm.proxy.management.teams.authz import TeamAccess
 from litellm.proxy.management.users.service import PrismaOrgRoles
@@ -1941,47 +1940,18 @@ def _model_reload_returns(
     monkeypatch.setattr(litellm.proxy.proxy_server.proxy_config, "reconcile_db_models", reload_models)
 
 
-_MODELS_NOT_READ: Final = ModelRoutesReload(routes_current=False)
-
-
-def _not_loaded(model_id: str, *names: str, team_id: str | None = None) -> ModelRoutesReload:
-    return ModelRoutesReload(
-        routes_current=True,
-        unloaded=frozenset({UnloadedDbModel(model_id=model_id, names=frozenset(names), team_id=team_id)}),
-    )
-
-
-def _clip_wildcard_router() -> "litellm.Router":
-    return litellm.Router(model_list=[{"model_name": "clip-*", "litellm_params": {"model": "runwayml/*"}}])
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "write_project",
     [_create_clip_studio_project, _add_clip_studio_to_project, _move_clip_studio_project_to_another_team],
     ids=["create", "update", "team-move"],
 )
-@pytest.mark.parametrize(
-    "reload_outcome",
-    [
-        ModelRoutesReload(routes_current=True),
-        _not_loaded("unrelated-id", "unrelated-model"),
-        _not_loaded("other-team-clip-id", "clip-studio", team_id="other-team"),
-        _not_loaded("clip-wildcard-id", "clip-*"),
-    ],
-    ids=[
-        "every-model-loaded",
-        "unrelated-model-not-loaded",
-        "another-teams-model-of-that-name-not-loaded",
-        "wildcard-the-named-model-shadows-not-loaded",
-    ],
-)
 async def test_project_quota_check_reads_the_route_another_worker_just_wrote(
-    monkeypatch: pytest.MonkeyPatch,
-    write_project: Callable[[pytest.MonkeyPatch], Awaitable[None]],
-    reload_outcome: ModelRoutesReload,
+    monkeypatch: pytest.MonkeyPatch, write_project: Callable[[pytest.MonkeyPatch], Awaitable[None]]
 ) -> None:
-    _model_reload_returns(monkeypatch, reload_outcome, _clip_studio_router("vertex_ai/gemini-3.8-flash"))
+    _model_reload_returns(
+        monkeypatch, ModelRoutesReload(routes_current=True), _clip_studio_router("vertex_ai/gemini-3.8-flash")
+    )
 
     with pytest.raises(ProxyException) as exc_info:
         await write_project(monkeypatch)
@@ -1996,77 +1966,39 @@ async def test_project_quota_check_reads_the_route_another_worker_just_wrote(
     [_create_clip_studio_project, _add_clip_studio_to_project, _move_clip_studio_project_to_another_team],
     ids=["create", "update", "team-move"],
 )
-@pytest.mark.parametrize(
-    ("failed_reload", "router_in_db", "expected_message"),
-    [
-        (_MODELS_NOT_READ, None, "Could not reload the model routes from the database"),
-        (_not_loaded("clip-studio-id", "clip-studio"), None, "Could not load every model behind 'clip-studio'"),
-        (
-            _not_loaded("team-clip-id", "clip-studio", team_id="test-team"),
-            None,
-            "Could not load every model behind 'clip-studio'",
-        ),
-        (
-            _not_loaded("clip-wildcard-id", "clip-*"),
-            _clip_wildcard_router(),
-            "Could not load every model behind 'clip-studio'",
-        ),
-    ],
-    ids=[
-        "models-not-read",
-        "judged-model-not-loaded",
-        "the-teams-own-model-of-that-name-not-loaded",
-        "wildcard-serving-judged-model-not-loaded",
-    ],
-)
-async def test_project_quota_check_refuses_stale_routes_when_the_model_reload_fails(
-    monkeypatch: pytest.MonkeyPatch,
-    write_project: Callable[[pytest.MonkeyPatch], Awaitable[None]],
-    failed_reload: ModelRoutesReload,
-    router_in_db: "litellm.Router | None",
-    expected_message: str,
+async def test_project_quota_check_reads_this_workers_routes_when_the_model_reload_fails(
+    monkeypatch: pytest.MonkeyPatch, write_project: Callable[[pytest.MonkeyPatch], Awaitable[None]]
 ) -> None:
-    _model_reload_returns(monkeypatch, failed_reload, router_in_db)
+    _model_reload_returns(
+        monkeypatch, ModelRoutesReload(routes_current=False), _clip_studio_router("vertex_ai/gemini-3.8-flash")
+    )
 
     with pytest.raises(ProxyException) as exc_info:
         await write_project(monkeypatch)
 
-    assert (exc_info.value.code, exc_info.value.type) == ("503", "service_unavailable_error")
-    assert expected_message in str(exc_info.value.message)
+    assert exc_info.value.code == "400"
+    assert "clip-studio (model_rpm_limit and model_tpm_limit)" in str(exc_info.value.message)
 
 
 @pytest.mark.asyncio
-async def test_project_create_refuses_a_bare_model_name_a_provider_wildcard_that_cannot_load_serves(
+async def test_project_update_that_changes_no_model_or_limit_reloads_no_models(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _enforced_new_project_mocks(
-        monkeypatch, team_models=["gpt-5.6"], llm_router=None, quota_setting=_CUSTOMER_QUOTA_POLICY
+    prisma: Final = _project_update_mocks(monkeypatch, {}, team_id="test-team")
+    prisma.db.litellm_projecttable.find_unique.return_value.models = ["clip-studio"]
+    prisma.db.litellm_teamtable.find_unique = mock.AsyncMock(return_value=LiteLLM_TeamTable(team_id="test-team"))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _clip_studio_router("runwayml/gen4_turbo"))
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "general_settings", {"enforce_project_model_quota": _CUSTOMER_QUOTA_POLICY}
     )
-    provider_wildcard: Final = litellm.Router(
-        model_list=[{"model_name": "openai/*", "litellm_params": {"model": "openai/*"}}]
-    )
-    _model_reload_returns(monkeypatch, _not_loaded("openai-wildcard-id", "openai/*"), provider_wildcard)
+    reload_models: Final = mock.AsyncMock(return_value=ModelRoutesReload(routes_current=True))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(litellm.proxy.proxy_server.proxy_config, "reconcile_db_models", reload_models)
 
-    with pytest.raises(ProxyException) as exc_info:
-        await _run_new_project(NewProjectRequest(team_id="test-team", models=["gpt-5.6"]))
+    await _run_project_update(f"project-{uuid.uuid4()}", description="renamed")
 
-    assert (exc_info.value.code, exc_info.value.type) == ("503", "service_unavailable_error")
-    assert "Could not load every model behind 'gpt-5.6'" in str(exc_info.value.message)
-
-
-@pytest.mark.asyncio
-async def test_project_create_on_a_worker_with_no_router_refuses_while_the_model_reload_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _enforced_new_project_mocks(
-        monkeypatch, team_models=["clip-studio"], llm_router=None, quota_setting={"default": [], "providers": {}}
-    )
-    _model_reload_returns(monkeypatch, _MODELS_NOT_READ)
-
-    with pytest.raises(ProxyException) as exc_info:
-        await _run_new_project(NewProjectRequest(team_id="test-team", models=["clip-studio"]))
-
-    assert (exc_info.value.code, exc_info.value.type) == ("503", "service_unavailable_error")
+    assert reload_models.await_count == 0
+    prisma.db.litellm_projecttable.update.assert_awaited_once()
 
 
 async def _create_project_listing_no_models(monkeypatch: pytest.MonkeyPatch) -> str:
@@ -2165,28 +2097,9 @@ async def test_project_write_with_no_route_to_judge_succeeds_while_the_model_rel
     write_project: Callable[[pytest.MonkeyPatch], Awaitable[str]],
     expected_outcome: str,
 ) -> None:
-    _model_reload_returns(monkeypatch, _MODELS_NOT_READ)
+    _model_reload_returns(monkeypatch, ModelRoutesReload(routes_current=False))
 
     assert expected_outcome in await write_project(monkeypatch)
-
-
-@pytest.mark.asyncio
-async def test_project_update_that_keeps_its_models_reads_the_route_another_worker_just_wrote(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    prisma: Final = _project_update_mocks(monkeypatch, {})
-    prisma.db.litellm_projecttable.find_unique.return_value.models = ["clip-studio"]
-    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _clip_studio_router("vertex_ai/gemini-3.8-flash"))
-    monkeypatch.setattr(
-        litellm.proxy.proxy_server, "general_settings", {"enforce_project_model_quota": _CUSTOMER_QUOTA_POLICY}
-    )
-    _model_reload_returns(
-        monkeypatch, ModelRoutesReload(routes_current=True), _clip_studio_router("runwayml/gen4_turbo")
-    )
-
-    await _run_project_update(f"project-{uuid.uuid4()}", description="renamed only")
-
-    assert _written_project_data(prisma)["description"] == "renamed only"
 
 
 @pytest.mark.asyncio

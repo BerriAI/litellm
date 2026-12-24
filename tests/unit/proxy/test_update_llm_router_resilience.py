@@ -28,7 +28,7 @@ from litellm import Router
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.models.model import LiteLLM_ProxyModelTable
 from litellm.proxy import proxy_server
-from litellm.proxy._types import ModelRoutesReload, UnloadedDbModel
+from litellm.proxy._types import ModelRoutesReload
 from litellm.proxy.proxy_server import ProxyConfig
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
@@ -292,21 +292,35 @@ class TestModelRoutesReloadForQuotaChecks:
         return await _reconcile(reloading, read_router_settings, db_models)
 
     @pytest.mark.asyncio
-    async def test_a_reload_judges_an_unchanged_model_by_its_loaded_route_after_its_secret_stops_resolving(
+    async def test_a_reload_fetches_only_the_model_rows_that_changed_since_the_last_one(
         self, monkeypatch: pytest.MonkeyPatch
     ):
         proxy_config: Final = ProxyConfig()
-        router: Final = _router_with(("clip-token", _OLD_ROUTE, True))
-        row: Final = _db_row("clip-token", _NEW_ROUTE, api_key="os.environ/oidc/env/QA_ROTATED_OIDC_TOKEN")
-        monkeypatch.setenv("QA_ROTATED_OIDC_TOKEN", "token-before-rotation")
-        await self._reload(monkeypatch, router, [row.model_copy(deep=True)], proxy_config=proxy_config)
-        monkeypatch.delenv("QA_ROTATED_OIDC_TOKEN")
+        router: Final = _router_with(("db-kept", _OLD_ROUTE, True), ("db-moved", _OLD_ROUTE, True))
+        monkeypatch.setattr("litellm.proxy.proxy_server.DB_RECONCILE_LOCK", asyncio.Lock())
+        monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+        monkeypatch.setattr("litellm.proxy.proxy_server.master_key", MASTER_KEY)
+        monkeypatch.setattr("litellm.proxy.proxy_server.llm_model_list", [])
+        monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+        monkeypatch.setattr(proxy_config, "_upsert_db_credentials", AsyncMock(return_value=True))
+        before_the_move: Final = _prisma_client(
+            db_models=[_db_row("db-kept", _OLD_ROUTE), _db_row("db-moved", _OLD_ROUTE)]
+        )
+        await proxy_config.reconcile_db_models(
+            prisma_client=before_the_move, proxy_logging_obj=MagicMock(), requested_at=time.monotonic()
+        )
+        after_the_move: Final = _prisma_client(
+            db_models=[_db_row("db-kept", _OLD_ROUTE), _db_row("db-moved", _NEW_ROUTE)]
+        )
 
-        outcome: Final = await self._reload(monkeypatch, router, [row.model_copy(deep=True)], proxy_config=proxy_config)
+        await proxy_config.reconcile_db_models(
+            prisma_client=after_the_move, proxy_logging_obj=MagicMock(), requested_at=time.monotonic()
+        )
 
-        assert outcome == ModelRoutesReload(routes_current=True)
-        served: Final = router.registry().deployment("clip-token")
-        assert served is not None and served.litellm_params.model == _NEW_ROUTE
+        fetched: Final = after_the_move.db.litellm_proxymodeltable.find_many.await_args
+        assert fetched is not None and list(fetched.kwargs["where"]["model_id"]["in"]) == ["db-moved"]
+        moved: Final = router.registry().deployment("db-moved")
+        assert moved is not None and moved.litellm_params.model == _NEW_ROUTE
 
     @pytest.mark.asyncio
     async def test_a_reload_after_a_model_moves_in_the_database_serves_its_new_route(
@@ -336,9 +350,7 @@ class TestModelRoutesReloadForQuotaChecks:
         assert served is not None and served.litellm_params.model == _OLD_ROUTE
 
     @pytest.mark.asyncio
-    async def test_a_moved_model_the_router_rejects_is_reported_while_its_old_route_keeps_serving(
-        self, monkeypatch: pytest.MonkeyPatch
-    ):
+    async def test_a_moved_model_the_router_rejects_keeps_its_old_route_serving(self, monkeypatch: pytest.MonkeyPatch):
         router: Final = _proxy_built_router(
             {
                 "model_name": "clip-token",
@@ -349,19 +361,12 @@ class TestModelRoutesReloadForQuotaChecks:
 
         outcome: Final = await self._reload(monkeypatch, router, [_pass_through_row("clip-token", _MEDIA_TEAM)])
 
-        assert outcome == ModelRoutesReload(
-            routes_current=True,
-            unloaded=frozenset(
-                {
-                    UnloadedDbModel(
-                        model_id="clip-token", names=frozenset({"clip-token", "clip-studio"}), team_id="media-team"
-                    )
-                }
-            ),
-        )
+        assert outcome == ModelRoutesReload(routes_current=True)
+        served: Final = router.registry().deployment("clip-token")
+        assert served is not None and served.litellm_params.model == _OLD_ROUTE
 
     @pytest.mark.asyncio
-    async def test_a_worker_building_its_first_router_reports_the_rows_the_router_dropped(
+    async def test_a_worker_building_its_first_router_loads_the_rows_the_router_accepts(
         self, monkeypatch: pytest.MonkeyPatch
     ):
 
@@ -369,10 +374,9 @@ class TestModelRoutesReloadForQuotaChecks:
             monkeypatch, None, [_db_row("clip-moved", _NEW_ROUTE), _pass_through_row("clip-token")]
         )
 
-        assert outcome == ModelRoutesReload(
-            routes_current=True,
-            unloaded=frozenset({UnloadedDbModel(model_id="clip-token", names=frozenset({"clip-token"}), team_id=None)}),
-        )
+        built: Final = proxy_server.llm_router
+        assert outcome == ModelRoutesReload(routes_current=True)
+        assert built is not None and built.registry().deployment("clip-moved") is not None
 
     @pytest.mark.asyncio
     async def test_the_reload_routes_names_by_the_model_group_aliases_the_db_writer_holds_before_the_replica(
@@ -406,70 +410,24 @@ class TestModelRoutesReloadForQuotaChecks:
         assert outcome == ModelRoutesReload(routes_current=False)
 
     @pytest.mark.asyncio
-    async def test_a_model_whose_secret_cannot_load_is_reported_while_the_other_models_reload(
+    async def test_a_model_whose_secret_cannot_load_keeps_its_route_while_the_other_models_reload(
         self, monkeypatch: pytest.MonkeyPatch
     ):
         router: Final = _router_with(("clip-token", _OLD_ROUTE, True), ("clip-moved", _OLD_ROUTE, True))
         broken: Final = _db_row(
             "clip-token",
-            _OLD_ROUTE,
+            _NEW_ROUTE,
             api_key="os.environ/oidc/env/QA_UNSET_OIDC_TOKEN",
             team_info={"team_id": "media-team", "team_public_model_name": "clip-studio"},
         )
 
         outcome: Final = await self._reload(monkeypatch, router, [broken, _db_row("clip-moved", _NEW_ROUTE)])
 
-        assert outcome == ModelRoutesReload(
-            routes_current=True,
-            unloaded=frozenset(
-                {
-                    UnloadedDbModel(
-                        model_id="clip-token", names=frozenset({"clip-token", "clip-studio"}), team_id="media-team"
-                    ),
-                    UnloadedDbModel(model_id="clip-token", names=frozenset({"clip-token"}), team_id=None),
-                }
-            ),
-        )
+        assert outcome == ModelRoutesReload(routes_current=True)
         moved: Final = router.registry().deployment("clip-moved")
-        assert moved is not None
-        assert moved.litellm_params.model == _NEW_ROUTE
-
-    @pytest.mark.asyncio
-    async def test_a_renamed_model_that_cannot_load_is_also_reported_under_the_name_this_worker_still_serves(
-        self, monkeypatch: pytest.MonkeyPatch
-    ):
-        team_info: Final = {"team_id": "media-team", "team_public_model_name": "clip-studio"}
-        router: Final = litellm.Router(
-            model_list=[
-                {
-                    "model_name": "clip-token",
-                    "litellm_params": {"model": _OLD_ROUTE},
-                    "model_info": {"id": "clip-token", "db_model": True, **team_info},
-                }
-            ]
-        )
-        renamed: Final = _db_row(
-            "clip-token",
-            _OLD_ROUTE,
-            api_key="os.environ/oidc/env/QA_UNSET_OIDC_TOKEN",
-            team_info={**team_info, "team_public_model_name": "clip-renamed"},
-        )
-
-        outcome: Final = await self._reload(monkeypatch, router, [renamed])
-
-        assert outcome == ModelRoutesReload(
-            routes_current=True,
-            unloaded=frozenset(
-                {
-                    UnloadedDbModel(
-                        model_id="clip-token", names=frozenset({"clip-token", "clip-renamed"}), team_id="media-team"
-                    ),
-                    UnloadedDbModel(
-                        model_id="clip-token", names=frozenset({"clip-token", "clip-studio"}), team_id="media-team"
-                    ),
-                }
-            ),
-        )
+        kept: Final = router.registry().deployment("clip-token")
+        assert moved is not None and moved.litellm_params.model == _NEW_ROUTE
+        assert kept is not None and kept.litellm_params.model == _OLD_ROUTE
 
     @pytest.mark.asyncio
     async def test_a_worker_building_its_first_router_routes_names_by_the_aliases_the_db_writer_holds(

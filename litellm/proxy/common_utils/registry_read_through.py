@@ -16,26 +16,21 @@ tiers are deployment rows of their own, so a miss on an auto router reconciles
 every row instead of just its own, or the first routed request on this replica
 would pick a tier it has not loaded.
 A check that judges a model by the provider it routes to, rather than by whether it
-exists, reloads every model row first, since a sibling's edit leaves the name loaded
-here with its old route, and answers 503 when that reload fails rather than judge by the old route.
+exists, reloads the model rows that changed first, since a sibling's edit leaves the name
+loaded here with its old route, and reads the routes held here when that reload fails.
 """
 
 import asyncio
-import itertools
 import time
-from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
-from fastapi import status
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
-from litellm.proxy._types import ModelRoutesReload, ProxyException
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
-from litellm.proxy.management_helpers.model_quota_policy import model_routes_through
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -430,32 +425,7 @@ async def _resync_vector_stores(vector_store_name: str) -> bool:
     return _vector_store_is_loaded(vector_store_name)
 
 
-@dataclass(frozen=True, slots=True)
-class ModelRoutesUnconfirmed:
-    models: tuple[str, ...] = ()
-
-
-def _unloaded_names(outcome: ModelRoutesReload, team_id: str | None, written_model_id: str | None) -> frozenset[str]:
-    return frozenset(
-        itertools.chain.from_iterable(
-            model.names
-            for model in outcome.unloaded
-            if model.model_id != written_model_id and model.team_id in (None, team_id)
-        )
-    )
-
-
-def _judges_every_model(_router: "Router | None", _model: str) -> bool:
-    return True
-
-
-async def _reconcile_model_router_with_db(
-    judged_models: Collection[str],
-    team_id: str | None,
-    written_model_id: str | None,
-    requested_at: float,
-    judges: Callable[["Router | None", str], bool],
-) -> "Router | None | ModelRoutesUnconfirmed":
+async def model_router_reconciled_with_db(requested_at: float | None = None) -> "Router | None":
     from litellm.proxy import proxy_server
 
     prisma_client: Final = proxy_server.prisma_client
@@ -464,53 +434,20 @@ async def _reconcile_model_router_with_db(
     before: Final = proxy_server.llm_router
     version_before: Final = None if before is None else before.registry().version
     outcome: Final = await proxy_server.proxy_config.reconcile_db_models(
-        prisma_client=prisma_client, proxy_logging_obj=proxy_server.proxy_logging_obj, requested_at=requested_at
+        prisma_client=prisma_client,
+        proxy_logging_obj=proxy_server.proxy_logging_obj,
+        requested_at=time.monotonic() if requested_at is None else requested_at,
     )
-    if not outcome.routes_current:
-        return ModelRoutesUnconfirmed()
     router: Final = proxy_server.llm_router
+    if not outcome.routes_current:
+        verbose_proxy_logger.warning(
+            "Could not reload the model routes from the database, so this project model quota check reads the "
+            "routes this worker already holds"
+        )
+        return router
     if router is not None and (router is not before or router.registry().version != version_before):
         proxy_server.llm_model_list = router.registry().deployments()
-    unloaded: Final = _unloaded_names(outcome, team_id, written_model_id)
-    stale: Final = tuple(
-        sorted(
-            model
-            for model in judged_models
-            if judges(router, model) and model_routes_through(router, model, unloaded, team_id)
-        )
-    )
-    return ModelRoutesUnconfirmed(models=stale) if stale else router
-
-
-def _routes_unconfirmed_message(models: tuple[str, ...]) -> str:
-    if not models:
-        return "Could not reload the model routes from the database to check project model quotas. Retry."
-    return (
-        f"Could not load every model behind {', '.join(repr(model) for model in models)} from the database "
-        "to check project model quotas. A proxy admin can find the model that failed to load in the proxy log. "
-        "Fix it, then retry."
-    )
-
-
-async def model_router_reconciled_with_db(
-    judged_models: Collection[str],
-    team_id: str | None,
-    written_model_id: str | None = None,
-    requested_at: float | None = None,
-    judges: Callable[["Router | None", str], bool] = _judges_every_model,
-) -> "Router | None":
-    match await _reconcile_model_router_with_db(
-        judged_models, team_id, written_model_id, time.monotonic() if requested_at is None else requested_at, judges
-    ):
-        case ModelRoutesUnconfirmed(models=models):
-            raise ProxyException(
-                message=_routes_unconfirmed_message(models),
-                type="service_unavailable_error",
-                param=None,
-                code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
-        case router:
-            return router
+    return router
 
 
 def _model_is_loaded(model_name_or_id: str) -> bool:

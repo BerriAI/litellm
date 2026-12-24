@@ -33,7 +33,6 @@ from litellm.proxy._types import (
     ProxyException,
     ModelRoutesReload,
     ReconcileOutcome,
-    UnloadedDbModel,
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.model_checks import AvailableModels
@@ -9310,90 +9309,30 @@ async def test_team_model_patch_rejects_a_removal_that_moves_its_route_where_its
     assert error.value.message.startswith("projects video-gen list 'jev-latest' without a positive rpm and tpm quota")
 
 
-def _use_quota_proxy_whose_model_reload_fails(
-    monkeypatch: pytest.MonkeyPatch,
-    prisma: MagicMock,
-    failed_reload: ModelRoutesReload = ModelRoutesReload(routes_current=False),
-) -> None:
+def _use_quota_proxy_whose_model_reload_fails(monkeypatch: pytest.MonkeyPatch, prisma: MagicMock) -> None:
     from litellm.proxy import proxy_server
 
     _use_quota_proxy(
         monkeypatch, prisma, _quota_router("jev-latest", {"model": "openai/jev-latest"}, _TEAM_RUNWAY_BY_PREFIX)
     )
     monkeypatch.setattr(proxy_server, "store_model_in_db", True)
-    monkeypatch.setattr(proxy_server.proxy_config, "reconcile_db_models", AsyncMock(return_value=failed_reload))
+    monkeypatch.setattr(
+        proxy_server.proxy_config, "reconcile_db_models", AsyncMock(return_value=ModelRoutesReload(routes_current=False))
+    )
 
 
 _TEAM_RUNWAY_BY_PREFIX: Final = {"model": "runwayml/gen4_turbo"}
 
 
-def _not_loaded(model_id: str, name: str, team_id: str | None = None) -> ModelRoutesReload:
-    return ModelRoutesReload(
-        routes_current=True,
-        unloaded=frozenset({UnloadedDbModel(model_id=model_id, names=frozenset({name}), team_id=team_id)}),
-    )
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("failed_reload", "expected_code"),
-    [
-        (ModelRoutesReload(routes_current=False), "503"),
-        (_not_loaded("other-row", "jev-latest"), "503"),
-        (_not_loaded("other-row", "jev-latest", team_id="media-team"), "503"),
-        (_not_loaded("other-row", "jev-latest", team_id="other-team"), "400"),
-        (_not_loaded("team-row", "jev-latest", team_id="media-team"), "400"),
-    ],
-    ids=[
-        "models-not-read",
-        "another-model-behind-the-name-not-loaded",
-        "another-team-model-behind-the-name-not-loaded",
-        "another-teams-model-of-that-name-not-loaded",
-        "patched-model-itself-not-loaded",
-    ],
-)
-async def test_team_model_patch_is_judged_only_once_every_other_model_behind_its_projects_loaded(
-    monkeypatch: pytest.MonkeyPatch, failed_reload: ModelRoutesReload, expected_code: str
-) -> None:
-    prisma: Final = _media_team_db("jev-latest", {})
-    prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(
-        return_value=_team_model_row("jev-latest", _TEAM_RUNWAY_BY_PREFIX)
-    )
-    _use_quota_proxy_whose_model_reload_fails(monkeypatch, prisma, failed_reload)
-
-    with pytest.raises(ProxyException) as error:
-        await patch_model(
-            model_id="team-row",
-            patch_data=updateDeployment(litellm_params=updateLiteLLMParams(**_TEAM_VERTEX)),
-            user_api_key_dict=_ADMIN,
-        )
-
-    assert error.value.code == expected_code
-    prisma.db.litellm_proxymodeltable.update.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_team_model_patch_is_judged_while_a_team_model_it_does_not_serve_cannot_load(
+async def test_team_model_patch_is_judged_against_this_workers_routes_when_the_model_reload_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     prisma: Final = _media_team_db("jev-latest", {})
-    prisma.db.litellm_projecttable.find_many = AsyncMock(
-        return_value=[
-            LiteLLM_ProjectTable(
-                project_id="p-1",
-                project_alias="video-gen",
-                team_id="media-team",
-                models=["jev-latest", "fragile"],
-                metadata={},
-            )
-        ]
-    )
     prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(
         return_value=_team_model_row("jev-latest", _TEAM_RUNWAY_BY_PREFIX)
     )
-    _use_quota_proxy_whose_model_reload_fails(
-        monkeypatch, prisma, _not_loaded("fragile-row", "fragile", team_id="media-team")
-    )
+    _use_quota_proxy_whose_model_reload_fails(monkeypatch, prisma)
 
     with pytest.raises(ProxyException) as error:
         await patch_model(
@@ -9404,6 +9343,7 @@ async def test_team_model_patch_is_judged_while_a_team_model_it_does_not_serve_c
 
     assert error.value.code == "400"
     assert error.value.message.startswith("projects video-gen list 'jev-latest' without a positive rpm and tpm quota")
+    prisma.db.litellm_proxymodeltable.update.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -9421,7 +9361,7 @@ async def test_team_model_patch_judges_its_stored_route_when_this_worker_holds_a
     monkeypatch.setattr(
         proxy_server.proxy_config,
         "reconcile_db_models",
-        AsyncMock(return_value=_not_loaded("team-row", "jev-latest", team_id="media-team")),
+        AsyncMock(return_value=ModelRoutesReload(routes_current=True)),
     )
 
     with pytest.raises(ProxyException) as error:
@@ -9608,6 +9548,24 @@ async def test_team_model_rename_judges_its_old_name_by_the_team_wildcard_that_t
 async def test_team_model_check_needs_no_model_reload_when_no_team_project_lacks_a_limit(
     monkeypatch: pytest.MonkeyPatch, projects: Sequence[LiteLLM_ProjectTable]
 ) -> None:
+    await _assert_team_write_reloads_no_models(monkeypatch, projects, public_name="jev-latest")
+
+
+@pytest.mark.asyncio
+async def test_team_model_check_needs_no_model_reload_when_its_name_serves_no_model_a_project_lacks_limits_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project: Final = LiteLLM_ProjectTable(
+        project_id="p-1", project_alias="video-gen", team_id="media-team", models=["jev-latest"], metadata={}
+    )
+
+    await _assert_team_write_reloads_no_models(monkeypatch, (project,), public_name="reel-tool")
+
+
+async def _assert_team_write_reloads_no_models(
+    monkeypatch: pytest.MonkeyPatch, projects: Sequence[LiteLLM_ProjectTable], public_name: str
+) -> None:
+    from litellm.proxy import proxy_server
     from litellm.proxy.management_endpoints.model_management_endpoints import (
         _raise_if_team_write_leaves_projects_short,
     )
@@ -9621,12 +9579,13 @@ async def test_team_model_check_needs_no_model_reload_when_no_team_project_lacks
             prisma_client=prisma,
             general_settings=_PROJECT_QUOTA_SETTINGS,
             team_id="media-team",
-            public_name="jev-latest",
+            public_name=public_name,
             replaced_id="team-row",
             written_params=_TEAM_VERTEX,
         )
         is None
     )
+    assert proxy_server.proxy_config.reconcile_db_models.await_count == 0
 
 
 @pytest.mark.asyncio

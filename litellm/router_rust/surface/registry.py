@@ -117,7 +117,7 @@ from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import RouterUsage, RouterUsageStore, UsageCounter
 from litellm.responses.bridge_check import keep_registered_mode
-from litellm.router_api import RouterRegistry, UpsertOutcome, deployment_id
+from litellm.router_api import RouterRegistry, deployment_id
 from litellm.router_rust.invoke.shaping import ROUTER_CLIENTS_TARGET
 from litellm.router_rust.surface.indexes import HostedIndexes
 from litellm.router_rust.surface.model_info import HostModelInfo
@@ -1893,7 +1893,7 @@ class HostRegistry(HostModelInfo):
         self._on_change()
         return build.result
 
-    def _core_upsert_deployment(self, deployment: Deployment) -> UpsertOutcome:
+    def _core_upsert_deployment(self, deployment: Deployment) -> Deployment | None:
         """Add or replace one deployment (``_upsert_deployment``)."""
         model_id: Final = deployment.model_info.id or ""
         on_router: Final = self._core_get_deployment(model_id=model_id)
@@ -1905,7 +1905,7 @@ class HostRegistry(HostModelInfo):
                 and served.litellm_params == on_router.litellm_params
                 and deployment.model_info == on_router.model_info
             ):
-                return UpsertOutcome(None)
+                return None
             discovered: Final = self._live_discovered_model_info(model_id)
             self._install_deployment(deployment, replace_existing=True)
             if discovered is not None and on_router is not None and _same_backend(on_router, served):
@@ -1933,9 +1933,9 @@ class HostRegistry(HostModelInfo):
                 deployment.model_info.id,
                 e,
             )
-            return UpsertOutcome(None, rejected=True)
+            return None
         else:
-            return UpsertOutcome(deployment)
+            return deployment
 
     def _live_handle(self) -> "RouterCoreHandle | None":
         return None if self.handle_lookup is None else self.handle_lookup()
