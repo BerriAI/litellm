@@ -850,6 +850,7 @@ async def cursor_chat_completions(
             general_settings=general_settings,
             proxy_config=proxy_config,
             select_data_generator=cursor_data_generator,
+            read_stream_on_after_disconnect=False,
             model=None,
             user_model=user_model,
             user_temperature=user_temperature,
@@ -1254,11 +1255,13 @@ def _with_requested_background_options(
     response: ResponsesAPIResponse, data: Mapping[str, object]
 ) -> ResponsesAPIResponse:
     """The response as it is stored for billing. The provider does not report the completion window back, and it
-    picks the rate the finished response is billed at."""
+    picks the rate the finished response is billed at. Only the window is kept, so nothing else the client put in
+    `background_options` can stop the row from being stored."""
     background_options: Final = requested_background_options(data)
-    if background_options is None:
+    completion_window: Final = background_options.get("completion_window") if background_options else None
+    if not isinstance(completion_window, str):
         return response
-    return response.model_copy(update={"background_options": dict(background_options)})
+    return response.model_copy(update={"background_options": {"completion_window": completion_window}})
 
 
 def _streamed_background_data_generator(
@@ -2279,6 +2282,20 @@ def _extract_model_from_first_ws_event(first_event: object) -> str | None:
     return (nested.get("model") if isinstance(nested, dict) else None) or first_event.get("model")
 
 
+def _is_response_create(first_message: str) -> bool:
+    first_event: Final = as_str_mapping(_DECODED_JSON.validate_python(json.loads(first_message)))
+    return first_event is not None and first_event.get("type") == "response.create"
+
+
+async def _release_admission_budget_hold(user_api_key_dict: UserAPIKeyAuth) -> None:
+    """A socket that opens with a buffer event starts no turn, so nothing would settle the budget its admission
+    reserved until it closes. Every turn it runs later charges its cost directly, like the turns after the first."""
+    from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
+
+    await release_or_invalidate_budget_reservation(user_api_key_dict.budget_reservation)
+    user_api_key_dict.budget_reservation = None  # rebind-ok: the released hold must not reach the turn's metadata
+
+
 def _none_unless(*kinds: type[object]) -> BeforeValidator:
     def keep(value: object) -> object:
         return value if isinstance(value, kinds) else None
@@ -2956,6 +2973,8 @@ async def _responses_websocket_session(
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
             )
+        if not _is_response_create(first_message):
+            await _release_admission_budget_hold(user_api_key_dict)
         (
             data,
             litellm_logging_obj,

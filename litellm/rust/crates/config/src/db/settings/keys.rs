@@ -57,6 +57,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "disable_responses_id_security",
     "disable_spend_logs",
     "email_settings",
+    "enable_change_requests",
     "enable_claude_code_gateway",
     "enable_openai_websocket_passthrough",
     "enable_public_model_hub",
@@ -114,6 +115,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "mcp_events_public_base_url",
     "mcp_internal_ip_ranges",
     "mcp_prefer_client_id_metadata_document",
+    "mcp_remove_single_server_prefix",
     "mcp_require_explicit_server_scope",
     "mcp_required_fields",
     "mcp_trusted_proxy_ranges",
@@ -142,6 +144,8 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "responses_websocket_session_limit_seconds",
     "return_raw_model_name",
     "return_wildcard_routes",
+    "safeguards_classifier_model",
+    "safeguards_classifier_threshold",
     "scheduled_job_stagger",
     "search_tool_deny_by_default",
     "self_serve_budget_policy",
@@ -153,6 +157,8 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "store_model_in_db",
     "store_prompts_in_spend_logs",
     "supported_db_objects",
+    "team_guardrails_apply_to_all_teams",
+    "team_guardrails_resolve_os_environ",
     "transcribe_media_buckets",
     "trusted_proxy_ranges",
     "ui_access_mode",
@@ -187,8 +193,6 @@ pub(super) const UI_SETTINGS: &[&str] = &[
     "forward_client_headers_to_llm_api",
     "forward_llm_provider_auth_headers",
     "team_admin_editable_team_fields",
-    "team_guardrails_apply_to_all_teams",
-    "team_guardrails_resolve_os_environ",
 ];
 
 /// The `litellm_settings` keys a stored row changes: `LITELLM_SETTINGS_SAFE_DB_OVERRIDES` in

@@ -162,8 +162,22 @@ class DecisionsBase64Video(LiteLLMPydanticObjectBase):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class DecisionsBase64Document(LiteLLMPydanticObjectBase):
+    content_type: Annotated[str, Field(pattern=r"^application/pdf$", description="A PDF media type (application/pdf)")]
+    base64: Annotated[str, Field(min_length=1, description="Base64-encoded PDF bytes")]
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
 DecisionsAudio: TypeAlias = Annotated[str, Field(pattern=r"^data:audio/[^;,\s]+;base64,.+$")] | DecisionsBase64Audio
 DecisionsVideo: TypeAlias = Annotated[str, Field(pattern=r"^data:video/[^;,\s]+;base64,.+$")] | DecisionsBase64Video
+DecisionsDocument: TypeAlias = (
+    Annotated[
+        str,
+        Field(pattern=r"^(?i:data:application/pdf(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\S+)$"),
+    ]
+    | DecisionsBase64Document
+)
 
 
 class DecisionsMediaBody(LiteLLMPydanticObjectBase):
@@ -181,10 +195,19 @@ class DecisionsMediaBody(LiteLLMPydanticObjectBase):
             description="Clef-omni only. Up to 2 embedded videos, each a base64 data URL or {content_type, base64}",
         ),
     ] = ()
+    documents: Annotated[
+        tuple[DecisionsDocument, ...],
+        Field(
+            description=(
+                "PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, "
+                "an http(s) URL, or {content_type, base64}"
+            )
+        ),
+    ] = ()
 
     model_config = ConfigDict(extra="allow", frozen=True)
 
-    @field_validator("audio", "videos", mode="before")
+    @field_validator("audio", "videos", "documents", mode="before")
     @classmethod
     def _null_means_no_clips(cls, value: object) -> object:
         return () if value is None else value
@@ -246,6 +269,7 @@ class DecisionsCallParams(TypedDict, total=False):
     assets: ReadOnly[DecisionsAssets | None]
     audio: ReadOnly[Sequence[DecisionsAudio]]
     videos: ReadOnly[Sequence[DecisionsVideo]]
+    documents: ReadOnly[Sequence[DecisionsDocument]]
     api_key: ReadOnly[StrAsGiven | None]
     api_base: ReadOnly[str | None]
     timeout: ReadOnly[float | None]
@@ -415,6 +439,30 @@ class OpenAIDecisionInputImage(LiteLLMPydanticObjectBase):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class OpenAIDecisionInputFile(LiteLLMPydanticObjectBase):
+    type: Literal["input_file"]
+    file_data: Annotated[
+        str | None,
+        Field(
+            pattern=r"^(?i:data:application/pdf(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2})$",
+            description="A base64-encoded application/pdf data URL",
+        ),
+    ] = None
+    file_url: Annotated[
+        str | None,
+        Field(pattern=r"^(?i:https?://\S+)$", description="An http(s) URL pointing to a PDF document"),
+    ] = None
+    filename: str | None = None
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    @model_validator(mode="after")
+    def _require_file_source(self) -> "OpenAIDecisionInputFile":
+        if (self.file_data is None) == (self.file_url is None):
+            raise ValueError("input_file requires exactly one of file_data or file_url")
+        return self
+
+
 class OpenAIDecisionInputJSON(LiteLLMPydanticObjectBase):
     type: Literal["input_json"]
     data: Mapping[str, object] | Sequence[Mapping[str, object]]
@@ -423,7 +471,7 @@ class OpenAIDecisionInputJSON(LiteLLMPydanticObjectBase):
 
 
 OpenAIDecisionContentPart: TypeAlias = Annotated[
-    OpenAIDecisionInputText | OpenAIDecisionInputImage | OpenAIDecisionInputJSON,
+    OpenAIDecisionInputText | OpenAIDecisionInputImage | OpenAIDecisionInputFile | OpenAIDecisionInputJSON,
     Field(discriminator="type"),
 ]
 
@@ -538,7 +586,7 @@ class OpenAIDecisionRequestBody(DecisionsMediaBody):
         Field(
             description=(
                 "The text being judged, or user, developer, and system messages. "
-                "Developer and system messages are input text. User messages can mix input text, images, and JSON."
+                "Developer and system messages are input text. User messages can mix input text, images, files, and JSON."
             )
         ),
     ]
@@ -748,7 +796,10 @@ class DecisionsIRRequest:
     assets: Mapping[str, DecisionsAsset] = field(default_factory=lambda: _NO_ASSETS)
     audio: tuple[DecisionsAudio, ...] = ()
     videos: tuple[DecisionsVideo, ...] = ()
+    documents: tuple[DecisionsDocument, ...] = ()
     drop_params: bool = False
+    google_request: Mapping[str, object] | None = None
+    google_route: bool = False
     dropped_image_positions: frozenset[int] = frozenset()
     provider_fields: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
 
