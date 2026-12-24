@@ -3974,25 +3974,30 @@ async def test_body_aws_fields_are_judged_against_the_url_model_the_handler_serv
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "route_path, image_generation_model, model_alias_map, is_allowed",
+    "route_path, query_string, image_generation_model, model_alias_map, is_allowed",
     [
-        ("/v1/images/generations", "pinned-bedrock", {}, False),
-        ("/v1/images/generations", "region-optin", {}, True),
-        ("/v1/images/generations", "region-optin", {"region-optin": "pinned-bedrock"}, False),
-        ("/v1/images/edits", "pinned-bedrock", {}, False),
-        ("/v1/chat/completions", "pinned-bedrock", {}, True),
+        ("/v1/images/generations", b"", "pinned-bedrock", {}, False),
+        ("/v1/images/generations", b"", "region-optin", {}, True),
+        ("/v1/images/generations", b"", "region-optin", {"region-optin": "pinned-bedrock"}, False),
+        ("/v1/images/generations", b"model=region-optin", "pinned-bedrock", {}, True),
+        ("/v1/images/edits", b"", "pinned-bedrock", {}, False),
+        ("/v1/images/edits", b"model=region-optin", "pinned-bedrock", {}, True),
+        ("/v1/chat/completions", b"", "pinned-bedrock", {}, True),
     ],
     ids=[
         "generation_default_pinned",
         "generation_default_opted_in",
         "generation_default_global_alias_to_pinned",
+        "generation_url_model_outranks_pinned_default",
         "edit_default_pinned",
+        "edit_url_model_outranks_pinned_default",
         "chat_does_not_serve_the_image_default",
     ],
 )
 async def test_body_aws_fields_are_judged_against_the_image_generation_model_the_handler_serves(
     monkeypatch: pytest.MonkeyPatch,
     route_path: str,
+    query_string: bytes,
     image_generation_model: str,
     model_alias_map: Mapping[str, str],
     is_allowed: bool,
@@ -4041,7 +4046,7 @@ async def test_body_aws_fields_are_judged_against_the_image_generation_model_the
             "method": "POST",
             "path": route_path,
             "headers": [],
-            "query_string": b"",
+            "query_string": query_string,
             "route": route,
             "endpoint": getattr(route, "endpoint"),
             "path_params": {},

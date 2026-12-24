@@ -2619,15 +2619,24 @@ def _raise_malformed_listing_filter_return(error: MalformedListingFilterReturn) 
 def _reject_caller_aws_fields_the_template_model_does_not_opt_in(
     caller_aws_fields: tuple[tuple[str, object], ...],
     model_before_template: object,
-    template_model: object,
+    request_fields: Mapping[str, object],
+    call_type: CallTypesLiteral,
     team_id: str | None,
 ) -> None:
+    template_model: Final = request_fields.get("model")
     if not isinstance(template_model, str) or template_model == model_before_template:
         return
     from litellm.proxy.proxy_server import current_general_settings, llm_router
 
     error: Final = unopted_aws_field_error(
-        caller_aws_fields, template_model, current_general_settings(), llm_router, team_id
+        caller_aws_fields,
+        template_model,
+        current_general_settings(),
+        llm_router,
+        team_id,
+        runs_as_batch=call_type == "acompletion"
+        and "api_key" not in request_fields
+        and "api_base" not in request_fields,
     )
     if error is not None:
         raise ProxyException(
@@ -4259,7 +4268,7 @@ class ProxyLogging:
                 call_type=call_type,
             )
             _reject_caller_aws_fields_the_template_model_does_not_opt_in(
-                caller_aws_fields, model_before_template, request_fields.get("model"), user_api_key_dict.team_id
+                caller_aws_fields, model_before_template, request_fields, call_type, user_api_key_dict.team_id
             )
 
         # Snapshotted here, before _maybe_execute_pipelines or any guardrail in

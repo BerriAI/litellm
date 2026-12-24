@@ -469,18 +469,27 @@ def _dispatch_served_models(
             return (name,)
 
 
+def _served_image_default(dispatch: HandlerDispatch, settings: Mapping[str, object], cli_model: object) -> object:
+    if dispatch.kind not in _IMAGE_DEFAULT_MODEL_KINDS:
+        return None
+    image_default: Final = settings.get("image_generation_model")
+    handler_pick: Final = resolve_inference_model(
+        None, settings, cli_model if isinstance(cli_model, str) else None, dispatch.url_model, kind=dispatch.kind
+    )
+    return image_default if handler_pick == image_default else None
+
+
 def _handler_served_models(
     dispatch: HandlerDispatch | None,
     settings: Mapping[str, object],
+    cli_model: object,
     valid_token: UserAPIKeyAuth,
     group_alias: object,
 ) -> tuple[str, ...]:
     if dispatch is None:
         return ()
-    kind_default: Final = (
-        settings.get("image_generation_model") if dispatch.kind in _IMAGE_DEFAULT_MODEL_KINDS else None
-    )
-    names: Final = (name for name in (dispatch.url_model, kind_default) if isinstance(name, str) and name)
+    image_default: Final = _served_image_default(dispatch, settings, cli_model)
+    names: Final = (name for name in (dispatch.url_model, image_default) if isinstance(name, str) and name)
     return tuple(
         itertools.chain.from_iterable(
             _dispatch_served_models(name, dispatch, valid_token, group_alias) for name in names
@@ -501,9 +510,10 @@ async def body_check_served_models(
     )
     router_settings: Final[Mapping[str, object]] = settings if isinstance(settings, Mapping) else MappingProxyType({})
     general_settings: Final = proxy.general_settings_view()
+    cli_model: Final = proxy.user_model_view()
     selected: Final = (
         request_data.get("model"),
-        proxy.user_model_view(),
+        cli_model,
         general_settings.get("completion_model"),
     )
     group_alias: Final = router_settings.get("model_group_alias")
@@ -512,7 +522,7 @@ async def body_check_served_models(
         for name in selected
         if isinstance(name, str) and name
     )
-    served_by_handler: Final = _handler_served_models(dispatch, general_settings, valid_token, group_alias)
+    served_by_handler: Final = _handler_served_models(dispatch, general_settings, cli_model, valid_token, group_alias)
     return BodyCheckServedModels(
         models=tuple(dict.fromkeys((*served, *served_by_handler))),
         fallback_models=tuple(

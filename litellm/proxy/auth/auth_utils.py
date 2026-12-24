@@ -1490,10 +1490,14 @@ def unopted_aws_field_error(
     general_settings: Mapping[str, object],
     llm_router: Router | None,
     team_id: str | None,
+    *,
+    runs_as_batch: bool,
 ) -> ValueError | None:
     if not fields or general_settings.get("allow_client_side_credentials") is True:
         return None
-    aws_groups: Final = _resolve_opt_in_groups((served_model,), (), llm_router, team_id, runs_as_batch=False).aws
+    aws_groups: Final = _resolve_opt_in_groups(
+        (served_model,), (), llm_router, team_id, runs_as_batch=runs_as_batch
+    ).aws
     unopted: Final = next(
         (
             param

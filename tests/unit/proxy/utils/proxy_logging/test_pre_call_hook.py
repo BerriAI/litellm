@@ -1069,22 +1069,29 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "front_matter, body_fields, is_allowed",
+    "front_matter, call_type, body_fields, is_allowed",
     [
-        ("model: pinned-bedrock", {"aws_region_name": "us-west-2"}, False),
+        ("model: pinned-bedrock", "acompletion", {"aws_region_name": "us-west-2"}, False),
         (
             "model: pinned-bedrock",
+            "acompletion",
             {"aws_access_key_id": None, "aws_secret_access_key": None, "aws_session_token": None},
             False,
         ),
-        ("model: region-optin", {"aws_region_name": "us-west-2"}, True),
-        ("model: pinned-bedrock\naws_region_name: us-west-2", {}, True),
+        ("model: pinned-bedrock", "aresponses", {"aws_region_name": "us-west-2"}, False),
+        ("model: region-optin", "acompletion", {"aws_region_name": "us-west-2"}, True),
+        ("model: pinned-bedrock\naws_region_name: us-west-2", "acompletion", {}, True),
+        ("model: region-optin,pinned-bedrock", "acompletion", {"aws_region_name": "us-west-2"}, False),
+        ("model: region-optin,pinned-bedrock", "aresponses", {"aws_region_name": "us-west-2"}, True),
     ],
     ids=[
         "template_swaps_in_pinned_group_with_body_region",
         "template_swaps_in_pinned_group_with_null_body_keys",
+        "responses_template_swaps_in_pinned_group",
         "template_swaps_in_opted_in_group",
         "template_sets_its_own_region",
+        "chat_batches_a_comma_template_model_into_a_pinned_member",
+        "responses_serves_a_comma_named_opted_in_group_whole",
     ],
 )
 async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_swaps_in(
@@ -1092,6 +1099,7 @@ async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_sw
     make_user_api_key_auth,
     monkeypatch: pytest.MonkeyPatch,
     front_matter: str,
+    call_type: CallTypesLiteral,
     body_fields: dict[str, object],
     is_allowed: bool,
 ) -> None:
@@ -1120,6 +1128,10 @@ async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_sw
                     "model_name": "region-optin",
                     "litellm_params": {**bedrock_params, "configurable_clientside_auth_params": ["aws_region_name"]},
                 },
+                {
+                    "model_name": "region-optin,pinned-bedrock",
+                    "litellm_params": {**bedrock_params, "configurable_clientside_auth_params": ["aws_region_name"]},
+                },
                 {"model_name": "openai-chat", "litellm_params": {"model": "openai/gpt-6-luna"}},
             ]
         ),
@@ -1138,15 +1150,16 @@ async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_sw
         )
     )
     messages: Final = [{"role": "user", "content": "hi"}]
+    prompt_input: Final = {"input": "hi"} if call_type == "aresponses" else {"messages": list(messages)}
     data: Final = {
         "model": "openai-chat",
-        "messages": list(messages),
+        **prompt_input,
         "prompt_id": "swap_prompt",
         "litellm_logging_obj": Logging(
             model="openai-chat",
             messages=list(messages),
             stream=False,
-            call_type="acompletion",
+            call_type=call_type,
             start_time=datetime(2026, 1, 1),
             litellm_call_id="call-id",
             function_id="function-id",
@@ -1156,11 +1169,11 @@ async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_sw
 
     if is_allowed:
         result: Final = await proxy_logging.pre_call_hook(
-            user_api_key_dict=make_user_api_key_auth(), data=data, call_type="acompletion"
+            user_api_key_dict=make_user_api_key_auth(), data=data, call_type=call_type
         )
         assert result is not None and result["model"] != "openai-chat"
         return
     with pytest.raises(ProxyException) as rejection:
-        await proxy_logging.pre_call_hook(user_api_key_dict=make_user_api_key_auth(), data=data, call_type="acompletion")
+        await proxy_logging.pre_call_hook(user_api_key_dict=make_user_api_key_auth(), data=data, call_type=call_type)
     assert int(rejection.value.code) == 401
     assert next(iter(body_fields)) in str(rejection.value)
