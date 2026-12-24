@@ -1947,6 +1947,17 @@ class _UpstreamClosingStreamingResponse(StreamingResponse):
                         verbose_proxy_logger.debug("error closing streaming generator: %s", e)
 
 
+def _mark_first_stream_frame_refused(request: Request | None) -> None:
+    if request is not None:
+        request.state.litellm_first_stream_frame_refused = True  # rebind-ok: per-request proxy state
+
+
+def first_stream_frame_refused(request: Request | None) -> bool:
+    """Whether ``create_response`` closed the stream itself to answer its first frame's error as JSON,
+    which the stream's generator would otherwise read as the caller leaving."""
+    return request is not None and getattr(request.state, "litellm_first_stream_frame_refused", False) is True
+
+
 class _ClientDisconnectedBeforeFirstChunk(Exception):
     """Client went away while the first chunk of a streamed response was being buffered.
 
@@ -2406,6 +2417,7 @@ async def create_response(
                     )
 
                     # Consume and close generator (avoid resource leak)
+                    _mark_first_stream_frame_refused(request)
                     try:
                         await generator.aclose()
                     except Exception:

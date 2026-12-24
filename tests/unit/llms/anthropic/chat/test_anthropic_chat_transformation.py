@@ -7350,13 +7350,34 @@ def test_vertex_ai_keeps_billing_blocks_out_of_the_cached_system_prefix(module_p
     assert _system_sent_upstream(module_path, class_name, billing_text) == ["real system prompt"]
 
 
-@pytest.mark.parametrize(("module_path", "class_name"), (*_BILLING_KEEPING_HOSTS, *_VERTEX_HOSTS))
-@pytest.mark.parametrize("billing_text", (BILLING_HEADER_BLOCK["text"], *_BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS))
+@pytest.mark.parametrize(
+    ("module_path", "class_name", "billing_text"),
+    (
+        *((*host, BILLING_HEADER_BLOCK["text"]) for host in _BILLING_KEEPING_HOSTS),
+        *(
+            (*host, billing_text)
+            for host, billing_text in itertools.product(
+                (*_BILLING_KEEPING_HOSTS, *_VERTEX_HOSTS), _BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS
+            )
+        ),
+    ),
+)
 def test_a_billing_prefixed_block_after_the_first_system_block_reaches_the_model(module_path, class_name, billing_text):
     """Only a block that leads the system prompt is billing metadata. Later text is the caller's instruction."""
     assert _system_sent_upstream(module_path, class_name, billing_text, texts_ahead=("be terse",)) == [
         "be terse",
         billing_text,
+        "real system prompt",
+    ]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), _VERTEX_HOSTS)
+def test_vertex_ai_keeps_claude_codes_billing_block_out_of_the_cached_prefix_after_other_system_text(
+    module_path, class_name
+):
+    """A hook or gateway can put its own text ahead of Claude Code's block, whose cch differs per conversation."""
+    assert _system_sent_upstream(module_path, class_name, BILLING_HEADER_BLOCK["text"], texts_ahead=("be terse",)) == [
+        "be terse",
         "real system prompt",
     ]
 

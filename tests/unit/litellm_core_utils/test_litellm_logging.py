@@ -11386,6 +11386,25 @@ def test_get_error_information_logs_http_status_for_context_window_overflow():
     assert (overflow.code, info["error_code"]) == ("context_length_exceeded", "400")
 
 
+def test_get_error_information_keeps_overflow_code_when_the_error_has_no_http_status():
+    """A streamed reply that overflows after HTTP 200 raises an error with the overflow
+    code and no status, so the code is the only error code there is to log."""
+    import httpx
+    import openai
+
+    from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+
+    mid_stream_overflow = openai.APIError(
+        message="This model's maximum context length is 8192 tokens",
+        request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"),
+        body={"code": "context_length_exceeded"},
+    )
+
+    info = StandardLoggingPayloadSetup.get_error_information(original_exception=mid_stream_overflow)
+
+    assert (getattr(mid_stream_overflow, "status_code", None), info["error_code"]) == (None, "context_length_exceeded")
+
+
 def test_get_error_information_prefers_message_attribute_over_empty_str():
     """error_message must come from a populated ``.message`` even when the
     exception's __str__ is empty — guards classes that store the text on

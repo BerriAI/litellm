@@ -520,8 +520,9 @@ def _inherited_unset_prices(
         and field not in superseded
         and not (sets_flat_input and _discounts_an_own_cache_rate(field, resolved, backend_entry))
         and not (
-            _discounts_an_own_cache_rate(flat_batch_field(field), resolved, backend_entry)
-            and carries_half_of_its_real_time_rate(backend_entry, flat_batch_field(field))
+            field == flat_batch_field(field)
+            and _discounts_an_own_cache_rate(field, resolved, backend_entry)
+            and carries_half_of_its_real_time_rate(backend_entry, field)
         )
     }
 

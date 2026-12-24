@@ -221,6 +221,8 @@ def test_a_route_limited_key_does_not_get_what_would_add_to_a_route_it_can_reach
         Permission.MCP_AUDIT_READ,
         Permission.MCP_TOOLSET_READ,
         Permission.MCP_TOOLSET_WRITE,
+        Permission.MCP_SERVER_DELETE,
+        Permission.MCP_SUBMISSION_DECIDE,
         Permission.GUARDRAIL_READ,
         Permission.GUARDRAIL_TEST,
         Permission.GUARDRAIL_CREATE,
