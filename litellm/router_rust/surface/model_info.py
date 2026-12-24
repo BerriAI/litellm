@@ -12,8 +12,8 @@ counters' keys are the ``router_usage`` store's. What lives in this process is a
 query asks for it, at query time: the cost map (``get_model_info``, ``litellm.model_cost``),
 provider resolution, the wildcard pattern routes, what the background refresh discovered, and a
 group deployment's validated params, supported params, endpoints, fast mode and reasoning efforts.
-``ModelGroupInfo`` is built here from the group's first deployment (its validation is the model's)
-and takes what router-core's merge assigned.
+``ModelGroupInfo`` is built here from the group's first deployment (its validation is the model's,
+and a field whose value it rejects takes its default) and takes what router-core's merge assigned.
 
 Still the Python router core's rules here: the model group alias a group-info query resolves
 first (the alias map is the registry's live Python objects), the cache of discovered limits, the
@@ -31,7 +31,7 @@ from operator import itemgetter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Union, cast  # noqa: TID251  # the core's own signatures, ported unchanged
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import overload
 
 import litellm
@@ -157,12 +157,36 @@ def _without_unpriced_bedrock_base_model(entry: object) -> object:
 
 
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
-def _warn_ignored_description(model_group: str, value_type: str) -> None:
+def _warn_ignored_model_info(model_group: str, field: str, value_type: str, problem: str) -> None:
     verbose_router_logger.warning(
-        "model_info.description of a deployment of %s is %s, not a string, so the model group ignores it",
+        "model_info.%s of a deployment of %s is %s, %s, so the model group ignores it",
+        field,
         model_group,
         value_type,
+        problem,
     )
+
+
+def _first_problem_by_field(error: ValidationError) -> Mapping[str, str]:
+    located: Final = tuple((str(detail["loc"][0]), detail["msg"]) for detail in error.errors() if detail["loc"])
+    return MappingProxyType({field: problem for field, problem in reversed(located)})
+
+
+def _readable_group_info(model_group: str, seed: Mapping[str, object]) -> ModelGroupInfo:
+    """``ModelGroupInfo`` from the group's first entry, leaving out each field whose value it cannot read, so
+    that field takes its default instead of failing the group."""
+    try:
+        return ModelGroupInfo(**seed)
+    except ValidationError as error:
+        unreadable: Final = _first_problem_by_field(error)
+        for field, problem in unreadable.items():
+            _warn_ignored_model_info(
+                model_group,
+                field,
+                json_type_description(seed.get(field)),
+                f"which the model group cannot read ({problem})",
+            )
+        return ModelGroupInfo(**without(seed, *unreadable))
 
 
 def _configured_model_info(deployment: Mapping[str, object]) -> Mapping[str, object]:
@@ -321,6 +345,7 @@ class _GroupBuild:
     """One group-info merge as the host answers it: the deployments it reads, each one's validated
     params once its first lookup builds them, and the group built from the first deployment."""
 
+    model_group: str
     model_list: "Sequence[dict[str, Any]]"  # mutable-ok: the stored entries, read only
     team_id: str | None
     provider_base_model_rows: Sequence[Mapping[str, str]]
@@ -479,7 +504,7 @@ class HostModelInfo:
         configured_descriptions: Final = tuple(_configured_model_info(m).get("description") for m in model_list)
         description: Final[str | None] = next((d for d in configured_descriptions if isinstance(d, str)), None)
         for ignored in (d for d in configured_descriptions if d is not None and not isinstance(d, str)):
-            _warn_ignored_description(model_group, json_type_description(ignored))
+            _warn_ignored_model_info(model_group, "description", json_type_description(ignored), "not a string")
         # The wildcard check is asked only for a deployment that is not the group's by name.
         pattern_routes: Final = (
             not serves_team_deployments
@@ -488,6 +513,7 @@ class HostModelInfo:
         )
         wire: Final = _Wire()
         group: Final = _GroupBuild(
+            model_group=model_group,
             model_list=model_list,
             team_id=team_id,
             provider_base_model_rows=_provider_base_model_rows(model_list, reads_params_base_model=False),
@@ -561,9 +587,8 @@ class HostModelInfo:
                 }
             case "group_seed":
                 entry: Final[object] = wire.from_wire(step["info"])
-                seed: Final = cast(dict[str, Any], entry)  # cast-ok: the first deployment's entry
-                fields: Final = without(seed, "mode") if _has_unreadable_mode(seed) else seed
-                group.info = ModelGroupInfo(**fields)  # rebind-ok: the merge's state, built from the first deployment
+                seed: Final = cast(Mapping[str, object], entry)  # cast-ok: the first deployment's entry
+                group.info = _readable_group_info(group.model_group, seed)  # rebind-ok: the merge's state
                 return group.info.model_dump(mode="json", include=set(_GROUP_COMPARED_FIELDS))
             case "reasoning_intersect":
                 current: Final = cast("Sequence[str] | None", step["current"])  # cast-ok: plain JSON efforts

@@ -2271,6 +2271,121 @@ def test_model_group_info_warns_once_with_the_type_of_a_description_it_ignores(
     ]
 
 
+def _local_coder_deployment(model_group: str, model_info: Mapping[str, object], index: int = 0) -> dict[str, object]:
+    return {
+        "model_name": model_group,
+        "litellm_params": {
+            "model": f"hosted_vllm/{model_group}-{index}",
+            "api_base": f"https://{model_group}-{index}.example/v1",
+        },
+        "model_info": dict(model_info),
+    }
+
+
+@pytest.mark.parametrize(
+    ("unreadable", "default", "kept"),
+    [
+        ({"tpm": "many"}, None, {"max_output_tokens": 4096}),
+        ({"rpm": "many"}, None, {"max_output_tokens": 4096}),
+        ({"itpm": "many"}, None, {"max_output_tokens": 4096}),
+        ({"otpm": "many"}, None, {"max_output_tokens": 4096}),
+        ({"max_input_tokens": "lots"}, None, {"max_output_tokens": 4096}),
+        ({"max_output_tokens": "abc"}, None, {"max_input_tokens": 8192}),
+        ({"input_cost_per_pixel": "abc"}, None, {"max_output_tokens": 4096}),
+        ({"supports_vision": "maybe"}, False, {"max_output_tokens": 4096}),
+        ({"supports_function_calling": "maybe"}, False, {"max_output_tokens": 4096}),
+        ({"supported_openai_params": "temperature"}, [], {"max_output_tokens": 4096}),
+    ],
+    ids=[
+        "tpm",
+        "rpm",
+        "itpm",
+        "otpm",
+        "max_input_tokens",
+        "max_output_tokens",
+        "input_cost_per_pixel",
+        "supports_vision",
+        "supports_function_calling",
+        "supported_openai_params",
+    ],
+)
+def test_model_group_info_ignores_a_model_info_value_it_cannot_read(
+    unreadable: Mapping[str, object], default: object, kept: Mapping[str, object]
+) -> None:
+    model_group: Final = f"local-coder-{uuid.uuid4().hex}"
+    router: Final = Router(model_list=[_local_coder_deployment(model_group, {**unreadable, **kept})])
+
+    info: Final = router.registry().group(model_group)
+
+    assert info is not None
+    assert {field: getattr(info, field) for field in (*unreadable, *kept)} == {
+        **dict.fromkeys(unreadable, default),
+        **kept,
+    }
+
+
+@pytest.mark.parametrize(
+    "model_info",
+    [{"model_group": 123}, {"model_group": "renamed", "providers": ["made-up"]}],
+    ids=["numbered-group", "renamed-group-and-providers"],
+)
+def test_model_group_info_names_the_group_and_providers_the_router_chose(model_info: Mapping[str, object]) -> None:
+    model_group: Final = f"real-name-{uuid.uuid4().hex}"
+    router: Final = Router(model_list=[_local_coder_deployment(model_group, model_info)])
+
+    info: Final = router.registry().group(model_group)
+
+    assert info is not None
+    assert (info.model_group, info.providers) == (model_group, ["hosted_vllm"])
+
+
+@pytest.mark.parametrize("readable_first", [True, False], ids=["readable-first", "unreadable-first"])
+@pytest.mark.parametrize(
+    ("field", "readable", "unreadable"),
+    [
+        ("tpm", 5, "many"),
+        ("max_input_tokens", 8192, "lots"),
+        ("max_output_tokens", 4096, "abc"),
+        ("supported_openai_params", ["temperature"], "temperature"),
+    ],
+    ids=["tpm", "max_input_tokens", "max_output_tokens", "supported_openai_params"],
+)
+def test_model_group_info_ignores_a_value_it_cannot_read_on_either_deployment(
+    field: str, readable: object, unreadable: object, readable_first: bool
+) -> None:
+    model_group: Final = f"local-coder-{uuid.uuid4().hex}"
+    values: Final = (readable, unreadable) if readable_first else (unreadable, readable)
+    router: Final = Router(
+        model_list=[_local_coder_deployment(model_group, {field: value}, index) for index, value in enumerate(values)]
+    )
+
+    info: Final = router.registry().group(model_group)
+
+    assert info is not None
+    assert getattr(info, field) == readable
+
+
+def test_model_group_info_warns_once_per_model_info_field_it_cannot_read(caplog: pytest.LogCaptureFixture) -> None:
+    model_group: Final = f"local-coder-{uuid.uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            _local_coder_deployment(model_group, {"tpm": "many", "supports_vision": "maybe", "max_output_tokens": 4096})
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        router.registry().group(model_group)
+        router.registry().group(model_group)
+
+    warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    fields: Final = sorted(
+        warning.partition(f" of a deployment of {model_group} is a string, ")[0] for warning in warnings
+    )
+    assert fields == ["model_info.supports_vision", "model_info.tpm"], warnings
+    assert all("which the model group cannot read (" in warning for warning in warnings), warnings
+    assert not any("many" in warning or "maybe" in warning for warning in warnings), warnings
+
+
 @pytest.mark.parametrize("chat_deployment_first", [True, False])
 def test_model_group_info_lists_batch_for_a_mixed_chat_and_batch_group(chat_deployment_first: bool):
     chat: Final = _azure_sku_deployment(

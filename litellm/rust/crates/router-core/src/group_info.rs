@@ -85,24 +85,6 @@ fn add(total: Option<Value>, value: &Value) -> Result<Value, Error> {
     Ok(Number::from_f64(sum).map_or(Value::Null, Value::Number))
 }
 
-/// `left > right`, for numbers or strings; any other pair raises `TypeError`.
-fn greater(left: &Value, right: &Value) -> Result<bool, Error> {
-    if let (Some(left), Some(right)) = (arithmetic(left), arithmetic(right)) {
-        return Ok(left.as_f64().unwrap_or(0.0) > right.as_f64().unwrap_or(0.0));
-    }
-    if let (Value::String(left), Value::String(right)) = (left, right) {
-        return Ok(left > right);
-    }
-    Err(model_info_error(
-        "TypeError",
-        format!(
-            "'>' not supported between instances of '{}' and '{}'",
-            type_name(left),
-            type_name(right)
-        ),
-    ))
-}
-
 /// `_cost_value_as_float`: `float(value)`, or `None` when it is unset or not a number.
 fn cost_as_float(value: Option<&Value>) -> Option<f64> {
     match value? {
@@ -169,16 +151,20 @@ impl Merged {
         self.assignments.insert(field.to_owned(), value);
     }
 
-    /// `if info.get(field) is not None and info[field] > group.field (or group.field is None)`.
-    fn widen(&mut self, field: &str, info: &Map<String, Value>) -> Result<(), Error> {
-        let Some(value) = info.get(field).filter(|value| !value.is_null()) else {
-            return Ok(());
+    /// `group.field = info[field]` when that is a number above `group.field`, or `group.field` is
+    /// unset. A value that is no number is one the group cannot read, so it never widens it.
+    fn widen(&mut self, field: &str, info: &Map<String, Value>) {
+        let Some((value, number)) = info
+            .get(field)
+            .and_then(|value| Some((value, arithmetic(value)?)))
+        else {
+            return;
         };
-        let current = self.get(field);
-        if current.is_null() || greater(value, current)? {
+        let wider = arithmetic(self.get(field))
+            .is_none_or(|current| number.as_f64().unwrap_or(0.0) > current.as_f64().unwrap_or(0.0));
+        if wider {
             self.set(field, value.clone());
         }
-        Ok(())
     }
 
     /// The cost `field` widened to `float(info[field])` when that exceeds `group.field or 0.0`.
@@ -307,7 +293,7 @@ pub async fn model_group_info(
 
         match merged.as_mut() {
             None => {
-                let mut seed = Map::new();
+                let mut seed = model_info.clone();
                 seed.insert(
                     "model_group".to_owned(),
                     Value::String(query.user_facing_model_group_name.clone()),
@@ -316,7 +302,6 @@ pub async fn model_group_info(
                     "providers".to_owned(),
                     Value::Array(vec![llm_provider.clone()]),
                 );
-                seed.extend(model_info.clone());
                 seed.insert("description".to_owned(), query.description.clone());
                 seed.insert(
                     "supports_continuation".to_owned(),
@@ -347,8 +332,8 @@ pub async fn model_group_info(
                     providers.push(llm_provider.clone());
                     group.set("providers", Value::Array(providers));
                 }
-                group.widen("max_input_tokens", &model_info)?;
-                group.widen("max_output_tokens", &model_info)?;
+                group.widen("max_input_tokens", &model_info);
+                group.widen("max_output_tokens", &model_info);
                 group.widen_cost("input_cost_per_token", &model_info);
                 group.widen_cost("output_cost_per_token", &model_info);
                 for field in [
@@ -364,7 +349,7 @@ pub async fn model_group_info(
                 }
                 if let Some(params) = model_info
                     .get("supported_openai_params")
-                    .filter(|params| !params.is_null())
+                    .filter(|params| params.is_array())
                 {
                     group.set("supported_openai_params", params.clone());
                 }
@@ -435,7 +420,7 @@ pub async fn model_group_info(
         }
 
         for ((_, total), value) in totals.iter_mut().zip(deployment) {
-            if let Some(value) = value {
+            if let Some(value) = value.filter(|value| arithmetic(value).is_some()) {
                 *total = Some(add(total.take(), &value)?);
             }
         }
@@ -600,10 +585,10 @@ mod tests {
 
     use super::*;
 
-    /// One deployment whose merged model info carries `description`, keeping the group seed it is
-    /// asked to build.
+    /// One deployment with the given merged model info, keeping the group seed it is asked to
+    /// build.
     struct SeedRecorder {
-        description: Value,
+        model_info: Value,
         seed: Mutex<Option<Map<String, Value>>>,
     }
 
@@ -611,7 +596,7 @@ mod tests {
         async fn find_model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
             Ok(match lookup {
                 ModelInfoLookup::GroupDeployment { .. } => json!({
-                    "model_info": {"description": self.description},
+                    "model_info": self.model_info,
                     "litellm_model": "gpt-4",
                     "llm_provider": "openai",
                 }),
@@ -625,22 +610,24 @@ mod tests {
     }
 
     #[rstest]
-    #[case::number(json!(12345))]
-    #[case::null(Value::Null)]
-    #[case::another_string(json!("A description the query did not choose"))]
+    #[case::numbered_description(json!({"description": 12345}))]
+    #[case::null_description(json!({"description": null}))]
+    #[case::another_description(json!({"description": "A description the query did not choose"}))]
+    #[case::renamed_group(json!({"model_group": "renamed", "providers": ["made-up"]}))]
+    #[case::numbered_group(json!({"model_group": 123, "providers": "openai"}))]
     #[tokio::test]
-    async fn the_group_seed_carries_the_description_the_query_chose(
-        #[case] deployment_description: Value,
+    async fn the_group_seed_carries_what_the_query_chose_over_the_model_info(
+        #[case] model_info: Value,
     ) {
         let host = SeedRecorder {
-            description: deployment_description,
+            model_info,
             seed: Mutex::default(),
         };
         let query = GroupInfoQuery {
-            model_group: "reviewer".to_owned(),
+            model_group: "reviewer-backend".to_owned(),
             user_facing_model_group_name: "reviewer".to_owned(),
             description: json!("Fast default for code review"),
-            deployments: vec![json!({"model_name": "reviewer"})],
+            deployments: vec![json!({"model_name": "reviewer-backend"})],
             ..GroupInfoQuery::default()
         };
 
@@ -648,9 +635,72 @@ mod tests {
 
         let seed = host.seed.lock().unwrap().take().unwrap();
         assert_eq!(
-            seed.get("description"),
-            Some(&json!("Fast default for code review"))
+            (
+                seed.get("model_group"),
+                seed.get("providers"),
+                seed.get("description")
+            ),
+            (
+                Some(&json!("reviewer")),
+                Some(&json!(["openai"])),
+                Some(&json!("Fast default for code review"))
+            )
         );
+    }
+
+    /// Deployments with the given merged model infos, answering the group seed with the seed as
+    /// it was asked.
+    struct Deployments(Vec<Value>);
+
+    impl RegistryHost for Deployments {
+        async fn find_model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
+            Ok(match lookup {
+                ModelInfoLookup::GroupDeployment { index, .. } => json!({
+                    "model_info": self.0[*index],
+                    "litellm_model": "gpt-4",
+                    "llm_provider": "openai",
+                }),
+                ModelInfoLookup::GroupSeed { info } => Value::Object(info.clone()),
+                _ => json!({}),
+            })
+        }
+    }
+
+    #[rstest]
+    #[case::tpm("tpm", json!(5), json!("many"), Some(json!(5)))]
+    #[case::rpm("rpm", json!(5), json!({"per": "minute"}), Some(json!(5)))]
+    #[case::max_input_tokens("max_input_tokens", json!(4096), json!("lots"), None)]
+    #[case::max_output_tokens("max_output_tokens", json!(4096), json!(["8192"]), None)]
+    #[case::supported_openai_params(
+        "supported_openai_params",
+        json!(["temperature"]),
+        json!("temperature"),
+        None
+    )]
+    #[tokio::test]
+    async fn a_later_deployment_value_the_group_cannot_read_is_ignored(
+        #[case] field: &str,
+        #[case] first: Value,
+        #[case] later: Value,
+        #[case] assigned: Option<Value>,
+    ) {
+        let model_infos = vec![json!({ field: first }), json!({ field: later })];
+        let query = GroupInfoQuery {
+            model_group: "reviewer".to_owned(),
+            user_facing_model_group_name: "reviewer".to_owned(),
+            deployments: model_infos
+                .iter()
+                .map(|info| json!({"model_name": "reviewer", "model_info": info}))
+                .collect(),
+            ..GroupInfoQuery::default()
+        };
+
+        let group = model_group_info(&Deployments(model_infos), &query)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(group.assignments.get(field), assigned.as_ref());
     }
 
     #[test]

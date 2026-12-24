@@ -705,14 +705,16 @@ def test_codex_service_tiers_resolved_via_internal_team_key(client, auth_as, pat
 
 
 @pytest.mark.parametrize("params", [{}, {"scope": "expand"}], ids=["default", "expanded"])
-def test_codex_catalog_lists_a_model_whose_configured_description_is_not_a_string(
+def test_codex_catalog_lists_models_whose_configured_model_info_the_group_cannot_read(
     client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, params: Mapping[str, str]
 ) -> None:
     vllm: Final = {"model": "hosted_vllm/qa-local-coder", "api_base": "https://vllm.example/v1"}
+    rate_limited_vllm: Final = {"model": "hosted_vllm/qa-rate-limited-coder", "api_base": "https://vllm.example/v1"}
     router: Final = Router(
         model_list=[
             {"model_name": "numbered", "litellm_params": vllm, "model_info": {"description": 12345}},
             {"model_name": "described", "litellm_params": vllm, "model_info": {"description": "A local coder"}},
+            {"model_name": "rate-limited", "litellm_params": rate_limited_vllm, "model_info": {"tpm": "many"}},
         ]
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
@@ -725,7 +727,7 @@ def test_codex_catalog_lists_a_model_whose_configured_description_is_not_a_strin
         response: Final = client.get("/v1/models", params={**params, "client_version": "0.180.0"})
 
     assert response.status_code == 200, response.text
-    assert sorted(model["slug"] for model in response.json()["models"]) == ["described", "numbered"]
+    assert sorted(model["slug"] for model in response.json()["models"]) == ["described", "numbered", "rate-limited"]
 
 
 OPENROUTER_BASE: Final = "https://openrouter.ai/api/v1"
