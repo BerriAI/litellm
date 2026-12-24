@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final
 
@@ -6,6 +7,7 @@ import pytest
 import respx
 
 import litellm
+from litellm._internal_context import pinned_billing_time
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
@@ -155,10 +157,30 @@ def test_apimart_api_base_autodetects_provider(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.parametrize("model", APIMART_MODELS)
-def test_apimart_bills_the_listed_rates(model: str):
-    assert _cost(model, 100_000, 100_000, 40_000) == pytest.approx(
-        _expected_cost(litellm.model_cost[model], 100_000, 100_000, 40_000)
-    )
+def test_apimart_bills_the_listed_rates(model: str) -> None:
+    with pinned_billing_time(datetime(2026, 12, 23, 13, 59, tzinfo=timezone.utc)):
+        assert _cost(model, 100_000, 100_000, 40_000) == pytest.approx(
+            _expected_cost(litellm.model_cost[model], 100_000, 100_000, 40_000)
+        )
+
+
+@pytest.mark.parametrize("model", ("apimart/deepseek-v4-pro", "apimart/deepseek-v4.1-flash"))
+@pytest.mark.parametrize(
+    ("moment", "multiplier"),
+    [
+        (datetime(2026, 12, 23, 14, 0, tzinfo=timezone.utc), 0.5),
+        (datetime(2026, 12, 23, 23, 59, tzinfo=timezone.utc), 0.5),
+        (datetime(2026, 12, 24, 0, 0, tzinfo=timezone.utc), 1.0),
+    ],
+    ids=["14:00", "23:59", "00:00"],
+)
+def test_apimart_deepseek_bills_half_price_from_1400_utc_until_midnight(
+    model: str, moment: datetime, multiplier: float
+) -> None:
+    """APIMart discounts input, cached input, and output daily (https://apimart.ai/model/llm/deepseek, 2026-12-23)."""
+    standard: Final = _expected_cost(litellm.model_cost[model], 100_000, 100_000, 40_000)
+    with pinned_billing_time(moment):
+        assert _cost(model, 100_000, 100_000, 40_000) == pytest.approx(standard * multiplier)
 
 
 @pytest.mark.parametrize(("model", "tier"), sorted(_LONG_CONTEXT_TIERS.items()))

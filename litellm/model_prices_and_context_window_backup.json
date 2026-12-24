@@ -29222,6 +29222,12 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 393216,
         "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 5.145e-08,
+            "hours_utc": "14:00-00:00",
+            "input_cost_per_token": 5.143e-07,
+            "output_cost_per_token": 1.54285e-06
+        },
         "output_cost_per_token": 3.0857e-06,
         "reasoning_effort_levels": [
             "low",
@@ -29242,6 +29248,12 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 393216,
         "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 2.25e-09,
+            "hours_utc": "14:00-00:00",
+            "input_cost_per_token": 1.143e-07,
+            "output_cost_per_token": 4.5715e-07
+        },
         "output_cost_per_token": 9.143e-07,
         "reasoning_effort_levels": [
             "low",
