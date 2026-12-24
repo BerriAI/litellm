@@ -1,5 +1,7 @@
+import functools
 import itertools
 import re
+import weakref
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
@@ -7,6 +9,7 @@ from typing import Final
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.deployment_pricing import deployment_pricing_models, str_keyed
+from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version
 from litellm.litellm_core_utils.model_latest_aliases import (
     DATED_SNAPSHOT_SUFFIX,
     expand_model_latest_alias,
@@ -233,7 +236,30 @@ def latest_alias_counted_models(model: str, llm_router: RegistryReader | None, t
     if llm_router is None or len(expanded) == 1:
         return expanded
     registry: Final = llm_router.registry()
-    mapped: Final = _router_mapped_names(model, registry)
+    return _counted_models_at(
+        model,
+        weakref.ref(llm_router),
+        team_id,
+        _router_mapped_names(model, registry),
+        registry.version,
+        model_cost_version(apply_due_prices=False),
+    )
+
+
+@functools.lru_cache(maxsize=4096)
+def _counted_models_at(
+    model: str,
+    llm_router: "weakref.ref[RegistryReader]",
+    team_id: str | None,
+    mapped: tuple[str, ...] | None,
+    _registry_version: int,
+    _cost_map: ModelCostVersion,
+) -> tuple[str, ...]:
+    expanded: Final = expand_model_latest_alias(model)
+    reader: Final = llm_router()
+    if reader is None:
+        return expanded
+    registry: Final = reader.registry()
     served: Final = (
         tuple(map(_serving_model, _own_deployments(model, registry, team_id)))
         if mapped is None
@@ -249,9 +275,9 @@ def latest_alias_versioned_models(
     """
     The models a request for ``model`` is served and counted as, in config order. A config model whose every
     deployment points at one latest alias becomes the config models that point only at the alias's versioned
-    model, and stays itself when there are none. A latest alias that neither a config model nor the caller's team
-    model is named after becomes its versioned name. A name the router's ``model_group_alias`` or a routing group
-    maps stays itself, so the operator's mapping decides.
+    model, and stays itself when there are none or the caller's team has its own model of that name. A latest
+    alias that neither a config model nor the caller's team model is named after becomes its versioned name. A
+    name the router's ``model_group_alias`` or a routing group maps stays itself, so the operator's mapping decides.
     """
     registry: Final = llm_router.registry()
     if _router_mapped_names(model, registry) is not None:
@@ -259,6 +285,8 @@ def latest_alias_versioned_models(
     own: Final = _own_deployments(model, registry, team_id)
     if not own:
         return expand_model_latest_alias(model)[1:]
+    if not all(map(_is_shared_deployment, own)):
+        return ()
     target: Final = _sole_latest_alias_target(underlying for _, underlying in _underlying_models(own))
     if target is None:
         return ()

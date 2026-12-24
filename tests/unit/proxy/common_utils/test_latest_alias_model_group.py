@@ -1336,3 +1336,49 @@ def test_a_latest_name_served_by_a_compact_dated_snapshot_counts_against_its_cos
     )
     router: Final = litellm.Router(model_list=[{"model_name": ALIAS, "litellm_params": {"model": snapshot, "api_key": "k"}}])
     assert latest_alias_counted_models(ALIAS, router, None) == (ALIAS, VERSIONED)
+
+
+def test_a_latest_name_is_counted_again_on_the_cost_map_it_sees_after_the_cost_map_changes() -> None:
+    served: Final = "openai/zz-unlisted-model"
+    router: Final = litellm.Router(model_list=[{"model_name": ALIAS, "litellm_params": {"model": served, "api_key": "k"}}])
+    assert latest_alias_counted_models(ALIAS, router, None) == (ALIAS, VERSIONED)
+    litellm.register_model(
+        {served: {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6}}
+    )
+    assert latest_alias_counted_models(ALIAS, router, None) == (ALIAS,)
+
+
+def test_a_latest_name_is_counted_again_after_the_model_list_or_the_alias_mapping_it_changes() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": ALIAS, "litellm_params": {"model": ELSEWHERE, "api_key": "k"}},
+            {
+                "model_name": ALIAS,
+                "litellm_params": {"model": VERSIONED, "api_key": "k"},
+                "model_info": {"id": "versioned"},
+            },
+            {"model_name": "pinned", "litellm_params": {"model": VERSIONED, "api_key": "k"}},
+        ]
+    )
+    assert latest_alias_counted_models(ALIAS, router, None) == (ALIAS, VERSIONED)
+    _ = router.apply(ChangeSet(delete=["versioned"]))
+    assert latest_alias_counted_models(ALIAS, router, None) == (ALIAS,)
+    _ = router.apply(ChangeSet(settings={"model_group_alias": {ALIAS: "pinned"}}))
+    assert latest_alias_counted_models(ALIAS, router, None) == (ALIAS, VERSIONED)
+
+
+@pytest.mark.parametrize(("caller_team", "served_as"), [("team-1", ()), ("team-2", (VERSIONED,))])
+def test_a_team_model_on_its_own_latest_name_is_served_by_that_team_model_and_not_the_shared_one(
+    caller_team: str, served_as: tuple[str, ...]
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": VERSIONED, "litellm_params": {"model": VERSIONED, "api_key": "k"}},
+            {
+                "model_name": "ours_team-1",
+                "litellm_params": {"model": ALIAS, "api_key": "team-key"},
+                "model_info": {"team_id": "team-1", "team_public_model_name": ALIAS},
+            },
+        ]
+    )
+    assert latest_alias_versioned_models(ALIAS, router, caller_team) == served_as
