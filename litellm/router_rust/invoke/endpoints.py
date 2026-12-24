@@ -31,7 +31,10 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
 )
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
-from litellm.litellm_core_utils.clientside_credential_handler import UPSTREAM_BOUND_PARAMS
+from litellm.litellm_core_utils.clientside_credential_handler import (
+    UPSTREAM_BOUND_PARAMS,
+    blank_request_credentials_over_configured,
+)
 from litellm.litellm_core_utils.core_helpers import (
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
     without,
@@ -1339,7 +1342,9 @@ def _generic_attempt(
     return AttemptCall(plan.host_op, without(final, "silent_model"), kwargs, model_name, group)
 
 
-_SEARCH_PROTECTED_PARAMS: Final = frozenset({"search_provider", "api_key", "api_base", "search_tool_name"})
+_SEARCH_PROTECTED_PARAMS: Final = frozenset(
+    {"search_provider", "api_key", "api_base", "search_tool_name", "litellm_credential_name"}
+)
 
 
 def _search_attempt(
@@ -1365,11 +1370,15 @@ def _search_attempt(
         for key, value in source.items()
         if key not in _SEARCH_PROTECTED_PARAMS and value is not None
     }  # comprehension-ok: the tool's params, then the request's
+    tool_credential: Final = {
+        key: value for key, value in params.items() if key == "litellm_credential_name" and value is not None
+    }
     final: Final = {
         "search_provider": search_provider,
         "api_key": params.get("api_key"),
         "api_base": params.get("api_base"),
         "search_tool_name": params.get("search_tool_name"),
+        **tool_credential,
         **search_params,
     }
     return AttemptCall(plan.host_op, final, kwargs, group, group)
@@ -2816,8 +2825,12 @@ class RustEndpoints:
         deployments: Final = self._group(model)
 
         async def try_list(deployment: Mapping[str, object]) -> object:
+            params: Final = as_dict(deployment.get("litellm_params"))
+            blank: Final = blank_request_credentials_over_configured(
+                kwargs, params, self._core.shaping.default_litellm_params
+            )
             try:
-                return await self._direct("alist_batches", {**as_dict(deployment.get("litellm_params")), **kwargs})
+                return await self._direct("alist_batches", {**params, **without(kwargs, *blank)})
             except Exception:  # noqa: BLE001  # a failing deployment is left out, as the Python router does
                 return None
 

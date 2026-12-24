@@ -217,6 +217,12 @@ it("lists every person behind a team's merged PRs when a client is picked", () =
   });
 });
 
+it("lists only teams with spend, even when a team without spend has merged PRs", () => {
+  expect(report({ project: ["public-api"], client: ["other"] }).teams).toEqual([]);
+  const teams = report({ project: ["web-app"], client: ["other"] }).teams;
+  expect(teams.map(({ id }) => id)).toEqual(["product-design"]);
+});
+
 describe("cache share", () => {
   it("is recomputed for the selected clients in both cards", () => {
     const shares = ["claude-code", "cursor", "gemini-cli"].map((client) => {
