@@ -70,9 +70,12 @@ def _split(receipt: RustReceipt | None) -> tuple[float, float] | None:
 
 
 def rust_rerank_cost(
-    model: str, custom_llm_provider: str, billed_units: RerankBilledUnits | None
+    model: str,
+    custom_llm_provider: str,
+    billed_units: RerankBilledUnits | None,
+    row: Mapping[str, object] | None = None,
 ) -> tuple[float, float] | None:
-    return _split(price_query("rerank", _header(model, custom_llm_provider), {"billed_units": billed_units}))
+    return _split(price_query("rerank", _header(model, custom_llm_provider), {"billed_units": billed_units}, row))
 
 
 def rust_speech_cost(

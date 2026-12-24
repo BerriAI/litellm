@@ -367,7 +367,11 @@ def _override_row_cost(
 ) -> tuple[float, float]:
     """Price the call from the row the caller passed as `requested_model_info_override`, skipping the cost map."""
     if call_type in _RERANK_CALL_TYPES:
-        return rerank_cost(
+        return (
+            rust_rerank_cost(model, custom_llm_provider, rerank_billed_units, dict(row))
+            if custom_llm_provider
+            else None
+        ) or rerank_cost(
             model=model,
             custom_llm_provider=custom_llm_provider,
             billed_units=rerank_billed_units,
