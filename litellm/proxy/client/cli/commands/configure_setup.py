@@ -119,7 +119,7 @@ def _listing_error(base_url: str, error: PiSyncError, target: str) -> str:
         return (
             f"Could not connect. Is the proxy at {base_url} running, and is --base-url (or LITELLM_PROXY_URL) correct?"
         )
-    if error.kind is ListingFailure.EMPTY:
+    if error.kind in (ListingFailure.EMPTY, ListingFailure.UNNAMED):
         name: Final = "Claude Code" if target == _CLAUDE_TARGET else "Codex"
         return f"{error.message} {name} would have nothing to run; give the key access to at least one model."
     return f"The proxy at {base_url} answered, so check that it is a LiteLLM proxy and is healthy."
@@ -144,6 +144,8 @@ def _connection_listing(
     listed: Final = _fetch_models(base_url, credential.token, target)
     if not isinstance(listed, PiSyncError):
         return credential, _Listing(listed)
+    if listed.kind is ListingFailure.UNNAMED and target == _CLAUDE_TARGET:
+        return credential, _Listing(())
     if not repair or listed.kind is not ListingFailure.REJECTED:
         raise click.ClickException(_listing_error(base_url, listed, target))
     replacement: Final = click.prompt("Replacement virtual key", hide_input=True, show_default=False)
