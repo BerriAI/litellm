@@ -3552,19 +3552,21 @@ def test_a_stored_turn_that_offered_remote_mcp_replays_only_its_newest_thinking_
     assert [len(message["tool_calls"]) for message in assistants] == [1]
 
 
+_REMOTE_MCP_TOOL: Final = {"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"}
+
+
 @pytest.mark.parametrize(
-    ("stored_tools", "kept_blocks"),
+    ("stored_tools", "stored_input_items", "kept_blocks"),
     [
+        pytest.param([_REMOTE_MCP_TOOL], [], 1, id="remote_mcp_offered"),
         pytest.param(
-            [{"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"}],
-            1,
-            id="remote_mcp_offered",
+            [], [{"type": "additional_tools", "tools": [_REMOTE_MCP_TOOL]}], 1, id="remote_mcp_in_additional_tools"
         ),
-        pytest.param([], 2, id="client_tools_only"),
+        pytest.param([], [], 2, id="client_tools_only"),
     ],
 )
 def test_a_stored_chat_reply_that_offered_remote_mcp_replays_only_its_newest_thinking_block(
-    stored_tools: list[dict[str, object]], kept_blocks: int
+    stored_tools: list[dict[str, object]], stored_input_items: list[dict[str, object]], kept_blocks: int
 ) -> None:
     """The spend log keeps the reply as a chat completion whose thinking blocks lost the MCP step between them."""
     blocks: Final = [
@@ -3597,7 +3599,7 @@ def test_a_stored_chat_reply_that_offered_remote_mcp_replays_only_its_newest_thi
             }
         },
         proxy_server_request_dict={
-            "input": [{"role": "user", "content": "Read the wiki, then record the result."}],
+            "input": [{"role": "user", "content": "Read the wiki, then record the result."}, *stored_input_items],
             "tools": [*stored_tools, {"type": "function", "name": "record_result", "parameters": {"type": "object"}}],
         },
         chat_completion_message_history=[],

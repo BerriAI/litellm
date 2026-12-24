@@ -123,7 +123,10 @@ def _custom_tool_names_declared_in(proxy_server_request: Mapping[str, object] | 
 
 
 def _offers_remote_mcp(proxy_server_request: Mapping[str, object] | None) -> bool:
-    tools: Final = as_object_list((proxy_server_request or {}).get("tools")) or ()
+    if proxy_server_request is None:
+        return False
+    hoisted: Final = with_additional_tools_hoisted(proxy_server_request, drop_params=False)
+    tools: Final = as_object_list(hoisted.get("tools")) or ()
     return any((as_str_mapping(tool) or {}).get("type") == "mcp" for tool in tools)
 
 
