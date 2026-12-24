@@ -11,7 +11,12 @@ MakeCore = Callable[..., RouterCore]
 
 MESSAGES: Final = [{"role": "user", "content": "hi"}]
 GROUPS_ABC: Final = [deployment("a", "a"), deployment("b", "b"), deployment("c", "c")]
-GROUP_A_OF_THREE: Final = [deployment("a", "a1"), deployment("a", "a2"), deployment("a", "a3"), deployment("b", "b")]
+GROUP_A_OF_THREE: Final = [
+    deployment("a", "a1", weight=1),
+    deployment("a", "a2", weight=1),
+    deployment("a", "a3", weight=1),
+    deployment("b", "b"),
+]
 TIERED_A: Final = [
     deployment("a", "a1", order=1),
     deployment("a", "a2", order=2),

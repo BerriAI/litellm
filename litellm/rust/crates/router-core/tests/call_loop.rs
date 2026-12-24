@@ -33,6 +33,8 @@ struct ScriptedHost {
     script: Mutex<Vec<(String, VecDeque<AttemptError>)>>,
     events: Mutex<Vec<RouterEvent>>,
     cache: RecordingCache,
+    /// Let another concurrent call enter the host before returning the attempt's result.
+    yield_on_attempt: bool,
     /// Answer every success as a stream whose outcome the host reports when it ends.
     deferred: bool,
     /// [`Served::tracks_usage`] on every success.
@@ -254,6 +256,9 @@ impl RouterHost for ScriptedHost {
     type Cache = RecordingCache;
 
     async fn attempt(&self, attempt: &Attempt) -> Result<Served<String>, AttemptFailure<Raised>> {
+        if self.yield_on_attempt {
+            tokio::task::yield_now().await;
+        }
         let params = attempt.params.as_deref().cloned().map(Value::Object);
         self.params_sent.lock().push(params);
         if let Some(failure) = self.first_failure.lock().take() {
@@ -1370,11 +1375,10 @@ async fn weighted_failover_reads_only_the_failed_groups_cooldowns() {
         "primary",
         vec![failure(FailureKind::RateLimit, 429)],
     ));
+    let mut models = primary_and_backup();
+    models[0]["litellm_params"]["weight"] = json!(1);
     let router = stopped_router(
-        beside_an_unrelated_group(
-            primary_and_backup(),
-            json!({"enable_weighted_failover": true}),
-        ),
+        beside_an_unrelated_group(models, json!({"enable_weighted_failover": true})),
         json!({"num_retries": 0}),
         host.clone(),
     );
@@ -2322,7 +2326,7 @@ async fn weighted_failover_serves_every_failure_but_a_context_window_error(
     let host = Arc::new(ScriptedHost::failing("primary", vec![first]));
     let config: RouterConfig = serde_json::from_value(json!({
         "model_list": [
-            {"model_name": "primary", "litellm_params": {"model": "openai/a"}, "model_info": {"id": "a1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/a", "weight": 1}, "model_info": {"id": "a1"}},
             {"model_name": "primary", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "a2"}},
             {"model_name": "backup", "litellm_params": {"model": "anthropic/c"}, "model_info": {"id": "b1"}},
         ],
@@ -3330,7 +3334,7 @@ async fn a_weighted_failover_whose_create_may_exist_skips_the_regular_fallbacks(
     ));
     let config = serde_json::from_value(json!({
         "model_list": [
-            {"model_name": "primary", "litellm_params": {"model": "openai/a"}, "model_info": {"id": "a1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/a", "weight": 1}, "model_info": {"id": "a1"}},
             {"model_name": "primary", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "a2"}},
             {"model_name": "backup", "litellm_params": {"model": "anthropic/b1"}, "model_info": {"id": "b1"}},
         ],
@@ -5842,6 +5846,9 @@ async fn weighted_failover_does_not_revisit_a_failed_order(#[case] failure: Atte
     let mut config = tiers(true);
     config.disable_cooldowns = true;
     config.enable_weighted_failover = true;
+    config.model_list[0]
+        .litellm_params
+        .insert("weight".to_owned(), json!(1));
     let router = router(config, json!({"num_retries": 0}), host.clone());
     let result = router.call(Op::from("acompletion"), request()).await;
     assert_eq!(host.selected(), ["p1", "p2"]);
@@ -5910,6 +5917,9 @@ async fn a_stream_takeover_remembers_the_order_that_failed_before_it_opened() {
     let mut config = tiers(true);
     config.disable_cooldowns = true;
     config.enable_weighted_failover = true;
+    config.model_list[0]
+        .litellm_params
+        .insert("weight".to_owned(), json!(1));
     let host = Arc::new(ScriptedHost::failing("primary", vec![server_error()]));
     let router = router(config, json!({"num_retries": 0}), host.clone());
     let response = router
@@ -6040,15 +6050,149 @@ async fn weighted_failover_reaches_the_last_unused_peer(
     assert_eq!(result.unwrap().deployment_id, "c");
 }
 
+#[rstest]
+#[case::absent(None, None, false)]
+#[case::null(Some(Value::Null), None, false)]
+#[case::explicit_zero(Some(json!(0)), None, true)]
+#[case::request_override(None, Some(json!({"primary": {"a1": 1}})), true)]
+#[case::other_group(None, Some(json!({"backup": {"a1": 1}})), false)]
+#[case::other_team(None, Some(json!({"primary": {"other": 1}})), false)]
+#[tokio::test]
+async fn only_explicit_weights_for_the_visible_group_enable_failover(
+    mut config: RouterConfig,
+    #[case] weight: Option<Value>,
+    #[case] overrides: Option<Value>,
+    #[case] enabled: bool,
+) {
+    config.enable_weighted_failover = true;
+    config.disable_cooldowns = true;
+    let first = &mut config.model_list[0].litellm_params;
+    first.insert("rpm".to_owned(), json!(100));
+    first.insert("tpm".to_owned(), json!(1000));
+    if let Some(weight) = weight {
+        first.insert("weight".to_owned(), weight);
+    }
+    config.model_list.push(
+        serde_json::from_value(json!({
+            "model_name": "primary", "litellm_params": {"model": "openai/other", "weight": 1},
+            "model_info": {"id": "other", "team_id": "t2"}
+        }))
+        .unwrap(),
+    );
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error()]));
+    let router = router(config, json!({"num_retries": 0}), host.clone());
+    let request = RouterRequest {
+        team_id: Some("t1".to_owned()),
+        listing_team_id: Some("t1".to_owned()),
+        router_weights: overrides,
+        ..request()
+    };
+    assert_eq!(
+        router
+            .stream_policy(&request, &origin_on("a1"), None)
+            .can_fall_back,
+        enabled
+    );
+    let result = router.call(Op::from("acompletion"), request).await;
+    if enabled {
+        assert_eq!(result.unwrap().deployment_id, "a2");
+        assert_eq!(host.selected(), ["a1", "a2"]);
+    } else {
+        assert!(matches!(result, Err(Error::Attempt { .. })));
+        assert_eq!(host.selected(), ["a1"]);
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn unweighted_groups_keep_their_configured_backup(mut config: RouterConfig) {
+    config.enable_weighted_failover = true;
+    config.model_list[0]
+        .litellm_params
+        .insert("rpm".to_owned(), json!(10));
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error()]));
+    let router = router(config, falling_back(0), host.clone());
+    let response = router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    assert_eq!(host.selected(), ["a1", "b1"]);
+    assert_eq!(response.model_group, "backup");
+}
+
+#[rstest]
+#[case::rewritten(to_primary(), true)]
+#[case::bound(to_primary_bound(), true)]
+#[case::only_source_weighted(to_primary(), false)]
+#[tokio::test]
+async fn weighted_failover_uses_the_rewritten_groups_members_and_history(
+    #[case] routed: PreRouted,
+    #[case] weighted_destination: bool,
+) {
+    let host = Arc::new(ScriptedHost {
+        pre_routes: Some(("context", routed)),
+        ..ScriptedHost::failing("primary", vec![server_error(), server_error()])
+    });
+    let mut config = weighted_failover();
+    if !weighted_destination {
+        config.model_list[0].litellm_params.remove("weight");
+        config.model_list[1].litellm_params.remove("weight");
+        config.model_list[0]
+            .litellm_params
+            .insert("rpm".to_owned(), json!(100));
+    }
+    config.model_list.push(serde_json::from_value(json!({
+        "model_name": "context",
+        "litellm_params": {"model": "openai/context", "weight": (!weighted_destination).then_some(1)},
+        "model_info": {"id": "source"}
+    })).unwrap());
+    config.disable_cooldowns = true;
+    let router = router(config, json!({"num_retries": 0}), host.clone());
+    let request = RouterRequest {
+        model: "context".to_owned(),
+        pre_routes: true,
+        ..request()
+    };
+    let stream = origin(json!({"group": "context", "routed": "primary", "deployment_id": "a1"}));
+    assert_eq!(
+        router.stream_policy(&request, &stream, None).can_fall_back,
+        weighted_destination
+    );
+    let result = router.call(Op::from("acompletion"), request).await;
+    assert!(matches!(result, Err(Error::Attempt { .. })), "{result:?}");
+    let expected: &[&str] = if weighted_destination {
+        &["a1", "a2"]
+    } else {
+        &["a1"]
+    };
+    assert_eq!(host.selected(), expected);
+    assert_eq!(host.retries(), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn concurrent_requests_with_identical_deployments_fail_over_independently() {
+    let host = Arc::new(ScriptedHost {
+        yield_on_attempt: true,
+        ..ScriptedHost::failing("primary", vec![server_error(), server_error()])
+    });
+    let mut config = weighted_failover();
+    config.disable_cooldowns = true;
+    let router = router(config, json!({"num_retries": 0}), host.clone());
+    let (first, second) = tokio::join!(
+        router.call(Op::from("acompletion"), request()),
+        router.call(Op::from("acompletion"), request()),
+    );
+    assert_eq!(first.unwrap().deployment_id, "a2");
+    assert_eq!(second.unwrap().deployment_id, "a2");
+    assert_eq!(host.selected(), ["a1", "a1", "a2", "a2"]);
+}
+
 fn weighted_failover() -> RouterConfig {
-    serde_json::from_value(json!({
-        "model_list": [
-            {"model_name": "primary", "litellm_params": {"model": "openai/a"}, "model_info": {"id": "a1"}},
-            {"model_name": "primary", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "a2"}},
-        ],
-        "enable_weighted_failover": true,
-    }))
-    .unwrap()
+    RouterConfig {
+        enable_weighted_failover: true,
+        ..a1_first()
+    }
 }
 
 #[rstest]
@@ -6342,11 +6486,11 @@ async fn health_check_routing_falls_back_to_the_unhealthy_deployments_beside_a_p
 
 #[rstest]
 #[case::beside_a_batch_only_one(json!([
-    {"model_name": "primary", "litellm_params": {"model": "azure/chat"}, "model_info": {"id": "c1", "mode": "chat"}},
+    {"model_name": "primary", "litellm_params": {"model": "azure/chat", "weight": 1}, "model_info": {"id": "c1", "mode": "chat"}},
     {"model_name": "primary", "litellm_params": {"model": "azure/batch"}, "model_info": {"id": "b2", "mode": "batch"}},
 ]))]
 #[case::alone(json!([
-    {"model_name": "primary", "litellm_params": {"model": "azure/chat"}, "model_info": {"id": "c1", "mode": "chat"}},
+    {"model_name": "primary", "litellm_params": {"model": "azure/chat", "weight": 1}, "model_info": {"id": "c1", "mode": "chat"}},
 ]))]
 #[tokio::test]
 async fn weighted_failover_of_a_chat_call_never_counts_the_batch_only_peer_as_left(

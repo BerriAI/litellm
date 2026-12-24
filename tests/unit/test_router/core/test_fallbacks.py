@@ -967,7 +967,7 @@ async def test_weighted_failover_skips_a_context_window_error_with_an_unmatched_
 ) -> None:
     core: Final = build(
         make_core,
-        model_list=[deployment("a", "a1"), deployment("a", "a2"), deployment("b", "b")],
+        model_list=[deployment("a", "a1", weight=1), deployment("a", "a2", weight=1), deployment("b", "b")],
         enable_weighted_failover=True,
         fallbacks=[{"a": ["b"]}],
         context_window_fallbacks=[{"other": ["c"]}],

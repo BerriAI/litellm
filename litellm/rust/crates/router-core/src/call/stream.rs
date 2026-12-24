@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{
-    Failed, FailedDeployments, FallbackChain, FallbackHop, Level, Lists, Target, Tried,
+    DeploymentHistory, Failed, FallbackChain, FallbackHop, Level, Lists, Target, Tried,
     context_window_refusal, counting, ends_call, fallback_lookup, group_members,
     refused_by_provider, retry_deployment_count,
 };
@@ -33,7 +33,7 @@ use crate::{
 #[serde(from = "Document")]
 pub struct StreamOrigin {
     target: Target,
-    failed_ids: FailedDeployments,
+    history: DeploymentHistory,
     /// `fallback_depth` of the attempt.
     depth: u32,
     level: u32,
@@ -82,7 +82,7 @@ impl From<Document> for StreamOrigin {
                 routed: document.routed,
                 ..Target::default()
             },
-            failed_ids: None,
+            history: DeploymentHistory::default(),
             depth: document.depth,
             level: document.level,
             deployment_id: document.deployment_id,
@@ -126,7 +126,7 @@ pub struct TakeOver<'a> {
 /// group committed to, which the fallback that answers next reports as `x-litellm-max-retries`
 /// (`record_retry_attempt`).
 struct Spent {
-    failed_ids: FailedDeployments,
+    history: DeploymentHistory,
     failed: Failed,
     committed_budget: Option<u32>,
     provider_refused_window: bool,
@@ -146,17 +146,11 @@ impl StreamOrigin {
         target: Target,
         deployment_id: Option<String>,
         attempt: &Attempt,
-        level: &Level<'_>,
+        history: DeploymentHistory,
     ) -> Self {
         Self {
             target,
-            failed_ids: if level.snapshot.settings.enable_weighted_failover
-                || attempt.deployment.order().is_some()
-            {
-                level.chain.failed_ids.clone()
-            } else {
-                None
-            },
+            history,
             depth: attempt.fallback_depth,
             level: attempt.fallback_level,
             deployment_id,
@@ -394,7 +388,7 @@ impl<H: RouterHost> Call<'_, H> {
             } else {
                 Vec::new()
             },
-            failed_ids: origin.failed_ids,
+            history: origin.history,
             provider_refused_window: provider_refused_window
                 || origin.provider_refused_window
                 || window_refused,
@@ -427,7 +421,7 @@ impl<H: RouterHost> Call<'_, H> {
         failure: AttemptError,
     ) -> Result<super::RouterResponse<H::Response>, Spent> {
         let mut chain = FallbackChain {
-            failed_ids: origin.failed_ids.clone(),
+            history: origin.history.clone(),
             attempted: origin.tried_targets(),
             provider_refused_window: origin.provider_refused_window
                 || failure.is_a("ContextWindowExceededError"),
@@ -527,7 +521,7 @@ impl<H: RouterHost> Call<'_, H> {
             level.chain.record(&target.group, &failed);
             if ends_call(&failed.error) {
                 return Err(Spent {
-                    failed_ids: level.chain.failed_ids.take(),
+                    history: std::mem::take(&mut level.chain.history),
                     failed,
                     committed_budget,
                     provider_refused_window: level.chain.provider_refused_window,
@@ -565,7 +559,7 @@ impl<H: RouterHost> Call<'_, H> {
             }
         }
         Err(Spent {
-            failed_ids: level.chain.failed_ids.take(),
+            history: std::mem::take(&mut level.chain.history),
             failed: self.refused_or(level.at.level, refusal, newest),
             committed_budget,
             provider_refused_window: level.chain.provider_refused_window,
@@ -593,7 +587,7 @@ impl TakeOver<'_> {
         let snapshot = router.core.snapshot.load_full();
         let request = Arc::new(request);
         let Spent {
-            failed_ids,
+            history,
             failed,
             committed_budget,
             provider_refused_window,
@@ -608,10 +602,7 @@ impl TakeOver<'_> {
             &snapshot,
             &op,
             &request,
-            StreamOrigin {
-                failed_ids,
-                ..origin
-            },
+            StreamOrigin { history, ..origin },
             failed,
             provider_refused_window,
         )
@@ -731,7 +722,12 @@ fn stream_can_fall_back(
     if request.disable_fallbacks {
         return false;
     }
-    if snapshot.settings.enable_weighted_failover
+    let group = origin
+        .target
+        .routed
+        .as_deref()
+        .unwrap_or(&origin.target.group);
+    if super::weighted_members(snapshot, request, group).is_some()
         || has_higher_order_level(snapshot, request, origin)
     {
         return true;
@@ -753,7 +749,12 @@ fn has_higher_order_level(
     origin: &StreamOrigin,
 ) -> bool {
     let listing_team = request.listing_team_id.as_deref();
-    let members: Vec<_> = group_members(snapshot, &origin.target.group, listing_team)
+    let group = origin
+        .target
+        .routed
+        .as_deref()
+        .unwrap_or(&origin.target.group);
+    let members: Vec<_> = group_members(snapshot, group, listing_team)
         .into_iter()
         .filter(|d| d.listed_for_team(listing_team))
         .collect();

@@ -552,7 +552,9 @@ async def test_with_a_fallback_left_lifecycle_frames_are_held_until_content_even
     reads: list[tuple[bytes, ...]] = []
     frames: Final = (MESSAGE_START, THINKING_START, PING, SIGNATURE_DELTA, BLOCK_STOP, MESSAGE_STOP)
     host.answer("openai/a", recording_stream(received, reads, *frames))
-    core = make_core(model_list=GROUPS_AB, num_retries=2, **router_arguments)
+    core = make_core(
+        model_list=[deployment("a", "a", weight=1), deployment("b", "b")], num_retries=2, **router_arguments
+    )
     await read_into(await open_stream(core, **request_kwargs), received)
     assert reads[frames.index(SIGNATURE_DELTA)] == (PING,)
     assert received == [PING, MESSAGE_START, THINKING_START, SIGNATURE_DELTA, BLOCK_STOP, MESSAGE_STOP]

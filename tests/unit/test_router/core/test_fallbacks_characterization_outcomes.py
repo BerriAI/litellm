@@ -679,7 +679,7 @@ async def test_weighted_failover_on_a_single_deployment_group_goes_straight_to_t
 ) -> None:
     core = build(
         make_core,
-        model_list=[deployment("a", "a1"), deployment("b", "b")],
+        model_list=[deployment("a", "a1", weight=1), deployment("b", "b")],
         enable_weighted_failover=True,
         fallbacks=[{"a": ["b"]}],
     )

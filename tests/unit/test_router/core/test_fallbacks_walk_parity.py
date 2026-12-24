@@ -374,9 +374,9 @@ async def test_weighted_failover_moves_to_a_sibling_of_the_callers_team_only(
     core: Final = build(
         make_core,
         model_list=[
-            deployment("t1-a", "t1-a", model_info=T1_PUBLIC),
-            deployment("t1-b", "t1-b", model_info=T1_PUBLIC),
-            deployment("t2-a", "t2-a", model_info=T2_PUBLIC),
+            deployment("t1-a", "t1-a", weight=1, model_info=T1_PUBLIC),
+            deployment("t1-b", "t1-b", weight=1, model_info=T1_PUBLIC),
+            deployment("t2-a", "t2-a", weight=1, model_info=T2_PUBLIC),
         ],
         enable_weighted_failover=True,
     )
@@ -396,7 +396,7 @@ async def test_weighted_failover_skips_an_affinity_pin_on_the_failed_deployment(
 ) -> None:
     core: Final = build(
         make_core,
-        model_list=[deployment("g", "a"), deployment("g", "b")],
+        model_list=[deployment("g", "a", weight=1), deployment("g", "b", weight=1)],
         enable_weighted_failover=True,
         optional_pre_call_checks=["session_affinity"],
         session_affinity_repin_on_failover=repin,
@@ -438,7 +438,10 @@ async def test_weighted_failover_swallows_only_api_and_rate_limit_errors(
 ) -> None:
     core: Final = build(
         make_core,
-        model_list=[deployment("a", "a1", model="openai/same"), deployment("a", "a2", model="openai/same")],
+        model_list=[
+            deployment("a", "a1", model="openai/same", weight=1),
+            deployment("a", "a2", model="openai/same", weight=1),
+        ],
         enable_weighted_failover=True,
     )
     host.answer("openai/same", _fails_then_raises(hop_error))

@@ -98,14 +98,35 @@ struct FallbackHop {
     scope: u32,
 }
 
-/// One request's failed IDs by routed group. Stream origins share a snapshot until the next failure.
-type FailedDeployments = Option<Arc<BTreeMap<String, Vec<String>>>>;
+/// Failures in one request, grouped by the destination selected by pre-routing.
+/// A stream can share a snapshot until the next failure changes the history.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct DeploymentHistory {
+    failures: Option<Arc<BTreeMap<String, Vec<String>>>>,
+}
+
+impl DeploymentHistory {
+    fn record(&mut self, group: &str, id: &str) {
+        let groups = Arc::make_mut(self.failures.get_or_insert_default());
+        let ids = groups.entry(group.to_owned()).or_default();
+        if !ids.iter().any(|failed| failed == id) {
+            ids.push(id.to_owned());
+        }
+    }
+
+    fn failed_in(&self, group: &str) -> &[String] {
+        self.failures
+            .as_ref()
+            .and_then(|groups| groups.get(group))
+            .map_or(&[], Vec::as_slice)
+    }
+}
 
 /// What the whole chain shares: the attempts made (`attempted_targets`) and the scopes handed out.
 #[derive(Debug, Default)]
 struct FallbackChain {
     attempted: Vec<Tried>,
-    failed_ids: FailedDeployments,
+    history: DeploymentHistory,
     scopes: u32,
     provider_refused_window: bool,
     reached_a_deployment: bool,
@@ -126,20 +147,9 @@ impl FallbackChain {
             && !matches!(&*failed.error, Error::Attempt { failure, .. }
                 if failure.status.is_some_and(|status| !should_retry_status(status)));
         if let Some(id) = &failed.deployment_id {
-            let group = failed.routed.as_deref().unwrap_or(group);
-            let groups = Arc::make_mut(self.failed_ids.get_or_insert_default());
-            let ids = groups.entry(group.to_owned()).or_default();
-            if !ids.contains(id) {
-                ids.push(id.clone());
-            }
+            self.history
+                .record(failed.routed.as_deref().unwrap_or(group), id);
         }
-    }
-
-    fn failed_in(&self, group: &str) -> &[String] {
-        self.failed_ids
-            .as_ref()
-            .and_then(|groups| groups.get(group))
-            .map_or(&[], Vec::as_slice)
     }
 
     fn attempted_targets(&self) -> Vec<FallbackTarget> {
@@ -340,6 +350,54 @@ fn group_members(
         }
     }
     rows
+}
+
+/// Only explicit weights enable same-group failover. Capacity limits and the
+/// uniform shuffle still guide the first pick. Check the whole visible group
+/// before excluding failures so a zero-weight standby can take over.
+fn weighted_members(
+    snapshot: &RouterStateSnapshot,
+    request: &RouterRequest,
+    group: &str,
+) -> Option<Vec<Arc<Deployment>>> {
+    if !snapshot.settings.enable_weighted_failover || request.skip_weighted_failover {
+        return None;
+    }
+    let resolved = snapshot.registry.resolve(group, ResolveScope::default());
+    let (kind, model_group) = resolved
+        .as_ref()
+        .map_or((&ResolveKind::Group, group), |resolution| {
+            (&resolution.kind, resolution.group.as_str())
+        });
+    let (strategy, _) = crate::strategy::routing_context(
+        &snapshot.registry,
+        &snapshot.settings.routing_strategy,
+        request.routing_strategy.as_ref(),
+        kind,
+        model_group,
+    );
+    if strategy != litellm_router_types::RoutingStrategy::SimpleShuffle {
+        return None;
+    }
+
+    let team = request
+        .team_id
+        .as_deref()
+        .or(request.listing_team_id.as_deref());
+    let mut members = group_members(snapshot, group, team);
+    members.retain(|d| d.usable_by_team(team) || (team.is_none() && request.proxy_admin));
+    if skips_batch_only(request, &members) {
+        members.retain(|d| !d.serves_only_batches());
+    }
+    let weights = crate::weights::validate(request.router_weights.as_ref())
+        .ok()
+        .flatten();
+    let overrides = weights.as_ref().and_then(|groups| groups.get(model_group));
+    let configured = members.iter().any(|d| {
+        d.metric("weight").is_some_and(|weight| weight >= 0.0)
+            || overrides.is_some_and(|weights| weights.contains_key(&d.id))
+    });
+    configured.then_some(members)
 }
 
 /// What `_maybe_run_weighted_failover` catches and defers to the regular fallbacks:
@@ -906,7 +964,7 @@ impl<H: RouterHost> Call<'_, H> {
                 };
                 let excluded = match &next {
                     Next::Failover(_, excluded) => excluded.clone(),
-                    Next::Order(group, _) => Arc::from(chain.failed_in(group)),
+                    Next::Order(group, _) => Arc::from(chain.history.failed_in(group)),
                     Next::Fallback(..) if group == target.group => target.excluded.clone(),
                     Next::Fallback(..) => Arc::from([]),
                 };
@@ -995,40 +1053,17 @@ impl<H: RouterHost> Call<'_, H> {
         }
         // `_get_routing_context` runs first, whatever failed: a stale routing-group member map
         // raises its `KeyError` here.
-        snapshot.missing_routing_group(request, &target.group)?;
-        if request.skip_weighted_failover || error.attempt().is_none() {
-            return Ok(None);
-        }
-        let kind = snapshot
-            .registry
-            .resolve(&target.group, ResolveScope::default())
-            .map_or(ResolveKind::Group, |resolution| resolution.kind);
-        let (strategy, _) = crate::strategy::routing_context(
-            &snapshot.registry,
-            &snapshot.settings.routing_strategy,
-            request.routing_strategy.as_ref(),
-            &kind,
-            &target.group,
-        );
-        if strategy != litellm_router_types::RoutingStrategy::SimpleShuffle {
-            return Ok(None);
-        }
-        if failed_id.is_none() {
-            return Ok(None);
-        }
         let group = target.routed.as_deref().unwrap_or(&target.group);
-        let excluded = level.chain.failed_in(group);
-        let listing_team = request.listing_team_id.as_deref();
-        let members: Vec<_> = group_members(snapshot, &target.group, listing_team)
-            .into_iter()
-            .filter(|d| d.listed_for_team(listing_team))
-            .collect();
+        snapshot.missing_routing_group(request, group)?;
+        if error.attempt().is_none() || failed_id.is_none() {
+            return Ok(None);
+        }
+        let Some(members) = weighted_members(snapshot, request, group) else {
+            return Ok(None);
+        };
+        let excluded = level.chain.history.failed_in(group);
         let skip_batch_only = skips_batch_only(request, &members);
-        let ids: Vec<String> = members
-            .iter()
-            .filter(|d| !skip_batch_only || !d.serves_only_batches())
-            .map(|d| d.id.clone())
-            .collect();
+        let ids: Vec<_> = members.iter().map(|d| d.id.clone()).collect();
         let cooling = self
             .health()
             .cooling(&ids, !skip_batch_only)
@@ -1039,7 +1074,7 @@ impl<H: RouterHost> Call<'_, H> {
                 && !request.excluded_ids.contains(id)
                 && !cooling.iter().any(|(cooled, _)| cooled == id)
         });
-        Ok(remaining.then(|| Next::Failover(target.group.clone(), excluded.into())))
+        Ok(remaining.then(|| Next::Failover(group.to_owned(), excluded.into())))
     }
 
     /// `async_function_with_fallbacks_common_utils` raises before looking for any fallback:
@@ -1137,7 +1172,7 @@ impl<H: RouterHost> Call<'_, H> {
             let batch_levels_only =
                 request.batch_create && members.iter().any(|d| d.is_batch_capable());
             let skips_batch_only = skips_batch_only(request, &members);
-            let failed = level.chain.failed_in(order_group);
+            let failed = level.chain.history.failed_in(order_group);
             let mut orders = BTreeMap::new();
             for d in members
                 .iter()
@@ -1780,7 +1815,7 @@ impl<H: RouterHost> Call<'_, H> {
                         },
                         Some(deployment.id.clone()),
                         &attempt,
-                        level,
+                        level.stream_history(&attempt),
                     ),
                 })
             }
@@ -1977,7 +2012,7 @@ impl<H: RouterHost> Call<'_, H> {
                     },
                     None,
                     &attempt,
-                    level,
+                    level.stream_history(&attempt),
                 ),
             }),
             Err(failure) => Err(self.record_attempt_failure(failure, None).into()),
@@ -2235,6 +2270,15 @@ fn unary_retry_budget(level: &Level<'_>, failure: &AttemptError) -> (u32, bool) 
 }
 
 impl Level<'_> {
+    /// Only ordered and weighted routing need exclusions after a stream opens.
+    fn stream_history(&self, attempt: &Attempt) -> DeploymentHistory {
+        if self.snapshot.settings.enable_weighted_failover || attempt.deployment.order().is_some() {
+            self.chain.history.clone()
+        } else {
+            DeploymentHistory::default()
+        }
+    }
+
     fn refuses_uncertain(&self) -> bool {
         self.chain.provider_refused_window
             || (!self.target.last_resort && context_window_fallback_resolves(self))

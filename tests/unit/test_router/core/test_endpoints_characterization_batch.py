@@ -327,7 +327,11 @@ async def test_acreate_batch_is_retried(make_core: MakeCore, host: EndpointHost)
 async def test_acreate_batch_never_fails_over_to_another_deployment(make_core: MakeCore, host: EndpointHost):
     # The batch belongs to the deployment that created it, so its attempt stamps no failed deployment.
     host.answer("*", litellm.InternalServerError(message="boom", llm_provider="openai", model="d"))
-    core: Final = make_core(model_list=TWO_DEPLOYMENTS, num_retries=0, enable_weighted_failover=True)
+    core: Final = make_core(
+        model_list=[deployment("g", "d1", weight=1), deployment("g", "d2", weight=1)],
+        num_retries=0,
+        enable_weighted_failover=True,
+    )
     with pytest.raises(litellm.InternalServerError):
         await core.acreate_batch(model="g", input_file_id="f", endpoint="/v1/chat/completions", completion_window="24h")
     assert len(host.calls_to("acreate_batch")) == 1
