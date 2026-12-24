@@ -509,10 +509,11 @@ class RepelloAIGuardrail(CustomGuardrail):
                 return output_text
             response_dict = {}
 
-        text: Final = RepelloAIGuardrail._extract_chat_completion_text(response_dict)
-        if text:
-            return text
-        return RepelloAIGuardrail._extract_responses_api_text(response_dict)
+        texts: Final = (
+            RepelloAIGuardrail._extract_chat_completion_text(response_dict),
+            RepelloAIGuardrail._extract_responses_api_text(response_dict),
+        )
+        return "\n".join(filter(None, texts)) or None
 
     @classmethod
     def _extract_chat_completion_text(cls, response_dict: dict[str, object]) -> str | None:

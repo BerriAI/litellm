@@ -772,6 +772,31 @@ class TestRepelloAIPostCall:
         assert post.call_args.kwargs["json"]["scan_data"] == {"response": "Running it.\nblocked tool text"}
 
     @pytest.mark.asyncio
+    async def test_responses_api_output_is_scanned_with_extra_provider_fields(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        guardrail: Final = _guardrail(event_hook="post_call")
+        message: Final = {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "output text", "annotations": []}],
+        }
+        post: Final = AsyncMock(return_value=_verdict_response("passed", "https://argus.test/analyze/response"))
+        monkeypatch.setattr(guardrail.async_handler, "post", post)
+
+        await guardrail.async_post_call_success_hook(
+            data={"input": "q"},
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=ResponsesAPIResponse(
+                id="resp_1", created_at=0, output=[message], choices=[{"message": {"content": "extra text"}}]
+            ),
+        )
+
+        assert post.call_args.kwargs["json"]["scan_data"] == {"response": "extra text\noutput text"}
+
+    @pytest.mark.asyncio
     async def test_multi_choice_joined(self, monkeypatch):
         guardrail = _guardrail(event_hook="post_call")
         data = {"messages": [{"role": "user", "content": "q"}]}
