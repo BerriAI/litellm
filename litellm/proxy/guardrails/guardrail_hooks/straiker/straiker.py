@@ -6,7 +6,6 @@ import json
 import random
 import re
 import time
-import weakref
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -111,15 +110,6 @@ V3_BLOCK_DECISIONS: Final = frozenset({"block", "deny"})
 V3_UNDECIDED: Final = frozenset({"ask"})
 V3_BLOCKED_TURN_MEMORY: Final = 10_000
 V3_BLOCKED_TURN_TTL_SECONDS: Final = 24 * 60 * 60
-
-
-_V3_BLOCKED_TURNS_BY_POOL: Final = weakref.WeakValueDictionary[str, InMemoryCache]()
-
-
-def _v3_blocked_turns_of(pool: str) -> InMemoryCache:
-    return _V3_BLOCKED_TURNS_BY_POOL.setdefault(
-        pool, InMemoryCache(max_size_in_memory=V3_BLOCKED_TURN_MEMORY, default_ttl=V3_BLOCKED_TURN_TTL_SECONDS)
-    )
 
 
 # An allowlist: the hook's request dict merges the client body with proxy state (`deployment`
@@ -384,6 +374,10 @@ def _request_structured_messages(request_data: dict[str, object]) -> list[dict[s
 
 def _hook_name(value: object) -> str:
     return value.value if isinstance(value, GuardrailEventHooks) else str(value)
+
+
+def _checks_requests_before_the_call(event_hook: object) -> bool:
+    return GuardrailEventHooks.pre_call.value in (_configured_modes(event_hook) or ())
 
 
 def _configured_modes(event_hook: object) -> list[str] | None:
@@ -1122,6 +1116,22 @@ class StraikerGuardrail(CustomGuardrail):
             GuardrailEventHooks.post_call,
         ]
 
+    @staticmethod
+    def pooled_blocked_turns(
+        callbacks: Iterable[object], guardrail_name: str | None, event_hook: object
+    ) -> InMemoryCache | None:
+        enforces_before_the_call: Final = _checks_requests_before_the_call(event_hook)
+        return next(
+            (
+                callback._v3_blocked_turns
+                for callback in callbacks
+                if isinstance(callback, StraikerGuardrail)
+                and callback.guardrail_name == guardrail_name
+                and _checks_requests_before_the_call(callback.event_hook) == enforces_before_the_call
+            ),
+            None,
+        )
+
     def __init__(
         self,
         api_key: str,
@@ -1208,16 +1218,15 @@ class StraikerGuardrail(CustomGuardrail):
         # Blocked conversations by session, so a resend or a conversation grown past a blocked
         # turn is blocked again here: Straiker de-duplicates turns it has already scored per
         # session and answers a replay `allow`, whatever the original verdict was (measured
-        # 2026-09-20). Shared in this process by the live copies of one guardrail in one mode, since every
-        # copy used to run on each request, so any copy's block held for the whole pool, and a pooled
-        # copy that did not see the block would otherwise get that `allow`; another process asks Straiker.
-        # A guardrail edited or re-added once its old copies are gone starts empty, as each copy did before.
+        # 2026-09-20). The initializer hands a new copy the memory of a live copy of the same guardrail that
+        # also checks requests before the call (or also does not), since every copy used to run on each
+        # request, so any copy's block held for the whole pool, and a pooled copy that did not see the block
+        # would otherwise get that `allow`. A logging_only copy's block never refuses a request. Another
+        # process asks Straiker. An edit or a delete removes the old copy first, so the rebuilt one starts empty.
         self._v3_blocked_turns = (
             blocked_turns
             if blocked_turns is not None
-            else _v3_blocked_turns_of(
-                json.dumps([self.guardrail_name, sorted(_configured_modes(self.event_hook) or ())])
-            )
+            else InMemoryCache(max_size_in_memory=V3_BLOCKED_TURN_MEMORY, default_ttl=V3_BLOCKED_TURN_TTL_SECONDS)
         )
 
         self.configured_modes = _configured_modes(self.event_hook)
