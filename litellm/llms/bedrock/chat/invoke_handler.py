@@ -664,7 +664,7 @@ class AWSEventStreamDecoder:
         self.json_mode = json_mode
         self._current_tool_name: str | None = None
         self._used_nova_grounding = False
-        self._guardrail_intervened = False
+        self._generation_finished = False
         self._thinking_ran = False
         self._thinking_block_index = -1
         self._thinking_content_block_index: int | None = None
@@ -909,9 +909,9 @@ class AWSEventStreamDecoder:
             thinking_ran=self._thinking_ran,
             provider_reasoning_tokens=self._provider_reasoning_tokens,
         )
-        # Bedrock ends a few streams per 1000 with all-zero usage that AWS still meters, so treat it as unreported,
-        # except a guardrail block, which AWS meters at 0 tokens too
-        if not usage.prompt_tokens and not usage.completion_tokens and not self._guardrail_intervened:
+        # Bedrock ends a few finished streams per 1000 with all-zero usage that AWS still meters, so treat it as
+        # unreported, while a stream a guardrail or filter stopped keeps the 0/0 AWS may also meter
+        if not usage.prompt_tokens and not usage.completion_tokens and self._generation_finished:
             return UnreportedUsage(
                 prompt_tokens=0, completion_tokens=0, total_tokens=0, server_tool_use=server_tool_use
             )
@@ -963,10 +963,10 @@ class AWSEventStreamDecoder:
             elif "stopReason" in chunk_data:
                 finish_reason = map_finish_reason(chunk_data.get("stopReason", "stop"))
                 match chunk_data:
-                    case {"stopReason": "guardrail_intervened"}:
-                        self._guardrail_intervened = True
+                    case {"stopReason": "end_turn" | "tool_use" | "max_tokens" | "stop_sequence"}:
+                        self._generation_finished = True
                     case dict():
-                        self._guardrail_intervened = False
+                        self._generation_finished = False
                 self._provider_reasoning_tokens = AmazonConverseConfig.thinking_tokens_from_additional_fields(
                     chunk_data.get("additionalModelResponseFields")
                 )

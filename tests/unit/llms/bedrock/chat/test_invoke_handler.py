@@ -3295,21 +3295,35 @@ async def test_a_traced_nova_stream_reporting_all_zero_usage_rebuilds_from_dumpe
     assert rebuilt.usage.prompt_tokens > 0
 
 
+@pytest.mark.parametrize(
+    ("stop_reason", "estimated"),
+    [
+        ("end_turn", True),
+        ("tool_use", True),
+        ("max_tokens", True),
+        ("stop_sequence", True),
+        ("guardrail_intervened", False),
+        ("content_filtered", False),
+    ],
+)
 @pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.asyncio
-async def test_a_guardrail_blocked_nova_stream_keeps_the_zero_usage_bedrock_meters(
-    _aws_test_credentials: None, async_mode: bool
+async def test_a_nova_stream_reporting_all_zero_usage_is_estimated_only_when_the_model_finished(
+    _aws_test_credentials: None, async_mode: bool, stop_reason: str, estimated: bool
 ) -> None:
     model, stream_body = _CONVERSE_ROUTE
     stream, chunks = await _nova_stream(
-        model, stream_body(_nova_stream_events(False, _ALL_ZERO_USAGE, stop_reason="guardrail_intervened")), async_mode
+        model, stream_body(_nova_stream_events(False, _ALL_ZERO_USAGE, stop_reason=stop_reason)), async_mode
     )
+    _, no_report_chunks = await _nova_stream(model, stream_body(_nova_stream_events(False, None)), async_mode)
 
     usage: Final = chunks[-1].usage
+    no_report: Final = no_report_chunks[-1].usage
     final_usage: Final = stream.final_usage()
-    assert (usage.prompt_tokens, usage.completion_tokens) == (0, 0)
-    assert isinstance(final_usage, litellm.Usage)
-    assert (final_usage.prompt_tokens, final_usage.completion_tokens) == (0, 0)
+    assert (usage.prompt_tokens, usage.completion_tokens) == (
+        (no_report.prompt_tokens, no_report.completion_tokens) if estimated else (0, 0)
+    )
+    assert final_usage is None if estimated else (final_usage.prompt_tokens, final_usage.completion_tokens) == (0, 0)
 
 
 @pytest.mark.asyncio
