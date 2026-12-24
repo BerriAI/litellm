@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 import type { OnUrlUpdateFunction } from "nuqs/adapters/testing";
@@ -154,6 +154,19 @@ describe("ViewUserDashboard", () => {
 
     await userEvent.click(await screen.findByRole("tab", { name: "Roles" }));
     expect(await screen.findByRole("row", { name: /MCP Viewer/ })).toBeInTheDocument();
+  });
+
+  it("keeps an open role editor when the settings cannot be read again", async () => {
+    getUiSettings.mockResolvedValueOnce({ values: {}, enable_roles: true }).mockRejectedValue(new Error("unavailable"));
+    renderDashboard();
+    await userEvent.click(await screen.findByRole("tab", { name: "Roles" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Create Role" }));
+    await act(async () => {
+      await dashboardClient.refetchQueries({ queryKey: ["uiSettings"] });
+      await new Promise((tick) => setTimeout(tick, 0));
+    });
+
+    expect(screen.getByRole("dialog", { name: "Create Role" })).toBeInTheDocument();
   });
 
   it("has no Roles tab while roles are off", async () => {
