@@ -925,7 +925,7 @@ def test_runtime_optional_pre_call_checks_drop_unlisted_toggleable_checks_but_ke
     collect_other_routers()
     core: Final = _one(make_core, optional_pre_call_checks=["prompt_caching", "deployment_affinity"])
     core.apply(ChangeSet(settings={"optional_pre_call_checks": ["enforce_model_rate_limits"]}))
-    expected: Final = ["DeploymentAffinityCheck", "ModelRateLimitingCheck"]
+    expected: Final = ["ModelRateLimitingCheck", "DeploymentAffinityCheck"]
     assert [type(callback).__name__ for callback in core.optional_callbacks] == expected  # pyright: ignore[reportAttributeAccessIssue]
     assert host_callback_names(host)["callbacks"] == expected
 

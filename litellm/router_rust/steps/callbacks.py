@@ -384,6 +384,9 @@ class OptionalChecks:
             ):
                 continue
             self._own(callback)
+            if isinstance(callback, ModelRateLimitingCheck) and self.optional_callbacks is not None:
+                _move_before_deployment_affinity(self.optional_callbacks, callback)
+                _move_before_deployment_affinity(_callbacks(self._host), callback)
 
     def set(self, checks: object) -> None:
         """``set_optional_pre_call_checks``: drop the toggleable checks the list leaves out, then add it."""

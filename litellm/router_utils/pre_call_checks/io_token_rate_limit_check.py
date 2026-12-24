@@ -279,21 +279,27 @@ def _estimate_input_tokens(
         return 0
     messages: Final = request_kwargs.get("messages")
     messages_tokens: Final = (
-        0 if messages is None else _best_effort_tokens(partial(token_counter, model=model, messages=messages))
+        0
+        if messages is None
+        else _best_effort_tokens(
+            partial(token_counter, model=model, messages=messages),
+            partial(token_counter, model=model, messages=messages, use_default_image_token_count=True),
+        )
     )
     return messages_tokens + sum(
         _request_input_tokens(request_kwargs.get(key), request_kwargs, deployment, model) for key in ("prompt", "input")
     )
 
 
-def _best_effort_tokens(count: Callable[[], int]) -> int:
+def _best_effort_tokens(*counts: Callable[[], int]) -> int:
     # token_counter can raise from any of its tokenizer backends; this is a
     # best-effort estimate for the ITPM reservation and must never fail the
     # underlying request. Passing the deployment model name uses a model-specific
     # tokenizer when available, reducing the reservation over/under-estimate window
     # between pre-call and post-call reconcile.
-    with contextlib.suppress(Exception):
-        return max(0, int(count()))
+    for count in counts:
+        with contextlib.suppress(Exception):
+            return max(0, int(count()))
     return 0
 
 
@@ -1070,6 +1076,8 @@ async def async_deployments_the_request_fits(
             if get_deployment_io_token_limits(dict(deployment))[0] is not None
         }
     )
+    if not limited:
+        return tuple(deployments)
     estimated_input: Final = await offload_token_count(_estimates_by_key)(request_kwargs, limited)
     return tuple(
         deployment
