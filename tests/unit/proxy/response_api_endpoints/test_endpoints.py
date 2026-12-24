@@ -5909,6 +5909,7 @@ class TestResponsesWSFirstFrameModelAuth:
         model: str,
         key_models: list[str],
         pre_call_model: str | None = None,
+        model_group_alias: Mapping[str, str] = MappingProxyType({"ws-named": "ws-target", "ws-ghost": "ws-target"}),
     ) -> tuple[MagicMock, AsyncMock]:
         from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
 
@@ -5944,7 +5945,7 @@ class TestResponsesWSFirstFrameModelAuth:
         user_api_key_dict: Final = UserAPIKeyAuth(
             token="key-hash",
             models=key_models,
-            router_settings={"model_group_alias": {"ws-named": "ws-target", "ws-ghost": "ws-target"}},
+            router_settings={"model_group_alias": dict(model_group_alias)},
         )
         empty_settings: Final[dict[str, object]] = {}
 
@@ -6074,15 +6075,46 @@ class TestResponsesWSFirstFrameModelAuth:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("opening", ["query", "first_frame"])
-    async def test_the_model_the_pre_call_step_settles_on_is_routed_without_another_alias_pass(
+    @pytest.mark.parametrize(
+        ("pre_call_model", "model_group_alias", "again"),
+        [
+            (None, {"ws-named": "ws-target", "ws-target": "ws-other"}, "ws-other"),
+            ("ws-ghost", {"ws-named": "ws-target", "ws-ghost": "ws-other"}, "ws-other"),
+        ],
+        ids=["chained-router-alias", "router-alias-on-what-pre-call-left"],
+    )
+    async def test_socket_is_refused_when_http_would_apply_the_router_alias_a_second_time(
+        self,
+        opening: Literal["query", "first_frame"],
+        pre_call_model: str | None,
+        model_group_alias: dict[str, str],
+        again: str,
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening,
+            model="ws-named",
+            key_models=[],
+            pre_call_model=pre_call_model,
+            model_group_alias=model_group_alias,
+        )
+
+        routed.assert_not_awaited()
+        ws.close.assert_awaited_once_with(code=1008, reason="Pre-call error")
+        error_frame: Final = json.loads(ws.send_text.await_args.args[0])
+        assert error_frame["status"] == 400
+        assert again in error_frame["error"]["message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_the_model_the_pre_call_step_settles_on_is_routed_unchanged_when_no_alias_names_it(
         self, opening: Literal["query", "first_frame"]
     ):
         ws, routed = await self._open_socket_on_router_settings_alias(
-            opening=opening, model="ws-ghost", key_models=[], pre_call_model="ws-named"
+            opening=opening, model="ws-ghost", key_models=[], pre_call_model="ws-named-pinned"
         )
 
         ws.close.assert_not_awaited()
-        assert routed.await_args.kwargs["data"]["model"] == "ws-named"
+        assert routed.await_args.kwargs["data"]["model"] == "ws-named-pinned"
 
     @pytest.mark.asyncio
     async def test_first_frame_on_an_alias_is_refused_when_the_key_cannot_call_its_target(self):
