@@ -5,6 +5,7 @@ import atexit
 import json
 import os
 import random
+import re
 import threading
 import time
 import traceback
@@ -41,6 +42,7 @@ from litellm.types.utils import StandardCallbackDynamicParams, StandardLoggingPa
 _RUN_RESPONSE: Final = TypeAdapter(object)
 # A finished script should not stay open for the full request timeout when LangSmith does not answer
 EXIT_FLUSH_TIMEOUT_SECONDS: Final = 10.0
+_LANGSMITH_ID: Final = re.compile(r"[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 class _DynamicParamsKwargs(TypedDict, total=False, extra_items=object):
@@ -56,6 +58,27 @@ def is_serializable(value: object):
         BaseModel,
     )
     return not isinstance(value, non_serializable_types)
+
+
+def _langsmith_id(value: object) -> str | None:
+    """The caller's run id in the form LangSmith takes, since it refuses the whole batch over one run whose id is not a
+    lowercase UUID."""
+    if value is None:
+        return None
+    text: Final = str(value).lower()
+    if _LANGSMITH_ID.fullmatch(text):
+        return text
+    verbose_logger.debug("Langsmith: ignoring a metadata run id that is not a UUID")
+    return None
+
+
+def _langsmith_text(metadata: SupportsGet, key: str, default: str | None) -> str | None:
+    value: Final = metadata.get(key)
+    if isinstance(value, str):
+        return value
+    if value is not None:
+        verbose_logger.debug("Langsmith: ignoring metadata %s, which LangSmith takes only as a string", key)
+    return default
 
 
 def _resolve_sampling_rate(constructor_value: float | None, env_value: str | None) -> float:
@@ -169,9 +192,9 @@ class LangsmithLogger(CustomBatchLogger):
 
     def _extract_metadata_fields(self, metadata: SupportsGet, credentials: LangsmithCredentialsObject):
         return {
-            "project_name": metadata.get("project_name", credentials["LANGSMITH_PROJECT"]),
-            "run_name": metadata.get("run_name", self.langsmith_default_run_name),
-            "run_id": metadata.get("id", metadata.get("run_id", None)),
+            "project_name": _langsmith_text(metadata, "project_name", credentials["LANGSMITH_PROJECT"]),
+            "run_name": _langsmith_text(metadata, "run_name", self.langsmith_default_run_name),
+            "run_id": _langsmith_id(metadata.get("id")) or _langsmith_id(metadata.get("run_id")),
             "parent_run_id": metadata.get("parent_run_id", None),
             "trace_id": metadata.get("trace_id", None),
             "session_id": metadata.get("session_id", None),
