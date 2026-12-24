@@ -158,8 +158,10 @@ def _tails_name_one_model(first: tuple[str, ...], second: tuple[str, ...], first
     if shared != "".join(second[len(second) - second_count :]) or not _has_letter(shared):
         return False
     hosts: Final = "".join((*first[: len(first) - first_count], *second[: len(second) - second_count]))
+    if _has_digit(hosts):
+        return False
     whole: Final = first_count == len(first) or second_count == len(second)
-    return not _has_digit(hosts) and (whole or (first_count >= 2 and second_count >= 2))
+    return max(first_count, second_count) >= 2 or (whole and _has_digit(shared))
 
 
 def _same_model_name(first: str, second: str) -> bool:

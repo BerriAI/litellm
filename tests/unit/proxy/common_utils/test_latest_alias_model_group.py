@@ -1209,3 +1209,35 @@ def test_a_latest_name_served_by_another_family_with_the_same_version_is_not_cou
     )
     router: Final = litellm.Router(model_list=[{"model_name": ALIAS, "litellm_params": {"model": other_family, "api_key": "k"}}])
     assert latest_alias_counted_models(ALIAS, router, None) == (ALIAS,)
+
+
+def test_a_latest_name_served_by_a_run_together_spelling_under_another_host_counts_against_its_cost_map_model() -> None:
+    alias, versioned, rest = _host_prefixed_alias()
+    served: Final = f"openrouter/acme/zz-{re.sub(r'[^A-Za-z0-9]', '', rest)}"
+    litellm.register_model(
+        {served: {"litellm_provider": "openrouter", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6}}
+    )
+    router: Final = litellm.Router(model_list=[{"model_name": alias, "litellm_params": {"model": served, "api_key": "k"}}])
+    assert latest_alias_counted_models(alias, router, None) == (alias, versioned)
+
+
+def _alias_ending_in_a_word() -> tuple[str, str, str]:
+    for name in litellm.model_cost:
+        expanded = expand_model_latest_alias(name)
+        if len(expanded) != 2 or "/" not in expanded[1]:
+            continue
+        provider, model = expanded[1].split("/", 1)[0], expanded[1].rsplit("/", 1)[1]
+        tokens = re.split(r"[-._]", model)
+        if len(tokens) >= 2 and all(map(str.isalpha, tokens)) and name.endswith("-latest"):
+            return name, provider, tokens[-1]
+    pytest.skip("the cost map has no latest alias whose model id is only words")
+
+
+def test_a_latest_name_served_by_a_model_named_only_by_its_tier_word_is_not_counted_against_its_cost_map_model() -> None:
+    alias, provider, word = _alias_ending_in_a_word()
+    served: Final = f"{provider}/zz-acme/{word}"
+    litellm.register_model(
+        {served: {"litellm_provider": provider, "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6}}
+    )
+    router: Final = litellm.Router(model_list=[{"model_name": alias, "litellm_params": {"model": served, "api_key": "k"}}])
+    assert latest_alias_counted_models(alias, router, None) == (alias,)
