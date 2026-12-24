@@ -13,6 +13,7 @@
 
 use crate::metered;
 use crate::money::{UnitPrice, Usd};
+use crate::price::Uplift;
 use crate::price::{
     Band, BandEdge, CacheReadMode, CacheTtl, Channel, InputUnit, Meter, OutputUnit, Price, Prices,
     TokenKind, When,
@@ -20,7 +21,7 @@ use crate::price::{
 use crate::priced::{Line, Quantity, Side};
 use crate::query::{Kind, PriceSource, TokensQuery};
 use crate::receipt::{PriceOutcome, Receipt, Unpriced};
-use crate::row::{LoweredRow, RowPrices, RowSource};
+use crate::row::{LoweredRow, RowSource};
 
 const ZERO: UnitPrice = UnitPrice::FREE;
 const AUDIO_INPUT: Meter = Meter::Input(InputUnit::Token(TokenKind::Audio));
@@ -241,26 +242,27 @@ impl<'a> Rates<'a> {
 pub(crate) fn price<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutcome {
     let header = &query.header;
     let basis = &header.basis;
-    if header.reported.is_some()
-        || header.source != PriceSource::Catalog
-        || basis.data_residency.is_some()
-        || basis.vertex_location.is_some()
-    {
+    if header.reported.is_some() {
         return Unpriced::NotPorted(Kind::BatchLine).into();
     }
-    let found = header.candidates.iter().find_map(|candidate| {
-        let at = source.resolve(candidate)?;
-        Some((candidate, source.row(&at)?, at))
-    });
+    let found = match &header.source {
+        PriceSource::Catalog => header.candidates.iter().find_map(|candidate| {
+            let at = source.resolve(candidate)?;
+            Some((candidate, source.row(&at)?, at))
+        }),
+        PriceSource::Row { row: at, .. } => header
+            .candidates
+            .first()
+            .and_then(|candidate| Some((candidate, source.row(at)?, at.clone()))),
+        _ => return Unpriced::NotPorted(Kind::BatchLine).into(),
+    };
     let Some((candidate, row, at)) = found else {
         return Unpriced::NoRow {
             tried: header.candidates.clone(),
         }
         .into();
     };
-    let RowPrices::Flat(prices) = row.prices() else {
-        return Unpriced::NotPorted(Kind::BatchLine).into();
-    };
+    let prices = row.prices().flat();
     let rates = Rates::new(prices, query.usage.prompt_tokens);
     let lines: Vec<Line> = prompt_lines(&rates, query)
         .into_iter()
@@ -272,14 +274,27 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutco
             .filter(|line| line.side == side)
             .fold(Usd::ZERO, |total, line| total + line.amount)
     };
+    let factor = |uplift: Option<Uplift>| {
+        uplift
+            .and_then(|uplift| row.adjustments().get(&uplift))
+            .map_or(1.0, |multiplier| multiplier.get())
+    };
+    let residency = factor(basis.residency().map(Uplift::Residency))
+        * factor(basis.fedramp().then_some(Uplift::FedrampEndpoint));
+    let endpoint = factor(
+        basis
+            .non_global_endpoint()
+            .then_some(Uplift::NonGlobalEndpoint),
+    );
+    let uplifted = |amount: Usd| Usd::new(amount.get() * residency * endpoint).unwrap_or(Usd::ZERO);
     metered::settled(
         source,
         header,
         Receipt {
             candidate: Some(candidate.clone()),
             row: Some(at),
-            prompt: side(Side::Prompt),
-            completion: side(Side::Completion),
+            prompt: uplifted(side(Side::Prompt)),
+            completion: uplifted(side(Side::Completion)),
             lines,
             ..metered::empty(header)
         },
@@ -676,10 +691,49 @@ mod tests {
     }
 
     #[rstest]
-    fn a_call_with_a_residency_is_not_ported() {
+    #[case::a_residency(Some(crate::query::DataResidency::Eu), None, 16.5)]
+    #[case::the_fedramp_endpoint(Some(crate::query::DataResidency::Fedramp), None, 18.0)]
+    #[case::a_regional_endpoint(None, Some("us-east1"), 22.5)]
+    #[case::the_global_endpoint(None, Some("global"), 15.0)]
+    #[case::a_residency_on_a_regional_endpoint(
+        Some(crate::query::DataResidency::Eu),
+        Some("us-east1"),
+        24.75
+    )]
+    fn a_batch_line_carries_the_uplifts_its_call_names(
+        #[case] data_residency: Option<crate::query::DataResidency>,
+        #[case] vertex_location: Option<&str>,
+        #[case] expected: f64,
+    ) {
+        use crate::money::Multiplier;
+        use crate::price::{Adjustments, Residency};
+        let row = TestRow {
+            adjustments: Adjustments::new([
+                (
+                    Uplift::Residency(Residency::Eu),
+                    Multiplier::new(1.1).unwrap(),
+                ),
+                (Uplift::FedrampEndpoint, Multiplier::new(1.2).unwrap()),
+                (Uplift::NonGlobalEndpoint, Multiplier::new(1.5).unwrap()),
+            ]),
+            ..text_row(1.0, 2.0)
+        };
+        let source = TestSource::with_row("m", row);
+        let mut query = tokens_query(Provider::Other("openai".into()), "m", usage(10, 10));
+        query.header.basis.data_residency = data_residency;
+        query.header.basis.vertex_location = vertex_location.map(Into::into);
+        let total = total_of(price(&source, &query));
+        assert!((total - expected).abs() < 1e-9, "{total}");
+    }
+
+    #[rstest]
+    fn a_reported_cost_is_not_ported() {
         let source = TestSource::with_row("m", text_row(1.0, 2.0));
         let mut query = tokens_query(Provider::Other("openai".into()), "m", usage(10, 10));
-        query.header.basis.data_residency = Some(crate::query::DataResidency::Eu);
+        query.header.reported = Some(crate::query::ReportedCost {
+            source: "usage.cost".into(),
+            usd: 1.0,
+        });
         assert_eq!(
             price(&source, &query),
             Unpriced::NotPorted(Kind::BatchLine).into()

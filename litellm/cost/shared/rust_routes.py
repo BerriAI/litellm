@@ -262,6 +262,14 @@ def _provider_usage_facts(custom_llm_provider: str, usage: Usage) -> Mapping[str
             return {}
 
 
+def _batch_output(usage: Usage) -> Mapping[str, object]:
+    """A batch line bills its image output tokens, capped at the completion, and every other completion token as
+    text."""
+    completion: Final = _count(usage.completion_tokens)
+    image: Final = min(_count(getattr(usage.completion_tokens_details, "image_tokens", None)), completion)
+    return {"output": {"text": completion - image, "audio": 0, "image": image, "video": 0}, "reasoning": 0}
+
+
 def rust_token_kind_cost(
     kind: str,
     model: str,
@@ -286,6 +294,7 @@ def rust_token_kind_cost(
                     **billed_usage(usage),
                     # the generic rule reads none of the fields one provider's rule adds
                     **({} if kind == "generic_tokens" else _provider_usage_facts(custom_llm_provider, usage)),
+                    **(_batch_output(usage) if kind == "batch_line" else {}),
                 }
             },
             row,

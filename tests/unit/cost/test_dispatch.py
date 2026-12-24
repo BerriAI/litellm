@@ -17946,21 +17946,25 @@ def test_realtime_clip_on_an_override_row_bills_the_same_from_rust_and_python(
 
 
 @pytest.mark.parametrize(
-    ("prompt_tokens", "rust_enabled", "own_row", "rust_priced"),
+    ("prompt_tokens", "own_row", "data_residency", "vertex_location", "uplift"),
     [
-        (100_000, True, False, 1),
-        (300_000, True, False, 1),
-        (300_000, False, False, 0),
-        (300_000, True, True, 0),
+        (100_000, False, None, None, 1.0),
+        (300_000, False, None, None, 1.0),
+        (300_000, True, None, None, 1.0),
+        (100_000, False, "eu", None, 1.25),
+        (100_000, True, "eu", None, 1.25),
+        (100_000, True, None, "us-east1", 1.5),
+        (100_000, True, None, "global", 1.0),
     ],
 )
-def test_batch_line_on_a_prompt_banded_row_bills_the_same_from_rust_and_python(
+def test_batch_line_bills_the_rows_band_and_the_uplifts_the_call_names(
     monkeypatch: pytest.MonkeyPatch,
     _local_model_cost_map,
     prompt_tokens: int,
-    rust_enabled: bool,
     own_row: bool,
-    rust_priced: int,
+    data_residency: str | None,
+    vertex_location: str | None,
+    uplift: float,
 ) -> None:
     from litellm.cost.batch import calculator
     from litellm.types.utils import Usage
@@ -17975,28 +17979,52 @@ def test_batch_line_on_a_prompt_banded_row_bills_the_same_from_rust_and_python(
         "output_cost_per_token_batches": 4e-06,
         "input_cost_per_token_above_200k_tokens_batches": 3e-06,
         "output_cost_per_token_above_200k_tokens_batches": 6e-06,
+        "regional_processing_uplift_multiplier_eu": 1.25,
+        "regional_endpoint_uplift_multiplier": 1.5,
     }
     monkeypatch.setitem(litellm.model_cost, model, row)
-    priced: Final[list[tuple[float, float]]] = []
-    rust_cost: Final = calculator.rust_token_kind_cost
-
-    def token_kind_cost(*args: object) -> tuple[float, float] | None:
-        cost: Final = rust_cost(*args) if rust_enabled else None  # type: ignore[arg-type]
-        if cost is not None:
-            priced.append(cost)
-        return cost
-
-    monkeypatch.setattr(calculator, "rust_token_kind_cost", token_kind_cost)
 
     cost: Final = calculator.batch_cost_calculator(
         Usage(prompt_tokens=prompt_tokens, completion_tokens=10, total_tokens=prompt_tokens + 10),
         model,
         "openai",
         row if own_row else None,  # type: ignore[arg-type]
+        data_residency,
+        vertex_location=vertex_location,
     )
 
     input_rate, output_rate = (3e-06, 6e-06) if prompt_tokens > 200_000 else (1e-06, 4e-06)
-    assert (cost, len(priced)) == ((prompt_tokens * input_rate, 10 * output_rate), rust_priced)
+    assert cost == (prompt_tokens * input_rate * uplift, 10 * output_rate * uplift)
+
+
+def test_a_batch_line_bills_reasoning_and_image_output_within_its_completion_tokens(
+    monkeypatch: pytest.MonkeyPatch, _local_model_cost_map
+) -> None:
+    from litellm.cost.batch import calculator
+    from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
+
+    model: Final = "batch-row-with-an-image-output-price"
+    row: Final = {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        "input_cost_per_token_batches": 1e-06,
+        "output_cost_per_token_batches": 4e-06,
+        "output_cost_per_image_token_batches": 16e-06,
+    }
+    monkeypatch.setitem(litellm.model_cost, model, row)
+
+    cost: Final = calculator.batch_cost_calculator(
+        Usage(
+            prompt_tokens=0,
+            completion_tokens=10,
+            total_tokens=10,
+            completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=10, image_tokens=4),
+        ),
+        model,
+        "openai",
+    )
+
+    assert cost == (0.0, 6 * 4e-06 + 4 * 16e-06)
 
 
 def test_a_negative_character_count_bills_nothing_for_speech() -> None:
