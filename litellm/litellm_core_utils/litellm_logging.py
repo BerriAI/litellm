@@ -3126,7 +3126,7 @@ class Logging(LiteLLMLoggingBaseClass):
             hook_input=_GuardrailHookInput(
                 unhooked_result=result,
                 served_text_differs=hook_input is not result,
-                prompt_fields_fingerprint=logged_content_fingerprint(details, result),
+                prompt_fields_fingerprint=logged_content_fingerprint(details, hook_input),
                 content=_logged_content(details, hook_input) if rewrites_content else None,
             ),
         )

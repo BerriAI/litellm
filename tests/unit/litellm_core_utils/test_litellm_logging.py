@@ -5316,8 +5316,10 @@ async def _log_vllm_response_through_a_logging_only_guardrail(
     earlier_chunks: tuple[ModelResponseStream, ...] = (),
     optional_params: Mapping[str, object] = _VLLM_ASKED_FOR_PROMPT_FIELDS,
     text_completion: bool = False,
+    served_reply: str | None = None,
 ) -> tuple[Mapping[str, object], object, ModelResponse | TextCompletionResponse]:
     from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.litellm_core_utils.served_output_texts import record_served_output_texts, served_output_texts
     from litellm.types.guardrails import GuardrailEventHooks
 
     logged: Final[list[tuple[Mapping[str, object], object]]] = []
@@ -5368,6 +5370,8 @@ async def _log_vllm_response_through_a_logging_only_guardrail(
     logging_obj.update_environment_variables(
         litellm_params={"acompletion": is_async}, optional_params=copy.deepcopy(dict(optional_params))
     )
+    if served_reply is not None:
+        record_served_output_texts(logging_obj.model_call_details, served_output_texts(_chat_reply(served_reply)))
 
     for result in (*earlier_chunks, client_response):
         if is_async:
@@ -5377,6 +5381,21 @@ async def _log_vllm_response_through_a_logging_only_guardrail(
 
     assert len(logged) == 1
     return logged[0][0], logged[0][1], client_response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_logging_only_guardrail_that_masks_nothing_keeps_vllm_prompt_fields_on_a_reply_a_post_call_guardrail_masked(
+    is_async: bool, stream: bool
+) -> None:
+    logged_kwargs, logged_response, _ = await _log_vllm_response_through_a_logging_only_guardrail(
+        is_async, stream, False, {"role": "user", "content": "hi"}, served_reply="[MASKED]"
+    )
+
+    assert _reply_text(logged_response) == "[MASKED]"
+    assert _VLLM_PHONE in json.dumps(logged_response, default=str)
+    assert _VLLM_PHONE in json.dumps(logged_kwargs["standard_logging_object"]["response"], default=str)
 
 
 @pytest.mark.asyncio
