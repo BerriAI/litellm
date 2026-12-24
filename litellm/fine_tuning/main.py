@@ -166,6 +166,23 @@ def _resolve_fine_tuning_timeout(
     return float_of(timeout)
 
 
+def _unsupported_provider_error(
+    operation: str, custom_llm_provider: str, supported_providers: tuple[str, ...]
+) -> litellm.exceptions.BadRequestError:
+    return litellm.exceptions.BadRequestError(
+        message="LiteLLM doesn't support {} for '{}'. Supported providers: {}.".format(
+            custom_llm_provider, operation, ", ".join(supported_providers)
+        ),
+        model="n/a",
+        llm_provider=custom_llm_provider,
+        response=httpx.Response(
+            status_code=400,
+            content="Unsupported provider",
+            request=httpx.Request(method=operation, url="https://github.com/BerriAI/litellm"),
+        ),
+    )
+
+
 @client
 def create_fine_tuning_job(
     model: str,
@@ -333,15 +350,8 @@ def create_fine_tuning_job(
                 original_hyperparameters=hyperparameters,
             )
         else:
-            raise litellm.exceptions.BadRequestError(
-                message=f"LiteLLM doesn't support {custom_llm_provider} for 'create_batch'. Only 'openai' is supported.",
-                model="n/a",
-                llm_provider=custom_llm_provider,
-                response=httpx.Response(
-                    status_code=400,
-                    content="Unsupported provider",
-                    request=httpx.Request(method="create_thread", url="https://github.com/BerriAI/litellm"),
-                ),
+            raise _unsupported_provider_error(
+                "create_fine_tuning_job", custom_llm_provider, ("openai", "azure", "vertex_ai")
             )
         return response
     except Exception as e:
@@ -481,16 +491,7 @@ def cancel_fine_tuning_job(
                 litellm_params=_LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs)),
             )
         else:
-            raise litellm.exceptions.BadRequestError(
-                message=f"LiteLLM doesn't support {custom_llm_provider} for 'create_batch'. Only 'openai' is supported.",
-                model="n/a",
-                llm_provider=custom_llm_provider,
-                response=httpx.Response(
-                    status_code=400,
-                    content="Unsupported provider",
-                    request=httpx.Request(method="create_thread", url="https://github.com/BerriAI/litellm"),
-                ),
-            )
+            raise _unsupported_provider_error("cancel_fine_tuning_job", custom_llm_provider, ("openai", "azure"))
         return response
     except Exception as e:
         raise e
@@ -634,16 +635,7 @@ def list_fine_tuning_jobs(
                 litellm_params=_LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs)),
             )
         else:
-            raise litellm.exceptions.BadRequestError(
-                message=f"LiteLLM doesn't support {custom_llm_provider} for 'create_batch'. Only 'openai' is supported.",
-                model="n/a",
-                llm_provider=custom_llm_provider,
-                response=httpx.Response(
-                    status_code=400,
-                    content="Unsupported provider",
-                    request=httpx.Request(method="create_thread", url="https://github.com/BerriAI/litellm"),
-                ),
-            )
+            raise _unsupported_provider_error("list_fine_tuning_jobs", custom_llm_provider, ("openai", "azure"))
         return response
     except Exception as e:
         raise e
@@ -768,19 +760,7 @@ def retrieve_fine_tuning_job(
                 litellm_params=_LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs)),
             )
         else:
-            raise litellm.exceptions.BadRequestError(
-                message=f"LiteLLM doesn't support {custom_llm_provider} for 'retrieve_fine_tuning_job'. Only 'openai' and 'azure' are supported.",
-                model="n/a",
-                llm_provider=custom_llm_provider,
-                response=httpx.Response(
-                    status_code=400,
-                    content="Unsupported provider",
-                    request=httpx.Request(
-                        method="retrieve_fine_tuning_job",
-                        url="https://github.com/BerriAI/litellm",
-                    ),
-                ),
-            )
+            raise _unsupported_provider_error("retrieve_fine_tuning_job", custom_llm_provider, ("openai", "azure"))
         return response
     except Exception as e:
         raise e

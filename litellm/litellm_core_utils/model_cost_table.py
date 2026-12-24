@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import pickle
 import threading
 import time
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Mapping
+from concurrent.futures import Executor, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from functools import lru_cache
@@ -15,7 +17,12 @@ from typing import Final, Generic, ParamSpec, TypeVar
 
 from pydantic import TypeAdapter
 
-from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE, FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
+from litellm.constants import (
+    DEFAULT_MAX_LRU_CACHE_SIZE,
+    FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS,
+    RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
+    RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS,
+)
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -43,23 +50,26 @@ class ModelCostVersion:
 
 
 class _Writes:
-    __slots__ = ("count",)
+    __slots__ = ("_lock", "count")
 
     def __init__(self) -> None:
+        self._lock: Final = threading.Lock()
         self.count: int = 0
 
     def record(self) -> None:
-        self.count += 1
+        with self._lock:
+            self.count += 1
 
 
 _WRITES: Final = _Writes()
 
 
-def model_cost_version() -> ModelCostVersion:
+def model_cost_version(*, apply_due_prices: bool = True) -> ModelCostVersion:
     import litellm
 
     table: Final = litellm.model_cost
-    _apply_scheduled_pricing(table)  # pyright: ignore[reportUnknownArgumentType]  # litellm.model_cost is an untyped dict
+    if apply_due_prices:
+        _apply_scheduled_pricing(table)  # pyright: ignore[reportUnknownArgumentType]  # litellm.model_cost is an untyped dict
     return ModelCostVersion(table=id(table), size=len(table), writes=_WRITES.count)
 
 
@@ -86,7 +96,8 @@ _SCHEDULE_CHECK: Final = _ScheduleCheck()
 
 
 def when_scheduled_prices_move(drop_cached_prices: Callable[[], None]) -> None:
-    """Calls the bound method ``drop_cached_prices`` each time a scheduled price moves, while its owner is alive."""
+    """Calls the bound method ``drop_cached_prices`` each time a scheduled price moves, while its owner is alive. It
+    runs inside that move's lock, so it reads the version with ``model_cost_version(apply_due_prices=False)``."""
     with _SCHEDULE_CHECK.lock:
         _SCHEDULE_CHECK.listeners = (*_SCHEDULE_CHECK.listeners, weakref.WeakMethod(drop_cached_prices))
 
@@ -248,50 +259,130 @@ class FailedLookup(Generic[R]):
 class _Failure(Generic[R]):
     value: R
     failed_at: float
+    late_answers: int
+
+
+class LookupUnanswered(Exception):
+    """A lookup that is still running after its caller's wait ended."""
+
+
+_LATE_ANSWERS: Final = _Writes()
+_CACHE_CLEARS: Final = _Writes()
+_LATE_ANSWER_POOL: Final = ThreadPoolExecutor(
+    max_workers=RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS, thread_name_prefix="litellm-late-model-info"
+)
+
+
+class AnsweredLate(Generic[R]):
+    """Runs one lookup per key on ``executor`` and returns its result when that arrives within ``wait_seconds``.
+    A slower lookup raises ``LookupUnanswered`` and keeps running. When it then succeeds, its result answers the
+    key's next call and ``VersionCached`` stops serving the failures it remembers. A ``VersionCached.cache_clear``
+    drops every lookup sent before it."""
+
+    __slots__ = ("_executor", "_lock", "_maxsize", "_sent", "_wait_seconds")
+
+    def __init__(
+        self,
+        wait_seconds: float,
+        executor: Executor = _LATE_ANSWER_POOL,
+        maxsize: int = RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
+    ) -> None:
+        self._wait_seconds: Final = wait_seconds
+        self._executor: Final = executor
+        self._maxsize: Final = maxsize
+        self._lock: Final = threading.Lock()
+        self._sent: Final = OrderedDict[Hashable, Future[R]]()
+
+    def result(self, key: Hashable, send: Callable[[], R]) -> R:
+        current: Final = (_CACHE_CLEARS.count, key)
+        with self._lock:
+            sent: Final = self._sent.get(current) or self._executor.submit(send)
+            self._sent[current] = sent
+            if len(self._sent) > self._maxsize:
+                self._sent.popitem(last=False)
+        wait((sent,), timeout=self._wait_seconds)
+        if not sent.done():
+            sent.add_done_callback(lambda answered: self._answered_late(current, answered))
+            raise LookupUnanswered
+        self._forget(current, sent)
+        return sent.result()
+
+    def _answered_late(self, key: Hashable, answered: Future[R]) -> None:
+        if answered.exception() is None and not isinstance(answered.result(), FailedLookup):
+            _LATE_ANSWERS.record()
+        else:
+            self._forget(key, answered)
+
+    def _forget(self, key: Hashable, sent: Future[R]) -> None:
+        with self._lock:
+            if self._sent.get(key) is sent:
+                del self._sent[key]
 
 
 class VersionCached(Generic[P, R]):
-    """Decorates ``function`` with an ``lru_cache`` keyed on the ``litellm.model_cost`` version each call read, and
-    exposes that cache's ``cache_clear`` and ``cache_info``. A result ``function`` wraps in ``FailedLookup`` is returned
-    unwrapped and kept for ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the call that failed returned."""
+    """Decorates ``function`` with a ``maxsize`` ``lru_cache`` keyed on the ``litellm.model_cost`` version each call
+    read, and exposes that cache's ``cache_clear`` and ``cache_info``. A result ``function`` wraps in ``FailedLookup`` is returned
+    unwrapped and kept for ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the call that failed returned, or until
+    an ``AnsweredLate`` lookup is answered. ``rows_read`` fingerprints the table rows a result was built from, and a
+    cached result whose rows no longer match was edited in place, so this cache's results are rebuilt."""
 
     __slots__ = ("_call", "cache_clear", "cache_info")
 
-    def __init__(self, function: Callable[P, R | FailedLookup[R]]) -> None:
+    def __init__(
+        self,
+        function: Callable[P, R | FailedLookup[R]],
+        maxsize: int = DEFAULT_MAX_LRU_CACHE_SIZE,
+        rows_read: Callable[[R], Hashable] | None = None,
+    ) -> None:
+        clears: Final = _Writes()
+
         class Failed(Exception):
             def __init__(self, value: R) -> None:
                 super().__init__()
                 self.value: Final = value
 
         def at(
+            _generation: int,
             _version: ModelCostVersion,
             *args: P.args,
             **kwargs: P.kwargs,  # kwargs-ok: forwards a ParamSpec unchanged
-        ) -> R:
+        ) -> tuple[R, Hashable]:
             result: Final = function(*args, **kwargs)
             if isinstance(result, FailedLookup):
                 raise Failed(result.value)
-            return result
+            return result, rows_read(result) if rows_read is not None else None
 
-        lasting: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(at)
+        lasting: Final = lru_cache(maxsize=maxsize)(at)
         failures: Final = OrderedDict[Hashable, _Failure[R]]()
 
         def call(*args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged
             version: Final = model_cost_version()
-            key: Final = (version, args, tuple(sorted(kwargs.items())))
+            generation: Final = clears.count
+            late_answers: Final = _LATE_ANSWERS.count
+            key: Final = (generation, version, args, tuple(sorted(kwargs.items())))
             recent: Final = failures.get(key)
-            if recent is not None and time.monotonic() - recent.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS:
+            if (
+                recent is not None
+                and recent.late_answers == late_answers
+                and time.monotonic() - recent.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
+            ):
                 return recent.value
             try:
-                return lasting(version, *args, **kwargs)
+                result, read = lasting(generation, version, *args, **kwargs)
+                if rows_read is None or rows_read(result) == read:
+                    return result
+                clears.record()
+                return lasting(clears.count, version, *args, **kwargs)[0]
             except Failed as failed:
                 failures.pop(key, None)
-                failures[key] = _Failure(failed.value, time.monotonic())
-                if len(failures) > DEFAULT_MAX_LRU_CACHE_SIZE:
+                failures[key] = _Failure(failed.value, time.monotonic(), late_answers)
+                if len(failures) > maxsize:
                     failures.popitem(last=False)
                 return failed.value
 
         def cache_clear() -> None:
+            clears.record()
+            _CACHE_CLEARS.record()
             lasting.cache_clear()
             failures.clear()
 
@@ -308,6 +399,15 @@ class Landing:
     key: str
     base: Mapping[str, object]
     matched_builtin: bool
+
+
+def row_fingerprint(key: str) -> int:
+    """Changes when the ``litellm.model_cost`` row at ``key`` is edited in place."""
+    row: Final = published().get(key)
+    try:
+        return hash(pickle.dumps(row, pickle.HIGHEST_PROTOCOL))
+    except (pickle.PicklingError, TypeError, AttributeError):
+        return hash(repr(row))
 
 
 def published() -> dict[str, object]:

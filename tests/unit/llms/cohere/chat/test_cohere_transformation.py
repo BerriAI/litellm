@@ -2234,3 +2234,87 @@ def test_cohere_v2_pre_call_checks_skip_a_deployment_without_json_mode() -> None
     )
 
     assert picked["litellm_params"]["model"] == f"cohere_chat/{JSON_SCHEMA_MODEL}"
+
+
+_WEATHER_TOOLS: Final = [
+    {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}}
+]
+_COHERE_V1_ROUTES: Final = [("v1/command-r", "cohere_chat"), ("cohere.command-r-v1:0", "bedrock")]
+
+
+_UNSENDABLE_TOOL_CHOICES: Final = ["required", "none", {"type": "function", "function": {"name": "get_weather"}}]
+
+
+@pytest.mark.parametrize("tool_choice", _UNSENDABLE_TOOL_CHOICES)
+def test_cohere_v1_tool_choice_it_cannot_send_is_a_400_without_drop_params(tool_choice: object) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError) as error:
+        litellm.utils.get_optional_params(
+            model="v1/command-r", custom_llm_provider="cohere_chat", tools=_WEATHER_TOOLS, tool_choice=tool_choice
+        )
+
+    assert error.value.status_code == 400
+
+
+@pytest.mark.parametrize("tool_choice", _UNSENDABLE_TOOL_CHOICES)
+def test_bedrock_cohere_still_sends_the_tools_and_leaves_tool_choice_out(tool_choice: object) -> None:
+    mapped: Final = litellm.utils.get_optional_params(
+        model="cohere.command-r-v1:0", custom_llm_provider="bedrock", tools=_WEATHER_TOOLS, tool_choice=tool_choice
+    )
+
+    assert mapped == {"stream": False, "tools": _WEATHER_TOOLS}
+
+
+@pytest.mark.parametrize(("model", "provider"), _COHERE_V1_ROUTES)
+@pytest.mark.parametrize("drop_via", ["request", "global"])
+def test_cohere_v1_tool_choice_it_cannot_send_is_dropped_with_drop_params(
+    monkeypatch: pytest.MonkeyPatch, model: str, provider: str, drop_via: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", drop_via == "global")
+
+    mapped: Final = litellm.utils.get_optional_params(
+        model=model,
+        custom_llm_provider=provider,
+        tools=_WEATHER_TOOLS,
+        tool_choice="required",
+        **({"drop_params": True} if drop_via == "request" else {}),
+    )
+
+    assert mapped.get("tools") == _WEATHER_TOOLS
+    assert "tool_choice" not in mapped
+
+
+@pytest.mark.parametrize(("model", "provider"), _COHERE_V1_ROUTES)
+def test_cohere_v1_tool_choice_auto_keeps_the_tools_and_sends_no_tool_choice(model: str, provider: str) -> None:
+    mapped: Final = litellm.utils.get_optional_params(
+        model=model, custom_llm_provider=provider, tools=_WEATHER_TOOLS, tool_choice="auto"
+    )
+
+    assert mapped.get("tools") == _WEATHER_TOOLS
+    assert "tool_choice" not in mapped
+
+
+@pytest.mark.parametrize(("model", "provider"), _COHERE_V1_ROUTES)
+def test_cohere_v1_tool_choice_named_in_allowed_openai_params_is_sent_as_is(model: str, provider: str) -> None:
+    mapped: Final = litellm.utils.get_optional_params(
+        model=model,
+        custom_llm_provider=provider,
+        tools=_WEATHER_TOOLS,
+        tool_choice="required",
+        allowed_openai_params=["tool_choice"],
+    )
+
+    assert mapped.get("tool_choice") == "required"
+
+
+@pytest.mark.parametrize(("model", "provider"), _COHERE_V1_ROUTES)
+@pytest.mark.parametrize("tool_choice", ["none", "required"])
+def test_cohere_v1_tool_choice_without_tools_is_accepted_and_not_sent(
+    model: str, provider: str, tool_choice: str
+) -> None:
+    mapped: Final = litellm.utils.get_optional_params(
+        model=model,
+        custom_llm_provider=provider,
+        tool_choice=tool_choice,
+    )
+
+    assert "tool_choice" not in mapped

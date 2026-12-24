@@ -34,6 +34,38 @@ async function createDeletableTeam(page: PlaywrightPage): Promise<string> {
 test.describe("Proxy Admin - Teams", () => {
   test.use({ storageState: ADMIN_STORAGE_PATH });
 
+  test("Resizing the team Key ID column reveals the full ID", async ({ page }) => {
+    await page.goto(`/ui/teams/?team=${E2E_TEAM_CRUD_ID}`);
+    await dismissFeedbackPopup(page);
+    await page.getByRole("tab", { name: "Virtual Keys" }).click();
+
+    const id = "e2e-key-internal-user";
+    const button = page.getByRole("button", { name: id, exact: true });
+    const clipped = () => button.evaluate((element) => element.scrollWidth > element.clientWidth);
+    await expect.poll(clipped).toBe(true);
+    expect(await button.evaluate((element) => element.clientWidth <= element.closest("td")!.clientWidth)).toBe(true);
+
+    const handle = page.getByTestId("column-resizer-token");
+    const resizeBy = async (distance: number) => {
+      await handle.hover();
+      const bounds = await handle.boundingBox();
+      if (!bounds) throw new Error("Key ID column resize handle is hidden");
+      await page.mouse.down();
+      await page.mouse.move(bounds.x + bounds.width / 2 + distance, bounds.y + bounds.height / 2, { steps: 12 });
+      await page.mouse.up();
+    };
+
+    await resizeBy(300);
+    await expect.poll(clipped).toBe(false);
+    await expect(button).toHaveText(id);
+    await resizeBy(-300);
+    await expect.poll(clipped).toBe(true);
+    await button.hover();
+    await expect(page.locator('[data-slot="tooltip-content"]')).toHaveText(id);
+    await button.click();
+    await expect(page.getByText("Back to Keys", { exact: true })).toBeVisible();
+  });
+
   test("Create a team", async ({ page }) => {
     await navigateToPage(page, Page.Teams);
     await dismissFeedbackPopup(page);

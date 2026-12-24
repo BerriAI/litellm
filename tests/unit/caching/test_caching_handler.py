@@ -4534,3 +4534,45 @@ async def test_a_repeat_of_a_request_whose_max_tokens_was_clamped_is_served_from
     repeat: Final = await send({})
 
     assert repeat.id == first.id
+
+
+class _OriginalResponseRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.cache_hit_original_responses: Final[list[object]] = []
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        if kwargs.get("cache_hit"):
+            self.cache_hit_original_responses.append(kwargs.get("original_response"))
+
+
+def test_sync_cached_stream_keeps_response_text_out_of_original_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    logging_executor: Final = _QueuedLoggingExecutor()
+    recorder: Final = _OriginalResponseRecorder()
+    monkeypatch.setattr(litellm.utils, "executor", logging_executor)
+    monkeypatch.setattr(litellm.litellm_core_utils.litellm_logging, "executor", logging_executor)
+    monkeypatch.setattr(litellm.litellm_core_utils.streaming_handler, "executor", logging_executor)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+
+    def streamed_text() -> str:
+        chunks: Final = litellm.completion(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "what is the code word?"}],
+            mock_response="the code word is ZEBRA",
+            caching=True,
+            stream=True,
+            turn_off_message_logging=True,
+        )
+        text: Final = "".join(chunk.choices[0].delta.content or "" for chunk in chunks)
+        logging_executor.drain()
+        return text
+
+    from_provider: Final = streamed_text()
+    from_cache: Final = streamed_text()
+
+    assert from_cache == from_provider == "the code word is ZEBRA"
+    assert len(recorder.cache_hit_original_responses) == 1, recorder.cache_hit_original_responses
+    assert "ZEBRA" not in str(recorder.cache_hit_original_responses[0]), recorder.cache_hit_original_responses

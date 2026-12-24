@@ -7,9 +7,12 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi import HTTPException
 
+from litellm.caching.dual_cache import DualCache
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.content_filter_data import POLICY_TEMPLATES_DIR
 from litellm.proxy.guardrails.guardrail_hooks.semantic_guard.route_loader import SemanticGuardRouteLoader
 from litellm.proxy.guardrails.guardrail_hooks.semantic_guard.semantic_guard import SemanticGuardrail
+from litellm.types.utils import CallTypes, EmbeddingResponse
 
 
 class TestRouteLoader:
@@ -575,3 +578,38 @@ def test_empty_routes_raises() -> None:
             route_templates=None,
             custom_routes=None,
         )
+
+
+def _unit_embeddings(input: list[str], **_: object) -> EmbeddingResponse:
+    return EmbeddingResponse(data=[{"embedding": [1.0, 0.0], "index": index} for index, _ in enumerate(input)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "data", "expected_encoded"),
+    [
+        (CallTypes.acompletion.value, {"messages": [{"role": "user", "content": "first second"}]}, [["first second"]]),
+        (CallTypes.aembedding.value, {"input": ["first", "second"]}, []),
+        (CallTypes.embedding.value, {"input": "first second"}, []),
+        ("alist_batches", {}, []),
+    ],
+)
+async def test_pre_call_hook_matches_chat_text_and_skips_embedding_input(
+    call_type: str, data: dict[str, object], expected_encoded: list[list[str]]
+) -> None:
+    llm_router: Final = MagicMock()
+    llm_router.embedding.side_effect = _unit_embeddings
+    guardrail: Final = SemanticGuardrail(
+        guardrail_name="semantic",
+        llm_router=llm_router,
+        embedding_model="text-embedding-3-small",
+        similarity_threshold=2.0,
+        custom_routes=[{"route_name": "blocked", "utterances": ["blocked text"]}],
+    )
+    llm_router.embedding.reset_mock()
+
+    await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type=call_type
+    )
+
+    assert [call.kwargs["input"] for call in llm_router.embedding.call_args_list] == expected_encoded

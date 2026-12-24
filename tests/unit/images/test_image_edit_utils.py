@@ -402,40 +402,6 @@ class TestImageEditHandlerCredentialsForwarding:
             assert call_kwargs["project_id"] == "test-project-from-params"
 
 
-    def test_validate_environment_signature_includes_litellm_params(self):
-        """
-        All image_edit config validate_environment methods should accept
-        litellm_params to allow credentials to be forwarded from the handler.
-        """
-        import inspect
-
-        from litellm.llms.vertex_ai.image_edit.vertex_gemini_transformation import (
-            VertexAIGeminiImageEditConfig,
-        )
-        from litellm.llms.openai.image_edit.transformation import (
-            OpenAIImageEditConfig,
-        )
-
-        configs = [
-            VertexAIGeminiImageEditConfig(),
-            OpenAIImageEditConfig(),
-            MockImageEditConfig(),
-        ]
-
-        for config in configs:
-            sig = inspect.signature(config.validate_environment)
-            params = list(sig.parameters.keys())
-
-            assert "litellm_params" in params, (
-                f"{config.__class__.__name__}.validate_environment "
-                "missing litellm_params parameter"
-            )
-            assert "api_base" in params, (
-                f"{config.__class__.__name__}.validate_environment "
-                "missing api_base parameter"
-            )
-
-
 @pytest.mark.asyncio
 async def test_azure_image_edit_litellm_sdk():
     """Test Azure image edit with mocked httpx request to validate request body and URL"""

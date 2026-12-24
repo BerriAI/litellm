@@ -59,9 +59,7 @@ class TestExtractRequestToolNames:
                 {"type": "function", "name": "get_current_weather", "description": "x"},
             ]
         }
-        assert extract_request_tool_names("/v1/responses", data) == [
-            "get_current_weather"
-        ]
+        assert extract_request_tool_names("/v1/responses", data) == ["get_current_weather"]
 
     def test_openai_responses_mcp_tools(self):
         data = {
@@ -127,18 +125,27 @@ class TestExtractRequestToolNames:
         }
         assert extract_request_tool_names("/v1/messages", data) == ["lookup", "deepwiki"]
 
-    def test_generate_content_tools(self):
-        data = {
+    @pytest.mark.parametrize("key", ("functionDeclarations", "function_declarations"))
+    def test_generate_content_tools_extracted_under_either_spelling(self, key: str) -> None:
+        data: Final = {"tools": [{key: [{"name": "schedule_meeting", "description": "x"}]}]}
+        assert extract_request_tool_names("/generate_content", data) == ["schedule_meeting"]
+
+    def test_generate_content_mixed_spellings_across_tools_yield_every_name(self) -> None:
+        data: Final = {
             "tools": [
+                {"functionDeclarations": [{"name": "camel_tool"}]},
+                {"function_declarations": [{"name": "snake_tool"}]},
                 {
-                    "functionDeclarations": [
-                        {"name": "schedule_meeting", "description": "x"},
-                    ]
+                    "functionDeclarations": [{"name": "camel_in_both"}],
+                    "function_declarations": [{"name": "snake_in_both"}],
                 },
             ]
         }
-        assert extract_request_tool_names("/generate_content", data) == [
-            "schedule_meeting"
+        assert sorted(extract_request_tool_names("/generate_content", data)) == [
+            "camel_in_both",
+            "camel_tool",
+            "snake_in_both",
+            "snake_tool",
         ]
 
     def test_mcp_call_tool_name(self):
@@ -162,8 +169,17 @@ class TestExtractRequestToolNames:
             ("/v1/messages", {"tools": 5}),
             ("/generate_content", {"tools": 5}),
             ("/generate_content", {"tools": [{"functionDeclarations": 5}]}),
+            ("/generate_content", {"tools": [{"function_declarations": 5}]}),
         ],
-        ids=["chat_tools", "chat_functions", "responses", "messages", "generate_content", "function_declarations"],
+        ids=[
+            "chat_tools",
+            "chat_functions",
+            "responses",
+            "messages",
+            "generate_content",
+            "function_declarations",
+            "function_declarations_snake_case",
+        ],
     )
     def test_malformed_tool_lists_yield_no_names(self, route: str, data: dict[str, object]) -> None:
         assert extract_request_tool_names(route, data) == []
@@ -486,6 +502,82 @@ async def test_messages_route_accepts_an_allowed_inline_tool_addition(
             valid_token=_token(**restriction),
             team_object=None,
             route="/v1/messages",
+        )
+        is None
+    )
+
+
+_GENERATE_CONTENT_ROUTE: Final = "/v1beta/models/gemini-2.5-flash:generateContent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ("functionDeclarations", "function_declarations"))
+async def test_generate_content_forbidden_declaration_raises_under_either_spelling(key: str) -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await check_tools_allowlist(
+            request_body={"tools": [{key: [{"name": "delete_db", "parameters": {"type": "object"}}]}]},
+            valid_token=_token(metadata={"allowed_tools": ["get_weather"]}),
+            team_object=None,
+            route=_GENERATE_CONTENT_ROUTE,
+        )
+
+    assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
+    assert "delete_db" in str(exc_info.value.message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ("functionDeclarations", "function_declarations"))
+async def test_generate_content_allowed_declaration_passes_under_either_spelling(key: str) -> None:
+    assert (
+        await check_tools_allowlist(
+            request_body={"tools": [{key: [{"name": "get_weather", "parameters": {"type": "object"}}]}]},
+            valid_token=_token(metadata={"allowed_tools": ["get_weather"]}),
+            team_object=None,
+            route=_GENERATE_CONTENT_ROUTE,
+        )
+        is None
+    )
+
+
+_STREAM_GENERATE_CONTENT_ROUTES: Final = (
+    "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+    "/models/gemini-2.5-flash:streamGenerateContent",
+)
+
+
+@pytest.mark.parametrize("route", _STREAM_GENERATE_CONTENT_ROUTES)
+@pytest.mark.parametrize("key", ("functionDeclarations", "function_declarations"))
+def test_stream_generate_content_tools_extracted_under_either_spelling(route: str, key: str) -> None:
+    data: Final[dict[str, object]] = {"tools": [{key: [{"name": "schedule_meeting"}]}]}
+    assert extract_request_tool_names(route, data) == ["schedule_meeting"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", _STREAM_GENERATE_CONTENT_ROUTES)
+@pytest.mark.parametrize("key", ("functionDeclarations", "function_declarations"))
+async def test_stream_generate_content_forbidden_declaration_raises_under_either_spelling(route: str, key: str) -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await check_tools_allowlist(
+            request_body={"tools": [{key: [{"name": "delete_db", "parameters": {"type": "object"}}]}]},
+            valid_token=_token(metadata={"allowed_tools": ["get_weather"]}),
+            team_object=None,
+            route=route,
+        )
+
+    assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
+    assert "delete_db" in str(exc_info.value.message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", _STREAM_GENERATE_CONTENT_ROUTES)
+@pytest.mark.parametrize("key", ("functionDeclarations", "function_declarations"))
+async def test_stream_generate_content_allowed_declaration_passes_under_either_spelling(route: str, key: str) -> None:
+    assert (
+        await check_tools_allowlist(
+            request_body={"tools": [{key: [{"name": "get_weather", "parameters": {"type": "object"}}]}]},
+            valid_token=_token(metadata={"allowed_tools": ["get_weather"]}),
+            team_object=None,
+            route=route,
         )
         is None
     )

@@ -20,8 +20,9 @@ pub async fn health_check(pools: &Pools) -> Result<Reachability, Error> {
 
 /// One connection opened for a check runs on its own task, so it still joins the pool when the check's caller gives
 /// up. Otherwise a server slower to connect to than that deadline is dialed from scratch on every check and never
-/// passes. Only one runs at a time, because sqlx keeps a pool slot for a connect until the pool timeout, and one per
-/// abandoned check through an outage would leave the lookups no slots once the database is back.
+/// passes. It keeps its pool slot until the connect timeout, so only one runs at a time, or one per abandoned check
+/// through an outage would leave the lookups no slots once the database is back. Closing the pool cancels it, since
+/// sqlx's close waits for every slot.
 async fn writer_connection(pools: &Pools) -> Result<PoolConnection<Postgres>, Error> {
     let Some(connecting) = pools.start_health_check_connecting() else {
         return pools
@@ -32,10 +33,12 @@ async fn writer_connection(pools: &Pools) -> Result<PoolConnection<Postgres>, Er
     let pools = pools.clone();
     let opened = litellm_call_scope::spawn_detached(async move {
         let _connecting = connecting;
-        pools
-            .writer_only()
-            .await
-            .map(|checkout| checkout.connection)
+        let checkout = pools
+            .writer()
+            .close_event()
+            .do_until(pools.writer_only_within_connect_timeout())
+            .await??;
+        Ok(checkout.connection)
     });
     match opened.await {
         Ok(acquired) => acquired,
@@ -56,7 +59,7 @@ mod tests {
 
     use super::{Reachability, health_check};
     use crate::{
-        ErrorKind, Pools,
+        ConnectOptions, ErrorKind, PoolLimits, Pools,
         test_support::{database_connect_options, local_connect_options},
         within,
     };
@@ -127,10 +130,7 @@ mod tests {
         Ok(())
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn abandoned_checks_against_a_silent_server_hold_at_most_one_pool_slot()
-    -> Result<(), Box<dyn StdError>> {
+    async fn silent_server() -> Result<(u16, tokio::task::JoinHandle<()>), Box<dyn StdError>> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let server = litellm_call_scope::spawn_detached(async move {
@@ -139,6 +139,82 @@ mod tests {
                 silent.push(stream);
             }
         });
+        Ok((port, server))
+    }
+
+    async fn abandon_a_check(pools: &Pools) {
+        assert!(health_check(pools).now_or_never().is_none());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_slot_still_connecting_to_a_silent_server_does_not_pass_the_next_check()
+    -> Result<(), Box<dyn StdError>> {
+        let (port, server) = silent_server().await?;
+        let pools = Pools::new(&local_connect_options(port), None)?;
+
+        abandon_a_check(&pools).await;
+        let next = within(Some(Duration::from_millis(500)), health_check(&pools)).await;
+        server.abort();
+
+        assert!(next.is_err(), "{next:?}");
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn the_pool_closes_promptly_after_a_check_against_a_silent_server_is_abandoned()
+    -> Result<(), Box<dyn StdError>> {
+        let (port, server) = silent_server().await?;
+        let pools = Pools::new(&local_connect_options(port), None)?;
+
+        abandon_a_check(&pools).await;
+        let closed = tokio::time::timeout(Duration::from_secs(1), pools.close()).await;
+        server.abort();
+
+        assert!(closed.is_ok(), "closing waited for the abandoned connect");
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn an_abandoned_connect_to_a_silent_server_frees_its_slot_at_the_connect_timeout()
+    -> Result<(), Box<dyn StdError>> {
+        let (port, server) = silent_server().await?;
+        let endpoint = local_connect_options(port);
+        let pools = Pools::new(
+            &ConnectOptions {
+                pool: PoolLimits {
+                    connect_timeout_seconds: Some(0.2),
+                    ..endpoint.pool
+                },
+                ..endpoint
+            },
+            None,
+        )?;
+
+        abandon_a_check(&pools).await;
+        let freed = tokio::time::timeout(Duration::from_secs(2), async {
+            while pools.writer().size() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        server.abort();
+
+        assert!(
+            freed.is_ok(),
+            "the abandoned connect kept its slot past the connect timeout"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn abandoned_checks_against_a_silent_server_hold_at_most_one_pool_slot()
+    -> Result<(), Box<dyn StdError>> {
+        let (port, server) = silent_server().await?;
         let mut endpoint = local_connect_options(port);
         endpoint.pool.max_connections = 4;
         let pools = Pools::new(&endpoint, None)?;
