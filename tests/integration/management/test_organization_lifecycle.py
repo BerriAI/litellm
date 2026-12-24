@@ -787,3 +787,48 @@ def test_strict_team_add_listing_one_new_email_two_ways_is_refused_before_any_wr
         assert "listed more than once by email" in response.text
         assert users == []
         assert _org_member_ids(organization) == set()
+
+
+@_STRICT_GROUP
+def test_strict_team_admin_list_naming_a_current_member_outside_the_org_adds_the_org_member(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        current_member: Final = scenario.member(actors.team_in_org_a)
+        org_member: Final = scenario.org_member(actors.org_a, "internal_user")
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/team/member_add",
+            {
+                "team_id": actors.team_in_org_a,
+                "member": [{"role": "user", "user_id": current_member}, {"role": "user", "user_id": org_member}],
+            },
+            key=actors.team_admin_key,
+        )
+        assert response.status_code == 200, response.text
+        assert org_member in _team_membership_user_ids(actors.team_in_org_a)
+        assert current_member not in _org_member_ids(actors.org_a)
+
+
+@_STRICT_GROUP
+def test_strict_add_of_a_new_user_id_with_an_email_stores_the_same_user_row_as_with_the_flag_off(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        team: Final = scenario.team(organization_id=organization)
+
+        def stored_email(proxy: Gateway) -> list[dict[str, JsonValue]]:
+            user_id: Final = f"integration-{uuid.uuid4().hex}"
+            scenario.cleanups.callback(scenario.delete_user, user_id)
+            response: Final = proxy.request(
+                "POST",
+                "/team/member_add",
+                {"team_id": team, "member": {"role": "user", "user_id": user_id, "user_email": f"{user_id}@example.com"}},
+            )
+            assert response.status_code == 200, response.text
+            return read_rows('SELECT user_email FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,))
+
+        assert stored_email(strict_membership_gateway) == stored_email(gateway)
+

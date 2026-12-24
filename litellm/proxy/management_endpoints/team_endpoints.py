@@ -2519,7 +2519,11 @@ async def _ensure_organization_membership(
     """
     try:
         await add_member_to_organization(
-            member=OrgMember(user_id=member.user_id, user_email=member.user_email, role=LitellmUserRoles.INTERNAL_USER),
+            member=OrgMember(
+                user_id=member.user_id,
+                user_email=member.user_email if member.user_id is None else None,
+                role=LitellmUserRoles.INTERNAL_USER,
+            ),
             organization_id=organization_id,
             prisma_client=prisma_client,
             may_match_email=scope is None,
@@ -4326,9 +4330,10 @@ async def team_member_add(
         existing_user_ids=existing_user_ids,
     )
 
+    current_member_ids: Final = frozenset(member.user_id for member in members_before_add)
     await _enforce_strict_org_membership_for_team_add(
         organization_id=complete_team_data.organization_id,
-        members=requested_members,
+        members=tuple(member for member in requested_members if member.user_id not in current_member_ids),
         user_api_key_dict=user_api_key_dict,
         prisma_client=prisma_client,
     )
