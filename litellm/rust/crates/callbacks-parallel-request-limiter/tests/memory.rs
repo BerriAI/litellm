@@ -1219,3 +1219,51 @@ async fn a_failing_team_slot_group_leaves_the_key_slot_held_in_redis_for_other_p
     assert_eq!(refused.status, 429);
     assert!(refused.message.contains("api_key"), "{}", refused.message);
 }
+
+#[rstest]
+#[tokio::test]
+async fn a_failing_team_slot_group_leaves_the_read_only_check_counting_the_key_slot_in_redis() {
+    let server = RedisServer::start().await.unwrap();
+    let client = client_of(&server);
+    client
+        .send(commands::eval::<i64>(
+            &Script::new("return redis.call('RPUSH', KEYS[1], 'not a sorted set')"),
+            &["{team:t}:max_parallel_requests"],
+            Vec::<String>::new(),
+        ))
+        .await
+        .unwrap();
+    let pod = || {
+        let remote = Remote {
+            client: client.clone(),
+            default_ttl: Duration::from_secs(60),
+        };
+        limiter_over(false, |_| RateLimits::new(Some(remote), None))
+    };
+    let ((first, _, _), (second, _, _)) = (pod(), pod());
+    let key_and_team = descriptors(json!([
+        {"key": "api_key", "value": "k", "rate_limit": {"max_parallel_requests": 1}},
+        {"key": "team", "value": "t", "rate_limit": {"max_parallel_requests": 5}},
+    ]));
+    let forced = || Ctx {
+        policy: Policy {
+            fail_closed: false,
+            force_grouping: true,
+        },
+        request: None,
+    };
+    let taken = first
+        .engine()
+        .should_rate_limit(&key_and_team, false, true, Some("slot-1"), false, forced())
+        .await
+        .unwrap();
+    assert_eq!(taken.overall, Code::Ok);
+
+    let checked = second
+        .engine()
+        .should_rate_limit(&key_and_team, true, true, None, false, forced())
+        .await
+        .unwrap();
+
+    assert_eq!(checked.overall, Code::OverLimit);
+}

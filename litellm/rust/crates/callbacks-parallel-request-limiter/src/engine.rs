@@ -783,14 +783,7 @@ impl Engine {
         let slot_ttl = Duration::from_secs(SLOT_TTL_SECONDS as u64);
         if read_only {
             let counts = if self.store.has_redis() {
-                match self.count_in_redis(&scopes, slot_ttl, ctx.policy).await {
-                    Ok(values) => values,
-                    Err(error) => {
-                        self.unverifiable(ctx.policy, "parallel_count_script", &error)?;
-                        tracing::warn!("parallel_count_script failed, using local mirror: {error}");
-                        self.local_gauge_counts(&scopes)
-                    }
-                }
+                self.count_in_redis(&scopes, slot_ttl, ctx.policy).await?
             } else {
                 self.local_gauge_counts(&scopes)
             };
@@ -827,28 +820,37 @@ impl Engine {
     }
 
     /// Every gauge's in-flight count, one script per cluster slot since a script may only touch
-    /// keys of one slot.
+    /// keys of one slot. Only the gauges of a slot whose script fails read the local mirror, as
+    /// `acquire_in_redis` does, so a healthy slot's count still holds across pods.
     async fn count_in_redis(
         &self,
         scopes: &[Scope],
         slot_ttl: Duration,
         policy: Policy,
-    ) -> Result<Vec<i64>, Failure> {
+    ) -> Result<Vec<i64>, Unverifiable> {
         let mut counts = vec![0; scopes.len()];
         for group in self.slot_groups(scopes, policy) {
             let members: Vec<Scope> = group.iter().map(|&index| scopes[index].clone()).collect();
-            let values = match self
+            let reply = match self
                 .store
                 .parallel_count(RedisSend::Now, &members, slot_ttl)
             {
                 Some(pending) => self
                     .run_with_call_tag("parallel_count_script", pending)
                     .await
-                    .map_err(Failure::from)?,
-                None => return Err(Failure::no_redis()),
+                    .map_err(Failure::from),
+                None => Err(Failure::no_redis()),
+            };
+            let values = match reply {
+                Ok(values) => values.into_iter().map(|value| value.max(0)).collect(),
+                Err(error) => {
+                    self.unverifiable(policy, "parallel_count_script", &error)?;
+                    tracing::warn!("parallel_count_script failed, using local mirror: {error}");
+                    self.local_gauge_counts(&members)
+                }
             };
             for (&index, value) in group.iter().zip(values) {
-                counts[index] = value.max(0);
+                counts[index] = value;
             }
         }
         Ok(counts)
