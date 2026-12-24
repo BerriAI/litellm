@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 
 use litellm_python_compat::truthy::json_truthy;
+use litellm_spend_log_row::jwt_session_key;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -409,11 +410,14 @@ impl LoggedCall {
     fn targets(&self) -> TargetFacts {
         let metadata = &self.metadata;
         let member = |name: &str| text(metadata.get(name));
+        let user_id = member("user_api_key_user_id");
         TargetFacts {
             app_id: member("user_api_key_app_id"),
             app_group_id: member("user_api_key_app_group_id"),
-            user_api_key_hash: member("user_api_key_hash"),
-            user_api_key_user_id: member("user_api_key_user_id"),
+            user_api_key_hash: member("user_api_key_hash").filter(|hash| {
+                jwt_session_key(user_id.as_deref().unwrap_or_default()).as_ref() != Some(hash)
+            }),
+            user_api_key_user_id: user_id,
             user_api_key_team_id: member("user_api_key_team_id"),
             user_api_key_org_id: member("user_api_key_org_id"),
             user_api_key_project_id: member("user_api_key_project_id"),
@@ -779,6 +783,26 @@ mod tests {
                 cached_tokens: 0,
             })
         );
+    }
+
+    #[rstest]
+    #[case::virtual_key("0f3a", "alice", Some("0f3a"))]
+    #[case::own_jwt_session_key("jwt-session-alice", "alice", None)]
+    #[case::another_users_jwt_session_key("jwt-session-bob", "alice", Some("jwt-session-bob"))]
+    fn a_keyless_jwt_callers_logged_key_names_no_key_scope(
+        #[case] logged_key: &str,
+        #[case] user_id: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let call = LoggedCall {
+            metadata: members(
+                json!({"user_api_key_hash": logged_key, "user_api_key_user_id": user_id}),
+            ),
+            ..LoggedCall::default()
+        };
+        let facts = call.success_facts(&Resolved::default(), TokenRateLimitType::Total, true);
+        assert_eq!(facts.targets.user_api_key_hash.as_deref(), expected);
+        assert_eq!(facts.targets.user_api_key_user_id.as_deref(), Some(user_id));
     }
 
     #[rstest]
