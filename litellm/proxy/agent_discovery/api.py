@@ -172,6 +172,6 @@ async def read_inventory(
     state: Literal["listed", "missing"] = "listed",
     cursor: str | None = Query(default=None, min_length=1, max_length=8192),
 ) -> DiscoveryInventory:
-    """Read up to 25 agents and their registration matches from a consistent inventory snapshot."""
+    """Read up to 100 agents and their registration matches from a consistent inventory snapshot."""
     async with store.transaction(read=True) as tx:
         return await inventory(tx, source_id, state == "missing", cursor)
