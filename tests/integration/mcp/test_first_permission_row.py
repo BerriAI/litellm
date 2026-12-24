@@ -49,7 +49,7 @@ _HELD: Final[Mapping[HolderKind, str]] = MappingProxyType(
         "agent": 'SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id = %s FOR UPDATE',
     }
 )
-_KINDS: Final[tuple[HolderKind, ...]] = ("team", "key")
+_KINDS: Final[tuple[HolderKind, ...]] = ("team", "key", "agent")
 _OFFSETS: Final = (0.0, 0.005, 0.01, 0.02, 0.04)
 
 

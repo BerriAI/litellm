@@ -115,7 +115,7 @@ class KeyUpdateFields(LiteLLMBaseModel):
     def name_who_takes_accounts(cls, values: object) -> object:
         sent: Final = as_str_mapping((as_str_mapping(values) or {}).get("object_permission"))
         if sent is not None and sent.get("mcp_auth_profiles") is not None:
-            raise ValueError("mcp_auth_profiles can only be set on keys and teams")
+            raise ValueError("mcp_auth_profiles can only be set on keys, teams and agents")
         return values
 
     @model_validator(mode="after")

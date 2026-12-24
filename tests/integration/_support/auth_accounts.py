@@ -64,6 +64,7 @@ class Cluster:
     pod: Gateway
     database_url: str
     environment: Mapping[str, str]
+    config: Path | None
 
 
 @contextmanager
@@ -79,7 +80,7 @@ def account_cluster(
         environment: Final = MappingProxyType({**state.environment, **CLUSTER_ENVIRONMENT, **overrides})
         config: Final = _configured(directory, sections) if sections else None
         with owned_proxy(shared, directory, environment, config=config, remove_environment=remove_environment) as pod:
-            yield Cluster(replace(pod, database_url=state.database_url), state.database_url, environment)
+            yield Cluster(replace(pod, database_url=state.database_url), state.database_url, environment, config)
 
 
 def _configured(directory: Path, sections: Mapping[str, object]) -> Path:
@@ -107,9 +108,11 @@ def use_cluster_database(cluster: Cluster, monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @contextmanager
-def joined_pod(cluster: Cluster, directory: Path, overrides: Mapping[str, str] = MappingProxyType({})) -> Iterator[Gateway]:
+def joined_pod(
+    cluster: Cluster, directory: Path, overrides: Mapping[str, str] = MappingProxyType({}), *, config: Path | None = None
+) -> Iterator[Gateway]:
     """Another pod on the cluster's database and Redis."""
-    with owned_proxy(cluster.pod, directory, {**cluster.environment, **overrides}) as pod:
+    with owned_proxy(cluster.pod, directory, {**cluster.environment, **overrides}, config=config) as pod:
         yield replace(pod, database_url=cluster.database_url)
 
 

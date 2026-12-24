@@ -60,6 +60,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
 )
 from litellm.proxy.management_endpoints.organization_endpoints import organization_member_add
 from litellm.proxy.management_helpers.access_group_team_sync import TEAM_ADVISORY_LOCK_SQL
+from litellm.proxy.management_helpers.holder_permissions import check_key_agent
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     set_object_permission,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # shared with /user/new; result validated below
@@ -382,6 +383,8 @@ async def _prepare_user(
             if user.request.auto_create_key
             else None
         )
+        if user.request.auto_create_key:
+            await check_key_agent(prisma_client, caller, user.request.agent_id)
         with_permission: Final = _JSON_OBJECT.validate_python(
             await set_object_permission(
                 data_json=data_json,

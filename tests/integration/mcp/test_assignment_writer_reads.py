@@ -1,6 +1,7 @@
 """A request that carries an account map merges the stored permission as the writer holds it."""
 
 import subprocess
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
@@ -19,6 +20,7 @@ from integration._support.auth_accounts import (
     tickets_server,
     use_cluster_database,
 )
+from integration._support.client import string_value
 from integration._support.database import read_rows, scratch_database, write_rows
 from integration._support.database_relay import (
     StatementFault,
@@ -55,12 +57,31 @@ def test_maps_merge_over_the_writer(cluster: Cluster, monkeypatch: pytest.Monkey
         granted: Final[dict[str, JsonValue]] = {"mcp_servers": [server]}
         keys: Final = tuple(scenario.key(object_permission=granted) for _ in range(2))
         teams: Final = tuple(scenario.team(object_permission=granted) for _ in range(2))
+        name: Final = f"agent-{uuid.uuid4().hex[:10]}"
+        card: Final[dict[str, JsonValue]] = {
+            "protocolVersion": "0.3.0",
+            "name": name,
+            "description": "integration",
+            "url": "https://agent.invalid",
+            "version": "1",
+            "capabilities": {},
+            "defaultInputModes": ["text"],
+            "defaultOutputModes": ["text"],
+            "skills": [],
+        }
+        agent: Final = string_value(
+            cluster.pod.post(
+                "/v1/agents", {"agent_name": name, "agent_card_params": card, "object_permission": granted}
+            )["agent_id"]
+        )
+        scenario.cleanups.callback(cluster.pod.request, "DELETE", f"/v1/agents/{agent}")
         change: Final[dict[str, JsonValue]] = {"object_permission": {"mcp_auth_profiles": {server: "other"}}}
         edits: Final = (
             (key_holder(keys[0]), "POST", "/key/update", {"key": keys[0], **change}),
             (key_holder(keys[1]), "POST", "/key/bulk_update", {"keys": [{"key": keys[1], **change}]}),
             (Holder("team", teams[0]), "POST", "/team/update", {"team_id": teams[0], **change}),
             (Holder("team", teams[1]), "PATCH", f"/team/{teams[1]}", change),
+            (Holder("agent", agent), "PATCH", f"/v1/agents/{agent}", change),
         )
         with scratch_database("lagging") as replica:
             _copy_database(cluster.database_url, replica)
