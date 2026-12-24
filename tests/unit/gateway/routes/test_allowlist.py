@@ -1,10 +1,11 @@
+import json
 import re
 from pathlib import Path
 from typing import Final
 
 import pytest
 
-from backend.routes.allowlist import BACKEND_EXACT_PATHS, BACKEND_PATH_PREFIXES
+from backend.routes.allowlist import BACKEND_EXACT_PATHS, BACKEND_MOUNT_PATHS, BACKEND_PATH_PREFIXES
 from gateway.routes.allowlist import GATEWAY_EXACT_PATHS, GATEWAY_PATH_PREFIXES
 from litellm.proxy._types import LiteLLMRoutes
 
@@ -97,6 +98,90 @@ def test_gateway_prefix_groups_list_each_prefix_once() -> None:
 @pytest.mark.parametrize("group", _CHART_PREFIX_GROUPS, ids=lambda group: " ".join(group))
 def test_each_gateway_prefix_group_lists_its_shorter_prefix_first(group: tuple[str, ...]) -> None:
     assert len(group[0]) <= len(group[-1]), f"{group} would order its ALB rule by the longer prefix"
+
+
+# Azure Application Gateway (ingress.controller: appgw) serves a Prefix path as the string pattern
+# <path>* and an Exact path as itself, and Azure allows 100 path rules per URL map (azure-docs
+# application-gateway-limits.md, checked 2026-12-23). These tests mirror the template's appgw render:
+# the exact paths, the stems, and <prefix>/ for every chart prefix neither of them covers.
+_APPGW_EXACT_PATHS: Final = _quoted_paths(_template_block("appgwExactPaths"))
+_APPGW_STEMS: Final = _quoted_paths(_template_block("appgwStemPatterns"))
+_APPGW_PATTERNS: Final = _APPGW_STEMS | frozenset(
+    f"{prefix}/"
+    for prefix in _CHART_PREFIXES - _APPGW_EXACT_PATHS
+    if not any(prefix.startswith(stem) for stem in _APPGW_STEMS)
+)
+_APPGW_UI_PATH_COUNT: Final = _template_block("uiPaths").count('"path"')
+_MCP_REGISTRY: Final = Path(__file__).parents[4] / "litellm" / "proxy" / "mcp_registry.json"
+_MCP_PRESET_NAMES: Final = tuple(server["name"] for server in json.loads(_MCP_REGISTRY.read_text())["servers"])
+_GATEWAY_LLM_API_ROUTES: Final = sorted(
+    route
+    for route in frozenset(LiteLLMRoutes.llm_api_routes_without_mcp.value)
+    if _gateway_keeps(route) and not _backend_keeps(route)
+)
+
+
+def _routed_to_gateway_by_appgw(path: str) -> bool:
+    return path in _APPGW_EXACT_PATHS | _CHART_EXACT_PATHS or any(path.startswith(p) for p in _APPGW_PATTERNS)
+
+
+def _string_prefix_overlap(a: str, b: str) -> str | None:
+    if a.startswith(b):
+        return a
+    if b.startswith(a):
+        return b
+    return None
+
+
+@pytest.mark.parametrize("prefix", _GATEWAY_ONLY_PREFIXES)
+def test_appgw_sends_every_gateway_only_prefix_to_the_gateway(prefix: str) -> None:
+    assert _routed_to_gateway_by_appgw(prefix)
+
+
+@pytest.mark.parametrize("path", _GATEWAY_ONLY_EXACT_PATHS)
+def test_appgw_sends_every_gateway_only_exact_path_to_the_gateway(path: str) -> None:
+    assert _routed_to_gateway_by_appgw(path)
+
+
+@pytest.mark.parametrize("route", _GATEWAY_LLM_API_ROUTES)
+def test_appgw_sends_every_gateway_only_llm_api_route_to_the_gateway(route: str) -> None:
+    assert _routed_to_gateway_by_appgw(route)
+
+
+@pytest.mark.parametrize("endpoint", ("mcp", "authorize", "token", "register"))
+@pytest.mark.parametrize("name", (*_MCP_PRESET_NAMES, "openai_docs", "vertex_search", "watsonx_tools", "chat_history"))
+def test_appgw_routes_every_mcp_server_like_the_other_controllers(name: str, endpoint: str) -> None:
+    path: Final = f"/{name}/{endpoint}"
+    assert _routed_to_gateway_by_appgw(path) == _routed_to_gateway_by_chart_prefix(path)
+
+
+@pytest.mark.parametrize("pattern", sorted(_APPGW_PATTERNS))
+def test_appgw_pattern_captures_no_backend_prefix_the_gateway_dropped(pattern: str) -> None:
+    for backend_prefix in (*BACKEND_PATH_PREFIXES, *BACKEND_MOUNT_PATHS):
+        overlap: Final = _string_prefix_overlap(pattern, backend_prefix)
+        if overlap is None:
+            continue
+        assert any(
+            overlap.startswith(gateway_prefix) for gateway_prefix in GATEWAY_PATH_PREFIXES
+        ), f"{pattern}* would send backend traffic under {overlap} to the gateway, which drops it"
+
+
+@pytest.mark.parametrize("pattern", sorted(_APPGW_PATTERNS))
+def test_appgw_pattern_captures_no_backend_exact_path_the_gateway_dropped(pattern: str) -> None:
+    for path in sorted(BACKEND_EXACT_PATHS):
+        if path.startswith(pattern):
+            assert _gateway_keeps(path), f"{pattern}* would send backend-only {path} to the gateway"
+
+
+def test_appgw_render_leaves_headroom_under_azure_path_rule_limit() -> None:
+    catch_all: Final = 1
+    exact: Final = len(_APPGW_EXACT_PATHS) + len(_CHART_EXACT_PATHS)
+    rendered: Final = len(_APPGW_PATTERNS) + _APPGW_UI_PATH_COUNT + exact + catch_all
+    assert rendered <= 95, (
+        f"appgw would render {rendered} path rules on one host, Azure allows 100 per URL map and "
+        "operators still need room for ingress.extraPaths, so merge new gateway prefixes into a stem "
+        "in $appgwStemPatterns in deploy/helm/litellm/templates/ingress.yaml"
+    )
 
 
 _GOOGLE_GENAI_SDK_ROUTES: Final = tuple(

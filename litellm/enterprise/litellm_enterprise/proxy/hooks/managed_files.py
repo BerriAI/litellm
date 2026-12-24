@@ -35,12 +35,13 @@ from litellm_enterprise.proxy.common_utils.managed_object_attribution import cre
 from openai import APIConnectionError, AsyncOpenAI
 from openai.types.file_deleted import FileDeleted
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
-from typing_extensions import ReadOnly, TypeIs, Unpack
+from typing_extensions import ReadOnly, TypeIs, Unpack, assert_never
 
 import litellm
 from litellm import Router, verbose_logger
 from litellm._internal_context import internal_sub_call, post_response_phase, with_service_target
 from litellm._uuid import uuid
+from litellm.batches.main import acancel_batch
 from litellm.caching.caching import DualCache
 from litellm.constants import (
     BATCH_OUTPUT_FILE_FALLBACK_RETRY_AFTER_SECONDS,
@@ -70,6 +71,7 @@ from litellm.llms.base_llm.managed_resources.isolation import (
     can_access_resource,
     resolve_resource_owner_id,
 )
+from litellm.llms.openai.common_utils import CreatedButNotRecorded
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_URI_PREFIXES
 from litellm.llms.xai.batches.transformation import is_xai_batch_results_id
 from litellm.proxy._types import (
@@ -79,6 +81,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     sanitize_for_log,
@@ -86,6 +89,8 @@ from litellm.proxy.litellm_pre_call_utils import (
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, find_many_in
 from litellm.proxy.openai_files_endpoints.common_utils import (
     BATCH_CREATE_HIDDEN_PARAM,
+    BATCH_CREATE_MODEL_HIDDEN_PARAM,
+    BATCH_CREATE_PROVIDER_HIDDEN_PARAM,
     FILE_LIST_CONTINUATION_CHUNK_SIZE,
     TeamProviderDeployment,
     _is_base64_encoded_unified_file_id,
@@ -93,12 +98,14 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     canonical_provider_file_id,
     decode_model_from_file_id,
     ensure_batch_response_managed_file_ids,
+    explicit_request_credentials,
     get_batch_id_from_unified_batch_id,
     get_content_type_from_file_object,
     get_model_id_from_unified_batch_id,
     get_original_file_id,
     is_litellm_executed_batch,
     map_raw_file_ids_to_unified,
+    model_less_provider_credentials,
     normalize_mime_type_for_provider,
     provider_file_id_spellings,
     resolve_managed_output_file_model_name,
@@ -123,6 +130,7 @@ from litellm.types.llms.openai import (  # pyright: ignore[reportAttributeAccess
     OpenAIFileObject,
     ResponsesAPIResponse,
 )
+from litellm.types.router import CredentialLiteLLMParams
 from litellm.types.utils import (
     ADDRESSED_RESPONSE_ID_FIELD,
     CallTypesLiteral,
@@ -450,6 +458,256 @@ def _proxy_llm_router() -> Router | None:
     import litellm.proxy.proxy_server as proxy_server_module
 
     return cast(Router | None, getattr(proxy_server_module, "llm_router", None))
+
+
+_UNSAVED_BATCH_CANCELLED_MESSAGE: Final = (
+    "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request."
+)
+_UNSAVED_BATCH_NOT_CANCELLED_MESSAGE: Final = (
+    "LiteLLM could not save the batch and could not cancel it at the provider, so it may still run and bill."
+)
+
+
+_CANCEL_RETRY_STATUSES: Final = frozenset({408, 409, 429})
+_FIRST_SERVER_ERROR_STATUS: Final = 500
+_AWS_CONFLICT_CODE: Final = "ConflictException"
+_CANCEL_RETRY_SECONDS: Final = 1.0
+
+
+class _UnsavedBatchError(Exception):
+    status_code: Final = 500
+
+    def __init__(self, message: str, litellm_debug_info: str, *, may_still_run: bool) -> None:
+        super().__init__(message)
+        self.litellm_debug_info: Final = litellm_debug_info
+        self.may_still_run: Final = may_still_run
+
+
+@dataclass(frozen=True, slots=True)
+class _DeploymentBatch:
+    llm_router: Router
+    deployment_id: str
+    provider_batch_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ModelBatch:
+    llm_router: Router
+    model: str
+    provider_batch_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ProviderBatch:
+    custom_llm_provider: str
+    provider_batch_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class _UnroutableBatch:
+    provider_batch_id: str
+
+
+_UnsavedBatch = _DeploymentBatch | _ModelBatch | _ProviderBatch | _UnroutableBatch
+
+_CANCEL_SETTINGS: Final = frozenset(CredentialLiteLLMParams.model_fields) | {"organization", "litellm_credential_name"}
+_CANCEL_REQUEST_SETTINGS: Final = frozenset({"organization", "extra_headers"})
+_CANCEL_EXTRA_HEADERS: Final[TypeAdapter[dict[str, str] | None]] = TypeAdapter(dict[str, str] | None)
+
+
+def _hidden_string(hidden_params: Mapping[str, object], key: str) -> str | None:
+    value: Final = hidden_params.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _unsaved_batch(llm_router: Router | None, batch_id: str, hidden_params: Mapping[str, object]) -> _UnsavedBatch:
+    created_with_model: Final = _hidden_string(hidden_params, BATCH_CREATE_MODEL_HIDDEN_PARAM)
+    if created_with_model is not None:
+        return (
+            _UnroutableBatch(batch_id)
+            if llm_router is None
+            else _ModelBatch(llm_router, created_with_model, get_original_file_id(batch_id))
+        )
+    custom_llm_provider: Final = _hidden_string(hidden_params, BATCH_CREATE_PROVIDER_HIDDEN_PARAM)
+    if custom_llm_provider is not None:
+        return _ProviderBatch(custom_llm_provider, batch_id)
+    model_id: Final = _hidden_string(hidden_params, "model_id")
+    return (
+        _UnroutableBatch(batch_id)
+        if llm_router is None or model_id is None
+        else _DeploymentBatch(llm_router, model_id, batch_id)
+    )
+
+
+def _unsaved_batch_owner(batch: _UnsavedBatch) -> str:
+    match batch:
+        case _DeploymentBatch():
+            return f"deployment {sanitize_for_log(batch.deployment_id)}"
+        case _ModelBatch():
+            return f"model {sanitize_for_log(batch.model)}"
+        case _ProviderBatch():
+            return f"provider {sanitize_for_log(batch.custom_llm_provider)}"
+        case _UnroutableBatch():
+            return "an unknown deployment"
+        case _:
+            assert_never(batch)
+
+
+async def _provider_credentials(
+    llm_router: Router | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    custom_llm_provider: str,
+    data: Mapping[str, object],
+) -> Mapping[str, object]:
+    team_credentials: Final = (
+        await model_less_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider) or {}
+    )
+    return MappingProxyType({**data, **team_credentials, **explicit_request_credentials(data)})
+
+
+def _request_settings(data: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({key: value for key, value in data.items() if key in _CANCEL_REQUEST_SETTINGS})
+
+
+def _creator_team_routing(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+    team_id: Final = user_api_key_dict.team_id
+    return MappingProxyType({} if team_id is None else {"litellm_metadata": {"user_api_key_team_id": team_id}})
+
+
+_FINISHED_BATCH_STATUSES: Final = frozenset({"completed", "finalizing"})
+
+
+def _finished_before_the_cancel(answer: object) -> str | None:
+    status: Final[object] = getattr(answer, "status", None)
+    return f"the provider already finished the batch ({status})" if status in _FINISHED_BATCH_STATUSES else None
+
+
+async def _cancel_at_provider(
+    provider_batch_id: str, custom_llm_provider: str, settings: Mapping[str, object]
+) -> LiteLLMBatch:
+    return await acancel_batch(
+        batch_id=provider_batch_id,
+        model=None,
+        custom_llm_provider=custom_llm_provider,
+        metadata=None,
+        extra_headers=_CANCEL_EXTRA_HEADERS.validate_python(settings.get("extra_headers")),
+        extra_body=None,
+        max_retries=0,
+        **{key: value for key, value in settings.items() if key in _CANCEL_SETTINGS},
+    )
+
+
+async def _cancel_model_batch(batch: _ModelBatch, data: Mapping[str, object]) -> str | None:
+    credentials: Final[Mapping[str, object] | None] = batch.llm_router.registry().credentials(
+        batch.model, form="with_provider"
+    )
+    custom_llm_provider: Final = None if credentials is None else credentials.get("custom_llm_provider")
+    if credentials is None or not isinstance(custom_llm_provider, str):
+        return f"no deployment for model {batch.model}"
+    return _finished_before_the_cancel(
+        await _cancel_at_provider(batch.provider_batch_id, custom_llm_provider, {**data, **credentials})
+    )
+
+
+async def _send_cancel(
+    batch: _UnsavedBatch, llm_router: Router | None, user_api_key_dict: UserAPIKeyAuth, data: Mapping[str, object]
+) -> str | None:
+    match batch:
+        case _DeploymentBatch():
+            return _finished_before_the_cancel(
+                await batch.llm_router.acancel_batch(
+                    model=batch.deployment_id,
+                    batch_id=batch.provider_batch_id,
+                    **_request_settings(data),
+                    **_creator_team_routing(user_api_key_dict),
+                )
+            )
+        case _ModelBatch():
+            return await _cancel_model_batch(batch, data)
+        case _ProviderBatch():
+            return _finished_before_the_cancel(
+                await _cancel_at_provider(
+                    batch.provider_batch_id,
+                    batch.custom_llm_provider,
+                    await _provider_credentials(llm_router, user_api_key_dict, batch.custom_llm_provider, data),
+                )
+            )
+        case _UnroutableBatch():
+            return "no deployment or provider to send the cancel to"
+        case _:
+            assert_never(batch)
+
+
+def _aws_response_field(error: Exception, section: str, field: str) -> object:
+    response: Final = as_str_mapping(getattr(error, "response", None))
+    fields: Final = None if response is None else as_str_mapping(response.get(section))
+    return None if fields is None else fields.get(field)
+
+
+def _provider_asks_for_a_retry(error: Exception) -> bool:
+    if isinstance(error, (httpx.TransportError, APIConnectionError)):
+        return True
+    if _aws_response_field(error, "Error", "Code") == _AWS_CONFLICT_CODE:
+        return True
+    status_code: Final[object] = getattr(error, "status_code", None)
+    answered: Final = (
+        status_code
+        if isinstance(status_code, int)
+        else _aws_response_field(error, "ResponseMetadata", "HTTPStatusCode")
+    )
+    return isinstance(answered, int) and (answered in _CANCEL_RETRY_STATUSES or answered >= _FIRST_SERVER_ERROR_STATUS)
+
+
+async def _cancel_unsaved_batch(
+    batch: _UnsavedBatch,
+    llm_router: Router | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    data: Mapping[str, object],
+    sleep: Callable[[float], Awaitable[None]],
+) -> str | None:
+    try:
+        return await _send_cancel(batch, llm_router, user_api_key_dict, data)
+    except Exception as error:  # noqa: BLE001  # the 500 reports a failed cancel, never raises it over the save error
+        if not _provider_asks_for_a_retry(error):
+            return str(error)
+    await sleep(_CANCEL_RETRY_SECONDS)
+    try:
+        return await _send_cancel(batch, llm_router, user_api_key_dict, data)
+    except Exception as error:  # noqa: BLE001  # the 500 reports a failed cancel, never raises it over the save error
+        return str(error)
+
+
+async def _unsaved_batch_error(
+    provider_batch_id: str,
+    response_hidden_params: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    data: Mapping[str, object],
+    error: Exception,
+    prisma_client: "PrismaClient | None",
+    sleep: Callable[[float], Awaitable[None]],
+) -> _UnsavedBatchError:
+    from litellm.proxy.utils import recreate_writer_on_read_only_transaction
+
+    if PrismaDBExceptionHandler.is_read_only_transaction_error(error):
+        recreate_writer_on_read_only_transaction(prisma_client)
+    llm_router: Final = _proxy_llm_router()
+    batch: Final = _unsaved_batch(llm_router, provider_batch_id, response_hidden_params)
+    cancel_failure: Final = await _cancel_unsaved_batch(batch, llm_router, user_api_key_dict, data, sleep)
+    admin_detail: Final = (
+        f"LiteLLM could not save batch {sanitize_for_log(batch.provider_batch_id)} of {_unsaved_batch_owner(batch)} "
+        f"after the provider created it: {sanitize_for_log(error)}. "
+        + (
+            "It cancelled the batch at the provider."
+            if cancel_failure is None
+            else f"It could not cancel the batch at the provider, so cancel it there: {sanitize_for_log(cancel_failure)}"
+        )
+    )
+    verbose_logger.error(admin_detail)
+    return _UnsavedBatchError(
+        _UNSAVED_BATCH_CANCELLED_MESSAGE if cancel_failure is None else _UNSAVED_BATCH_NOT_CANCELLED_MESSAGE,
+        f"\n{admin_detail}",
+        may_still_run=cancel_failure is not None,
+    )
 
 
 def _provider_file_retrieve_credentials(
@@ -2721,6 +2979,78 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             raise ValueError(f"Unified id does not contain {marker!r}: {file_id[:80]!r}")
         return file_id.split(marker, 1)[1].split(";")[0]
 
+    async def _store_batch(
+        self,
+        request_metadata: object,
+        user_api_key_dict: UserAPIKeyAuth,
+        response: LiteLLMBatch,
+        response_hidden_params: Mapping[str, object],
+    ) -> None:
+        unified_file_id = response_hidden_params.get("unified_file_id")
+        unified_batch_id = response_hidden_params.get("unified_batch_id")
+        is_batch_create: Final = response_hidden_params.get(BATCH_CREATE_HIDDEN_PARAM) is True
+        model_id = cast(str | None, response_hidden_params.get("model_id"))
+        model_name = cast(str | None, response_hidden_params.get("model_name"))
+
+        resolved_model_name = resolve_managed_output_file_model_name(
+            unified_input_file_id=unified_file_id if isinstance(unified_file_id, str) else response.input_file_id,
+            fallback_model_name=model_name,
+        )
+        original_response_id = response.id
+
+        if (unified_batch_id or unified_file_id) and model_id:
+            response.id = self.get_unified_batch_id(batch_id=response.id, model_id=model_id)
+
+            # Handle both output_file_id and error_file_id
+            for file_attr in ["output_file_id", "error_file_id"]:
+                file_id_value: str | None = getattr(response, file_attr, None)
+                if file_id_value and model_id:
+                    decoded_output_file_id = _is_base64_encoded_unified_file_id(file_id_value)
+                    if decoded_output_file_id and "llm_output_file_id," in decoded_output_file_id:
+                        provider_file_id = self.get_output_file_id_from_unified_file_id(decoded_output_file_id)
+                        unified_file_id = file_id_value
+                    elif decoded_output_file_id:
+                        verbose_logger.warning(
+                            f"Skipping {file_attr}={file_id_value!r}: unified id is not a managed file output id"
+                        )
+                        continue
+                    else:
+                        provider_file_id = file_id_value
+                        unified_file_id = self.get_unified_output_file_id(
+                            output_file_id=provider_file_id,
+                            model_id=model_id,
+                            model_name=resolved_model_name,
+                        )
+                        setattr(response, file_attr, unified_file_id)
+
+                    await self.store_batch_output_file(
+                        unified_file_id=unified_file_id,
+                        provider_file_id=provider_file_id,
+                        model_id=model_id,
+                        model_name=resolved_model_name,
+                        owner=user_api_key_dict,
+                        litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+                    )
+        keep_stored_status: Final = _status_would_hide_batch_from_cost_poller(request_metadata, response)
+        await self.store_unified_object_id(
+            unified_object_id=response.id,
+            file_object=response,
+            litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+            model_object_id=original_response_id,
+            file_purpose="batch",
+            user_api_key_dict=user_api_key_dict,
+            request_tags=request_tags_from_metadata(request_metadata if isinstance(request_metadata, dict) else {}),
+            persist_attribution=is_batch_create,
+            create_if_missing=is_batch_create,
+            creating_model_id=model_id if is_batch_create else None,
+            keep_stored_status=keep_stored_status,
+        )
+        if not is_batch_create:
+            await self.store_batch_output_file_ownership(
+                response=response,
+                litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+            )
+
     async def async_post_call_success_hook(
         self, data: Dict, user_api_key_dict: UserAPIKeyAuth, response: LLMResponseTypes
     ) -> LLMResponseTypes:
@@ -2728,97 +3058,50 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             decoded_batch_id: Final = _is_base64_encoded_unified_file_id(response.id)
             if decoded_batch_id and is_litellm_executed_batch(decoded_batch_id):
                 return response
-            ## Check if unified_file_id is in the response
             response_hidden_params: Final = cast(dict[str, object], getattr(response, HIDDEN_PARAMS_ATTR))
-            unified_file_id = response_hidden_params.get("unified_file_id")
-            unified_batch_id = response_hidden_params.get("unified_batch_id")
             is_batch_create: Final = response_hidden_params.get(BATCH_CREATE_HIDDEN_PARAM) is True
+            request_data: Final = cast(Mapping[str, object], data)
+            request_metadata: Final = request_data.get("litellm_metadata")
+            if not is_batch_create:
+                await self._store_batch(request_metadata, user_api_key_dict, response, response_hidden_params)
+                return response
             model_id = cast(Optional[str], response_hidden_params.get("model_id"))
             model_name = cast(Optional[str], response_hidden_params.get("model_name"))
-
-            resolved_model_name = resolve_managed_output_file_model_name(
-                unified_input_file_id=unified_file_id if isinstance(unified_file_id, str) else response.input_file_id,
-                fallback_model_name=model_name,
-            )
-            original_response_id = response.id
-
-            if (unified_batch_id or unified_file_id) and model_id:
-                response.id = self.get_unified_batch_id(batch_id=response.id, model_id=model_id)
-
-                # Handle both output_file_id and error_file_id
-                for file_attr in ["output_file_id", "error_file_id"]:
-                    file_id_value: str | None = getattr(response, file_attr, None)
-                    if file_id_value and model_id:
-                        decoded_output_file_id = _is_base64_encoded_unified_file_id(file_id_value)
-                        if decoded_output_file_id and "llm_output_file_id," in decoded_output_file_id:
-                            provider_file_id = self.get_output_file_id_from_unified_file_id(decoded_output_file_id)
-                            unified_file_id = file_id_value
-                        elif decoded_output_file_id:
-                            verbose_logger.warning(
-                                f"Skipping {file_attr}={file_id_value!r}: unified id is not a managed file output id"
-                            )
-                            continue
-                        else:
-                            provider_file_id = file_id_value
-                            unified_file_id = self.get_unified_output_file_id(
-                                output_file_id=provider_file_id,
-                                model_id=model_id,
-                                model_name=resolved_model_name,
-                            )
-                            setattr(response, file_attr, unified_file_id)
-
-                        await self.store_batch_output_file(
-                            unified_file_id=unified_file_id,
-                            provider_file_id=provider_file_id,
-                            model_id=model_id,
-                            model_name=resolved_model_name,
-                            owner=user_api_key_dict,
-                            litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
-                        )
-            request_metadata: Final = cast(object, data.get("litellm_metadata"))
-            keep_stored_status: Final = _status_would_hide_batch_from_cost_poller(request_metadata, response)
-            await self.store_unified_object_id(
-                unified_object_id=response.id,
-                file_object=response,
-                litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
-                model_object_id=original_response_id,
-                file_purpose="batch",
-                user_api_key_dict=user_api_key_dict,
-                request_tags=request_tags_from_metadata(
-                    request_metadata if isinstance(request_metadata, dict) else {}
-                ),
-                persist_attribution=is_batch_create,
-                create_if_missing=is_batch_create,
-                creating_model_id=model_id if is_batch_create else None,
-                keep_stored_status=keep_stored_status,
-            )
-            if not is_batch_create:
-                await self.store_batch_output_file_ownership(
-                    response=response,
-                    litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+            provider_batch_id: Final = response.id
+            try:
+                await self._store_batch(request_metadata, user_api_key_dict, response, response_hidden_params)
+            except Exception as error:
+                unsaved: Final = await _unsaved_batch_error(
+                    provider_batch_id,
+                    response_hidden_params,
+                    user_api_key_dict,
+                    request_data,
+                    error,
+                    self.prisma_client,
+                    self._sleep,
                 )
+                raise unsaved from (CreatedButNotRecorded() if unsaved.may_still_run else None)
 
-            if is_batch_create:
-                prom_logger = self._get_prometheus_logger()
-                if prom_logger:
-                    batch_provider = ""
-                    if model_name:
-                        try:
-                            from litellm.litellm_core_utils.get_llm_provider_logic import (
-                                get_llm_provider,
-                            )
+            prom_logger = self._get_prometheus_logger()
+            if prom_logger:
+                batch_provider = ""
+                if model_name:
+                    try:
+                        from litellm.litellm_core_utils.get_llm_provider_logic import (
+                            get_llm_provider,
+                        )
 
-                            _, batch_provider, _, _ = get_llm_provider(model=model_name)
-                        except Exception:
-                            if "/" in model_name:
-                                batch_provider = model_name.split("/")[0]
-                    prom_logger.record_managed_batch_created(
-                        model=model_name or "",
-                        api_provider=batch_provider,
-                        user=user_api_key_dict.user_id or "",
-                        user_email=getattr(user_api_key_dict, "user_email", None) or "",
-                        api_key_alias=user_api_key_dict.key_alias or "",
-                    )
+                        _, batch_provider, _, _ = get_llm_provider(model=model_name)
+                    except Exception:
+                        if "/" in model_name:
+                            batch_provider = model_name.split("/")[0]
+                prom_logger.record_managed_batch_created(
+                    model=model_name or "",
+                    api_provider=batch_provider,
+                    user=user_api_key_dict.user_id or "",
+                    user_email=getattr(user_api_key_dict, "user_email", None) or "",
+                    api_key_alias=user_api_key_dict.key_alias or "",
+                )
 
         elif isinstance(response, LiteLLMFineTuningJob):
             ## Check if unified_file_id is in the response
