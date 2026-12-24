@@ -332,11 +332,11 @@ def _sent_systemone_fields(fields: SystemOneRequestFields) -> Mapping[str, objec
 def _google_body(
     carried: GoogleDecisionsCarry, kwargs: Mapping[str, object]
 ) -> Mapping[str, object] | _UnsentGoogleFields:
-    if not carried.non_http_uris:
+    if not carried.unscreened:
         return carried.body
     if _drops_params(kwargs):
-        return carried.body_without_non_http_uris
-    return _UnsentGoogleFields(carried.non_http_uris, changed_by_hook=False)
+        return carried.body_without_unscreened
+    return _UnsentGoogleFields(carried.unscreened, changed_by_hook=False)
 
 
 def _google_request(

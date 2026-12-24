@@ -23,7 +23,6 @@ _NOUL: Final[Mapping[str, object]] = {"type": "noul", "instructions": "Is it red
     (
         ({"type": "noul", "noul": 0.3}, 0.7),
         ({"type": "choice", "choice": "b", "probabilities": {"a": 0.2, "b": 0.5, "c": 0.3}}, 0.5),
-        ({"type": "choice", "choice": "b", "confidence": 0.55, "probabilities": {"a": 0.4, "b": 0.6}}, 0.55),
         # Google's own confidence for these gemini-decision-2 score answers, observed 2026-12-18
         (
             {
@@ -50,7 +49,7 @@ _NOUL: Final[Mapping[str, object]] = {"type": "noul", "instructions": "Is it red
             0.749506041658879,
         ),
     ),
-    ids=("noul", "choice", "choice_reported", "score_3_levels", "score_5_levels"),
+    ids=("noul", "choice", "score_3_levels", "score_5_levels"),
 )
 def test_a_missing_confidence_is_filled_the_way_google_defines_it(
     answer: Mapping[str, object], confidence: float
@@ -63,6 +62,25 @@ def test_a_missing_confidence_is_filled_the_way_google_defines_it(
 
     assert google["answers"]["q"]["confidence"] == pytest.approx(confidence)
     assert "model" not in google
+
+
+@pytest.mark.parametrize(
+    ("answer", "confidence"),
+    (
+        ({"type": "choice", "choice": "b", "confidence": 0.55, "probabilities": {"a": 0.4, "b": 0.6}}, 0.6),
+        ({"type": "choice", "choice": "b", "confidence": 0.55, "probabilities": {}}, 0.55),
+        ({"type": "noul", "noul": 0.9, "confidence": 0.8}, 0.8),
+    ),
+    ids=("choice_with_its_probability", "choice_without_its_probability", "noul"),
+)
+def test_a_reported_confidence_is_kept_unless_a_choice_lists_its_own_probability(
+    answer: Mapping[str, object], confidence: float
+) -> None:
+    response: Final = DecisionsResponse.model_validate(
+        {"model": "decider", "answers": {"q": answer}, "usage": {"input_tokens": 9, "output_tokens": 1}}
+    )
+
+    assert google_response(response)["answers"]["q"]["confidence"] == confidence
 
 
 @pytest.mark.parametrize(
