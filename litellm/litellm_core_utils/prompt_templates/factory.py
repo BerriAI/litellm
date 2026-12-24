@@ -6143,13 +6143,15 @@ def _cache_points_ahead_of_reasoning(
     """
     placed: Final[list[BedrockContentBlock]] = []  # mutable-ok: built in order below
     for block in blocks:
-        reasoning_start = len(placed)
-        while reasoning_start > 0 and "reasoningContent" in placed[reasoning_start - 1]:
-            reasoning_start -= 1
-        if "cachePoint" in block and 0 < reasoning_start < len(placed):
-            placed.insert(reasoning_start, block)
-        else:
-            placed.append(block)
+        if "cachePoint" in block and placed and "reasoningContent" in placed[-1]:
+            reasoning_start = next(
+                (index + 1 for index in range(len(placed) - 1, -1, -1) if "reasoningContent" not in placed[index]),
+                0,
+            )
+            if reasoning_start > 0:
+                placed.insert(reasoning_start, block)
+                continue
+        placed.append(block)
     return placed
 
 
