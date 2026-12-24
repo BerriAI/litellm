@@ -59,6 +59,7 @@
 /app/.venv/lib/python3.13/site-packages/lxml/objectify.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/lxml/sax.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/markupsafe/_speedups.cpython-313-ARCH-linux-gnu.so
+/app/.venv/lib/python3.13/site-packages/meteorjson/meteorjson.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/ml_dtypes/_ml_dtypes_ext.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/multidict/_multidict.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/nacl/_sodium.abi3.so
@@ -85,7 +86,6 @@
 /app/.venv/lib/python3.13/site-packages/numpy/random/_sfc64.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/numpy/random/bit_generator.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/numpy/random/mtrand.cpython-313-ARCH-linux-gnu.so
-/app/.venv/lib/python3.13/site-packages/orjson/orjson.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/propcache/_helpers_c.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/pydantic_core/_pydantic_core.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/pyroscope/_native__lib.cpython-39-ARCH-linux-gnu.so

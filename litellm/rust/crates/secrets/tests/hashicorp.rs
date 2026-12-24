@@ -141,3 +141,93 @@ async fn hashicorp_handler_resolves_found_missing_and_failed_values() {
         ))
     ));
 }
+
+#[rstest::rstest]
+#[case::field_of_the_primary_secret(Some("provider-keys"), "WANTED_KEY", Some("from-primary"))]
+#[case::field_missing_from_the_primary_secret(Some("provider-keys"), "ABSENT_KEY", None)]
+#[case::no_primary_secret(None, "WANTED_KEY", Some("own-secret"))]
+#[case::blank_primary_secret(Some(""), "WANTED_KEY", Some("own-secret"))]
+#[tokio::test]
+async fn hashicorp_handler_reads_references_from_the_primary_secret_when_one_is_configured(
+    #[case] primary_secret_name: Option<&str>,
+    #[case] reference: &str,
+    #[case] expected: Option<&str>,
+) {
+    use std::sync::Arc;
+
+    use litellm_env::Lookup;
+    use litellm_secrets::{
+        KeyManagementSettings, Secret, SecretManager, hashicorp::HashicorpVault,
+        hashicorp::HashicorpVaultConfig,
+    };
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let server = MockServer::start().await;
+    for (secret, data) in [
+        (
+            "provider-keys",
+            serde_json::json!({"key": "decoy", "FIRST_KEY": "first", "WANTED_KEY": "from-primary"}),
+        ),
+        ("WANTED_KEY", serde_json::json!({"key": "own-secret"})),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/secret/data/{secret}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "data": data,
+                    "metadata": {
+                        "created_time": "",
+                        "deletion_time": "",
+                        "custom_metadata": null,
+                        "destroyed": false,
+                        "version": 1
+                    }
+                },
+                "lease_id": "",
+                "lease_duration": 0,
+                "renewable": false,
+                "request_id": "",
+                "warnings": null,
+                "wrap_info": null
+            })))
+            .mount(&server)
+            .await;
+    }
+    let environment: Arc<dyn Lookup + Send + Sync> = Arc::new({
+        let address = server.uri();
+        move |name: &str| match name {
+            "HCP_VAULT_ADDR" => Some(address.clone()),
+            "HCP_VAULT_TOKEN" => Some("token".into()),
+            _ => None,
+        }
+    });
+    let manager = SecretManager::HashicorpVault(
+        HashicorpVault::from_config(
+            HashicorpVaultConfig::from_environment(environment.as_ref()).unwrap(),
+            true,
+        )
+        .unwrap(),
+    );
+    let settings = KeyManagementSettings {
+        primary_secret_name: primary_secret_name.map(str::to_owned),
+        ..Default::default()
+    };
+
+    let read = match litellm_secrets::get_secret_from_manager(
+        &manager,
+        reference,
+        &settings,
+        &|_: &str| None,
+    )
+    .await
+    .unwrap()
+    {
+        Some(Secret::String(value)) => Some(value.expose().to_owned()),
+        _ => None,
+    };
+
+    assert_eq!(read.as_deref(), expected);
+}

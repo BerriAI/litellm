@@ -14,7 +14,7 @@ import traceback
 import uuid
 from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -50,6 +50,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     ModelCostMapReloaded,
     install_model_cost_map,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import requests_persistent_reasoning
 from litellm.litellm_core_utils.token_counter import REPLY_PRIMER_TOKENS
 from litellm.litellm_core_utils.tokenizer import HuggingFace
 from litellm.llms.anthropic.count_tokens import handler as anthropic_count_tokens_handler
@@ -80,6 +81,7 @@ from litellm.proxy.anthropic_endpoints.endpoints import (
     count_tokens as anthropic_count_tokens,
 )
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.proxy.common_utils.token_count_capability_drops import DroppingCompletionTarget, pdf_free_messages
 from litellm.proxy.common_utils.token_count_settings import (
     ProviderCountFailure,
     TokenCountModel,
@@ -95,6 +97,7 @@ from litellm.proxy.proxy_server import (
     count_request_tokens,
     token_counter,
 )
+from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.responses.litellm_completion_transformation.session_handler import ResponsesSessionHandler
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted
@@ -2312,6 +2315,30 @@ async def test_an_opted_in_azure_grok_answers_the_xai_error_its_admin_chose_to_c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("xai_status", "error_type"),
+    [(400, "invalid_request_error"), (401, "authentication_error"), (429, "rate_limit_error"), (500, "api_error")],
+)
+async def test_a_bedrock_mantle_grok_answers_the_xai_error_its_admin_chose_to_count_with(
+    monkeypatch: pytest.MonkeyPatch, xai_status: int, error_type: str
+) -> None:
+    monkeypatch.setenv("XAI_API_KEY", "xai-env-key")
+    deployment: Final = {
+        "model_name": "mantle-grok",
+        "litellm_params": {"model": "bedrock_mantle/xai.grok-4.3", "api_base": "https://unused.invalid"},
+        "model_info": {"token_count_model": {"model": "grok-4.3", "litellm_provider": "xai"}},
+    }
+
+    response, route = await _count_with_xai_mocked(
+        monkeypatch, deployment, token_ids=0, xai_reply=httpx.Response(xai_status, text="xai refused")
+    )
+
+    assert route.call_count == 1
+    assert isinstance(response, JSONResponse) and response.status_code == xai_status, response
+    assert json.loads(bytes(response.body))["error"] == {"type": error_type, "message": "xai refused"}
+
+
+@pytest.mark.asyncio
 async def test_a_token_count_model_no_provider_can_count_tells_the_admin_to_set_its_provider(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -4478,6 +4505,10 @@ _AZURE_GROK_4_3: Final = "azure_ai/grok-4.3"
 _VERTEX_GROK_4_3: Final = "vertex_ai/xai/grok-4.3"
 _MANTLE_GROK_4_3: Final = "bedrock_mantle/xai.grok-4.3"
 _PERPLEXITY_GROK_4_3: Final = "perplexity/xai/grok-4.3"
+_BEDROCK_GROK_4_6: Final = "bedrock/us.xai.grok-4.6"
+_BEDROCK_GLOBAL_GROK_4_6: Final = "bedrock/converse/global.xai.grok-4.6"
+_BEDROCK_KIMI_K2_5: Final = "bedrock/moonshotai.kimi-k2.5"
+_BEDROCK_DEEPSEEK_R1: Final = "bedrock/us.deepseek.r1-v1:0"
 _NATIVE_RESPONSES_BASE: Final = {
     _AZURE_GROK_4_1: "https://unused.services.ai.azure.com/models",
     _AZURE_GROK_4_1_NON_REASONING: "https://unused.services.ai.azure.com/models",
@@ -4517,7 +4548,9 @@ def checked_in_cost_map() -> None:
 # xAI grok-4.3 on 2026-10-29, usage.prompt_tokens that POST /v1/chat/completions billed through DeepSeek's API on
 # 2026-10-30, and usage.input_tokens that POST /v1/messages billed through xAI grok-4.3-latest, Kyma grok-4.3, Azure AI
 # Foundry grok-4-1-fast-non-reasoning and grok-4.3, Vertex AI xai/grok-4.3 and Bedrock Mantle xai.grok-4.3 on 2026-11-17,
-# except the request with no tools through Azure AI Foundry grok-4.3, billed on 2026-11-21
+# except the request with no tools through Azure AI Foundry grok-4.3, billed on 2026-11-21, and the same sum plus
+# cache_creation_input_tokens that POST /v1/messages billed through Bedrock us.xai.grok-4.6, moonshotai.kimi-k2.5 and
+# us.deepseek.r1-v1:0 on 2026-12-08
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -4572,6 +4605,10 @@ def checked_in_cost_map() -> None:
         (_VERTEX_GROK_4_3, None, (_FILL_FORM,), 688),
         (_VERTEX_GROK_4_3, _WEATHER_SYSTEM, (_GET_WEATHER,), 455),
         (_MANTLE_GROK_4_3, None, (), 37),
+        (_BEDROCK_GROK_4_6, None, (), 38),
+        (_BEDROCK_GROK_4_6, _WEATHER_SYSTEM, (), 52),
+        (_BEDROCK_KIMI_K2_5, None, (), 34),
+        (_BEDROCK_DEEPSEEK_R1, None, (), 12),
     ],
 )
 async def test_local_estimate_matches_the_billed_prompt_with_the_shipped_framing(
@@ -4753,8 +4790,10 @@ async def test_azure_responses_estimate_stays_at_or_just_over_the_billed_prompt_
 
 # usage.input_tokens that POST /v1/messages billed through Bedrock Mantle xai.grok-4.3, and POST /v1/responses through
 # Perplexity xai/grok-4.3 and Azure AI Foundry grok-4-1-fast-non-reasoning, on 2026-11-17 for the input "What is the
-# weather in Paris?" with these tools. Each host bills more hidden tokens per tool as the schema grows, so one flat
-# tool framing per host lands from 0 to 175 tokens over these bills on Mantle, 102 on Perplexity and 74 on Azure
+# weather in Paris?" with these tools, and through Bedrock us.xai.grok-4.6, global.xai.grok-4.6 and moonshotai.kimi-k2.5
+# on 2026-12-08, the /v1/messages bills adding cache_read_input_tokens and cache_creation_input_tokens. Each host bills
+# more hidden tokens per tool as the schema grows, so one flat tool framing per host lands from 0 to 175 tokens over
+# these bills on Mantle, 102 on Perplexity, 74 on Azure, 26 on Bedrock grok-4.6 and 56 on Bedrock Kimi K2.5
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -4772,6 +4811,21 @@ async def test_azure_responses_estimate_stays_at_or_just_over_the_billed_prompt_
         (_AZURE_GROK_4_1_NON_REASONING, True, _THREE_TOOLS, 276, 80),
         (_AZURE_GROK_4_1_NON_REASONING, True, (_FILL_FORM,), 371, 80),
         (_AZURE_GROK_4_1_NON_REASONING, True, _DEPLOYMENT_TOOLS, 614, 80),
+        (_BEDROCK_GROK_4_6, False, (_GET_WEATHER,), 124, 30),
+        (_BEDROCK_GROK_4_6, False, _THREE_TOOLS, 246, 30),
+        (_BEDROCK_GROK_4_6, False, (_FILL_FORM,), 371, 30),
+        (_BEDROCK_GROK_4_6, False, _DEPLOYMENT_TOOLS, 626, 30),
+        (_BEDROCK_GROK_4_6, False, _get_weather_copies(20), 1228, 30),
+        (_BEDROCK_GROK_4_6, True, _THREE_TOOLS, 246, 30),
+        (_BEDROCK_GLOBAL_GROK_4_6, False, (_GET_WEATHER,), 123, 30),
+        (_BEDROCK_GLOBAL_GROK_4_6, False, _DEPLOYMENT_TOOLS, 619, 30),
+        (_BEDROCK_GLOBAL_GROK_4_6, False, _get_weather_copies(20), 1208, 30),
+        (_BEDROCK_KIMI_K2_5, False, (_GET_WEATHER,), 81, 60),
+        (_BEDROCK_KIMI_K2_5, False, _THREE_TOOLS, 148, 60),
+        (_BEDROCK_KIMI_K2_5, False, (_FILL_FORM,), 226, 60),
+        (_BEDROCK_KIMI_K2_5, False, _DEPLOYMENT_TOOLS, 371, 60),
+        (_BEDROCK_KIMI_K2_5, False, _get_weather_copies(20), 710, 60),
+        (_BEDROCK_KIMI_K2_5, True, _THREE_TOOLS, 148, 60),
     ],
 )
 async def test_a_host_whose_tool_prompt_grows_with_the_schema_counts_at_or_a_bounded_amount_over_the_bill(
@@ -4808,6 +4862,82 @@ async def test_the_govcloud_mantle_grok_row_counts_like_the_commercial_row(
     assert await _count_with_router(monkeypatch, govcloud, tools, False) == await _count_with_router(
         monkeypatch, commercial, tools, False
     )
+
+
+# usage.input_tokens plus cache_read_input_tokens that POST /v1/messages billed on 2026-12-08 for the user turn "What is
+# the weather in Paris?", while Bedrock CountTokens answered 400 "The provided model doesn't support counting tokens."
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "billed_prompt_tokens"),
+    [(_BEDROCK_GLOBAL_GROK_4_6, 38), (_BEDROCK_KIMI_K2_5, 34), (_BEDROCK_DEEPSEEK_R1, 12)],
+)
+async def test_a_bedrock_model_count_tokens_refuses_counts_the_billed_prompt_locally(
+    monkeypatch: pytest.MonkeyPatch, model: str, billed_prompt_tokens: int
+):
+    counter: Final = _ScriptedCounter({model.removeprefix("bedrock/"): _provider_reply(model, status_code=400)})
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(model_list=[{"model_name": "billed", "litellm_params": {"model": model}}]),
+    )
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "_get_provider_token_counter", lambda deployment, sent: (counter, sent, "bedrock")
+    )
+
+    counted: Final = await count_request_tokens(
+        request=TokenCountRequest(model="billed", messages=[{"role": "user", "content": "What is the weather in Paris?"}]),
+        call_endpoint=True,
+    )
+
+    assert counted.count_source == "local_estimate"
+    assert 0 <= counted.total_tokens - billed_prompt_tokens <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "measured"),
+    [
+        ("xai.grok-4.6", _BEDROCK_GROK_4_6),
+        ("moonshotai.kimi-k2.5", _BEDROCK_KIMI_K2_5),
+        ("deepseek.r1-v1:0", _BEDROCK_DEEPSEEK_R1),
+    ],
+)
+@pytest.mark.parametrize("tools", [(), (_GET_WEATHER,)])
+async def test_every_bedrock_row_of_a_model_counts_like_the_row_it_was_measured_on(
+    monkeypatch: pytest.MonkeyPatch, model_id: str, measured: str, tools: tuple[dict[str, object], ...]
+):
+    rows: Final = tuple(
+        row if "/" in row else f"bedrock/converse/{row}" for row in litellm.model_cost if row.endswith(model_id)
+    )
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "_get_provider_token_counter",
+        lambda deployment, sent: (_ScriptedCounter({sent: _provider_reply(sent, status_code=400)}), sent, "bedrock"),
+    )
+
+    async def count(model: str) -> int:
+        monkeypatch.setattr(
+            litellm.proxy.proxy_server,
+            "llm_router",
+            Router(model_list=[{"model_name": "counted", "litellm_params": {"model": model}}]),
+        )
+        counted: Final = await count_request_tokens(
+            request=TokenCountRequest(
+                model="counted",
+                messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+                tools=list(tools) or None,
+            ),
+            call_endpoint=True,
+        )
+        return counted.total_tokens
+
+    expected: Final = await count(measured)
+    counted: Final = {row: await count(row) for row in rows}
+
+    assert len(rows) > 1
+    assert counted == dict.fromkeys(rows, expected)
 
 
 # POST /v1/responses billed the same usage.input_tokens with strict unset and false on 2026-10-29, 283 for one tool
@@ -6484,6 +6614,56 @@ class _CountTokensPeer:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests = (*self.requests, request)
         return httpx.Response(self._status_code, json=dict(self._reply), request=request)
+
+
+@pytest.mark.asyncio
+async def test_a_claude_on_google_cloud_count_is_googles_count_for_the_deployments_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.anthropic_endpoints.endpoints as anthropic_endpoints
+    import litellm.proxy.proxy_server as proxy_server
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "<ANTHROPIC_API_KEY>")
+    google: Final = _CountTokensPeer({"input_tokens": 17})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-gcp",
+                "litellm_params": {
+                    "model": "anthropic_google_cloud/claude-opus-5-5",
+                    "api_key": "<GOOGLE_ACCESS_TOKEN>",
+                    "vertex_project": "claude-project",
+                    "workspace_id": "wrkspc_01TEST",
+                },
+            }
+        ]
+    )
+    mock_request: Final = MagicMock(spec=Request)
+    mock_request.headers = {}
+
+    with (
+        patch.object(proxy_server, "llm_router", router),
+        patch.object(
+            anthropic_endpoints,
+            "read_request_body",
+            AsyncMock(return_value={"model": "claude-gcp", "messages": [{"role": "user", "content": "Hello"}]}),
+        ),
+        patch.object(
+            anthropic_count_tokens_handler,
+            "get_async_httpx_client",
+            return_value=AsyncHTTPHandler(transport=httpx.MockTransport(google)),
+        ),
+    ):
+        response: Final = await anthropic_count_tokens(mock_request, Response(), MagicMock())
+
+    assert response == {"input_tokens": 17, "litellm_count_source": "provider"}
+    (sent,) = google.requests
+    assert str(sent.url) == (
+        "https://claude.googleapis.com/v1/projects/claude-project/locations/global/workspaces/wrkspc_01TEST"
+        "/invoke/v1/messages/count_tokens"
+    )
+    assert sent.headers["authorization"] == "Bearer <GOOGLE_ACCESS_TOKEN>"
+    assert "x-api-key" not in sent.headers
 
 
 class _BedrockInvokeModel(BaseModel):
@@ -9611,6 +9791,82 @@ async def test_count_routes_count_no_tool_choice_the_request_drops(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_count", [_utils_route_count, _messages_route_count, _responses_route_count], ids=["utils", "messages", "responses"]
+)
+@pytest.mark.parametrize("drops_in_request", [False, True], ids=["deployment-drops", "request-drops"])
+async def test_count_routes_leave_out_the_tools_additional_drop_params_drops(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[Mapping[str, JsonValue]], Coroutine[None, None, int]],
+    drops_in_request: bool,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    async def count_dropping(dropped: str) -> int:
+        drop_list: Final[dict[str, JsonValue]] = {"additional_drop_params": [dropped]}
+        deployment: Final[dict[str, JsonValue]] = {"model": f"groq/{_TOOL_CHOICE_MODEL}", "api_key": "sk-test"}
+        monkeypatch.setattr(
+            litellm.proxy.proxy_server,
+            "llm_router",
+            Router(
+                model_list=[
+                    {
+                        "model_name": "no-count-api",
+                        "litellm_params": deployment if drops_in_request else {**deployment, **drop_list},
+                    }
+                ]
+            ),
+        )
+        return await route_count(drop_list if drops_in_request else {})
+
+    assert await count_dropping("tools") < await count_dropping("temperature")
+
+
+@pytest.mark.asyncio
+async def test_google_count_tokens_keeps_the_tools_generate_content_sends_despite_additional_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.google_endpoints.endpoints import google_count_tokens
+
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    body: Final[dict[str, JsonValue]] = {
+        "contents": [{"role": "user", "parts": [{"text": _TOOL_CHOICE_QUESTION}]}],
+        "tools": [
+            {
+                "functionDeclarations": [
+                    {"name": "get_weather", "description": "Get the weather for a city", "parameters": _CITY_SCHEMA}
+                ]
+            }
+        ],
+    }
+
+    async def count_dropping(dropped: str) -> int:
+        monkeypatch.setattr(
+            litellm.proxy.proxy_server,
+            "llm_router",
+            Router(
+                model_list=[
+                    {
+                        "model_name": "no-count-api",
+                        "litellm_params": {
+                            "model": f"groq/{_TOOL_CHOICE_MODEL}",
+                            "api_key": "sk-test",
+                            "additional_drop_params": [dropped],
+                        },
+                    }
+                ]
+            ),
+        )
+        response: Final = await google_count_tokens(
+            _json_request(body, "python-httpx/0.28.1"), "no-count-api", Response(), UserAPIKeyAuth()
+        )
+        assert isinstance(response, dict)
+        return response["totalTokens"]
+
+    assert await count_dropping("tools") == await count_dropping("temperature")
+
+
+@pytest.mark.asyncio
 async def test_utils_token_counter_counts_a_bare_prompt_with_a_tool_choice_like_the_prompt_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -9630,3 +9886,2141 @@ async def test_utils_token_counter_counts_a_bare_prompt_with_a_tool_choice_like_
     )
 
     assert (with_choice.error, with_choice.total_tokens) == (False, prompt_alone.total_tokens)
+
+
+_PDF_BLIND_MODEL: Final = "azure_ai/DeepSeek-V4-Flash-0731"
+_PDF_PAGE: Final = base64.b64encode(b"%PDF-1.4 a one-page invoice that lists every line item and its total").decode()
+_PDF_QUESTION: Final[dict[str, JsonValue]] = {"type": "text", "text": "What is the invoice total?"}
+
+
+def _pdf_blind_router(model_info: Mapping[str, JsonValue]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "pdf-blind",
+                "litellm_params": {
+                    "model": _PDF_BLIND_MODEL,
+                    "api_base": "https://pdf-blind.eastus2.models.ai.azure.com",
+                    "api_key": "test-key",
+                    "drop_params": True,
+                },
+                "model_info": dict(model_info),
+            }
+        ]
+    )
+
+
+async def _anthropic_input_tokens(content: Sequence[Mapping[str, JsonValue]]) -> JSONResponse | dict[str, JsonValue]:
+    body: Final = {"model": "pdf-blind", "messages": [{"role": "user", "content": list(content)}]}
+    return await anthropic_count_tokens(_json_request(body, "python-httpx/0.28.1"), Response(), UserAPIKeyAuth())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("document", "model_info", "document_counted"),
+    (
+        pytest.param("application/pdf", {}, False, id="pdf_the_model_cannot_read"),
+        pytest.param("application/pdf", {"supports_pdf_input": True}, True, id="pdf_the_deployment_declares_readable"),
+        pytest.param("text/plain", {}, True, id="plain_text_document"),
+    ),
+)
+async def test_anthropic_count_tokens_counts_a_document_only_when_inference_sends_it_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, document: str, model_info: Mapping[str, JsonValue], document_counted: bool
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _pdf_blind_router(model_info))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    attachment: Final[dict[str, JsonValue]] = {
+        "type": "document",
+        "source": {"type": "base64", "media_type": document, "data": _PDF_PAGE},
+    }
+
+    with_document: Final = await _anthropic_input_tokens((attachment, _PDF_QUESTION))
+    question_alone: Final = await _anthropic_input_tokens((_PDF_QUESTION,))
+
+    assert isinstance(with_document, dict) and isinstance(question_alone, dict)
+    assert isinstance(with_document["input_tokens"], int) and isinstance(question_alone["input_tokens"], int)
+    assert (with_document["input_tokens"] > question_alone["input_tokens"]) is document_counted
+    assert document_counted or with_document == question_alone
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "pdf_counted"),
+    (
+        pytest.param({}, False, id="pdf_the_model_cannot_read"),
+        pytest.param({"supports_pdf_input": True}, True, id="pdf_the_deployment_declares_readable"),
+    ),
+)
+async def test_utils_token_counter_counts_a_pdf_file_part_only_when_inference_sends_it_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, model_info: Mapping[str, JsonValue], pdf_counted: bool
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _pdf_blind_router(model_info))
+    pdf_part: Final[dict[str, JsonValue]] = {
+        "type": "file",
+        "file": {"filename": "invoice.pdf", "file_data": f"data:application/pdf;base64,{_PDF_PAGE}"},
+    }
+
+    async def total_tokens(content: Sequence[Mapping[str, JsonValue]]) -> int:
+        counted: Final = await token_counter(
+            request=TokenCountRequest(model="pdf-blind", messages=[{"role": "user", "content": list(content)}]),
+            http_request=_json_request({}, "python-httpx/0.28.1"),
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+        return counted.total_tokens
+
+    assert (await total_tokens((pdf_part, _PDF_QUESTION)) > await total_tokens((_PDF_QUESTION,))) is pdf_counted
+
+
+@pytest.mark.asyncio
+async def test_anthropic_count_tokens_rejects_a_pdf_only_turn_the_model_cannot_read_like_inference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _pdf_blind_router({}))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    attachment: Final[dict[str, JsonValue]] = {
+        "type": "document",
+        "source": {"type": "base64", "media_type": "application/pdf", "data": _PDF_PAGE},
+    }
+
+    rejected: Final = await _anthropic_input_tokens((attachment,))
+
+    assert isinstance(rejected, JSONResponse) and rejected.status_code == 400
+    assert "no user message is left once the PDF is dropped" in bytes(rejected.body).decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("allowed_openai_params", "tools_counted"), ((None, False), (["tools", "tool_choice"], True)))
+async def test_utils_token_counter_counts_tools_only_when_inference_sends_them_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, allowed_openai_params: list[str] | None, tools_counted: bool
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "no-tools",
+                    "litellm_params": {
+                        "model": "bedrock/us.deepseek.r1-v1:0",
+                        "aws_region_name": "us-west-2",
+                        "drop_params": True,
+                        "allowed_openai_params": allowed_openai_params,
+                    },
+                }
+            ]
+        ),
+    )
+    question: Final = [{"role": "user", "content": "What is the weather in Paris?"}]
+    weather_tool: Final[dict[str, JsonValue]] = {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Look up the current weather for a city",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+        },
+    }
+
+    async def total_tokens(request: TokenCountRequest) -> int:
+        counted: Final = await token_counter(
+            request=request,
+            http_request=_json_request({}, "python-httpx/0.28.1"),
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+        return counted.total_tokens
+
+    with_tools: Final = await total_tokens(
+        TokenCountRequest(model="no-tools", messages=question, tools=[weather_tool], tool_choice="required")
+    )
+    question_alone: Final = await total_tokens(TokenCountRequest(model="no-tools", messages=question))
+
+    assert (with_tools > question_alone) is tools_counted
+    assert tools_counted or with_tools == question_alone
+
+
+async def _utils_total_tokens(request: TokenCountRequest) -> int:
+    counted: Final = await token_counter(
+        request=request,
+        http_request=_json_request({}, "python-httpx/0.28.1"),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+    return counted.total_tokens
+
+
+def _dropping_router(litellm_params: Mapping[str, JsonValue]) -> Router:
+    return Router(model_list=[{"model_name": "counted", "litellm_params": {**litellm_params, "drop_params": True}}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api_base", "tools_counted"),
+    (
+        pytest.param("https://agent-count.ondigitalocean.app/api/v1", False, id="agent_endpoint_drops_tools"),
+        pytest.param(None, True, id="serverless_endpoint_keeps_tools"),
+    ),
+)
+async def test_utils_token_counter_drops_the_tools_an_api_base_rejects_like_inference(
+    monkeypatch: pytest.MonkeyPatch, api_base: str | None, tools_counted: bool
+) -> None:
+    monkeypatch.delenv("GRADIENT_AI_AGENT_ENDPOINT", raising=False)
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _dropping_router(
+            {
+                "model": "gradient_ai/llama3.3-70b-instruct",
+                "api_key": "test-key",
+                **({} if api_base is None else {"api_base": api_base}),
+            }
+        ),
+    )
+
+    with_tools: Final = await _utils_total_tokens(
+        TokenCountRequest(model="counted", messages=[_PARIS_WEATHER_TURN], tools=[_CHAT_WEATHER_TOOL])
+    )
+    question_alone: Final = await _utils_total_tokens(TokenCountRequest(model="counted", messages=[_PARIS_WEATHER_TURN]))
+
+    assert (with_tools > question_alone) is tools_counted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_api_base", "tools_counted"),
+    (
+        pytest.param({}, False, id="deployment_agent_endpoint_drops_tools"),
+        pytest.param({"api_base": "https://inference.do-ai.run"}, True, id="request_serverless_endpoint_keeps_tools"),
+    ),
+)
+async def test_responses_count_reads_the_api_base_a_request_overrides_like_inference(
+    monkeypatch: pytest.MonkeyPatch, request_api_base: Mapping[str, JsonValue], tools_counted: bool
+) -> None:
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    monkeypatch.delenv("GRADIENT_AI_AGENT_ENDPOINT", raising=False)
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _dropping_router(
+            {
+                "model": "gradient_ai/llama3.3-70b-instruct",
+                "api_key": "test-key",
+                "api_base": "https://agent-count.ondigitalocean.app/api/v1",
+            }
+        ),
+    )
+    weather_tool: Final[dict[str, JsonValue]] = {
+        "type": "function",
+        "name": "get_weather",
+        "description": "Get the weather for a city",
+        "parameters": _CITY_SCHEMA,
+    }
+
+    async def input_tokens(tools: Mapping[str, JsonValue]) -> int:
+        counted: Final = await responses_input_tokens(
+            request=_json_request(
+                {"model": "counted", "input": "What is the weather in Paris?", **tools, **request_api_base},
+                "python-httpx/0.28.1",
+            ),
+            fastapi_response=Response(),
+            general_settings=MappingProxyType({}),
+            token_counter=count_request_tokens,
+            llm_router=litellm.proxy.proxy_server.llm_router,
+            user_api_key_dict=UserAPIKeyAuth(),
+            response_id_security=None,
+            managed_files=None,
+        )
+        assert isinstance(counted, dict) and isinstance(counted["input_tokens"], int)
+        return counted["input_tokens"]
+
+    with_tools: Final = await input_tokens({"tools": [weather_tool]})
+    question_alone: Final = await input_tokens({})
+
+    assert (with_tools > question_alone) is tools_counted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "tools_counted"),
+    (
+        pytest.param("perplexity/perplexity/sonar", True, id="agent_api_id_keeps_tools"),
+        pytest.param("perplexity/sonar", False, id="sonar_chat_id_drops_tools"),
+    ),
+)
+async def test_utils_token_counter_keeps_the_tools_inference_sends_to_the_perplexity_agent_api(
+    monkeypatch: pytest.MonkeyPatch, model: str, tools_counted: bool
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "llm_router", _dropping_router({"model": model, "api_key": "test-key"})
+    )
+
+    with_tools: Final = await _utils_total_tokens(
+        TokenCountRequest(model="counted", messages=[_PARIS_WEATHER_TURN], tools=[_CHAT_WEATHER_TOOL])
+    )
+    question_alone: Final = await _utils_total_tokens(TokenCountRequest(model="counted", messages=[_PARIS_WEATHER_TURN]))
+
+    assert (with_tools > question_alone) is tools_counted
+
+
+async def _responses_input_tokens(
+    content: Sequence[Mapping[str, JsonValue]], previous_response_id: str | None = None
+) -> int:
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    follow_up: Final = {} if previous_response_id is None else {"previous_response_id": previous_response_id}
+    counted: Final = await responses_input_tokens(
+        request=_json_request(
+            {"model": "pdf-blind", "input": [{"role": "user", "content": list(content)}], **follow_up},
+            "python-httpx/0.28.1",
+        ),
+        fastapi_response=Response(),
+        general_settings=MappingProxyType({}),
+        token_counter=count_request_tokens,
+        llm_router=litellm.proxy.proxy_server.llm_router,
+        user_api_key_dict=UserAPIKeyAuth(),
+        response_id_security=None,
+        managed_files=None,
+    )
+    assert isinstance(counted, dict) and isinstance(counted["input_tokens"], int)
+    return counted["input_tokens"]
+
+
+_RESPONSES_PDF: Final[dict[str, JsonValue]] = {
+    "type": "input_file",
+    "filename": "invoice.pdf",
+    "file_data": f"data:application/pdf;base64,{_PDF_PAGE}",
+}
+_RESPONSES_QUESTION: Final[dict[str, JsonValue]] = {"type": "input_text", "text": "What is the invoice total?"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "pdf_counted"),
+    (
+        pytest.param({}, False, id="pdf_the_model_cannot_read"),
+        pytest.param({"supports_pdf_input": True}, True, id="pdf_the_deployment_declares_readable"),
+    ),
+)
+async def test_responses_input_tokens_counts_a_pdf_only_when_the_bridged_inference_sends_it_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, model_info: Mapping[str, JsonValue], pdf_counted: bool
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _pdf_blind_router(model_info))
+
+    with_pdf: Final = await _responses_input_tokens((_RESPONSES_PDF, _RESPONSES_QUESTION))
+    question_alone: Final = await _responses_input_tokens((_RESPONSES_QUESTION,))
+
+    assert (with_pdf > question_alone) is pdf_counted
+    assert pdf_counted or with_pdf == question_alone
+
+
+@pytest.mark.asyncio
+async def test_responses_input_tokens_rejects_a_pdf_only_turn_the_model_cannot_read_like_inference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _pdf_blind_router({}))
+
+    with pytest.raises(ProxyException) as rejected:
+        await _responses_input_tokens((_RESPONSES_PDF,))
+
+    assert (rejected.value.code, rejected.value.param) == ("400", "input")
+    assert "no user message is left once the PDF is dropped" in rejected.value.message
+
+
+def _stored_responses_turn(user_input: JsonValue) -> dict[str, JsonValue]:
+    return {
+        "request_id": "chatcmpl-stored",
+        "call_type": "aresponses",
+        "session_id": "session-1",
+        "proxy_server_request": {"input": user_input, "model": "pdf-blind"},
+        "response": {
+            "id": "chatcmpl-stored",
+            "object": "chat.completion",
+            "choices": [
+                {"index": 0, "message": {"role": "assistant", "content": "The total is $42."}, "finish_reason": "stop"}
+            ],
+        },
+        "status": "success",
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _StoredSpendLogs:
+    rows: tuple[Mapping[str, JsonValue], ...]
+
+    async def query_raw(self, *_: object) -> tuple[Mapping[str, JsonValue], ...]:
+        return self.rows
+
+
+def _store_responses_turn(monkeypatch: pytest.MonkeyPatch, user_input: JsonValue) -> None:
+    stored: Final = _StoredSpendLogs((_stored_responses_turn(user_input),))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", SimpleNamespace(db=stored))
+
+
+@pytest.mark.asyncio
+async def test_responses_input_tokens_counts_a_follow_up_whose_only_new_input_is_a_pdf_the_model_cannot_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _store_responses_turn(monkeypatch, "What is the invoice total?")
+
+    async def follow_up_tokens(model_info: Mapping[str, JsonValue]) -> int:
+        monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _pdf_blind_router(model_info))
+        return await _responses_input_tokens((_RESPONSES_PDF,), previous_response_id="chatcmpl-stored")
+
+    pdf_dropped: Final = await follow_up_tokens({})
+    pdf_read: Final = await follow_up_tokens({"supports_pdf_input": True})
+
+    assert pdf_dropped < pdf_read
+
+
+def _pdf_blind_claude_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "pdf-blind",
+                "litellm_params": {
+                    "model": "anthropic/claude-zeta-9",
+                    "api_key": "test-key",
+                    "api_base": "https://count-tokens.test",
+                    "drop_params": True,
+                },
+                "model_info": {"supports_pdf_input": False},
+            }
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_input", "rejected"),
+    (
+        pytest.param("What is the invoice total?", False, id="stored-turn-asks-a-question"),
+        pytest.param([{"role": "user", "content": [_RESPONSES_PDF]}], True, id="stored-turn-was-only-a-pdf"),
+    ),
+)
+async def test_bridged_responses_count_drops_pdfs_from_the_whole_conversation_like_inference(
+    monkeypatch: pytest.MonkeyPatch, stored_input: JsonValue, rejected: bool
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _pdf_blind_claude_router())
+    _store_responses_turn(monkeypatch, stored_input)
+    bodies: Final[list[str]] = []  # mutable-ok: collects what the mock peer receives
+
+    def count_peer(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content.decode())
+        return httpx.Response(200, json={"input_tokens": 77}, request=request)
+
+    with patch.object(
+        anthropic_count_tokens_handler,
+        "get_async_httpx_client",
+        return_value=AsyncHTTPHandler(transport=httpx.MockTransport(count_peer)),
+    ):
+        if rejected:
+            with pytest.raises(ProxyException) as refused:
+                await _responses_input_tokens((_RESPONSES_PDF,), previous_response_id="chatcmpl-stored")
+            assert (refused.value.code, refused.value.param) == ("400", "input")
+            assert "no user message is left once the PDF is dropped" in refused.value.message
+            assert bodies == []
+            return
+        counted: Final = await _responses_input_tokens((_RESPONSES_PDF,), previous_response_id="chatcmpl-stored")
+
+    assert counted == 77
+    (body,) = bodies
+    assert "What is the invoice total?" in body and "The total is $42." in body
+    assert _PDF_PAGE not in body
+
+
+class _CountsLocally(BaseTokenCounter):
+    def should_use_token_counting_api(self, custom_llm_provider: str | None = None) -> bool:
+        return True
+
+    async def count_tokens(
+        self,
+        model_to_use: str,
+        messages: object,
+        contents: object,
+        deployment: object = None,
+        request_model: str = "",
+        tools: object = None,
+        system: object = None,
+        messages_format: TokenCountMessagesFormat = "openai",
+        output_format: JsonValue = None,
+        context_management: object = None,
+        chat_params: object = None,
+        count_options: object = None,
+    ) -> TokenCountResponse | None:
+        return None
+
+
+def _tool_drop_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "r1-tools-with-reasoning",
+                "litellm_params": {
+                    "model": "bedrock/chat_completions/us.deepseek.r1-v1:0",
+                    "aws_region_name": "us-west-2",
+                    "drop_params": True,
+                },
+                "model_info": {"supports_bedrock_runtime_chat_completions_tools_with_reasoning": True},
+            },
+            *(
+                {
+                    "model_name": model_name,
+                    "litellm_params": {"model": model, "aws_region_name": "us-west-2", "drop_params": True, **params},
+                }
+                for model_name, model, params in (
+                    ("r1-converse", "bedrock/us.deepseek.r1-v1:0", {}),
+                    ("r1-chat-completions", "bedrock/chat_completions/us.deepseek.r1-v1:0", {}),
+                    (
+                        "r1-reasoning-off",
+                        "bedrock/chat_completions/us.deepseek.r1-v1:0",
+                        {"reasoning_effort": "none"},
+                    ),
+                    (
+                        "r1-profile",
+                        "bedrock/chat_completions/us.deepseek.r1-v1:0",
+                        {"model_id": "arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/r1"},
+                    ),
+                    (
+                        "r1-reasoning-off-dropped-top-k",
+                        "bedrock/chat_completions/us.deepseek.r1-v1:0",
+                        {"reasoning_effort": "none", "top_k": 5, "additional_drop_params": ["top_k"]},
+                    ),
+                    (
+                        "r1-reasoning-off-top-k",
+                        "bedrock/chat_completions/us.deepseek.r1-v1:0",
+                        {"reasoning_effort": "none", "top_k": 5},
+                    ),
+                    ("ollama-llama", "ollama/llama3.2", {}),
+                    ("lemonade-model", "lemonade/some-model", {}),
+                )
+            ),
+        ]
+    )
+
+
+_WEATHER_PARAMETERS: Final[dict[str, JsonValue]] = {
+    "type": "object",
+    "properties": {"city": {"type": "string"}},
+    "required": ["city"],
+}
+_WEATHER_QUESTION: Final = "What is the weather in Paris?"
+
+
+async def _utils_count(model: str, fields: Mapping[str, JsonValue], with_tools: bool) -> int:
+    tool: Final[dict[str, JsonValue]] = {
+        "type": "function",
+        "function": {"name": "get_weather", "description": "Look up the weather", "parameters": _WEATHER_PARAMETERS},
+    }
+    counted: Final = await token_counter(
+        request=TokenCountRequest.model_validate(
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": _WEATHER_QUESTION}],
+                **({"tools": [tool]} if with_tools else {}),
+                **fields,
+            }
+        ),
+        http_request=_json_request({}, "python-httpx/0.28.1"),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+    return counted.total_tokens
+
+
+async def _anthropic_count(model: str, fields: Mapping[str, JsonValue], with_tools: bool) -> int:
+    tool: Final[dict[str, JsonValue]] = {
+        "name": "get_weather",
+        "description": "Look up the weather",
+        "input_schema": _WEATHER_PARAMETERS,
+    }
+    body: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": _WEATHER_QUESTION}],
+        **({"tools": [tool]} if with_tools else {}),
+        **fields,
+    }
+    counted: Final = await anthropic_count_tokens(_json_request(body, "python-httpx/0.28.1"), Response(), UserAPIKeyAuth())
+    assert isinstance(counted, dict) and isinstance(counted["input_tokens"], int)
+    return counted["input_tokens"]
+
+
+async def _responses_api_count(model: str, fields: Mapping[str, JsonValue], with_tools: bool) -> int:
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    tool: Final[dict[str, JsonValue]] = {
+        "type": "function",
+        "name": "get_weather",
+        "description": "Look up the weather",
+        "parameters": _WEATHER_PARAMETERS,
+    }
+    body: Final = {"model": model, "input": _WEATHER_QUESTION, **({"tools": [tool]} if with_tools else {}), **fields}
+    counted: Final = await responses_input_tokens(
+        request=_json_request(body, "python-httpx/0.28.1"),
+        fastapi_response=Response(),
+        general_settings=MappingProxyType({}),
+        token_counter=count_request_tokens,
+        llm_router=litellm.proxy.proxy_server.llm_router,
+        user_api_key_dict=UserAPIKeyAuth(),
+        response_id_security=None,
+        managed_files=None,
+    )
+    assert isinstance(counted, dict) and isinstance(counted["input_tokens"], int)
+    return counted["input_tokens"]
+
+
+_ROUTE_COUNTS: Final = MappingProxyType(
+    {"utils": _utils_count, "anthropic": _anthropic_count, "responses": _responses_api_count}
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "model", "fields", "tools_counted"),
+    (
+        pytest.param("utils", "r1-converse", {}, False, id="utils_converse_cannot_call_tools"),
+        *(
+            pytest.param(route, "r1-converse", {"allowed_openai_params": ["tools"]}, True, id=f"{route}_allowed_tools")
+            for route in ("utils", "anthropic", "responses")
+        ),
+        pytest.param("utils", "r1-chat-completions", {"reasoning_effort": "none"}, True, id="utils_reasoning_off"),
+        pytest.param("utils", "r1-chat-completions", {"reasoning_effort": "high"}, False, id="utils_reasoning_on"),
+        pytest.param(
+            "anthropic", "r1-chat-completions", {"thinking": {"type": "disabled"}}, True, id="anthropic_thinking_off"
+        ),
+        pytest.param(
+            "anthropic",
+            "r1-chat-completions",
+            {"thinking": {"type": "enabled", "budget_tokens": 2048}},
+            False,
+            id="anthropic_thinking_on",
+        ),
+        pytest.param(
+            "responses", "r1-chat-completions", {"reasoning": {"effort": "none"}}, True, id="responses_reasoning_off"
+        ),
+        pytest.param(
+            "responses", "r1-chat-completions", {"reasoning": {"effort": "high"}}, False, id="responses_reasoning_on"
+        ),
+        pytest.param("responses", "r1-chat-completions", {"reasoning": "none"}, True, id="responses_reasoning_str_off"),
+        *(
+            pytest.param(route, "ollama-llama", {}, True, id=f"{route}_ollama_puts_tools_in_the_prompt")
+            for route in ("utils", "anthropic", "responses")
+        ),
+        pytest.param("utils", "lemonade-model", {}, True, id="utils_provider_without_a_params_list_keeps_tools"),
+        *(
+            pytest.param(route, "r1-reasoning-off", {}, True, id=f"{route}_deployment_reasoning_off")
+            for route in ("utils", "anthropic", "responses")
+        ),
+        pytest.param(
+            "utils", "r1-reasoning-off", {"reasoning_effort": "high"}, False, id="utils_request_reasoning_overrides"
+        ),
+        pytest.param(
+            "utils", "r1-profile", {"reasoning_effort": "none"}, False, id="utils_deployment_model_id_needs_converse"
+        ),
+        pytest.param(
+            "utils", "r1-reasoning-off-dropped-top-k", {}, True, id="utils_deployment_drops_its_converse_only_param"
+        ),
+        pytest.param("utils", "r1-reasoning-off-top-k", {}, False, id="utils_converse_only_param_needs_converse"),
+        *(
+            pytest.param(
+                route,
+                "r1-reasoning-off-top-k",
+                {"additional_drop_params": ["top_k"]},
+                True,
+                id=f"{route}_request_drops_the_converse_only_param",
+            )
+            for route in ("utils", "anthropic", "responses")
+        ),
+        pytest.param(
+            "utils",
+            "r1-tools-with-reasoning",
+            {"reasoning_effort": "high"},
+            True,
+            id="utils_deployment_sends_tools_with_reasoning",
+        ),
+    ),
+)
+async def test_count_routes_keep_tools_exactly_when_inference_sends_them_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, route: str, model: str, fields: Mapping[str, JsonValue], tools_counted: bool
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _tool_drop_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "_get_provider_token_counter",
+        lambda deployment, model: (_CountsLocally(), model, "bedrock"),
+    )
+    count: Final = _ROUTE_COUNTS[route]
+
+    with_tools: Final = await count(model, fields, True)
+    question_alone: Final = await count(model, fields, False)
+
+    assert (with_tools > question_alone) is tools_counted
+    assert tools_counted or with_tools == question_alone
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("drop_params", "pdf_counted"), ((None, True), (True, False)))
+async def test_responses_input_tokens_drops_an_unreadable_pdf_when_the_request_sets_drop_params(
+    monkeypatch: pytest.MonkeyPatch, drop_params: bool | None, pdf_counted: bool
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "pdf-blind",
+                    "litellm_params": {
+                        "model": _PDF_BLIND_MODEL,
+                        "api_base": "https://pdf-blind.eastus2.models.ai.azure.com",
+                        "api_key": "test-key",
+                    },
+                }
+            ]
+        ),
+    )
+    fields: Final = {} if drop_params is None else {"drop_params": drop_params}
+
+    async def total_tokens(content: Sequence[Mapping[str, JsonValue]]) -> int:
+        return await _responses_api_count(
+            "pdf-blind", {"input": [{"role": "user", "content": list(content)}], **fields}, False
+        )
+
+    with_pdf: Final = await total_tokens((_RESPONSES_PDF, _RESPONSES_QUESTION))
+    question_alone: Final = await total_tokens((_RESPONSES_QUESTION,))
+
+    assert (with_pdf > question_alone) is pdf_counted
+
+
+async def _utils_pdf_count(user_agent: str, fields: Mapping[str, JsonValue], with_pdf: bool) -> int:
+    pdf_part: Final[dict[str, JsonValue]] = {
+        "type": "file",
+        "file": {"filename": "invoice.pdf", "file_data": f"data:application/pdf;base64,{_PDF_PAGE}"},
+    }
+    content: Final = [*((pdf_part,) if with_pdf else ()), _PDF_QUESTION]
+    counted: Final = await token_counter(
+        request=TokenCountRequest.model_validate(
+            {"model": "pdf-blind", "messages": [{"role": "user", "content": content}], **fields}
+        ),
+        http_request=_json_request({}, user_agent),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+    return counted.total_tokens
+
+
+async def _responses_pdf_count(user_agent: str, fields: Mapping[str, JsonValue], with_pdf: bool) -> int:
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    content: Final = [*((_RESPONSES_PDF,) if with_pdf else ()), _RESPONSES_QUESTION]
+    counted: Final = await responses_input_tokens(
+        request=_json_request(
+            {"model": "pdf-blind", "input": [{"role": "user", "content": content}], **fields}, user_agent
+        ),
+        fastapi_response=Response(),
+        general_settings=MappingProxyType({}),
+        token_counter=count_request_tokens,
+        llm_router=litellm.proxy.proxy_server.llm_router,
+        user_api_key_dict=UserAPIKeyAuth(),
+        response_id_security=None,
+        managed_files=None,
+    )
+    assert isinstance(counted, dict) and isinstance(counted["input_tokens"], int)
+    return counted["input_tokens"]
+
+
+async def _google_pdf_count(user_agent: str, fields: Mapping[str, JsonValue], with_pdf: bool) -> int:
+    from litellm.proxy.google_endpoints.endpoints import google_count_tokens
+
+    pdf_part: Final[dict[str, JsonValue]] = {"inlineData": {"mimeType": "application/pdf", "data": _PDF_PAGE}}
+    parts: Final = [*((pdf_part,) if with_pdf else ()), {"text": "What is the invoice total?"}]
+    counted: Final = await google_count_tokens(
+        _json_request({"contents": [{"role": "user", "parts": parts}], **fields}, user_agent),
+        "pdf-blind",
+        Response(),
+        UserAPIKeyAuth(),
+    )
+    assert isinstance(counted, dict)
+    return counted["totalTokens"]
+
+
+async def _anthropic_pdf_count(user_agent: str, fields: Mapping[str, JsonValue], with_pdf: bool) -> int:
+    document: Final[dict[str, JsonValue]] = {
+        "type": "document",
+        "source": {"type": "base64", "media_type": "application/pdf", "data": _PDF_PAGE},
+    }
+    content: Final = [*((document,) if with_pdf else ()), _PDF_QUESTION]
+    counted: Final = await anthropic_count_tokens(
+        _json_request({"model": "pdf-blind", "messages": [{"role": "user", "content": content}], **fields}, user_agent),
+        Response(),
+        UserAPIKeyAuth(),
+    )
+    assert isinstance(counted, dict) and isinstance(counted["input_tokens"], int)
+    return counted["input_tokens"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pdf_count",
+    (_utils_pdf_count, _responses_pdf_count, _google_pdf_count, _anthropic_pdf_count),
+    ids=("utils", "responses", "google", "anthropic"),
+)
+@pytest.mark.parametrize(
+    ("user_agent", "fields", "pdf_counted"),
+    (
+        pytest.param("codex_cli_rs/0.98.0", {}, False, id="agentic_cli_defaults_drop_params_on"),
+        pytest.param("codex_cli_rs/0.98.0", {"drop_params": False}, True, id="caller_drop_params_wins"),
+        pytest.param("python-httpx/0.28.1", {}, True, id="other_clients_keep_drop_params_off"),
+        pytest.param("python-httpx/0.28.1", {"drop_params": True}, False, id="caller_sets_drop_params"),
+        pytest.param("codex_cli_rs/0.98.0", {"best_effort": False}, True, id="caller_best_effort_wins"),
+        pytest.param("python-httpx/0.28.1", {"best_effort": True}, False, id="caller_sets_best_effort"),
+    ),
+)
+async def test_count_routes_drop_an_unreadable_pdf_when_inference_drops_it_for_the_caller(
+    monkeypatch: pytest.MonkeyPatch,
+    pdf_count: Callable[[str, Mapping[str, JsonValue], bool], Coroutine[None, None, int]],
+    user_agent: str,
+    fields: Mapping[str, JsonValue],
+    pdf_counted: bool,
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "pdf-blind",
+                    "litellm_params": {
+                        "model": _PDF_BLIND_MODEL,
+                        "api_base": "https://pdf-blind.eastus2.models.ai.azure.com",
+                        "api_key": "test-key",
+                    },
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    with_pdf: Final = await pdf_count(user_agent, fields, True)
+    question_alone: Final = await pdf_count(user_agent, fields, False)
+
+    assert (with_pdf > question_alone) is pdf_counted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pdf_count", "fields", "pdf_counted"),
+    (
+        pytest.param(_utils_pdf_count, {}, False, id="utils_deployment_drops"),
+        pytest.param(_utils_pdf_count, {"drop_params": None}, True, id="utils_null_overrides"),
+        pytest.param(_responses_pdf_count, {}, False, id="responses_deployment_drops"),
+        pytest.param(_responses_pdf_count, {"drop_params": None}, True, id="responses_null_overrides"),
+        pytest.param(_google_pdf_count, {}, False, id="google_deployment_drops"),
+        pytest.param(_google_pdf_count, {"drop_params": None}, True, id="google_null_overrides"),
+        pytest.param(_google_pdf_count, {"drop_params": "maybe"}, True, id="google_non_flag_overrides"),
+        pytest.param(_anthropic_pdf_count, {}, False, id="anthropic_deployment_drops"),
+        pytest.param(_anthropic_pdf_count, {"drop_params": None}, True, id="anthropic_null_overrides"),
+    ),
+)
+async def test_count_routes_let_a_body_drop_params_override_the_deployments_like_inference(
+    monkeypatch: pytest.MonkeyPatch,
+    pdf_count: Callable[[str, Mapping[str, JsonValue], bool], Coroutine[None, None, int]],
+    fields: Mapping[str, JsonValue],
+    pdf_counted: bool,
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "pdf-blind",
+                    "litellm_params": {
+                        "model": _PDF_BLIND_MODEL,
+                        "api_base": "https://pdf-blind.eastus2.models.ai.azure.com",
+                        "api_key": "test-key",
+                        "drop_params": True,
+                    },
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    with_pdf: Final = await pdf_count("python-httpx/0.28.1", fields, True)
+    question_alone: Final = await pdf_count("python-httpx/0.28.1", fields, False)
+
+    assert (with_pdf > question_alone) is pdf_counted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("last_turn", "rejected"),
+    (
+        pytest.param([], True, id="only_a_tool_result"),
+        pytest.param([{"type": "text", "text": "Now summarize it."}], False, id="tool_result_and_text"),
+    ),
+)
+async def test_anthropic_count_tokens_rejects_a_pdf_only_first_turn_followed_by_a_tool_result_like_inference(
+    monkeypatch: pytest.MonkeyPatch, last_turn: list[dict[str, JsonValue]], rejected: bool
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _pdf_blind_router({}))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    attachment: Final[dict[str, JsonValue]] = {
+        "type": "document",
+        "source": {"type": "base64", "media_type": "application/pdf", "data": _PDF_PAGE},
+    }
+    body: Final = {
+        "model": "pdf-blind",
+        "messages": [
+            {"role": "user", "content": [attachment]},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_total", "input": {}}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "42 dollars"}, *last_turn],
+            },
+        ],
+    }
+
+    counted: Final = await anthropic_count_tokens(_json_request(body, "python-httpx/0.28.1"), Response(), UserAPIKeyAuth())
+
+    assert isinstance(counted, JSONResponse) is rejected
+    assert not isinstance(counted, JSONResponse) or "no user message is left" in bytes(counted.body).decode()
+
+
+@pytest.mark.asyncio
+async def test_pdf_check_keeps_the_event_loop_serving_while_a_hugging_face_lookup_is_slow() -> None:
+    loop_served: Final = threading.Event()
+    hub_saw_the_loop_serve: Final = threading.Event()
+
+    async def serve() -> None:
+        loop_served.set()
+
+    def slow_hub(request: httpx.Request) -> httpx.Response:
+        if loop_served.wait(timeout=5):
+            hub_saw_the_loop_serve.set()
+        return httpx.Response(404)
+
+    pdf_turn: Final = {
+        "role": "user",
+        "content": [
+            {"type": "file", "file": {"filename": "invoice.pdf", "file_data": f"data:application/pdf;base64,{_PDF_PAGE}"}},
+            _PDF_QUESTION,
+        ],
+    }
+    with respx.mock(assert_all_called=True) as hub:
+        hub.get(url__regex=r"^https://huggingface\.co/.+/raw/main/config\.json$").mock(side_effect=slow_hub)
+        server: Final = asyncio.create_task(serve())
+        kept: Final = await pdf_free_messages(
+            (pdf_turn,),
+            "openai",
+            DroppingCompletionTarget("pdf-org/pdf-reader-7b", "huggingface", None, None, {}),
+            continues_conversation=False,
+        )
+        await server
+
+    assert kept is None
+    assert hub_saw_the_loop_serve.is_set()
+
+
+_AZURE_BASE: Final = "https://unused.openai.azure.com"
+_AZURE_RULES: Final = "\n".join(f"Rule {line}: answer the question in plain words." for line in range(40))
+_AZURE_GENERATED: Final = {
+    "id": "resp_azure_rules",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-5.1-codex",
+    "output": [
+        {
+            "id": "msg_azure_rules",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "QA_OK", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
+}
+
+
+def _azure_deployment(
+    model: str, model_info: Mapping[str, object], configured: Mapping[str, object] = MappingProxyType({})
+) -> dict[str, object]:
+    return {
+        "model_name": "azure-rules",
+        "litellm_params": {
+            "model": model,
+            "api_key": "<API_KEY>",
+            "api_base": _AZURE_BASE,
+            "api_version": "2025-04-01-preview",
+            **configured,
+        },
+        "model_info": dict(model_info),
+    }
+
+
+async def _azure_generated_instructions(
+    monkeypatch: pytest.MonkeyPatch, deployment: dict[str, object], requested: Mapping[str, JsonValue]
+) -> str | None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(model_list=[deployment], num_retries=0)
+    with respx.mock:
+        generation: Final = respx.post(url__startswith=f"{_AZURE_BASE}/openai/responses").mock(
+            return_value=httpx.Response(200, json=_AZURE_GENERATED)
+        )
+        await router.aanthropic_messages(
+            model="azure-rules",
+            max_tokens=64,
+            system="Be brief.",
+            messages=[{"role": "user", "content": "hi"}],
+            **requested,
+        )
+    body: Final = json.loads(generation.calls.last.request.content)
+    instructions: Final = body.get("instructions") if isinstance(body, dict) else None
+    assert instructions is None or isinstance(instructions, str)
+    return instructions
+
+
+async def _azure_counted_tokens(
+    monkeypatch: pytest.MonkeyPatch, deployment: dict[str, object], requested: Mapping[str, JsonValue]
+) -> object:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=[deployment]))
+    response: Final = await anthropic_count_tokens(
+        _json_request(
+            {
+                "model": "azure-rules",
+                "system": "Be brief.",
+                "messages": [{"role": "user", "content": "hi"}],
+                **requested,
+            },
+            "python-httpx/0.28.1",
+        ),
+        Response(),
+        UserAPIKeyAuth(),
+    )
+    assert isinstance(response, dict) and response["litellm_count_source"] == "local_estimate"
+    return response["input_tokens"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "model_info"),
+    [
+        ("azure/gpt-5.1-codex-2025-11-13", {}),
+        ("azure/gpt-4o", {"mode": "responses"}),
+        ("azure/gpt-5.1-codex-2025-11-13", {"deferred_tools": "native"}),
+    ],
+    ids=["responses_only_model", "pinned_to_responses", "messages_to_responses_bridge"],
+)
+@pytest.mark.parametrize(
+    ("configured", "requested"),
+    [
+        ({}, {"instructions": _AZURE_RULES}),
+        ({}, {"extra_body": {"instructions": _AZURE_RULES}}),
+        ({"instructions": _AZURE_RULES}, {}),
+        ({}, {"instructions": _AZURE_RULES, "additional_drop_params": ["instructions"]}),
+        ({"additional_drop_params": ["instructions"]}, {"instructions": _AZURE_RULES}),
+        ({}, {"extra_body": {"instructions": _AZURE_RULES}, "additional_drop_params": ["instructions"]}),
+        ({}, {"extra_body": {"instructions": _AZURE_RULES}, "additional_drop_params": ["extra_body.instructions"]}),
+        ({}, {"instructions": "Be kind.", "extra_body": {"instructions": _AZURE_RULES}}),
+        ({"instructions": "Be kind."}, {"extra_body": {"instructions": _AZURE_RULES}}),
+    ],
+)
+async def test_azure_responses_count_estimates_the_instructions_generation_sends(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    model_info: Mapping[str, object],
+    configured: Mapping[str, object],
+    requested: Mapping[str, JsonValue],
+) -> None:
+    sent: Final = await _azure_generated_instructions(
+        monkeypatch, _azure_deployment(model, model_info, configured), requested
+    )
+    bare: Final = _azure_deployment(model, model_info)
+
+    counted: Final = await _azure_counted_tokens(
+        monkeypatch, _azure_deployment(model, model_info, configured), requested
+    )
+    plain: Final = await _azure_counted_tokens(monkeypatch, bare, {})
+    expected: Final = (
+        plain
+        if sent is None
+        else await _azure_counted_tokens(monkeypatch, bare, {"instructions": sent})
+    )
+
+    assert isinstance(counted, int) and isinstance(plain, int)
+    assert (counted, counted > plain) == (expected, sent is not None)
+
+
+@pytest.mark.asyncio
+async def test_azure_chat_count_leaves_out_the_instructions_chat_completions_does_not_take(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deployment: Final = _azure_deployment("azure/gpt-4o", {})
+
+    assert await _azure_counted_tokens(
+        monkeypatch, deployment, {"instructions": _AZURE_RULES}
+    ) == await _azure_counted_tokens(monkeypatch, deployment, {})
+
+
+_AZURE_OVER_CAP_RULES: Final = "\n".join((_AZURE_RULES,) * (RESPONSES_INSTRUCTIONS_MAX_LENGTH // len(_AZURE_RULES) + 1))
+
+
+@pytest.mark.asyncio
+async def test_azure_responses_count_keeps_instructions_the_length_cap_moves_into_input_past_the_drop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = "azure/gpt-5.1-codex-2025-11-13"
+    model_info: Final = {"deferred_tools": "native"}
+    requested: Final[Mapping[str, JsonValue]] = {"instructions": _AZURE_OVER_CAP_RULES}
+    kept: Final = _azure_deployment(model, model_info, {"truncation": "auto"})
+    dropped: Final = _azure_deployment(
+        model, model_info, {"truncation": "auto", "additional_drop_params": ["instructions"]}
+    )
+
+    counted_with_drop: Final = await _azure_counted_tokens(monkeypatch, dropped, requested)
+    counted_without_drop: Final = await _azure_counted_tokens(monkeypatch, kept, requested)
+    plain: Final = await _azure_counted_tokens(monkeypatch, kept, {})
+
+    assert isinstance(counted_with_drop, int) and isinstance(plain, int)
+    assert counted_with_drop == counted_without_drop
+    assert counted_with_drop > plain + len(_AZURE_OVER_CAP_RULES) // 8
+
+
+async def _azure_utils_counted_tokens(
+    monkeypatch: pytest.MonkeyPatch, deployment: dict[str, object], messages: Sequence[Mapping[str, str]]
+) -> int:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=[deployment]))
+    response: Final = await count_request_tokens(
+        request=TokenCountRequest(model="azure-rules", messages=[dict(message) for message in messages]),
+        call_endpoint=True,
+    )
+    assert response.count_source == "local_estimate"
+    return response.total_tokens
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "configured", "counts_rules"),
+    [
+        ({"mode": "responses"}, {"instructions": _AZURE_RULES}, True),
+        ({"mode": "responses"}, {"extra_body": {"instructions": _AZURE_RULES}}, True),
+        ({"mode": "responses"}, {"instructions": _AZURE_RULES, "additional_drop_params": ["instructions"]}, False),
+        ({}, {"instructions": _AZURE_RULES}, False),
+    ],
+    ids=["responses_top_level", "responses_nested", "responses_dropped", "chat_completions"],
+)
+async def test_utils_count_estimates_the_deployment_instructions_the_chat_to_responses_bridge_sends(
+    monkeypatch: pytest.MonkeyPatch,
+    model_info: Mapping[str, object],
+    configured: Mapping[str, object],
+    counts_rules: bool,
+) -> None:
+    messages: Final = ({"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"})
+    bare: Final = _azure_deployment("azure/gpt-4o", model_info)
+
+    counted: Final = await _azure_utils_counted_tokens(
+        monkeypatch, _azure_deployment("azure/gpt-4o", model_info, configured), messages
+    )
+    expected: Final = await _azure_utils_counted_tokens(
+        monkeypatch, bare, ({"role": "system", "content": _AZURE_RULES}, *messages) if counts_rules else messages
+    )
+
+    assert counted == expected
+
+
+@pytest.mark.asyncio
+async def test_utils_count_estimates_a_deployment_with_instructions_and_a_malformed_api_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deployment: Final = {
+        "model_name": "malformed-base",
+        "litellm_params": {
+            "model": "openai/gpt-6.2-sol",
+            "api_key": "<API_KEY>",
+            "api_base": "http://[bad",
+            "instructions": _AZURE_RULES,
+        },
+        "model_info": {"mode": "responses"},
+    }
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=[deployment]))
+
+    response: Final = await count_request_tokens(
+        request=TokenCountRequest(model="malformed-base", messages=[{"role": "user", "content": "hi"}]),
+        call_endpoint=False,
+    )
+
+    assert response.total_tokens > 0
+
+
+_AZURE_WEATHER_TOOL: Final = {
+    "name": "get_weather",
+    "description": "Look up the weather in a city.",
+    "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+_AZURE_CHAT_GENERATED: Final = {
+    "id": "chatcmpl_azure_rules",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-6.1-sol",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "QA_OK"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
+}
+_STOPS_AT_END: Final[Mapping[str, JsonValue]] = {"stop_sequences": ["END"]}
+
+
+async def _azure_generation(
+    monkeypatch: pytest.MonkeyPatch, deployment: dict[str, object], requested: Mapping[str, JsonValue]
+) -> tuple[bool, str | None]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(model_list=[deployment], num_retries=0)
+    with respx.mock:
+        responses: Final = respx.post(url__regex=rf"^{_AZURE_BASE}/openai/(v1/)?responses").mock(
+            return_value=httpx.Response(200, json=_AZURE_GENERATED)
+        )
+        respx.post(url__regex=rf"^{_AZURE_BASE}/openai/.*chat/completions").mock(
+            return_value=httpx.Response(200, json=_AZURE_CHAT_GENERATED)
+        )
+        await router.aanthropic_messages(
+            model="azure-rules",
+            max_tokens=64,
+            system="Be brief.",
+            messages=[{"role": "user", "content": "hi"}],
+            **requested,
+        )
+    if not responses.called:
+        return False, None
+    body: Final = json.loads(responses.calls.last.request.content)
+    instructions: Final = body.get("instructions") if isinstance(body, dict) else None
+    assert instructions is None or isinstance(instructions, str)
+    return True, instructions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "requested", "reaches_responses"),
+    [
+        ("azure/gpt-6.1-sol", {"tools": [_AZURE_WEATHER_TOOL]}, True),
+        ("azure/gpt-5.5", {"tools": [_AZURE_WEATHER_TOOL], "thinking": {"type": "enabled", "budget_tokens": 2048}}, True),
+        ("azure/gpt-5.5", {"tools": [_AZURE_WEATHER_TOOL]}, False),
+        ("azure/gpt-5.5", {"tools": [_AZURE_WEATHER_TOOL], "reasoning_effort": "low"}, True),
+        ("azure/gpt-5.5", {"reasoning_effort": "low", "reasoning_summary": "auto"}, True),
+        ("azure/gpt-6.1-sol", {}, False),
+    ],
+    ids=[
+        "function_tool",
+        "function_tool_while_thinking",
+        "function_tool_without_effort",
+        "function_tool_with_top_level_effort",
+        "top_level_reasoning_summary",
+        "no_tool",
+    ],
+)
+async def test_azure_chat_count_estimates_the_deployment_instructions_a_tool_request_takes_to_responses(
+    monkeypatch: pytest.MonkeyPatch, model: str, requested: Mapping[str, JsonValue], reaches_responses: bool
+) -> None:
+    deployment: Final = _azure_deployment(model, {}, {"instructions": _AZURE_RULES})
+    bare: Final = _azure_deployment(model, {})
+
+    generated: Final = await _azure_generation(monkeypatch, deployment, requested)
+    counted: Final = await _azure_counted_tokens(monkeypatch, deployment, requested)
+    plain: Final = await _azure_counted_tokens(monkeypatch, bare, requested)
+    expected: Final = (
+        await _azure_counted_tokens(monkeypatch, bare, {**requested, "instructions": _AZURE_RULES})
+        if reaches_responses
+        else plain
+    )
+
+    assert generated == ((True, _AZURE_RULES) if reaches_responses else (False, None))
+    assert isinstance(counted, int) and isinstance(plain, int)
+    assert (counted, counted > plain) == (expected, reaches_responses)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "requested",
+    [
+        {**_STOPS_AT_END, "instructions": "Be kind.", "extra_body": {"instructions": _AZURE_RULES}},
+        {
+            **_STOPS_AT_END,
+            "extra_body": {"instructions": _AZURE_RULES},
+            "additional_drop_params": ["extra_body.instructions"],
+        },
+    ],
+    ids=["top_level_wins", "nested_dropped"],
+)
+async def test_azure_count_estimates_the_instructions_the_chat_route_stop_sequences_take_sends(
+    monkeypatch: pytest.MonkeyPatch, requested: Mapping[str, JsonValue]
+) -> None:
+    deployment: Final = _azure_deployment(
+        "azure/gpt-5.1-codex-2025-11-13", {"deferred_tools": "native"}, {"drop_params": True}
+    )
+
+    reached, sent = await _azure_generation(monkeypatch, deployment, requested)
+    counted: Final = await _azure_counted_tokens(monkeypatch, deployment, requested)
+    expected: Final = await _azure_counted_tokens(
+        monkeypatch, deployment, {**_STOPS_AT_END, **({} if sent is None else {"instructions": sent})}
+    )
+
+    assert reached
+    assert counted == expected
+
+
+@pytest.mark.asyncio
+async def test_azure_count_leaves_out_caller_instructions_when_stop_sequences_send_generation_to_chat_completions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deployment: Final = _azure_deployment("azure/gpt-6.1-sol", {"deferred_tools": "native"}, {"drop_params": True})
+    requested: Final = {**_STOPS_AT_END, "instructions": _AZURE_RULES}
+
+    generated: Final = await _azure_generation(monkeypatch, deployment, requested)
+
+    assert generated == (False, None)
+    assert await _azure_counted_tokens(monkeypatch, deployment, requested) == await _azure_counted_tokens(
+        monkeypatch, deployment, _STOPS_AT_END
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "counts_rules"),
+    [({"mode": "responses"}, True), ({}, False)],
+    ids=["responses", "chat_completions"],
+)
+async def test_utils_count_estimates_the_callers_instructions_the_chat_to_responses_bridge_sends(
+    monkeypatch: pytest.MonkeyPatch, model_info: Mapping[str, object], counts_rules: bool
+) -> None:
+    messages: Final = ({"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"})
+    deployment: Final = _azure_deployment("azure/gpt-4o", model_info)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=[deployment]))
+
+    counted: Final = await token_counter(
+        request=TokenCountRequest(
+            model="azure-rules", messages=[dict(message) for message in messages], instructions=_AZURE_RULES
+        ),
+        http_request=_json_request({}, "python-httpx/0.28.1"),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_endpoint=True,
+    )
+    expected: Final = await _azure_utils_counted_tokens(
+        monkeypatch, deployment, ({"role": "system", "content": _AZURE_RULES}, *messages) if counts_rules else messages
+    )
+
+    assert counted.total_tokens == expected
+
+
+_OPENAI_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Look up the weather in a city.",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+    },
+}
+_OPENAI_RULES_MESSAGES: Final = ({"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"})
+
+
+def _system_items(body: Mapping[str, object]) -> list[object]:
+    sent_input: Final = body["input"]
+    assert isinstance(sent_input, list)
+    return [item for item in sent_input if isinstance(item, dict) and item.get("role") == "system"]
+
+
+def _openai_rules_deployment(configured: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "model_name": "openai-rules",
+        "litellm_params": {"model": "openai/gpt-6.2-sol", "api_key": "<API_KEY>", **configured},
+    }
+
+
+async def _utils_openai_count_body(
+    monkeypatch: pytest.MonkeyPatch, deployment: dict[str, object], request: TokenCountRequest
+) -> object:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=[deployment]))
+    with respx.mock:
+        route: Final = respx.post("https://api.openai.com/v1/responses/input_tokens").mock(
+            return_value=httpx.Response(200, json={"input_tokens": 9})
+        )
+        await token_counter(
+            request=request,
+            http_request=_json_request({}, "python-httpx/0.28.1"),
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(),
+            call_endpoint=True,
+        )
+    return json.loads(route.calls.last.request.content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "requested"),
+    [
+        ({"instructions": _AZURE_RULES}, {}),
+        ({}, {"instructions": _AZURE_RULES}),
+        ({"instructions": "Be kind."}, {"instructions": _AZURE_RULES}),
+        ({}, {"instructions": _AZURE_RULES, "additional_drop_params": ["instructions"]}),
+    ],
+    ids=["deployment", "caller", "caller_over_deployment", "caller_dropped"],
+)
+async def test_utils_count_sends_the_instructions_a_tool_request_takes_through_the_chat_bridge(
+    monkeypatch: pytest.MonkeyPatch, configured: Mapping[str, object], requested: Mapping[str, JsonValue]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    deployment: Final = _openai_rules_deployment(configured)
+    with respx.mock:
+        generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=_AZURE_GENERATED)
+        )
+        await Router(model_list=[deployment], num_retries=0).acompletion(
+            model="openai-rules",
+            messages=[dict(message) for message in _OPENAI_RULES_MESSAGES],
+            tools=[_OPENAI_WEATHER_TOOL],
+            **requested,
+        )
+    generated: Final = json.loads(generation.calls.last.request.content)
+
+    counted: Final = await _utils_openai_count_body(
+        monkeypatch,
+        deployment,
+        TokenCountRequest.model_validate(
+            {
+                "model": "openai-rules",
+                "messages": [dict(message) for message in _OPENAI_RULES_MESSAGES],
+                "tools": [_OPENAI_WEATHER_TOOL],
+                **requested,
+            }
+        ),
+    )
+
+    assert isinstance(counted, dict)
+    assert (counted.get("instructions"), _system_items(counted)) == (
+        generated.get("instructions"),
+        _system_items(generated),
+    )
+
+
+@pytest.mark.asyncio
+async def test_utils_count_leaves_out_caller_instructions_when_the_chat_goes_to_chat_completions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deployment: Final = _openai_rules_deployment({})
+    messages: Final = [dict(message) for message in _OPENAI_RULES_MESSAGES]
+
+    with_rules: Final = await _utils_openai_count_body(
+        monkeypatch,
+        deployment,
+        TokenCountRequest(model="openai-rules", messages=messages, instructions=_AZURE_RULES),
+    )
+
+    assert with_rules == await _utils_openai_count_body(
+        monkeypatch, deployment, TokenCountRequest(model="openai-rules", messages=messages)
+    )
+
+
+async def _responses_count(
+    monkeypatch: pytest.MonkeyPatch, deployment: dict[str, object], body: Mapping[str, JsonValue]
+) -> tuple[object, object]:
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=[deployment]))
+    with respx.mock:
+        route: Final = respx.post("https://api.openai.com/v1/responses/input_tokens").mock(
+            return_value=httpx.Response(200, json={"input_tokens": 9})
+        )
+        result: Final = await responses_input_tokens(
+            request=_json_request(dict(body), "python-httpx/0.28.1"),
+            fastapi_response=Response(),
+            general_settings=MappingProxyType({}),
+            token_counter=count_request_tokens,
+            llm_router=litellm.proxy.proxy_server.llm_router,
+            user_api_key_dict=UserAPIKeyAuth(),
+            response_id_security=None,
+            managed_files=None,
+        )
+    return result, json.loads(route.calls.last.request.content) if route.called else None
+
+
+async def _responses_generated_instructions(
+    monkeypatch: pytest.MonkeyPatch, deployment: dict[str, object], url: str, requested: Mapping[str, JsonValue]
+) -> object:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock:
+        generation: Final = respx.post(url__regex=url).mock(return_value=httpx.Response(200, json=_AZURE_GENERATED))
+        await Router(model_list=[deployment], num_retries=0).aresponses(
+            model=str(deployment["model_name"]), input="hi", **requested
+        )
+    body: Final = json.loads(generation.calls.last.request.content)
+    return body.get("instructions") if isinstance(body, dict) else None
+
+
+_DEPLOYMENT_RESPONSES_INSTRUCTIONS: Final = [
+    ({"instructions": _AZURE_RULES}, {}),
+    ({"extra_body": {"instructions": _AZURE_RULES}}, {}),
+    ({"instructions": _AZURE_RULES}, {"extra_body": {"instructions": "Be kind."}}),
+    ({"instructions": "Be kind."}, {"instructions": _AZURE_RULES}),
+    ({"instructions": _AZURE_RULES, "additional_drop_params": ["instructions"]}, {}),
+    ({"extra_body": {"instructions": _AZURE_RULES}, "additional_drop_params": ["instructions"]}, {}),
+    ({}, {"instructions": "Be kind.", "extra_body": {"instructions": _AZURE_RULES}}),
+    ({"additional_drop_params": ["instructions"]}, {"instructions": _AZURE_RULES}),
+]
+_DEPLOYMENT_RESPONSES_INSTRUCTIONS_IDS: Final = [
+    "deployment",
+    "deployment_nested",
+    "caller_nested_over_deployment",
+    "caller_over_deployment",
+    "deployment_dropped",
+    "deployment_nested_survives_drop",
+    "caller_nested_over_caller",
+    "caller_dropped",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "requested"), _DEPLOYMENT_RESPONSES_INSTRUCTIONS, ids=_DEPLOYMENT_RESPONSES_INSTRUCTIONS_IDS
+)
+async def test_responses_input_tokens_sends_the_deployment_instructions_responses_generation_sends(
+    monkeypatch: pytest.MonkeyPatch, configured: Mapping[str, object], requested: Mapping[str, JsonValue]
+) -> None:
+    deployment: Final = _openai_rules_deployment(configured)
+
+    generated: Final = await _responses_generated_instructions(
+        monkeypatch, deployment, r"^https://api\.openai\.com/v1/responses$", requested
+    )
+    _, counted = await _responses_count(monkeypatch, deployment, {"model": "openai-rules", "input": "hi", **requested})
+
+    assert isinstance(counted, dict)
+    assert counted.get("instructions") == generated
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "requested"), _DEPLOYMENT_RESPONSES_INSTRUCTIONS, ids=_DEPLOYMENT_RESPONSES_INSTRUCTIONS_IDS
+)
+async def test_responses_input_tokens_estimates_the_deployment_instructions_responses_generation_sends(
+    monkeypatch: pytest.MonkeyPatch, configured: Mapping[str, object], requested: Mapping[str, JsonValue]
+) -> None:
+    deployment: Final = _azure_deployment("azure/gpt-6.1-sol", {}, configured)
+    bare: Final = _azure_deployment("azure/gpt-6.1-sol", {})
+
+    generated: Final = await _responses_generated_instructions(
+        monkeypatch, deployment, rf"^{_AZURE_BASE}/openai/(v1/)?responses", requested
+    )
+    counted, _ = await _responses_count(monkeypatch, deployment, {"model": "azure-rules", "input": "hi", **requested})
+    plain, _ = await _responses_count(monkeypatch, bare, {"model": "azure-rules", "input": "hi"})
+    expected, _ = await _responses_count(
+        monkeypatch,
+        bare,
+        {"model": "azure-rules", "input": "hi", **({} if generated is None else {"instructions": generated})},
+    )
+
+    assert isinstance(counted, dict) and isinstance(plain, dict) and isinstance(expected, dict)
+    assert counted["litellm_count_source"] == "local_estimate"
+    assert (counted["input_tokens"], counted["input_tokens"] > plain["input_tokens"]) == (
+        expected["input_tokens"],
+        generated is not None,
+    )
+
+
+async def _chat_bridge_generated_instructions(
+    monkeypatch: pytest.MonkeyPatch, deployment: dict[str, object], requested: Mapping[str, JsonValue]
+) -> object:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock:
+        generation: Final = respx.post(url__regex=rf"^{_AZURE_BASE}/openai/.*chat/completions").mock(
+            return_value=httpx.Response(200, json=_AZURE_CHAT_GENERATED)
+        )
+        await Router(model_list=[deployment], num_retries=0).aresponses(
+            model=str(deployment["model_name"]), input="hi", **requested
+        )
+    first: Final = json.loads(generation.calls.last.request.content)["messages"][0]
+    return first["content"] if first["role"] == "system" else None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "requested"),
+    [
+        ({"instructions": _AZURE_RULES}, {}),
+        ({"instructions": _AZURE_RULES, "additional_drop_params": ["instructions"]}, {}),
+        ({}, {"instructions": _AZURE_RULES}),
+        ({"additional_drop_params": ["instructions"]}, {"instructions": _AZURE_RULES}),
+        ({}, {"extra_body": {"instructions": _AZURE_RULES}}),
+    ],
+    ids=["deployment", "deployment_dropped", "caller", "caller_dropped", "caller_nested"],
+)
+async def test_responses_input_tokens_estimates_the_instructions_the_chat_bridge_sends(
+    monkeypatch: pytest.MonkeyPatch, configured: Mapping[str, object], requested: Mapping[str, JsonValue]
+) -> None:
+    bridged: Final = {"use_chat_completions_api": True}
+    deployment: Final = _azure_deployment("azure/gpt-6.1-sol", {}, {**bridged, **configured})
+    bare: Final = _azure_deployment("azure/gpt-6.1-sol", {}, bridged)
+
+    generated: Final = await _chat_bridge_generated_instructions(monkeypatch, deployment, requested)
+    counted, _ = await _responses_count(monkeypatch, deployment, {"model": "azure-rules", "input": "hi", **requested})
+    plain, _ = await _responses_count(monkeypatch, bare, {"model": "azure-rules", "input": "hi"})
+    expected, _ = await _responses_count(
+        monkeypatch,
+        bare,
+        {"model": "azure-rules", "input": "hi", **({} if generated is None else {"instructions": generated})},
+    )
+
+    assert isinstance(counted, dict) and isinstance(plain, dict) and isinstance(expected, dict)
+    assert counted["litellm_count_source"] == "local_estimate"
+    assert (counted["input_tokens"], counted["input_tokens"] > plain["input_tokens"]) == (
+        expected["input_tokens"],
+        generated is not None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "pdf_counted"),
+    (
+        pytest.param(_STOPS_AT_END, False, id="stop_sequences_take_chat_completions"),
+        pytest.param({}, True, id="native_deferred_tools_take_responses"),
+    ),
+)
+async def test_messages_count_drops_an_unreadable_pdf_only_on_the_route_stop_sequences_send_generation_to(
+    monkeypatch: pytest.MonkeyPatch, requested: Mapping[str, JsonValue], pdf_counted: bool
+) -> None:
+    deployment: Final = _azure_deployment(
+        "azure/gpt-6.1-sol", {"deferred_tools": "native", "supports_pdf_input": False}, {"drop_params": True}
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=[deployment]))
+    pdf: Final[dict[str, JsonValue]] = {
+        "type": "document",
+        "source": {"type": "base64", "media_type": "application/pdf", "data": _PDF_PAGE},
+    }
+
+    async def input_tokens(content: Sequence[Mapping[str, JsonValue]]) -> object:
+        body: Final = {"model": "azure-rules", "messages": [{"role": "user", "content": list(content)}], **requested}
+        counted: Final = await anthropic_count_tokens(
+            _json_request(body, "python-httpx/0.28.1"), Response(), UserAPIKeyAuth()
+        )
+        assert isinstance(counted, dict)
+        return counted["input_tokens"]
+
+    with_pdf: Final = await input_tokens((pdf, _PDF_QUESTION))
+    question_alone: Final = await input_tokens((_PDF_QUESTION,))
+
+    assert isinstance(with_pdf, int) and isinstance(question_alone, int)
+    assert (with_pdf > question_alone) is pdf_counted
+
+
+_MANTLE_US_EAST_1_COUNT_URL: Final = "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens"
+_AWS_TEST_CREDENTIALS: Final[Mapping[str, JsonValue]] = MappingProxyType(
+    {"aws_access_key_id": "<AWS_ACCESS_KEY_ID>", "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>"}
+)
+_PARIS_WEATHER_TURN: Final[dict[str, JsonValue]] = {"role": "user", "content": "What is the weather in Paris?"}
+
+
+@pytest.fixture
+def no_ambient_aws_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "BEDROCK_MANTLE_API_KEY",
+        "BEDROCK_MANTLE_API_BASE",
+        "BEDROCK_MANTLE_REGION",
+        "AWS_REGION_NAME",
+        "AWS_REGION",
+        "AWS_PROFILE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+async def _count_through_route(route: str, request_body: Mapping[str, JsonValue]) -> object:
+    from litellm.proxy.google_endpoints.endpoints import google_count_tokens
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    request: Final = _json_request({**request_body, "model": "counted"}, "python-httpx/0.28.1")
+    if route == "responses":
+        return await responses_input_tokens(
+            request=request,
+            fastapi_response=Response(),
+            general_settings=MappingProxyType({}),
+            token_counter=count_request_tokens,
+            llm_router=litellm.proxy.proxy_server.llm_router,
+            user_api_key_dict=UserAPIKeyAuth(),
+            response_id_security=None,
+            managed_files=None,
+        )
+    if route == "google":
+        return await google_count_tokens(request, "counted", Response(), UserAPIKeyAuth())
+    return await anthropic_count_tokens(request, Response(), UserAPIKeyAuth())
+
+
+async def _count_on_one_bedrock_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_params: Mapping[str, JsonValue],
+    request_body: Mapping[str, JsonValue],
+    peer_reply: Mapping[str, JsonValue],
+    route: str = "messages",
+    model_info: Mapping[str, JsonValue] | None = None,
+    peer_status: int = 200,
+) -> tuple[object, tuple[httpx.Request, ...]]:
+    peer: Final = _CountTokensPeer(peer_reply, peer_status)
+    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(peer))
+    deployment: Final = {
+        "model_name": "counted",
+        "litellm_params": dict(litellm_params),
+        **({} if model_info is None else {"model_info": dict(model_info)}),
+    }
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=[deployment]))
+    with (
+        patch.object(bedrock_count_tokens_http, "get_async_httpx_client", return_value=client),
+        patch.object(bedrock_mantle_count_tokens_http, "get_async_httpx_client", return_value=client),
+    ):
+        response: Final = await _count_through_route(route, request_body)
+    return response, peer.requests
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("litellm_params", "mantle_api_key", "expected_url", "expected_authorization", "count_model"),
+    [
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+                "aws_region_name": "us-east-1",
+            },
+            None,
+            _MANTLE_US_EAST_1_COUNT_URL,
+            "/us-east-1/bedrock/aws4_request",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/us.anthropic.claude-opus-5-5",
+                "aws_region_name": "us-east-1",
+            },
+            None,
+            _MANTLE_US_EAST_1_COUNT_URL,
+            "/us-east-1/bedrock/aws4_request",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+                "aws_region_name": "us-west-2",
+            },
+            None,
+            "https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages/count_tokens",
+            "/us-west-2/bedrock/aws4_request",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-haiku-4-5",
+                "aws_region_name": "us-west-2",
+            },
+            None,
+            "https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages/count_tokens",
+            "/us-west-2/bedrock/aws4_request",
+            "anthropic.claude-haiku-4-5",
+        ),
+        (
+            {**_AWS_TEST_CREDENTIALS, "model": "bedrock_mantle/us-gov-west-1/anthropic.claude-opus-5-5"},
+            None,
+            "https://bedrock-mantle.us-gov-west-1.api.aws/anthropic/v1/messages/count_tokens",
+            "/us-gov-west-1/bedrock/aws4_request",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/us-gov-west-1/anthropic.claude-opus-5-5",
+                "aws_region_name": "us-gov-west-1",
+            },
+            None,
+            "https://bedrock-mantle.us-gov-west-1.api.aws/anthropic/v1/messages/count_tokens",
+            "/us-gov-west-1/bedrock/aws4_request",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-unlisted-test-model",
+                "api_base": "https://bedrock-mantle.us-west-2.api.aws/openai/v1",
+            },
+            None,
+            "https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages/count_tokens",
+            "/us-west-2/bedrock/aws4_request",
+            None,
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-unlisted-test-model",
+                "api_base": "https://bedrock-mantle.eu-west-1.api.aws/v1",
+            },
+            None,
+            "https://bedrock-mantle.eu-west-1.api.aws/anthropic/v1/messages/count_tokens",
+            "/eu-west-1/bedrock/aws4_request",
+            None,
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+                "api_base": "https://mantle.internal.example.com/v1",
+                "aws_region_name": "us-east-1",
+            },
+            None,
+            "https://mantle.internal.example.com/anthropic/v1/messages/count_tokens",
+            "/us-east-1/bedrock/aws4_request",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+                "api_base": "https://mantle.internal.example.com/v1",
+                "aws_region_name": "us-west-2",
+            },
+            None,
+            "https://mantle.internal.example.com/anthropic/v1/messages/count_tokens",
+            "/us-west-2/bedrock/aws4_request",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
+                "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+                "aws_region_name": "us-east-1",
+                "api_key": "<MANTLE_API_KEY>",
+            },
+            None,
+            _MANTLE_US_EAST_1_COUNT_URL,
+            "Bearer <MANTLE_API_KEY>",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {"model": "bedrock_mantle/anthropic.claude-opus-5-5", "aws_region_name": "us-east-1"},
+            "<BEDROCK_MANTLE_API_KEY>",
+            _MANTLE_US_EAST_1_COUNT_URL,
+            "Bearer <BEDROCK_MANTLE_API_KEY>",
+            "anthropic.claude-opus-5-5",
+        ),
+    ],
+    ids=[
+        "opus-pinned-sigv4",
+        "us-opus",
+        "opus-in-its-region",
+        "haiku-in-its-region",
+        "us-gov-region-prefix",
+        "us-gov-region-name",
+        "unlisted-claude-public-host-openai-v1",
+        "unlisted-claude-public-host-v1",
+        "custom-host",
+        "custom-host-in-its-region",
+        "api-key",
+        "bedrock-mantle-api-key-env",
+    ],
+)
+async def test_messages_count_on_a_bedrock_mantle_claude_deployment_is_one_count_where_its_inference_goes(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_params: Mapping[str, JsonValue],
+    mantle_api_key: str | None,
+    expected_url: str,
+    expected_authorization: str,
+    count_model: str | None,
+) -> None:
+    if mantle_api_key is not None:
+        monkeypatch.setenv("BEDROCK_MANTLE_API_KEY", mantle_api_key)
+
+    response, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch, litellm_params, {"messages": [_PARIS_WEATHER_TURN]}, {"input_tokens": 27}
+    )
+
+    assert response == (
+        {"input_tokens": 27, "litellm_count_source": "provider"}
+        if count_model is None
+        else {"input_tokens": 27, "litellm_count_source": "token_count_model", "litellm_count_model": count_model}
+    )
+    assert [str(request.url) for request in sent] == [expected_url]
+    assert expected_authorization in sent[0].headers["Authorization"]
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_status", [400, 401, 403, 404, 429, 500, 503])
+@pytest.mark.parametrize(
+    "model_info",
+    [None, {"token_count_model": {"model": "anthropic.claude-opus-5-5", "litellm_provider": "bedrock_mantle"}}],
+    ids=["no-count-model", "configured-count-model"],
+)
+async def test_a_bedrock_mantle_claude_count_mantle_cannot_answer_falls_back_to_the_local_estimate_it_answered_before(
+    monkeypatch: pytest.MonkeyPatch, failed_status: int, model_info: Mapping[str, JsonValue] | None
+) -> None:
+    response, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch,
+        {**_AWS_TEST_CREDENTIALS, "model": "bedrock_mantle/anthropic.claude-opus-5-5", "aws_region_name": "us-east-1"},
+        {"messages": [_PARIS_WEATHER_TURN]},
+        {"message": "Mantle could not count"},
+        model_info=model_info,
+        peer_status=failed_status,
+    )
+
+    assert [str(request.url) for request in sent] == [_MANTLE_US_EAST_1_COUNT_URL]
+    assert isinstance(response, dict)
+    assert response["litellm_count_source"] == "local_estimate"
+    assert response["input_tokens"] > 0
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("timeout_params", "expected_read_timeout"),
+    [({}, 30.0), ({"timeout": 5}, 5.0)],
+    ids=["no-deployment-timeout", "shorter-deployment-timeout"],
+)
+async def test_a_bedrock_mantle_claude_count_waits_on_mantle_no_longer_than_30_seconds_or_the_deployment_timeout(
+    monkeypatch: pytest.MonkeyPatch, timeout_params: Mapping[str, JsonValue], expected_read_timeout: float
+) -> None:
+    _, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch,
+        {
+            **_AWS_TEST_CREDENTIALS,
+            "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+            "aws_region_name": "us-east-1",
+            **timeout_params,
+        },
+        {"messages": [_PARIS_WEATHER_TURN]},
+        {"input_tokens": 27},
+    )
+
+    assert [request.extensions["timeout"]["read"] for request in sent] == [expected_read_timeout]
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
+async def test_messages_count_on_a_bedrock_mantle_deployment_uses_its_runtime_count_model_on_bedrock_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch,
+        {
+            **_AWS_TEST_CREDENTIALS,
+            "model": "bedrock_mantle/anthropic.claude-haiku-4-5",
+            "api_base": "https://bedrock-mantle.us-east-1.api.aws/v1",
+            "aws_region_name": "us-east-1",
+        },
+        {"messages": [_PARIS_WEATHER_TURN]},
+        {"inputTokens": 27},
+        model_info={
+            "token_count_model": {"model": "anthropic.claude-haiku-4-5-20251001-v1:0", "litellm_provider": "bedrock"}
+        },
+    )
+
+    assert response == {
+        "input_tokens": 27,
+        "litellm_count_source": "token_count_model",
+        "litellm_count_model": "anthropic.claude-haiku-4-5-20251001-v1:0",
+    }
+    assert [(request.url.host, request.url.path) for request in sent] == [
+        ("bedrock-runtime.us-east-1.amazonaws.com", "/model/anthropic.claude-haiku-4-5-20251001-v1:0/count-tokens")
+    ]
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        {},
+        {"tools": [_READ_FILE_TOOL]},
+        {"thinking": {"type": "adaptive", "display": "updates"}},
+    ],
+    ids=["plain", "tools", "thinking"],
+)
+async def test_bedrock_mantle_deployment_sends_mantle_the_count_a_bedrock_deployment_sends_for_the_same_model(
+    monkeypatch: pytest.MonkeyPatch, request_fields: Mapping[str, JsonValue]
+) -> None:
+    request_body: Final = {"messages": [_PARIS_WEATHER_TURN], "system": "Be concise.", **request_fields}
+
+    counts: Final = [
+        await _count_on_one_bedrock_deployment(
+            monkeypatch,
+            {**_AWS_TEST_CREDENTIALS, "model": model, "aws_region_name": "us-east-1"},
+            request_body,
+            {"input_tokens": 27},
+        )
+        for model in ("bedrock_mantle/anthropic.claude-opus-5-5", "bedrock/us.anthropic.claude-opus-5-5")
+    ]
+
+    (mantle_response, mantle_sent), (bedrock_response, bedrock_sent) = counts
+    assert (
+        mantle_response
+        == bedrock_response
+        == {
+            "input_tokens": 27,
+            "litellm_count_source": "token_count_model",
+            "litellm_count_model": "anthropic.claude-opus-5-5",
+        }
+    )
+    assert [str(request.url) for request in (*mantle_sent, *bedrock_sent)] == [_MANTLE_US_EAST_1_COUNT_URL] * 2
+    mantle_body: Final = json.loads(mantle_sent[0].content)
+    assert mantle_body == json.loads(bedrock_sent[0].content)
+    assert {"messages", "system", *request_fields} <= mantle_body.keys()
+    assert [
+        (request.headers.get("anthropic-version"), request.headers.get("anthropic-beta"))
+        for request in (*mantle_sent, *bedrock_sent)
+    ] == [(mantle_sent[0].headers.get("anthropic-version"), mantle_sent[0].headers.get("anthropic-beta"))] * 2
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "request_body", "count_field"),
+    [
+        ("responses", {"input": "What is the weather in Paris?"}, "input_tokens"),
+        (
+            "google",
+            {"contents": [{"role": "user", "parts": [{"text": "What is the weather in Paris?"}]}]},
+            "totalTokens",
+        ),
+    ],
+    ids=["responses", "google"],
+)
+async def test_responses_and_google_counts_on_a_bedrock_mantle_claude_deployment_are_counted_once_on_mantle(
+    monkeypatch: pytest.MonkeyPatch, route: str, request_body: Mapping[str, JsonValue], count_field: str
+) -> None:
+    response, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch,
+        {**_AWS_TEST_CREDENTIALS, "model": "bedrock_mantle/anthropic.claude-opus-5-5", "aws_region_name": "us-east-1"},
+        request_body,
+        {"input_tokens": 27},
+        route,
+    )
+
+    assert [str(request.url) for request in sent] == [_MANTLE_US_EAST_1_COUNT_URL]
+    assert json.loads(sent[0].content)["messages"] == [_PARIS_WEATHER_TURN]
+    assert isinstance(response, dict)
+    assert (response[count_field], response["litellm_count_source"]) == (27, "token_count_model")
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
+async def test_non_claude_bedrock_mantle_deployment_keeps_its_local_estimate_on_the_messages_count_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch,
+        {**_AWS_TEST_CREDENTIALS, "model": _MANTLE_GROK_4_3, "aws_region_name": "us-east-1"},
+        {"messages": [_PARIS_WEATHER_TURN]},
+        {"input_tokens": 27},
+    )
+
+    assert sent == ()
+    assert isinstance(response, dict)
+    assert response["litellm_count_source"] == "local_estimate"
+
+
+_PERSISTENT_SETTING: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+_CHAT_ANSWER: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "gpt-6.3-astra",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+_RESPONSES_ANSWER: Final = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 0,
+    "status": "completed",
+    "model": "gpt-6.3-astra",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+}
+
+
+def _sends_clock(body: Mapping[str, object]) -> bool:
+    tools: Final = body.get("tools")
+    return isinstance(tools, list) and any(isinstance(tool, dict) and tool.get("type") == "clock" for tool in tools)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_params", "caller_effort"),
+    [
+        ({}, {}),
+        ({}, {"reasoning_effort": None}),
+        ({}, {"extra_body": {"reasoning": {"effort": "low"}}}),
+        ({}, {"extra_body": {"reasoning": None}}),
+        ({"extra_body": {"reasoning": None}}, {}),
+    ],
+    ids=(
+        "deployment-effort",
+        "explicit-null-effort",
+        "client-extra-body-reasoning",
+        "client-null-extra-body-reasoning",
+        "deployment-null-extra-body-reasoning",
+    ),
+)
+async def test_chat_count_sends_the_persistent_setup_only_when_chat_inference_sends_it(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_params: Mapping[str, Mapping[str, None]],
+    caller_effort: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "astra",
+                "litellm_params": {
+                    "model": "openai/gpt-6.3-astra",
+                    "api_key": "<API_KEY>",
+                    "reasoning_effort": _PERSISTENT_SETTING,
+                    **deployment_params,
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    messages: Final = [{"role": "user", "content": "hello"}]
+    with respx.mock:
+        chat: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_ANSWER)
+        )
+        responses: Final = respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=_RESPONSES_ANSWER)
+        )
+        await router.acompletion(model="astra", messages=messages, **caller_effort)
+        count: Final = respx.post("https://api.openai.com/v1/responses/input_tokens").mock(
+            return_value=httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 9})
+        )
+        await token_counter(
+            request=TokenCountRequest(model="astra", messages=messages, **caller_effort),
+            call_endpoint=True,
+            http_request=_json_request({}, "python-httpx/0.28.1"),
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+    inference_sent: Final = json.loads((responses if responses.called else chat).calls.last.request.content)
+    counted: Final = json.loads(count.calls.last.request.content)
+    sent_reasoning: Final = inference_sent.get("reasoning")
+
+    assert counted.get("reasoning") == (sent_reasoning if requests_persistent_reasoning(sent_reasoning) else None)
+    assert _sends_clock(counted) is _sends_clock(inference_sent)

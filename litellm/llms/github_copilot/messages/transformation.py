@@ -37,6 +37,13 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 _MESSAGES_PROXY_API_VERSION: Final = "2026-06-01"
+_MESSAGES_PROXY_HEADERS: Final = MappingProxyType(
+    {
+        "openai-intent": "messages-proxy",
+        "x-interaction-type": "messages-proxy",
+        "x-github-api-version": _MESSAGES_PROXY_API_VERSION,
+    }
+)
 _REQUEST_FIELDS: Final = TypeAdapter(dict[str, object])
 
 
@@ -284,9 +291,8 @@ class GithubCopilotAnthropicMessagesConfig(AnthropicMessagesConfig):
         # session, never the caller-supplied api_base. rstrip so a
         # tenant-specific base with a trailing slash does not yield a
         # double-slash URL once "/v1/messages" is appended downstream.
-        user_session: Final = require_github_copilot_user_session(
-            cast("dict[str, object]", litellm_params)  # cast-ok: litellm_params arrives as an untyped request dict
-        )
+        request_litellm_params: Final = cast("dict[str, object]", litellm_params)  # cast-ok: untyped request dict
+        user_session: Final = require_github_copilot_user_session(request_litellm_params)
         dynamic_api_base: Final = (
             user_session.api_base
             if user_session is not None
@@ -304,33 +310,41 @@ class GithubCopilotAnthropicMessagesConfig(AnthropicMessagesConfig):
             )
 
         # Merge Copilot headers with provided headers
-        copilot_headers: Final = get_copilot_default_headers(dynamic_api_key)
-        for key, value in copilot_headers.items():
-            if key not in headers:
-                headers[key] = value
-        if user_session is not None:
-            pin_session_authorization(
-                cast("dict[str, str]", headers),  # cast-ok: headers is a str-valued request dict at runtime
-                user_session.token,
-                user_session.integration_id,
-            )
-
-        headers["openai-intent"] = "messages-proxy"
-        headers["x-interaction-type"] = "messages-proxy"
-        headers["x-github-api-version"] = _MESSAGES_PROXY_API_VERSION
-
-        if "anthropic-version" not in headers:
-            headers["anthropic-version"] = "2023-06-01"
-
-        headers = self._update_headers_with_anthropic_beta(
-            headers,
-            optional_params,
-            custom_llm_provider="github_copilot",
-            messages=messages,
-            drop_params=drops_unsupported_params(litellm_params.get("drop_params")),
+        caller_headers: Final = cast("dict[str, str]", headers)  # cast-ok: request headers are str-valued at runtime
+        caller_header_names: Final = {name.lower() for name in caller_headers}
+        caller_headers.update(
+            {
+                key: value
+                for key, value in get_copilot_default_headers(dynamic_api_key).items()
+                if key.lower() not in caller_header_names
+            }
+        )
+        pin_session_authorization(
+            caller_headers,
+            dynamic_api_key,
+            user_session.integration_id if user_session is not None else None,
         )
 
-        return headers, dynamic_api_base
+        messages_proxy_headers: Final = {
+            **{name: value for name, value in caller_headers.items() if name.lower() not in _MESSAGES_PROXY_HEADERS},
+            **_MESSAGES_PROXY_HEADERS,
+        }
+        versioned_headers: Final = (
+            messages_proxy_headers
+            if any(name.lower() == "anthropic-version" for name in messages_proxy_headers)
+            else {**messages_proxy_headers, "anthropic-version": "2023-06-01"}
+        )
+
+        return (
+            self._update_headers_with_anthropic_beta(
+                versioned_headers,
+                optional_params,
+                custom_llm_provider="github_copilot",
+                messages=messages,
+                drop_params=drops_unsupported_params(request_litellm_params.get("drop_params")),
+            ),
+            dynamic_api_base,
+        )
 
     def get_complete_url(
         self,

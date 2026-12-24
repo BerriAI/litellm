@@ -12,8 +12,11 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-from collections.abc import Callable, Mapping
+import threading
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,9 +27,9 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy import proxy_server
-from litellm.proxy._types import LiteLLM_ProxyModelTable, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_ProxyModelTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
 
 from .conftest import normalize, route_entry_points_to_stubs  # type: ignore[import-not-found]
@@ -404,6 +407,24 @@ def configured_router(monkeypatch):
     monkeypatch.setattr(proxy_server, "user_model", None)
     monkeypatch.setattr(proxy_server, "_get_proxy_model_info", lambda model, caller_aliases: model)
     yield router
+
+
+@pytest.mark.parametrize("path", ["/v1/model/info", "/model/info"])
+def test_a_proxy_started_on_one_model_lists_the_cost_map_prices_its_calls_bill(client, auth_as, monkeypatch, path):
+    monkeypatch.setattr(proxy_server, "user_model", "gpt-4o-mini")
+
+    with auth_as():
+        response = client.get(path)
+
+    assert response.status_code == 200, response.text
+    row = response.json()["data"]
+    pricing = row["runtime_pricing"]
+    assert pricing["billed_from"] == "cost_map"
+    assert pricing["cost_map_key"] == "gpt-4o-mini"
+    assert {price["source"] for price in pricing["prices"]} == {"cost_map"}
+    assert {price["field"]: price["value"] for price in pricing["prices"]}["input_cost_per_token"] == (
+        row["model_info"]["input_cost_per_token"]
+    )
 
 
 @pytest.mark.parametrize("path", ["/v1/model/info", "/model/info"])
@@ -1856,6 +1877,124 @@ async def test_v1_model_info_caps_an_agent_key_with_no_model_list_to_its_access_
     assert allowed == expected
 
 
+@dataclass
+class ModelServers:
+    answer: Callable[[httpx.Request], httpx.Response] = field(default=lambda _: httpx.Response(404))
+    requests: list[httpx.Request] = field(default_factory=list)
+
+    def respond(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return self.answer(request)
+
+
+@pytest.fixture
+def model_servers(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModelServers]:
+    """Every local model server, answering the lookups LiteLLM sends it with ``answer``."""
+    servers: Final = ModelServers()
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    with httpx.Client(transport=httpx.MockTransport(servers.respond), timeout=600) as client:
+        monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=client))
+        yield servers
+    publish(litellm.model_cost)
+
+
+def _serve(monkeypatch: pytest.MonkeyPatch, model_list: list[dict[str, object]]) -> None:
+    router: Final = litellm.Router(model_list=copy.deepcopy(model_list))
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", model_list)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+
+
+async def _listed_limits() -> list[object]:
+    response: Final = await proxy_server.model_info_v1(
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed", user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+    return [row["model_info"].get("max_input_tokens") for row in json.loads(response.body)["data"]]
+
+
+def _lemonade_deployment(server: str, name: str = "unlisted-lemonade-model") -> dict[str, object]:
+    return {
+        "model_name": name,
+        "litellm_params": {"model": f"lemonade/{name}", "api_base": f"http://{server}", "api_key": "none"},
+    }
+
+
+async def test_model_info_leaves_the_event_loop_free_and_asks_every_server_at_once(
+    monkeypatch: pytest.MonkeyPatch, model_servers: ModelServers
+) -> None:
+    """No server answers until all of them have been asked and the event loop has run something else."""
+    hosts: Final = ("one.test", "two.test", "three.test")
+    everyone: Final = threading.Barrier(len(hosts) + 1)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        everyone.wait(timeout=5)
+        return httpx.Response(200, json={"max_input_tokens": 1000 + hosts.index(request.url.host)})
+
+    model_servers.answer = answer
+    _serve(monkeypatch, [_lemonade_deployment(host) for host in hosts])
+
+    listed, _ = await asyncio.gather(
+        _listed_limits(),
+        asyncio.to_thread(everyone.wait, timeout=5),
+        return_exceptions=True,
+    )
+
+    assert listed == [1000, 1001, 1002]
+
+
+async def test_model_info_asks_each_of_a_hundred_servers_once_and_remembers_the_answers(
+    monkeypatch: pytest.MonkeyPatch, model_servers: ModelServers
+) -> None:
+    hosts: Final = tuple(f"server-{number}.test" for number in range(100))
+    model_servers.answer = lambda request: httpx.Response(
+        200, json={"max_input_tokens": 1000 + hosts.index(request.url.host)}
+    )
+    _serve(monkeypatch, [_lemonade_deployment(host) for host in (*hosts, *hosts)])
+
+    loads: Final = [await _listed_limits() for _ in range(2)]
+
+    assert loads == [[1000 + number for number in (*range(100), *range(100))]] * 2
+    assert Counter(request.url.host for request in model_servers.requests) == dict.fromkeys(hosts, 1)
+
+
+@pytest.mark.parametrize(
+    ("own_params", "base_model"),
+    [
+        ({"model": "openai/unlisted-tune"}, "ollama/unlisted-tune"),
+        ({"model": "ollama/unlisted-tune"}, None),
+        ({"model": "ollama_chat/unlisted-tune"}, None),
+    ],
+)
+async def test_model_info_asks_ollama_once_when_the_deployment_uses_ollamas_openai_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    model_servers: ModelServers,
+    own_params: dict[str, str],
+    base_model: str | None,
+) -> None:
+    model_servers.answer = lambda request: (
+        httpx.Response(200, json={"model_info": {"llama.context_length": 8192}})
+        if request.url.path == "/api/show"
+        else httpx.Response(404)
+    )
+
+    _serve(
+        monkeypatch,
+        [
+            {
+                "model_name": "tune",
+                "litellm_params": {**own_params, "api_base": "http://ollama.test:11434/v1", "api_key": "none"},
+                "model_info": {"base_model": base_model},
+            }
+        ],
+    )
+
+    assert await _listed_limits() == [8192]
+    assert [str(request.url) for request in model_servers.requests if request.url.host == "ollama.test"] == [
+        "http://ollama.test:11434/api/show"
+    ]
+
+
 # ---------------------------------------------------------------------------
 # GET /model_group/info
 # ---------------------------------------------------------------------------
@@ -2111,6 +2250,93 @@ def test_model_group_info_describes_the_deployments_a_shared_name_routes_the_tea
         efforts,
         custom_tags,
     )
+
+
+@pytest.fixture
+def byok_team_listing(monkeypatch, mock_prisma):
+    from litellm.models.team import LiteLLM_TeamTableCachedObj, Member
+    from litellm.proxy.agent_endpoints import model_list_helpers
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "proxy-model", "litellm_params": {"model": "openai/gpt-4.1-mini"}},
+            {
+                "model_name": _BYOK_INTERNAL_NAME,
+                "litellm_params": {"model": "anthropic/claude-haiku-4-5"},
+                "model_info": {
+                    "team_id": _BYOK_TEAM_ID,
+                    "team_public_model_name": _BYOK_PUBLIC_NAME,
+                    "supports_reasoning": True,
+                    "reasoning_effort_levels": ["low", "high", "max"],
+                },
+            },
+        ]
+    )
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(
+        key=AuthObject.team(_BYOK_TEAM_ID),
+        value=LiteLLM_TeamTableCachedObj(
+            team_id=_BYOK_TEAM_ID,
+            models=[_BYOK_PUBLIC_NAME],
+            members_with_roles=[Member(user_id="member", role="user")],
+        ),
+        model_type=LiteLLM_TeamTableCachedObj,
+    )
+
+    async def append_agents_to_model_group(*, model_groups, user_api_key_dict):
+        return model_groups
+
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", mock_prisma)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(
+        model_list_helpers, "append_agents_to_model_group", AsyncMock(side_effect=append_agents_to_model_group)
+    )
+
+
+@pytest.mark.parametrize(
+    ("role", "user_id", "params", "expected"),
+    [
+        ("internal_user", "member", {"team_id": _BYOK_TEAM_ID}, {_BYOK_PUBLIC_NAME: ["low", "high", "max"]}),
+        ("proxy_admin", "admin", {"team_id": _BYOK_TEAM_ID}, {_BYOK_PUBLIC_NAME: ["low", "high", "max"]}),
+        ("internal_user", "member", {}, {"proxy-model": []}),
+        ("proxy_admin", "admin", {}, {"proxy-model": []}),
+        ("internal_user", "member", {"team_id": ""}, {"proxy-model": []}),
+        ("proxy_admin", "admin", {"team_id": ""}, {"proxy-model": []}),
+    ],
+    ids=[
+        "member-scoped-to-team",
+        "admin-scoped-to-team",
+        "member-unscoped",
+        "admin-unscoped",
+        "member-empty-team-id",
+        "admin-empty-team-id",
+    ],
+)
+def test_model_group_info_scoped_to_a_team_lists_what_that_team_can_call(
+    client, auth_as, byok_team_listing, role: str, user_id: str, params: dict[str, str], expected: dict
+):
+    """An Auto Router for a team picks its tier models from this listing, so with `team_id` it must list the
+    team's own models under the names the team calls them, with their capabilities, and drop proxy models
+    the team cannot call, while the listing without `team_id` stays what the caller's own key sees."""
+    with auth_as(role, user_id=user_id):
+        response: Final = client.get("/model_group/info", params=params)
+
+    assert response.status_code == 200, response.text
+    assert {group["model_group"]: group["supported_reasoning_efforts"] for group in response.json()["data"]} == expected
+
+
+def test_model_group_info_scoped_to_a_team_refuses_a_caller_outside_that_team(client, auth_as, byok_team_listing):
+    with auth_as("internal_user", user_id="outsider"):
+        response: Final = client.get("/model_group/info", params={"team_id": _BYOK_TEAM_ID})
+
+    assert response.status_code == 403, response.text
+    assert _BYOK_PUBLIC_NAME not in response.text
 
 
 # ---------------------------------------------------------------------------
@@ -2473,6 +2699,60 @@ def test_v2_model_info_without_new_filters_returns_everything(client, auth_as, a
     payload = response.json()
     assert payload["total_count"] == 3
     assert len(payload["data"]) == 3
+
+
+@pytest.mark.parametrize(
+    ("params", "enriched_ids"),
+    [
+        ({"page": 2, "size": 1}, ["sales-wildcard"]),
+        ({"page": 2, "size": 1, "sortBy": "model_name"}, ["sales-1"]),
+        ({"page": 2, "size": 1, "sortBy": "costs"}, ["sales-1", "sales-wildcard", "plain-1"]),
+    ],
+)
+def test_v2_model_info_enriches_the_returned_page_unless_the_sort_reads_enriched_fields(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    access_group_router: None,
+    monkeypatch: pytest.MonkeyPatch,
+    params: Mapping[str, int | str],
+    enriched_ids: list[str],
+) -> None:
+    seen: Final[list[str]] = []
+
+    def enrich(model: Mapping[str, Mapping[str, str]], **kw: object) -> dict[str, object]:
+        seen.append(model["model_info"]["id"])
+        return {**model, "enriched": True}
+
+    monkeypatch.setattr(proxy_server, "_enrich_model_info_with_litellm_data", enrich)
+    with auth_as():
+        payload: Final[Mapping[str, list[dict[str, object]] | int]] = client.get("/v2/model/info", params=params).json()
+    rows: Final = payload["data"]
+    assert isinstance(rows, list)
+    assert [row.get("enriched") for row in rows] == [True], payload
+    assert payload["total_count"] == 3
+    assert seen == enriched_ids, "cost-map enrichment must run for the returned page only, not every deployment"
+
+
+def test_v2_model_info_debug_log_omits_credentials_of_rows_outside_the_page(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    access_group_router: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    header_value: Final = "-".join(["opaque", "upstream", "token"])
+    proxy_server.llm_model_list[0]["litellm_params"]["extra_headers"] = {"X-Auth-Token": header_value}
+    logged: Final[list[str]] = []
+
+    def record(msg: str, *args: object, **kw: object) -> None:
+        logged.append(msg % args)
+
+    monkeypatch.setattr(proxy_server.verbose_proxy_logger, "debug", record)
+    with auth_as():
+        payload: Final[dict[str, list[dict[str, dict[str, str]]]]] = client.get(
+            "/v2/model/info", params={"page": 2, "size": 1}
+        ).json()
+    assert [row["model_info"]["id"] for row in payload["data"]] == ["sales-wildcard"], payload
+    assert header_value not in "\n".join(logged), "rows left unmasked for a later page must not reach the debug log"
 
 
 def test_v2_model_info_access_group_filters_rows_and_total(client, auth_as, access_group_router):

@@ -78,7 +78,7 @@ exit 0
 UV_STUB = """#!/bin/sh
 . "$STUB_BIN/barrier.sh"
 case "$*" in
-    *orjson*)
+    *meteorjson*)
         [ -n "${STUB_BARRIER_DIR:-}" ] && barrier_sync genapi "python dashboard"
         ;;
     "run --no-sync ruff check --config .github/linters/ruff-tests.toml"*)

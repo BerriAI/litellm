@@ -1,8 +1,9 @@
 import base64
+import queue
 import re
 import textwrap
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Final
 
@@ -18,6 +19,7 @@ from integration._support.client import (
 from integration._support.database import read_rows
 from integration._support.mcp import (
     ENTRY_POINTS,
+    INITIALIZE,
     EntryPoint,
     McpCaller,
     McpPeer,
@@ -25,6 +27,7 @@ from integration._support.mcp import (
     ScriptedTool,
     call_tool,
     forget_mcp,
+    jsonrpc_reply,
     mcp_peer,
     openapi_peer,
     register_mcp,
@@ -35,6 +38,7 @@ from integration._support.mcp import (
 )
 from integration._support.oauth_server import oauth_server
 from integration._support.process import owned_proxy
+from integration._support.wire import Reply, Request, wire_server
 from pydantic import TypeAdapter
 
 ADD: Final = {"a": 2, "b": 3}
@@ -754,3 +758,53 @@ def test_oauth_passthrough_probe_uses_server_token_without_admission_key(
         assert all(all(key.encode() not in value for value in headers.values()) for headers in header_sets), (
             "upstream authentication probe exposed the gateway admission key"
         )
+
+
+def test_true_passthrough_serves_a_caller_whose_only_credential_is_a_listed_extra_header(gateway: Gateway) -> None:
+    upstream_key: Final = "upstream-" + uuid.uuid4().hex
+    challenge: Final = 'Bearer resource_metadata="https://upstream.example/.well-known/oauth-protected-resource"'
+
+    def api_key_or_oauth(request: Request) -> Reply:
+        if request.method != "POST":
+            return Reply(status=405)
+        if request.headers.get("x-api-key") != upstream_key:
+            return Reply(status=401, headers={"WWW-Authenticate": challenge})
+        body: Final = JSON_OBJECT.validate_json(request.body)
+        if "id" not in body:
+            return Reply(status=202)
+        results: Final = {
+            "initialize": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "api-key-or-oauth", "version": "1"},
+            },
+            "tools/list": {"tools": [{"name": "get_company", "inputSchema": {"type": "object"}}]},
+            "tools/call": text_result("Acme"),
+        }
+        return jsonrpc_reply(body["id"], results[str(body["method"])])
+
+    with wire_server(api_key_or_oauth) as upstream, gateway.scenario() as scenario:
+        alias: Final = "cred" + uuid.uuid4().hex[:8]
+        register_mcp(
+            scenario,
+            McpPeer(upstream.url + "/mcp", queue.Queue()),
+            alias,
+            auth_type="true_passthrough",
+            extra_headers=["X-API-KEY"],
+        )
+
+        def connect(headers: Mapping[str, str]) -> McpCaller:
+            return McpCaller(gateway, None, "server_mcp", alias, headers=headers)
+
+        caller: Final = connect({"X-API-KEY": upstream_key})
+        connected: Final = caller.initialize()
+        assert connected.ok, connected.raw
+        listed: Final = caller.list_tools()
+        assert listed.tools == (f"{alias}-get_company",), listed.raw
+        called: Final = caller.call(f"{alias}-get_company", {})
+        assert called.text == "Acme", called.raw
+
+        anonymous: Final = connect({}).rpc("initialize", INITIALIZE)
+        assert (anonymous.status_code, anonymous.headers.get("www-authenticate")) == (401, challenge), anonymous.text
+        revoked: Final = connect({"X-API-KEY": "revoked"}).rpc("initialize", INITIALIZE)
+        assert (revoked.status_code, revoked.headers.get("www-authenticate")) == (401, challenge), revoked.text

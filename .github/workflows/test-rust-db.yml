@@ -98,16 +98,14 @@ jobs:
 
       - name: Install Python dependencies
         working-directory: .
-        env:
-          SQLX_OFFLINE: "true"
-        run: uv sync --frozen --extra extra-proxy
+        run: uv sync --frozen --extra extra-proxy --no-install-project
 
       - name: Deploy Prisma migrations
         working-directory: .
         run: uv run --no-sync prisma migrate deploy --schema litellm/proxy-extras/litellm_proxy_extras/schema.prisma
 
       - name: Install SQLx CLI
-        run: cargo install sqlx-cli --version 0.9.0 --locked --no-default-features -F postgres
+        run: cargo install sqlx-cli --version 0.9.1 --locked --no-default-features -F postgres
 
       - name: Check SQLx query metadata
         working-directory: litellm/rust/crates/repositories

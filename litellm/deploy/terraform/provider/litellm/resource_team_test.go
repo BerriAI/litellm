@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
@@ -175,7 +176,7 @@ func TestTeamBudgetLimitsLifecycle(t *testing.T) {
 		if got := captured["budget_limits"]; !reflect.DeepEqual(got, want) {
 			t.Fatalf("update budget_limits = %#v, want %#v", got, want)
 		}
-		refresh(d, raw, want)
+		refresh(next, raw, want)
 	}
 
 	d := newTeamResourceData(t, config(configured...))
@@ -192,7 +193,9 @@ func TestTeamBudgetLimitsLifecycle(t *testing.T) {
 
 	changed := []interface{}{map[string]interface{}{"budget_duration": "1d", "max_budget": 10.0}, second}
 	update(drifted, config(changed...), changed)
-	update(drifted, config(), []interface{}{})
+	clearedConfig := config()
+	clearedConfig["clear_fields"] = []interface{}{"budget_limits"}
+	update(drifted, clearedConfig, []interface{}{})
 }
 
 func TestTeamCreateSendsConfiguredTeamID(t *testing.T) {
@@ -281,7 +284,9 @@ func TestTeamReadMapsTeamInfoEnvelope(t *testing.T) {
 	srv := newTeamTestServer(t, &captured, teamInfoWithSoftBudget)
 	defer srv.Close()
 
-	d := schema.TestResourceDataRaw(t, ResourceLiteLLMTeam().Schema, map[string]interface{}{})
+	d := schema.TestResourceDataRaw(t, ResourceLiteLLMTeam().Schema, map[string]interface{}{
+		"metadata": map[string]interface{}{"department": "customer-insights"},
+	})
 	d.SetId("team-1")
 
 	if err := resourceLiteLLMTeamRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
@@ -327,8 +332,9 @@ func TestTeamUpdateClearsRemovedTagsAndSoftBudget(t *testing.T) {
 	priorData.SetId("team-1")
 	prior := priorData.State()
 	config := terraform.NewResourceConfigRaw(map[string]interface{}{
-		"team_alias": "insights",
-		"metadata":   map[string]interface{}{"department": "eng"},
+		"team_alias":   "insights",
+		"metadata":     map[string]interface{}{"department": "eng"},
+		"clear_fields": []interface{}{"soft_budget"},
 	})
 	diff, err := res.Diff(context.Background(), prior, config, nil)
 	if err != nil {
@@ -462,6 +468,7 @@ func TestTeamReadMapsPerModelLimitsFromMetadata(t *testing.T) {
 	d := newTeamResourceData(t, map[string]interface{}{
 		"team_alias":      "eng",
 		"model_rpm_limit": map[string]interface{}{"gpt-4o-mini": 100},
+		"metadata":        map[string]interface{}{"department": "eng"},
 	})
 	d.SetId("team-1")
 
@@ -492,7 +499,10 @@ func TestTeamUpdateClearsRemovedPerModelLimits(t *testing.T) {
 	})
 	priorData.SetId("team-1")
 	prior := priorData.State()
-	config := terraform.NewResourceConfigRaw(map[string]interface{}{"team_alias": "eng"})
+	config := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias":   "eng",
+		"clear_fields": []interface{}{"model_rpm_limit", "model_tpm_limit"},
+	})
 	diff, err := res.Diff(context.Background(), prior, config, nil)
 	if err != nil {
 		t.Fatalf("diff failed: %v", err)
@@ -662,7 +672,10 @@ func TestTeamUpdateClearsRemovedTeamMemberModelMaxBudget(t *testing.T) {
 	})
 	priorData.SetId("team-1")
 	prior := priorData.State()
-	config := terraform.NewResourceConfigRaw(map[string]interface{}{"team_alias": "eng"})
+	config := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias":   "eng",
+		"clear_fields": []interface{}{"team_member_model_max_budget"},
+	})
 	diff, err := res.Diff(context.Background(), prior, config, nil)
 	if err != nil {
 		t.Fatalf("diff failed: %v", err)
@@ -1052,5 +1065,1305 @@ func TestTeamLoggingCallbackConflictsWithLegacyMetadata(t *testing.T) {
 	})
 	if _, err := ResourceLiteLLMTeam().Diff(context.Background(), nil, config, nil); err == nil {
 		t.Error("plan accepted both logging_callback and metadata.logging")
+	}
+}
+func TestTeamReadExposesUndeclaredMetadataInServerMetadata(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{"team_id":"team-1","team_info":{"team_id":"team-1","team_alias":"insights","metadata":{
+		"department":"eng",
+		"server_side":"x",
+		"nested":{"k":"v"},
+		"tags":["team:eng"],
+		"soft_budget_alerting_emails":["ops@example.com"],
+		"guardrails":["pii-mask"],
+		"prompts":["p1"],
+		"model_rpm_limit":{"gpt-4o":10},
+		"model_tpm_limit":{"gpt-4o":1000},
+		"allowed_passthrough_routes":["/v1/custom"],
+		"team_member_key_duration":"1d",
+		"rpm_limit_type":"guaranteed_throughput",
+		"tpm_limit_type":"best_effort_throughput",
+		"team_member_budget_id":"budget-1",
+		"secret_manager_settings":{"namespace":"prod"}
+	}}}`)
+	defer srv.Close()
+
+	d := newTeamResourceData(t, map[string]interface{}{
+		"team_alias": "insights",
+		"metadata":   map[string]interface{}{"department": "eng"},
+	})
+	d.SetId("team-1")
+	if err := resourceLiteLLMTeamRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+
+	want := map[string]interface{}{
+		"department":  "eng",
+		"server_side": "x",
+		"nested":      `{"k":"v"}`,
+	}
+	if got := d.Get("server_metadata"); !reflect.DeepEqual(got, want) {
+		t.Errorf("server_metadata = %v, want %v", got, want)
+	}
+	wantDeclared := map[string]interface{}{"department": "eng"}
+	if got := d.Get("metadata"); !reflect.DeepEqual(got, wantDeclared) {
+		t.Errorf("metadata = %v, want only declared keys %v", got, wantDeclared)
+	}
+}
+
+func TestTeamRefreshAndUpdatePreservesUndeclaredStringMetadata(t *testing.T) {
+	storedMetadata := map[string]interface{}{
+		"department": "eng",
+		"ui_string":  "added-outside-terraform",
+	}
+	var patchPayload map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/team/team-1":
+			_ = json.NewDecoder(r.Body).Decode(&patchPayload)
+			if metaPatch, ok := patchPayload["metadata"].(map[string]interface{}); ok {
+				for k, v := range metaPatch {
+					if v == nil {
+						delete(storedMetadata, k)
+					} else {
+						storedMetadata[k] = v
+					}
+				}
+			}
+			w.Write([]byte(`{"team_id":"team-1"}`))
+		case r.URL.Path == endpointTeamInfo:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"team_id": "team-1",
+				"team_info": map[string]interface{}{
+					"team_id":    "team-1",
+					"team_alias": "insights",
+					"metadata":   storedMetadata,
+				},
+			})
+		case r.URL.Path == endpointTeamPermissionsList:
+			w.Write([]byte(`{"team_id":"team-1","team_member_permissions":[],"all_available_permissions":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "test-key", true)
+	res := ResourceLiteLLMTeam()
+	prior := &terraform.InstanceState{ID: "team-1", Attributes: map[string]string{
+		"team_alias":          "insights",
+		"metadata.%":          "1",
+		"metadata.department": "eng",
+	}}
+	refreshed, diags := res.RefreshWithoutUpgrade(context.Background(), prior, client)
+	if diags.HasError() {
+		t.Fatalf("refresh failed: %v", diags)
+	}
+	if refreshed.Attributes["metadata.ui_string"] != "" {
+		t.Fatalf("refresh copied undeclared string into metadata: %v", refreshed.Attributes)
+	}
+	if refreshed.Attributes["server_metadata.ui_string"] != "added-outside-terraform" {
+		t.Fatalf("server_metadata.ui_string = %q, want added-outside-terraform", refreshed.Attributes["server_metadata.ui_string"])
+	}
+
+	config := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias": "insights",
+		"metadata":   map[string]interface{}{"department": "platform"},
+	})
+	diff, err := res.Diff(context.Background(), refreshed, config, client)
+	if err != nil || diff == nil {
+		t.Fatalf("expected diff, got %v, err %v", diff, err)
+	}
+	if _, diags := res.Apply(context.Background(), refreshed, diff, client); diags.HasError() {
+		t.Fatalf("apply failed: %v", diags)
+	}
+
+	if got := patchPayload["metadata"]; !reflect.DeepEqual(got, map[string]interface{}{"department": "platform"}) {
+		t.Errorf("PATCH metadata = %#v, want only declared department", got)
+	}
+	if storedMetadata["ui_string"] != "added-outside-terraform" {
+		t.Errorf("undeclared string metadata was deleted: %#v", storedMetadata)
+	}
+}
+
+func TestTeamReadOmitsServerCallbackVars(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{"team_id":"team-1","team_info":{"team_id":"team-1","team_alias":"insights","metadata":{
+		"logging":[{"callback_name":"langfuse","callback_vars":{"langfuse_secret_key":"litellm_enc::example"}}],
+		"callback_settings":"{\"callback_vars\":{\"langfuse_secret_key\":\"legacy-value\"}}"
+	}}}`)
+	defer srv.Close()
+
+	d := newTeamResourceData(t, map[string]interface{}{"team_alias": "insights"})
+	d.SetId("team-1")
+	if err := resourceLiteLLMTeamRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+
+	want := map[string]interface{}{"logging": `[{"callback_name":"langfuse"}]`}
+	if got := d.Get("server_metadata"); !reflect.DeepEqual(got, want) {
+		t.Errorf("server_metadata = %v, want %v", got, want)
+	}
+}
+
+func TestTeamUpdatePatchesOnlyDeclaredMetadataWithoutPrefetch(t *testing.T) {
+	storedMetadata := map[string]interface{}{
+		"department":                  "eng",
+		"retired":                     "yes",
+		"soft_budget_alerting_emails": []interface{}{"ops@example.com"},
+		"ui_nested":                   map[string]interface{}{"owner": "ops"},
+		"ui_concurrent":               map[string]interface{}{"flag": true},
+		"logging":                     []interface{}{map[string]interface{}{"callback_name": "langfuse", "callback_vars": map[string]interface{}{"secret": "enc"}}},
+	}
+
+	var patchPayload map[string]interface{}
+	patchCalled := false
+	legacyUpdateCalled := false
+	infoCallsBeforePatch := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/team/team-1":
+			patchCalled = true
+			if err := json.NewDecoder(r.Body).Decode(&patchPayload); err != nil {
+				t.Errorf("decode patch body: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if metaPatch, ok := patchPayload["metadata"].(map[string]interface{}); ok {
+				for k, v := range metaPatch {
+					if v == nil {
+						delete(storedMetadata, k)
+					} else {
+						storedMetadata[k] = v
+					}
+				}
+			}
+			w.Write([]byte(`{"team_id":"team-1"}`))
+		case r.URL.Path == endpointTeamUpdate:
+			legacyUpdateCalled = true
+			w.Write([]byte(`{}`))
+		case r.URL.Path == endpointTeamInfo:
+			if !patchCalled {
+				infoCallsBeforePatch++
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"team_id": "team-1",
+				"team_info": map[string]interface{}{
+					"team_id":    "team-1",
+					"team_alias": "insights",
+					"max_budget": 200.0,
+					"metadata":   storedMetadata,
+				},
+			})
+		case r.URL.Path == endpointTeamPermissionsList:
+			w.Write([]byte(`{"team_id":"team-1","team_member_permissions":[],"all_available_permissions":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	d := teamUpdateData(t,
+		map[string]interface{}{
+			"team_alias":                  "insights",
+			"max_budget":                  100.0,
+			"soft_budget_alerting_emails": []interface{}{"ops@example.com"},
+			"metadata":                    map[string]interface{}{"department": "eng", "retired": "yes"},
+		},
+		map[string]interface{}{
+			"team_alias": "insights",
+			"max_budget": 200.0,
+			"metadata":   map[string]interface{}{"department": "platform", "added": "true"},
+		},
+	)
+	if err := resourceLiteLLMTeamUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+
+	if !patchCalled {
+		t.Fatal("expected PATCH /team/team-1 to be called")
+	}
+	if legacyUpdateCalled {
+		t.Error("expected POST /team/update not to be called when PATCH succeeds")
+	}
+	if infoCallsBeforePatch != 0 {
+		t.Errorf("GET /team/info called %d times before PATCH, want 0", infoCallsBeforePatch)
+	}
+	if _, present := patchPayload["server_metadata"]; present {
+		t.Errorf("computed server_metadata was sent on PATCH: %v", patchPayload["server_metadata"])
+	}
+
+	wantPatchMetadata := map[string]interface{}{
+		"department":                  "platform",
+		"added":                       "true",
+		"retired":                     nil,
+		"soft_budget_alerting_emails": nil,
+	}
+	if got := patchPayload["metadata"]; !reflect.DeepEqual(got, wantPatchMetadata) {
+		t.Fatalf("PATCH metadata = %#v, want %#v", got, wantPatchMetadata)
+	}
+
+	wantServerMetadata := map[string]interface{}{
+		"department":    "platform",
+		"added":         "true",
+		"ui_nested":     `{"owner":"ops"}`,
+		"ui_concurrent": `{"flag":true}`,
+		"logging":       `[{"callback_name":"langfuse"}]`,
+	}
+	if got := d.Get("server_metadata"); !reflect.DeepEqual(got, wantServerMetadata) {
+		t.Errorf("refreshed server_metadata = %v, want %v", got, wantServerMetadata)
+	}
+}
+
+func TestTeamUpdatePatchCallbackRotationOnlyPatchesLogging(t *testing.T) {
+	var patchPayload map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/team/team-1":
+			_ = json.NewDecoder(r.Body).Decode(&patchPayload)
+			w.Write([]byte(`{"team_id":"team-1"}`))
+		case r.URL.Path == endpointTeamInfo:
+			w.Write([]byte(`{"team_info":{"team_id":"team-1","team_alias":"insights","metadata":{
+				"department":"server-department",
+				"guardrails":["old-guardrail"],
+				"logging":[
+					{"callback_name":"langfuse","callback_type":"success","callback_vars":{"langfuse_secret_key":"litellm_enc::old"}},
+					{"callback_name":"datadog","callback_type":"failure","callback_vars":{"dd_api_key":"litellm_enc::dd"}}
+				]
+			}}}`))
+		case r.URL.Path == endpointTeamPermissionsList:
+			w.Write([]byte(`{"team_id":"team-1","team_member_permissions":[],"all_available_permissions":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	res := ResourceLiteLLMTeam()
+	prior := &terraform.InstanceState{ID: "team-1", Attributes: map[string]string{
+		"team_alias": "insights", "metadata.%": "1", "metadata.department": "planned-department",
+		"guardrails.#": "1", "guardrails.0": "old-guardrail",
+		"logging_callback.#": "1", "logging_callback.0.callback_name": "langfuse",
+		"logging_callback.0.callback_type": "success", "logging_callback.0.callback_vars_wo_version": "1",
+	}}
+	config := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias": "insights",
+		"metadata":   map[string]interface{}{"department": "planned-department"},
+		"logging_callback": []interface{}{map[string]interface{}{
+			"callback_name": "langfuse", "callback_type": "success",
+			"callback_vars_wo": `{"langfuse_secret_key":"rotated-fixture"}`, "callback_vars_wo_version": 2,
+		}},
+	})
+	client := NewClient(srv.URL, "test-key", true)
+	diff, err := res.Diff(context.Background(), prior, config, client)
+	if err != nil || diff == nil {
+		t.Fatalf("expected diff, got %v, err %v", diff, err)
+	}
+	if _, diags := res.Apply(context.Background(), prior, diff, client); diags.HasError() {
+		t.Fatalf("apply failed: %v", diags)
+	}
+
+	want := map[string]interface{}{
+		"guardrails": nil,
+		"logging": []interface{}{
+			map[string]interface{}{
+				"callback_name": "langfuse", "callback_type": "success",
+				"callback_vars": map[string]interface{}{"langfuse_secret_key": "rotated-fixture"},
+			},
+			map[string]interface{}{
+				"callback_name": "datadog", "callback_type": "failure",
+				"callback_vars": map[string]interface{}{"dd_api_key": "litellm_enc::dd"},
+			},
+		},
+	}
+	if got := patchPayload["metadata"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("PATCH metadata = %#v, want %#v", got, want)
+	}
+}
+
+func TestTeamUpdatePatchRemovesLastLoggingCallbackWithNull(t *testing.T) {
+	var patchPayload map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/team/team-1":
+			_ = json.NewDecoder(r.Body).Decode(&patchPayload)
+			w.Write([]byte(`{"team_id":"team-1"}`))
+		case r.URL.Path == endpointTeamInfo:
+			w.Write([]byte(`{"team_info":{"team_id":"team-1","team_alias":"insights","metadata":{
+				"logging":[{"callback_name":"langfuse","callback_type":"success","callback_vars":{"langfuse_secret_key":"litellm_enc::old"}}]
+			}}}`))
+		case r.URL.Path == endpointTeamPermissionsList:
+			w.Write([]byte(`{"team_id":"team-1","team_member_permissions":[],"all_available_permissions":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	res := ResourceLiteLLMTeam()
+	prior := &terraform.InstanceState{ID: "team-1", Attributes: map[string]string{
+		"team_alias":         "insights",
+		"logging_callback.#": "1", "logging_callback.0.callback_name": "langfuse",
+		"logging_callback.0.callback_type": "success", "logging_callback.0.callback_vars_wo_version": "1",
+	}}
+	config := terraform.NewResourceConfigRaw(map[string]interface{}{"team_alias": "insights"})
+	client := NewClient(srv.URL, "test-key", true)
+	diff, err := res.Diff(context.Background(), prior, config, client)
+	if err != nil || diff == nil {
+		t.Fatalf("expected diff, got %v, err %v", diff, err)
+	}
+	if _, diags := res.Apply(context.Background(), prior, diff, client); diags.HasError() {
+		t.Fatalf("apply failed: %v", diags)
+	}
+
+	want := map[string]interface{}{"logging": nil}
+	if got := patchPayload["metadata"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("PATCH metadata = %#v, want %#v", got, want)
+	}
+}
+
+func TestTeamUpdateFallsBackToLegacyPostOn404And405(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var legacyPayload map[string]interface{}
+			patchCalled := false
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodPatch && r.URL.Path == "/team/team-1":
+					patchCalled = true
+					w.WriteHeader(status)
+					w.Write([]byte(`{"detail":"Not Found"}`))
+				case r.Method == http.MethodPost && r.URL.Path == endpointTeamUpdate:
+					_ = json.NewDecoder(r.Body).Decode(&legacyPayload)
+					w.Write([]byte(`{}`))
+				case r.URL.Path == endpointTeamInfo:
+					w.Write([]byte(`{"team_info":{"team_id":"team-1","team_alias":"insights","metadata":{"department":"eng","ui_only":{"k":"v"}}}}`))
+				case r.URL.Path == endpointTeamPermissionsList:
+					w.Write([]byte(`{"team_id":"team-1","team_member_permissions":[],"all_available_permissions":[]}`))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			d := teamUpdateData(t,
+				map[string]interface{}{"team_alias": "insights", "metadata": map[string]interface{}{"department": "eng"}},
+				map[string]interface{}{"team_alias": "insights", "metadata": map[string]interface{}{"department": "platform"}},
+			)
+			if err := resourceLiteLLMTeamUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("update failed: %v", err)
+			}
+			if !patchCalled {
+				t.Fatal("expected PATCH to be attempted before fallback")
+			}
+			want := map[string]interface{}{
+				"department": "platform",
+				"ui_only":    map[string]interface{}{"k": "v"},
+			}
+			if got := legacyPayload["metadata"]; !reflect.DeepEqual(got, want) {
+				t.Errorf("fallback POST metadata = %#v, want %#v", got, want)
+			}
+		})
+	}
+}
+
+func TestTeamUpdateDoesNotFallBackOn500(t *testing.T) {
+	legacyCalled := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/team/team-1":
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte(`{"error":"boom"}`))
+		case r.URL.Path == endpointTeamUpdate:
+			legacyCalled = true
+			w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	d := teamUpdateData(t,
+		map[string]interface{}{"team_alias": "insights", "metadata": map[string]interface{}{"department": "eng"}},
+		map[string]interface{}{"team_alias": "insights", "metadata": map[string]interface{}{"department": "platform"}},
+	)
+	if err := resourceLiteLLMTeamUpdate(d, NewClient(srv.URL, "test-key", true)); err == nil {
+		t.Fatal("expected error on 500 from PATCH")
+	}
+	if legacyCalled {
+		t.Error("fallback POST /team/update should not be called on 500")
+	}
+}
+
+func TestTeamPatchReplacingLoggingCallbacksWithLegacyMetadataLogging(t *testing.T) {
+	var patchPayload map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/team/team-1":
+			_ = json.NewDecoder(r.Body).Decode(&patchPayload)
+			w.Write([]byte(`{"team_id":"team-1"}`))
+		case r.URL.Path == endpointTeamInfo:
+			w.Write([]byte(`{"team_id":"team-1","team_info":{"team_id":"team-1","team_alias":"insights","metadata":{"logging":[{"callback_name":"langfuse","callback_type":"success"}]}}}`))
+		case r.URL.Path == endpointTeamPermissionsList:
+			w.Write([]byte(`{"team_id":"team-1","team_member_permissions":[],"all_available_permissions":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	res := ResourceLiteLLMTeam()
+	priorData := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"team_alias": "insights",
+		loggingCallbackAttr: []interface{}{
+			map[string]interface{}{
+				"callback_name": "langfuse",
+				"callback_type": "success",
+			},
+		},
+	})
+	priorData.SetId("team-1")
+	prior := priorData.State()
+	config := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias": "insights",
+		"metadata":   map[string]interface{}{"logging": "[]"},
+	})
+	diff, err := res.Diff(context.Background(), prior, config, nil)
+	if err != nil {
+		t.Fatalf("diff failed: %v", err)
+	}
+	d, err := schema.InternalMap(res.Schema).Data(prior, diff)
+	if err != nil {
+		t.Fatalf("data failed: %v", err)
+	}
+
+	if err := resourceLiteLLMTeamUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+
+	want := map[string]interface{}{"logging": "[]"}
+	if got := patchPayload["metadata"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("PATCH metadata = %#v, want %#v", got, want)
+	}
+}
+
+func teamRawConfigWithNulls(res *schema.Resource, overrides map[string]cty.Value) cty.Value {
+	attrTypes := res.CoreConfigSchema().ImpliedType().AttributeTypes()
+	vals := make(map[string]cty.Value, len(attrTypes))
+	for name, ty := range attrTypes {
+		if v, ok := overrides[name]; ok {
+			vals[name] = v
+		} else {
+			vals[name] = cty.NullVal(ty)
+		}
+	}
+	return cty.ObjectVal(vals)
+}
+
+func TestTeamCreateAndUpdateSendsExplicitZeroLimits(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{
+		"team_id": "team-1",
+		"team_info": {
+			"team_id": "team-1",
+			"team_alias": "eng",
+			"tpm_limit": 0,
+			"rpm_limit": 0,
+			"max_budget": 0,
+			"soft_budget": 0,
+			"team_member_budget": 0,
+			"team_member_rpm_limit": 0,
+			"team_member_tpm_limit": 0
+		}
+	}`)
+	defer srv.Close()
+
+	res := ResourceLiteLLMTeam()
+	client := NewClient(srv.URL, "test-key", true)
+	zeroRaw := map[string]interface{}{
+		"team_id":               "team-1",
+		"team_alias":            "eng",
+		"tpm_limit":             0,
+		"rpm_limit":             0,
+		"max_budget":            0.0,
+		"soft_budget":           0.0,
+		"team_member_budget":    0.0,
+		"team_member_rpm_limit": 0,
+		"team_member_tpm_limit": 0,
+	}
+	zeroCty := teamRawConfigWithNulls(res, map[string]cty.Value{
+		"team_id":               cty.StringVal("team-1"),
+		"team_alias":            cty.StringVal("eng"),
+		"tpm_limit":             cty.NumberIntVal(0),
+		"rpm_limit":             cty.NumberIntVal(0),
+		"max_budget":            cty.NumberFloatVal(0),
+		"soft_budget":           cty.NumberFloatVal(0),
+		"team_member_budget":    cty.NumberFloatVal(0),
+		"team_member_rpm_limit": cty.NumberIntVal(0),
+		"team_member_tpm_limit": cty.NumberIntVal(0),
+	})
+
+	diff, err := res.Diff(context.Background(), nil, terraform.NewResourceConfigRaw(zeroRaw), client)
+	if err != nil {
+		t.Fatalf("create diff failed: %v", err)
+	}
+	diff.RawConfig = zeroCty
+	if _, diags := res.Apply(context.Background(), nil, diff, client); diags.HasError() {
+		t.Fatalf("create apply failed: %v", diags)
+	}
+	for _, field := range []string{
+		"tpm_limit", "rpm_limit", "max_budget", "soft_budget",
+		"team_member_budget", "team_member_rpm_limit", "team_member_tpm_limit",
+	} {
+		got, ok := captured[field]
+		if !ok || got != float64(0) {
+			t.Errorf("create payload %s = %v (present=%v), want 0", field, got, ok)
+		}
+	}
+
+	captured = nil
+	priorData := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"team_id":               "team-1",
+		"team_alias":            "eng",
+		"tpm_limit":             1000,
+		"rpm_limit":             10,
+		"max_budget":            50.0,
+		"soft_budget":           25.0,
+		"team_member_budget":    5.0,
+		"team_member_rpm_limit": 10,
+		"team_member_tpm_limit": 200,
+	})
+	priorData.SetId("team-1")
+	updateDiff, err := res.Diff(context.Background(), priorData.State(), terraform.NewResourceConfigRaw(zeroRaw), client)
+	if err != nil {
+		t.Fatalf("update diff failed: %v", err)
+	}
+	updateDiff.RawConfig = zeroCty
+	if _, diags := res.Apply(context.Background(), priorData.State(), updateDiff, client); diags.HasError() {
+		t.Fatalf("update apply failed: %v", diags)
+	}
+	for _, field := range []string{
+		"tpm_limit", "rpm_limit", "max_budget", "soft_budget",
+		"team_member_budget", "team_member_rpm_limit", "team_member_tpm_limit",
+	} {
+		got, ok := captured[field]
+		if !ok || got != float64(0) {
+			t.Errorf("update payload %s = %v (present=%v), want 0", field, got, ok)
+		}
+	}
+}
+
+func TestTeamUpdateClearsLimitsViaClearFields(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{
+		"team_id": "team-1",
+		"team_info": {
+			"team_id": "team-1",
+			"team_alias": "eng",
+			"tpm_limit": null,
+			"rpm_limit": null,
+			"max_budget": null,
+			"soft_budget": null,
+			"budget_duration": null,
+			"budget_limits": [],
+			"models": [],
+			"team_member_budget": null,
+			"team_member_budget_duration": null,
+			"team_member_rpm_limit": null,
+			"team_member_tpm_limit": null,
+			"team_member_key_duration": "",
+			"model_rpm_limit": {},
+			"model_tpm_limit": {}
+		}
+	}`)
+	defer srv.Close()
+
+	res := ResourceLiteLLMTeam()
+	client := NewClient(srv.URL, "test-key", true)
+	priorData := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"team_id":                      "team-1",
+		"team_alias":                   "eng",
+		"tpm_limit":                    1000,
+		"rpm_limit":                    10,
+		"max_budget":                   50.0,
+		"soft_budget":                  25.0,
+		"budget_duration":              "30d",
+		"budget_limits":                []interface{}{map[string]interface{}{"budget_duration": "1d", "max_budget": 10.0}},
+		"models":                       []interface{}{"gpt-4o-mini"},
+		"team_member_budget":           5.0,
+		"team_member_budget_duration":  "7d",
+		"team_member_rpm_limit":        10,
+		"team_member_tpm_limit":        200,
+		"team_member_key_duration":     "14d",
+		"team_member_model_max_budget": `{"gpt-4o-mini": {"budget_limit": 5, "time_period": "1d"}}`,
+		"model_rpm_limit":              map[string]interface{}{"gpt-4o-mini": 10},
+		"model_tpm_limit":              map[string]interface{}{"gpt-4o-mini": 500},
+	})
+	priorData.SetId("team-1")
+
+	allClearable := make([]interface{}, len(teamClearableFieldOrder))
+	allClearableCty := make([]cty.Value, len(teamClearableFieldOrder))
+	for i, f := range teamClearableFieldOrder {
+		allClearable[i] = f
+		allClearableCty[i] = cty.StringVal(f)
+	}
+	clearCfg := map[string]interface{}{
+		"team_id":      "team-1",
+		"team_alias":   "eng",
+		"clear_fields": allClearable,
+	}
+	diff, err := res.Diff(context.Background(), priorData.State(), terraform.NewResourceConfigRaw(clearCfg), client)
+	if err != nil {
+		t.Fatalf("diff failed: %v", err)
+	}
+	diff.RawConfig = teamRawConfigWithNulls(res, map[string]cty.Value{
+		"team_id":      cty.StringVal("team-1"),
+		"team_alias":   cty.StringVal("eng"),
+		"clear_fields": cty.SetVal(allClearableCty),
+	})
+	nextState, diags := res.Apply(context.Background(), priorData.State(), diff, client)
+	if diags.HasError() {
+		t.Fatalf("apply failed: %v", diags)
+	}
+
+	for _, field := range []string{
+		"tpm_limit", "rpm_limit", "max_budget", "soft_budget", "budget_duration",
+		"team_member_budget", "team_member_budget_duration", "team_member_rpm_limit", "team_member_tpm_limit",
+	} {
+		got, ok := captured[field]
+		if !ok || got != nil {
+			t.Errorf("payload %s = %v (present=%v), want explicit null", field, got, ok)
+		}
+	}
+	for _, field := range []string{"budget_limits", "models"} {
+		got, ok := captured[field]
+		if !ok || !reflect.DeepEqual(got, []interface{}{}) {
+			t.Errorf("payload %s = %v (present=%v), want []", field, got, ok)
+		}
+	}
+	for _, field := range []string{"model_rpm_limit", "model_tpm_limit", "team_member_model_max_budget"} {
+		got, ok := captured[field]
+		if !ok || !reflect.DeepEqual(got, map[string]interface{}{}) {
+			t.Errorf("payload %s = %v (present=%v), want {}", field, got, ok)
+		}
+	}
+	if got, ok := captured["team_member_key_duration"]; !ok || got != "" {
+		t.Errorf("payload team_member_key_duration = %v (present=%v), want empty string", got, ok)
+	}
+
+	followUp, err := res.Diff(context.Background(), nextState, terraform.NewResourceConfigRaw(clearCfg), client)
+	if err != nil {
+		t.Fatalf("follow-up diff failed: %v", err)
+	}
+	if followUp != nil && !followUp.Empty() {
+		t.Fatalf("expected empty plan after clear, got %v", followUp)
+	}
+}
+
+func TestTeamOmittedLimitsPreserveUIManagedValuesWithNoDiff(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{
+		"team_id": "team-1",
+		"team_info": {
+			"team_id": "team-1",
+			"team_alias": "eng-v2",
+			"tpm_limit": 1000,
+			"rpm_limit": 10,
+			"max_budget": 50.0,
+			"soft_budget": 25.0,
+			"budget_duration": "30d",
+			"models": ["gpt-4o-mini"],
+			"model_rpm_limit": {"gpt-4o-mini": 10}
+		}
+	}`)
+	defer srv.Close()
+
+	res := ResourceLiteLLMTeam()
+	client := NewClient(srv.URL, "test-key", true)
+	priorData := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"team_id":    "team-1",
+		"team_alias": "eng",
+	})
+	priorData.SetId("team-1")
+	if err := resourceLiteLLMTeamRead(priorData, client); err != nil {
+		t.Fatalf("refresh read failed: %v", err)
+	}
+	priorData.Set("team_alias", "eng")
+
+	unchangedDiff, err := res.Diff(context.Background(), priorData.State(), terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_id":    "team-1",
+		"team_alias": "eng",
+	}), client)
+	if err != nil {
+		t.Fatalf("unchanged diff failed: %v", err)
+	}
+	if unchangedDiff != nil && !unchangedDiff.Empty() {
+		t.Fatalf("expected no diff when UI-managed limits are omitted, got %v", unchangedDiff)
+	}
+
+	aliasUpdateCfg := map[string]interface{}{
+		"team_id":    "team-1",
+		"team_alias": "eng-v2",
+	}
+	updateDiff, err := res.Diff(context.Background(), priorData.State(), terraform.NewResourceConfigRaw(aliasUpdateCfg), client)
+	if err != nil {
+		t.Fatalf("alias update diff failed: %v", err)
+	}
+	updateDiff.RawConfig = teamRawConfigWithNulls(res, map[string]cty.Value{
+		"team_id":    cty.StringVal("team-1"),
+		"team_alias": cty.StringVal("eng-v2"),
+	})
+	if _, diags := res.Apply(context.Background(), priorData.State(), updateDiff, client); diags.HasError() {
+		t.Fatalf("alias update apply failed: %v", diags)
+	}
+	for _, field := range []string{
+		"tpm_limit", "rpm_limit", "max_budget", "soft_budget", "budget_duration", "models", "model_rpm_limit",
+	} {
+		if _, present := captured[field]; present {
+			t.Errorf("omitted field %s should not be sent in /team/update payload, got %v", field, captured[field])
+		}
+	}
+}
+
+func TestTeamClearFieldsRejectsUnknownField(t *testing.T) {
+	res := ResourceLiteLLMTeam()
+	diags := res.Validate(terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias":   "eng",
+		"clear_fields": []interface{}{"not_a_real_field"},
+	}))
+	if !diags.HasError() {
+		t.Error("expected validation error for unknown clear_fields entry")
+	}
+}
+
+func TestTeamReadClearsNullLimitsFromState(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{
+		"team_id": "team-1",
+		"team_info": {
+			"team_id": "team-1",
+			"team_alias": "eng",
+			"tpm_limit": null,
+			"rpm_limit": null,
+			"max_budget": null,
+			"budget_duration": null,
+			"models": null,
+			"team_member_budget": null,
+			"team_member_budget_duration": null,
+			"team_member_rpm_limit": null,
+			"team_member_tpm_limit": null,
+			"team_member_key_duration": null,
+			"model_rpm_limit": null,
+			"model_tpm_limit": null
+		}
+	}`)
+	defer srv.Close()
+
+	d := newTeamResourceData(t, map[string]interface{}{
+		"team_alias":                  "eng",
+		"tpm_limit":                   1000,
+		"rpm_limit":                   10,
+		"max_budget":                  50.0,
+		"budget_duration":             "30d",
+		"models":                      []interface{}{"gpt-4o-mini"},
+		"team_member_budget":          5.0,
+		"team_member_budget_duration": "7d",
+		"team_member_rpm_limit":       10,
+		"team_member_tpm_limit":       200,
+		"team_member_key_duration":    "14d",
+		"model_rpm_limit":             map[string]interface{}{"gpt-4o-mini": 10},
+		"model_tpm_limit":             map[string]interface{}{"gpt-4o-mini": 500},
+	})
+	d.SetId("team-1")
+
+	if err := resourceLiteLLMTeamRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if got := d.Get("tpm_limit").(int); got != 0 {
+		t.Errorf("tpm_limit = %d, want 0", got)
+	}
+	if got := d.Get("rpm_limit").(int); got != 0 {
+		t.Errorf("rpm_limit = %d, want 0", got)
+	}
+	if got := d.Get("max_budget").(float64); got != 0 {
+		t.Errorf("max_budget = %v, want 0", got)
+	}
+	if got := d.Get("budget_duration").(string); got != "" {
+		t.Errorf("budget_duration = %q, want empty", got)
+	}
+	if got := d.Get("models").([]interface{}); len(got) != 0 {
+		t.Errorf("models = %v, want empty", got)
+	}
+	if got := d.Get("team_member_budget").(float64); got != 0 {
+		t.Errorf("team_member_budget = %v, want 0", got)
+	}
+	if got := d.Get("team_member_budget_duration").(string); got != "" {
+		t.Errorf("team_member_budget_duration = %q, want empty", got)
+	}
+	if got := d.Get("team_member_rpm_limit").(int); got != 0 {
+		t.Errorf("team_member_rpm_limit = %d, want 0", got)
+	}
+	if got := d.Get("team_member_tpm_limit").(int); got != 0 {
+		t.Errorf("team_member_tpm_limit = %d, want 0", got)
+	}
+	if got := d.Get("team_member_key_duration").(string); got != "" {
+		t.Errorf("team_member_key_duration = %q, want empty", got)
+	}
+	if got := d.Get("model_rpm_limit").(map[string]interface{}); len(got) != 0 {
+		t.Errorf("model_rpm_limit = %v, want empty", got)
+	}
+	if got := d.Get("model_tpm_limit").(map[string]interface{}); len(got) != 0 {
+		t.Errorf("model_tpm_limit = %v, want empty", got)
+	}
+}
+
+func TestTeamReadMapsMemberLimitsFromBudgetTableAndMetadata(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{
+		"team_id": "team-1",
+		"team_info": {
+			"team_id": "team-1",
+			"team_alias": "eng",
+			"metadata": {
+				"department": "platform",
+				"team_member_key_duration": "14d"
+			},
+			"team_member_budget_table": {
+				"max_budget": 25.5,
+				"budget_duration": "30d",
+				"rpm_limit": 40,
+				"tpm_limit": 5000
+			}
+		}
+	}`)
+	defer srv.Close()
+
+	d := newTeamResourceData(t, map[string]interface{}{
+		"team_alias": "eng",
+		"metadata":   map[string]interface{}{"department": "platform"},
+	})
+	d.SetId("team-1")
+
+	if err := resourceLiteLLMTeamRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if got := d.Get("team_member_budget").(float64); got != 25.5 {
+		t.Errorf("team_member_budget = %v, want 25.5", got)
+	}
+	if got := d.Get("team_member_budget_duration").(string); got != "30d" {
+		t.Errorf("team_member_budget_duration = %q, want 30d", got)
+	}
+	if got := d.Get("team_member_rpm_limit").(int); got != 40 {
+		t.Errorf("team_member_rpm_limit = %d, want 40", got)
+	}
+	if got := d.Get("team_member_tpm_limit").(int); got != 5000 {
+		t.Errorf("team_member_tpm_limit = %d, want 5000", got)
+	}
+	if got := d.Get("team_member_key_duration").(string); got != "14d" {
+		t.Errorf("team_member_key_duration = %q, want 14d", got)
+	}
+	meta := d.Get("metadata").(map[string]interface{})
+	if _, leaked := meta["team_member_key_duration"]; leaked {
+		t.Errorf("metadata leaked team_member_key_duration: %v", meta)
+	}
+	if meta["department"] != "platform" {
+		t.Errorf("metadata department = %v, want platform", meta["department"])
+	}
+
+	dDeclared := newTeamResourceData(t, map[string]interface{}{
+		"team_alias": "eng",
+		"metadata":   map[string]interface{}{"department": "platform", "team_member_key_duration": "14d"},
+	})
+	dDeclared.SetId("team-1")
+	if err := resourceLiteLLMTeamRead(dDeclared, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("read with declared metadata failed: %v", err)
+	}
+	declaredMeta := dDeclared.Get("metadata").(map[string]interface{})
+	if declaredMeta["team_member_key_duration"] != "14d" {
+		t.Errorf("declared metadata team_member_key_duration = %v, want 14d", declaredMeta["team_member_key_duration"])
+	}
+}
+
+func TestTeamUpdateMetadataPreservesOmittedModelLimitsAndKeyDuration(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{
+		"team_id": "team-1",
+		"team_info": {
+			"team_id": "team-1",
+			"team_alias": "eng",
+			"metadata": {
+				"department": "old",
+				"model_rpm_limit": {"gpt-4": 60},
+				"model_tpm_limit": {"gpt-4": 60000},
+				"team_member_key_duration": "7d"
+			}
+		}
+	}`)
+	defer srv.Close()
+
+	res := ResourceLiteLLMTeam()
+	client := NewClient(srv.URL, "test-key", true)
+	priorData := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"team_alias":               "eng",
+		"metadata":                 map[string]interface{}{"department": "old"},
+		"model_rpm_limit":          map[string]interface{}{"gpt-4": 60},
+		"model_tpm_limit":          map[string]interface{}{"gpt-4": 60000},
+		"team_member_key_duration": "7d",
+	})
+	priorData.SetId("team-1")
+	prior := priorData.State()
+
+	updateCfg := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias": "eng",
+		"metadata":   map[string]interface{}{"department": "new"},
+	})
+	diff, err := res.Diff(context.Background(), prior, updateCfg, client)
+	if err != nil {
+		t.Fatalf("update diff failed: %v", err)
+	}
+	diff.RawConfig = teamRawConfigWithNulls(res, map[string]cty.Value{
+		"team_alias": cty.StringVal("eng"),
+		"metadata":   cty.MapVal(map[string]cty.Value{"department": cty.StringVal("new")}),
+	})
+	if _, diags := res.Apply(context.Background(), prior, diff, client); diags.HasError() {
+		t.Fatalf("update apply failed: %v", diags)
+	}
+
+	meta, ok := captured["metadata"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected metadata map in payload, got %#v", captured["metadata"])
+	}
+	if meta["department"] != "new" {
+		t.Errorf("metadata.department = %v, want new", meta["department"])
+	}
+	if !reflect.DeepEqual(meta["model_rpm_limit"], map[string]interface{}{"gpt-4": float64(60)}) {
+		t.Errorf("metadata.model_rpm_limit = %#v, want preserved gpt-4:60", meta["model_rpm_limit"])
+	}
+	if !reflect.DeepEqual(meta["model_tpm_limit"], map[string]interface{}{"gpt-4": float64(60000)}) {
+		t.Errorf("metadata.model_tpm_limit = %#v, want preserved gpt-4:60000", meta["model_tpm_limit"])
+	}
+	if meta["team_member_key_duration"] != "7d" {
+		t.Errorf("metadata.team_member_key_duration = %v, want preserved 7d", meta["team_member_key_duration"])
+	}
+
+	captured = nil
+	clearCfg := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias":   "eng",
+		"metadata":     map[string]interface{}{"department": "cleared"},
+		"clear_fields": []interface{}{"model_rpm_limit", "team_member_key_duration"},
+	})
+	clearDiff, err := res.Diff(context.Background(), prior, clearCfg, client)
+	if err != nil {
+		t.Fatalf("clear diff failed: %v", err)
+	}
+	clearDiff.RawConfig = teamRawConfigWithNulls(res, map[string]cty.Value{
+		"team_alias":   cty.StringVal("eng"),
+		"metadata":     cty.MapVal(map[string]cty.Value{"department": cty.StringVal("cleared")}),
+		"clear_fields": cty.SetVal([]cty.Value{cty.StringVal("model_rpm_limit"), cty.StringVal("team_member_key_duration")}),
+	})
+	if _, diags := res.Apply(context.Background(), prior, clearDiff, client); diags.HasError() {
+		t.Fatalf("clear apply failed: %v", diags)
+	}
+	clearMeta := captured["metadata"].(map[string]interface{})
+	if _, stillThere := clearMeta["model_rpm_limit"]; stillThere {
+		t.Errorf("cleared model_rpm_limit should be dropped from metadata, got %#v", clearMeta)
+	}
+	if _, stillThere := clearMeta["team_member_key_duration"]; stillThere {
+		t.Errorf("cleared team_member_key_duration should be dropped from metadata, got %#v", clearMeta)
+	}
+	if !reflect.DeepEqual(clearMeta["model_tpm_limit"], map[string]interface{}{"gpt-4": float64(60000)}) {
+		t.Errorf("unlisted model_tpm_limit should stay preserved in metadata, got %#v", clearMeta["model_tpm_limit"])
+	}
+}
+
+func TestTeamRouterSettingsFallbacksLifecyclePreservesOtherSettings(t *testing.T) {
+	var captured map[string]interface{}
+	serverAlias := "insights"
+	serverRouterSettings := map[string]interface{}{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case endpointTeamNew, endpointTeamUpdate:
+			var payload map[string]interface{}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode team payload: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			captured = payload
+			if alias, ok := payload["team_alias"].(string); ok {
+				serverAlias = alias
+			}
+			if rs, ok := payload["router_settings"].(map[string]interface{}); ok {
+				serverRouterSettings = rs
+			}
+			w.Write([]byte(`{}`))
+		case endpointTeamInfo:
+			if err := json.NewEncoder(w).Encode(map[string]interface{}{
+				"team_id": "team-1",
+				"team_info": map[string]interface{}{
+					"team_id":         "team-1",
+					"team_alias":      serverAlias,
+					"router_settings": serverRouterSettings,
+				},
+			}); err != nil {
+				t.Errorf("encode team info: %v", err)
+			}
+		case endpointTeamPermissionsList:
+			w.Write([]byte(`{"team_id":"team-1","team_member_permissions":[],"all_available_permissions":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "test-key", true)
+	res := ResourceLiteLLMTeam()
+
+	initial := []interface{}{
+		map[string]interface{}{
+			"model":           "gpt-4",
+			"fallback_models": []interface{}{"gpt-4o", "claude-3-5-sonnet"},
+		},
+	}
+	config := func(alias string, fallbacks ...interface{}) map[string]interface{} {
+		raw := map[string]interface{}{"team_id": "team-1", "team_alias": alias}
+		if len(fallbacks) > 0 {
+			raw["router_settings_fallbacks"] = fallbacks
+		}
+		return raw
+	}
+	plan := func(d *schema.ResourceData, raw map[string]interface{}) *terraform.InstanceDiff {
+		t.Helper()
+		diff, err := res.Diff(context.Background(), d.State(), terraform.NewResourceConfigRaw(raw), client)
+		if err != nil {
+			t.Fatalf("diff failed: %v", err)
+		}
+		return diff
+	}
+	applyUpdate := func(d *schema.ResourceData, raw map[string]interface{}) *schema.ResourceData {
+		t.Helper()
+		diff := plan(d, raw)
+		if diff == nil || diff.Empty() {
+			t.Fatal("expected a non-empty diff")
+		}
+		next, err := schema.InternalMap(res.Schema).Data(d.State(), diff)
+		if err != nil {
+			t.Fatalf("data failed: %v", err)
+		}
+		if err := resourceLiteLLMTeamUpdate(next, client); err != nil {
+			t.Fatalf("update failed: %v", err)
+		}
+		return next
+	}
+
+	d := newTeamResourceData(t, config("insights", initial...))
+	if err := resourceLiteLLMTeamCreate(d, client); err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	wantCreateRS := map[string]interface{}{
+		"fallbacks": []interface{}{
+			map[string]interface{}{"gpt-4": []interface{}{"gpt-4o", "claude-3-5-sonnet"}},
+		},
+	}
+	if got := captured["router_settings"]; !reflect.DeepEqual(got, wantCreateRS) {
+		t.Fatalf("create router_settings = %#v, want %#v", got, wantCreateRS)
+	}
+	if diff := plan(d, config("insights", initial...)); diff != nil && !diff.Empty() {
+		t.Fatalf("expected no diff after create, got %v", diff)
+	}
+
+	serverRouterSettings["num_retries"] = float64(3)
+	serverRouterSettings["model_group_alias"] = map[string]interface{}{"fast": "gpt-4o-mini"}
+	serverRouterSettings["fallbacks"] = []interface{}{
+		map[string]interface{}{"gpt-4": []interface{}{"out-of-band-model"}},
+	}
+
+	if err := resourceLiteLLMTeamRead(d, client); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	wantDrifted := []interface{}{
+		map[string]interface{}{
+			"model":           "gpt-4",
+			"fallback_models": []interface{}{"out-of-band-model"},
+		},
+	}
+	if got := d.Get("router_settings_fallbacks"); !reflect.DeepEqual(got, wantDrifted) {
+		t.Fatalf("read drifted fallbacks = %#v, want %#v", got, wantDrifted)
+	}
+
+	updated := []interface{}{
+		map[string]interface{}{
+			"model":           "gpt-4",
+			"fallback_models": []interface{}{"claude-3-5-sonnet"},
+		},
+		map[string]interface{}{
+			"model":           "gpt-4o",
+			"fallback_models": []interface{}{"gpt-4o-mini"},
+		},
+	}
+	d = applyUpdate(d, config("insights", updated...))
+	wantUpdateRS := map[string]interface{}{
+		"num_retries":       float64(3),
+		"model_group_alias": map[string]interface{}{"fast": "gpt-4o-mini"},
+		"fallbacks": []interface{}{
+			map[string]interface{}{"gpt-4": []interface{}{"claude-3-5-sonnet"}},
+			map[string]interface{}{"gpt-4o": []interface{}{"gpt-4o-mini"}},
+		},
+	}
+	if got := captured["router_settings"]; !reflect.DeepEqual(got, wantUpdateRS) {
+		t.Fatalf("update router_settings = %#v, want %#v", got, wantUpdateRS)
+	}
+
+	d = applyUpdate(d, config("insights-renamed", updated...))
+	if _, sent := captured["router_settings"]; sent {
+		t.Fatalf("unrelated update sent router_settings: %#v", captured["router_settings"])
+	}
+
+	d = applyUpdate(d, config("insights-renamed"))
+	wantClearedRS := map[string]interface{}{
+		"num_retries":       float64(3),
+		"model_group_alias": map[string]interface{}{"fast": "gpt-4o-mini"},
+	}
+	if got := captured["router_settings"]; !reflect.DeepEqual(got, wantClearedRS) {
+		t.Fatalf("clear router_settings = %#v, want %#v", got, wantClearedRS)
+	}
+	if diff := plan(d, config("insights-renamed")); diff != nil && !diff.Empty() {
+		t.Fatalf("expected no diff after clearing fallbacks, got %v", diff)
+	}
+}
+
+func TestTeamCreateOmitsRouterSettingsWhenFallbacksUnset(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{"team_id":"team-1","team_info":{"team_id":"team-1","team_alias":"insights"}}`)
+	defer srv.Close()
+
+	d := schema.TestResourceDataRaw(t, ResourceLiteLLMTeam().Schema, map[string]interface{}{
+		"team_alias": "insights",
+	})
+	if err := resourceLiteLLMTeamCreate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	if _, sent := captured["router_settings"]; sent {
+		t.Fatalf("create unexpectedly sent router_settings: %#v", captured["router_settings"])
+	}
+}
+
+func TestTeamRouterSettingsFallbacksUpdateAbortsWhenTeamInfoFails(t *testing.T) {
+	updateCalled := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case endpointTeamInfo:
+			w.WriteHeader(http.StatusInternalServerError)
+		case endpointTeamUpdate:
+			updateCalled = true
+			w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	res := ResourceLiteLLMTeam()
+	prior := &terraform.InstanceState{ID: "team-1", Attributes: map[string]string{
+		"team_alias": "insights",
+	}}
+	config := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias": "insights",
+		"router_settings_fallbacks": []interface{}{
+			map[string]interface{}{
+				"model":           "gpt-4",
+				"fallback_models": []interface{}{"gpt-4o"},
+			},
+		},
+	})
+	client := NewClient(srv.URL, "test-key", true)
+	diff, err := res.Diff(context.Background(), prior, config, client)
+	if err != nil {
+		t.Fatalf("diff failed: %v", err)
+	}
+	if _, diags := res.Apply(context.Background(), prior, diff, client); !diags.HasError() {
+		t.Fatal("expected update to fail when /team/info returns 500")
+	}
+	if updateCalled {
+		t.Fatal("/team/update was called despite /team/info failure")
+	}
+}
+
+func TestTeamRouterSettingsFallbacksValidationRejectsDuplicatesAndSelfFallback(t *testing.T) {
+	duplicateCfg := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias": "insights",
+		"router_settings_fallbacks": []interface{}{
+			map[string]interface{}{"model": "gpt-4", "fallback_models": []interface{}{"gpt-4o"}},
+			map[string]interface{}{"model": "gpt-4", "fallback_models": []interface{}{"claude-3-5-sonnet"}},
+		},
+	})
+	if _, err := ResourceLiteLLMTeam().Diff(context.Background(), nil, duplicateCfg, nil); err == nil {
+		t.Error("plan accepted duplicate model in router_settings_fallbacks")
+	}
+
+	selfFallbackCfg := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias": "insights",
+		"router_settings_fallbacks": []interface{}{
+			map[string]interface{}{"model": "gpt-4", "fallback_models": []interface{}{"gpt-4o", "gpt-4"}},
+		},
+	})
+	if _, err := ResourceLiteLLMTeam().Diff(context.Background(), nil, selfFallbackCfg, nil); err == nil {
+		t.Error("plan accepted model listing itself in fallback_models")
+	}
+}
+
+func TestTeamReadPreservesUndeclaredRouterSettingsFallbacks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case endpointTeamInfo:
+			w.Write([]byte(`{
+				"team_id": "team-1",
+				"team_info": {
+					"team_id": "team-1",
+					"team_alias": "insights",
+					"router_settings": {
+						"num_retries": 2,
+						"fallbacks": [{"gpt-4": ["gpt-4o"]}]
+					}
+				}
+			}`))
+		case endpointTeamPermissionsList:
+			w.Write([]byte(`{"team_id":"team-1","team_member_permissions":[],"all_available_permissions":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	res := ResourceLiteLLMTeam()
+	client := NewClient(srv.URL, "test-key", true)
+	d := newTeamResourceData(t, map[string]interface{}{
+		"team_id":    "team-1",
+		"team_alias": "insights",
+	})
+	d.SetId("team-1")
+	if err := resourceLiteLLMTeamRead(d, client); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if got := d.Get("router_settings_fallbacks").([]interface{}); len(got) != 0 {
+		t.Fatalf("read imported undeclared fallbacks into state: %#v", got)
+	}
+	cfg := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias": "insights",
+	})
+	diff, err := res.Diff(context.Background(), d.State(), cfg, client)
+	if err != nil {
+		t.Fatalf("diff failed: %v", err)
+	}
+	if diff != nil && !diff.Empty() {
+		t.Fatalf("expected no diff for undeclared fallbacks, got %v", diff)
 	}
 }

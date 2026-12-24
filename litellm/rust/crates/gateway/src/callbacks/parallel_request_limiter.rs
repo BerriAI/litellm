@@ -264,6 +264,11 @@ impl Caller {
                 user.map(|user| user.id().to_owned()),
                 key.limits().clone(),
             ),
+            auth_core::Credential::DatabaseUnavailable => (
+                None,
+                Some(auth_core::DATABASE_UNAVAILABLE_USER_ID.to_owned()),
+                KeyLimits::default(),
+            ),
             auth_core::Credential::Jwt { .. } => (None, None, KeyLimits::default()),
         };
         Self {

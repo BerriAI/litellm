@@ -2,16 +2,18 @@
 //! whole-call entry points over the live table
 
 mod query;
+mod shared;
 
 pub(crate) use query::{
     AdjustedCost, RateCard, RoutePricing, adjust, adjustment_config, bound, price, rates,
 };
+pub(crate) use shared::cost_per_second;
 
 use std::time::Duration;
 
 use crate::model_cost::row_fields;
 use jiff::Timestamp;
-use litellm_cost::call::CallContext;
+use litellm_cost::call::{CallContext, CompletionWindow};
 use litellm_cost::money::UnitPrice;
 use litellm_cost::price::{
     Adjustments, CacheReadMode, CacheTtl, Channel, InputUnit, Meter, OutputUnit, Residency,
@@ -185,12 +187,13 @@ impl RustTokenUsage {
 impl RustCallContext {
     /// `at` is the aware moment the call is billed at, for off-peak windows
     #[new]
-    #[pyo3(signature = (*, service_tier, data_residency, vertex_location, at))]
+    #[pyo3(signature = (*, service_tier, data_residency, vertex_location, at, completion_window=None))]
     fn new(
         service_tier: Option<&str>,
         data_residency: Option<&str>,
         vertex_location: Option<&str>,
         at: Timestamp,
+        completion_window: Option<&str>,
     ) -> Self {
         let residency = data_residency.map(str::to_lowercase);
         Self(CallContext {
@@ -206,6 +209,7 @@ impl RustCallContext {
                 .is_some_and(|location| location.to_lowercase() != "global"),
             speed: None,
             inference_geo: None,
+            completion_window: completion_window.and_then(CompletionWindow::named),
             at,
             overlay: None,
         })

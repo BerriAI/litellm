@@ -27,7 +27,6 @@ from litellm.types.litellm_params import RoutingStrategyName
 from litellm.types.router import (
     AlertingConfig,
     AllowedFailsPolicy,
-    AssistantsTypedDict,
     AutoRouterCapabilityLimit,
     CustomRoutingStrategyBase,
     Deployment,
@@ -58,8 +57,8 @@ if TYPE_CHECKING:
 def _router_init(
     self: object,
     model_list: list[DeploymentTypedDict] | Sequence[Mapping[str, object]] | None = None,
-    ## ASSISTANTS API ##
-    assistants_config: AssistantsTypedDict | None = None,
+    # TODO: drop this ignored slot once positional Router(...) arguments are no longer supported
+    assistants_config: Mapping[str, object] | None = None,
     ## SEARCH API ##
     search_tools: list[SearchToolTypedDict] | None = None,
     ## GUARDRAIL API ##
@@ -243,10 +242,6 @@ if TYPE_CHECKING:
     from typing import ParamSpec, overload
 
     import httpx
-    from openai.pagination import AsyncCursorPage
-    from openai.types.beta.assistant import Assistant
-    from openai.types.beta.assistant_deleted import AssistantDeleted
-    from openai.types.beta.threads.message import Message as OpenAIMessage
     from openai.types.file_deleted import FileDeleted
 
     from litellm.files.types import FileContentStreamingResult
@@ -258,7 +253,6 @@ if TYPE_CHECKING:
         HttpxBinaryResponseContent,
         OpenAIFileObject,
         ResponsesAPIResponse,
-        Thread,
     )
     from litellm.types.utils import EmbeddingResponse, LiteLLMBatch, LiteLLMFineTuningJob, ModelResponse
     from litellm.types.vector_stores import VectorStoreCreateResponse
@@ -305,14 +299,6 @@ if TYPE_CHECKING:
         async def acreate_batch(self, model: str, **kwargs: object) -> LiteLLMBatch: ...  # pyright: ignore[reportIncompatibleMethodOverride]  # see acompletion
         async def aretrieve_batch(self, model: str | None = None, **kwargs: object) -> LiteLLMBatch: ...  # pyright: ignore[reportIncompatibleMethodOverride]  # see acompletion
 
-        aget_assistants: Callable[..., Awaitable[AsyncCursorPage[Assistant]]]
-        acreate_assistants: Callable[..., Awaitable[Assistant]]
-        adelete_assistant: Callable[..., Awaitable[AssistantDeleted]]
-        acreate_thread: Callable[..., Awaitable[Thread]]
-        aget_thread: Callable[..., Awaitable[Thread]]
-        a_add_message: Callable[..., Awaitable[OpenAIMessage]]
-        aget_messages: Callable[..., Awaitable[AsyncCursorPage[OpenAIMessage]]]
-        arun_thread: Callable[..., Awaitable[object]]
         adecisions: Callable[..., Awaitable[OpenAIDecisionResponse | DecisionsResponse]]
         acreate_fine_tuning_job: Callable[..., Awaitable[LiteLLMFineTuningJob]]
         aretrieve_fine_tuning_job: Callable[..., Awaitable[LiteLLMFineTuningJob]]
@@ -496,7 +482,6 @@ else:
 
 __all__ = [
     "AllowedFailsPolicy",
-    "AssistantsTypedDict",
     "CustomRoutingStrategyBase",
     "Deployment",
     "LiteLLM_Params",

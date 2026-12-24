@@ -105,7 +105,7 @@ class _PROXY_BatchRedisRequests(CustomLogger):
                 return None
             if semantic_cache_policy(kwargs) is not None and not response_cache.should_use_cache(**kwargs):
                 return None
-            cache_key: Final = kwargs["cache_key"] if "cache_key" in kwargs else response_cache.get_cache_key(**kwargs)
+            cache_key: Final = response_cache.resolve_cache_key(kwargs)
             worker_cache: Final = self.in_memory_cache
             if not isinstance(cache_key, str) or worker_cache is None:
                 return None
