@@ -534,15 +534,18 @@ def _reported(attempt: StreamAttempt, items: Iterable[_ItemT]) -> Generator[_Ite
     attempt.report_success_sync()
 
 
-def _alogging_fallbacks(attempt: StreamAttempt, items: AsyncGenerator[_ItemT, None]) -> AsyncGenerator[_ItemT, None]:
+def _alogging_fallbacks(
+    attempt: StreamAttempt, items: AsyncGenerator[_ItemT, None], is_error: Callable[[_ItemT], bool] | None = None
+) -> AsyncGenerator[_ItemT, None]:
     """``items``, logging the fallbacks that led to the stream once it ends: failed when it raises or
-    its wrapper sent the caller an error (which logs them itself), successful when it finishes or its
-    reader leaves."""
+    sends the caller an ``is_error`` event, successful when it finishes or its reader leaves."""
     attempt.take_fallbacks()
 
     async def logged() -> AsyncGenerator[_ItemT, None]:
         try:
             async for item in items:
+                if is_error is not None and attempt.fallback_hops and is_error(item):
+                    await attempt.log_fallbacks(succeeded=False)
                 yield item
         except Exception:
             with anyio.CancelScope(shield=True):
@@ -556,12 +559,6 @@ def _alogging_fallbacks(attempt: StreamAttempt, items: AsyncGenerator[_ItemT, No
                     await attempt.log_fallbacks(succeeded=True)
 
     return logged()
-
-
-async def _log_fallbacks_failed(attempt: StreamAttempt, *, sent_error: bool) -> None:
-    """A stream that sends its caller an error event failed, though it raises nothing."""
-    if sent_error:
-        await attempt.log_fallbacks(succeeded=False)
 
 
 def _logging_fallbacks(attempt: StreamAttempt, items: Generator[_ItemT, None, None]) -> Generator[_ItemT, None, None]:
@@ -2379,7 +2376,6 @@ def wrap_anthropic_stream(
                 for buffered_chunk in buffered:
                     yield buffered_chunk
                 buffered = ()
-                await _log_fallbacks_failed(attempt, sent_error=error_event is not None)
                 yield (
                     _hop_error_frame(attempt, chunk, error_event, model, bridged_failure)
                     if error_event is not None and before_content
@@ -2402,7 +2398,11 @@ def wrap_anthropic_stream(
             await attempt.aclose_pod_lease()
 
     wrapper: Final = FallbackAwareAnthropicMessagesStream(
-        _alogging_fallbacks(attempt, stream_with_fallbacks()), source_iterator, attempt
+        _alogging_fallbacks(
+            attempt, stream_with_fallbacks(), lambda frame: parse_anthropic_error_event(frame) is not None
+        ),
+        source_iterator,
+        attempt,
     )
     attempt.hold_pod_lease()
     return wrapper
@@ -3019,9 +3019,6 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
                     yield held_event
                 held = ()
                 output_started = True
-                await _log_fallbacks_failed(
-                    attempt, sent_error=getattr(item, "type", None) in _RESPONSES_FAILURE_EVENT_TYPES
-                )
                 yield item
             for held_event in held:
                 yield held_event
@@ -3052,7 +3049,11 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
             await _close_responses_source(attempt, source_iterator)
 
     wrapper: Final = FallbackResponsesStreamWrapper(
-        _alogging_fallbacks(attempt, stream_with_fallbacks()), attempt, source_iterator
+        _alogging_fallbacks(
+            attempt, stream_with_fallbacks(), lambda item: getattr(item, "type", None) in _RESPONSES_FAILURE_EVENT_TYPES
+        ),
+        attempt,
+        source_iterator,
     )
     wrapper_ref: Final[_ResponsesWrapperRef] = weakref.ref(wrapper)
     return wrapper

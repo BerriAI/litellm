@@ -330,6 +330,7 @@ async def test_bridge_fallback_only_carries_relayed_reported_usage_with_counting
         else:
             bridge.collected_chat_completion_chunks.append({"model": "gpt-4o-mini", "choices": [], "usage": usage})
     else:
+
         def fail_builder(*_args: object, **_kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
             raise AssertionError("stream_chunk_builder should not run without reported usage")
 
@@ -609,3 +610,24 @@ async def test_a_streamed_fallback_that_sends_the_caller_an_error_event_is_logge
     _ = await read(stream)
 
     assert events.events == [(logged, "a")]
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_fallback_whose_retry_sends_the_caller_an_error_event_is_logged_as_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: Final = _FallbackEvents()
+    monkeypatch.setattr(litellm, "callbacks", [events])
+    host: Final = ScriptedHost()
+    host.answer("openai/a", rate_limit())
+    host.answer(
+        "openai/b", anthropic_stream(error_frame()), anthropic_stream(MESSAGE_START, text_delta("x"), error_frame())
+    )
+    core: Final = rust_core(
+        host, model_list=[deployment("a", "a"), deployment("b", "b")], fallbacks=[{"a": ["b"]}], num_retries=1
+    )
+
+    frames: Final = await collect_bytes(await _open_messages(core))
+
+    assert frames[-1] == error_frame()
+    assert events.events == [("failure", "a")]

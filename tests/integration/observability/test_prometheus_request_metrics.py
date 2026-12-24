@@ -7,6 +7,7 @@ from hashlib import sha256
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -35,6 +36,15 @@ _SINGLE_TOKEN: Final = "prometheus-single-token-endpoint"
 _CUT: Final = "prometheus-cut-stream-endpoint"
 _FINISHED: Final = "prometheus-finished-stream-endpoint"
 _ABANDONED: Final = "prometheus-abandoned-stream-endpoint"
+_CHAT: Final = "/chat/completions"
+_OTHER_SURFACES: Final = ("/v1/messages", "/v1/responses")
+_SURFACES: Final = MappingProxyType(
+    {
+        _CHAT: MappingProxyType({"messages": [{"role": "user", "content": "metrics"}]}),
+        "/v1/messages": MappingProxyType({"messages": [{"role": "user", "content": "metrics"}], "max_tokens": 16}),
+        "/v1/responses": MappingProxyType({"input": "metrics"}),
+    }
+)
 _END_USER: Final = f"prometheus-end-user-{uuid.uuid4().hex}"
 _STREAMED_TOKENS: Final = 5
 _PAUSE_SECONDS: Final = 0.3
@@ -76,6 +86,30 @@ def _streamed(completion_tokens: int) -> Reply:
     )
 
 
+def _event(event: dict[str, object]) -> bytes:
+    return f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+
+
+def _responses_stream(model: str) -> Reply:
+    response: Final = {"id": "resp_streamed", "object": "response", "created_at": 1, "model": model, "output": []}
+    message: Final = {"id": "msg_streamed", "type": "message", "role": "assistant", "status": "completed"}
+    text: Final = {"type": "output_text", "text": "token", "annotations": []}
+    usage: Final = {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4}
+    done: Final = {**response, "status": "completed", "output": [{**message, "content": [text]}], "usage": usage}
+    delta: Final = {"item_id": "msg_streamed", "output_index": 0, "content_index": 0, "delta": "token"}
+    return Reply(
+        content_type="text/event-stream",
+        chunks=(
+            _event(
+                {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress"}}
+            ),
+            _event({"type": "response.output_text.delta", "sequence_number": 1, **delta}),
+            _event({"type": "response.completed", "sequence_number": 2, "response": done}),
+        ),
+        abort_after=2 if model == "cut" else None,
+    )
+
+
 def _respond(request: Request) -> Reply:
     body: Final = json.loads(request.body)
     if body["model"] == "429":
@@ -83,6 +117,8 @@ def _respond(request: Request) -> Reply:
             status=429,
             body=json.dumps({"error": {"message": "rate limited", "type": "rate_limit_error", "code": "429"}}).encode(),
         )
+    if request.target.endswith("/responses"):
+        return _responses_stream(body["model"])
     if body["model"] == "cut":
         return Reply(
             content_type="text/event-stream",
@@ -131,6 +167,14 @@ def _config(directory: Path, upstream: Wire) -> Path:
         {"model_name": _FINISHED, "litellm_params": {"model": "openai/gpt-4o-mini", **params}},
         {"model_name": _ABANDONED, "litellm_params": {"model": "openai/gpt-4o-mini", **params}},
         {"model_name": _FAILING, "litellm_params": {"model": "openai/429", **params}},
+        *(
+            {"model_name": f"{_CUT}{surface}", "litellm_params": {"model": "openai/cut", **params}}
+            for surface in _OTHER_SURFACES
+        ),
+        *(
+            {"model_name": f"{_FINISHED}{surface}", "litellm_params": {"model": "openai/gpt-4o-mini", **params}}
+            for surface in _OTHER_SURFACES
+        ),
     ]
     configuration["litellm_settings"]["callbacks"] = ["prometheus"]
     configuration["litellm_settings"]["disable_end_user_cost_tracking_prometheus_only"] = True
@@ -285,15 +329,12 @@ def test_client_side_fallbacks_count_one_success_and_one_failure(rig: _Rig) -> N
     assert [sample.value for sample in lost] == [1.0]
 
 
-def _stream_through_fallback(rig: _Rig, fallback: str, *, leave_after_first_chunk: bool = False) -> str:
-    body: Final = {
-        "model": _LIMITED,
-        "messages": [{"role": "user", "content": f"metrics {uuid.uuid4().hex}"}],
-        "stream": True,
-        "fallbacks": [fallback],
-    }
+def _stream_through_fallback(
+    rig: _Rig, fallback: str, *, leave_after_first_chunk: bool = False, surface: str = _CHAT
+) -> str:
+    body: Final = {"model": _LIMITED, "stream": True, "fallbacks": [fallback], **_SURFACES[surface]}
     with rig.gateway.client.stream(
-        "POST", "/chat/completions", json=body, headers={"Authorization": f"Bearer {rig.gateway.key}"}
+        "POST", surface, json=body, headers={"Authorization": f"Bearer {rig.gateway.key}"}
     ) as response:
         assert response.status_code == 200, response.read()
         chunks: Final = response.iter_bytes()
@@ -320,6 +361,20 @@ def test_a_streamed_fallback_whose_stream_breaks_counts_as_failed(rig: _Rig) -> 
     assert 'data: {"error":' in _stream_through_fallback(rig, _CUT)
     counted: Final = eventually(lambda: _fallbacks(rig, _CUT), lambda seen: any(seen.values()), seconds=30)
     assert counted == {SUCCESSFUL_FALLBACKS: [], FAILED_FALLBACKS: [1.0]}
+
+
+@pytest.mark.parametrize("surface", _OTHER_SURFACES)
+def test_a_streamed_fallback_on_the_messages_and_responses_endpoints_counts_as_its_stream_turned_out(
+    rig: _Rig, surface: str
+) -> None:
+    finished: Final = f"{_FINISHED}{surface}"
+    cut: Final = f"{_CUT}{surface}"
+    assert "token" in _stream_through_fallback(rig, finished, surface=surface)
+    assert "error" in _stream_through_fallback(rig, cut, surface=surface)
+    ended: Final = eventually(lambda: _fallbacks(rig, finished), lambda seen: any(seen.values()), seconds=30)
+    broke: Final = eventually(lambda: _fallbacks(rig, cut), lambda seen: any(seen.values()), seconds=30)
+    assert ended == {SUCCESSFUL_FALLBACKS: [1.0], FAILED_FALLBACKS: []}
+    assert broke == {SUCCESSFUL_FALLBACKS: [], FAILED_FALLBACKS: [1.0]}
 
 
 def test_a_streamed_fallback_the_client_leaves_midway_counts_as_successful_once(rig: _Rig) -> None:
