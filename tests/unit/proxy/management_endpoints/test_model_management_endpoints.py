@@ -1018,7 +1018,7 @@ class TestModelManagementAuthChecks:
             ({"access_groups": ""}, None),
             ({"access_groups": "ab"}, "ab"),
             ({"access_groups": [7]}, [7]),
-            ({"access_groups": {"my-tag": True}}, None),
+            ({"access_groups": 7}, 7),
             ({"team_id": "other_team"}, ["a"]),
             ({"access_groups": ["a"]}, ["a", 7]),
         ],
@@ -1045,12 +1045,15 @@ class TestModelManagementAuthChecks:
             ({"access_groups": "ab"}, ["a", "b"]),
             ({"access_groups": ["a"]}, "abc"),
             ({"access_groups": [True]}, [1]),
+            ({"access_groups": {"my-tag": True}}, None),
+            ({"access_groups": 7}, None),
+            ({"access_groups": False}, ["a"]),
             ({"access_groups": [1.0]}, [1]),
             ({"team_id": "other_team", "access_groups": ["a", "my-tag"]}, ["a"]),
         ],
     )
     def test_team_admin_cannot_add_a_model_to_an_access_group(self, requested: dict[str, object], existing: object):
-        with pytest.raises(ProxyException, match="Only a proxy admin can add a model to an access group") as exc_info:
+        with pytest.raises(ProxyException, match="Only a proxy admin can add or change a model's access groups") as exc_info:
             ModelManagementAuthChecks.can_user_add_access_groups(
                 model_info=ModelInfo.model_validate({"id": "m", "team_id": "test_team", **requested}),
                 user_api_key_dict=self.team_admin_user,

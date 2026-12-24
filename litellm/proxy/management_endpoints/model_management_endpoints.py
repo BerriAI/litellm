@@ -2975,12 +2975,12 @@ def _access_groups_value(model_info: ModelInfo | None) -> object:
 
 
 def _access_group_names(value: object) -> frozenset[str] | None:
-    if isinstance(value, str):
-        return None if value else frozenset()
+    if value is None or value == "":
+        return frozenset()
     try:
         items: Final = _OBJECT_LIST.validate_python(value)
     except ValidationError:
-        return frozenset()
+        return None
     names: Final = tuple(item for item in items if isinstance(item, str))
     return frozenset(names) if len(names) == len(items) else None
 
@@ -3114,8 +3114,8 @@ class ModelManagementAuthChecks:
             return True
         raise ProxyException(
             message=(
-                "Only a proxy admin can add a model to an access group (model_info.access_groups). "
-                f"Your role={user_api_key_dict.user_role}."
+                "Only a proxy admin can add or change a model's access groups (model_info.access_groups). "
+                f"Others can keep or remove them. Your role={user_api_key_dict.user_role}."
             ),
             type=ProxyErrorTypes.auth_error.value,
             code=status.HTTP_403_FORBIDDEN,

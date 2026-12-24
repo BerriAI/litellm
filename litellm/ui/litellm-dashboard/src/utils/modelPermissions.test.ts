@@ -8,6 +8,7 @@ import {
   canModifyModel,
   canSetModelAccessGroups,
   modelCreationScope,
+  modelInfoToWrite,
   withoutAccessGroups,
 } from "./modelPermissions";
 
@@ -184,5 +185,22 @@ describe("withoutAccessGroups", () => {
       id: "m",
       team_id: "team-1",
     });
+  });
+});
+
+describe("modelInfoToWrite", () => {
+  const stored = ["a", "b"];
+
+  it.each([
+    { who: "a proxy admin adding a group", canSet: true, edited: ["a", "b", "c"], sent: ["a", "b", "c"] },
+    { who: "a team admin removing a group", canSet: false, edited: ["a"], sent: ["a"] },
+    { who: "a team admin removing every group", canSet: false, edited: [], sent: [] },
+    { who: "a team admin leaving groups as loaded", canSet: false, edited: ["a", "b"], sent: undefined },
+    { who: "a team admin adding a group", canSet: false, edited: ["a", "b", "c"], sent: undefined },
+    { who: "a team admin swapping a group", canSet: false, edited: ["a", "c"], sent: undefined },
+  ])("sends $sent for $who", ({ canSet, edited, sent }) => {
+    const written = modelInfoToWrite({ id: "m", access_groups: edited }, canSet, stored);
+    expect(written.access_groups).toEqual(sent);
+    expect(written.id).toBe("m");
   });
 });

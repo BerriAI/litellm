@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
@@ -97,14 +97,26 @@ describe("ModelInfoEditForm team picker", () => {
 });
 
 describe("ModelInfoEditForm model access groups", () => {
-  it.each([
-    { who: "a proxy admin", canEditAccessGroups: true, editable: true },
-    { who: "a team admin", canEditAccessGroups: false, editable: false },
-  ])("lets $who edit them only when allowed, and always shows them", ({ canEditAccessGroups, editable }) => {
-    renderForm({ canEditAccessGroups, modelInfo: { access_groups: ["team-group"] } });
+  it("lets a proxy admin add a new group", () => {
+    renderForm({ canEditAccessGroups: true, modelInfo: { access_groups: ["team-group"] } });
 
     expect(screen.getByText("team-group")).toBeInTheDocument();
-    expect(screen.queryByPlaceholderText("Select existing groups or type to create new ones") !== null).toBe(editable);
+    expect(screen.getByPlaceholderText("Select existing groups or type to create new ones")).toBeInTheDocument();
+  });
+
+  it("lets a team admin remove a group but not add one", async () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    renderForm({ onSubmit, canEditAccessGroups: false, modelInfo: { access_groups: ["kept", "dropped"] } });
+
+    expect(screen.queryByPlaceholderText("Select existing groups or type to create new ones")).not.toBeInTheDocument();
+    const chips = screen.getByLabelText("kept").parentElement as HTMLElement;
+    await user.click(within(screen.getByLabelText("dropped")).getByRole("button"));
+    await user.type(within(chips).getByRole("combobox"), "new-group{Enter}");
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await vi.waitFor(() => expect(onSubmit).toHaveBeenCalled());
+    expect(onSubmit.mock.calls[0][0].model_access_group).toEqual(["kept"]);
   });
 });
 

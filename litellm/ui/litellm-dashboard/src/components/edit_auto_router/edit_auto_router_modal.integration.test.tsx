@@ -328,9 +328,6 @@ describe("EditAutoRouterModal keyword matching", () => {
     expect(savedConfig()).not.toHaveProperty("heuristic_v2_success_threshold");
   });
 
-  // These keys are rewritten from form state on save, so if the modal renders the controls
-  // without hydrating them, an untouched save silently wipes the stored configuration. This
-  // drives the real component; a test of the payload builder alone cannot see that bug.
   it.each([
     { who: "a proxy admin", userRole: "Admin", sentGroups: ["restricted"] },
     { who: "a team admin", userRole: "Internal User", sentGroups: undefined },
@@ -350,6 +347,9 @@ describe("EditAutoRouterModal keyword matching", () => {
     expect(payload?.model_info?.access_groups).toEqual(sentGroups);
   });
 
+  // These keys are rewritten from form state on save, so if the modal renders the controls
+  // without hydrating them, an untouched save silently wipes the stored configuration. This
+  // drives the real component; a test of the payload builder alone cannot see that bug.
   it("preserves stored keyword matching through an untouched open-and-save", async () => {
     const user = userEvent.setup();
     renderModal();

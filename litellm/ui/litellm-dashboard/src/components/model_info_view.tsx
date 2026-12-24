@@ -36,12 +36,7 @@ import {
   isAutoRouterDeployment,
   isComplexityRouter as isComplexityRouterParams,
 } from "./add_model/auto_router_strategies";
-import {
-  canEditAutoRouter,
-  canModifyModel,
-  canSetModelAccessGroups,
-  withoutAccessGroups,
-} from "@/utils/modelPermissions";
+import { canEditAutoRouter, canModifyModel, canSetModelAccessGroups, modelInfoToWrite } from "@/utils/modelPermissions";
 import { isProxyAdminTierRole, teamsUserCanAssign } from "@/utils/roles";
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import DeleteResourceModal from "./common_components/DeleteResourceModal";
@@ -344,7 +339,11 @@ export default function ModelInfoView({
         ...(values.health_check_model !== undefined && { health_check_model: values.health_check_model }),
         ...(values.team_id && { team_id: values.team_id }),
       };
-      const formModelInfo = canSetModelAccessGroups(actor) ? editedModelInfo : withoutAccessGroups(editedModelInfo);
+      const formModelInfo = modelInfoToWrite(
+        editedModelInfo,
+        canSetModelAccessGroups(actor),
+        modelData?.model_info?.access_groups,
+      );
       const updatedModelInfo = applyPtuModelInfo(formModelInfo, values, ptuCostAttributionEnabled);
       const paramsToRemove = [
         ...Object.keys(editableModelExtraParams(localModelData?.litellm_params ?? {})).filter(
