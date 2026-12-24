@@ -10,6 +10,7 @@ import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import { useTags } from "@/app/(dashboard)/hooks/tags/useTags";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { useRefreshCurrentUser } from "@/app/(dashboard)/hooks/currentUser/useCurrentUser";
 import useCan from "@/app/(dashboard)/hooks/useCan";
 import { parseTeamAdminEditableFields } from "@/components/team/teamAdminEditAccess";
 import { useQueryClient } from "@tanstack/react-query";
@@ -89,7 +90,6 @@ import MCPToolPermissions from "../mcp_server_management/MCPToolPermissions";
 import { toast } from "@/lib/toast";
 import {
   getAgentsList,
-  getGuardrailsList,
   getPoliciesList,
   getPossibleUserRoles,
   getPromptsList,
@@ -117,6 +117,7 @@ import { keyCreateDefaults } from "./key-create-form/mapper";
 import { createKeySchema } from "./key-create-form/schema";
 import { simplifyKeyGenerateError } from "./utils";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { useGuardrailList } from "@/app/(dashboard)/hooks/guardrails/useGuardrailList";
 
 const GENERATE_KEY_EXCLUDED_FIELDS = [
   "key_alias",
@@ -338,12 +339,16 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   });
   const mountedForm = useMemo(() => ({ control: form.control, registry }), [form.control, registry]);
   const [isModalVisible, setIsModalVisible] = useState(false);
+  const refreshCurrentUser = useRefreshCurrentUser();
+  useEffect(() => {
+    if (isModalVisible) void refreshCurrentUser();
+  }, [isModalVisible, refreshCurrentUser]);
   const [apiKey, setApiKey] = useState(null);
   const [userModels, setUserModels] = useState<string[]>([]);
   const [modelsToPick, setModelsToPick] = useState<string[]>([]);
   const [hasPrefilled, setHasPrefilled] = useState(false);
   const [pendingPrefillModels, setPendingPrefillModels] = useState<string[] | null>(null);
-  const [guardrailsList, setGuardrailsList] = useState<string[]>([]);
+  const guardrailsList = useGuardrailList(accessToken).names;
   const [policiesList, setPoliciesList] = useState<string[]>([]);
   const [promptsList, setPromptsList] = useState<string[]>([]);
   const [loggingSettings, setLoggingSettings] = useState<any[]>([]);
@@ -437,16 +442,6 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   }, [accessToken, controlPlane]);
 
   useEffect(() => {
-    const fetchGuardrails = async () => {
-      try {
-        const response = await getGuardrailsList(accessToken);
-        const guardrailNames = response.guardrails.map((g: { guardrail_name: string }) => g.guardrail_name);
-        setGuardrailsList(guardrailNames);
-      } catch (error) {
-        console.error("Failed to fetch guardrails:", error);
-      }
-    };
-
     const fetchPolicies = async () => {
       try {
         const response = await getPoliciesList(accessToken);
@@ -466,7 +461,6 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
       }
     };
 
-    fetchGuardrails();
     if (canViewPolicies) fetchPolicies();
     if (canViewPrompts) fetchPrompts();
   }, [accessToken, canViewPolicies, canViewPrompts]);
@@ -530,7 +524,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
         }
 
         // Set key type
-        if (prefillData.key_type && (prefillData.key_type !== "management" || isProxyAdminRole(userRole))) {
+        if (prefillData.key_type) {
           setKeyType(prefillData.key_type);
           form.setValue("key_type", prefillData.key_type);
         }

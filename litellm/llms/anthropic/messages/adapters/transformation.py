@@ -2,6 +2,7 @@ import json
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast
 
@@ -43,6 +44,7 @@ from litellm.llms.anthropic.messages.utils import (
     openai_strict_json_schema,
     prompt_cache_key_from_user_id,
     reasoning_off_level,
+    reject_malformed_anthropic_tool_choice,
     thinking_off_switch,
     unset_reasoning_effort,
 )
@@ -52,10 +54,14 @@ from litellm.llms.bedrock.common_utils import (
     is_bedrock_application_inference_profile_arn,
     strip_bedrock_routing_prefix,
 )
-from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary
+from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary, resolved_openai_api_host
 from litellm.responses.utils import auto_reasoning_summary
 
 PROVIDERS_PROXYING_AN_UNKNOWN_BACKEND: Final = frozenset({"litellm_proxy"})
+PROVIDERS_SPEAKING_OPENAIS_API_AT_ANY_HOST: Final = frozenset({"openai", "custom_openai", "aiohttp_openai"})
+HOSTS_WHOSE_OPENAI_COMPATIBLE_API_REJECTS_PROMPT_CACHE_KEY: Final = frozenset(
+    {"api.groq.com", "generativelanguage.googleapis.com"}
+)
 PROVIDERS_SERVED_BY_THE_MISTRAL_CHAT_CONFIG: Final = frozenset({"mistral", "codestral"})
 _COMPACTION_BLOCK: Final = TypeAdapter(dict[str, JsonValue])
 
@@ -169,6 +175,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
     convert_to_anthropic_tool_invoke,
+    text_split_at_thinking_blocks,
 )
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     with_prompt_cache_breakpoint,
@@ -264,7 +271,7 @@ from litellm.types.llms.openai import (
     ChatCompletionUserMessage,
     ToolMessageContentPart,
 )
-from litellm.types.utils import Choices, LlmProviders, ModelResponse, StreamingChoices, Usage
+from litellm.types.utils import Choices, LlmProviders, Message, ModelResponse, StreamingChoices, Usage
 from litellm.utils import supports_mid_conversation_system
 
 from .streaming_iterator import AnthropicSSEStream, AnthropicStreamWrapper
@@ -305,7 +312,7 @@ def _billing_header_as_own_block(system: str, *, only_claude_code_fields: bool) 
     """Bedrock drops a whole text block that starts with the billing header, so the instructions need their own."""
     header: Final = claude_code_billing_header_text(system, only_claude_code_fields=only_claude_code_fields)
     instructions: Final = system.partition("\n")[2]
-    if header is None or not instructions:
+    if header is None or not instructions.strip():
         return system
     return [{"type": "text", "text": header}, {"type": "text", "text": instructions}]
 
@@ -398,11 +405,95 @@ def _keeps_encrypted_reasoning_for_responses(
     )
 
 
+def derived_cache_key_meets_a_chat_endpoint_that_refuses_it(
+    model: str | None,
+    custom_llm_provider: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+    route: ChatRouteInputs,
+) -> bool:
+    return (
+        custom_llm_provider in PROVIDERS_SPEAKING_OPENAIS_API_AT_ANY_HOST
+        and resolved_openai_api_host(route.api_base) in HOSTS_WHOSE_OPENAI_COMPATIBLE_API_REJECTS_PROMPT_CACHE_KEY
+        and not _keeps_encrypted_reasoning_for_responses(model, custom_llm_provider, deployment_model_info, route)
+    )
+
+
 def _anthropic_thinking_blocks(source: object) -> tuple[Mapping[str, object], ...]:
     return thinking_blocks_with_encrypted_reasoning(
         getattr(source, "thinking_blocks", None),
         getattr(source, "reasoning_items", None),
     )
+
+
+def _anthropic_thinking_content(
+    thinking_block: Mapping[str, object],
+) -> tuple[dict[str, object], ...]:  # mutable-ok: blocks of the response content
+    if thinking_block.get("type") == "thinking":
+        if is_empty_unsigned_thinking_block(thinking_block):
+            return ()
+        thinking_value: Final = thinking_block.get("thinking", "")
+        signature_value: Final = thinking_block.get("signature", "")
+        return (
+            AnthropicResponseContentBlockThinking(
+                type="thinking",
+                thinking=(str(thinking_value) if thinking_value is not None else ""),
+                signature=(str(signature_value) if signature_value is not None else ""),
+            ).model_dump(),
+        )
+    if thinking_block.get("type") == "redacted_thinking":
+        data_value: Final = thinking_block.get("data", "")
+        return (
+            AnthropicResponseContentBlockRedactedThinking(
+                type="redacted_thinking",
+                data=str(data_value) if data_value is not None else "",
+            ).model_dump(),
+        )
+    return ()
+
+
+def _text_content(text: str) -> tuple[dict[str, object], ...]:  # mutable-ok: blocks of the response content
+    return (AnthropicResponseContentBlockText(type="text", text=text).model_dump(),) if text else ()
+
+
+def _thinking_and_text_content(
+    message: Message, has_compaction: bool
+) -> tuple[dict[str, object], ...]:  # mutable-ok: blocks of the response content
+    """
+    A thinking block written after text carries ``text_offset``, so the text is
+    split there and each block goes back where the model wrote it.
+    """
+    thinking_blocks: Final = _anthropic_thinking_blocks(message)
+    server_tool_blocks: Final = tuple(dict(block) for block in _server_tool_blocks(message))
+    written: Final = text_split_at_thinking_blocks(message.content, thinking_blocks)
+    if written is not None:
+        return (
+            *chain.from_iterable(
+                (*_text_content(text), *(_anthropic_thinking_content(block) if block is not None else ()))
+                for text, block in written[:-1]
+            ),
+            *server_tool_blocks,
+            *_text_content(written[-1][0]),
+        )
+    reasoning_content: Final = getattr(message, "reasoning_content", None)
+    thinking: Final = (
+        tuple(chain.from_iterable(map(_anthropic_thinking_content, thinking_blocks)))
+        if thinking_blocks
+        else (
+            (
+                AnthropicResponseContentBlockThinking(
+                    type="thinking", thinking=str(reasoning_content), signature=""
+                ).model_dump(),
+            )
+            if reasoning_content
+            else ()
+        )
+    )
+    text: Final = (
+        (AnthropicResponseContentBlockText(type="text", text=message.content).model_dump(),)
+        if message.content is not None and (message.content != "" or not has_compaction)
+        else ()
+    )
+    return (*thinking, *server_tool_blocks, *text)
 
 
 def _streamed_thinking_blocks(delta: object) -> tuple[Mapping[str, object], ...]:
@@ -505,7 +596,7 @@ class AnthropicAdapter:
         #########################################################
         # Created Typed Request Body
         #########################################################
-        request_body: Final = AnthropicMessagesRequest(model=model, messages=messages, **kwargs)
+        request_body: Final = AnthropicMessagesRequest(model=model, messages=messages, **kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
 
         (
             translated_body,
@@ -804,6 +895,7 @@ class LiteLLMAnthropicMessagesAdapter:
             has_cache_control_in_text = False
             tool_calls: list[ChatCompletionAssistantToolCall] = []
             thinking_blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] = []
+            text_written = 0
             if m["role"] == "assistant":
                 if isinstance(m.get("content"), str):
                     assistant_message_str = str(m.get("content", ""))
@@ -821,6 +913,7 @@ class LiteLLMAnthropicMessagesAdapter:
                                 if "cache_control" in text_block:
                                     has_cache_control_in_text = True
                                 assistant_content_list.append(text_block)
+                                text_written += len(text_block["text"])
                             elif content.get("type") == "tool_use":
                                 # Truncate tool name for OpenAI's 64-char limit
                                 tool_name = truncate_tool_name(content.get("name", ""))
@@ -856,13 +949,19 @@ class LiteLLMAnthropicMessagesAdapter:
                                     thinking=content.get("thinking") or "",
                                     signature=content.get("signature") or "",
                                 )
-                                thinking_blocks.append(thinking_block)
+                                thinking_blocks.append(
+                                    {**thinking_block, "text_offset": text_written} if text_written else thinking_block
+                                )
                             elif content.get("type") == "redacted_thinking":
                                 redacted_thinking_block = ChatCompletionRedactedThinkingBlock(
                                     type="redacted_thinking",
                                     data=content.get("data") or "",
                                 )
-                                thinking_blocks.append(redacted_thinking_block)
+                                thinking_blocks.append(
+                                    {**redacted_thinking_block, "text_offset": text_written}
+                                    if text_written
+                                    else redacted_thinking_block
+                                )
 
             if (
                 assistant_message_str is not None
@@ -1037,20 +1136,19 @@ class LiteLLMAnthropicMessagesAdapter:
     def translate_anthropic_tool_choice_to_openai(
         self, tool_choice: AnthropicMessagesToolChoice
     ) -> ChatCompletionToolChoiceValues:
-        if tool_choice["type"] == "any":
-            return "required"
-        elif tool_choice["type"] == "auto":
-            return "auto"
-        elif tool_choice["type"] == "tool":
-            # Truncate tool name if it exceeds OpenAI's 64-char limit
-            original_name: Final = tool_choice.get("name", "")
-            truncated_name: Final = truncate_tool_name(original_name)
-            tc_function_param: Final = ChatCompletionToolChoiceFunctionParam(name=truncated_name)
-            return ChatCompletionToolChoiceObjectParam(type="function", function=tc_function_param)
-        elif tool_choice["type"] == "none":
-            return "none"
-        else:
-            raise ValueError(f"Incompatible tool choice param submitted - {tool_choice}")
+        reject_malformed_anthropic_tool_choice(tool_choice)
+        match tool_choice["type"]:
+            case "any":
+                return "required"
+            case "auto":
+                return "auto"
+            case "tool":
+                # Truncate tool name if it exceeds OpenAI's 64-char limit
+                truncated_name: Final = truncate_tool_name(tool_choice.get("name", ""))
+                tc_function_param: Final = ChatCompletionToolChoiceFunctionParam(name=truncated_name)
+                return ChatCompletionToolChoiceObjectParam(type="function", function=tc_function_param)
+            case "none":
+                return "none"
 
     def translate_anthropic_tools_to_openai(
         self, tools: list[AllAnthropicToolsValues], model: str | None = None, keeps_deferral: bool = False
@@ -1793,20 +1891,25 @@ class LiteLLMAnthropicMessagesAdapter:
             translate_bare_output_effort=translate_bare_output_effort,
         )
         ## CONVERT ANTHROPIC MESSAGES TO OPENAI, after tools and thinking pick the route
+        route: Final = ChatRouteInputs(
+            tools=new_kwargs.get("tools"),
+            reasoning_effort=new_kwargs.get("reasoning_effort"),
+            api_base=api_base,
+            thinking=anthropic_message_request.get("thinking"),
+            reasoning_summary=reasoning_summary,
+        )
         new_messages: Final = self.translate_anthropic_messages_to_openai(
             messages=messages_list,
             model=anthropic_message_request.get("model"),
             custom_llm_provider=custom_llm_provider,
             deployment_model_info=deployment_model_info,
             preserve_midturn_system=preserve_midturn_system,
-            route=ChatRouteInputs(
-                tools=new_kwargs.get("tools"),
-                reasoning_effort=new_kwargs.get("reasoning_effort"),
-                api_base=api_base,
-                thinking=anthropic_message_request.get("thinking"),
-                reasoning_summary=reasoning_summary,
-            ),
+            route=route,
         )
+        if "prompt_cache_key" in new_kwargs and derived_cache_key_meets_a_chat_endpoint_that_refuses_it(
+            new_kwargs["model"], custom_llm_provider, deployment_model_info, route
+        ):
+            del new_kwargs["prompt_cache_key"]
         ## ADD SYSTEM MESSAGE TO MESSAGES
         self._add_system_message_to_messages(
             new_messages, anthropic_message_request, custom_llm_provider, deployment_base_model(deployment_model_info)
@@ -1918,45 +2021,7 @@ class LiteLLMAnthropicMessagesAdapter:
             for choice in choices
         ):
             new_content.extend(dict(_COMPACTION_BLOCK.validate_python(block)) for block in compaction_blocks)
-            signed_thinking_blocks = _anthropic_thinking_blocks(choice.message)
-            if signed_thinking_blocks:
-                for thinking_block in signed_thinking_blocks:
-                    if thinking_block.get("type") == "thinking":
-                        if is_empty_unsigned_thinking_block(thinking_block):
-                            continue
-                        thinking_value = thinking_block.get("thinking", "")
-                        signature_value = thinking_block.get("signature", "")
-                        new_content.append(
-                            AnthropicResponseContentBlockThinking(
-                                type="thinking",
-                                thinking=(str(thinking_value) if thinking_value is not None else ""),
-                                signature=(str(signature_value) if signature_value is not None else ""),
-                            ).model_dump()
-                        )
-                    elif thinking_block.get("type") == "redacted_thinking":
-                        data_value = thinking_block.get("data", "")
-                        new_content.append(
-                            AnthropicResponseContentBlockRedactedThinking(
-                                type="redacted_thinking",
-                                data=str(data_value) if data_value is not None else "",
-                            ).model_dump()
-                        )
-            # Handle reasoning_content when thinking_blocks is not present
-            elif hasattr(choice.message, "reasoning_content") and choice.message.reasoning_content:
-                new_content.append(
-                    AnthropicResponseContentBlockThinking(
-                        type="thinking",
-                        thinking=str(choice.message.reasoning_content),
-                        signature="",
-                    ).model_dump()
-                )
-
-            new_content.extend(dict(block) for block in _server_tool_blocks(choice.message))
-            # Handle text content
-            if choice.message.content is not None and (choice.message.content != "" or not compaction_blocks):
-                new_content.append(
-                    AnthropicResponseContentBlockText(type="text", text=choice.message.content).model_dump()
-                )
+            new_content.extend(_thinking_and_text_content(choice.message, bool(compaction_blocks)))
             if (refusal_text := refusal_reply_text(choice.message)) is not None:
                 new_content.append(AnthropicResponseContentBlockText(type="text", text=refusal_text).model_dump())
             # Handle tool calls (in parallel to text content)

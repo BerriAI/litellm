@@ -6,6 +6,7 @@ import pytest
 from integration._support.client import Gateway, Scenario
 from integration._support.database import write_rows
 from integration._support.process import OwnedState, owned_proxy
+from integration._support.sign_in import signed_in
 
 MINE: Final = "/management/v1/users/me/permissions"
 ASSIGN: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by) VALUES (%s, %s, %s)'
@@ -40,7 +41,7 @@ def test_a_role_given_or_taken_away_shows_in_the_next_call_on_every_proxy(
 ) -> None:
     first, second = two_proxies
     user_id: Final = scenario.user(user_role="internal_user")
-    key: Final = scenario.key(user_id=user_id)
+    key: Final = signed_in(first, scenario, user_id)
     role_id: Final = f"tuner-{uuid.uuid4().hex}"
     scenario.cleanups.callback(write_rows, UNASSIGN, (user_id,))
     assert _mine(first, key) == (200, {"permissions": []})

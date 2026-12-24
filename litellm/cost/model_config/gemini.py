@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 from litellm.cost.model_config.base import ChatModelCostMapConfig
@@ -11,6 +13,7 @@ class GeminiChatModelCostMapConfig(ChatModelCostMapConfig):
     the row wrote, so a row that writes `null` stays unset and a reader can prefer the row's flat value.
     """
 
+    max_image_size: Literal["512", "1K", "2K", "4K", "8K"] | None = None
     requires_thought_signature: StrictBool | None = None
     supports_continuation: StrictBool | None = None
     supports_function_call_id: StrictBool | None = None

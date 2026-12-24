@@ -17,7 +17,6 @@ from opentelemetry.sdk import trace as sdk_trace
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 from pydantic import TypeAdapter
 
-import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import FAILED_PROMPT_TOKEN_ESTIMATE_KEY, REDACTED_BY_LITELLM
 from litellm.integrations._types.open_inference import ErrorAttributes
@@ -25,6 +24,7 @@ from litellm.integrations.arize import _utils
 from litellm.integrations.langfuse.langfuse import caller_tag_list
 from litellm.integrations.langfuse.langfuse_otel_attributes import (
     LangfuseLLMObsOTELAttributes,
+    default_langfuse_tags,
     serialize_langfuse_datetime,
 )
 from litellm.integrations.opentelemetry import (
@@ -41,6 +41,7 @@ from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.secret_managers.main import str_to_bool
+from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.integrations.langfuse_otel import (
     LangfuseSpanAttributes,
 )
@@ -89,12 +90,6 @@ def _as_gettable(value: object) -> _Gettable | None:
 
 def _attr(item: object, name: str, default: object = None) -> object:
     return getattr(item, name, default)
-
-
-def _preset_cache_key(kwargs: Mapping[str, object]) -> object:
-    if litellm.cache is None:
-        return None
-    return litellm.cache.get_preset_cache_key_from_kwargs(**kwargs)
 
 
 def _mask_flag(value: object) -> bool:
@@ -310,7 +305,9 @@ class LangfuseOtelLogger(OpenTelemetry):
         super().__init__(config=config, *args, **kwargs)
 
     @staticmethod
-    def set_langfuse_otel_attributes(span: Span, kwargs: Mapping[str, object], response_obj: object):
+    def set_langfuse_otel_attributes(
+        span: Span, kwargs: Mapping[str, object], response_obj: object, *, capture_decision_answers: bool = False
+    ):
         """
         Sets OpenTelemetry span attributes for Langfuse observability.
         Uses the same attribute setting logic as Arize Phoenix for consistency.
@@ -322,7 +319,9 @@ class LangfuseOtelLogger(OpenTelemetry):
         #########################################################
         # Set Langfuse specific attributes
         #########################################################
-        LangfuseOtelLogger._set_langfuse_specific_attributes(span=span, kwargs=kwargs, response_obj=response_obj)
+        LangfuseOtelLogger._set_langfuse_specific_attributes(
+            span=span, kwargs=kwargs, response_obj=response_obj, capture_decision_answers=capture_decision_answers
+        )
 
     @staticmethod
     def _extract_langfuse_metadata(kwargs: Mapping[str, Any]) -> dict[str, object]:
@@ -397,7 +396,17 @@ class LangfuseOtelLogger(OpenTelemetry):
                 safe_set_attribute(span, enum_attr.value, value)
 
     @staticmethod
-    def _observation_output(response_obj: _Gettable | None) -> str | None:
+    def _observation_output(
+        response_obj: _Gettable | DecisionsResponse | OpenAIDecisionResponse | None,
+        *,
+        capture_decision_answers: bool = False,
+    ) -> str | None:
+        if isinstance(response_obj, (DecisionsResponse, OpenAIDecisionResponse)):
+            if not capture_decision_answers or not response_obj.answers:
+                return None
+            if isinstance(response_obj, OpenAIDecisionResponse):
+                return safe_dumps([answer.model_dump() for answer in response_obj.answers])
+            return safe_dumps({name: answer.model_dump() for name, answer in response_obj.answers.items()})
         if not response_obj or not hasattr(response_obj, "get"):
             return None
         return (
@@ -410,36 +419,17 @@ class LangfuseOtelLogger(OpenTelemetry):
     def _trace_tags(kwargs: Mapping[str, object], metadata: Mapping[str, object]) -> tuple[str, ...]:
         caller_tags: Final = metadata.get("tags")
         request_tags: Final = (_as_gettable(kwargs.get("standard_logging_object")) or {}).get("request_tags")
-        default_tags: Final = litellm.langfuse_default_tags
-
-        def _default_tag(key: str) -> str | None:
-            if key == "cache_hit":
-                return f"cache_hit:{kwargs.get('cache_hit', False)}"
-            if key == "cache_key":
-                hidden_params: Final = _as_gettable(metadata.get("hidden_params", {})) or {}
-                cache_key: Final = (
-                    hidden_params.get("cache_key")
-                    if hidden_params.get("cache_key") is not None
-                    else _preset_cache_key(kwargs)
-                )
-                return f"cache_key:{cache_key}"
-            if key == "proxy_base_url":
-                proxy_base_url: Final = os.environ.get("PROXY_BASE_URL")
-                return f"proxy_base_url:{proxy_base_url}" if proxy_base_url is not None else None
-            if key in metadata and metadata[key] is not None:
-                return f"{key}:{metadata[key]}"
-            return None
-
-        expanded: Final = tuple(_default_tag(key) for key in default_tags) if isinstance(default_tags, list) else ()
         candidates: Final = (
             caller_tag_list(caller_tags)
             + (tuple(tag for tag in request_tags if isinstance(tag, str)) if isinstance(request_tags, list) else ())
-            + tuple(tag for tag in expanded if tag is not None)
+            + default_langfuse_tags(kwargs, metadata)
         )
         return tuple(dict.fromkeys(candidates))
 
     @staticmethod
-    def _set_langfuse_specific_attributes(span: Span, kwargs: Mapping[str, object], response_obj):
+    def _set_langfuse_specific_attributes(
+        span: Span, kwargs: Mapping[str, object], response_obj, *, capture_decision_answers: bool = False
+    ):
         """
         Sets Langfuse specific metadata attributes onto the OTEL span.
 
@@ -484,7 +474,9 @@ class LangfuseOtelLogger(OpenTelemetry):
                 serialize_langfuse_datetime(completion_start_time),
             )
 
-        output_json: Final = LangfuseOtelLogger._observation_output(response_obj)
+        output_json: Final = LangfuseOtelLogger._observation_output(
+            response_obj, capture_decision_answers=capture_decision_answers
+        )
         if output_json is not None:
             safe_set_attribute(span, LangfuseSpanAttributes.OBSERVATION_OUTPUT.value, output_json)
 
@@ -858,6 +850,12 @@ def _extract_output_items(response_obj: _Gettable) -> str | None:
     return safe_dumps(list(rendered), ensure_ascii=False) if rendered else None
 
 
+def _joined_part_text(parts: tuple[object, ...], part_type: str, field: str) -> str | None:
+    typed_parts: Final = (part for part in parts if _attr(part, "type") == part_type)
+    texts: Final = tuple(text for part in typed_parts if isinstance(text := _attr(part, field), str))
+    return "".join(texts) if texts else None
+
+
 def _output_items(item: object) -> tuple[dict[str, object], ...]:
     item_type: Final = _attr(item, "type")
     if item_type == "reasoning":
@@ -870,20 +868,23 @@ def _output_items(item: object) -> tuple[dict[str, object], ...]:
             if hasattr(summary, "text")
         )
     if item_type == "message":
-        content_items: Final = _attr(item, "content", [{}])
-        first_content: Final = (
-            content_items[0]
-            if isinstance(content_items, Sequence) and not isinstance(content_items, (str, bytes)) and content_items
-            else {}
+        content_items: Final = _attr(item, "content")
+        parts: Final[tuple[object, ...]] = (
+            (*content_items,)
+            if isinstance(content_items, Sequence) and not isinstance(content_items, (str, bytes))
+            else ()
         )
+        refusal: Final = _joined_part_text(parts, "refusal", "refusal")
         return (
             {
                 "role": _attr(item, "role", "assistant"),
-                "content": _attr(first_content, "text", ""),
+                "content": _joined_part_text(parts, "output_text", "text") or "",
+                **({} if refusal is None else {"refusal": refusal}),
             },
         )
     if item_type == "function_call":
         arguments: Final = _attr(item, "arguments", "{}")
+        namespace: Final = _attr(item, "namespace")
         return (
             {
                 "id": _attr(item, "id", ""),
@@ -891,6 +892,7 @@ def _output_items(item: object) -> tuple[dict[str, object], ...]:
                 "call_id": _attr(item, "call_id", ""),
                 "type": "function_call",
                 "arguments": safe_json_loads(arguments, default={}) if isinstance(arguments, str) else arguments,
-            },
+            }
+            | ({} if namespace is None or arguments == REDACTED_BY_LITELLM else {"namespace": namespace}),
         )
     return ()

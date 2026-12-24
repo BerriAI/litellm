@@ -117,6 +117,10 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     byok_api_key_help_url: str | None = None
     has_user_credential: bool | None = None
     connected_app_reachable: bool | None = None
+    needs_oauth_client: str | None = Field(
+        default=None,
+        description="The catalog entry of a server whose OAuth client an admin still has to add. Admins only.",
+    )
     source_url: str | None = None
     timeout: float | None = None
     max_concurrent_requests: int | None = None
