@@ -118,6 +118,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_RESERVED_METADATA_FIELDS,
     add_guardrails_from_policy_engine,
     client_pricing_fields_stripped_for,
+    global_then_key_alias_target,
     is_chat_completions_body,
     request_routing_metadata,
     should_auto_drop_params_for_agentic_cli,
@@ -2374,7 +2375,7 @@ async def _pre_call_model_group_alias_target(
     if llm_router is None:
         return model
     target: Final = await resolve_per_request_model_group_alias(
-        requested_model=model,
+        requested_model=global_then_key_alias_target(model, user_api_key_dict),
         router_settings=router_settings,
         user_api_key_dict=user_api_key_dict,
         llm_router=llm_router,

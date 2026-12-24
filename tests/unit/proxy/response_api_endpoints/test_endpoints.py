@@ -5909,6 +5909,8 @@ class TestResponsesWSFirstFrameModelAuth:
         model: str,
         key_models: list[str],
         model_group_alias: Mapping[str, str] = MappingProxyType({"ws-named": "ws-target", "ws-ghost": "ws-target"}),
+        key_aliases: Mapping[str, str] = MappingProxyType({}),
+        global_aliases: Mapping[str, str] = MappingProxyType({}),
     ) -> tuple[MagicMock, AsyncMock]:
         from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
 
@@ -5943,11 +5945,13 @@ class TestResponsesWSFirstFrameModelAuth:
         user_api_key_dict: Final = UserAPIKeyAuth(
             token="key-hash",
             models=key_models,
+            aliases=dict(key_aliases),
             router_settings={"model_group_alias": dict(model_group_alias)},
         )
         empty_settings: Final[dict[str, object]] = {}
 
         with (
+            patch("litellm.model_alias_map", dict(global_aliases)),
             patch("litellm.proxy.proxy_server.master_key", "master-key-for-test"),
             patch("litellm.proxy.proxy_server.user_custom_auth", None),
             patch("litellm.proxy.proxy_server.general_settings", empty_settings),
@@ -6085,6 +6089,44 @@ class TestResponsesWSFirstFrameModelAuth:
 
         ws.close.assert_not_awaited()
         assert routed.await_args.kwargs["data"]["model"] == "ws-other"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    @pytest.mark.parametrize(
+        ("key_aliases", "global_aliases"),
+        [({"short": "ws-named"}, {}), ({}, {"short": "ws-named"})],
+        ids=["key-alias", "global-alias"],
+    )
+    async def test_router_alias_on_a_key_or_global_alias_target_serves_its_target_like_http(
+        self, opening: Literal["query", "first_frame"], key_aliases: dict[str, str], global_aliases: dict[str, str]
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening,
+            model="short",
+            key_models=[],
+            model_group_alias={"ws-named": "ws-target"},
+            key_aliases=key_aliases,
+            global_aliases=global_aliases,
+        )
+
+        ws.close.assert_not_awaited()
+        assert routed.await_args.kwargs["data"]["model"] == "ws-target"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_key_alias_on_the_first_hop_leaves_the_router_entry_for_that_name_unused_like_http(
+        self, opening: Literal["query", "first_frame"]
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening,
+            model="ws-ghost",
+            key_models=[],
+            model_group_alias={"ws-ghost": "ws-named", "ws-named": "ws-other"},
+            key_aliases={"ws-named": "ws-target"},
+        )
+
+        ws.close.assert_not_awaited()
+        assert routed.await_args.kwargs["data"]["model"] == "ws-named"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("opening", ["query", "first_frame"])
