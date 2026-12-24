@@ -4181,6 +4181,46 @@ fn overflow_until_nothing_takes_over<'a>(
     })
 }
 
+/// The stream that answers in place of one from `origin` that failed with `failure`.
+async fn stream_after(
+    hosted: &Hosted,
+    host: &ScriptedHost,
+    origin: StreamOrigin,
+    failure: AttemptError,
+) -> Option<RouterResponse<String>> {
+    hosted
+        .router
+        .fallback_stream(host, Op::from("aresponses"), request(), origin, failure)
+        .await
+        .ok()
+}
+
+#[rstest]
+#[case::a_fallback_list(json!({"fallbacks": [{"primary": ["backup", "other"]}]}))]
+#[case::a_context_window_list_too(json!({
+    "context_window_fallbacks": [{"primary": ["backup", "other"]}],
+    "fallbacks": [{"primary": ["backup", "other"]}],
+}))]
+#[case::groups_chained(json!({"fallbacks": [{"primary": ["backup"]}, {"backup": ["other"]}]}))]
+#[tokio::test]
+async fn a_fallback_whose_stream_broke_with_a_server_error_is_tried_again_after_an_overflow(
+    config: RouterConfig,
+    #[case] mut settings: serde_json::Value,
+) {
+    settings["num_retries"] = json!(0);
+    let host = Arc::new(ScriptedHost::default());
+    let hosted = router(with_other_group(config), settings, host.clone());
+    let backup = stream_after(&hosted, &host, stream_origin(), context_window()).await;
+    let other = stream_after(&hosted, &host, backup.unwrap().origin, context_window()).await;
+    let backup = stream_after(&hosted, &host, other.unwrap().origin, server_error()).await;
+    let other = stream_after(&hosted, &host, backup.unwrap().origin, context_window()).await;
+    assert_eq!(
+        other.map(|response| response.name).as_deref(),
+        Some("other")
+    );
+    assert_eq!(host.selected(), ["b1", "o1", "b1", "o1"]);
+}
+
 #[rstest]
 #[case::cleared(None)]
 #[case::another_group(Some(json!([{"other": ["backup"]}])))]

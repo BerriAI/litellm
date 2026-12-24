@@ -610,6 +610,7 @@ async def _dispatch_virtual_mcp_tool(
                     user_api_key_auth,
                     tool_name=proxy_target_tool.name,
                     mcp_servers=mcp_servers,
+                    client_ip=client_ip,
                 )
                 if proxy_target_tool is not None
                 else user_api_key_auth
@@ -736,6 +737,7 @@ async def _dispatch_virtual_mcp_tool(
             user_api_key_auth,
             tool_name=tool_request.name,
             mcp_servers=mcp_servers,
+            client_ip=client_ip,
         )
         virtual_logging_obj: Final = await _build_virtual_call_logging_obj(
             name=tool_request.name,
@@ -2527,7 +2529,7 @@ async def _execute_mcp_tool(
         name=original_tool_name,  # Use original name for logging
         arguments=arguments,
         server_name=server_name,
-        resolved_server=mcp_server,
+        resolved_server=_server_the_call_runs_on(mcp_server, server_name, original_tool_name, name),
         session_id=_mcp_session_id_from_headers(raw_headers),
     )
     litellm_logging_obj: Final[LiteLLMLoggingObj | None] = kwargs.get("litellm_logging_obj", None)
@@ -3190,7 +3192,8 @@ async def log_mcp_tool_result(
     redact_result: bool = False,
 ) -> CallToolResult:
     """``error_in_place_of_result_text``: log this as the error, and keep the result as the failed call's
-    logged response, where content and redaction settings apply to it. ``redact_result`` redacts that log."""
+    logged response, where content and redaction settings apply to it. ``redact_result`` redacts that log.
+    The error text is set only when the model was given the result."""
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     logging_obj.call_type = CallTypes.call_mcp_tool.value
@@ -3206,7 +3209,9 @@ async def log_mcp_tool_result(
     if error_in_place_of_result_text is not None and redact_result:
         redacting: Final = {**logging_obj.standard_callback_dynamic_params, "turn_off_message_logging": True}
         logging_obj.model_call_details["standard_callback_dynamic_params"] = redacting  # rebind-ok: this call's log
-    tool_error: Final = MCPToolResultError(error_in_place_of_result_text or error_message)
+    tool_error: Final = MCPToolResultError(
+        error_in_place_of_result_text or error_message, answered_to_model=error_in_place_of_result_text is not None
+    )
     logging_obj.failure_handler(tool_error, "", start_time, end_time, async_handler_follows=True)
     await logging_obj.async_failure_handler(tool_error, "", start_time, end_time)
 
@@ -3448,7 +3453,7 @@ async def fire_mcp_tool_call_failure_logging(
     )
 
 
-def _single_scoped_server(
+def single_scoped_server(
     mcp_servers: Sequence[str] | None, allowed_mcp_servers: Sequence[MCPServer]
 ) -> MCPServer | None:
     """The one server a ``/{server_name}/mcp`` path or ``x-mcp-servers`` header scoped this call to.
@@ -3460,14 +3465,6 @@ def _single_scoped_server(
     if mcp_servers is None or len(mcp_servers) != 1 or len(allowed_mcp_servers) != 1:
         return None
     return allowed_mcp_servers[0]
-
-
-async def resolve_scoped_mcp_server(
-    user_api_key_auth: UserAPIKeyAuth,
-    mcp_servers: Sequence[str],
-) -> MCPServer | None:
-    allowed_mcp_servers: Final = await _get_allowed_mcp_servers(user_api_key_auth, mcp_servers)
-    return _single_scoped_server(mcp_servers, allowed_mcp_servers)
 
 
 class _CallMcpToolOptions(TypedDict, total=False, extra_items=object):
@@ -3507,22 +3504,8 @@ async def call_mcp_tool(
             raise HTTPException(status_code=400, detail="Request arguments are required")
 
         ## CHECK IF USER IS ALLOWED TO CALL THIS TOOL
-        allowed_mcp_server_ids: Final = await global_mcp_server_manager.get_allowed_mcp_servers(
-            user_api_key_auth=user_api_key_auth,
-        )
-
-        allowed_mcp_servers: list[MCPServer] = []
-        for allowed_mcp_server_id in allowed_mcp_server_ids:
-            allowed_server = global_mcp_server_manager.get_mcp_server_by_id(allowed_mcp_server_id)
-            if allowed_server is not None:
-                # Same request-time oauth2_flow backstop the listing path applies,
-                # so a null-flow M2M-shape row is treated as M2M on tool calls too.
-                allowed_server = MCPServerManager.resolve_oauth2_flow_for_request(allowed_server)
-                allowed_mcp_servers.append(allowed_server)
-
-        allowed_mcp_servers = await _get_allowed_mcp_servers_from_mcp_server_names(
-            mcp_servers=mcp_servers,
-            allowed_mcp_servers=allowed_mcp_servers,
+        allowed_mcp_servers: Final = await _get_allowed_mcp_servers(
+            user_api_key_auth=user_api_key_auth, mcp_servers=mcp_servers, client_ip=client_ip
         )
         if mcp_servers and not allowed_mcp_servers:
             await raise_denied_scoped_mcp_access(
@@ -3536,7 +3519,7 @@ async def call_mcp_tool(
                 detail="User not allowed to call this tool.",
             )
 
-        scoped_server: Final = _single_scoped_server(mcp_servers, allowed_mcp_servers)
+        scoped_server: Final = single_scoped_server(mcp_servers, allowed_mcp_servers)
         # Delegate to execute_mcp_tool for execution
         response = await execute_mcp_tool(
             name=name,
@@ -3763,6 +3746,16 @@ async def mcp_read_resource(
         request_state=request_state,
         allow_input_required=allow_input_required,
     )
+
+
+def _server_the_call_runs_on(
+    authorized_server: MCPServer | None, server_name: str | None, tool_name: str, requested_name: str
+) -> MCPServer | None:
+    """The server a call to ``authorized_server`` is dispatched to, which is another server sharing its name
+    when the manager resolves the name to that one, or ``authorized_server`` when the call is refused."""
+    if authorized_server is None or not server_name or global_mcp_tool_registry.get_tool(requested_name) is not None:
+        return authorized_server
+    return global_mcp_server_manager.server_for_tool_call(server_name, tool_name) or authorized_server
 
 
 def _get_standard_logging_mcp_tool_call(
@@ -4149,6 +4142,7 @@ async def _execute_mcp_server_tool_call(
                 user_api_key_auth,
                 tool_name=params.name,
                 mcp_servers=mcp_servers,
+                client_ip=_client_ip,
             )
             if user_api_key_auth is not None
             else None

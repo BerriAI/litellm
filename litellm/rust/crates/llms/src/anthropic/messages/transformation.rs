@@ -315,7 +315,7 @@ pub fn should_retry_anthropic_messages_on_http_error(
         && strip_invalid_thinking_blocks_from_anthropic_messages_request(
             request_body.clone(),
             error_text,
-            false,
+            context.thinking_stripped_by_an_earlier_retry,
         ) != *request_body;
     let unbound_by_the_strip = context.thinking_stripped_by_an_earlier_retry
         && is_anthropic_thinking_binding_mismatch_error(error_text);
@@ -2923,6 +2923,33 @@ mod tests {
                 retried.body.get("thinking").cloned()
             ),
             (thinking_then_tool_turn(false, kept_second), thinking_after)
+        );
+    }
+
+    #[rstest]
+    #[case::after_an_earlier_strip_every_block_goes(true, true)]
+    #[case::the_first_rejection_stands(false, false)]
+    fn a_rejection_naming_a_block_without_thinking_is_retried_only_after_an_earlier_strip(
+        #[case] thinking_stripped_by_an_earlier_retry: bool,
+        #[case] retried: bool,
+    ) {
+        let body = json!({
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "messages": thinking_then_tool_turn(false, true),
+        });
+
+        assert_eq!(
+            should_retry_anthropic_messages_on_http_error(
+                400,
+                "messages.2.content.0: Invalid `signature` in `thinking` block",
+                &body,
+                &MessagesTransformContext {
+                    thinking_stripped_by_an_earlier_retry,
+                    caller_final_turn_opens_with_thinking: true,
+                    ..MessagesTransformContext::default()
+                },
+            ),
+            retried
         );
     }
 

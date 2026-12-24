@@ -16,6 +16,7 @@ from fastapi import HTTPException
 
 import litellm
 from litellm.caching.caching import DualCache
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.guardrail_translation.utils import (
     filter_messages_by_skip_flags,
 )
@@ -29,6 +30,7 @@ from litellm.responses.litellm_completion_transformation.reasoning_items import 
     encode_thinking_blocks,
     thinking_block_texts,
 )
+from litellm.router_rust.core import retry_after_seconds
 from litellm.types.guardrails import LitellmParams, Mode
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import EmbeddingResponse, ModelResponse, TextCompletionResponse
@@ -2474,6 +2476,46 @@ async def test_call_v2_guard_returns_the_lakera_verdict_and_logs_it_without_the_
     logged: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
     assert logged["guardrail_status"] == "success"
     assert logged["guardrail_response"] == {"flagged": True, "breakdown": verdict["breakdown"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lakera_status", "expected_status"),
+    [
+        *((status, 400) for status in (400, 401, 403, 404, 413, 422)),
+        *((status, status) for status in (408, 409, 429, 500, 503)),
+    ],
+)
+async def test_lakera_error_response_names_the_guardrail_and_the_reason(
+    lakera_status: int, expected_status: int
+) -> None:
+    request: Final = httpx.Request("POST", "https://api.lakera.ai/v2/guard")
+    response: Final = httpx.Response(
+        lakera_status,
+        text="project-stub",
+        headers={"x-request-id": "lakera-request-id", "retry-after": "7"},
+        request=request,
+    )
+    guardrail: Final = LakeraAIGuardrail(api_key="test_key", guardrail_name="lakera-guard")
+    guardrail.async_handler = MagicMock(
+        post=AsyncMock(side_effect=httpx.HTTPStatusError("Lakera error", request=request, response=response))
+    )
+    request_data: Final[dict[str, object]] = {"metadata": {}}
+
+    with pytest.raises(BaseLLMException) as raised:
+        await guardrail.call_v2_guard(
+            messages=[{"role": "user", "content": "hello"}], request_data=request_data, event_type="pre_call"
+        )
+
+    assert raised.value.status_code == expected_status
+    assert "lakera-guard" in raised.value.message
+    assert str(lakera_status) in raised.value.message
+    assert "project-stub" in raised.value.message
+    assert not raised.value.headers
+    assert dict(raised.value.response.headers) == {"retry-after": "7"}
+    assert retry_after_seconds(raised.value) == 7.0
+    logged: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
+    assert logged["guardrail_status"] == "guardrail_failed_to_respond"
 
 
 _CARD: Final = "4111 1111 1111 1111"
