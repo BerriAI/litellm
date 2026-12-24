@@ -894,6 +894,30 @@ def _sent_voices(server: RecordingServer) -> list[object]:
         ),
         pytest.param({}, "Puck", [], ["Puck"], None, id="accepted-deployment-voice"),
         pytest.param(
+            {},
+            "Puck",
+            [_voice_rejection("Puck"), ResponseSpec(status=404, body={"detail": {"message": "voice_not_found"}})],
+            ["Puck", "alloy"],
+            "Invalid voice: Puck",
+            id="rejected-again-with-a-404",
+        ),
+        pytest.param(
+            {},
+            "Puck",
+            [ResponseSpec(status=429, body={"error": {"message": "Rate limit reached", "type": "requests"}})],
+            ["Puck"],
+            "Rate limit reached",
+            id="rate-limited-voice-is-not-retried",
+        ),
+        pytest.param(
+            {},
+            "Puck",
+            [ResponseSpec(status=500, body={"error": {"message": "Upstream failed", "type": "server_error"}})],
+            ["Puck"],
+            "Upstream failed",
+            id="server-error-is-not-retried",
+        ),
+        pytest.param(
             {}, "alloy", [_voice_rejection("alloy")], ["alloy"], "Invalid voice: alloy", id="deployment-alloy"
         ),
         pytest.param(
@@ -932,6 +956,7 @@ async def test_run_model_health_check_retries_a_rejected_configured_voice_with_a
                     "model": "openai/tts-1",
                     "api_base": server.base_url,
                     "api_key": "test-key",
+                    "max_retries": 0,
                     "voice": deployment_voice,
                 },
                 "model_info": {"mode": "audio_speech", **model_info},
