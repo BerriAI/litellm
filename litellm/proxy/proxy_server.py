@@ -1251,6 +1251,7 @@ from litellm.types.proxy.management_endpoints.model_management_endpoints import 
     ModelGroupInfoProxy,
 )
 from litellm.types.proxy.management_endpoints.ui_sso import (
+    AccessControl_UI_AccessMode,
     DefaultTeamSSOParams,
     LiteLLM_UpperboundKeyGenerateParams,
 )
@@ -5611,9 +5612,13 @@ _CONFIG_MODEL_LIST: Final = TypeAdapter(list[dict[str, object]])
 def config_model_deployment(model_id: str, model: Mapping[str, object], *, config_file_path: str | None) -> Deployment:
     served: Final = copy.deepcopy(dict(model))
     resolve_config_model_plugins(served, config_file_path=config_file_path)
+    litellm_params: Final = _str_keyed(served["litellm_params"]) or {}
+    limits_beside_litellm_params: Final = {
+        limit: served[limit] for limit in ("rpm", "tpm") if served.get(limit) is not None and litellm_params.get(limit) is None
+    }
     return Deployment(
         model_name=str(served["model_name"]),
-        litellm_params=LiteLLM_Params.model_validate(served["litellm_params"]),
+        litellm_params=LiteLLM_Params.model_validate({**litellm_params, **limits_beside_litellm_params}),
         model_info={**(_str_keyed(served.get("model_info")) or {}), "id": model_id},
         **{key: value for key, value in served.items() if key not in _CONFIG_MODEL_FIELDS},
     )
@@ -5740,6 +5745,21 @@ _INVALID_BUCKET_SETTINGS: Final = (
 _CONFIG_ENTRIES: Final = TypeAdapter(tuple[object, ...])
 _ENVIRONMENT_SECTION: Final = TypeAdapter(Mapping[object, object])
 _RESOLVED_CONFIG: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_GENERAL_SETTINGS_ALSO_READ_AS_ONE_MAPPING: Final[Mapping[str, TypeAdapter[BaseModel]]] = MappingProxyType(
+    {
+        "user_header_mappings": TypeAdapter(UserHeaderMapping),
+        "ui_access_mode": TypeAdapter(AccessControl_UI_AccessMode),
+    }
+)
+
+
+def _is_the_single_mapping_form(key: str, value: object) -> bool:
+    """A setting the proxy also reads written as one mapping, which ConfigGeneralSettings does not describe."""
+    single_mapping: Final = _GENERAL_SETTINGS_ALSO_READ_AS_ONE_MAPPING.get(key)
+    if single_mapping is None or not isinstance(value, Mapping):
+        return False
+    _ = single_mapping.validate_python(value)
+    return True
 _SECRET_REFERENCE_PREFIX: Final = "os.environ/"
 
 
@@ -5944,12 +5964,42 @@ def _deployments_served_before(router: Router, model_ids: Iterable[str]) -> Mapp
     return MappingProxyType({model_id: deployment for model_id, deployment in served if deployment is not None})
 
 
+def _auto_routers_replaced_by(
+    previous: Mapping[str, Mapping[str, object]],
+    upload: _BucketConfigUpload,
+    upsert_ids: tuple[str, ...],
+    delete_ids: tuple[str, ...],
+) -> tuple[str, ...]:
+    """
+    The dropped auto-routers whose model name an uploaded auto-router takes over.
+
+    The router holds one auto-router per model name and tags, so the edited one only installs once
+    the one it replaces is gone.
+    """
+    uploaded_names: Final = frozenset(
+        upload.models[model_id].get("model_name")
+        for model_id in upsert_ids
+        if _is_auto_router_model(upload.models[model_id])
+    )
+    return tuple(
+        model_id
+        for model_id in delete_ids
+        if _is_auto_router_model(previous[model_id]) and previous[model_id].get("model_name") in uploaded_names
+    )
+
+
 def _router_refusal(
-    router: Router, upload: _BucketConfigUpload, upsert_ids: tuple[str, ...]
+    router: Router, upload: _BucketConfigUpload, upsert_ids: tuple[str, ...], replaced_ids: tuple[str, ...]
 ) -> tuple[tuple[str, ...], str] | None:
     try:
-        if upsert_ids:
-            router.apply(ChangeSet(upsert=[upload.deployments[model_id] for model_id in upsert_ids]))
+        with model_cost_registration_batch():
+            still_served: Final = tuple(
+                model_id for model_id in replaced_ids if router.registry().has_deployment(model_id)
+            )
+            if still_served:
+                router.apply(ChangeSet(delete=still_served))
+            if upsert_ids:
+                router.apply(ChangeSet(upsert=[upload.deployments[model_id] for model_id in upsert_ids]))
     except Exception as e:  # noqa: BLE001  # a router refusing the upload must keep the last good config
         return upsert_ids, str(e)
     refused: Final = tuple(
@@ -6511,6 +6561,7 @@ class ProxyConfig:
         self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
         self._bucket_config_unreadable_reason: str | None = None
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
+        self._bucket_models_refused: tuple[Mapping[str, object], frozenset[str]] | None = None
         self._bucket_config_at_start: Mapping[str, object] | None = None
         self._jwt_auth_off_until_restart: bool = False
         self._bucket_config_unresolved: frozenset[str] = frozenset()
@@ -9655,6 +9706,15 @@ class ProxyConfig:
         self._bucket_config_unreadable_reason = reason
         verbose_proxy_logger.warning(_UNREADABLE_BUCKET_CONFIG, location, reason)
 
+    def _bucket_models_refused_from(self, content: Mapping[str, object]) -> frozenset[str]:
+        """
+        The models the router refused when this same file was last tried.
+
+        Retrying them first lets a file that is still refused cost one small router change per poll.
+        """
+        refused: Final = self._bucket_models_refused
+        return refused[1] if refused is not None and refused[0] == content else frozenset()
+
     def _log_refused_bucket_config_once(
         self, content: Mapping[str, object], level: int, message: str, *args: object
     ) -> None:
@@ -9789,15 +9849,19 @@ class ProxyConfig:
         self, content: Mapping[str, object], settings: Mapping[Section, Mapping[str, SettingsJsonValue]]
     ) -> None:
         _ = _background_response_settings(settings["litellm_settings"].get("responses", {}))
-        Router().apply(
-            ChangeSet(
-                settings={
-                    key: value
-                    for key, value in settings["router_settings"].items()
-                    if key not in ("routing_groups", "content_policy_fallbacks")
-                }
+        trial_router: Final = Router()
+        try:
+            trial_router.apply(
+                ChangeSet(
+                    settings={
+                        key: value
+                        for key, value in settings["router_settings"].items()
+                        if key not in ("routing_groups", "content_policy_fallbacks")
+                    }
+                )
             )
-        )
+        finally:
+            trial_router.retire()
         general: Final = settings["general_settings"]
         _ = _yaml_only_general_settings(_str_keyed(content.get("general_settings")) or {})
         changed_general: Final = (
@@ -9812,7 +9876,9 @@ class ProxyConfig:
                 {
                     key: general[key]
                     for key in changed_general
-                    if key in general and _setting_reloads("general_settings", key)
+                    if key in general
+                    and _setting_reloads("general_settings", key)
+                    and not _is_the_single_mapping_form(key, general[key])
                 }
             )
         )
@@ -9862,6 +9928,7 @@ class ProxyConfig:
             )
         self._bucket_config_accepted = MappingProxyType(copy.deepcopy(dict(content)))
         self._bucket_config_refusal_logged = None
+        self._bucket_models_refused = None
 
     async def _apply_bucket_config(self, upload: _BucketConfigUpload) -> bool:
         global llm_model_list  # noqa: PLW0603  # other modules import this global at call time to see the models
@@ -9921,11 +9988,21 @@ class ProxyConfig:
         served_before: Final = _deployments_served_before(
             llm_router, (model_id for model_id in upsert_ids if model_id not in previous)
         )
-        refusal: Final = _router_refusal(llm_router, upload, upsert_ids)
+        replaced_ids: Final = _auto_routers_replaced_by(previous, upload, upsert_ids, delete_ids)
+        refused_last_poll: Final = self._bucket_models_refused_from(upload.content)
+        retried_ids: Final = tuple(model_id for model_id in upsert_ids if model_id in refused_last_poll)
+        still_refused: Final = _router_refusal(llm_router, upload, retried_ids, replaced_ids) if retried_ids else None
+        refusal: Final = still_refused or _router_refusal(llm_router, upload, upsert_ids, replaced_ids)
         if refusal is not None:
+            self._bucket_models_refused = (upload.content, frozenset(refusal[0]))
             litellm.credential_list[:] = credentials_before
             rollback_failure: Final = self._roll_back_bucket_models(
-                llm_router, previous, upload, upsert_ids, served_before
+                llm_router,
+                previous,
+                upload,
+                upsert_ids if still_refused is None else retried_ids,
+                served_before,
+                replaced_ids,
             )
             refused_names: Final = sorted(_config_model_names(upload.models, refusal[0]))
             if rollback_failure is None:
@@ -9948,8 +10025,9 @@ class ProxyConfig:
                     *rollback_failure,
                 )
             return False
-        if delete_ids:
-            llm_router.apply(ChangeSet(delete=delete_ids))
+        dropped_ids: Final = tuple(model_id for model_id in delete_ids if model_id not in replaced_ids)
+        if dropped_ids:
+            llm_router.apply(ChangeSet(delete=dropped_ids))
         self._config_models_on_router = MappingProxyType(
             {
                 **{model_id: model for model_id, model in upload.models.items() if model_id not in restart_only_ids},
@@ -9984,8 +10062,9 @@ class ProxyConfig:
         upload: _BucketConfigUpload,
         upsert_ids: tuple[str, ...],
         served_before: Mapping[str, Deployment],
+        replaced_ids: tuple[str, ...],
     ) -> tuple[Sequence[str], str] | None:
-        restored: Final = tuple(model_id for model_id in upsert_ids if model_id in previous)
+        restored: Final = (*(model_id for model_id in upsert_ids if model_id in previous), *replaced_ids)
         added: Final = tuple(
             model_id
             for model_id in upsert_ids
@@ -9994,20 +10073,22 @@ class ProxyConfig:
         if not restored and not added and not served_before:
             return None
         try:
-            router.apply(
-                ChangeSet(
-                    upsert=(
-                        *(
-                            config_model_deployment(
-                                model_id, previous[model_id], config_file_path=self._config_models_file_path
-                            )
-                            for model_id in restored
-                        ),
-                        *served_before.values(),
-                    ),
-                    delete=added,
+            with model_cost_registration_batch():
+                if added:
+                    router.apply(ChangeSet(delete=added))
+                router.apply(
+                    ChangeSet(
+                        upsert=(
+                            *(
+                                config_model_deployment(
+                                    model_id, previous[model_id], config_file_path=self._config_models_file_path
+                                )
+                                for model_id in restored
+                            ),
+                            *served_before.values(),
+                        )
+                    )
                 )
-            )
         except Exception as e:  # noqa: BLE001  # a failed rollback must still restore the environment
             return sorted(
                 _config_model_names(previous, restored) | _config_model_names(upload.models, (*added, *served_before))
