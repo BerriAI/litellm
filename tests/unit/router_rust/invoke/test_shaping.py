@@ -139,20 +139,6 @@ async def test_a_blank_region_beside_a_callers_own_key_pair_keeps_the_deployment
     assert call.kwargs["aws_region_name"] == "us-east-1"
 
 
-@pytest.mark.parametrize("key", ["aws_access_key_id", "aws_session_token", "aws_region_name", "s3_secret_access_key"])
-@pytest.mark.asyncio
-async def test_a_whitespace_request_aws_field_over_the_deployments_own_is_refused(key: str) -> None:
-    host: Final = ScriptedHost()
-    core: Final = rust_core(
-        host, model_list=[_deployment(model=_BEDROCK_MODEL, **{key: _CONFIGURED})], num_retries=0
-    )
-
-    with pytest.raises(BadRequestError, match=f"{key} is only whitespace"):
-        await complete(core, **{key: "   "})
-
-    assert host.calls_to("acompletion") == []
-
-
 @pytest.mark.asyncio
 async def test_a_null_request_aws_key_keeps_the_deployments_own_when_listing_batches() -> None:
     host: Final = _BatchListHost()

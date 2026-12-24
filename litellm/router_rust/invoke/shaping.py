@@ -34,7 +34,6 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     is_clientside_credential,
     is_whitespace_only,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     uses_claude_subscription,
-    whitespace_request_aws_credential_over_configured,
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
@@ -808,13 +807,6 @@ def update_kwargs_with_deployment(
     ):
         raise litellm_exceptions.BadRequestError(
             message="api_key is only whitespace. Send a real key, or leave api_key out to use the model's own.",
-            model=str(deployment.get("model_name")),
-            llm_provider="",
-        )
-    whitespace_aws_key: Final = whitespace_request_aws_credential_over_configured(kwargs, deployment_params, defaults)
-    if whitespace_aws_key is not None:
-        raise litellm_exceptions.BadRequestError(
-            message=f"{whitespace_aws_key} is only whitespace. Send a real value, or leave it out to use the model's own.",
             model=str(deployment.get("model_name")),
             llm_provider="",
         )

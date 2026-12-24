@@ -158,19 +158,6 @@ def blank_request_credentials_over_configured(
     )
 
 
-def whitespace_request_aws_credential_over_configured(
-    request: Mapping[str, object], *configured: Mapping[str, object]
-) -> str | None:
-    return next(
-        (
-            key
-            for key in _AWS_CREDENTIAL_KEYS
-            if is_whitespace_only(request.get(key)) and configures_credential(key, request, *configured)
-        ),
-        None,
-    )
-
-
 def _sends_aws_key_pair(request: Mapping[str, object]) -> bool:
     return not is_blank_credential(request.get("aws_access_key_id")) and not is_blank_credential(
         request.get("aws_secret_access_key")
