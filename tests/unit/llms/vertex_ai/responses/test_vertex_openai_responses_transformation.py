@@ -125,7 +125,7 @@ def test_listed_and_unlisted_gpt_models_send_a_bare_model_to_the_openai_publishe
     assert response.output_text == "Hello"
 
 
-@pytest.mark.parametrize("model", ("1234567890", "gpt-oss-120b-maas", "gpt-oss-40b-maas"))
+@pytest.mark.parametrize("model", ("1234567890", "gpt-neox-chat", "gpt-oss-120b-maas", "gpt-oss-40b-maas"))
 def test_endpoint_ids_and_gpt_oss_models_keep_their_chat_completions_route(
     model: str, respx_mock: respx.MockRouter
 ) -> None:
@@ -209,11 +209,15 @@ def test_global_and_us_locations_reach_their_own_endpoint(
     assert route.called
 
 
-def test_a_vertexai_location_env_var_does_not_move_the_request_off_the_global_endpoint(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("env_location", "endpoint"),
+    (("us", US_ENDPOINT), ("global", ENDPOINT), ("us-central1", ENDPOINT), ("europe-west4", ENDPOINT)),
+)
+def test_a_vertexai_location_env_var_moves_the_request_only_to_a_location_the_publisher_serves(
+    env_location: str, endpoint: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("VERTEXAI_LOCATION", "us-central1")
-    route: Final = respx_mock.post(ENDPOINT).mock(return_value=httpx.Response(200, json=_response("gpt-6-luna")))
+    monkeypatch.setenv("VERTEXAI_LOCATION", env_location)
+    route: Final = respx_mock.post(endpoint).mock(return_value=httpx.Response(200, json=_response("gpt-6-luna")))
     _ = litellm.responses(
         model="vertex_ai/openai/gpt-6-luna", input="Say hello", vertex_project="unit-project", num_retries=0
     )
@@ -671,6 +675,18 @@ def test_a_request_served_from_global_bills_at_global_rates_whatever_location_wa
     monkeypatch.setenv("VERTEXAI_LOCATION", "us-central1")
     env_location: Final = _billed(respx_mock, "gpt-6.2-sol", usage)
     assert (dropped_location, env_location) == (pytest.approx(global_cost), pytest.approx(global_cost))
+
+
+def test_a_vertexai_location_env_var_of_us_bills_the_regional_multiplier(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    usage: Final = _usage(47, cached_tokens=11)
+    global_cost: Final = _billed(respx_mock, "gpt-6.2-sol", usage)
+    monkeypatch.setenv("VERTEXAI_LOCATION", "us")
+    env_us_cost: Final = _billed(respx_mock, "gpt-6.2-sol", usage)
+    assert env_us_cost == pytest.approx(
+        RATE.validate_python(_row("gpt-6.2-sol")["regional_endpoint_uplift_multiplier"]) * global_cost
+    )
 
 
 @pytest.mark.asyncio

@@ -1,3 +1,4 @@
+import re
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
@@ -8,7 +9,7 @@ from litellm.llms.vertex_ai.responses.publisher import FIELDS, OBJECTS, VertexRe
 from litellm.types.router import GenericLiteLLMParams
 
 _PUBLISHER_PREFIX: Final = "openai/"
-_GPT_PREFIX: Final = "gpt-"
+_GOOGLE_OPENAI_MODEL_ID: Final = re.compile(r"gpt-\d")
 _HOSTED_TOOL_TYPES: Final = frozenset({"file_search", "code_interpreter", "mcp"})
 _WEB_SEARCH_TOOL_PREFIX: Final = "web_search"
 _CHAT_PARAMS: Final = (
@@ -35,7 +36,6 @@ _CHAT_PARAMS: Final = (
 
 
 def is_vertex_openai_responses_model(model: str | None) -> bool:
-    from litellm.llms.vertex_ai.vertex_ai_partner_models.main import PartnerModelPrefixes
     from litellm.utils import catalog_with_runtime_registrations
 
     name: Final = (model or "").removeprefix("vertex_ai/")
@@ -45,9 +45,7 @@ def is_vertex_openai_responses_model(model: str | None) -> bool:
     mode: Final = None if row is None else row.get("mode")
     if mode is not None:
         return mode == "responses"
-    return name.removeprefix(_PUBLISHER_PREFIX).startswith(_GPT_PREFIX) and not name.startswith(
-        PartnerModelPrefixes.GPT_OSS_PREFIX
-    )
+    return _GOOGLE_OPENAI_MODEL_ID.match(name.removeprefix(_PUBLISHER_PREFIX)) is not None
 
 
 def _is_hosted_tool_type(tool_type: object) -> bool:
@@ -109,4 +107,5 @@ OPENAI_PUBLISHER: Final = VertexResponsesPublisher(
     checked_params=_openai_request_params,
     fixed_fields=MappingProxyType({}),
     splits_namespaced_calls=False,
+    compact_sends_bare_model=True,
 )

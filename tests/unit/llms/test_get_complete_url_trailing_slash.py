@@ -17,6 +17,7 @@ from litellm.llms.elevenlabs.text_to_speech.transformation import ElevenLabsText
 from litellm.llms.meta.realtime.transformation import MUSE_MODEL
 from litellm.llms.openai_like.dynamic_config import create_config_class, create_responses_config_class
 from litellm.llms.openai_like.json_loader import SimpleProviderConfig
+from litellm.llms.vertex_ai.responses.openai_models import OPENAI_PUBLISHER
 
 API_BASE_WITH_TRAILING_SLASH: Final = "https://gw.example.com/p/"
 API_BASE_WITHOUT_TRAILING_SLASH: Final = API_BASE_WITH_TRAILING_SLASH.rstrip("/")
@@ -107,6 +108,9 @@ INPUTS_BY_BUILDER: Final[Mapping[str, BuilderInputs]] = MappingProxyType(
         ),
         "vertex_ai.realtime.transformation.VertexAIRealtimeConfig": BuilderInputs(
             constructor={"access_token": "token", "project": "project", "location": "us-central1"}
+        ),
+        "vertex_ai.responses.transformation.VertexAIResponsesAPIConfig": BuilderInputs(
+            constructor={"publisher": OPENAI_PUBLISHER}
         ),
         "vertex_ai.text_to_speech.transformation.VertexAILyriaTextToSpeechConfig": BuilderInputs(
             call={"model": "lyria-002"}

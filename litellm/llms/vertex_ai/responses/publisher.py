@@ -1,6 +1,7 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from itertools import chain
+from types import MappingProxyType
 from typing import Final
 
 from pydantic import TypeAdapter
@@ -21,13 +22,17 @@ class VertexResponsesPublisher:
     checked_params: Callable[[str, Mapping[str, object], GenericLiteLLMParams], Mapping[str, object]]
     fixed_fields: Mapping[str, object]
     splits_namespaced_calls: bool
+    compact_sends_bare_model: bool
 
     @property
     def path(self) -> str:
         return f"/publishers/{self.name}/v1"
 
     def served_location(self, requested: str | None) -> str:
-        return requested if requested is not None and requested in self.locations else self.locations[0]
+        candidate: Final = (
+            requested if requested is not None else VertexBase.safe_get_vertex_ai_location(MappingProxyType({}))
+        )
+        return candidate if candidate in self.locations else self.locations[0]
 
     def refuses_location(self, litellm_params: GenericLiteLLMParams) -> bool:
         location: Final = VertexBase.explicit_vertex_ai_location(FIELDS.validate_python(litellm_params.model_dump()))
