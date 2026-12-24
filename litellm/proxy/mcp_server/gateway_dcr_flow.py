@@ -814,6 +814,16 @@ def aggregate_authorize(
     return response
 
 
+def _hinted_team_id(teams: tuple[ConsentTeam, ...], team_hint: str | None) -> str | None:
+    if not team_hint:
+        return None
+    by_id: Final = tuple(team.team_id for team in teams if team.team_id == team_hint)
+    by_alias: Final = tuple(team.team_id for team in teams if team.team_alias == team_hint)
+    if by_id:
+        return by_id[0]
+    return by_alias[0] if len(by_alias) == 1 else None
+
+
 async def _no_hosted_redirect_origin() -> str | None:
     return None
 
@@ -848,6 +858,7 @@ async def native_client_authorize(
     lookup_consent_teams: LookupConsentTeams,
     lookup_teams_from_database: LookupConsentTeams,
     lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
+    team_hint: str | None = None,
 ) -> Response:
     """The authorize verb for a native client that named the proxy API itself as its
     RFC 8707 ``resource``: the same client, redirect, PKCE, and sign-in checks as the
@@ -899,6 +910,7 @@ async def native_client_authorize(
         flow_handle=handle,
         complete_url=f"{base_url}/authorize/complete",
         team_choice_only=hosted,
+        selected_team_id=_hinted_team_id(teams, team_hint),
     )
     response: Final = HTMLResponse(page, headers=_CONSENT_PAGE_HEADERS)
     _set_flow_cookie(response, request, handle, flow)

@@ -2606,6 +2606,7 @@ class TestCallToolRestAPI:
         assert logging_obj.model_call_details["mcp_tool_call_metadata"] == {
             "name": "demo-tool",
             "mcp_server_name": "Example server",
+            "mcp_server_id": "server-1",
         }
 
     @pytest.mark.parametrize(
@@ -4395,7 +4396,7 @@ class TestPreviewOpenAPITools:
 
         registered_summary_to_name: dict = {}
 
-        def fake_create_tool_function(path, method, operation, base_url):  # noqa: ANN001
+        def fake_create_tool_function(path, method, operation, base_url, configured_urls=()):  # noqa: ANN001
             def _f():
                 return None
 

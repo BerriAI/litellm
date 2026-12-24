@@ -115,7 +115,7 @@ def _agent_command(name: str) -> Callable[[], click.Command]:
     return load
 
 
-AGENT_COMMAND_NAMES: Final = ("claude", "codex", "opencode", "pi")
+AGENT_COMMAND_NAMES: Final = ("claude", "codex", "opencode", "copilot", "pi")
 
 LITE_COMMANDS: Final = LazyCommands(
     {

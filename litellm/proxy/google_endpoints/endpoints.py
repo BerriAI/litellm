@@ -1,10 +1,11 @@
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
+from fastapi.types import DecoratedCallable
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types
@@ -18,16 +19,19 @@ from litellm.proxy.common_request_processing import (
     proxy_exception_from_http_exception,
     resolve_litellm_call_id,
 )
+from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.common_utils.google_error_payload import google_error_body
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    dispatches_url_model,
     read_request_body,
 )
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.openai_error_payload import LITELLM_CALL_ID_HEADER
 from litellm.proxy.common_utils.token_count_log import answered_with_litellm_call_id, rejected_token_count
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
-from litellm.types.llms.vertex_ai import TokenCountDetailsResponse
+from litellm.types.interactions import CancelInteractionResult, DeleteInteractionResult, InteractionsAPIResponse
+from litellm.types.llms.vertex_ai import GenerateContentResponseBody, TokenCountDetailsResponse
 
 _DECODED_JSON: Final = TypeAdapter(object)
 _REQUEST_BODY: Final = TypeAdapter(Mapping[str, object])
@@ -130,6 +134,17 @@ class _GoogleCountTokensRequest(BaseModel):
     contents: Annotated[tuple[Mapping[str, JsonValue], ...], BeforeValidator(_google_contents)] = ()
     system_instruction: _GoogleCountTokensSystemInstruction | None = Field(default=None, alias="systemInstruction")
     tools: Annotated[tuple[_GoogleCountTokensTool, ...], _GOOGLE_REPEATED_FIELD] = ()
+
+
+class _GoogleGenerateContentRequest(BaseModel):
+    model_config = ConfigDict(frozen=True, populate_by_name=True)
+    contents: tuple[Mapping[str, JsonValue], ...]
+    system_instruction: Mapping[str, JsonValue] | None = Field(default=None, alias="systemInstruction")
+    tools: tuple[Mapping[str, JsonValue], ...] = ()
+    tool_config: Mapping[str, JsonValue] | None = Field(default=None, alias="toolConfig")
+    safety_settings: tuple[Mapping[str, JsonValue], ...] = Field(default=(), alias="safetySettings")
+    generation_config: Mapping[str, JsonValue] | None = Field(default=None, alias="generationConfig")
+    cached_content: str | None = Field(default=None, alias="cachedContent")
 
 
 router: Final = APIRouter(
@@ -296,20 +311,41 @@ def _google_count_tokens_request(model_name: str, data: object) -> TokenCountReq
     )
 
 
+_GOOGLE_EXAMPLE_CONTENTS: Final = ({"role": "user", "parts": [{"text": "Say hi in three words"}]},)
+_GENERATE_CONTENT_REQUEST_BODY: Final = inline_request_body(
+    _GoogleGenerateContentRequest, {"contents": _GOOGLE_EXAMPLE_CONTENTS}
+)
+_COUNT_TOKENS_REQUEST_BODY: Final = inline_request_body(
+    _GoogleCountTokensRequest, {"contents": _GOOGLE_EXAMPLE_CONTENTS}
+)
+
+
 @router.post(
     "/v1beta/models/{model_name:path}:generateContent",
     dependencies=[Depends(user_api_key_auth)],
+    openapi_extra={"requestBody": _GENERATE_CONTENT_REQUEST_BODY},
+    responses={200: {"model": GenerateContentResponseBody}},
+)
+@router.post(
+    "/v1/models/{model_name:path}:generateContent",
+    dependencies=[Depends(user_api_key_auth)],
+    openapi_extra={"requestBody": _GENERATE_CONTENT_REQUEST_BODY},
+    responses={200: {"model": GenerateContentResponseBody}},
 )
 @router.post(
     "/models/{model_name:path}:generateContent",
     dependencies=[Depends(user_api_key_auth)],
+    openapi_extra={"requestBody": _GENERATE_CONTENT_REQUEST_BODY},
+    responses={200: {"model": GenerateContentResponseBody}},
 )
+@dispatches_url_model("model_name", "completion", group_alias="applied")
 async def google_generate_content(
     request: Request,
     model_name: str,
     fastapi_response: Response,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
+    """Run one Gemini API generateContent request against any proxy model and return a GenerateContentResponse"""
     from litellm.proxy.proxy_server import (
         general_settings,
         llm_router,
@@ -360,17 +396,44 @@ async def google_generate_content(
 @router.post(
     "/v1beta/models/{model_name:path}:streamGenerateContent",
     dependencies=[Depends(user_api_key_auth)],
+    openapi_extra={"requestBody": _GENERATE_CONTENT_REQUEST_BODY},
+    responses={
+        200: {
+            "description": "Server-sent events, each data line one GenerateContentResponse",
+            "content": {"text/event-stream": {"schema": {"type": "string"}}},
+        }
+    },
+)
+@router.post(
+    "/v1/models/{model_name:path}:streamGenerateContent",
+    dependencies=[Depends(user_api_key_auth)],
+    openapi_extra={"requestBody": _GENERATE_CONTENT_REQUEST_BODY},
+    responses={
+        200: {
+            "description": "Server-sent events, each data line one GenerateContentResponse",
+            "content": {"text/event-stream": {"schema": {"type": "string"}}},
+        }
+    },
 )
 @router.post(
     "/models/{model_name:path}:streamGenerateContent",
     dependencies=[Depends(user_api_key_auth)],
+    openapi_extra={"requestBody": _GENERATE_CONTENT_REQUEST_BODY},
+    responses={
+        200: {
+            "description": "Server-sent events, each data line one GenerateContentResponse",
+            "content": {"text/event-stream": {"schema": {"type": "string"}}},
+        }
+    },
 )
+@dispatches_url_model("model_name", "completion", group_alias="applied")
 async def google_stream_generate_content(
     request: Request,
     model_name: str,
     fastapi_response: Response,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
+    """Stream a Gemini API generateContent request as server-sent events, one GenerateContentResponse per event"""
     from litellm.proxy.proxy_server import (
         general_settings,
         llm_router,
@@ -426,12 +489,21 @@ async def google_stream_generate_content(
     "/v1beta/models/{model_name:path}:countTokens",
     dependencies=[Depends(user_api_key_auth)],
     response_model=TokenCountDetailsResponse,
+    openapi_extra={"requestBody": _COUNT_TOKENS_REQUEST_BODY},
+)
+@router.post(
+    "/v1/models/{model_name:path}:countTokens",
+    dependencies=[Depends(user_api_key_auth)],
+    response_model=TokenCountDetailsResponse,
+    openapi_extra={"requestBody": _COUNT_TOKENS_REQUEST_BODY},
 )
 @router.post(
     "/models/{model_name:path}:countTokens",
     dependencies=[Depends(user_api_key_auth)],
     response_model=TokenCountDetailsResponse,
+    openapi_extra={"requestBody": _COUNT_TOKENS_REQUEST_BODY},
 )
+@dispatches_url_model("model_name", "path", group_alias="ignored")
 async def google_count_tokens(
     request: Request,
     model_name: str,
@@ -519,18 +591,29 @@ async def _google_count_tokens(
 # ============================================================
 
 
-@router.post(
-    "/v1beta/interactions",
-    dependencies=[Depends(user_api_key_auth)],
-    response_class=MeteorJSONResponse,
-    tags=["interactions"],
-)
-@router.post(
-    "/interactions",
-    dependencies=[Depends(user_api_key_auth)],
-    response_class=MeteorJSONResponse,
-    tags=["interactions"],
-)
+_INTERACTIONS_COLLECTIONS: Final = ("/interactions", "/v1/interactions", "/v1beta/interactions")
+
+
+def _interactions_route(
+    method: str, suffix: str, response: type[BaseModel]
+) -> Callable[[DecoratedCallable], DecoratedCallable]:
+    def register(endpoint: DecoratedCallable) -> DecoratedCallable:
+        for collection in _INTERACTIONS_COLLECTIONS:
+            router.add_api_route(
+                f"{collection}{suffix}",
+                endpoint,
+                methods=[method],
+                dependencies=[Depends(user_api_key_auth)],
+                response_class=MeteorJSONResponse,
+                responses={200: {"model": response}},
+                tags=["interactions"],
+            )
+        return endpoint
+
+    return register
+
+
+@_interactions_route("POST", "", InteractionsAPIResponse)
 async def create_interaction(
     request: Request,
     fastapi_response: Response,
@@ -609,18 +692,7 @@ def _interaction_model_group(request: Request) -> str | None:
     return request.query_params.get("model") or request.headers.get(MODEL_ROUTING_HEADER_NAME)
 
 
-@router.get(
-    "/v1beta/interactions/{interaction_id}",
-    dependencies=[Depends(user_api_key_auth)],
-    response_class=MeteorJSONResponse,
-    tags=["interactions"],
-)
-@router.get(
-    "/interactions/{interaction_id}",
-    dependencies=[Depends(user_api_key_auth)],
-    response_class=MeteorJSONResponse,
-    tags=["interactions"],
-)
+@_interactions_route("GET", "/{interaction_id}", InteractionsAPIResponse)
 async def get_interaction(
     request: Request,
     interaction_id: str,
@@ -678,18 +750,7 @@ async def get_interaction(
         )
 
 
-@router.delete(
-    "/v1beta/interactions/{interaction_id}",
-    dependencies=[Depends(user_api_key_auth)],
-    response_class=MeteorJSONResponse,
-    tags=["interactions"],
-)
-@router.delete(
-    "/interactions/{interaction_id}",
-    dependencies=[Depends(user_api_key_auth)],
-    response_class=MeteorJSONResponse,
-    tags=["interactions"],
-)
+@_interactions_route("DELETE", "/{interaction_id}", DeleteInteractionResult)
 async def delete_interaction(
     request: Request,
     interaction_id: str,
@@ -747,18 +808,7 @@ async def delete_interaction(
         )
 
 
-@router.post(
-    "/v1beta/interactions/{interaction_id}/cancel",
-    dependencies=[Depends(user_api_key_auth)],
-    response_class=MeteorJSONResponse,
-    tags=["interactions"],
-)
-@router.post(
-    "/interactions/{interaction_id}/cancel",
-    dependencies=[Depends(user_api_key_auth)],
-    response_class=MeteorJSONResponse,
-    tags=["interactions"],
-)
+@_interactions_route("POST", "/{interaction_id}/cancel", CancelInteractionResult)
 async def cancel_interaction(
     request: Request,
     interaction_id: str,

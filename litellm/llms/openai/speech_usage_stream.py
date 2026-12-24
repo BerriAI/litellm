@@ -399,7 +399,10 @@ def with_usage_stream(model: str, optional_params: Mapping[str, object]) -> Mapp
     return {
         **optional_params,
         "extra_body": {**_caller_extra_body(optional_params), _STREAM_FORMAT_KEY: "sse"},
-        "extra_headers": {**_caller_extra_headers(optional_params), "Accept-Encoding": "identity"},
+        "extra_headers": {
+            **{k: v for k, v in _caller_extra_headers(optional_params).items() if k.lower() != "accept-encoding"},
+            "Accept-Encoding": "identity",
+        },
     }
 
 
