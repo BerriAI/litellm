@@ -2,11 +2,12 @@ import { copyToClipboard } from "@/utils/dataUtils";
 import { Check, Copy } from "lucide-react";
 import { useState, useCallback } from "react";
 import { useTranslation } from "react-i18next";
+import { formatDateWithEnglishPattern } from "@/i18n/formats";
 import moment from "moment";
-import { AuditLogEntry, AUDIT_TABLE_NAME_DISPLAY } from "../AuditLogsTableColumns";
+import { AuditLogEntry, AUDIT_TABLE_NAME_DISPLAY, auditActionLabel, auditActionTone } from "../AuditLogsTableColumns";
 import DefaultProxyAdminTag from "../../../common_components/DefaultProxyAdminTag";
 import CopyButton from "@/components/shared/CopyButton";
-import { StatusBadge, type StatusTone } from "@/components/shared/table_cells/status_badge";
+import { StatusBadge } from "@/components/shared/table_cells/status_badge";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetTitle } from "@/components/ui/sheet";
 import { ResizableSheetContent } from "@/components/ui/ResizableSheetContent";
@@ -17,15 +18,11 @@ interface AuditLogDrawerProps {
   log: AuditLogEntry | null;
 }
 
-const ACTION_TONE: Record<string, StatusTone> = {
-  created: "success",
-  updated: "info",
-  deleted: "error",
-  rotated: "warning",
-  kill_switch_fired: "error",
-};
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
-function CopyableJsonBlock({ label, value }: { label: string; value: Record<string, any> }) {
+function CopyableJsonBlock({ label, value }: { label: string; value: unknown }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
 
@@ -75,7 +72,7 @@ function DiffSection({ log }: { log: AuditLogEntry }) {
   let displayBefore = before_value;
   let displayAfter = updated_values;
 
-  if (isUpdateAction && before_value && updated_values) {
+  if (isUpdateAction && isJsonObject(before_value) && isJsonObject(updated_values)) {
     const changedBefore: Record<string, any> = {};
     const changedAfter: Record<string, any> = {};
     const allKeys = new Set([...Object.keys(before_value), ...Object.keys(updated_values)]);
@@ -111,8 +108,8 @@ function DiffSection({ log }: { log: AuditLogEntry }) {
       Object.keys(changedAfter).length > 0 ? changedAfter : { note: t("logs.audit.drawer.noDifferingFields") };
   }
 
-  const renderValue = (label: string, value: Record<string, any> | null | undefined) => {
-    if (!value || Object.keys(value).length === 0) {
+  const renderValue = (label: string, value: unknown) => {
+    if (value === null || value === undefined || (isJsonObject(value) && Object.keys(value).length === 0)) {
       return (
         <div className="overflow-hidden rounded-sm border border-border bg-card">
           <div className="flex items-center border-b border-border bg-muted px-3 py-2">
@@ -124,7 +121,7 @@ function DiffSection({ log }: { log: AuditLogEntry }) {
     }
 
     // For key table updates, show only meaningful fields as plain text
-    if (isKeyTable && isUpdateAction) {
+    if (isKeyTable && isUpdateAction && isJsonObject(value)) {
       const knownKeyFields = ["token", "spend", "max_budget"];
       const hasOnlyKnown = Object.keys(value).every((k) => knownKeyFields.includes(k));
       if (hasOnlyKnown && !("note" in value)) {
@@ -137,7 +134,7 @@ function DiffSection({ log }: { log: AuditLogEntry }) {
               {value.token !== undefined && (
                 <p>
                   <span className="text-muted-foreground">{t("logs.audit.drawer.token")}</span>{" "}
-                  {value.token ?? t("logs.audit.drawer.notAvailable")}
+                  {String(value.token ?? t("logs.audit.drawer.notAvailable"))}
                 </p>
               )}
               {value.spend !== undefined && (
@@ -169,9 +166,21 @@ function DiffSection({ log }: { log: AuditLogEntry }) {
   );
 }
 
+const auditTimestampOptions: Intl.DateTimeFormatOptions = {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+};
+
 export function AuditLogDrawer({ open, onClose, log }: AuditLogDrawerProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   if (!log) return null;
+  const updated = moment.utc(log.updated_at).local();
+  const actionLabel = !i18n.language || i18n.language.startsWith("en") ? log.action : auditActionLabel(log.action, t);
 
   const tableDisplay = Object.hasOwn(AUDIT_TABLE_NAME_DISPLAY, log.table_name)
     ? t(AUDIT_TABLE_NAME_DISPLAY[log.table_name])
@@ -183,9 +192,14 @@ export function AuditLogDrawer({ open, onClose, log }: AuditLogDrawerProps) {
         <SheetTitle className="sr-only">{t("logs.audit.drawer.title")}</SheetTitle>
 
         <div className="flex shrink-0 items-center gap-3 border-b border-border bg-card px-6 py-4">
-          <StatusBadge tone={ACTION_TONE[log.action] ?? "neutral"} label={log.action} />
+          <StatusBadge tone={auditActionTone(log.action)} label={actionLabel} />
           <span className="text-sm text-muted-foreground">
-            {moment.utc(log.updated_at).local().format("MMM D, YYYY HH:mm:ss")}
+            {formatDateWithEnglishPattern(
+              updated.toDate(),
+              i18n.language,
+              updated.format("MMM D, YYYY HH:mm:ss"),
+              auditTimestampOptions,
+            )}
           </span>
         </div>
 

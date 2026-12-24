@@ -15,8 +15,8 @@ from collections.abc import Mapping, MutableMapping
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
 
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.credential_accessor import sends_api_key_secret_reference
-from litellm.types.utils import server_owned_wif_litellm_params
+from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
+from litellm.types.utils import LlmProviders, server_owned_wif_litellm_params
 
 clientside_credential_keys: Final = ["api_key", "api_base", "base_url"]
 
@@ -92,7 +92,23 @@ def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
     return any(key in request_kwargs for key in clientside_credential_keys)
 
 
-def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str, object]) -> dict:
+def uses_claude_subscription(params: Mapping[str, object]) -> bool:
+    if params.get("anthropic_auth_type") == "claude_subscription":
+        return True
+    name: Final = params.get("litellm_credential_name")
+    stored: Final = CredentialAccessor.find_credential(name) if isinstance(name, str) and name else None
+    return stored is not None and stored.credential_values.get("anthropic_auth_type") == "claude_subscription"
+
+
+def _uses_provider_oauth(params: Mapping[str, object]) -> bool:
+    if "oauth_client_credentials" in params:
+        return params["oauth_client_credentials"] is True
+    name: Final = params.get("litellm_credential_name")
+    credential: Final = CredentialAccessor.find_credential(name) if isinstance(name, str) and name else None
+    return credential is not None and credential.credential_values.get("oauth_client_credentials") is True
+
+
+def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str, object]) -> dict[str, object]:
     """
     Generate a unique model_id for the deployment.
 
@@ -101,9 +117,36 @@ def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str
 
     for generating a unique model_id.
     """
+    from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider
     from litellm.llms.github_copilot.app_auth import app_config
 
     app_params: Final = cast("dict[str, object]", litellm_params)  # cast-ok: the existing request boundary is untyped
+    if "api_base" in request_kwargs or "base_url" in request_kwargs:
+        model: Final = app_params.get("model")
+        provider: Final = app_params.get("custom_llm_provider")
+        if (
+            declared_provider(
+                model if isinstance(model, str) else None, provider if isinstance(provider, str) else None
+            )
+            == LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value
+        ):
+            raise BadRequestError(
+                message="Claude on Google Cloud deployments use the endpoint configured on the deployment.",
+                llm_provider=LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
+                model=model if isinstance(model, str) else None,
+            )
+    if is_clientside_credential(request_kwargs) and uses_claude_subscription(app_params):
+        raise BadRequestError(
+            message="Claude subscriptions do not accept credential or endpoint overrides.",
+            llm_provider="anthropic",
+            model=None,
+        )
+    if is_clientside_credential(request_kwargs) and _uses_provider_oauth(app_params):
+        raise BadRequestError(
+            message="OAuth client credentials deployments do not accept client-side credential or endpoint overrides.",
+            llm_provider=None,
+            model=None,
+        )
     if app_config(app_params) is not None and is_clientside_credential(request_kwargs):
         raise BadRequestError(
             message="GitHub App deployments do not accept client-side credential or endpoint overrides.",

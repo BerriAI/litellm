@@ -930,7 +930,7 @@ def test_gemini_cache_control_injection_points_detected():
     assert is_cached_message(messages[1]) is False
 
     # Verify separate_cached_messages correctly separates them
-    cached, non_cached = separate_cached_messages(messages)
+    cached, non_cached = separate_cached_messages(messages, lambda _: True)
     assert len(cached) == 1
     assert cached[0]["role"] == "system"
     assert len(non_cached) == 1
@@ -977,7 +977,7 @@ def test_gemini_cache_control_injection_list_content_detected():
     assert is_cached_message(messages[1]) is False
 
     # Verify separate_cached_messages correctly separates them
-    cached, non_cached = separate_cached_messages(messages)
+    cached, non_cached = separate_cached_messages(messages, lambda _: True)
     assert len(cached) == 1
     assert len(non_cached) == 1
 
@@ -1667,6 +1667,34 @@ def test_cache_control_hook_counts_pydantic_message_tool_call_marks():
     message: Final = Message(role="assistant", content=None, tool_calls=[tool_call])
 
     assert AnthropicCacheControlHook.count_request_cache_breakpoints(cast(list[AllMessageValues], [message])) == 1
+
+
+def test_cache_control_injection_preserves_pydantic_tool_call_marks():
+    tool_call: Final = ChatCompletionMessageToolCall(
+        id="call_lookup",
+        type="function",
+        function={"name": "lookup", "arguments": "{}"},
+        cache_control={"type": "ephemeral"},
+    )
+    assistant: Final = Message(role="assistant", content=None, tool_calls=[tool_call])
+    messages: Final = [
+        {"role": "user", "content": "Look up a value."},
+        assistant,
+        {"role": "tool", "tool_call_id": tool_call.id, "content": "42"},
+    ]
+
+    _, processed, _ = AnthropicCacheControlHook().get_chat_completion_prompt(
+        model="anthropic/claude-sonnet-5-5",
+        messages=cast(list[AllMessageValues], messages),
+        non_default_params={"cache_control_injection_points": [{"location": "message", "role": "user"}]},
+        prompt_id=None,
+        prompt_variables=None,
+        dynamic_callback_params={},
+    )
+
+    assert _count_cache_control(processed) == 1
+    assert _count_tool_call_cache_controls(processed[1]) == 1
+    assert AnthropicCacheControlHook.count_request_cache_breakpoints(processed) == 2
 
 
 def test_injection_skips_assistant_whose_tool_call_carries_a_longer_ttl_mark():
@@ -2420,6 +2448,71 @@ class TestEnableAnthropicPromptCaching:
         assert self._points(model=model, provider=provider) == []
         assert self._points(model=qualified, provider=None) == []
         assert AnthropicCacheControlHook.messages_with_default_injections(self.MESSAGES, [qualified]) == self.MESSAGES
+
+    @pytest.mark.parametrize(
+        ("model_info", "expected_indexes"),
+        [
+            pytest.param({"base_model": "anthropic.claude-qa-cached"}, [None, -1], id="claude-base-model-that-caches"),
+            pytest.param(
+                {"base_model": "anthropic.claude-qa-uncached", "supports_prompt_caching": True},
+                [None, -1],
+                id="claude-base-model-declared-caching",
+            ),
+            pytest.param({"base_model": "anthropic.claude-qa-uncached"}, [], id="claude-base-model-without-caching"),
+            pytest.param(
+                {"base_model": "anthropic.claude-qa-cached", "supports_prompt_caching": False},
+                [],
+                id="claude-base-model-declared-not-caching",
+            ),
+            pytest.param({"base_model": "amazon.nova-qa-cached"}, [], id="non-claude-base-model"),
+            pytest.param({"supports_prompt_caching": True}, [], id="no-base-model"),
+        ],
+    )
+    @pytest.mark.parametrize("infer_provider", [False, True])
+    def test_bedrock_application_inference_profile_is_identified_by_its_base_model(
+        self, monkeypatch, local_model_cost_map, model_info, expected_indexes, infer_provider
+    ):
+        for name, cached in (
+            ("anthropic.claude-qa-cached", True),
+            ("anthropic.claude-qa-uncached", False),
+            ("amazon.nova-qa-cached", True),
+        ):
+            monkeypatch.setitem(
+                litellm.model_cost,
+                name,
+                {"litellm_provider": "bedrock", "mode": "chat", "supports_prompt_caching": cached},
+            )
+        monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", True)
+        profile = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/opaque"
+
+        points = AnthropicCacheControlHook.get_default_injection_points(
+            messages=copy.deepcopy(self.MESSAGES),
+            system=None,
+            model=f"bedrock/{profile}" if infer_provider else profile,
+            custom_llm_provider=None if infer_provider else "bedrock",
+            model_info=model_info,
+        )
+
+        assert [point["index"] for point in points] == expected_indexes, points
+
+    @pytest.mark.parametrize("provider", ["anthropic", "vertex_ai", "azure_ai"])
+    def test_base_model_does_not_turn_on_auto_caching_outside_bedrock(self, monkeypatch, local_model_cost_map, provider):
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "claude-qa-cached",
+            {"litellm_provider": provider, "mode": "chat", "supports_prompt_caching": True},
+        )
+        monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", True)
+
+        points = AnthropicCacheControlHook.get_default_injection_points(
+            messages=copy.deepcopy(self.MESSAGES),
+            system=None,
+            model="opaque-deployment",
+            custom_llm_provider=provider,
+            model_info={"base_model": "claude-qa-cached"},
+        )
+
+        assert points == []
 
     @pytest.mark.parametrize("provider", ["vertex_ai", "azure_ai"])
     @pytest.mark.parametrize("client_control", ["none", "message", "system", "tool", "function", "top_level"])

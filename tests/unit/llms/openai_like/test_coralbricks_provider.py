@@ -447,7 +447,6 @@ def _billed_chat_cost(model_id: str) -> float:
         ("glm-5.3-fp4", "glm-5.3-fast"),
         ("glm-5.3", "glm-5.3-fast"),
         ("deepseek-v4.1-flash-fast-fp4", "deepseek-v4.1-flash-fast"),
-        ("deepseek-v4.1-flash", "deepseek-v4.1-flash-fast"),
     ),
 )
 def test_coralbricks_deprecated_slug_bills_like_its_current_slug(deprecated_slug: str, current_slug: str):

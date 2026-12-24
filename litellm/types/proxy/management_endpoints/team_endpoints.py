@@ -19,13 +19,19 @@ MAX_BULK_TEAM_MEMBER_DELETES: Final = 500
 MAX_BULK_TEAM_MEMBER_BUDGET_UPDATES: Final = 500
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
 class MemberDeleteRequest(LiteLLMPydanticObjectBase):
     user_id: str | None = None
     user_email: str | None = None
 
     @model_validator(mode="before")
     @classmethod
-    def check_user_info(cls, values: Mapping[str, object]) -> Mapping[str, object]:
+    def check_user_info(cls, values: Mapping[str, object] | bytes) -> Mapping[str, object] | bytes:
+        if isinstance(values, bytes):
+            return values
         if values.get("user_id") is None and values.get("user_email") is None:
             raise ValueError("Either user id or user email must be provided")
         return values
@@ -236,7 +242,7 @@ class TeamMemberInfoResponse(LiteLLM_TeamMembership):
     role: str | None = None
     user_email: str | None = None
     team_alias: str | None = None
-    effective_max_budget: float | None = Field(default=None, exclude_if=lambda value: value is None)
+    effective_max_budget: float | None = Field(default=None, exclude_if=_is_none)
 
 
 class TeamMetadataFieldSchema(LiteLLMBaseModel):

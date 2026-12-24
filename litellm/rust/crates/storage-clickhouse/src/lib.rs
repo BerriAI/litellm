@@ -23,7 +23,7 @@ impl Connection {
         Ok(Self { url })
     }
 
-    pub fn configured(
+    pub fn with_credentials(
         url: &str,
         database: &str,
         user: &str,

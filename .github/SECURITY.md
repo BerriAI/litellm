@@ -54,6 +54,7 @@ To qualify for a bounty, reports must include clear reproduction steps, a reprod
 - **Misconfigurations:** attacks that require misconfiguration of the application (e.g. not setting a `master_key` on the proxy configuration).
 - **Insecure configurations:** attacks that require deliberate configuration changes to disable security functionality. (e.g. IDOR on response IDs requiring configuration of `disable_responses_id_security` to `true`)
 - **Social engineering:** attacks that rely on social engineering as their primary mechanism (e.g. convincing a user's agent to install a malicious package we did not publish).
+- **Connection exhaustion:** denial of service by opening or holding many connections (e.g. slowloris or request floods). Mitigate these in front of the proxy, at your load balancer, firewall, or ingress. Denial of service caused by how LiteLLM processes a request is still in scope.
 
 ## Security Measures
 
@@ -63,7 +64,7 @@ To qualify for a bounty, reports must include clear reproduction steps, a reprod
 
 ### Release Signing
 
-Every release published since November 15, 2026, starting with `v1.111.0-dev.3`, is signed with keyless [cosign](https://docs.sigstore.dev/cosign/overview/). This includes patch releases on older lines and the Helm chart at `ghcr.io/berriai/litellm/chart/litellm`. There is no signing key. Each release run gets a short-lived certificate from Sigstore bound to our release workflow, and the signature is recorded in the public Rekor transparency log. Verify a release with:
+Every release published since November 15, 2026, starting with `v1.111.0-dev.3`, is signed with keyless [cosign](https://docs.sigstore.dev/cosign/). This includes patch releases on older lines and the Helm chart at `ghcr.io/berriai/litellm/chart/litellm`. There is no signing key. Each release run gets a short-lived certificate from Sigstore bound to our release workflow, and the signature is recorded in the public Rekor transparency log. Verify a release with:
 
 ```bash
 cosign verify \

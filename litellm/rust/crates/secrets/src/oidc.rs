@@ -194,7 +194,7 @@ impl OidcResolver {
             OidcProvider::Github => {
                 let url = required_env(environment, ACTIONS_ID_TOKEN_REQUEST_URL)?;
                 let authorization = required_env(environment, ACTIONS_ID_TOKEN_REQUEST_TOKEN)?;
-                if let Some(value) = self.cached(reference).await {
+                if let Some(value) = self.read_cached(reference).await {
                     return Ok(Some(value));
                 }
                 let response = self
@@ -232,7 +232,7 @@ impl OidcResolver {
                 if !cfg!(feature = "google") {
                     return Err(Error::UnsupportedOidc);
                 }
-                if let Some(value) = self.cached(reference).await {
+                if let Some(value) = self.read_cached(reference).await {
                     return Ok(Some(value));
                 }
                 let response = self
@@ -264,7 +264,7 @@ impl OidcResolver {
         }
     }
 
-    async fn cached(&self, reference: OidcReference<'_>) -> Option<SecretValue> {
+    async fn read_cached(&self, reference: OidcReference<'_>) -> Option<SecretValue> {
         self.cache
             .get(&reference.cache_key())
             .await

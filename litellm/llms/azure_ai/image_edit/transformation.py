@@ -24,6 +24,9 @@ class AzureFoundryFluxImageEditConfig(OpenAIImageEditConfig):
     with image files and prompt.
     """
 
+    def get_supported_openai_params(self, model: str) -> list[str]:  # mutable-ok: BaseImageEditConfig contract
+        return [param for param in super().get_supported_openai_params(model) if param != "markup"]
+
     def validate_environment(
         self,
         headers: dict[str, object],
@@ -38,7 +41,7 @@ class AzureFoundryFluxImageEditConfig(OpenAIImageEditConfig):
         """
         headers.update(
             get_azure_ai_auth_headers(
-                api_key=AzureFoundryModelInfo.get_api_key(api_key),
+                api_key=AzureFoundryModelInfo.get_api_key(api_key, litellm_params=litellm_params),
                 litellm_params=litellm_params,
                 api_key_header="Api-Key",
             )

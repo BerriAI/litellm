@@ -3,7 +3,7 @@ use std::sync::Arc;
 use litellm_repositories::{Side, TeamRepository};
 use pyo3::prelude::*;
 
-use crate::db::{NativeDatabase, map_error};
+use crate::db::{RustDatabase, map_error};
 
 /// The team repository. `find_with_model_aliases` answers a team with its model aliases as JSON text, or `None`; `find_up_to_two_by_alias` answers
 /// up to two teams sharing an alias, as JSON text each.
@@ -13,7 +13,7 @@ pub(crate) struct RustTeamRepository(Arc<TeamRepository>);
 #[pymethods]
 impl RustTeamRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(TeamRepository::new(
             database.repository_database()?,
         ))))

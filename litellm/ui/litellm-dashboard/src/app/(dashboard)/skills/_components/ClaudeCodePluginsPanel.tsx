@@ -2,6 +2,7 @@ import type { SkillListQuery } from "@/components/claude_code_plugins/types";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
 import { Blocks } from "lucide-react";
+import { AdminSkillRefreshSchedule } from "@/components/claude_code_plugins/SkillRefreshSchedule";
 import { SkillFilters } from "@/components/claude_code_plugins/SkillFilters";
 import { useSkillFilters, skillSortQuery } from "@/components/claude_code_plugins/skillCatalog";
 import React, { useState } from "react";
@@ -61,6 +62,7 @@ interface CatalogSkillDetailProps {
   isAdmin: boolean;
   onBack: () => void;
   onEdit: (skill: SkillHubSkill) => void;
+  onRefreshed: (response: SkillMutationResponse) => void;
 }
 
 function CatalogSkillDetail({
@@ -73,6 +75,7 @@ function CatalogSkillDetail({
   isAdmin,
   onBack,
   onEdit,
+  onRefreshed,
 }: CatalogSkillDetailProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -106,6 +109,13 @@ function CatalogSkillDetail({
         isAdmin={isAdmin}
         onRestored={(restored) => queryClient.setQueryData(detailKey, restored)}
         onEditClick={canWrite && detail.isSuccess && !detail.isFetching ? () => onEdit(detail.data) : undefined}
+        canRefresh={canWrite && detail.isSuccess}
+        onRefreshed={(response) => {
+          if (!isPendingSkill(response)) {
+            queryClient.setQueryData(detailKey, response);
+          }
+          onRefreshed(response);
+        }}
       />
     </>
   );
@@ -200,6 +210,7 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
           canWrite={canWrite}
           onBack={() => setSelectedSkillId(null)}
           onEdit={setEditingSkill}
+          onRefreshed={(response) => void handleSaved(response)}
         />
       ) : (
         <>
@@ -228,6 +239,7 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
               </TabsTrigger>
             </TabsList>
             <TabsContent value="skills">
+              <AdminSkillRefreshSchedule accessToken={accessToken} isAdmin={isAdmin} />
               <div className="my-4">
                 <SkillFilters {...filters} tags={plugins.data?.tags ?? []} />
               </div>

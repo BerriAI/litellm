@@ -3,7 +3,7 @@ use litellm_host::interceptors::{RetriedRequest, RetryReason};
 use litellm_http::request::{header_value, with_header, without_headers};
 use litellm_llms_types::{
     formats::messages::{
-        ContentBlock, ContentBlockType, ContextEdit, ContextManagement, Message, MessageContent,
+        ContentBlock, ContentBlockType, ContextEdit, ContextManagement, Message,
         MessagesOptionalParams, MessagesRequest, Speed, ThinkingConfig, ThinkingDisplay,
     },
     providers::anthropic::{
@@ -18,8 +18,11 @@ use litellm_secret_value::SecretValue;
 use serde_json::{Map, Value, json};
 
 use super::{
-    handler::shape_anthropic_messages_request,
-    thinking::{drop_unsupported_effort, translate_thinking},
+    handler::{
+        shape_anthropic_messages_request_keeping_tool_use_ids, with_sanitized_tool_use_ids,
+        without_non_string_texts,
+    },
+    thinking::{drop_unsupported_effort, translate_thinking, without_dropped_thinking},
 };
 use crate::anthropic::{
     beta_gated_fields::strip_beta_gated_request, beta_headers::accepted_or_unlisted,
@@ -32,17 +35,19 @@ use crate::{
     Error,
     anthropic::common_utils::{
         ANTHROPIC_API_BASE_ENV, ANTHROPIC_API_KEY_ENV, ANTHROPIC_AUTH_TOKEN_ENV,
-        ANTHROPIC_BASE_URL_ENV, OauthHandling, OauthToken,
-        anthropic_request_errors_on_thinking_binding_mismatch, complete_anthropic_url,
-        existing_betas, get_api_key, get_auth_header, has_advisor_tool, has_anthropic_credential,
-        is_anthropic_invalid_thinking_block_error, is_anthropic_thinking_binding_mismatch_error,
-        is_claude_strict_tools_rejection, is_tool_search_used, map_messages, merge_beta_headers,
+        ANTHROPIC_BASE_URL_ENV, OauthHandling, OauthToken, complete_anthropic_url,
+        drop_unpaired_advisor_blocks, existing_betas, get_api_key, get_auth_header,
+        has_advisor_tool, has_anthropic_credential, is_anthropic_missing_leading_thinking_error,
+        is_anthropic_thinking_binding_mismatch_error, is_anthropic_thinking_strip_error,
+        is_anthropic_tool_use_id_pattern_error, is_claude_strict_tools_rejection,
+        is_tool_search_used, map_messages, merge_beta_headers, messages_with_renamed_tool_use_ids,
         minted_oauth_environment, optionally_handle_anthropic_oauth,
-        requires_native_compaction_beta, strip_advisor_blocks,
-        strip_encrypted_reasoning_blocks_restoring_redacted_data, strip_raw_advisor_blocks,
+        raw_final_turn_opens_with_claude_thinking, requires_native_compaction_beta,
+        strip_advisor_blocks, strip_encrypted_reasoning_blocks_restoring_redacted_data,
+        strip_invalid_thinking_blocks_from_anthropic_messages_request, strip_raw_advisor_blocks,
         strip_raw_encrypted_reasoning_blocks, strip_raw_unsigned_thinking_blocks,
         strip_thinking_blocks_from_anthropic_messages_request, strip_unsigned_thinking_blocks,
-        tools_without_strict,
+        tools_without_strict, without_clear_thinking_edits,
     },
     base_llm::{
         auth::AuthScheme,
@@ -69,6 +74,15 @@ impl MessagesEndpoint for AnthropicMessagesConfig {
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<String, Error> {
         Ok(complete_anthropic_url(api_base, env_lookup))
+    }
+
+    fn checks_claude_signatures(
+        &self,
+        api_base: Option<&str>,
+        env_lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        !url_host(&complete_anthropic_url(api_base, env_lookup))
+            .is_some_and(|host| replays_unsigned_thinking(&host))
     }
 
     fn headers_for_url(&self, headers: Headers, url: &str) -> Headers {
@@ -128,12 +142,20 @@ impl MessagesAuth for AnthropicMessagesConfig {
 }
 
 impl MessagesDialect for AnthropicMessagesConfig {
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        without_dropped_thinking(request, &context.thinking)
+    }
+
     fn shape_request(
         &self,
         request: MessagesRequest,
         options: MessagesShapeOptions,
     ) -> Result<MessagesRequest, Error> {
-        shape_anthropic_messages_request(request, options)
+        shape_anthropic_messages_request_keeping_tool_use_ids(request, options)
     }
 
     fn tool_custom_field(&self, model: &str) -> ToolCustomField {
@@ -160,7 +182,11 @@ impl MessagesDialect for AnthropicMessagesConfig {
         if !serves_anthropic_api_versions(url) {
             return Ok(request);
         }
-        drop_sampling_params_removed_by_requested_version(request, headers, drop_params)
+        drop_sampling_params_removed_by_requested_version(
+            with_sanitized_tool_use_ids(request),
+            headers,
+            drop_params,
+        )
     }
 
     fn default_headers(&self) -> &'static [(&'static str, &'static str)] {
@@ -186,6 +212,7 @@ impl MessagesDialect for AnthropicMessagesConfig {
             request,
             &existing_betas(&headers),
             context.drops_unsupported_params,
+            context.thinking.capabilities.supports_per_turn_effort,
             BetaProvider::Anthropic,
         );
         Ok((stripped, headers))
@@ -213,6 +240,14 @@ const FOUNDRY_HOST_SUFFIXES: [&str; 3] = [
 ];
 
 const ANTHROPIC_API_HOST: &str = "api.anthropic.com";
+const UNSIGNED_THINKING_HOST_SUFFIXES: [&str; 6] = [
+    "deepseek.com",
+    "minimax.io",
+    "minimaxi.com",
+    "tencentcloudmaas.com",
+    "z.ai",
+    "bigmodel.cn",
+];
 
 fn url_host(url: &str) -> Option<String> {
     let absolute = if url.contains("://") {
@@ -227,6 +262,12 @@ fn url_host(url: &str) -> Option<String> {
 
 fn is_foundry_host(host: &str) -> bool {
     FOUNDRY_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+fn replays_unsigned_thinking(host: &str) -> bool {
+    UNSIGNED_THINKING_HOST_SUFFIXES
         .iter()
         .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
 }
@@ -252,30 +293,72 @@ pub fn should_retry_anthropic_messages_on_http_error(
     if status != 400 {
         return false;
     }
+    if is_anthropic_tool_use_id_pattern_error(error_text)
+        && messages_with_renamed_tool_use_ids(request_body).is_some()
+    {
+        return true;
+    }
     let drops_rejected_strict_tools = context.drops_unsupported_params
         && is_claude_strict_tools_rejection(status, error_text)
         && tools_without_strict(request_body.get("tools")).is_some();
     if drops_rejected_strict_tools {
         return true;
     }
-    let caller_asked_for_this_error =
-        anthropic_request_errors_on_thinking_binding_mismatch(request_body)
-            && is_anthropic_thinking_binding_mismatch_error(error_text);
-    !caller_asked_for_this_error && is_anthropic_invalid_thinking_block_error(error_text)
+    let lost_leading_thinking_to_the_strip =
+        is_anthropic_missing_leading_thinking_error(error_text)
+            && request_body.get("thinking").is_some()
+            && (context.caller_final_turn_opens_with_unsigned_thinking
+                || (context.thinking_stripped_by_an_earlier_retry
+                    && context.caller_final_turn_opens_with_thinking))
+            && !raw_final_turn_opens_with_claude_thinking(request_body.get("messages"));
+    let strips_an_invalid_thinking_block = is_anthropic_thinking_strip_error(error_text)
+        && strip_invalid_thinking_blocks_from_anthropic_messages_request(
+            request_body.clone(),
+            error_text,
+            false,
+        ) != *request_body;
+    let unbound_by_the_strip = context.thinking_stripped_by_an_earlier_retry
+        && is_anthropic_thinking_binding_mismatch_error(error_text);
+    strips_an_invalid_thinking_block || lost_leading_thinking_to_the_strip || unbound_by_the_strip
 }
 
 pub fn transform_anthropic_messages_request_on_http_error(
     status: u16,
     error_text: &str,
     request_body: Value,
+    context: &MessagesTransformContext,
 ) -> RetriedRequest {
     let mut reasons = Vec::new();
-    let mut body = if status == 400 && is_anthropic_invalid_thinking_block_error(error_text) {
+    let thinking_stripped_by_an_earlier_retry = context.thinking_stripped_by_an_earlier_retry;
+    let unbound_by_the_strip = status == 400
+        && thinking_stripped_by_an_earlier_retry
+        && is_anthropic_thinking_binding_mismatch_error(error_text);
+    let rejected_thinking =
+        unbound_by_the_strip || (status == 400 && is_anthropic_thinking_strip_error(error_text));
+    let turns_thinking_off =
+        status == 400 && is_anthropic_missing_leading_thinking_error(error_text);
+    let mut body = if turns_thinking_off {
         reasons.push(RetryReason::ThinkingSignature);
-        strip_thinking_blocks_from_anthropic_messages_request(request_body)
+        strip_thinking_blocks_from_anthropic_messages_request(without_clear_thinking_edits(
+            request_body,
+        ))
+    } else if rejected_thinking {
+        reasons.push(RetryReason::ThinkingSignature);
+        strip_invalid_thinking_blocks_from_anthropic_messages_request(
+            request_body,
+            error_text,
+            thinking_stripped_by_an_earlier_retry,
+        )
     } else {
         request_body
     };
+    let renamed_messages = (status == 400 && is_anthropic_tool_use_id_pattern_error(error_text))
+        .then(|| messages_with_renamed_tool_use_ids(&body))
+        .flatten();
+    if let (Some(renamed_messages), Value::Object(fields)) = (renamed_messages, &mut body) {
+        reasons.push(RetryReason::ToolUseIdRename);
+        fields.insert("messages".to_owned(), Value::Array(renamed_messages));
+    }
     let without_strict = if is_claude_strict_tools_rejection(status, error_text) {
         tools_without_strict(body.get("tools"))
     } else {
@@ -287,7 +370,25 @@ pub fn transform_anthropic_messages_request_on_http_error(
         });
         fields.insert("tools".to_owned(), Value::Array(without_strict.tools));
     }
-    RetriedRequest { reasons, body }
+    let litellm_removed_the_opener = context.caller_final_turn_opens_with_unsigned_thinking
+        || ((thinking_stripped_by_an_earlier_retry || rejected_thinking)
+            && context.caller_final_turn_opens_with_thinking);
+    let last_budgeted_retry = context.final_http_error_retry
+        && (thinking_stripped_by_an_earlier_retry || !rejected_thinking);
+    let loses_leading_thinking_on_the_last_retry = last_budgeted_retry
+        && body.get("thinking").is_some()
+        && litellm_removed_the_opener
+        && !raw_final_turn_opens_with_claude_thinking(body.get("messages"));
+    let body = if loses_leading_thinking_on_the_last_retry {
+        strip_thinking_blocks_from_anthropic_messages_request(without_clear_thinking_edits(body))
+    } else {
+        body
+    };
+    RetriedRequest {
+        reasons,
+        body,
+        recovered_error: None,
+    }
 }
 
 pub fn retry_anthropic_messages_after_http_error(
@@ -302,6 +403,7 @@ pub fn retry_anthropic_messages_after_http_error(
                 status,
                 error_text,
                 request_body.clone(),
+                context,
             )
         },
     )
@@ -366,28 +468,29 @@ pub(crate) fn transform_messages_request(
         .context_management
         .clone()
         .map(map_openai_context_management_to_anthropic);
+    let request = if context.drops_unsupported_params {
+        without_non_string_texts(request)?
+    } else {
+        request
+    };
+    let messages = request.messages;
     let messages = if has_advisor_tool(request.params.tools.as_deref())
         || continues_message_thread(&request.params)
     {
-        request.messages
-    } else {
-        map_messages(
-            request.messages,
-            strip_advisor_blocks,
-            strip_raw_advisor_blocks,
-        )
-    };
-    let messages = if context.drops_unsupported_params {
-        drop_non_string_tool_result_texts(messages)
-    } else {
         messages
+    } else if context.drops_unsupported_params {
+        drop_unpaired_advisor_blocks(messages, &request.model)
+    } else {
+        map_messages(messages, strip_advisor_blocks, strip_raw_advisor_blocks)
     };
     let messages = map_messages(
         messages,
         strip_encrypted_reasoning_blocks_restoring_redacted_data,
         strip_raw_encrypted_reasoning_blocks,
     );
-    let messages = if context.claude_base_model || is_claude_model(&request.model) {
+    let messages = if (context.claude_base_model || is_claude_model(&request.model))
+        && !context.keeps_unsigned_thinking
+    {
         map_messages(
             messages,
             strip_unsigned_thinking_blocks,
@@ -428,62 +531,6 @@ fn without_unstructured_output_format(
     }
 }
 
-fn is_python_str(value: &Value) -> bool {
-    match value {
-        Value::String(text) => {
-            litellm_host::raw_json::decode(text).is_none_or(|raw| raw.starts_with('"'))
-        }
-        _ => false,
-    }
-}
-
-fn is_non_string_text(part: &Value) -> bool {
-    part.get("type").and_then(Value::as_str) == Some("text")
-        && part.get("text").is_some_and(|text| !is_python_str(text))
-}
-
-fn without_non_string_texts(content: &mut Value) {
-    if let Value::Array(parts) = content {
-        parts.retain(|part| !is_non_string_text(part));
-    }
-}
-
-fn drop_non_string_tool_result_texts(
-    messages: Vec<Recognized<Message>>,
-) -> Vec<Recognized<Message>> {
-    messages
-        .into_iter()
-        .map(|message| match message {
-            Recognized::Known(mut message) => {
-                if message.role == "user"
-                    && let MessageContent::Blocks(blocks) = &mut message.content
-                {
-                    blocks
-                        .iter_mut()
-                        .filter(|block| block.is_type(ContentBlockType::ToolResult))
-                        .filter_map(|block| block.content.as_mut())
-                        .for_each(without_non_string_texts);
-                }
-                Recognized::Known(message)
-            }
-            Recognized::Unrecognized(mut message) => {
-                if message.get("role").and_then(Value::as_str) == Some("user")
-                    && let Some(Value::Array(blocks)) = message.get_mut("content")
-                {
-                    blocks
-                        .iter_mut()
-                        .filter(|block| {
-                            block.get("type").and_then(Value::as_str) == Some("tool_result")
-                        })
-                        .filter_map(|block| block.get_mut("content"))
-                        .for_each(without_non_string_texts);
-                }
-                Recognized::Unrecognized(message)
-            }
-        })
-        .collect()
-}
-
 pub(crate) fn update_headers_with_anthropic_beta(
     headers: Headers,
     request: &MessagesRequest,
@@ -515,11 +562,33 @@ fn on_provider(betas: BetaSet, provider: BetaProvider) -> BetaSet {
     betas.iter().filter_map(|beta| beta.on(provider)).collect()
 }
 
+/// Python's `supports_resumption` drop: `resumption` and `server_timeout_minutes` need the
+/// resumption beta, so a host whose beta map has no cell for it would reject them as extra inputs.
+pub(crate) fn without_unserved_resumption(
+    request: MessagesRequest,
+    provider: BetaProvider,
+) -> MessagesRequest {
+    if AnthropicBeta::Resumption20261008.on(provider).is_some() {
+        return request;
+    }
+    MessagesRequest {
+        params: MessagesOptionalParams {
+            resumption: None,
+            server_timeout_minutes: None,
+            ..request.params
+        },
+        ..request
+    }
+}
+
 fn mapped_host_betas(params: &MessagesOptionalParams) -> BetaSet {
-    carries_safeguards(params)
-        .then_some(AnthropicBeta::DangerousToolUse20260903)
-        .into_iter()
-        .collect()
+    [
+        carries_safeguards(params).then_some(AnthropicBeta::DangerousToolUse20260903),
+        carries_resumption(params).then_some(AnthropicBeta::Resumption20261008),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 fn continues_message_thread(params: &MessagesOptionalParams) -> bool {
@@ -576,9 +645,9 @@ fn context_management_betas(
     context_management: Option<&Recognized<ContextManagement>>,
 ) -> impl Iterator<Item = AnthropicBeta> {
     let edits = context_management
-        .and_then(Recognized::known)
+        .and_then(Recognized::as_known)
         .and_then(|context_management| context_management.edits.as_ref())
-        .and_then(Recognized::known)
+        .and_then(Recognized::as_known)
         .map(Vec::as_slice)
         .unwrap_or_default();
     let compact = edits.iter().any(is_compact_edit);
@@ -594,7 +663,7 @@ fn uses_structured_output(params: &MessagesOptionalParams) -> bool {
         || params
             .output_config
             .as_ref()
-            .and_then(Recognized::known)
+            .and_then(Recognized::as_known)
             .is_some_and(|config| {
                 config
                     .format
@@ -605,6 +674,10 @@ fn uses_structured_output(params: &MessagesOptionalParams) -> bool {
 
 fn carries_safeguards(params: &MessagesOptionalParams) -> bool {
     params.safeguards.is_some()
+}
+
+fn carries_resumption(params: &MessagesOptionalParams) -> bool {
+    params.resumption.is_some() || params.server_timeout_minutes.is_some()
 }
 
 /// Python's `messages_carry_output_config` reads any mapping, so a message that did not parse,
@@ -618,12 +691,12 @@ fn messages_carry_output_config(messages: &[Recognized<Message>]) -> bool {
 }
 
 fn uses_thinking_display_updates(params: &MessagesOptionalParams) -> bool {
-    let display = match params.thinking.as_ref().and_then(Recognized::known) {
+    let display = match params.thinking.as_ref().and_then(Recognized::as_known) {
         Some(ThinkingConfig::Enabled(thinking)) => thinking.display.as_ref(),
         Some(ThinkingConfig::Adaptive(thinking)) => thinking.display.as_ref(),
         _ => None,
     };
-    display.and_then(Recognized::known) == Some(&ThinkingDisplay::Updates)
+    display.and_then(Recognized::as_known) == Some(&ThinkingDisplay::Updates)
 }
 
 /// `AnthropicModelInfo.thinking_betas`: any thinking object carrying `block_binding`.
@@ -635,9 +708,9 @@ fn uses_thinking_block_binding(params: &MessagesOptionalParams) -> bool {
         Some(Recognized::Known(ThinkingConfig::Adaptive(thinking))) => {
             thinking.extra.contains_key("block_binding")
         }
-        Some(Recognized::Known(ThinkingConfig::Disabled(thinking))) => {
-            thinking.extra.contains_key("block_binding")
-        }
+        Some(Recognized::Known(
+            ThinkingConfig::Disabled(thinking) | ThinkingConfig::BetweenTools(thinking),
+        )) => thinking.extra.contains_key("block_binding"),
         Some(Recognized::Unrecognized(Value::Object(thinking))) => {
             thinking.contains_key("block_binding")
         }
@@ -886,6 +959,9 @@ mod tests {
     use super::*;
     use crate::anthropic::common_utils::ENCRYPTED_REASONING_SIGNATURE_PREFIX;
     use crate::base_llm::messages::context::SupportedEffortTiers;
+    use crate::base_llm::messages::final_turn::{
+        final_turn_opens_with_thinking, final_turn_opens_with_unsigned_thinking,
+    };
     use litellm_http::request::header_values;
 
     type Env = &'static [(&'static str, &'static str)];
@@ -970,6 +1046,84 @@ mod tests {
     #[fixture]
     fn unmapped() -> MessagesModelCapabilities {
         MessagesModelCapabilities::default()
+    }
+
+    fn transformed_messages(
+        messages: Value,
+        drops_unsupported_params: bool,
+    ) -> Result<Value, Error> {
+        ANTHROPIC_MESSAGES_CONFIG
+            .transform_anthropic_messages_request(
+                request(json!({"messages": messages})),
+                &MessagesTransformContext {
+                    drops_unsupported_params,
+                    ..MessagesTransformContext::with_lookup(unmapped(), false, &no_env)
+                },
+            )
+            .map(|transformed| serde_json::to_value(transformed).unwrap()["messages"].clone())
+    }
+
+    fn user_text(text: Value) -> Value {
+        json!({"type": "text", "text": text})
+    }
+
+    #[rstest]
+    #[case::null_text(json!(null))]
+    #[case::numeric_text(json!(5))]
+    fn a_user_s_non_string_text_is_sent_as_is_without_drop_params(#[case] text: Value) {
+        let messages =
+            json!([{"role": "user", "content": [user_text(text), user_text(json!("hi"))]}]);
+        assert_eq!(
+            transformed_messages(messages.clone(), false).unwrap(),
+            messages
+        );
+    }
+
+    #[rstest]
+    #[case::null_text(
+        json!([{"role": "user", "content": [user_text(json!(null)), user_text(json!("hi"))]}]),
+        json!([{"role": "user", "content": [user_text(json!("hi"))]}])
+    )]
+    #[case::numeric_text(
+        json!([{"role": "user", "content": [user_text(json!(5)), user_text(json!("hi"))]}]),
+        json!([{"role": "user", "content": [user_text(json!("hi"))]}])
+    )]
+    #[case::tool_result_part(
+        json!([{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+            user_text(json!(null)), user_text(json!("ok"))
+        ]}]}]),
+        json!([{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+            user_text(json!("ok"))
+        ]}]}])
+    )]
+    #[case::emptied_user_message(
+        json!([
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi"},
+            {"role": "user", "content": [user_text(json!(null)), user_text(json!(5))]}
+        ]),
+        json!([{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi"}])
+    )]
+    fn drop_params_drops_a_user_s_non_string_text(
+        #[case] messages: Value,
+        #[case] expected: Value,
+    ) {
+        assert_eq!(transformed_messages(messages, true).unwrap(), expected);
+    }
+
+    #[rstest]
+    fn drop_params_that_leaves_no_message_is_a_request_error() {
+        let dropped = transformed_messages(
+            json!([
+                {"role": "user", "content": [user_text(json!(null))]},
+                {"role": "user", "content": [user_text(json!(5))]}
+            ]),
+            true,
+        );
+        assert!(matches!(
+            dropped,
+            Err(Error::InvalidRequest(crate::ErrorDetail::EmptiedMessages))
+        ));
     }
 
     #[fixture]
@@ -1155,67 +1309,67 @@ mod tests {
     #[case::temperature(
         sampling_removed(),
         json!({"temperature": 0.3}),
-        "claude does not support temperature=0.3. Only temperature=1 is supported. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support temperature=0.3. Only temperature=1 is supported. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     #[case::temperature_just_below_one(
         sampling_removed(),
         json!({"temperature": 0.99}),
-        "claude does not support temperature=0.99. Only temperature=1 is supported. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support temperature=0.99. Only temperature=1 is supported. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     #[case::whole_number_temperature_keeps_its_decimal(
         sampling_removed(),
         json!({"temperature": 2.0}),
-        "claude does not support temperature=2.0. Only temperature=1 is supported. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support temperature=2.0. Only temperature=1 is supported. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     #[case::top_p(
         sampling_removed(),
         json!({"top_p": 0.9}),
-        "claude does not support top_p=0.9. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support top_p=0.9. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     #[case::top_k(
         sampling_removed(),
         json!({"top_k": 5}),
-        "claude does not support top_k=5. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support top_k=5. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     #[case::top_k_next_to_unit_temperature(
         sampling_removed(),
         json!({"temperature": 1.0, "top_k": 5}),
-        "claude does not support top_k=5. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support top_k=5. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     #[case::temperature_ahead_of_top_k(
         sampling_removed(),
         json!({"temperature": 0.5, "top_k": 5}),
-        "claude does not support temperature=0.5. Only temperature=1 is supported. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support temperature=0.5. Only temperature=1 is supported. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     #[case::top_p_ahead_of_top_k(
         sampling_removed(),
         json!({"top_p": 0.9, "top_k": 5}),
-        "claude does not support top_p=0.9. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support top_p=0.9. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     #[case::speed(
         unmapped(),
         json!({"speed": "fast"}),
-        "claude does not support speed='fast'. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support speed='fast'. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     #[case::integer_temperature_keeps_no_decimal(
         sampling_removed(),
         json!({"temperature": 0}),
-        "claude does not support temperature=0. Only temperature=1 is supported. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support temperature=0. Only temperature=1 is supported. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     #[case::integer_top_p(
         sampling_removed(),
         json!({"top_p": 1}),
-        "claude does not support top_p=1. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support top_p=1. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     #[case::non_string_speed_is_reprd(
         unmapped(),
         json!({"speed": 2}),
-        "claude does not support speed=2. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support speed=2. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     #[case::speed_ahead_of_sampling_params(
         sampling_removed(),
         json!({"speed": "fast", "temperature": 0.5}),
-        "claude does not support speed='fast'. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support speed='fast'. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     fn removed_params_are_rejected_without_drop_params(
         #[case] capabilities: MessagesModelCapabilities,
@@ -1264,6 +1418,55 @@ mod tests {
     }
 
     #[rstest]
+    #[case::other_model_on_a_custom_host_keeps(
+        "kimi-k2",
+        "http://127.0.0.1:8000/v1/messages",
+        "functions.Bash:0"
+    )]
+    #[case::claude_named_model_on_a_custom_host_keeps(
+        "claude-sonnet-4-5",
+        "http://127.0.0.1:8000/v1/messages",
+        "functions.Bash:0"
+    )]
+    #[case::other_model_on_anthropics_api_rewrites("kimi-k2", ANTHROPIC_URL, "functions_Bash_0")]
+    #[case::other_model_on_foundry_rewrites(
+        "my-sonnet",
+        "https://example.services.ai.azure.com/anthropic/v1/messages",
+        "functions_Bash_0"
+    )]
+    fn tool_use_ids_are_rewritten_only_for_upstreams_that_enforce_anthropics_id_pattern(
+        #[case] model: &str,
+        #[case] url: &str,
+        #[case] id: &str,
+    ) {
+        let shaped = ANTHROPIC_MESSAGES_CONFIG
+            .shape_request(
+                request(json!({"model": model, "messages": [
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "functions.Bash:0", "name": "Bash", "input": {}}]},
+                    {"role": "user", "content": [
+                        {"type": "text", "text": "Note.", "id": 5},
+                        {"type": "tool_result", "tool_use_id": "functions.Bash:0", "content": "ok"}
+                    ]}
+                ]})),
+                MessagesShapeOptions::default(),
+            )
+            .unwrap();
+        let sent = ANTHROPIC_MESSAGES_CONFIG
+            .request_body(shaped, &headers(&[]), url, false)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(sent).unwrap()["messages"],
+            json!([
+                {"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Note.", "id": 5},
+                    {"type": "tool_result", "tool_use_id": id, "content": "ok"}
+                ]}
+            ])
+        );
+    }
+
+    #[rstest]
     #[case::sdk_1(&[("anthropic-version", "2023-06-01")])]
     #[case::default_version(&[])]
     #[case::day_before(&[("anthropic-version", "2026-10-20")])]
@@ -1283,22 +1486,22 @@ mod tests {
     #[case::unit_temperature(
         "2026-10-21",
         json!({"temperature": 1.0}),
-        "claude does not support temperature=1.0. anthropic-version 2026-10-21 removed temperature, top_p and top_k. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support temperature=1.0. anthropic-version 2026-10-21 removed temperature, top_p and top_k. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     #[case::top_k(
         "2026-10-21",
         json!({"top_k": 40}),
-        "claude does not support top_k=40. anthropic-version 2026-10-21 removed temperature, top_p and top_k. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support top_k=40. anthropic-version 2026-10-21 removed temperature, top_p and top_k. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     #[case::top_p_ahead_of_top_k(
         "2026-10-21",
         json!({"top_p": 0.9, "top_k": 40}),
-        "claude does not support top_p=0.9. anthropic-version 2026-10-21 removed temperature, top_p and top_k. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support top_p=0.9. anthropic-version 2026-10-21 removed temperature, top_p and top_k. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     #[case::later_dated_version(
         "2027-01-01",
         json!({"temperature": 0.3}),
-        "claude does not support temperature=0.3. anthropic-version 2027-01-01 removed temperature, top_p and top_k. To drop unsupported params, set `litellm.drop_params = True`."
+        "claude does not support temperature=0.3. anthropic-version 2027-01-01 removed temperature, top_p and top_k. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     fn sampling_params_are_rejected_under_an_api_version_that_removed_them(
         #[case] version: &str,
@@ -1494,6 +1697,99 @@ mod tests {
         );
     }
 
+    fn web_search_use() -> Value {
+        json!({"type": "server_tool_use", "id": "srvtoolu_ws", "name": "web_search", "input": {"query": "pools"}})
+    }
+
+    #[derive(Clone, Default)]
+    struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl litellm_tracing::Sink for Warnings {
+        fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+            *metadata.level() == litellm_tracing::Level::WARN
+        }
+
+        fn emit(&self, record: &litellm_tracing::Record) {
+            self.0.lock().unwrap().push(record.message.clone());
+        }
+    }
+
+    const DROPPED_ONE_ADVISOR_BLOCK: &str = "Dropping 1 advisor block(s) from the message history for model=claude (drop_params=True): their id is not a non-empty string or matches no other advisor block, so the provider would reject them.";
+
+    #[rstest]
+    #[case::list_id_kept_without_drop_params(
+        json!([{"type": "advisor_tool_result", "tool_use_id": ["srvtoolu_1"], "content": "Advice."}]),
+        false,
+        json!([{"type": "advisor_tool_result", "tool_use_id": ["srvtoolu_1"], "content": "Advice."}]),
+        &[]
+    )]
+    #[case::list_id_dropped_under_drop_params(
+        json!([{"type": "advisor_tool_result", "tool_use_id": ["srvtoolu_1"], "content": "Advice."}]),
+        true,
+        json!([]),
+        &[DROPPED_ONE_ADVISOR_BLOCK]
+    )]
+    #[case::unmatched_result_kept_without_drop_params(
+        json!([{"type": "advisor_tool_result", "tool_use_id": "srvtoolu_2", "content": "Advice."}]),
+        false,
+        json!([{"type": "advisor_tool_result", "tool_use_id": "srvtoolu_2", "content": "Advice."}]),
+        &[]
+    )]
+    #[case::unmatched_result_dropped_under_drop_params(
+        json!([{"type": "advisor_tool_result", "tool_use_id": "srvtoolu_2", "content": "Advice."}]),
+        true,
+        json!([]),
+        &[DROPPED_ONE_ADVISOR_BLOCK]
+    )]
+    #[case::paired_result_stripped_without_a_warning_under_drop_params(
+        json!([{"type": "advisor_tool_result", "tool_use_id": "srvtoolu_1", "content": "Advice."}]),
+        true,
+        json!([]),
+        &[]
+    )]
+    fn advisor_history_left_unpaired_is_dropped_only_under_drop_params(
+        #[case] unpaired: Value,
+        #[case] drops_unsupported_params: bool,
+        #[case] kept: Value,
+        #[case] warned: &[&str],
+        unmapped: MessagesModelCapabilities,
+    ) {
+        let context = MessagesTransformContext {
+            drops_unsupported_params,
+            ..MessagesTransformContext::with_lookup(unmapped, false, &no_env)
+        };
+        let content = [
+            vec![json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "advisor", "input": {}})],
+            unpaired.as_array().unwrap().clone(),
+            vec![web_search_use(), json!({"type": "text", "text": "Done."})],
+        ]
+        .concat();
+        let history = json!([
+            {"role": "user", "content": "Build a worker pool."},
+            {"role": "assistant", "content": content}
+        ]);
+        let warnings = Warnings::default();
+        let transformed = litellm_tracing::Logger::new(warnings.clone())
+            .scope(|| {
+                ANTHROPIC_MESSAGES_CONFIG.transform_anthropic_messages_request(
+                    request(json!({"messages": history})),
+                    &context,
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(transformed).unwrap()["messages"][1]["content"],
+            json!(
+                [
+                    kept.as_array().unwrap().clone(),
+                    vec![web_search_use(), json!({"type": "text", "text": "Done."})]
+                ]
+                .concat()
+            )
+        );
+        assert_eq!(*warnings.0.lock().unwrap(), warned);
+    }
+
     #[rstest]
     #[case::continue_turn(json!({"type": "continue", "previous_message_id": "msg_1"}), false)]
     #[case::continue_without_a_previous_message_id(json!({"type": "continue"}), false)]
@@ -1585,6 +1881,22 @@ mod tests {
     }
 
     #[rstest]
+    #[case::anthropic("https://api.anthropic.com", true)]
+    #[case::gateway("https://llm-gateway.example.com/anthropic", true)]
+    #[case::foundry("https://example.services.ai.azure.com/anthropic", true)]
+    #[case::deepseek("https://api.deepseek.com/anthropic", false)]
+    #[case::z_ai("https://api.z.ai/api/anthropic", false)]
+    fn only_an_anthropic_compatible_host_gets_unsigned_thinking_back(
+        #[case] api_base: &str,
+        #[case] checks: bool,
+    ) {
+        assert_eq!(
+            ANTHROPIC_MESSAGES_CONFIG.checks_claude_signatures(Some(api_base), &|_| None),
+            checks
+        );
+    }
+
+    #[rstest]
     fn unsigned_thinking_is_still_replayed_to_an_open_model(unmapped: MessagesModelCapabilities) {
         let messages = tool_turn(Some(
             json!({"type": "thinking", "thinking": "open model plan", "signature": ""}),
@@ -1641,11 +1953,17 @@ mod tests {
                         drop_params: true,
                         keeps_display_updates: false,
                         warns_dropped_disabled_thinking: false,
+                        keeps_clear_thinking_edits: false,
                     },
                     drop_params: true,
                     drops_unsupported_params: false,
                     global_drop_params: false,
                     claude_base_model: false,
+                    keeps_unsigned_thinking: false,
+                    caller_final_turn_opens_with_thinking: false,
+                    caller_final_turn_opens_with_unsigned_thinking: false,
+                    final_http_error_retry: false,
+                    thinking_stripped_by_an_earlier_retry: false,
                 }
             );
             return;
@@ -2101,6 +2419,47 @@ mod tests {
     }
 
     #[rstest]
+    #[case::resumption(BetaProvider::Anthropic, json!({"resumption": {"type": "enabled"}}), &["resumption-2026-10-08"])]
+    #[case::server_timeout_minutes(BetaProvider::Anthropic, json!({"server_timeout_minutes": 30}), &["resumption-2026-10-08"])]
+    #[case::null_fields(BetaProvider::Anthropic, json!({"resumption": null, "server_timeout_minutes": null}), &[])]
+    #[case::vertex_ai_has_a_null_cell(BetaProvider::VertexAi, json!({"server_timeout_minutes": 30}), &[])]
+    #[case::bedrock_has_a_null_cell(BetaProvider::Bedrock, json!({"resumption": {"type": "enabled"}}), &[])]
+    fn resumption_fields_add_the_resumption_beta_where_the_beta_map_has_a_cell(
+        #[case] provider: BetaProvider,
+        #[case] fields: Value,
+        #[case] expected: &[&str],
+    ) {
+        assert_eq!(
+            provider_feature_betas(&request(fields), provider),
+            betas(expected)
+        );
+    }
+
+    #[rstest]
+    #[case::anthropic(
+        BetaProvider::Anthropic,
+        json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30})
+    )]
+    #[case::vertex_ai(BetaProvider::VertexAi, json!({"resumption": null, "server_timeout_minutes": null}))]
+    #[case::azure_ai(BetaProvider::AzureAi, json!({"resumption": null, "server_timeout_minutes": null}))]
+    fn resumption_fields_stay_only_where_the_beta_map_has_a_cell(
+        #[case] provider: BetaProvider,
+        #[case] expected: Value,
+    ) {
+        let kept = without_unserved_resumption(
+            request(json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30})),
+            provider,
+        );
+        assert_eq!(
+            json!({
+                "resumption": kept.params.resumption,
+                "server_timeout_minutes": kept.params.server_timeout_minutes,
+            }),
+            expected
+        );
+    }
+
+    #[rstest]
     #[case::vertex_ai(
         BetaProvider::VertexAi,
         &["mid-conversation-tool-changes-2026-07-01", "thinking-display-updates-2026-08-18"]
@@ -2342,23 +2701,90 @@ mod tests {
                     &MessagesTransformContext::default(),
                 );
                 let stripped = case["stripped"].as_bool().unwrap();
+                let final_retry = case["final_retry"].as_bool().unwrap_or(false);
                 let transformed = transform_anthropic_messages_request_on_http_error(
                     status,
                     error_text,
                     body.clone(),
+                    &MessagesTransformContext {
+                        final_http_error_retry: final_retry,
+                        ..MessagesTransformContext::default()
+                    },
                 );
                 let expected = if stripped {
+                    let body = if error_text.contains("must start with a thinking block") {
+                        table["fully_stripped_request"].clone()
+                    } else {
+                        let mut stripped = table["stripped_request"].clone();
+                        stripped["thinking"] = case["thinking"].clone();
+                        stripped
+                    };
                     RetriedRequest {
                         reasons: vec![RetryReason::ThinkingSignature],
-                        body: table["stripped_request"].clone(),
+                        body,
+                        recovered_error: None,
                     }
                 } else {
                     RetriedRequest {
                         reasons: Vec::new(),
                         body,
+                        recovered_error: None,
                     }
                 };
                 retried != case["retried"].as_bool().unwrap() || transformed != expected
+            })
+            .map(|case| case["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(mismatched, Vec::<&str>::new());
+    }
+
+    #[rstest]
+    fn the_leading_thinking_retry_matches_the_cases_shared_with_python() {
+        let fixture: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/anthropic_messages_http_error_retry.json"
+        )))
+        .unwrap();
+        let table = &fixture["leading_thinking_retry"];
+        let status = u16::try_from(table["status"].as_u64().unwrap()).unwrap();
+        let cases = table["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        let mismatched: Vec<&str> = cases
+            .iter()
+            .filter(|case| {
+                let mut sent = table["request"].clone();
+                sent["messages"] = case["messages"].clone();
+                let mut body = sent.clone();
+                body["thinking"] = table["thinking"].clone();
+                if let Some(context_management) = case.get("context_management") {
+                    body["context_management"] = context_management.clone();
+                }
+                let mut retried_body = sent;
+                if let Some(kept) = case.get("retried_context_management") {
+                    retried_body["context_management"] = kept.clone();
+                }
+                let caller_messages = serde_json::from_value::<Vec<Recognized<Message>>>(
+                    case["caller_messages"].clone(),
+                )
+                .unwrap();
+                let context = MessagesTransformContext {
+                    caller_final_turn_opens_with_thinking: final_turn_opens_with_thinking(
+                        &caller_messages,
+                    ),
+                    caller_final_turn_opens_with_unsigned_thinking:
+                        final_turn_opens_with_unsigned_thinking(&caller_messages),
+                    ..MessagesTransformContext::default()
+                };
+                retry_anthropic_messages_after_http_error(
+                    status,
+                    case["error_text"].as_str().unwrap(),
+                    &body,
+                    &context,
+                ) != case["retried"].as_bool().unwrap().then(|| RetriedRequest {
+                    reasons: vec![RetryReason::ThinkingSignature],
+                    body: retried_body,
+                    recovered_error: None,
+                })
             })
             .map(|case| case["name"].as_str().unwrap())
             .collect();
@@ -2391,7 +2817,9 @@ mod tests {
                 let mut reasons = Vec::new();
                 let mut expected = if case["stripped"].as_bool().unwrap() {
                     reasons.push(RetryReason::ThinkingSignature);
-                    replay["stripped_request"].clone()
+                    let mut stripped = replay["stripped_request"].clone();
+                    stripped["thinking"] = case["thinking"].clone();
+                    stripped
                 } else {
                     body.clone()
                 };
@@ -2406,17 +2834,132 @@ mod tests {
                 let retried = should_retry_anthropic_messages_on_http_error(
                     status, error_text, &body, &context,
                 );
-                let transformed =
-                    transform_anthropic_messages_request_on_http_error(status, error_text, body);
+                let transformed = transform_anthropic_messages_request_on_http_error(
+                    status,
+                    error_text,
+                    body,
+                    &MessagesTransformContext::default(),
+                );
                 retried != case["retried"].as_bool().unwrap()
                     || transformed
                         != RetriedRequest {
                             reasons,
                             body: expected,
+                            recovered_error: None,
                         }
             })
             .map(|case| case["name"].as_str().unwrap())
             .collect();
         assert_eq!(mismatched, Vec::<&str>::new());
+    }
+
+    fn thinking_then_tool_turn(first: bool, second: bool) -> Value {
+        let opened = |signature: &str, kept: bool, rest: Value| -> Value {
+            let opener = kept
+                .then(|| json!({"type": "thinking", "thinking": "plan", "signature": signature}));
+            Value::Array(opener.into_iter().chain([rest]).collect())
+        };
+        let greeting = opened("first", first, json!({"type": "text", "text": "Hi!"}));
+        let tool_call = opened(
+            "second",
+            second,
+            json!({"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}}),
+        );
+        json!([
+            {"role": "user", "content": "Say hi."},
+            {"role": "assistant", "content": greeting},
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {"role": "assistant", "content": tool_call},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C"}]}
+        ])
+    }
+
+    #[rstest]
+    #[case::the_final_retry_after_a_strip_turns_thinking_off(true, true, 1, false, None)]
+    #[case::an_earlier_retry_keeps_it(false, true, 1, false, Some(json!({"type": "enabled", "budget_tokens": 2048})))]
+    #[case::the_first_strip_stays_targeted_on_the_final_retry(
+        true,
+        false,
+        1,
+        true,
+        Some(json!({"type": "enabled", "budget_tokens": 2048}))
+    )]
+    #[case::the_free_first_strip_of_the_opener_keeps_thinking(
+        true,
+        false,
+        3,
+        false,
+        Some(json!({"type": "enabled", "budget_tokens": 2048}))
+    )]
+    fn only_a_second_thinking_retry_clears_every_block_and_only_the_final_one_turns_thinking_off(
+        #[case] final_retry: bool,
+        #[case] thinking_stripped_by_an_earlier_retry: bool,
+        #[case] rejected_message: usize,
+        #[case] kept_second: bool,
+        #[case] thinking_after: Option<Value>,
+    ) {
+        let body = json!({
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "messages": thinking_then_tool_turn(true, true),
+        });
+
+        let retried = transform_anthropic_messages_request_on_http_error(
+            400,
+            &format!(
+                "messages.{rejected_message}.content.0: Invalid `signature` in `thinking` block"
+            ),
+            body,
+            &MessagesTransformContext {
+                final_http_error_retry: final_retry,
+                thinking_stripped_by_an_earlier_retry,
+                caller_final_turn_opens_with_thinking: true,
+                ..MessagesTransformContext::default()
+            },
+        );
+
+        assert_eq!(
+            (
+                retried.body["messages"].clone(),
+                retried.body.get("thinking").cloned()
+            ),
+            (thinking_then_tool_turn(false, kept_second), thinking_after)
+        );
+    }
+
+    #[rstest]
+    #[case::the_last_retry_turns_thinking_off(true, None)]
+    #[case::an_earlier_retry_keeps_it(false, Some(json!({"type": "enabled", "budget_tokens": 2048})))]
+    fn a_strict_tools_retry_turns_thinking_off_on_the_last_attempt_once_the_tool_turn_lost_its_opener(
+        #[case] final_retry: bool,
+        #[case] thinking_after: Option<Value>,
+    ) {
+        let body = json!({
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "tools": [{"name": "a", "input_schema": {"type": "object"}, "strict": true}],
+            "messages": thinking_then_tool_turn(false, false),
+        });
+
+        let retried = transform_anthropic_messages_request_on_http_error(
+            400,
+            "Too many strict tools (21). The maximum is 20.",
+            body,
+            &MessagesTransformContext {
+                final_http_error_retry: final_retry,
+                thinking_stripped_by_an_earlier_retry: true,
+                caller_final_turn_opens_with_thinking: true,
+                ..MessagesTransformContext::default()
+            },
+        );
+
+        assert_eq!(
+            (
+                retried.body["tools"].clone(),
+                retried.body.get("thinking").cloned()
+            ),
+            (
+                json!([{"name": "a", "input_schema": {"type": "object"}}]),
+                thinking_after
+            )
+        );
     }
 }

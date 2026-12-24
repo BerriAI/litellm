@@ -16,8 +16,10 @@ import respx
 import litellm
 from litellm.caching.caching import Cache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.secret_redaction import REDACTED
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.rerank import RerankResponse
+from litellm.utils import ProviderConfigManager
 
 MARKER_QUERY = "MARKER_QUERY_do_not_log_at_info"
 MARKER_DOC = "MARKER_DOC_sensitive_customer_text"
@@ -694,3 +696,353 @@ async def test_arerank_returns_cost_while_async_success_callback_is_held(respx_m
     assert _expected_rerank_cost() > 0
     assert returned_cost == _expected_rerank_cost()
     assert callback_cost == returned_cost
+
+
+def test_rerank_omits_instruction_that_is_not_a_string_from_the_provider_request(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("http://vllm.test/rerank")
+    route.return_value = httpx.Response(200, json=COHERE_RERANK_RESPONSE)
+
+    litellm.rerank(
+        model="hosted_vllm/reranker",
+        query="hello",
+        documents=["hello", "world"],
+        api_base="http://vllm.test",
+        instruction=123,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent == {
+        "model": "reranker",
+        "query": "hello",
+        "documents": ["hello", "world"],
+        "return_documents": True,
+    }, sent
+
+
+@pytest.mark.asyncio
+async def test_arerank_resolves_provider_without_api_base_that_is_not_a_string(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.base_llm.chat.transformation import BaseLLMException
+
+    resolved_api_bases: Final[list[object]] = []
+
+    def record_resolution(*args: object, **kwargs: object) -> tuple[str, str, None, None]:
+        resolved_api_bases.append(kwargs.get("api_base"))
+        return "rerank-v4.0-pro", "cohere", None, None
+
+    def rerank_raises_provider_error(*args: object, **kwargs: object) -> None:
+        raise BaseLLMException(status_code=401, message='{"error":"bad key"}')
+
+    monkeypatch.setattr(litellm, "get_llm_provider", record_resolution)
+    monkeypatch.setattr("litellm.rerank_api.main.rerank", rerank_raises_provider_error)
+
+    with pytest.raises(litellm.AuthenticationError):
+        await litellm.arerank(model="cohere/rerank-v4.0-pro", query="hello", documents=["hello"], api_base=123)
+
+    assert resolved_api_bases[0] is None, resolved_api_bases
+
+
+_PER_CALL_IDENTIFIERS: Final = frozenset(("litellm_call_id", "litellm_logging_obj"))
+
+
+def _without_per_call_identifiers(optional_params: object) -> dict[str, object]:
+    return {name: value for name, value in dict(optional_params).items() if name not in _PER_CALL_IDENTIFIERS}
+
+
+class _RerankCallbackParamsRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.optional_params: dict[str, dict[str, object]] = {}
+        self.outcome_logged: Final = threading.Event()
+
+    def log_pre_api_call(self, model: str, messages: object, kwargs: dict[str, object]) -> None:
+        self.optional_params["pre_call"] = _without_per_call_identifiers(kwargs["optional_params"])
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.optional_params["success"] = _without_per_call_identifiers(kwargs["optional_params"])
+        self.outcome_logged.set()
+
+    def log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.optional_params["failure"] = _without_per_call_identifiers(kwargs["optional_params"])
+        self.outcome_logged.set()
+
+
+def _runtime_built_credential(provider: str) -> str:
+    return "-".join(("rerank", provider, "credential", "that", "must", "stay", "out", "of", "callbacks"))
+
+
+@pytest.mark.parametrize(
+    ("model", "url", "expected_params"),
+    [
+        (
+            "nvidia_nim/nvidia/rerank-qa-mistral-4b",
+            "https://nim.example/v1/retrieval/nvidia/rerank-qa-mistral-4b/reranking",
+            {
+                "query": "hello",
+                "documents": ["hello", "world"],
+                "api_base": "https://nim.example",
+                "return_documents": True,
+                "top_k": 1,
+                "top_n": 1,
+                "truncate": "END",
+            },
+        ),
+        (
+            "nvidia_nim/ranking/nvidia/llama-3.2-nv-rerankqa-1b-v2",
+            "https://nim.example/v1/ranking",
+            {
+                "query": "hello",
+                "documents": ["hello", "world"],
+                "api_base": "https://nim.example",
+                "return_documents": True,
+                "top_n": 1,
+                "truncate": "END",
+            },
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("status_code", "event"), [(500, "failure"), (200, "success")], ids=["provider_error", "provider_success"]
+)
+def test_nvidia_nim_rerank_callbacks_receive_request_params_without_the_provider_key(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    url: str,
+    expected_params: dict[str, object],
+    status_code: int,
+    event: str,
+) -> None:
+    recorder: Final = _RerankCallbackParamsRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    respx_mock.post(url).return_value = httpx.Response(
+        status_code, json={"rankings": [{"index": 0, "logit": 1.0}], "error": {"message": "provider failed"}}
+    )
+
+    def call_rerank() -> None:
+        litellm.rerank(
+            model=model,
+            query="hello",
+            documents=["hello", "world"],
+            top_n=1,
+            truncate="END",
+            api_key=_runtime_built_credential("nvidia_nim"),
+            api_base="https://nim.example",
+        )
+
+    if status_code == 200:
+        call_rerank()
+    else:
+        with pytest.raises(litellm.InternalServerError):
+            call_rerank()
+
+    assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
+    assert recorder.optional_params == {"pre_call": expected_params, event: expected_params}, recorder.optional_params
+
+
+@pytest.mark.parametrize(
+    ("caller_fields", "expected_fields"),
+    [
+        (("extra_headers", "organization"), ("extra_headers", "organization")),
+        (("unknown",), ("*******",)),
+    ],
+)
+def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentials_masked(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caller_fields: tuple[str, ...],
+    expected_fields: tuple[str, ...],
+) -> None:
+    recorder: Final = _RerankCallbackParamsRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    respx_mock.post("https://nim.example/v1/ranking").return_value = httpx.Response(
+        200, json={"rankings": [{"index": 0, "logit": 1.0}]}
+    )
+    credential: Final = _runtime_built_credential("nvidia_nim")
+    masked: Final = "*" * len(credential)
+    documents: Final = [{"text": "hello", "key": "doc-1"}, {"text": "world", "key": "doc-2"}]
+    proxy_identity: Final = {
+        "user_api_key": "hashed-virtual-key",
+        "user_api_key_hash": "hashed-virtual-key",
+        "user_api_key_alias": "search-team-key",
+        "user_api_key_team_id": "team-1",
+        "user_api_key_user_id": "user-1",
+        "user_api_key_object_permission_id": "key-permission-1",
+        "user_api_key_team_object_permission_id": "team-permission-1",
+        "user_api_key_request_route": "/v1/rerank",
+    }
+    metadata: Final = {
+        "session_id": "thread-1",
+        "cache_key": "search-results",
+        "token_count": "7",
+        "token_limit": "256",
+        "return_token_count": "false",
+        **proxy_identity,
+        "headers": {"authorization": credential},
+    }
+    proxy_server_request: Final = {
+        "method": "POST",
+        "caller_credential_fields": caller_fields,
+        "headers": {"x-api-key": credential, "content-type": "application/json"},
+        "token": credential,
+        "body": {
+            "model": "rerank",
+            "query": "hello",
+            "documents": documents,
+            "pwd": credential,
+            "metadata": {**proxy_identity, "upstream": {"jwt": credential}},
+        },
+    }
+
+    litellm.rerank(
+        model="nvidia_nim/ranking/nvidia/llama-3.2-nv-rerankqa-1b-v2",
+        query="hello",
+        documents=documents,
+        api_key=credential,
+        api_base="https://nim.example",
+        model_info={"access_groups": ["search-team"]},
+        sort_key="score",
+        partition_key="region",
+        token_count=13,
+        token_limit=128,
+        return_token_count=True,
+        metadata=metadata,
+        proxy_server_request=proxy_server_request,
+        extra_headers={"x-gateway-auth": credential},
+        extra_body={"priority": "high", "apiKey": credential, "upstreams": [{"name": "a", "access_token": credential}]},
+        routing_hints={"jwt": credential, "region": "us"},
+        apikey=credential,
+        pwd=credential,
+    )
+
+    expected_params: Final = {
+        "query": "hello",
+        "documents": documents,
+        "api_base": "https://nim.example",
+        "model_info": {"access_groups": ["search-team"]},
+        "sort_key": "score",
+        "partition_key": "region",
+        "token_count": 13,
+        "token_limit": 128,
+        "return_token_count": True,
+        "metadata": {**metadata, "headers": {"authorization": masked}},
+        "proxy_server_request": {
+            "method": "POST",
+            "caller_credential_fields": expected_fields,
+            "headers": {"x-api-key": masked, "content-type": "application/json"},
+            "token": masked,
+            "body": {
+                "model": "rerank",
+                "query": "hello",
+                "documents": documents,
+                "metadata": {**proxy_identity, "upstream": {"jwt": masked}},
+            },
+        },
+        "extra_body": {"priority": "high", "apiKey": masked, "upstreams": [{"name": "a", "access_token": masked}]},
+        "routing_hints": {"jwt": masked, "region": "us"},
+        "return_documents": True,
+    }
+    assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
+    assert recorder.optional_params == {"pre_call": expected_params, "success": expected_params}, (
+        recorder.optional_params
+    )
+
+
+@pytest.mark.parametrize("credentials_param", ["vertex_credentials", "vertex_ai_credentials"])
+def test_vertex_ai_rerank_callbacks_receive_request_params_without_vertex_credentials(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, credentials_param: str
+) -> None:
+    recorder: Final = _RerankCallbackParamsRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    credentials_seen_by_google_auth: Final[list[object]] = []
+
+    def google_auth(credentials: object, project_id: object, custom_llm_provider: str) -> tuple[str, str]:
+        credentials_seen_by_google_auth.append(credentials)
+        return "access-token", str(project_id)
+
+    vertex_config: Final = ProviderConfigManager.get_provider_rerank_config(
+        model="semantic-ranker-default@latest",
+        provider=litellm.LlmProviders.VERTEX_AI,
+        api_base=None,
+        present_version_params=[],
+    )
+    monkeypatch.setattr(vertex_config, "_ensure_access_token", google_auth)
+    respx_mock.post(
+        "https://discoveryengine.googleapis.com/v1/projects/rerank-project/locations/global/rankingConfigs/default_ranking_config:rank"
+    ).return_value = httpx.Response(500, json={"error": {"message": "provider failed"}})
+    vertex_credentials: Final = _runtime_built_credential("vertex_ai")
+
+    with pytest.raises(litellm.InternalServerError):
+        litellm.rerank(
+            model="vertex_ai/semantic-ranker-default@latest",
+            query="hello",
+            documents=["hello", "world"],
+            top_n=1,
+            vertex_project="rerank-project",
+            **{credentials_param: vertex_credentials},
+        )
+
+    expected_params: Final = {
+        "query": "hello",
+        "documents": ["hello", "world"],
+        "top_n": 1,
+        "return_documents": True,
+        "vertex_project": "rerank-project",
+    }
+    assert set(credentials_seen_by_google_auth) == {vertex_credentials}, "the provider call must still authenticate"
+    assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
+    assert recorder.optional_params == {"pre_call": expected_params, "failure": expected_params}, (
+        recorder.optional_params
+    )
+
+
+def test_nvidia_nim_rerank_returns_when_a_param_holds_itself_twice(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _RerankCallbackParamsRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    respx_mock.post("https://nim.example/v1/ranking").return_value = httpx.Response(
+        200, json={"rankings": [{"index": 0, "logit": 1.0}]}
+    )
+    routing_hints: Final[dict[str, object]] = {"region": "us"}
+    routing_hints.update(first=routing_hints, second=routing_hints)
+    proxy_server_request: Final[dict[str, object]] = {"method": "POST"}
+    proxy_server_request.update(body={"model": "rerank", "proxy_server_request": proxy_server_request})
+
+    response: Final = litellm.rerank(
+        model="nvidia_nim/ranking/nvidia/llama-3.2-nv-rerankqa-1b-v2",
+        query="hello",
+        documents=["hello"],
+        api_key=_runtime_built_credential("nvidia_nim"),
+        api_base="https://nim.example",
+        routing_hints=routing_hints,
+        proxy_server_request=proxy_server_request,
+    )
+
+    expected_params: Final = {
+        "query": "hello",
+        "documents": ["hello"],
+        "api_base": "https://nim.example",
+        "return_documents": True,
+        "routing_hints": {"region": "us", "first": REDACTED, "second": REDACTED},
+        "proxy_server_request": {
+            "method": "POST",
+            "body": {
+                "model": "rerank",
+                "proxy_server_request": {
+                    "method": "POST",
+                    "body": {"model": "rerank", "proxy_server_request": REDACTED},
+                },
+            },
+        },
+    }
+    assert [result["index"] for result in response.results or []] == [0], response
+    assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
+    assert recorder.optional_params == {"pre_call": expected_params, "success": expected_params}, (
+        recorder.optional_params
+    )

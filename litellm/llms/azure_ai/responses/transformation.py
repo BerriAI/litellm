@@ -1,6 +1,6 @@
 import json
 from collections.abc import Collection, Mapping, Sequence
-from typing import TYPE_CHECKING, Final, NoReturn
+from typing import TYPE_CHECKING, ClassVar, Final, NoReturn
 
 import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -19,6 +19,7 @@ from litellm.llms.azure_ai.common_utils import (
     with_foundry_project_scope,
     without_api_version,
 )
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.responses.litellm_completion_transformation.custom_tools import (
     CustomToolKey,
     convert_custom_tool_to_function_tool,
@@ -231,6 +232,8 @@ def _stamp_routed_model(model: str, response: ResponsesAPIResponse) -> None:
 
 
 class AzureAIResponsesAPIConfig(AzureOpenAIResponsesAPIConfig):
+    error_exception_class: ClassVar[type[BaseLLMException]] = BaseLLMException
+
     @property
     def custom_llm_provider(self) -> LlmProviders:
         return LlmProviders.AZURE_AI
@@ -255,7 +258,7 @@ class AzureAIResponsesAPIConfig(AzureOpenAIResponsesAPIConfig):
         on_project: Final = api_base is not None and bool(foundry_project_root(httpx.URL(api_base)))
         auth_params: Final = with_foundry_project_scope(params, api_base)
         auth_headers: Final = get_azure_ai_auth_headers(
-            api_key=AzureFoundryModelInfo.get_api_key(params.api_key),
+            api_key=AzureFoundryModelInfo.get_api_key(params.api_key, litellm_params=auth_params),
             litellm_params=auth_params.model_dump(),
             api_key_header="Authorization" if on_project else api_key_header_for_base(api_base),
         )

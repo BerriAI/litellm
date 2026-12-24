@@ -4,7 +4,7 @@ from collections.abc import ItemsView, Iterable, Mapping, Sequence
 from enum import Enum
 from os import PathLike
 from types import MappingProxyType
-from typing import IO, TYPE_CHECKING, Any, Final, Generic, Literal, Optional, Protocol, TypeAlias, Union
+from typing import IO, TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, Optional, Protocol, TypeAlias, Union
 
 import httpx
 from openai import Omit
@@ -12,22 +12,8 @@ from openai._legacy_response import (
     HttpxBinaryResponseContent as _HttpxBinaryResponseContent,
 )
 from openai._types import Response as SDKResponse
-from openai.lib.streaming._assistants import (
-    AssistantEventHandler,
-    AssistantStreamManager,
-    AsyncAssistantEventHandler,
-    AsyncAssistantStreamManager,
-)
 from openai.pagination import AsyncCursorPage, SyncCursorPage
 from openai.types import Batch, EmbeddingCreateParams, FileObject
-from openai.types.beta.assistant import Assistant
-from openai.types.beta.assistant_tool_param import AssistantToolParam
-from openai.types.beta.thread_create_params import (
-    Message as OpenAICreateThreadParamsMessage,
-)
-from openai.types.beta.threads.message import Message as OpenAIMessage
-from openai.types.beta.threads.message_content import MessageContent
-from openai.types.beta.threads.run import Run
 from openai.types.chat import ChatCompletionChunk
 from openai.types.chat.chat_completion_audio_param import ChatCompletionAudioParam
 from openai.types.chat.chat_completion_modality import ChatCompletionModality
@@ -42,18 +28,6 @@ from openai.types.responses.response import (
     ResponseOutputItem,
     Tool,
 )
-
-# Handle OpenAI SDK version compatibility for Text type
-try:
-    from openai.types.responses.response_create_params import Text as ResponseText  # fmt: skip # isort: skip
-except (ImportError, AttributeError):
-    # Fall back to the concrete config type available in all SDK versions
-    from openai.types.responses.response_text_config_param import (
-        ResponseTextConfigParam as ResponseText,
-    )
-
-from typing import Annotated
-
 from openai.types.responses.response_compaction_item import ResponseCompactionItem
 from openai.types.responses.response_create_params import (
     Reasoning,
@@ -64,6 +38,7 @@ from openai.types.responses.response_create_params import (
 )
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
+from openai.types.responses.response_text_config_param import ResponseTextConfigParam as ResponseText
 from pydantic import (
     ConfigDict,
     Discriminator,
@@ -74,9 +49,11 @@ from pydantic import (
     SerializeAsAny,
     SerializerFunctionWrapHandler,
     TypeAdapter,
+    ValidationError,
     field_serializer,
     field_validator,
     model_serializer,
+    model_validator,
 )
 from typing_extensions import (
     NotRequired,
@@ -103,6 +80,7 @@ from .base import CachedTokensDetails
 
 if TYPE_CHECKING:
     from litellm.types.utils import Usage
+
 
 FileContent = IO[bytes] | bytes | PathLike[str]
 
@@ -147,7 +125,7 @@ def _header_value(headers: Mapping[str, str], name: str) -> str | None:
 
 
 class HttpxBinaryResponseContent(_HttpxBinaryResponseContent, Generic[_ResponseT]):
-    _hidden_params: dict
+    _hidden_params: dict[str, builtins.object]
     usage: "Usage | None"
     response: _ResponseT  # pyright: ignore[reportIncompatibleVariableOverride]  # SDK accepts both backends at runtime
 
@@ -193,6 +171,14 @@ class HttpxBinaryResponseContent(_HttpxBinaryResponseContent, Generic[_ResponseT
     def unread_response(self) -> httpx.Response | None:
         return None if self.response.is_stream_consumed else self.response
 
+    def close(self) -> None:
+        if isinstance(self.response.stream, httpx.AsyncByteStream):
+            from litellm.llms.custom_httpx.stream_close import close_async_stream
+
+            close_async_stream(self.aclose)
+        else:
+            super().close()
+
     def set_response_cost(self, response_cost: float | None) -> None:
         if response_cost is None:
             self._hidden_params.pop("response_cost", None)
@@ -229,82 +215,6 @@ class NotGiven:
 NOT_GIVEN: Final = NotGiven()
 
 
-class ToolResourcesCodeInterpreter(TypedDict, total=False):
-    file_ids: list[str]
-    """
-    A list of [file](https://platform.openai.com/docs/api-reference/files) IDs made
-    available to the `code_interpreter` tool. There can be a maximum of 20 files
-    associated with the tool.
-    """
-
-
-class ToolResourcesFileSearchVectorStore(TypedDict, total=False):
-    file_ids: list[str]
-    """
-    A list of [file](https://platform.openai.com/docs/api-reference/files) IDs to
-    add to the vector store. There can be a maximum of 10000 files in a vector
-    store.
-    """
-
-    metadata: object
-    """Set of 16 key-value pairs that can be attached to a vector store.
-
-    This can be useful for storing additional information about the vector store in
-    a structured format. Keys can be a maximum of 64 characters long and values can
-    be a maxium of 512 characters long.
-    """
-
-
-class ToolResourcesFileSearch(TypedDict, total=False):
-    vector_store_ids: list[str]
-    """
-    The
-    [vector store](https://platform.openai.com/docs/api-reference/vector-stores/object)
-    attached to this thread. There can be a maximum of 1 vector store attached to
-    the thread.
-    """
-
-    vector_stores: Iterable[ToolResourcesFileSearchVectorStore]
-    """
-    A helper to create a
-    [vector store](https://platform.openai.com/docs/api-reference/vector-stores/object)
-    with file_ids and attach it to this thread. There can be a maximum of 1 vector
-    store attached to the thread.
-    """
-
-
-class OpenAICreateThreadParamsToolResources(TypedDict, total=False):
-    code_interpreter: ToolResourcesCodeInterpreter
-
-    file_search: ToolResourcesFileSearch
-
-
-class FileSearchToolParam(TypedDict, total=False):
-    type: Required[Literal["file_search"]]
-    """The type of tool being defined: `file_search`"""
-
-
-class CodeInterpreterToolParam(TypedDict, total=False):
-    type: Required[Literal["code_interpreter"]]
-    """The type of tool being defined: `code_interpreter`"""
-
-
-AttachmentTool = CodeInterpreterToolParam | FileSearchToolParam
-
-
-class Attachment(TypedDict, total=False):
-    file_id: str
-    """The ID of the file to attach to the message."""
-
-    tools: Iterable[AttachmentTool]
-    """The tools to add this file to."""
-
-
-class ImageFileObject(TypedDict):
-    file_id: Required[str]
-    detail: str | None
-
-
 class ImageURLObject(TypedDict, total=False):
     url: Required[str]
     detail: str | None
@@ -314,47 +224,6 @@ class ImageURLListItem(TypedDict):
     image_url: ImageURLObject
     index: int
     type: Literal["image_url"]
-
-
-class MessageContentTextObject(TypedDict):
-    type: Required[Literal["text"]]
-    text: str
-
-
-class MessageContentImageFileObject(TypedDict):
-    type: Literal["image_file"]
-    image_file: ImageFileObject
-
-
-class MessageContentImageURLObject(TypedDict):
-    type: Required[str]
-    image_url: ImageURLObject
-
-
-class MessageData(TypedDict):
-    role: Literal["user", "assistant"]
-    content: str | list[MessageContentTextObject | MessageContentImageFileObject | MessageContentImageURLObject]
-    attachments: list[Attachment] | None
-    metadata: dict | None
-
-
-class Thread(LiteLLMBaseModel):
-    id: str
-    """The identifier, which can be referenced in API endpoints."""
-
-    created_at: int
-    """The Unix timestamp (in seconds) for when the thread was created."""
-
-    metadata: object | None = None
-    """Set of 16 key-value pairs that can be attached to an object.
-
-    This can be useful for storing additional information about the object in a
-    structured format. Keys can be a maximum of 64 characters long and values can be
-    a maxium of 512 characters long.
-    """
-
-    object: Literal["thread"]
-    """The object type, which is always `thread`."""
 
 
 OpenAICreateFileRequestOptionalParams = Literal["purpose"]
@@ -452,11 +321,11 @@ class OpenAIFileObject(LiteLLMBaseModel):
     `fine-tune`, `fine-tune-results`, `vision`, and `user_data`.
     """
 
-    status: Literal["uploaded", "processed", "error", "pending"] | None = None
+    status: Literal["uploaded", "processed", "error", "pending", "running", "deleting", "deleted"] | None = None
     """Deprecated.
 
     The current status of the file, which can be either `uploaded`, `processed`,
-    `error`, or `pending` (Azure may return `pending` immediately after upload).
+    or `error`. Azure also returns `pending`, `running`, `deleting`, and `deleted`.
     """
 
     expires_at: int | None = None
@@ -478,7 +347,7 @@ class OpenAIFileObject(LiteLLMBaseModel):
     litellm_details_fallback: bool | None = None
     """Set by the LiteLLM proxy on a saved batch output file entry built without provider metadata; stripped from API responses."""
 
-    _hidden_params: dict = PrivateAttr(default={"response_cost": 0.0})  # no cost for writing a file
+    _hidden_params: dict[str, _JsonValue] = PrivateAttr(default={"response_cost": 0.0})  # no cost for writing a file
 
     @field_validator("object", mode="before")
     @classmethod
@@ -511,19 +380,19 @@ class OpenAIFileObject(LiteLLMBaseModel):
         )
         return {key: value for key, value in serialized.items() if key not in fields_to_omit}
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: _JsonValue = None) -> _JsonValue:
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key) -> _JsonValue:
+    def __getitem__(self, key: str) -> _JsonValue:
         # Allow dictionary-style access to attributes
         return _ATTRIBUTE_VALUE.validate_python(getattr(self, key))
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: _JsonValue):
         try:
             return self.model_dump()
         except Exception:
@@ -755,6 +624,7 @@ class ChatCompletionThinkingBlock(TypedDict, total=False):
     signature: str | None
     cache_control: dict | ChatCompletionCachedContent | None
     index: ReadOnly[int]
+    text_offset: ReadOnly[int]
 
 
 class ChatCompletionRedactedThinkingBlock(TypedDict, total=False):
@@ -762,11 +632,17 @@ class ChatCompletionRedactedThinkingBlock(TypedDict, total=False):
     data: str
     cache_control: dict | ChatCompletionCachedContent | None
     index: ReadOnly[int]
+    text_offset: ReadOnly[int]
 
 
 class ChatCompletionReasoningSummaryTextBlock(TypedDict, total=False):
     type: Required[Literal["summary_text"]]
     text: str
+
+
+class ChatCompletionReasoningTextBlock(TypedDict, total=False):
+    type: ReadOnly[Required[Literal["reasoning_text"]]]
+    text: ReadOnly[str]
 
 
 class ChatCompletionReasoningItem(TypedDict, total=False):
@@ -776,6 +652,7 @@ class ChatCompletionReasoningItem(TypedDict, total=False):
     id: str
     encrypted_content: str | None
     summary: ReadOnly[list[ChatCompletionReasoningSummaryTextBlock]]
+    content: ReadOnly[Sequence[ChatCompletionReasoningTextBlock]]
 
 
 class WebSearchOptionsUserLocationApproximate(TypedDict, total=False):
@@ -852,10 +729,16 @@ class OpenAIChatCompletionTextObject(TypedDict):
     text: str
 
 
+class ChatCompletionSpeechMetadata(TypedDict, total=False):
+    style: ReadOnly[str]
+    speaker: ReadOnly[str]
+
+
 class ChatCompletionTextObject(
     OpenAIChatCompletionTextObject, total=False
 ):  # litellm wrapper on top of openai object for handling cached content
     cache_control: ChatCompletionCachedContent
+    speech_metadata: ReadOnly[ChatCompletionSpeechMetadata]
 
 
 class ChatCompletionGuardedTextObject(TypedDict):
@@ -869,6 +752,7 @@ class ChatCompletionImageUrlObject(TypedDict, total=False):
     detail: str
     format: str
     video_metadata: ReadOnly[Mapping[str, object]]
+    audio_metadata: ReadOnly[Mapping[str, object]]
 
 
 class ChatCompletionImageObject(TypedDict):
@@ -889,11 +773,13 @@ class ChatCompletionVideoObject(TypedDict):
 class ChatCompletionInputAudio(TypedDict):
     data: ReadOnly[str]
     format: ReadOnly[str]
+    audio_metadata: NotRequired[ReadOnly[Mapping[str, object]]]
 
 
 class ChatCompletionAudioObject(TypedDict):
     type: ReadOnly[Literal["input_audio"]]
     input_audio: ReadOnly[ChatCompletionInputAudio]
+    audio_metadata: NotRequired[ReadOnly[Mapping[str, object]]]
     cache_control: NotRequired[ChatCompletionCachedContent]  # writable-ok: [LIT012] cache hook mutates blocks
 
 
@@ -1315,6 +1201,7 @@ OpenAIImageGenerationOptionalParams = Literal[
     "n",
     "output_compression",
     "output_format",
+    "partial_images",
     "quality",
     "response_format",
     "size",
@@ -1326,8 +1213,10 @@ OpenAIImageGenerationOptionalParams = Literal[
     "raw",
     "num_images",
     "image_url",
+    "image_prompt",
     "image_prompt_strength",
     "aspect_ratio",
+    "area",
     "width",
     "height",
     "guidance",
@@ -1417,18 +1306,29 @@ class ResponsesAPIModeration(TypedDict, total=False):
     model: Required[ReadOnly[str]]
 
 
+class ResponsesAPIBackgroundOptions(TypedDict, total=False):
+    completion_window: ReadOnly[Literal["soonest", "2h", "8h"]]
+    continuation_id: ReadOnly[str]
+
+
+class ResponsesAPIStorageRouting(TypedDict, total=False):
+    routing_key: ReadOnly[str | None]
+
+
 class ResponsesAPIOptionalRequestParams(TypedDict, total=False):
     """TypedDict for Optional parameters supported by the responses API."""
 
     include: list[ResponseIncludable] | None
     instructions: str | None
     max_output_tokens: int | None
-    metadata: dict[str, Any] | None
+    metadata: Mapping[str, object] | None
     parallel_tool_calls: bool | None
     previous_response_id: str | None
     reasoning: Reasoning | None
     store: bool | None
+    storage_routing: ReadOnly[ResponsesAPIStorageRouting | None]
     background: bool | None
+    background_options: ReadOnly[ResponsesAPIBackgroundOptions | None]
     stream: bool | None
     temperature: float | None
     text: Optional["ResponseText"]
@@ -1622,6 +1522,17 @@ def replayable_responses_input(value: object, *, drops_set_created_by: bool = Fa
     ]
 
 
+class ResponsesAPIAllowedToolsToolChoice(TypedDict):
+    type: Literal["allowed_tools"]  # writable-ok: pydantic warns on ReadOnly in a response model
+    mode: Literal["auto", "required"]  # writable-ok: pydantic warns on ReadOnly in a response model
+    tools: Sequence[builtins.object]  # writable-ok: pydantic warns on ReadOnly in a response model
+
+
+ResponsesAPIResponseToolChoice: TypeAlias = Annotated[
+    ResponsesAPIAllowedToolsToolChoice | ToolChoice, Field(union_mode="left_to_right")
+]
+
+
 class ResponsesAPIResponse(BaseLiteLLMOpenAIResponseObject):
     id: str
     created_at: int
@@ -1648,7 +1559,7 @@ class ResponsesAPIResponse(BaseLiteLLMOpenAIResponseObject):
     )
     parallel_tool_calls: bool | None = None
     temperature: float | None = None
-    tool_choice: ToolChoice | None = None
+    tool_choice: ResponsesAPIResponseToolChoice | None = None
     tools: list[Tool] | list[ResponseFunctionToolCall] | list[dict[str, builtins.object]] | None = None
     top_p: float | None = None
     max_output_tokens: int | None = None
@@ -1661,7 +1572,7 @@ class ResponsesAPIResponse(BaseLiteLLMOpenAIResponseObject):
     user: str | None = None
     store: bool | None = None
     # Define private attributes using PrivateAttr
-    _hidden_params: dict = PrivateAttr(default_factory=dict)
+    _hidden_params: dict[str, _JsonValue] = PrivateAttr(default_factory=dict)
 
     @property
     def hidden_params(self) -> dict[str, builtins.object]:  # mutable-ok: API requires mutation
@@ -1687,7 +1598,7 @@ class ResponsesAPIResponse(BaseLiteLLMOpenAIResponseObject):
 
     @field_validator("usage", mode="before")
     @classmethod
-    def validate_usage(cls, value):
+    def validate_usage(cls, value: _JsonValue) -> _JsonValue:
         """Convert usage dict to ResponseAPIUsage object if needed"""
         if value is None:
             return value
@@ -1855,7 +1766,7 @@ class ResponseInProgressEvent(BaseResponsesStreamEvent):
 class ResponseCompletedEvent(BaseResponsesStreamEvent):
     type: Literal[ResponsesAPIStreamEvents.RESPONSE_COMPLETED]
     response: ResponsesAPIResponse
-    _hidden_params: dict = PrivateAttr(default_factory=dict)
+    _hidden_params: dict[str, _JsonValue] = PrivateAttr(default_factory=dict)
 
     @property
     def hidden_params(self) -> dict[str, object]:  # mutable-ok: API requires mutation
@@ -1959,9 +1870,32 @@ class ContentPartDonePartRefusal(BaseLiteLLMOpenAIResponseObject):
     refusal: str
 
 
+_STRING_KEYED_FIELDS: Final = TypeAdapter(dict[str, object])
+
+
 class ContentPartDonePartReasoningText(BaseLiteLLMOpenAIResponseObject):
     type: Literal["reasoning_text"]
-    reasoning: str
+    text: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read_text_from_deprecated_reasoning(cls, data: object) -> object:
+        try:
+            fields: Final = _STRING_KEYED_FIELDS.validate_python(data)
+        except ValidationError:
+            return data
+        if "reasoning" not in fields:
+            return data
+        text: Final = fields.get("text", fields["reasoning"])
+        return {**{key: value for key, value in fields.items() if key != "reasoning"}, "text": text}
+
+    @property
+    def reasoning(self) -> str:
+        return self.text
+
+    @reasoning.setter
+    def reasoning(self, value: str) -> None:
+        self.text = value
 
 
 PART_UNION_TYPES = ContentPartDonePartOutputText | ContentPartDonePartRefusal | ContentPartDonePartReasoningText
@@ -2494,9 +2428,10 @@ class OpenAIRealtimeResponseDoneObject(TypedDict, total=False):
     modalities: list
     object: Literal["realtime.response"]
     output: list[OpenAIRealtimeStreamResponseOutputItem]
+    output_modalities: ReadOnly[Sequence[str]]
     output_audio_format: str
     status: Literal["completed", "cancelled", "failed", "incomplete"]
-    status_details: dict
+    status_details: ReadOnly[Mapping[str, builtins.object] | None]
     temperature: float
     usage: dict  # ResponseAPIUsage
     voice: str
@@ -2529,9 +2464,28 @@ class OpenAIRealtimeInputAudioBufferSpeechEvent(TypedDict):
     item_id: ReadOnly[str]
 
 
+class OpenAIRealtimeInputAudioBufferCommitted(TypedDict):
+    type: ReadOnly[Literal["input_audio_buffer.committed"]]
+    event_id: ReadOnly[str]
+    item_id: ReadOnly[str]
+    previous_item_id: ReadOnly[str | None]
+
+
+class OpenAIRealtimeTranscriptionSessionUpdated(TypedDict):
+    type: ReadOnly[Literal["session.updated"]]
+    event_id: ReadOnly[str]
+    session: ReadOnly["OpenAIRealtimeTranscriptionSession"]
+
+
+class OpenAIRealtimeInputAudioBufferCleared(TypedDict):
+    type: ReadOnly[Literal["input_audio_buffer.cleared"]]
+    event_id: ReadOnly[str]
+
+
 class OpenAIRealtimeErrorDetail(TypedDict):
     type: ReadOnly[str]
     message: ReadOnly[str]
+    code: NotRequired[ReadOnly[str]]
 
 
 class OpenAIRealtimeErrorEvent(TypedDict):
@@ -2664,10 +2618,13 @@ OpenAIRealtimeEvents = (
     | OpenAIRealtimeFunctionCallArgumentsDone
     | OpenAIRealtimeDoneEvent
     | OpenAIRealtimeInputAudioBufferSpeechEvent
+    | OpenAIRealtimeInputAudioBufferCleared
     | OpenAIRealtimeOutputVideoDelta
     | OpenAIRealtimeInputAudioTranscriptionDelta
     | OpenAIRealtimeInputAudioTranscriptionCompleted
     | OpenAIRealtimeTranscriptionSessionCreated
+    | OpenAIRealtimeTranscriptionSessionUpdated
+    | OpenAIRealtimeInputAudioBufferCommitted
     | OpenAIRealtimeErrorEvent
     | OpenAIRealtimeTranslationClosedEvent
 )
@@ -2706,7 +2663,7 @@ class OpenAIModerationResponse(BaseLiteLLMOpenAIResponseObject):
     """A list of moderation objects."""
 
     # Define private attributes using PrivateAttr
-    _hidden_params: dict = PrivateAttr(default_factory=dict)
+    _hidden_params: dict[str, _JsonValue] = PrivateAttr(default_factory=dict)
 
     @property
     def hidden_params(self) -> dict[str, object]:  # mutable-ok: API requires mutation
@@ -2886,13 +2843,13 @@ class OpenAIVideoObject(LiteLLMBaseModel):
     def hidden_params(self, hidden_params: dict[str, _JsonValue]) -> None:  # mutable-ok: API requires mutation
         self._hidden_params = hidden_params
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         return hasattr(self, key)
 
-    def get(self, key, default=None) -> _JsonValue:
+    def get(self, key: str, default: _JsonValue = None) -> _JsonValue:
         return getattr(self, key, default)
 
-    def __getitem__(self, key) -> _JsonValue:
+    def __getitem__(self, key: str) -> _JsonValue:
         return _ATTRIBUTE_VALUE.validate_python(getattr(self, key))
 
     def json(self, **kwargs):

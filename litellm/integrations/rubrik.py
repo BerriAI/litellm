@@ -22,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
     ModifyResponseException,
 )
 from litellm.litellm_core_utils.core_helpers import safe_deep_copy
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
@@ -324,7 +325,7 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
     ) -> GenericGuardrailAPIInputs:
@@ -845,7 +846,9 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
                 exc_info=True,
             )
 
-    async def async_log_success_event(self, kwargs, response_obj: object, start_time: object, end_time: object):
+    async def async_log_success_event(
+        self, kwargs: _LogEventKwargs, response_obj: object, start_time: object, end_time: object
+    ):
         # Blocked requests are logged via async_post_call_failure_hook;
         # skip here to avoid double-logging the pre-block response.
         if kwargs.get("_rubrik_blocked"):
@@ -856,7 +859,9 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
             return
         await self._enqueue_log_event(kwargs, "success")
 
-    async def async_log_failure_event(self, kwargs, response_obj: object, start_time: object, end_time: object):
+    async def async_log_failure_event(
+        self, kwargs: _LogEventKwargs, response_obj: object, start_time: object, end_time: object
+    ):
         # Log regular LLM failures (timeouts, upstream errors, etc.) to Rubrik.
         # NOTE: ``ModifyResponseException`` blocks are NOT routed here; they
         # bypass ``Logging.async_failure_handler`` entirely and reach
@@ -1065,7 +1070,7 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
             "startTime": _start,
             "endTime": _start,
             "completionStartTime": _start,
-            "messages": call_details.get("messages") or (),
+            "messages": logged_request_messages(call_details.get("messages")) or (),
             "metadata": cls._caller_metadata(user_api_key_dict),
             "status": "failure",
         }

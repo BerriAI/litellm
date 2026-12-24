@@ -5,15 +5,18 @@ import { lensEntityHref } from "@/components/lens/entityLinks";
 import { useUrlTab } from "@/hooks/useUrlTab";
 import ResourceActivity from "@/components/UsagePage/ResourceActivity";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { useRefreshCurrentUser } from "@/app/(dashboard)/hooks/currentUser/useCurrentUser";
 import { useModelAccessGroupNames } from "@/app/(dashboard)/hooks/models/useModels";
 import { useProjects } from "@/app/(dashboard)/hooks/projects/useProjects";
 import { useApplyUserBudgetToTeamKeys } from "@/app/(dashboard)/hooks/uiSettings/useApplyUserBudgetToTeamKeys";
 import useTeams from "@/app/(dashboard)/hooks/useTeams";
 import { useOrganizations } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import { formatBudgetResetTime } from "@/utils/budgetUtils";
+import { localTimestampParts } from "@/i18n/formats";
 import { formatNumberWithCommas } from "@/utils/dataUtils";
 import { mapEmptyStringToNull } from "@/utils/keyUpdateUtils";
-import { canModifyKey as canModifyVirtualKey } from "@/utils/keyPermissions";
+import { canEditKeySettings, canModifyKey as canModifyVirtualKey } from "@/utils/keyPermissions";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ArrowLeft, SearchX } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -65,6 +68,8 @@ import { useMCPToolsets } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolset
 import { useTeamMemberBudgets } from "@/app/(dashboard)/hooks/teams/useTeamMemberBudgets";
 import { extractMcpEntitlement } from "../mcp_server_management/mcpEntitlement";
 import ObjectPermissionsView from "../object_permissions_view";
+import { useAccessGroups } from "@/app/(dashboard)/hooks/accessGroups/useAccessGroups";
+import { mcpKeyOwnedAccessGroups } from "../mcp_server_management/effectiveMcpServers";
 import { RegenerateKeyModal } from "../organisms/RegenerateKeyModal";
 import { parseErrorMessage } from "../shared/errorUtils";
 import { appliedBudgets, type AppliedBudget } from "../shared/appliedBudgets";
@@ -72,6 +77,7 @@ import { inheritedBudgetGates, keyOwnerBudgetSource, teamMemberBudgetGate } from
 import { KeyEditView } from "./key_edit_view";
 import { keyOrganizationId } from "./keyEditFieldNormalizers";
 import { isTeamAdminEditingMemberKey, teamAdminMemberKeyPayload } from "./teamAdminMemberKeyPayload";
+import { storedKeyAliases } from "./keyAliasesPayload";
 
 export function keyStatusOf(state: { blocked: boolean; overBudget: boolean; expired: boolean }): KeyStatus {
   if (state.blocked) return "blocked";
@@ -117,9 +123,12 @@ export default function KeyInfoView({
   backButtonText = i18n.t("keyDetail.keyInfoView.backToKeys"),
   tabParam = "detail_tab",
 }: KeyInfoViewProps) {
-  const { t } = useTranslation();
+  const { t, i18n: locale } = useTranslation();
   const { accessToken, userId: userID, userRole, premiumUser, isViewOnly } = useAuthorized();
+  const controlPlane = useControlPlane();
+  const enterpriseRegenTooltip = premiumUser ? undefined : t("keyDetail.keyInfoView.header.enterpriseOnly");
   const accessGroupNames = useModelAccessGroupNames();
+  const { data: accessGroups } = useAccessGroups();
   const activityDateRange = useActivityDateRange();
   const [activeTab, setActiveTab] = useUrlTab(
     ["overview", "activity", "lens", "savings", "auto-router-usage", "settings"],
@@ -135,6 +144,10 @@ export default function KeyInfoView({
   const { data: allMcpServers } = useMCPServers();
   const { data: allMcpToolsets } = useMCPToolsets();
   const [isEditing, setIsEditing] = useState(false);
+  const refreshCurrentUser = useRefreshCurrentUser();
+  useEffect(() => {
+    if (isEditing) void refreshCurrentUser();
+  }, [isEditing, refreshCurrentUser]);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [isRegenerateModalOpen, setIsRegenerateModalOpen] = useState(false);
@@ -171,7 +184,7 @@ export default function KeyInfoView({
   useEffect(() => {
     const fetchPolicyGuardrails = async () => {
       const policies = currentKeyData?.metadata?.policies;
-      if (!accessToken || !policies || !Array.isArray(policies) || policies.length === 0) {
+      if (controlPlane || !accessToken || !policies || !Array.isArray(policies) || policies.length === 0) {
         return;
       }
 
@@ -199,7 +212,7 @@ export default function KeyInfoView({
     };
 
     fetchPolicyGuardrails();
-  }, [accessToken, currentKeyData?.metadata?.policies]);
+  }, [accessToken, controlPlane, currentKeyData?.metadata?.policies]);
 
   // Reset recent regeneration indicator after 5 seconds
   useEffect(() => {
@@ -521,23 +534,11 @@ export default function KeyInfoView({
     }
   };
 
-  // Update the formatTimestamp function to use the desired date format
-  const formatTimestamp = (timestamp: string | Date) => {
-    const date = new Date(timestamp);
-    const dateStr = date.toLocaleDateString("en-US", {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-    });
-    const timeStr = date.toLocaleTimeString("en-US", {
-      hour: "numeric",
-      minute: "2-digit",
-      hour12: true,
-    });
-    return t("keyDetail.keyInfoView.timestamp", { date: dateStr, time: timeStr });
-  };
+  const formatTimestamp = (timestamp: string | Date) =>
+    t("keyDetail.keyInfoView.timestamp", localTimestampParts(timestamp, locale.language));
 
   const canModifyKey = canModifyVirtualKey(currentKeyData, teamsData, userID, userRole);
+  const canEditSettings = canEditKeySettings(currentKeyData, teamsData, userID, userRole);
   const canEditLens = canModifyKey && !isViewOnly && !editingMemberKeyAsTeamAdmin;
   const lensTeamStatus = currentKeyData.team_id && lensTeam.isPending ? "loading" : "ready";
   const inheritedLensStatus = lensTeam.isError ? "error" : lensTeamStatus;
@@ -630,7 +631,7 @@ export default function KeyInfoView({
     currentKeyData.key_alias || t("shared.appliedBudgets.thisKey"),
     inheritedBudgetGates(parentTeam, parentOrg, ownerUser, memberGate),
   );
-  const budgetResetTime = formatBudgetResetTime(currentKeyData.budget_reset_at);
+  const budgetResetTime = formatBudgetResetTime(currentKeyData.budget_reset_at, t, locale.language);
 
   const keyStatus = keyStatusOf({
     blocked: isBlocked,
@@ -659,6 +660,7 @@ export default function KeyInfoView({
     currentKeyData.created_by_user?.user_email ||
     currentKeyData.created_by ||
     "";
+  const modelAliasEntries = Object.entries(storedKeyAliases(currentKeyData.aliases));
 
   return (
     <div className="h-full w-full overflow-y-auto p-4 sm:p-6">
@@ -692,8 +694,8 @@ export default function KeyInfoView({
             isBlocked={isBlocked}
             canModifyKey={canModifyKey}
             backButtonText={backButtonText}
-            regenerateDisabled={!premiumUser}
-            regenerateTooltip={!premiumUser ? t("keyDetail.keyInfoView.header.enterpriseOnly") : undefined}
+            regenerateDisabled={Boolean(controlPlane) || !premiumUser}
+            regenerateTooltip={controlPlane ? t("controlPlane.actionUnavailable") : enterpriseRegenTooltip}
             tabs={<KeyTabsList showAutoRouter={hasProxyWideSpendView(userRole)} />}
           />
 
@@ -849,6 +851,7 @@ export default function KeyInfoView({
             <TabsContent value="lens">
               <LensControls
                 kind="key"
+                entityId={currentKeyData.token_id || currentKeyData.token}
                 policy={readLensPolicy(currentKeyData.metadata)}
                 teamPolicy={readLensPolicy(lensTeam.data?.metadata)}
                 teamPolicyStatus={inheritedLensStatus}
@@ -889,7 +892,7 @@ export default function KeyInfoView({
               <Card className="block p-6">
                 <div className="flex justify-between items-center mb-4">
                   <h3 className="text-lg font-medium">{t("keyDetail.keyInfoView.settings.title")}</h3>
-                  {!isEditing && canModifyKey && (
+                  {!isEditing && canEditSettings && (
                     <Button variant="outline" onClick={() => setIsEditing(true)}>
                       {t("keyDetail.keyInfoView.settings.edit")}
                     </Button>
@@ -907,6 +910,7 @@ export default function KeyInfoView({
                     userRole={userRole}
                     premiumUser={premiumUser}
                     editingMemberKeyAsTeamAdmin={editingMemberKeyAsTeamAdmin}
+                    isViewOnly={isViewOnly}
                   />
                 ) : (
                   <div className="space-y-4">
@@ -1056,6 +1060,25 @@ export default function KeyInfoView({
                       </div>
                     )}
 
+                    <div data-testid="key-model-aliases">
+                      <p className="text-sm font-medium">{t("keyDetail.keyInfoView.settings.modelAliases")}</p>
+                      {modelAliasEntries.length > 0 ? (
+                        <div className="mt-1 space-y-1">
+                          {modelAliasEntries.map(([alias, target]) => (
+                            <div key={alias} className="text-sm">
+                              <span className="font-mono">{alias}</span>
+                              <span className="text-muted-foreground">{" -> "}</span>
+                              <span className="font-mono">{target}</span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="text-muted-foreground">
+                          {t("keyDetail.keyInfoView.settings.noModelAliases")}
+                        </div>
+                      )}
+                    </div>
+
                     <div>
                       <p className="text-sm font-medium">{t("keyDetail.keyInfoView.settings.tags")}</p>
                       <div className="flex flex-wrap gap-2 mt-1">
@@ -1093,6 +1116,21 @@ export default function KeyInfoView({
                           ))
                         ) : (
                           <Badge variant="secondary">{t("keyDetail.keyInfoView.settings.allRoutesAllowed")}</Badge>
+                        )}
+                      </div>
+                    </div>
+
+                    <div>
+                      <p className="text-sm font-medium">{t("keyDetail.keyInfoView.settings.allowedIps")}</p>
+                      <div className="flex flex-wrap gap-2 mt-1">
+                        {currentKeyData.allowed_ips?.length ? (
+                          Array.from(new Set(currentKeyData.allowed_ips), (entry) => (
+                            <Badge key={entry} variant="secondary">
+                              {entry}
+                            </Badge>
+                          ))
+                        ) : (
+                          <Badge variant="secondary">{t("keyDetail.keyInfoView.settings.allIpsAllowed")}</Badge>
                         )}
                       </div>
                     </div>
@@ -1218,6 +1256,14 @@ export default function KeyInfoView({
                       variant="inline"
                       className="pt-4 border-t border-border"
                       accessToken={accessToken}
+                      toolGrantingAccessGroups={mcpKeyOwnedAccessGroups(
+                        currentKeyData.access_group_ids ?? [],
+                        accessGroups,
+                        {
+                          teamId: currentKeyData.team_id,
+                          keyToken: currentKeyData.token,
+                        },
+                      )}
                     />
 
                     <LoggingSettingsView

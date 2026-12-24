@@ -673,12 +673,16 @@ REALTIME_FRAMES: Final = [
 ]
 
 
-def _normalize(url_route: str, response_body: dict[str, object] | list[dict[str, object]]) -> dict:
+def _normalize(
+    url_route: str,
+    response_body: dict[str, object] | list[dict[str, object]],
+    request_body: dict[str, object] | None = None,
+) -> dict:
     logging_obj: Final = MagicMock(model_call_details={}, litellm_call_id="call-fake")
     return PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
         httpx_response=MagicMock(spec=httpx.Response),
         response_body=response_body,
-        request_body={},
+        request_body=request_body or {},
         logging_obj=logging_obj,
         url_route=url_route,
         result="websocket_connection_successful",
@@ -866,3 +870,34 @@ async def test_completed_passthrough_cancellation_preserves_accounting(
     assert reservation["finalized"] is True
     for key in ("spend:key:pass-through-key", "spend:team:pass-through-team"):
         assert counters.get_local(key) == pytest.approx(1.98)
+
+
+_DISCOVERY_RANK_PATH: Final = "/v1/projects/p/locations/global/rankingConfigs/default_ranking_config:rank"
+_RANKER: Final = "semantic-ranker-default-004"
+
+
+# Google ranks with this model when the request names none (checked 2026-12-10):
+# https://cloud.google.com/generative-ai-app-builder/docs/reference/rest/v1/projects.locations.rankingConfigs/rank
+_DEFAULT_RANKER: Final = "semantic-ranker-default@latest"
+_DISCOVERY_RANK_URL: Final = f"https://discoveryengine.googleapis.com{_DISCOVERY_RANK_PATH}"
+
+
+@pytest.mark.parametrize(
+    ("url", "request_body", "priced_as"),
+    (
+        (f"{_DISCOVERY_RANK_URL}?alt=json", {"model": _RANKER}, _RANKER),
+        (_DISCOVERY_RANK_URL, {}, _DEFAULT_RANKER),
+        (_DISCOVERY_RANK_URL, {"model": None}, _DEFAULT_RANKER),
+        (_DISCOVERY_RANK_URL, {"model": ""}, _DEFAULT_RANKER),
+        (f"https://other.example{_DISCOVERY_RANK_PATH}", {"model": _RANKER}, None),
+        ("https://discoveryengine.googleapis.com/v1/jobs/x:rank", {"model": _RANKER}, None),
+    ),
+)
+def test_only_discovery_ranking_configs_receive_rerank_pricing(
+    url: str, request_body: dict[str, str | None], priced_as: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rates: Final = {_RANKER: 0.003, _DEFAULT_RANKER: 0.007}
+    for model, rate in rates.items():
+        monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model}", {"input_cost_per_query": rate})
+    normalized: Final = _normalize(url, {"records": []}, {**request_body, "records": [{"id": "a"}]})
+    assert normalized["kwargs"].get("response_cost") == (rates[priced_as] if priced_as else None)

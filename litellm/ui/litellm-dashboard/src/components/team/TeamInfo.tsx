@@ -1,3 +1,4 @@
+import { displayTimestamp } from "@/i18n/displayDate";
 import { LensControls, LensTabTrigger } from "@/components/lens/LensControls";
 import { readLensPolicy, type LensPolicy } from "@/components/lens/lensPolicy";
 import { lensEntityHref } from "@/components/lens/entityLinks";
@@ -12,6 +13,7 @@ import { teamMemberBudgetQueryKey } from "@/app/(dashboard)/hooks/teams/useTeamM
 import { useQueryClient } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
 import UserSearchModal from "@/components/common_components/user_search_modal";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import {
   getPoliciesList,
   getPolicyInfoWithGuardrails,
@@ -71,6 +73,14 @@ import TeamAdminSettingsForm from "./TeamAdminSettingsForm";
 import { copyToClipboard as utilCopyToClipboard } from "../../utils/dataUtils";
 import AccessGroupSelector from "../common_components/AccessGroupSelector";
 import BudgetDurationDropdown, { NEVER_RESETS_BUDGET_DURATION } from "../common_components/budget_duration_dropdown";
+import { BudgetWindowEntry, BudgetWindowsEditor } from "../key_team_helpers/BudgetWindowsEditor";
+import {
+  BudgetLimitUsage,
+  StoredBudgetLimit,
+  budgetLimitsToEntries,
+  budgetLimitsUpdate,
+  hasIncompleteBudgetLimits,
+} from "../key_team_helpers/budgetLimitsPayload";
 import {
   ModelBudgetUsage,
   ModelMaxBudget,
@@ -94,6 +104,7 @@ import MetadataKeyValueFields, {
   metadataPairsToObject,
 } from "../common_components/MetadataKeyValueFields";
 import { useTeamMetadataSchema } from "@/app/(dashboard)/hooks/teams/useTeamMetadataSchema";
+import { SemanticCacheControls } from "@/components/shared/SemanticCacheControls";
 import ModelAliasManager from "../common_components/ModelAliasManager";
 import AgentSelector from "../agent_management/AgentSelector";
 import DeleteResourceModal from "../common_components/DeleteResourceModal";
@@ -106,6 +117,7 @@ import {
   mcpServersForIdentifier,
   resolveEffectiveMcpServers,
   type EffectiveMcpServer,
+  mcpNamedAccessGroups,
 } from "../mcp_server_management/effectiveMcpServers";
 import type { MCPServer } from "../mcp_tools/types";
 import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
@@ -150,6 +162,7 @@ import ResetMemberBudgetsDialog from "./ResetMemberBudgetsDialog";
 import { customBudgetMemberUserIds, shouldPromptMemberBudgetReset } from "./memberBudgetReset";
 import { useMemberBudgetReset } from "./useMemberBudgetReset";
 import { fetchClient } from "@/lib/http/api";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { BudgetPeriodTooltip } from "@/components/shared/BudgetPeriodTooltip";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
 
@@ -334,6 +347,8 @@ export interface TeamData {
     max_budget: number | null;
     soft_budget?: number | null;
     budget_duration: string | null;
+    budget_limits?: StoredBudgetLimit[] | null;
+    budget_limits_usage?: Record<string, BudgetLimitUsage> | null;
     model_max_budget?: StoredModelMaxBudget | null;
     model_max_budget_usage?: Record<string, ModelBudgetUsage> | null;
     models: string[];
@@ -652,7 +667,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   onUpdate,
   framed = false,
 }) => {
-  const { t } = useTranslation();
+  const { t, i18n: locale } = useTranslation();
   const rootClassName = framed ? undefined : "p-4";
   const teamUpdateSchema = useMemo(
     () =>
@@ -684,7 +699,8 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   const [copiedStates, setCopiedStates] = useState<Record<string, boolean>>({});
   const { data: guardrailsData, isLoading: isGuardrailsLoading } = useGuardrails();
   const globalGuardrailNames = guardrailsData?.globalGuardrailNames ?? new Set<string>();
-  const canViewPolicies = useCan("viewPolicies");
+  const controlPlane = useControlPlane();
+  const canViewPolicies = useCan("viewPolicies") && !controlPlane;
   const [policiesList, setPoliciesList] = useState<string[]>([]);
   const storedTeamPolicies: unknown = teamData?.team_info?.metadata?.policies;
   const legacyTeamPolicies = teamData?.team_info?.policies;
@@ -702,6 +718,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   const [isDeleting, setIsDeleting] = useState(false);
   const [isTeamSaving, setIsTeamSaving] = useState(false);
   const [teamModelAliases, setTeamModelAliases] = useState<Record<string, string>>({});
+  const [teamBudgetLimits, setTeamBudgetLimits] = useState<BudgetWindowEntry[]>([]);
   const [teamModelMaxBudget, setTeamModelMaxBudget] = useState<ModelMaxBudget>({});
   const [teamMemberModelMaxBudget, setTeamMemberModelMaxBudget] = useState<ModelMaxBudget>({});
   const routerSettingsRef = React.useRef<RouterSettingsAccordionRef>(null);
@@ -750,6 +767,11 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
 
   const teamEditAccess = useMemo(() => parseTeamEditAccess(teamData?.team_info?.caller_edit_access), [teamData]);
   const canEditTeam = is_team_admin || is_proxy_admin || teamEditAccess.kind !== "none";
+  const canCreateMemberKeys =
+    is_team_admin ||
+    canEditAsProxyAdmin ||
+    teamEditAccess.kind === "team_admin" ||
+    teamEditAccess.kind === "team_admin_disabled";
   const visibleTabs = useMemo(() => getTeamInfoVisibleTabs(canEditTeam), [canEditTeam]);
   const defaultTabKey = useMemo(() => getTeamInfoDefaultTab(editTeam, canEditTeam), [editTeam, canEditTeam]);
   const [activeTab, setActiveTab] = useUrlTab(
@@ -781,6 +803,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
 
   const startEditing = () => {
     form.reset(teamFormValues());
+    setTeamBudgetLimits(budgetLimitsToEntries(teamData?.team_info?.budget_limits));
     setTeamModelMaxBudget((teamData?.team_info?.model_max_budget ?? {}) as ModelMaxBudget);
     setSearchToolSettingsOpen(false);
     setIsEditing(true);
@@ -880,7 +903,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   // Fetch resolved guardrails for all policies
   useEffect(() => {
     const fetchPolicyGuardrails = async () => {
-      if (!accessToken || teamPolicies.length === 0) {
+      if (controlPlane || !accessToken || teamPolicies.length === 0) {
         return;
       }
 
@@ -908,7 +931,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
     };
 
     fetchPolicyGuardrails();
-  }, [accessToken, teamPolicies]);
+  }, [accessToken, controlPlane, teamPolicies]);
 
   const handleMemberCreate = async (values: any) => {
     try {
@@ -1140,6 +1163,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   };
 
   const handleTeamUpdate = async (values: any) => {
+    const isSameSession = captureProxySession();
     try {
       if (!accessToken) return;
       setIsTeamSaving(true);
@@ -1303,6 +1327,10 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         mcpLookupFailure !== null
           ? { kind: "unresolvable", reason: mcpLookupFailure }
           : await grantedMcpServerIds(mcpGrantInput);
+      if (!isSameSession()) {
+        toast.fromError(t("controlPlane.dataplaneChanged"));
+        return;
+      }
       if (mcpResolution.kind === "unresolvable" && Object.keys(submittedToolPermissions).length > 0) {
         toast.fromError(mcpUnresolvableSaveError(t, mcpResolution.reason));
         return;
@@ -1358,6 +1386,16 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
       const previousModelAliases = info.litellm_model_table?.model_aliases ?? {};
       if (Object.keys(teamModelAliases).length > 0 || Object.keys(previousModelAliases).length > 0) {
         updateData.model_aliases = teamModelAliases;
+      }
+
+      if (hasIncompleteBudgetLimits(teamBudgetLimits)) {
+        toast.fromError(t("keyTeamHelpers.budgetWindowsEditor.incompleteError"));
+        return;
+      }
+
+      const budgetLimitsPayload = budgetLimitsUpdate(teamBudgetLimits, info.budget_limits);
+      if (budgetLimitsPayload !== undefined) {
+        updateData.budget_limits = budgetLimitsPayload;
       }
 
       const modelBudgets = modelMaxBudgetUpdate(teamModelMaxBudget, info.model_max_budget);
@@ -1521,6 +1559,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
     info.access_group_details,
     (grant) => grant.mcp_server_ids,
   );
+  const toolGrantingAccessGroups = mcpNamedAccessGroups(info.access_group_ids ?? [], allAccessGroups);
   const inheritedAgents = computeInheritedGrants(
     info.access_group_agent_ids,
     info.access_group_details,
@@ -1865,6 +1904,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           <ObjectPermissionsView
             objectPermission={info.object_permission}
             inheritedMcpServers={inheritedMcpServers}
+            toolGrantingAccessGroups={toolGrantingAccessGroups}
             inheritedAgents={inheritedAgents}
             inheritedSkills={inheritedSkills}
             inheritedVectorStores={inheritedVectorStores}
@@ -1938,6 +1978,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
       children: (
         <LensControls
           kind="team"
+          entityId={canEditAsProxyAdmin ? teamId : undefined}
           policy={readLensPolicy(info.metadata)}
           canEdit={canEditAsProxyAdmin}
           href={lensEntityHref({ kind: "team", teamId })}
@@ -1960,6 +2001,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           teamAlias={info.team_alias}
           organization={organization}
           initialOwnerFilter={keyOwnerFilter}
+          canManageKeys={canCreateMemberKeys}
         />
       ),
     },
@@ -1970,9 +2012,12 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         <TeamMembersComponent
           teamData={teamData}
           canEditTeam={canEditTeam}
+          canCreateMemberKeys={canCreateMemberKeys}
           handleMemberDelete={handleMemberDelete}
           onMemberSpendReset={refreshTeamData}
           onMemberBudgetReset={refreshTeamData}
+          onMemberKeysCreated={refreshTeamData}
+          onMembersAdded={refreshTeamData}
           setSelectedEditMember={setSelectedEditMember}
           setIsEditMemberModalVisible={setIsEditMemberModalVisible}
           setIsAddMemberModalVisible={setIsAddMemberModalVisible}
@@ -2196,6 +2241,16 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                     )}
                   </FormField>
 
+                  <Field>
+                    <FieldLabel>
+                      {labelWithHint(
+                        t("keyDetail.keyEditView.fields.budgetWindows"),
+                        t("keyDetail.keyEditView.fields.budgetWindowsHint"),
+                      )}
+                    </FieldLabel>
+                    <BudgetWindowsEditor value={teamBudgetLimits} onChange={setTeamBudgetLimits} />
+                  </Field>
+
                   <ModelMaxBudgetField
                     premiumUser={premiumUser}
                     value={teamModelMaxBudget}
@@ -2224,6 +2279,19 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                     {({ ref, value, ...field }) => <NumericalInput {...field} ref={ref} value={value ?? ""} step={1} />}
                   </FormField>
 
+                  <FormField control={form.control} name="metadata">
+                    {({ value, onChange }) => (
+                      <SemanticCacheControls
+                        value={metadataPairsToObject(value).cache_params}
+                        onChange={(params) =>
+                          onChange([
+                            ...(value ?? []).filter(({ key }) => key !== "cache_params"),
+                            ...(params ? [{ key: "cache_params", value: JSON.stringify(params) }] : []),
+                          ])
+                        }
+                      />
+                    )}
+                  </FormField>
                   <Field>
                     <FieldLabel>{t("teams.teamInfo.editForm.metadata")}</FieldLabel>
                     <FormField control={form.control} name="metadata">
@@ -2688,7 +2756,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
               </div>
               <div>
                 <p className="font-medium">{t("teams.teamInfo.settingsView.createdAt")}</p>
-                <div>{new Date(info.created_at).toLocaleString()}</div>
+                <div>{displayTimestamp(new Date(info.created_at), locale.language)}</div>
               </div>
               <div>
                 <h4 className="font-medium">{t("teams.teamInfo.editForm.metadata")}</h4>
@@ -2803,6 +2871,23 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                   {t("teams.teamInfo.settingsView.budgetReset")}
                   {info.budget_duration || t("teams.teamInfo.settingsView.never")}
                 </div>
+                {budgetLimitsToEntries(info.budget_limits).map(({ budget_duration, max_budget }, index) => {
+                  const spent = info.budget_limits_usage?.[budget_duration]?.current_spend;
+                  const windowLine = {
+                    duration: budget_duration,
+                    limit: max_budget !== null ? formatNumberWithCommas(max_budget, 4) : "?",
+                  };
+                  return (
+                    <div key={`${budget_duration}-${index}`}>
+                      {spent === undefined
+                        ? t("teams.teamInfo.settingsView.budgetWindow.line", windowLine)
+                        : t("teams.teamInfo.settingsView.budgetWindow.lineWithSpent", {
+                            ...windowLine,
+                            spent: formatNumberWithCommas(spent, 4),
+                          })}
+                    </div>
+                  );
+                })}
                 {modelMaxBudgetToEntries(info.model_max_budget as ModelMaxBudget | null | undefined).map(
                   ({ model, budgetLimit, timePeriod }) => {
                     const spent = model === null ? undefined : info.model_max_budget_usage?.[model]?.current_spend;
@@ -2904,6 +2989,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
               <ObjectPermissionsView
                 objectPermission={info.object_permission}
                 inheritedMcpServers={inheritedMcpServers}
+                toolGrantingAccessGroups={toolGrantingAccessGroups}
                 inheritedAgents={inheritedAgents}
                 inheritedSkills={inheritedSkills}
                 inheritedVectorStores={inheritedVectorStores}
@@ -3117,7 +3203,10 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                 </span>
               ),
               type: "multi-select" as const,
-              options: (info.models || []).map((m: string) => ({ label: m, value: m })),
+              options: [...new Set([...(info.models ?? []), ...(info.access_group_models ?? [])])].map((model) => ({
+                label: model,
+                value: model,
+              })),
               placeholder: t("teams.teamInfo.editMember.allowedModelsPlaceholder"),
               description:
                 canEditAsProxyAdmin && selectedEditMember?.user_id && !selectedEditMember.allowed_models?.length ? (

@@ -55,6 +55,8 @@ INPUT_RATE: Final = 0.001
 OUTPUT_RATE: Final = 0.002
 TURN_SPEND: Final = USAGE["input_tokens"] * INPUT_RATE + USAGE["output_tokens"] * OUTPUT_RATE
 TURN_TOKENS: Final = USAGE["total_tokens"]
+KEY_TPM_LIMIT: Final = 120
+SOCKET_RESERVATION: Final = 60
 MANAGED_PROVIDER: Final = "mistral"
 SPEND_ROWS_FOR_KEY: Final = (
     "SELECT request_id, spend, status, model_group, call_type, metadata, request_tags, proxy_server_request,"
@@ -920,6 +922,48 @@ def test_a_socket_on_an_otpm_limited_deployment_serves_every_turn(limited: Gatew
         assert deployment.forwarded_turns() == 5
 
 
+async def _one_turn_socket(gateway: Gateway, key: str, model: str) -> tuple[dict[str, JsonValue], ...]:
+    async with _socket(gateway, key, model) as connection:
+        return await _say(connection, model)
+
+
+def test_a_closed_socket_gives_back_its_key_tpm_reservation_so_the_next_socket_is_served(
+    limited: Gateway, cert: tuple[Path, Path]
+) -> None:
+    with responses_peer(cert) as peer, limited.scenario() as scenario:
+        deployment: Final = _native(scenario, peer)
+        key: Final = scenario.key(
+            models=[deployment.name],
+            tpm_limit=KEY_TPM_LIMIT,
+            metadata={"default_estimated_output_tokens": SOCKET_RESERVATION},
+        )
+
+        def served_and_closed() -> tuple[tuple[dict[str, JsonValue], ...], str]:
+            received: Final = asyncio.run(_one_turn_socket(limited, key, deployment.name))
+            closed_in: Final = datetime.now(UTC).strftime("%H-%M")
+            if received[-1].get("type") != "response.completed":
+                return received, closed_in
+            billed: Final = completed(received)["id"]
+            eventually(
+                lambda: limited.rows(SPEND_ROWS_FOR_KEY, (_key_hash(key),)),
+                lambda found: any(row["request_id"] == billed for row in found),
+                seconds=70,
+            )
+            eventually(
+                partial(_key_tokens, key),
+                lambda tokens: tokens <= KEY_TPM_LIMIT - SOCKET_RESERVATION,
+                seconds=15,
+            )
+            return received, closed_in
+
+        minute: Final = _fresh_minute()
+        sockets: Final = tuple(served_and_closed() for _ in range(3))
+
+        assert [received[-1].get("type") for received, _ in sockets] == ["response.completed"] * 3, sockets
+        assert {closed_in for _, closed_in in sockets} == {minute}, sockets
+        assert deployment.forwarded_turns() == 3
+
+
 IO_TOKEN_LIMIT: Final = 10_000
 TOKENS_PER_TURN: Final = MappingProxyType({"itpm": USAGE["input_tokens"], "otpm": USAGE["output_tokens"]})
 
@@ -1246,29 +1290,41 @@ def test_usage_based_routing_serves_every_turn_while_the_deployment_has_headroom
         assert deployment.forwarded_turns() == 3
 
 
+def _assert_frames_over_the_project_input_quota_are_refused(
+    gateway: Gateway, scenario: Scenario, deployment: Deployment
+) -> None:
+    team: Final = scenario.team()
+    key: Final = scenario.key(
+        models=[deployment.name],
+        team_id=team,
+        project_id=scenario.project(team, model_itpm_limit={deployment.name: 100}),
+    )
+
+    async def session() -> tuple[tuple[dict[str, JsonValue], ...], ...]:
+        async with _socket(gateway, key, deployment.name) as connection:
+            return (
+                await _say(connection, deployment.name, "short"),
+                await _say(connection, deployment.name, "long " * 400),
+                await _say(connection, deployment.name, "long " * 400),
+            )
+
+    first, second, third = asyncio.run(session())
+
+    completed(first)
+    _assert_refused(third)
+    answered: Final = sum(received[-1].get("type") == "response.completed" for received in (first, second, third))
+    assert deployment.forwarded_turns() == answered
+
+
 def test_a_frame_over_the_project_input_quota_gets_a_429_error_frame_and_never_reaches_the_provider(
     limited: Gateway,
 ) -> None:
     with limited.scenario() as scenario:
-        deployment: Final = _managed(scenario)
-        team: Final = scenario.team()
-        key: Final = scenario.key(
-            models=[deployment.name],
-            team_id=team,
-            project_id=scenario.project(team, model_itpm_limit={deployment.name: 100}),
-        )
+        _assert_frames_over_the_project_input_quota_are_refused(limited, scenario, _managed(scenario))
 
-        async def session() -> tuple[tuple[dict[str, JsonValue], ...], ...]:
-            async with _socket(limited, key, deployment.name) as connection:
-                return (
-                    await _say(connection, deployment.name, "short"),
-                    await _say(connection, deployment.name, "long " * 400),
-                    await _say(connection, deployment.name, "long " * 400),
-                )
 
-        first, second, third = asyncio.run(session())
-
-        completed(first)
-        _assert_refused(third)
-        answered: Final = sum(received[-1].get("type") == "response.completed" for received in (first, second, third))
-        assert deployment.forwarded_turns() == answered
+def test_a_native_frame_over_the_project_input_quota_of_its_model_group_gets_a_429_error_frame(
+    limited: Gateway, cert: tuple[Path, Path]
+) -> None:
+    with responses_peer(cert) as peer, limited.scenario() as scenario:
+        _assert_frames_over_the_project_input_quota_are_refused(limited, scenario, _native(scenario, peer))
