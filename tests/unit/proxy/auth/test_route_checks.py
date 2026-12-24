@@ -3256,10 +3256,10 @@ def test_route_in_additional_public_routes_exact_match():
 
 @pytest.mark.parametrize(
     "malformed_public_routes",
-    ["/models*", "/spend/calculate", ["/key/generate", 5], {"/key/generate": True}],
+    ["/models*", "/spend/calculate", ["/api/users", 5], {"/api/users": True}],
     ids=["wildcard_string", "plain_string", "list_with_non_string_entry", "mapping"],
 )
-@pytest.mark.parametrize("route", ["/key/generate", "/spend", "/team/new", "/models"])
+@pytest.mark.parametrize("route", ["/api/users", "/spend", "/v1/chat/completions", "/models"])
 def test_route_in_additional_public_routes_malformed_value_grants_nothing(
     malformed_public_routes: object, route: str
 ) -> None:
@@ -3283,7 +3283,7 @@ def test_route_in_additional_public_routes_warns_once_about_a_malformed_value(
         patch("litellm.proxy.proxy_server.premium_user", True),
         caplog.at_level("WARNING", logger="LiteLLM Proxy"),
     ):
-        for route in ("/models", "/key/generate", "/models"):
+        for route in ("/models", "/api/users", "/models"):
             route_in_additonal_public_routes(route)
 
     warnings: Final = [record for record in caplog.records if repr(malformed) in record.getMessage()]
