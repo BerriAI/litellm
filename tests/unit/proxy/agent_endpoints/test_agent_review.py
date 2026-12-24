@@ -300,6 +300,16 @@ def test_a_restore_returns_the_old_card_and_parameters_without_any_old_credentia
         assert getattr(result, column) == getattr(live.normalized(), column)
 
 
+def test_a_restore_brings_back_the_earlier_session_limits_and_trace_rule() -> None:
+    earlier: Final = {"max_iterations": 2, "max_budget_per_session": 0.5, "require_trace_id_on_calls_to_agent": True}
+    raised: Final = {"max_iterations": 100, "max_budget_per_session": 50.0, "require_trace_id_on_calls_to_agent": False}
+    live: Final = agent(litellm_params={"model": "m", "api_key": SECRET, **raised})
+    source: Final = agent(litellm_params={"model": "m", "api_key": "an earlier key", **earlier})
+    result: Final = restored(live, source)
+    assert isinstance(result, AgentSnapshot), result
+    assert result.litellm_params == {"model": "m", "api_key": SECRET, **earlier}
+
+
 @given(agents)
 def test_restoring_the_current_version_changes_nothing(live: AgentSnapshot) -> None:
     result: Final = restored(live, live)

@@ -201,11 +201,13 @@ def _get_models_from_access_groups(
     model_access_groups: dict[str, list[str]],
     all_models: list[str],
     include_model_access_groups: bool | None = False,
-    proxy_model_list: Sequence[str] | None = None,
+    proxy_model_list: Collection[str] | None = None,
 ) -> list[str]:
     # a grant naming both a deployed model and an access group means both at runtime
     # (_check_model_access_helper unions them), so listings must keep the literal too
-    deployed_model_names: Final = frozenset(proxy_model_list or ())
+    deployed_model_names: Final = (
+        proxy_model_list if isinstance(proxy_model_list, AbstractSet) else frozenset(proxy_model_list or ())
+    )
     kept_models: Final = [
         model
         for model in all_models
@@ -334,12 +336,16 @@ def get_team_models(
     proxy_model_list: list[str],
     model_access_groups: dict[str, list[str]],
     include_model_access_groups: bool | None = False,
+    deployed_model_names: AbstractSet[str] | None = None,
 ) -> list[str]:
     """
     Returns:
     - List of model name strings
     - Empty list if no models set
     - If model_access_groups is provided, only return models that are in the access groups
+
+    A caller resolving many teams against one ``proxy_model_list`` passes it as a set in
+    ``deployed_model_names`` too, so each team does not rebuild it.
     """
     expands_to_proxy_models: Final = (
         SpecialModelNames.all_team_models.value in team_models
@@ -355,7 +361,7 @@ def get_team_models(
         model_access_groups=model_access_groups,
         all_models=list(dict.fromkeys((*named_models, *expansion))),
         include_model_access_groups=include_model_access_groups,
-        proxy_model_list=proxy_model_list,
+        proxy_model_list=deployed_model_names if deployed_model_names is not None else proxy_model_list,
     )
 
     verbose_proxy_logger.debug("ALL TEAM MODELS - %s", len(all_models))
@@ -516,7 +522,7 @@ def _intersect_key_and_team_models(
     effective_team_models: Final = tuple(
         model for model in team_models if model != SpecialModelNames.no_default_models.value
     )
-    if not effective_key_models or not effective_team_models:
+    if not effective_key_models or not (effective_team_models or team_model_aliases):
         return ModelListing(())
 
     if not _GRANTS_EVERY_MODEL.isdisjoint(effective_key_models):

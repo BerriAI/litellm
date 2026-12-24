@@ -101,3 +101,37 @@ def test_anthropic_messages_pt_long_chain_of_programmatic_code_runs() -> None:
     assert [block["tool_use_id"] for block in blocks if block["type"] == "code_execution_tool_result"] == [
         f"srvtoolu_{code_run:05d}" for code_run in range(CHAINED_CODE_RUNS - 1)
     ]
+
+
+MCP_CONNECTOR_TURNS: Final = 2_000
+
+
+def _mcp_connector_turn(turn: int) -> tuple[dict[str, object], dict[str, object]]:
+    connector_result: Final = {
+        "type": "mcp_tool_result",
+        "tool_use_id": f"mcptoolu_{turn:05d}",
+        "is_error": False,
+        "content": [{"type": "text", "text": "in stock"}],
+    }
+    return (
+        {"role": "user", "content": f"Is item {turn} in stock?"},
+        {
+            "role": "assistant",
+            "content": f"Item {turn} is in stock.",
+            "provider_specific_fields": {"tool_results": [connector_result]},
+        },
+    )
+
+
+@pytest.mark.benchmark
+def test_anthropic_messages_pt_long_mcp_connector_chat() -> None:
+    messages: Final = [
+        *chain.from_iterable(map(_mcp_connector_turn, range(MCP_CONNECTOR_TURNS))),
+        {"role": "user", "content": "Thanks."},
+    ]
+
+    result: Final = anthropic_messages_pt(messages=messages, model="claude-sonnet-5-5", llm_provider="anthropic")
+
+    assert [message["content"] for message in result if message["role"] == "assistant"] == [
+        [{"type": "text", "text": f"Item {turn} is in stock."}] for turn in range(MCP_CONNECTOR_TURNS)
+    ]

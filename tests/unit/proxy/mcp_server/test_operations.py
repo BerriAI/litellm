@@ -1472,6 +1472,86 @@ async def test_bare_tool_name_without_a_single_server_scope_is_still_unresolved_
     handled.assert_not_awaited()
 
 
+def _internal_only_rig(monkeypatch: pytest.MonkeyPatch) -> tuple[MCPServer, MCPServer, AsyncMock]:
+    memory, public, _listing, handled = _scoped_rig(monkeypatch)
+    internal: Final = memory.model_copy(update={"available_on_public_internet": False})
+    manager: Final = operations.global_mcp_server_manager
+    monkeypatch.setitem(manager.config_mcp_servers, internal.server_id, internal)
+    monkeypatch.setattr(proxy_server, "general_settings", {"mcp_internal_ip_ranges": ["10.0.0.0/8"]})
+    monkeypatch.setattr(litellm, "public_mcp_servers", None)
+    return internal, public, handled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mcp_servers", [None, ["memory_server", "other_server"], ["memory_server"]])
+@pytest.mark.parametrize("client_ip", [None, "10.1.2.3"])
+async def test_tools_call_runs_an_internal_only_server_for_an_internal_caller(
+    monkeypatch: pytest.MonkeyPatch, client_ip: str | None, mcp_servers: list[str] | None
+) -> None:
+    internal, _public, handled = _internal_only_rig(monkeypatch)
+
+    async with operations.global_mcp_server_manager.catalog.operation():
+        result: Final = await operations.call_mcp_tool(
+            name="memory_server-list_rules",
+            arguments={},
+            user_api_key_auth=UserAPIKeyAuth(api_key="hashed-caller"),
+            mcp_servers=mcp_servers,
+            client_ip=client_ip,
+        )
+
+    assert result.is_error is False
+    assert handled.await_args.kwargs["server_name"] == internal.name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mcp_servers,detail",
+    [
+        (None, "User not allowed to call this tool."),
+        (["memory_server", "other_server"], "User not allowed to call this tool."),
+        (["memory_server"], {"error": "The key is not allowed to access the requested MCP servers: memory_server"}),
+    ],
+)
+@pytest.mark.parametrize("client_ip", ["203.0.113.7", "203.0.113.7, 10.0.0.1", "2001:db8::7", ""])
+async def test_tools_call_refuses_an_internal_only_server_to_an_external_caller(
+    monkeypatch: pytest.MonkeyPatch, client_ip: str, mcp_servers: list[str] | None, detail: object
+) -> None:
+    _internal, _public, handled = _internal_only_rig(monkeypatch)
+
+    async with operations.global_mcp_server_manager.catalog.operation():
+        with pytest.raises(HTTPException) as refused:
+            await operations.call_mcp_tool(
+                name="memory_server-list_rules",
+                arguments={},
+                user_api_key_auth=UserAPIKeyAuth(api_key="hashed-caller"),
+                mcp_servers=mcp_servers,
+                client_ip=client_ip,
+            )
+
+    assert (refused.value.status_code, refused.value.detail) == (403, detail)
+    handled.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mcp_servers", [None, ["memory_server", "other_server"], ["other_server"]])
+async def test_tools_call_runs_a_public_server_for_an_external_caller(
+    monkeypatch: pytest.MonkeyPatch, mcp_servers: list[str] | None
+) -> None:
+    _internal, public, handled = _internal_only_rig(monkeypatch)
+
+    async with operations.global_mcp_server_manager.catalog.operation():
+        result: Final = await operations.call_mcp_tool(
+            name="other_server-list_rules",
+            arguments={},
+            user_api_key_auth=UserAPIKeyAuth(api_key="hashed-caller"),
+            mcp_servers=mcp_servers,
+            client_ip="203.0.113.7",
+        )
+
+    assert result.is_error is False
+    assert handled.await_args.kwargs["server_name"] == public.name
+
+
 @pytest.mark.asyncio
 async def test_tools_call_pre_call_check_enforces_mcp_server_rpm() -> None:
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
