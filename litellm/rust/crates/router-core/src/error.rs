@@ -608,17 +608,14 @@ impl AttemptError {
 
     /// Anthropic's 400 for a signed thinking block replayed under a different conversation
     /// (`is_anthropic_thinking_binding_mismatch_error`): the caller gets it back to repair the
-    /// history, so a fallback must not answer the stale thinking on another group's spend. The
-    /// detail is the provider's whole error text, which can quote the caller's own words, so both
-    /// halves of Anthropic's sentence have to be there.
+    /// history, so a fallback must not answer the stale thinking on another group's spend.
     fn is_thinking_binding_mismatch(&self) -> bool {
         self.status == Some(400)
             && self.kind == FailureKind::BadRequest
-            && self.detail.as_deref().is_some_and(|detail| {
-                let detail = detail.to_ascii_lowercase();
-                detail.contains("invalid `signature` in `thinking` block")
-                    && detail.contains("bound to a different conversation")
-            })
+            && self
+                .detail
+                .as_deref()
+                .is_some_and(litellm_standard_logging::is_thinking_binding_mismatch)
     }
 
     /// The dynamic queue refused the attempt: the request ends with this error and runs no fallback.
@@ -672,6 +669,14 @@ mod tests {
         400,
         Some(
             "litellm.BadRequestError: AnthropicException - Tool 'bound to a different conversation' not found in provided tools"
+        ),
+        false
+    )]
+    #[case::a_bad_request_echoing_the_whole_sentence(
+        FailureKind::BadRequest,
+        400,
+        Some(
+            "litellm.BadRequestError: AnthropicException - thinking: Input tag 'messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.' found using 'type' does not match any of the expected tags"
         ),
         false
     )]
