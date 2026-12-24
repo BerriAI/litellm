@@ -9174,7 +9174,7 @@ class ProxyConfig:
     async def _apply_alert_to_webhook_url_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         if "alert_to_webhook_url" in db_values and self.settings.source("alert_to_webhook_url") == "db":
             proxy_logging_obj.slack_alerting_instance.update_values(
-                alert_to_webhook_url=self.settings.get("alert_to_webhook_url"), llm_router=llm_router
+                alert_to_webhook_url=db_values["alert_to_webhook_url"], llm_router=llm_router
             )
 
     async def _apply_plugins_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
@@ -24000,6 +24000,7 @@ async def get_config(
 
         # Check if slack alerting is on
         _alerting: Final = _general_settings.get("alerting", [])
+        _alerting_types: Final = proxy_logging_obj.slack_alerting_instance.selected_alert_types()
         alerting_data: Final = []
         if "slack" in _alerting:
             _slack_values, _ = resolve_fields(
@@ -24007,10 +24008,9 @@ async def get_config(
             )
             _slack_env_vars: Final = _apply_alerting_env_role_gate(_slack_values, is_full_admin)
 
-            _alerting_types: Final = proxy_logging_obj.slack_alerting_instance.selected_alert_types()
             _all_alert_types: Final = proxy_logging_obj.slack_alerting_instance._all_possible_alert_types()
             _alerts_to_webhook: Final = _apply_webhook_role_gate(
-                proxy_logging_obj.slack_alerting_instance.alert_to_webhook_url, is_full_admin
+                proxy_logging_obj.slack_alerting_instance.saved_alert_to_webhook_url, is_full_admin
             )
             alerting_data.append(
                 {
@@ -24051,7 +24051,9 @@ async def get_config(
             "status": "success",
             "callbacks": _data_to_return,
             "alerts": alerting_data,
+            "alert_types": _alerting_types,
             "active_alerting_destinations": tuple(_alerting),
+            "alerting_set_in_config": proxy_config.settings.owned_by_config("alerting"),
             **({"agent_change_alerts": True} if change_requests_enabled() else {}),
             "router_settings": _router_settings,
             "available_callbacks": all_available_callbacks,
