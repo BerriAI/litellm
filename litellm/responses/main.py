@@ -3381,6 +3381,7 @@ def compact_responses(
                 "custom_llm_provider": custom_llm_provider,
                 "litellm_call_id": litellm_call_id,
                 "data_residency": infer_openai_data_residency(custom_llm_provider, litellm_params.api_base),
+                **_vertex_location_for_cost(kwargs),
             },
             custom_llm_provider=custom_llm_provider,
         )

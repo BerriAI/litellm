@@ -9,7 +9,7 @@ from litellm.llms.vertex_ai.responses.publisher import FIELDS, OBJECTS, VertexRe
 from litellm.types.router import GenericLiteLLMParams
 
 _PUBLISHER_PREFIX: Final = "openai/"
-_GOOGLE_OPENAI_MODEL_ID: Final = re.compile(r"gpt-\d")
+_GOOGLE_OPENAI_MODEL_ID: Final = re.compile(r"gpt-\d+(\.\d+)?-[a-z]+")
 _HOSTED_TOOL_TYPES: Final = frozenset({"file_search", "code_interpreter", "mcp"})
 _WEB_SEARCH_TOOL_PREFIX: Final = "web_search"
 _CHAT_PARAMS: Final = (
@@ -45,7 +45,7 @@ def is_vertex_openai_responses_model(model: str | None) -> bool:
     mode: Final = None if row is None else row.get("mode")
     if mode is not None:
         return mode == "responses"
-    return _GOOGLE_OPENAI_MODEL_ID.match(name.removeprefix(_PUBLISHER_PREFIX)) is not None
+    return _GOOGLE_OPENAI_MODEL_ID.fullmatch(name.removeprefix(_PUBLISHER_PREFIX)) is not None
 
 
 def _is_hosted_tool_type(tool_type: object) -> bool:

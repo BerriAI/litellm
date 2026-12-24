@@ -127,7 +127,9 @@ def test_listed_and_unlisted_gpt_models_send_a_bare_model_to_the_openai_publishe
     assert response.output_text == "Hello"
 
 
-@pytest.mark.parametrize("model", ("1234567890", "gpt-neox-chat", "gpt-oss-120b-maas", "gpt-oss-40b-maas"))
+@pytest.mark.parametrize(
+    "model", ("1234567890", "gpt-neox-chat", "gpt-2-qa-r3", "gpt-oss-120b-maas", "gpt-oss-40b-maas")
+)
 def test_endpoint_ids_and_gpt_oss_models_keep_their_chat_completions_route(
     model: str, respx_mock: respx.MockRouter
 ) -> None:
@@ -720,9 +722,7 @@ async def test_a_router_deployment_in_us_bills_the_regional_multiplier(
 
 async def _proxy_style_cost(endpoint: str, location: str) -> float:
     request: Final = (
-        {"input": "Say hello"}
-        if endpoint == "responses"
-        else {"messages": [{"role": "user", "content": "Say hello"}]}
+        {"messages": [{"role": "user", "content": "Say hello"}]} if endpoint == "completion" else {"input": "Say hello"}
     )
     logging_obj, _ = litellm.utils.function_setup(
         original_function=f"a{endpoint}",
@@ -742,20 +742,25 @@ async def _proxy_style_cost(endpoint: str, location: str) -> float:
     if endpoint == "responses":
         response: Final = await litellm.aresponses(**deployment, **request)
         return RATE.validate_python(response.hidden_params["response_cost"])
+    if endpoint == "compact_responses":
+        compacted: Final = await litellm.acompact_responses(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs are untyped
+            **deployment, **request
+        )
+        return RATE.validate_python(compacted._hidden_params["response_cost"])
     completion: Final = await litellm.acompletion(**deployment, **request)
     return RATE.validate_python(completion._hidden_params["response_cost"])
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("endpoint", ("responses", "completion"))
+@pytest.mark.parametrize("endpoint", ("responses", "completion", "compact_responses"))
 @pytest.mark.parametrize("env_location", (None, "global", "us", "us-central1"))
 async def test_a_proxy_call_bills_the_deployment_location_whatever_vertexai_location_says(
     endpoint: str, env_location: str | None, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     usage: Final = _usage(47, cached_tokens=11)
-    for endpoint in (ENDPOINT, US_ENDPOINT):
-        respx_mock.post(endpoint).mock(return_value=httpx.Response(200, json=_response("gpt-6.2-sol", usage)))
+    for url in (ENDPOINT, US_ENDPOINT, f"{ENDPOINT}/compact", f"{US_ENDPOINT}/compact"):
+        respx_mock.post(url).mock(return_value=httpx.Response(200, json=_response("gpt-6.2-sol", usage)))
     if env_location is not None:
         monkeypatch.setenv("VERTEXAI_LOCATION", env_location)
     row: Final = _row("gpt-6.2-sol")
