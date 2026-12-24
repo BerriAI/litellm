@@ -5,7 +5,7 @@ import { z } from "zod";
 import i18n from "@/i18n/i18n";
 import { backgroundFetchClient, fetchClient } from "@/lib/http/api";
 import { ApiError } from "@/lib/http/client";
-import type { AssignedRole, RoleList } from "@/lib/http/rolesPaths";
+import type { AssignedRole, RoleFields, RoleList } from "@/lib/http/rolesPaths";
 import { toast } from "@/lib/toast";
 
 import { createQueryKeys } from "../common/queryKeysFactory";
@@ -25,9 +25,25 @@ const fetchRoles = async (): Promise<RoleList> => {
 
 export const useRoles = () => useQuery({ queryKey: roleKeys.lists(), queryFn: fetchRoles });
 
+interface SaveRoleVariables {
+  readonly fields: RoleFields;
+  readonly editing?: { readonly roleId: string; readonly version: number };
+}
+
+const saveRole = async ({ fields, editing }: SaveRoleVariables): Promise<void> => {
+  if (editing === undefined) {
+    await backgroundFetchClient.POST("/management/v1/roles", { body: fields });
+    return;
+  }
+  await backgroundFetchClient.PUT("/management/v1/roles/{role_id}", {
+    params: { path: { role_id: editing.roleId } },
+    body: { ...fields, version: editing.version },
+  });
+};
+
 const problemSchema = z.object({ type: z.string() });
 
-const isProblem = (error: unknown, slug: string): boolean => {
+export const isProblem = (error: unknown, slug: string): boolean => {
   if (!(error instanceof ApiError)) return false;
   const problem = problemSchema.safeParse(error.body);
   return problem.success && problem.data.type.endsWith(slug);
@@ -66,6 +82,23 @@ const useRolesChange = <TVariables>({ mutationFn, reread, onError }: RolesChange
   };
   return { ...mutation, mutate };
 };
+
+export const useSaveRole = () => useRolesChange({ mutationFn: saveRole, reread: () => [roleKeys.all] });
+
+const deleteRole = async (roleId: string): Promise<void> => {
+  await fetchClient.DELETE("/management/v1/roles/{role_id}", { params: { path: { role_id: roleId } } });
+};
+
+export const useDeleteRole = () =>
+  useRolesChange({
+    mutationFn: deleteRole,
+    reread: () => [roleKeys.all],
+    onError: (error) => {
+      if (isProblem(error, "role-in-use"))
+        toast.error(i18n.t("users.roles.toasts.notDeleted"), { description: error.message });
+      else toast.fromError(error);
+    },
+  });
 
 // The browser resolves "." and ".." in a path, which would ask a different route.
 const assignmentUserId = (id: string) => {

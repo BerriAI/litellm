@@ -6760,9 +6760,15 @@
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule"
     },
     "azure_ai/gpt-5.6-luna": {
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority": 1e-06,
+        "cache_creation_input_token_cost_above_12hr_priority": 5e-07,
+        "cache_read_input_token_cost_above_272k_tokens_priority": 8e-08,
+        "cache_read_input_token_cost_priority": 4e-08,
         "input_cost_per_token_above_272k_tokens": 4e-07,
         "cache_read_input_token_cost_above_272k_tokens": 4e-08,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-07,
+        "input_cost_per_token_above_272k_tokens_priority": 8e-07,
+        "input_cost_per_token_priority": 4e-07,
         "output_cost_per_token_above_272k_tokens": 1.8e-06,
         "input_cost_per_token_above_272k_tokens_flex": 2e-07,
         "cache_read_input_token_cost_above_272k_tokens_flex": 2e-08,
@@ -6785,7 +6791,9 @@
         "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
+        "output_cost_per_token_above_272k_tokens_priority": 3.6e-06,
         "output_cost_per_token_flex": 6e-07,
+        "output_cost_per_token_priority": 2.4e-06,
         "source": "https://azure.microsoft.com/en-us/pricing/details/azure-openai/",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -6810,9 +6818,15 @@
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule"
     },
     "azure_ai/gpt-5.6-luna-2026-07-09": {
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority": 1e-06,
+        "cache_creation_input_token_cost_above_12hr_priority": 5e-07,
+        "cache_read_input_token_cost_above_272k_tokens_priority": 8e-08,
+        "cache_read_input_token_cost_priority": 4e-08,
         "input_cost_per_token_above_272k_tokens": 4e-07,
         "cache_read_input_token_cost_above_272k_tokens": 4e-08,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-07,
+        "input_cost_per_token_above_272k_tokens_priority": 8e-07,
+        "input_cost_per_token_priority": 4e-07,
         "output_cost_per_token_above_272k_tokens": 1.8e-06,
         "input_cost_per_token_above_272k_tokens_flex": 2e-07,
         "cache_read_input_token_cost_above_272k_tokens_flex": 2e-08,
@@ -6835,7 +6849,9 @@
         "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
+        "output_cost_per_token_above_272k_tokens_priority": 3.6e-06,
         "output_cost_per_token_flex": 6e-07,
+        "output_cost_per_token_priority": 2.4e-06,
         "source": "https://azure.microsoft.com/en-us/pricing/details/azure-openai/",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -11580,7 +11596,9 @@
         "cache_creation_input_token_cost_above_12hr": 5e-07,
         "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 1e-06,
         "cache_creation_input_token_cost_above_12hr_above_272k_tokens_flex": 5e-07,
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority": 1e-06,
         "cache_creation_input_token_cost_above_12hr_flex": 2.5e-07,
+        "cache_creation_input_token_cost_above_12hr_priority": 5e-07,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-07,
         "cache_creation_input_token_cost_above_272k_tokens_flex": 2.5e-07,
         "cache_creation_input_token_cost_priority": 5e-07,
@@ -11649,7 +11667,9 @@
         "cache_creation_input_token_cost_above_12hr": 5e-07,
         "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 1e-06,
         "cache_creation_input_token_cost_above_12hr_above_272k_tokens_flex": 5e-07,
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority": 1e-06,
         "cache_creation_input_token_cost_above_12hr_flex": 2.5e-07,
+        "cache_creation_input_token_cost_above_12hr_priority": 5e-07,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-07,
         "cache_creation_input_token_cost_above_272k_tokens_flex": 2.5e-07,
         "cache_creation_input_token_cost_priority": 5e-07,
@@ -31986,11 +32006,17 @@
         "output_vector_size": 2560
     },
     "exa_ai/search": {
+        "cost_per_additional_result": 0.001,
+        "input_cost_per_query": 0.007,
         "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request, covering up to 10 results. All modes use cost_per_additional_result above 10 results and output_cost_per_billable_unit per summarized page. Lite has no summaries. Exa's reported costDollars.total takes precedence when present, unless an operator priced this entry. tiered_pricing keeps what older releases bill for this entry, with its first tier at the base price. Source: https://exa.ai/pricing (2026-10-15)"
+        },
         "mode": "search",
+        "output_cost_per_billable_unit": 0.001,
         "tiered_pricing": [
             {
-                "input_cost_per_query": 0.005,
+                "input_cost_per_query": 0.007,
                 "max_results_range": [
                     0,
                     25
@@ -32004,6 +32030,46 @@
                 ]
             }
         ]
+    },
+    "exa_ai/search-lite": {
+        "input_cost_per_query": 0.004,
+        "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request with type lite, covering up to 10 results. Source: https://exa.ai/pricing (2026-10-22)"
+        },
+        "mode": "search"
+    },
+    "exa_ai/search-instant": {
+        "input_cost_per_query": 0.004,
+        "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request with type instant, covering up to 10 results. Source: https://exa.ai/pricing (2026-10-15)"
+        },
+        "mode": "search"
+    },
+    "exa_ai/search-deep": {
+        "input_cost_per_query": 0.012,
+        "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request with type deep, covering up to 10 results. Source: https://exa.ai/pricing (2026-10-15)"
+        },
+        "mode": "search"
+    },
+    "exa_ai/search-deep-lite": {
+        "input_cost_per_query": 0.012,
+        "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request with type deep-lite, covering up to 10 results. Source: https://exa.ai/docs/reference/pricing (2026-10-27)"
+        },
+        "mode": "search"
+    },
+    "exa_ai/search-deep-reasoning": {
+        "input_cost_per_query": 0.015,
+        "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request with type deep-reasoning, covering up to 10 results. Source: https://exa.ai/pricing (2026-10-15)"
+        },
+        "mode": "search"
     },
     "firecrawl/search": {
         "litellm_provider": "firecrawl",
@@ -83593,6 +83659,15 @@
                 "description": "Claude at version 4.5 or higher, with the same id shapes and version boundaries as claude-tool-search. On 2026-11-05 Bedrock InvokeModel answered 200 with the per-turn-control-2026-07-01 beta on every Claude 4.5 and newer model a QA account reached across 13 regions, and 400 invalid beta flag on Claude 3 Haiku in ca-central-1. The jp., au. and in. profiles answered 200 too, AWS lists no apac. profile for Claude 4.5 or newer, and GovCloud was not tested. Claude 3.5, 3.7, Sonnet 4, Opus 4 and Opus 4.1 were unreachable, so they keep the beta dropped as before. The flag means Bedrock accepts the beta name on the model, as supports_tool_search does for the tool search beta, and Bedrock Invoke forwards the beta only where it is set. It does not promise per-turn output_config works, since on 2026-11-05 Opus 4.8, Opus 5, Sonnet 5 and Fable 5 rejected it with or without the beta. A deployment turns the forward off with model_info supports_per_turn_control false.",
                 "model_info": {
                     "supports_per_turn_control": true
+                }
+            },
+            {
+                "name": "claude-thinking-token-count",
+                "pattern": "claude-[a-z]+-(?:4[-._](?:[5-9]|[1-9]\\d)(?!\\d)|[5-9](?!\\d)(?:[-._]\\d{1,2}(?!\\d))?)",
+                "fill_missing_for_providers": ["bedrock", "bedrock_converse"],
+                "description": "Claude at version 4.5 or higher, with the same id shapes and version boundaries as claude-per-turn-control. On 2026-12-23 Bedrock InvokeModel in us-east-1 answered 200 with the thinking-token-count-2026-05-13 beta on Haiku 4.5, Sonnet 4.5, Opus 4.5, Sonnet 4.6, Opus 4.6, 4.7 and 4.8, Sonnet 5, Opus 5, Haiku 5.5, Sonnet 5.5, Opus 5.5, Sonnet 5.6, Opus 5.6, Fable 5.1 and Fable 5.2, and 400 invalid beta flag on Opus 4.1. Claude 3.7, Sonnet 4 and Opus 4 had reached end of life there. With the beta, streamed thinking carries estimated_tokens. Bedrock Invoke forwards the beta only where this flag is set. A deployment overrides the flag with model_info supports_thinking_token_count.",
+                "model_info": {
+                    "supports_thinking_token_count": true
                 }
             },
             {

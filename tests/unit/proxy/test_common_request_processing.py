@@ -6901,6 +6901,48 @@ class TestAsyncStreamingDataGeneratorFastPath:
         assert (seen, len(sent)) == (["onetwo", "onetwothree"], 3)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("build_callback", "expected"),
+        [
+            (partial(CustomGuardrail, guardrail_name="not-requested", event_hook="post_call"), ["data: chunk\n\n"]),
+            (CustomLogger, ["data: error\n\n"]),
+        ],
+        ids=["unselected-guardrail-is-never-looked-up", "plain-logger-failure-is-an-error-frame"],
+    )
+    async def test_failing_per_chunk_hook_lookup_beside_a_guardrail_stays_inside_the_stream(
+        self, monkeypatch, build_callback: Callable[[], CustomLogger], expected: list[str]
+    ):
+        failing = build_callback()
+
+        class _FailingHookLookup(type(failing)):
+            def __getattribute__(self, name: str) -> object:
+                if name == "async_post_call_streaming_hook":
+                    raise RuntimeError("per-chunk hook lookup failed")
+                return super().__getattribute__(name)
+
+        failing.__class__ = _FailingHookLookup
+        monkeypatch.setattr(litellm, "callbacks", [CustomGuardrail(guardrail_name="scans-whole-stream"), failing])
+        ProxyLogging._callback_capabilities_cache.clear()
+
+        async def provider_stream() -> AsyncIterator[ModelResponseStream]:
+            yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(content="one"))])
+
+        sent = [
+            frame
+            async for frame in ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
+                response=provider_stream(),
+                user_api_key_dict=ProxyUserAPIKeyAuth(),
+                request_data={"model": "claude-x"},
+                proxy_logging_obj=ProxyLogging(user_api_key_cache=MagicMock()),
+                serialize_chunk=lambda chunk: "data: chunk\n\n",
+                serialize_error=lambda e: "data: error\n\n",
+            )
+        ]
+        ProxyLogging._callback_capabilities_cache.clear()
+
+        assert sent == expected
+
+    @pytest.mark.asyncio
     async def test_slow_path_runs_per_chunk_hook(self, monkeypatch):
         """A callback that overrides async_post_call_streaming_hook forces the
         slow path and the per-chunk hook is invoked."""

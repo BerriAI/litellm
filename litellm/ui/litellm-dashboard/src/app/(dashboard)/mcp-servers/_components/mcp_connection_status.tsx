@@ -16,6 +16,7 @@ interface MCPConnectionStatusProps {
   toolsErrorStackTrace: string | null;
   canFetchTools: boolean;
   fetchTools: () => Promise<void>;
+  signInAfterSave?: boolean;
 }
 
 const MCPConnectionStatus: React.FC<MCPConnectionStatusProps> = ({
@@ -27,9 +28,11 @@ const MCPConnectionStatus: React.FC<MCPConnectionStatusProps> = ({
   toolsErrorStackTrace,
   canFetchTools,
   fetchTools,
+  signInAfterSave = false,
 }) => {
   const { t } = useTranslation();
   const isPreviewForbidden = toolsErrorStatus === 403;
+  const blocked = signInAfterSave ? "signInAfterSave" : "incomplete";
   // Don't show anything if required fields aren't filled
   if (!canFetchTools && !formValues.url && !formValues.spec_path) {
     return null;
@@ -46,8 +49,8 @@ const MCPConnectionStatus: React.FC<MCPConnectionStatusProps> = ({
         {!canFetchTools && (formValues.url || formValues.spec_path) && (
           <div className="rounded-lg border border-dashed py-6 text-center text-muted-foreground">
             <Wrench className="mx-auto mb-2 size-6" />
-            <p className="text-sm">{t("mcpServers.connectionStatus.incomplete.title")}</p>
-            <p className="text-sm">{t("mcpServers.connectionStatus.incomplete.description")}</p>
+            <p className="text-sm">{t(`mcpServers.connectionStatus.${blocked}.title`)}</p>
+            <p className="text-sm">{t(`mcpServers.connectionStatus.${blocked}.description`)}</p>
           </div>
         )}
 
