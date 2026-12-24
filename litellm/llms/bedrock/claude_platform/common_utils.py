@@ -9,6 +9,7 @@ from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.bedrock import AwsAuthParams
 from litellm.types.router import GenericLiteLLMParams
 
 CLAUDE_PLATFORM_SERVICE_NAME: Final = "aws-external-anthropic"
@@ -110,6 +111,14 @@ class BedrockClaudePlatformMixin(BaseAWSLLM):
             return str(workspace_id)
         return get_secret_str("ANTHROPIC_AWS_WORKSPACE_ID") or get_secret_str("ANTHROPIC_WORKSPACE_ID")
 
+    @staticmethod
+    def _claude_platform_api_key(api_key: str | None, auth_params: AwsAuthParams) -> str | None:
+        if api_key:
+            return api_key
+        if auth_params.carries_credential():
+            return None
+        return get_secret_str("ANTHROPIC_AWS_API_KEY")
+
     def _get_required_aws_region_name(self, optional_params: Mapping[str, object]) -> str:
         aws_region_name: Final = (
             optional_params.get("aws_region_name")
@@ -160,7 +169,7 @@ class BedrockClaudePlatformMixin(BaseAWSLLM):
         stream: bool | None = None,
         fake_stream: bool | None = None,
     ) -> tuple[dict, bytes | None]:
-        if api_key or get_secret_str("ANTHROPIC_AWS_API_KEY"):
+        if self._claude_platform_api_key(api_key, AwsAuthParams.model_validate(optional_params)):
             return headers, None
 
         return self._sign_request(

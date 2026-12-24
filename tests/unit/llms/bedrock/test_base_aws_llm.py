@@ -954,6 +954,49 @@ def test_sign_request_with_api_key_bearer_token():
     assert result_body == json.dumps(request_data).encode()
 
 
+CALLER_SIGV4_PARAMS: Final = {
+    "aws_access_key_id": "caller-key-id",
+    "aws_secret_access_key": "caller-secret",
+    "aws_region_name": "us-west-2",
+}
+
+
+@pytest.mark.parametrize(
+    ("optional_params", "api_key", "expected_authorization"),
+    [
+        (CALLER_SIGV4_PARAMS, None, "AWS4-HMAC-SHA256 Credential=caller-key-id/"),
+        (
+            {**CALLER_SIGV4_PARAMS, "aws_session_token": "caller-session"},
+            None,
+            "AWS4-HMAC-SHA256 Credential=caller-key-id/",
+        ),
+        (CALLER_SIGV4_PARAMS, "caller-token", "Bearer caller-token"),
+        (
+            {"aws_access_key_id": "", "aws_secret_access_key": "", "aws_region_name": "us-west-2"},
+            None,
+            "Bearer env-token",
+        ),
+        ({"aws_region_name": "us-west-2"}, None, "Bearer env-token"),
+    ],
+    ids=["caller_keys", "caller_session_keys", "caller_api_key_over_keys", "blank_keys", "no_call_credential"],
+)
+def test_sign_request_prefers_the_call_s_own_credential_over_the_env_bearer_token(
+    monkeypatch, optional_params, api_key, expected_authorization
+):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+
+    headers, _ = BaseAWSLLM()._sign_request(
+        service_name="bedrock",
+        headers={},
+        optional_params=dict(optional_params),
+        request_data={"prompt": "hi"},
+        api_base="https://bedrock-runtime.us-west-2.amazonaws.com/model/m/invoke",
+        api_key=api_key,
+    )
+
+    assert headers["Authorization"].startswith(expected_authorization)
+
+
 @pytest.mark.parametrize("from_environment", [True, False])
 def test_get_request_headers_preserves_bearer_payload(from_environment):
     with patch.dict(os.environ, {"AWS_BEARER_TOKEN_BEDROCK": "test_token"} if from_environment else {}, clear=True):

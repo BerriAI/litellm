@@ -367,7 +367,7 @@ class BedrockConverseLLM(BaseAWSLLM):
 
         credentials: Final[Credentials | None] = (
             None
-            if bedrock_bearer_token(api_key) is not None
+            if bedrock_bearer_token(api_key, auth_params) is not None
             else self.resolve_credentials(
                 auth_params, aws_region_name, _REQUEST_IDENTITY.validate_python(litellm_params)
             )

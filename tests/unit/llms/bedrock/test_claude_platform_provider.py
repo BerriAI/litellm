@@ -528,6 +528,55 @@ def test_chat_completion_claude_platform_sends_exact_body_through_strict_gateway
     _assert_gateway_accepted(requests[0], auth_kwargs)
 
 
+@pytest.mark.parametrize(
+    ("call_credentials", "expected_api_key", "expected_authorization"),
+    [
+        (
+            {"aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"},
+            None,
+            "AWS4-HMAC-SHA256 Credential=caller-key-id/",
+        ),
+        (
+            {
+                "aws_session_token": "caller-session",
+                "aws_access_key_id": "caller-key-id",
+                "aws_secret_access_key": "caller-secret",
+            },
+            None,
+            "AWS4-HMAC-SHA256 Credential=caller-key-id/",
+        ),
+        ({}, "env-platform-key", None),
+    ],
+    ids=["call_carries_keys", "call_carries_session_keys", "call_carries_none"],
+)
+def test_chat_completion_claude_platform_uses_the_call_s_aws_keys_before_the_env_api_key(
+    monkeypatch, call_credentials, expected_api_key, expected_authorization
+):
+    import litellm
+
+    monkeypatch.setenv("ANTHROPIC_AWS_API_KEY", "env-platform-key")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+    requests: list[dict] = []
+
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=10,
+        client=_sync_gateway_client(requests),
+        workspace_id="wrkspc_test",
+        aws_region_name="us-west-2",
+        **call_credentials,
+    )
+
+    sent_headers = requests[0]["headers"]
+    assert sent_headers.get("x-api-key") == expected_api_key
+    if expected_authorization is None:
+        assert "Authorization" not in sent_headers
+    else:
+        assert sent_headers["Authorization"].startswith(expected_authorization)
+        assert "/us-west-2/aws-external-anthropic/aws4_request" in sent_headers["Authorization"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("auth_kwargs", [API_KEY_KWARGS, SIGV4_KWARGS], ids=["api_key", "sigv4"])
 @pytest.mark.parametrize("workspace_alias", WORKSPACE_ALIASES)

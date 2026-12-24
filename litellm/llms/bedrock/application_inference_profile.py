@@ -360,7 +360,9 @@ def _profile_lookup(
 ) -> ApplicationInferenceProfileLookup | None:
     region: Final = arn_match.group("region")
     api_key: Final = aws_params.get("api_key")
-    bearer_token: Final = bedrock_bearer_token(api_key if isinstance(api_key, str) else None)
+    bearer_token: Final = bedrock_bearer_token(
+        api_key if isinstance(api_key, str) else None, AwsAuthParams.model_validate(aws_params)
+    )
     base_url: Final = _control_plane_base_url(aws_params, bearer_token, region)
     if base_url is None:
         return None

@@ -95,8 +95,12 @@ def _without_chat_completions_route(model: str) -> str:
     return model.removeprefix(BEDROCK_CHAT_COMPLETIONS_ROUTE_PREFIX)
 
 
-def resolve_bedrock_bearer_token(api_key: str | None) -> str | None:
-    return api_key or get_secret_str("AWS_BEARER_TOKEN_BEDROCK")
+def resolve_bedrock_bearer_token(api_key: str | None, auth_params: AwsAuthParams) -> str | None:
+    if api_key:
+        return api_key
+    if auth_params.carries_credential():
+        return None
+    return get_secret_str("AWS_BEARER_TOKEN_BEDROCK")
 
 
 def _remote_image_url(block: object) -> str | None:
@@ -325,7 +329,9 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         litellm_params: GenericLiteLLMParams | None,
     ) -> dict[str, object]:  # mutable-ok: signature fixed by the BaseResponsesAPIConfig override contract
         api_key: Final = litellm_params.api_key if litellm_params is not None else None
-        bearer: Final = resolve_bedrock_bearer_token(api_key)
+        bearer: Final = resolve_bedrock_bearer_token(
+            api_key, AwsAuthParams.model_validate(dict(litellm_params) if litellm_params is not None else {})
+        )
         if not bearer:
             return headers
         return {**headers, "Authorization": f"Bearer {bearer}"}
@@ -341,7 +347,7 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         stream: bool | None = None,
         fake_stream: bool | None = None,
     ) -> "tuple[dict[str, object], bytes | None]":  # mutable-ok: signature fixed by the override contract
-        if resolve_bedrock_bearer_token(api_key):
+        if resolve_bedrock_bearer_token(api_key, AwsAuthParams.model_validate(optional_params)):
             # Bedrock API keys are Bearer credentials; SigV4 on top would be wrong.
             return headers, None
         return self._sign_request(
@@ -363,9 +369,9 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         litellm_params: GenericLiteLLMParams,
         body: bytes = b"",
     ) -> dict[str, object]:  # mutable-ok: signature fixed by the BaseResponsesAPIConfig override contract
-        if resolve_bedrock_bearer_token(litellm_params.api_key):
-            return headers
         aws_params: Final = dict(litellm_params)
+        if resolve_bedrock_bearer_token(litellm_params.api_key, AwsAuthParams.model_validate(aws_params)):
+            return headers
         aws_region_name: Final = self._region_name(aws_params)
         signed: Final = sign_aws_request(
             method,

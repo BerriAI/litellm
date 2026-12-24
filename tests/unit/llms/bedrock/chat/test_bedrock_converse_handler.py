@@ -241,6 +241,30 @@ def test_bearer_token_auth_never_runs_the_sigv4_credential_chain(monkeypatch, co
     assert client.post.call_args.kwargs["headers"]["Authorization"] == "Bearer bedrock-bearer-token"
 
 
+@pytest.mark.parametrize(
+    ("call_credentials", "expected_authorization"),
+    [
+        (
+            {"aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"},
+            "AWS4-HMAC-SHA256 Credential=caller-key-id/",
+        ),
+        ({}, "Bearer env-token"),
+    ],
+    ids=["call_carries_keys", "call_carries_none"],
+)
+def test_the_call_s_own_aws_keys_sign_converse_before_the_env_bearer_token(
+    monkeypatch, call_credentials, expected_authorization
+):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+    client = _sync_client_returning_converse_response()
+
+    BedrockConverseLLM().completion(
+        **_completion_kwargs(optional_params={"maxTokens": 16, **call_credentials}, client=client)
+    )
+
+    assert client.post.call_args.kwargs["headers"]["Authorization"].startswith(expected_authorization)
+
+
 def test_session_tags_sign_the_request_and_stay_out_of_the_body(monkeypatch):
     """The tagged STS session signs the Converse call and the tags never reach the request body (#34069)."""
     monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)

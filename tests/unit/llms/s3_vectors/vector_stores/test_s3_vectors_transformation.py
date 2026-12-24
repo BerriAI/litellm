@@ -310,3 +310,48 @@ class TestS3VectorsVectorStoreConfig:
         result = config.map_openai_params(non_default_params, optional_params, False)
 
         assert result["maxResults"] == 5
+
+
+S3_VECTORS_QUERY_URL = "https://s3vectors.us-west-2.api.aws/QueryVectors"
+CALLER_AWS_KEYS = {"aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"}
+
+
+@pytest.mark.parametrize(
+    ("call_credentials", "expected_authorization"),
+    [
+        (CALLER_AWS_KEYS, "AWS4-HMAC-SHA256 Credential=caller-key-id/"),
+        ({"api_key": "caller-token", **CALLER_AWS_KEYS}, "AWS4-HMAC-SHA256 Credential=caller-key-id/"),
+        ({}, "Bearer env-token"),
+    ],
+    ids=["call_carries_keys", "call_carries_api_key_and_keys", "call_carries_none"],
+)
+def test_sign_request_uses_the_call_s_aws_keys_before_the_env_bearer_token(
+    monkeypatch, call_credentials, expected_authorization
+):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+    optional_params = {"aws_region_name": "us-west-2", **call_credentials}
+
+    headers, _ = S3VectorsVectorStoreConfig().sign_request(
+        headers={},
+        optional_params=optional_params,
+        request_data={"indexName": "test-index"},
+        api_base=S3_VECTORS_QUERY_URL,
+        api_key=optional_params.get("api_key"),
+    )
+
+    assert headers["Authorization"].startswith(expected_authorization)
+
+
+def test_sign_request_refuses_a_call_that_carries_only_an_api_key(monkeypatch):
+    import litellm
+
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+
+    with pytest.raises(litellm.BadRequestError, match="S3 Vectors does not accept a Bedrock API key"):
+        S3VectorsVectorStoreConfig().sign_request(
+            headers={},
+            optional_params={"aws_region_name": "us-west-2", "api_key": "caller-token"},
+            request_data={"indexName": "test-index"},
+            api_base=S3_VECTORS_QUERY_URL,
+            api_key="caller-token",
+        )

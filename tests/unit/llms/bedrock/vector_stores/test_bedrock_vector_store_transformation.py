@@ -501,6 +501,76 @@ async def test_bedrock_search_with_credentials_managed_registry(
     assert search_response["data"][0]["content"][0]["text"] == "Mock search result"
 
 
+CALLER_AWS_KEYS: Final = {"aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"}
+
+
+async def _search_sync_or_async(is_async: bool, search_kwargs: Mapping[str, object]) -> None:
+    if is_async:
+        await litellm.vector_stores.asearch(**search_kwargs)
+        return
+    litellm.vector_stores.search(**search_kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+@pytest.mark.parametrize(
+    ("call_credentials", "expected_authorization"),
+    [
+        (CALLER_AWS_KEYS, "AWS4-HMAC-SHA256 Credential=caller-key-id/"),
+        ({"api_key": "caller-token", **CALLER_AWS_KEYS}, "AWS4-HMAC-SHA256 Credential=caller-key-id/"),
+        ({}, "Bearer env-token"),
+    ],
+    ids=["call_carries_keys", "call_carries_api_key_and_keys", "call_carries_none"],
+)
+async def test_search_signs_with_the_call_s_aws_keys_before_the_env_bearer_token(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    call_credentials: Mapping[str, str],
+    expected_authorization: str,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+    retrieve_route: Final = respx_mock.post(BEDROCK_RETRIEVE_URL).mock(
+        return_value=httpx.Response(200, json=BEDROCK_RETRIEVE_RESPONSE)
+    )
+    search_kwargs: Final = {
+        "vector_store_id": "T37J8R4WTM",
+        "query": "vacation policy",
+        "custom_llm_provider": "bedrock",
+        "aws_region_name": "us-east-1",
+        **call_credentials,
+    }
+
+    await _search_sync_or_async(is_async, search_kwargs)
+
+    assert retrieve_route.calls.last.request.headers["authorization"].startswith(expected_authorization)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+async def test_search_with_only_an_api_key_is_refused_without_calling_aws(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    retrieve_route: Final = respx_mock.post(BEDROCK_RETRIEVE_URL).mock(
+        return_value=httpx.Response(200, json=BEDROCK_RETRIEVE_RESPONSE)
+    )
+    search_kwargs: Final = {
+        "vector_store_id": "T37J8R4WTM",
+        "query": "vacation policy",
+        "custom_llm_provider": "bedrock",
+        "aws_region_name": "us-east-1",
+        "api_key": "caller-token",
+    }
+
+    with pytest.raises(litellm.BadRequestError, match="does not accept a Bedrock API key"):
+        await _search_sync_or_async(is_async, search_kwargs)
+
+    assert retrieve_route.call_count == 0
+
+
 async def _search_with_filters(respx_mock: respx.MockRouter, filters: object, **kwargs: object) -> respx.Route:
     import litellm
 

@@ -125,6 +125,37 @@ class TestAuth:
         assert body is None
 
 
+class TestCallCredentialsOverEnvBearer:
+    @pytest.mark.parametrize(
+        ("litellm_params", "expected_authorization"),
+        [
+            (
+                GenericLiteLLMParams(
+                    aws_access_key_id="caller-key-id",
+                    aws_secret_access_key="caller-secret",
+                    aws_region_name="us-east-1",
+                ),
+                "AWS4-HMAC-SHA256 Credential=caller-key-id/",
+            ),
+            (GenericLiteLLMParams(aws_region_name="us-east-1"), "Bearer env-token"),
+        ],
+        ids=["call_carries_keys", "call_carries_none"],
+    )
+    def test_the_call_s_own_aws_keys_sign_before_the_env_bearer_token(
+        self, monkeypatch, litellm_params, expected_authorization
+    ):
+        monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+        headers = _cfg().validate_environment({"content-type": "application/json"}, MODEL, litellm_params)
+        signed, _ = _cfg().sign_request(
+            headers=headers,
+            optional_params=dict(litellm_params),
+            request_data={"model": MODEL, "input": "hi"},
+            api_base="https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses",
+            api_key=litellm_params.api_key,
+        )
+        assert signed["Authorization"].startswith(expected_authorization)
+
+
 class TestProviderIdentity:
     def test_reports_the_bedrock_provider(self):
         """Cost tracking and callbacks key off this, so it must stay `bedrock` rather

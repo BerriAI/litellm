@@ -106,6 +106,7 @@ impl MessagesAuth for BedrockClaudePlatformMessagesConfig {
 
     /// Python's order: an API key goes out as `x-api-key` unless the caller forwarded one, and
     /// the call is sent unsigned. Without a key the Bedrock bearer token, then SigV4, authenticate it.
+    /// The env key and bearer token are read only when the call carries no AWS credential of its own.
     fn validate_environment(
         &self,
         headers: Headers,
@@ -122,7 +123,16 @@ impl MessagesAuth for BedrockClaudePlatformMessagesConfig {
         )
         .ok_or_else(|| Error::Auth(ClaudePlatformParams::WORKSPACE.missing(PROVIDER)))?;
         let headers = with_header(headers, WORKSPACE_HEADER, workspace);
-        let key = resolve_non_empty(api_key.filter(|key| !key.is_empty()), env, &[API_KEY_ENV]);
+        let host_credentials_apply = !params.aws.carries_credential();
+        let key = resolve_non_empty(
+            api_key.filter(|key| !key.is_empty()),
+            env,
+            if host_credentials_apply {
+                &[API_KEY_ENV]
+            } else {
+                &[]
+            },
+        );
         if let Some(key) = key {
             let headers = match header_value(&headers, "x-api-key") {
                 Some(_) => headers,
@@ -133,7 +143,10 @@ impl MessagesAuth for BedrockClaudePlatformMessagesConfig {
                 auth: AuthScheme::Forwarded,
             });
         }
-        if let Some(token) = resolve_non_empty(None, env, &[BEARER_ENV]) {
+        if let Some(token) = host_credentials_apply
+            .then(|| resolve_non_empty(None, env, &[BEARER_ENV]))
+            .flatten()
+        {
             return Ok(bearer_environment(headers, &token));
         }
         let base = resolve_non_empty(params.api_base.as_deref(), env, BASE_ENVS);
@@ -467,6 +480,59 @@ mod tests {
         assert_eq!(
             header_value(&environment.headers, "authorization"),
             Some("Bearer caller")
+        );
+    }
+
+    #[rstest]
+    #[case::static_keys(json!({"workspace_id": "w", "aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"}))]
+    #[case::session_token(json!({"workspace_id": "w", "aws_session_token": "caller-session"}))]
+    #[case::web_identity(json!({"workspace_id": "w", "aws_web_identity_token": "caller-oidc"}))]
+    fn a_call_carrying_aws_credentials_signs_with_them_over_the_host_key_and_bearer(
+        #[case] fields: Value,
+    ) {
+        let environment = validated(
+            &[],
+            None,
+            fields,
+            &[("ANTHROPIC_AWS_API_KEY", "env-key"), BEARER],
+        )
+        .unwrap();
+        assert!(matches!(environment.auth, AuthScheme::AwsSigV4 { .. }));
+        assert_eq!(header_value(&environment.headers, "x-api-key"), None);
+        assert_eq!(header_value(&environment.headers, "authorization"), None);
+    }
+
+    #[rstest]
+    #[case::blank_keys(json!({"workspace_id": "w", "aws_access_key_id": "", "aws_secret_access_key": ""}))]
+    #[case::role_alone(json!({"workspace_id": "w", "aws_role_name": "arn:aws:iam::123456789012:role/r"}))]
+    fn a_call_without_its_own_aws_credential_still_uses_the_host_key(#[case] fields: Value) {
+        let environment = validated(
+            &[],
+            None,
+            fields,
+            &[("ANTHROPIC_AWS_API_KEY", "env-key"), BEARER],
+        )
+        .unwrap();
+        assert!(matches!(environment.auth, AuthScheme::Forwarded));
+        assert_eq!(
+            header_value(&environment.headers, "x-api-key"),
+            Some("env-key")
+        );
+    }
+
+    #[rstest]
+    fn a_call_carrying_aws_credentials_and_an_api_key_sends_the_api_key() {
+        let environment = validated(
+            &[],
+            Some("caller-key"),
+            json!({"workspace_id": "w", "aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"}),
+            &[("ANTHROPIC_AWS_API_KEY", "env-key"), BEARER],
+        )
+        .unwrap();
+        assert!(matches!(environment.auth, AuthScheme::Forwarded));
+        assert_eq!(
+            header_value(&environment.headers, "x-api-key"),
+            Some("caller-key")
         );
     }
 

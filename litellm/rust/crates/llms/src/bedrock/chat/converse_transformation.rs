@@ -260,7 +260,8 @@ impl BaseConfig for AmazonConverseConfig {
     /// the caller passed none, so a caller-supplied empty key falls through to SigV4
     /// without reaching for the environment. An all-whitespace token stays a bearer token
     /// here because Python sends it too: treating it as absent would sign as the host
-    /// principal instead, which is the identity swap this branch exists to prevent.
+    /// principal instead, which is the identity swap this branch exists to prevent. A call that
+    /// carries its own AWS credential signs with it before the env bearer token.
     fn validate_environment(
         &self,
         headers: Headers,
@@ -269,8 +270,10 @@ impl BaseConfig for AmazonConverseConfig {
         optional_params: &Map<String, Value>,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<ValidatedEnvironment, Error> {
+        let params = AwsParams::from_optional_params(optional_params);
         let bearer = match api_key {
             Some(key) => Some(key.to_string()),
+            None if params.carries_credential() => None,
             None => env_lookup(AWS_BEARER_TOKEN_BEDROCK),
         }
         .filter(|token| !token.is_empty());
@@ -284,7 +287,6 @@ impl BaseConfig for AmazonConverseConfig {
             });
         }
         let (_, model_region) = bedrock_model_id_and_region(model);
-        let params = AwsParams::from_optional_params(optional_params);
         Ok(ValidatedEnvironment {
             headers,
             auth: AuthScheme::AwsSigV4 {
@@ -918,6 +920,32 @@ mod tests {
         assert_eq!(resolve(Some("  "), &no_env), bearer("  "));
         // Neither present, so SigV4 as before.
         assert_eq!(resolve(None, &no_env), sigv4);
+    }
+
+    #[rstest]
+    #[case::static_keys(json!({"aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"}), None, Err("eu-central-1".to_string()))]
+    #[case::session_token(json!({"aws_session_token": "caller-session"}), None, Err("eu-central-1".to_string()))]
+    #[case::web_identity(json!({"aws_web_identity_token": "caller-oidc"}), None, Err("eu-central-1".to_string()))]
+    #[case::api_key_over_keys(json!({"aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"}), Some("caller-token"), Ok("caller-token".to_string()))]
+    #[case::blank_keys(json!({"aws_access_key_id": "", "aws_secret_access_key": ""}), None, Ok("env-token".to_string()))]
+    #[case::role_alone(json!({"aws_role_name": "arn:aws:iam::123456789012:role/r"}), None, Ok("env-token".to_string()))]
+    #[case::no_credential(json!({}), None, Ok("env-token".to_string()))]
+    fn the_env_bearer_token_applies_only_when_the_call_carries_no_aws_credential(
+        #[case] optional_params: Value,
+        #[case] api_key: Option<&str>,
+        #[case] expected: Result<String, String>,
+    ) {
+        let env = |key: &str| (key == "AWS_BEARER_TOKEN_BEDROCK").then(|| "env-token".to_string());
+        let validated = BEDROCK_CHAT_COMPLETIONS_CONFIG
+            .validate_environment(
+                Vec::new(),
+                api_key,
+                "eu-central-1/anthropic.claude-v2",
+                &params(optional_params),
+                &env,
+            )
+            .expect("auth resolves");
+        assert_eq!(bearer_or_region(validated.auth), expected);
     }
 
     #[test]

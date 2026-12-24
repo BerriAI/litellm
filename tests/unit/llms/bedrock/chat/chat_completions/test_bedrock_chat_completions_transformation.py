@@ -863,6 +863,42 @@ def test_blank_api_key_is_signed_with_sigv4_instead_of_an_empty_bearer(monkeypat
     assert signed["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/"), signed
 
 
+@pytest.mark.parametrize(
+    ("optional_params", "expected_authorization"),
+    [
+        (
+            {
+                "aws_access_key_id": "caller-key-id",
+                "aws_secret_access_key": "caller-secret",
+                "aws_region_name": "us-east-1",
+            },
+            "AWS4-HMAC-SHA256 Credential=caller-key-id/",
+        ),
+        ({"aws_region_name": "us-east-1"}, "Bearer env-token"),
+    ],
+    ids=["call_carries_keys", "call_carries_none"],
+)
+def test_the_call_s_own_aws_keys_sign_before_the_env_bearer_token(monkeypatch, optional_params, expected_authorization):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+    cfg = AmazonBedrockRuntimeChatCompletionsConfig()
+    headers = cfg.validate_environment(
+        headers={},
+        model="bedrock/us.openai.gpt-5.6-sol",
+        messages=[{"role": "user", "content": "hello"}],
+        optional_params=dict(optional_params),
+        litellm_params={},
+        api_key=None,
+    )
+    signed, _ = cfg.sign_request(
+        headers=headers,
+        optional_params=dict(optional_params),
+        request_data={"model": "us.openai.gpt-5.6-sol", "messages": []},
+        api_base="https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/chat/completions",
+        api_key=None,
+    )
+    assert signed["Authorization"].startswith(expected_authorization), signed
+
+
 def test_bearer_api_key_is_sent_as_the_authorization_header(monkeypatch):
     monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
     cfg = AmazonBedrockRuntimeChatCompletionsConfig()

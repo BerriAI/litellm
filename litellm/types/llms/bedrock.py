@@ -1088,6 +1088,14 @@ class AwsAuthParams(LiteLLMBaseModel):
     aws_external_id: str | None = None
     aws_session_tags: object = None
 
+    def carries_credential(self) -> bool:
+        return any(
+            (self.aws_access_key_id, self.aws_secret_access_key, self.aws_session_token, self.aws_web_identity_token)
+        )
+
+    def names_sigv4_identity(self) -> bool:
+        return self.carries_credential() or any((self.aws_role_name, self.aws_profile_name))
+
 
 AWS_AUTH_PARAM_KEYS: Final[tuple[str, ...]] = tuple(AwsAuthParams.model_fields)
 

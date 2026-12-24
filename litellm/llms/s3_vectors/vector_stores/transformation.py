@@ -8,7 +8,7 @@ from litellm.llms.base_llm.vector_store.transformation import (
     BaseQueryEmbeddingVectorStoreConfig,
     VectorStoreEmbeddingExecutor,
 )
-from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bearer_only_rejection
 from litellm.llms.bedrock.web_identity_session_policy import S3_VECTORS_QUERY_SESSION_POLICY, WebIdentitySessionPolicy
 from litellm.types.rag import RAGIngestEmbeddingOptions
 from litellm.types.router import GenericLiteLLMParams
@@ -203,13 +203,15 @@ class S3VectorsVectorStoreConfig(BaseQueryEmbeddingVectorStoreConfig, BaseAWSLLM
         api_base: str,
         api_key: str | None = None,
     ) -> tuple[dict, bytes | None]:
+        rejection: Final = bearer_only_rejection("S3 Vectors", "s3_vectors", api_key, optional_params)
+        if rejection is not None:
+            raise rejection
         return self._sign_request(
             service_name="s3vectors",
             headers=headers,
             optional_params=optional_params,
             request_data=request_data,
             api_base=api_base,
-            api_key=api_key,
         )
 
     def transform_search_vector_store_response(

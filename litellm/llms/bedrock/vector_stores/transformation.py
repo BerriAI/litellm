@@ -15,7 +15,7 @@ from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, drops_unsupported_params, keyword_arguments
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
-from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bearer_only_rejection
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.types.integrations.rag.bedrock_knowledgebase import (
     BedrockKBContent,
@@ -506,13 +506,15 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
         api_base: str,
         api_key: str | None = None,
     ) -> tuple[dict[str, object], bytes | None]:
+        rejection: Final = bearer_only_rejection("Bedrock Knowledge Bases", "bedrock", api_key, optional_params)
+        if rejection is not None:
+            raise rejection
         return self._sign_request(
             service_name="bedrock",
             headers=headers,
             optional_params=optional_params,
             request_data=request_data,
             api_base=api_base,
-            api_key=api_key,
         )
 
     def _get_source_document(

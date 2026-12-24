@@ -252,12 +252,25 @@ def test_bedrock_api_key_never_goes_to_the_configured_endpoint() -> None:
 def test_ambient_bedrock_api_key_never_goes_to_the_configured_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", BEARER_TOKEN)
     regional: Final = Mock(wraps=_control_plane(bearer_token=BEARER_TOKEN))
+    keyless_deployment: Final = {
+        key: value
+        for key, value in _deployment(control_plane_endpoint=f"http://{VPC_ENDPOINT_HOST}").items()
+        if key not in ("aws_access_key_id", "aws_secret_access_key")
+    }
+
+    assert _bedrock(regional).discover_models(keyless_deployment) == EXPECTED_MODELS
+    assert set(_hosts(regional)) == {REGIONAL_HOST}
+
+
+def test_deployment_keys_sign_the_listing_over_an_ambient_bedrock_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", BEARER_TOKEN)
+    endpoint_only: Final = Mock(wraps=_control_plane(host=VPC_ENDPOINT_HOST))
 
     assert (
-        _bedrock(regional).discover_models(_deployment(control_plane_endpoint=f"http://{VPC_ENDPOINT_HOST}"))
+        _bedrock(endpoint_only).discover_models(_deployment(control_plane_endpoint=f"https://{VPC_ENDPOINT_HOST}"))
         == EXPECTED_MODELS
     )
-    assert set(_hosts(regional)) == {REGIONAL_HOST}
+    assert set(_hosts(endpoint_only)) == {VPC_ENDPOINT_HOST}
 
 
 def test_configured_endpoint_without_the_list_routes_falls_back_to_the_regional_host() -> None:

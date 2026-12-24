@@ -180,6 +180,17 @@ impl AwsParams {
         &NAMES
     }
 
+    pub fn carries_credential(&self) -> bool {
+        [
+            &self.aws_access_key_id,
+            &self.aws_secret_access_key,
+            &self.aws_session_token,
+            &self.aws_web_identity_token,
+        ]
+        .iter()
+        .any(|value| value.as_deref().is_some_and(|value| !value.is_empty()))
+    }
+
     /// The value under a wire name, read through serde so the names can never drift from
     /// the struct.
     pub fn get(&self, wire: &str) -> Option<String> {

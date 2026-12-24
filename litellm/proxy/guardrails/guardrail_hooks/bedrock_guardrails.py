@@ -92,6 +92,7 @@ from litellm.types.guardrails import (
     GuardrailEventHooks,
     LitellmParams,
 )
+from litellm.types.llms.bedrock import AwsAuthParams
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallChunk, ChatCompletionUserMessage
 from litellm.types.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
     BedrockChecksMessage,
@@ -1016,7 +1017,18 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
 
         credentials: Final[Credentials | None] = (
             None
-            if bedrock_bearer_token(api_key) is not None
+            if bedrock_bearer_token(
+                api_key,
+                AwsAuthParams.model_validate(
+                    {
+                        "aws_access_key_id": aws_access_key_id,
+                        "aws_secret_access_key": aws_secret_access_key,
+                        "aws_session_token": aws_session_token,
+                        "aws_web_identity_token": aws_web_identity_token,
+                    }
+                ),
+            )
+            is not None
             else self.get_credentials(
                 aws_access_key_id=aws_access_key_id,
                 aws_secret_access_key=aws_secret_access_key,
@@ -1060,7 +1072,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         proxy_endpoint_url = f"{proxy_endpoint_url}{request_path}"
         encoded_data: Final = json.dumps(data).encode("utf-8")
 
-        aws_bearer_token: Final = bedrock_bearer_token(api_key)
+        aws_bearer_token: Final = bedrock_bearer_token(api_key, AwsAuthParams.model_validate(optional_params))
 
         if aws_bearer_token is not None:
             try:

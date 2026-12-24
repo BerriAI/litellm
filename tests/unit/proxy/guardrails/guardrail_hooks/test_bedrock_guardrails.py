@@ -6211,6 +6211,41 @@ async def test_bearer_token_never_runs_the_sigv4_credential_chain(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail_credentials", "expected_authorization"),
+    [
+        (
+            {"aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"},
+            "AWS4-HMAC-SHA256 Credential=caller-key-id/",
+        ),
+        ({}, "Bearer env-token"),
+    ],
+    ids=["guardrail_carries_keys", "guardrail_carries_none"],
+)
+async def test_guardrail_aws_keys_sign_before_the_env_bearer_token(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    guardrail_credentials: dict[str, str],
+    expected_authorization: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+    guardrail: Final = BedrockGuardrail(
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_region_name="us-east-1",
+        **guardrail_credentials,
+    )
+    upstream: Final = respx_mock.route().mock(
+        return_value=httpx.Response(200, json={"action": "NONE", "outputs": [], "assessments": []})
+    )
+
+    await guardrail.make_bedrock_api_request(source="INPUT", messages=[{"role": "user", "content": "hello"}])
+
+    assert upstream.calls.last.request.headers["authorization"].startswith(expected_authorization)
+
+
+@pytest.mark.asyncio
 async def test_apply_guardrail_signs_off_the_event_loop(monkeypatch):
     """Regression for issue #40165: the ApplyGuardrail request is signed with SigV4, and botocore
     refreshes expiring credentials inside that signing with a blocking HTTP call, so it must run

@@ -90,7 +90,9 @@ class BedrockModelLister(BaseAWSLLM):
         self._aws_params: Final = dict(deployment)
         self._aws_region_name: Final = self._get_aws_region_name(optional_params=self._aws_params)
         api_key: Final = deployment.get("api_key")
-        self._bearer_token: Final = bedrock_bearer_token(api_key if isinstance(api_key, str) else None)
+        self._bearer_token: Final = bedrock_bearer_token(
+            api_key if isinstance(api_key, str) else None, AwsAuthParams.model_validate(deployment)
+        )
         self._regional_base_url: Final = bedrock_control_plane_base_url(None, self._aws_region_name)
         configured_base_url: Final = bedrock_control_plane_base_url(
             deployment.get("aws_bedrock_control_plane_endpoint"), self._aws_region_name
