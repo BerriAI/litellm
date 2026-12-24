@@ -6234,22 +6234,15 @@ def _with_config_file_pass_through_endpoints(
     )
 
 
-_PASS_THROUGH_DEFAULT_METHODS: Final = ("GET", "POST", "PUT", "DELETE", "PATCH")
-
-
 def _methods_served_with_auth(endpoint: Mapping[str, SettingsJsonValue]) -> tuple[str, ...]:
     path: Final = endpoint.get("path")
-    methods: Final = endpoint.get("methods")
-    listed: Final = (
-        tuple(str(method).upper() for method in methods)
-        if isinstance(methods, (list, tuple)) and methods
-        else _PASS_THROUGH_DEFAULT_METHODS
-    )
     if not isinstance(path, str):
         return ()
+    # an entry can answer methods it does not list, so check every method a route answers on its path
+    answered: Final = InitPassThroughEndpointHelpers.registered_methods(path)
     return tuple(
         method
-        for method in ((*listed, "HEAD") if "GET" in listed and "HEAD" not in listed else listed)
+        for method in sorted(answered | {"HEAD"} if "GET" in answered else answered)
         if InitPassThroughEndpointHelpers.serves_with_auth(path, method)
     )
 

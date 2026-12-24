@@ -7617,6 +7617,52 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_a_public_method_op
     assert is_open == [False, True, True]
 
 
+@pytest.mark.asyncio
+async def test_ProxyConfig_serve_pass_through_endpoints_keeps_auth_on_a_method_the_failed_entry_does_not_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from starlette.requests import Request
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.auth_utils import pass_through_request_is_open
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints
+
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    monkeypatch.setattr(proxy_server, "app", FastAPI())
+    monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+    monkeypatch.setattr(pass_through_endpoints, "_registered_pass_through_routes", dict())
+    pc: Final = ProxyConfig()
+    monkeypatch.setattr(proxy_server, "general_settings", pc.settings)
+    private: Final[dict[str, JsonValue]] = {
+        "id": "route-a",
+        "path": "/unlisted",
+        "target": "http://upstream.test",
+        "methods": ["OPTIONS"],
+        "auth": True,
+    }
+
+    await pc.serve_pass_through_endpoints([private])
+    await pc.serve_pass_through_endpoints(
+        [
+            {
+                "id": "route-a",
+                "path": "/unlisted",
+                "target": "http://public.test",
+                "auth": False,
+                "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"},
+            }
+        ]
+    )
+
+    assert not pass_through_request_is_open(
+        pc.settings["pass_through_endpoints"],
+        "/unlisted",
+        Request(scope={"type": "http", "method": "OPTIONS", "path": "/unlisted", "headers": []}),
+        default_auth=False,
+    )
+
+
 # ---------------------------------------------------------------------------
 # ProxyConfig._update_general_settings
 # ---------------------------------------------------------------------------

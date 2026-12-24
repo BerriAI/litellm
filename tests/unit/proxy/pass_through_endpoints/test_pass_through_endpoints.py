@@ -1422,6 +1422,49 @@ async def test_sync_answers_every_method_of_a_kept_route_again_once_its_working_
 
 
 @pytest.mark.asyncio
+async def test_sync_serves_a_working_exact_route_ahead_of_a_kept_subpath_route_on_the_path_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy import proxy_server
+
+    old: Final[dict[str, object]] = {
+        "id": "route-a",
+        "path": "/sync-bare",
+        "target": "http://old.test",
+        "include_subpath": True,
+        "methods": ["GET"],
+    }
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    try:
+        _registered_pass_through_routes.clear()
+        monkeypatch.setattr(proxy_server, "app", FastAPI())
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+        monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+        await initialize_pass_through_endpoints([dict(old)])
+
+        await initialize_pass_through_endpoints(
+            [
+                {**old, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}},
+                {"id": "route-b", "path": "/sync-bare", "target": "http://new.test", "methods": ["GET"]},
+            ]
+        )
+
+        targets: Final = [
+            (InitPassThroughEndpointHelpers.get_registered_pass_through_route(path, "GET") or {})
+            .get("passthrough_params", {})
+            .get("target")
+            for path in ("/sync-bare", "/sync-bare/below")
+        ]
+        assert targets == ["http://new.test", "http://old.test"]
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
+@pytest.mark.asyncio
 async def test_sync_keeps_a_child_route_ahead_of_a_working_parent_route_added_beside_a_broken_parent_route(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

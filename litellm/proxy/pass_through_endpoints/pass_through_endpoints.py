@@ -320,6 +320,8 @@ class _RegisteredPassThroughRoute(TypedDict):
     passthrough_params: ReadOnly[Mapping[str, object]]
     # methods a kept last working version leaves to the routes registered by the latest sync
     replaced_methods: NotRequired[ReadOnly[tuple[str, ...]]]
+    # the same for requests below the path, which only another subpath route can answer
+    replaced_subpath_methods: NotRequired[ReadOnly[tuple[str, ...]]]
 
 
 # Global registry to track registered pass-through routes and prevent memory leaks
@@ -4955,6 +4957,16 @@ class InitPassThroughEndpointHelpers:
         return frozenset(chain.from_iterable(map(InitPassThroughEndpointHelpers._llm_api_routes_of_route, route_infos)))
 
     @staticmethod
+    def registered_methods(path: str) -> frozenset[str]:
+        """Every method a registered route answers on ``path``."""
+        return frozenset[str]().union(
+            *(
+                _route_methods(route)
+                for route in InitPassThroughEndpointHelpers.registered_pass_through_routes(route=path)
+            )
+        )
+
+    @staticmethod
     def serves_with_auth(path: str, method: str) -> bool:
         """Whether the route now serving ``method`` on ``path`` was registered requiring auth."""
         direct: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=path, method=method)
@@ -5093,8 +5105,11 @@ class InitPassThroughEndpointHelpers:
                         path_matches = True
 
                 # If path matches and method filter is provided, check if method is allowed
-                replaced = method is not None and method.upper() in _registered_pass_through_routes[key].get(
-                    "replaced_methods", ()
+                entry = _registered_pass_through_routes[key]
+                replaced = method is not None and method.upper() in (
+                    entry.get("replaced_methods", ())
+                    if comparison_route == registered_path
+                    else entry.get("replaced_subpath_methods", ())
                 )
                 if path_matches and not replaced:
                     if method is None or not route_methods or method.upper() in (str(m).upper() for m in route_methods):
@@ -5277,8 +5292,15 @@ def _leaving_served_methods(
     that route. Lookups take the first match, so without this it would answer ahead of a working
     replacement. Its own methods stay as registered, so it answers them again once nothing else does.
     """
-    served: Final = served_methods.get((route["path"], route["type"]), frozenset[str]())
-    return {**route, "replaced_methods": tuple(sorted(_route_methods(route) & served))}
+    methods: Final = _route_methods(route)
+    below_path: Final = served_methods.get((route["path"], "subpath"), frozenset[str]())
+    # an exact route and a subpath route both answer the path itself
+    on_path: Final = below_path | served_methods.get((route["path"], "exact"), frozenset[str]())
+    return {
+        **route,
+        "replaced_methods": tuple(sorted(methods & on_path)),
+        "replaced_subpath_methods": tuple(sorted(methods & below_path)),
+    }
 
 
 def _owned_route_keys(
