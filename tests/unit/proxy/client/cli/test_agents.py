@@ -1527,6 +1527,22 @@ class TestCodexModelSync:
 
         assert self._written_order(tmp_path) == (("team-fast", 0), ("plain", 1))
 
+    def test_a_priority_only_a_paused_deployment_sets_keeps_listing_order_for_models_the_proxy_left_out(
+        self, tmp_path: Path
+    ) -> None:
+        self._sync(
+            self._listing(self._row("plain"), self._row("cut"), self._row("paused-pri")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("plain"),
+                self._deployment("cut"),
+                self._deployment("paused-pri", codex_priority=0, blocked=True),
+            ),
+            served=self._served_in_order("plain", "paused-pri"),
+        )
+
+        assert self._written_order(tmp_path) == (("plain", 0), ("cut", 1), ("paused-pri", 2))
+
     def test_a_teams_copy_with_a_priority_orders_the_catalog_the_proxy_serves_that_team(self, tmp_path: Path) -> None:
         self._sync(
             self._listing(self._row("plain"), self._row("coder")),

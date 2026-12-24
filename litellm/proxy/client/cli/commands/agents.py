@@ -794,7 +794,9 @@ def _fetch_configured(
     named: Final = _configured_names(deployments, lambda info: info.display_name)
     tiered: Final = _configured_names(deployments, lambda info: info.service_tiers)
     prioritized: Final = frozenset(
-        _public_name(d) for d in deployments if d.model_info is not None and d.model_info.codex_priority is not None
+        _public_name(d)
+        for d in deployments
+        if not _is_paused(d) and d.model_info is not None and d.model_info.codex_priority is not None
     )
     undeployed: Final = frozenset(m.id for m in models) - frozenset(_public_name(d) for d in deployments)
     if not named | tiered | prioritized | undeployed:
