@@ -297,9 +297,9 @@ def _credentials_to_revoke(vault: SecretVault) -> tuple[Mapping[str, object], ..
     return (current,) if left is None else (left, current)
 
 
-def save_token(record: CliTokenData, *, vault: SecretVault = SYSTEM_KEYRING) -> SecretSave:
+def save_token(record: CliTokenData, *, vault: SecretVault = SYSTEM_KEYRING, renewal: bool = False) -> SecretSave:
     """Store a credential the PKCE layer produced, secret in the vault and the rest on disk"""
-    return save_cli_token(CliTokenRecord(**record), vault=vault)
+    return save_cli_token(CliTokenRecord(**record), vault=vault, renewal=renewal)
 
 
 def _renewal_saver(vault: SecretVault, http: Http) -> Callable[[CliTokenData], None]:
@@ -313,7 +313,7 @@ def _renewal_saver(vault: SecretVault, http: Http) -> Callable[[CliTokenData], N
 
     def save(record: CliTokenData) -> None:
         left: Final = _login_left_in_keychain(vault)
-        outcome: Final = save_token(record, vault=vault)
+        outcome: Final = save_token(record, vault=vault, renewal=True)
         if isinstance(outcome, (CredentialNotSaved, CredentialNotRecorded)):
             _warn(storage_notice(outcome))
         if left is not None:
@@ -374,6 +374,7 @@ def _fresh_stored_key(token_data: Mapping[str, object], vault: SecretVault) -> s
         _renewal_saver(vault, http),
         http,
         reload=_renewal_reader(vault),
+        before_refresh=vault.prepare_write,
         warn=_warn,
         lock_failure=_raise_credential_error,
     )
@@ -1320,6 +1321,7 @@ def print_token(ctx: click.Context, otel_headers: bool = False):
             _renewal_saver(vault, http),
             http,
             reload=_renewal_reader(vault),
+            before_refresh=vault.prepare_write,
             warn=_warn,
             lock_failure=_raise_credential_error,
         )

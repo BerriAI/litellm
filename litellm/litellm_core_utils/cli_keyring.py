@@ -14,17 +14,24 @@ null backend, which `keyring --disable` and headless CI images both select,
 accepts every write and keeps nothing. Writes are also pre-flighted with a
 throwaway value, because a keychain can answer neither way and block forever.
 
-A write parks the new secret in a staging entry before it replaces the live one,
+A renewal parks the new secret in a staging entry before it replaces the live one,
 because keyring replaces an entry on macOS by deleting it and then adding the new
-one. A process stopped between the two would otherwise leave no credential at all,
-after a renewal already spent the refresh token that could have minted another.
+one, and the proxy has already spent the refresh token that could mint another. A
+renewal also pre-flights the keychain before it spends that token, so its first
+keychain write after the proxy answers is the one that keeps the new secret.
 """
 
+import hashlib
 import os
 import threading
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Final, Protocol, TypeAlias
+
+from pydantic import ConfigDict, ValidationError
+
+from litellm._logging import verbose_logger
+from litellm.types.llms.base_model import LiteLLMBaseModel
 
 KEYRING_SERVICE: Final = "litellm-cli"
 KEYRING_ACCOUNT: Final = "credential"
@@ -93,7 +100,9 @@ class SecretVault(Protocol):
 
     def read(self) -> SecretRead: ...
 
-    def write(self, blob: str) -> SecretWrite: ...
+    def prepare_write(self) -> None: ...
+
+    def write(self, blob: str, *, renewal: bool = False) -> SecretWrite: ...
 
     def erase(self) -> SecretErase: ...
 
@@ -146,24 +155,70 @@ def _answers_a_write(api: KeyringApi, timeout_seconds: float) -> bool:
     return answered.wait(timeout_seconds)
 
 
-def _forget(api: KeyringApi, account: str) -> None:
-    """Take an entry that is worth nothing any more back out: the pre-flight probe, or a staged
-    write whose live write has settled. One that is already gone or that the keychain refuses to
-    give up costs the caller nothing."""
+def _forget_the_preflight(api: KeyringApi) -> None:
+    """Take the throwaway probe back out. One the keychain refuses to give up costs the caller nothing."""
     with suppress(Exception):
-        api.delete_password(KEYRING_SERVICE, account)
+        api.delete_password(KEYRING_SERVICE, KEYRING_PREFLIGHT_ACCOUNT)
 
 
-def _newest(live: str | None, staged: str | None) -> SecretFound | SecretMissing:
-    """The live entry, or the staged one when a write was stopped between the live entry's delete and its add.
+def _retire_the_staged_copy(api: KeyringApi) -> None:
+    """Take the staged copy back out once the live write has settled, and say so when the keychain keeps it.
 
-    While the live entry is still there it wins, even over a staged secret, because the token file only
-    describes the login that reached the live entry, and a staged one from a stopped `lite login` to
-    another proxy would hide that login behind metadata it does not match.
+    The next save replaces it, but a `lite logout` from a version before staging deletes only the live
+    entry and would leave it behind.
     """
-    if live is not None:
-        return SecretFound(live)
-    return SecretMissing() if staged is None else SecretFound(staged)
+    try:
+        api.delete_password(KEYRING_SERVICE, KEYRING_STAGING_ACCOUNT)
+    except Exception:  # noqa: BLE001  # the live write already settled, so a copy left behind is reported, never raised
+        verbose_logger.warning(
+            "Could not remove the keychain entry %s/%s. The next save replaces it, and `lite logout` removes it",
+            KEYRING_SERVICE,
+            KEYRING_STAGING_ACCOUNT,
+        )
+
+
+class _StagedWrite(LiteLLMBaseModel):
+    """A renewed secret parked before the live entry is replaced, with a fingerprint of the entry it replaces.
+
+    The fingerprint tells a renewal that never finished apart from a later write that went to the live
+    entry alone, such as a fresh login or one by a litellm version that predates staging.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    replaces: str | None
+    secret: str
+
+
+def _fingerprint(blob: str | None) -> str | None:
+    return None if blob is None else hashlib.sha256(blob.encode()).hexdigest()
+
+
+def _parse_staged_write(raw: str | None) -> _StagedWrite | None:
+    if raw is None:
+        return None
+    try:
+        return _StagedWrite.model_validate_json(raw)
+    except ValidationError:
+        return None
+
+
+def _newest(live: str | None, staged: _StagedWrite | None) -> SecretFound | SecretMissing:
+    """The live entry, unless a renewal staged a newer secret and never got to replace it.
+
+    Only a renewal stages, so a staged secret continues the login the token file describes, and once
+    the proxy has rotated the refresh token it is the only one left that the proxy still accepts.
+    """
+    if staged is not None and (live is None or _fingerprint(live) == staged.replaces):
+        return SecretFound(staged.secret)
+    return SecretMissing() if live is None else SecretFound(live)
+
+
+def _holds_a_staged_copy(api: KeyringApi) -> bool:
+    try:
+        return api.get_password(KEYRING_SERVICE, KEYRING_STAGING_ACCOUNT) is not None
+    except Exception:  # noqa: BLE001  # backends raise outside keyring.errors; a copy we cannot see is left alone
+        return False
 
 
 def _store(api: KeyringApi, account: str, value: str) -> SecretWrite:
@@ -180,6 +235,34 @@ def _delete_if_present(api: KeyringApi, account: str) -> None:
         api.delete_password(KEYRING_SERVICE, account)
 
 
+def _replace(api: KeyringApi, blob: str) -> SecretWrite:
+    stored: Final = _store(api, KEYRING_ACCOUNT, blob)
+    if isinstance(stored, SecretStored) and _holds_a_staged_copy(api):
+        _retire_the_staged_copy(api)
+    return stored
+
+
+def _renew(api: KeyringApi, blob: str) -> SecretWrite:
+    try:
+        live: Final = api.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
+        unfinished: Final = _parse_staged_write(api.get_password(KEYRING_SERVICE, KEYRING_STAGING_ACCOUNT))
+    except Exception:  # noqa: BLE001  # backends raise outside keyring.errors; never break the SDK
+        return KeyringUnreachable()
+    newest: Final = _newest(live, unfinished)
+    replaced: Final = newest.blob if isinstance(newest, SecretFound) else None
+    if replaced is not None and replaced != live:
+        promoted: Final = _store(api, KEYRING_ACCOUNT, replaced)
+        if not isinstance(promoted, SecretStored):
+            return promoted
+    staging: Final = _StagedWrite(replaces=_fingerprint(replaced), secret=blob).model_dump_json()
+    staged: Final = _store(api, KEYRING_STAGING_ACCOUNT, staging)
+    if not isinstance(staged, SecretStored):
+        return staged
+    stored: Final = _store(api, KEYRING_ACCOUNT, blob)
+    _retire_the_staged_copy(api)
+    return stored
+
+
 @dataclass(frozen=True, slots=True)
 class KeyringVault:
     """The OS keychain, reached through the optional `keyring` package.
@@ -192,6 +275,7 @@ class KeyringVault:
 
     preflight_timeout_seconds: float = _PREFLIGHT_TIMEOUT_SECONDS
     stopped_answering: threading.Event = field(default_factory=threading.Event, compare=False, repr=False)
+    prepared: threading.Event = field(default_factory=threading.Event, compare=False, repr=False)
 
     def read(self) -> SecretRead:
         if self.stopped_answering.is_set():
@@ -204,9 +288,31 @@ class KeyringVault:
             staged: Final = api.get_password(KEYRING_SERVICE, KEYRING_STAGING_ACCOUNT)
         except Exception:  # noqa: BLE001  # backends raise outside keyring.errors; never break the SDK
             return KeyringUnreachable()
-        return _newest(live, staged)
+        return _newest(live, _parse_staged_write(staged))
 
-    def write(self, blob: str) -> SecretWrite:
+    def prepare_write(self) -> None:
+        """Pre-flight the keychain for the next write now, before a renewal spends its refresh token.
+
+        The probe and its cleanup are two keychain commits, and a process stopped after the proxy rotated
+        the refresh token but before the new secret lands in the keychain is signed out once the old key
+        expires. Running them first leaves the staged write as the first commit after the proxy answers.
+        """
+        if self.stopped_answering.is_set() or self.prepared.is_set():
+            return
+        api: Final = _keyring_api()
+        if isinstance(api, (KeyringNotInstalled, KeyringDisabled)):
+            return
+        if self._answers_the_preflight(api):
+            self.prepared.set()
+
+    def _answers_the_preflight(self, api: KeyringApi) -> bool:
+        if not _answers_a_write(api, self.preflight_timeout_seconds):
+            self.stopped_answering.set()
+            return False
+        _forget_the_preflight(api)
+        return True
+
+    def write(self, blob: str, *, renewal: bool = False) -> SecretWrite:
         """Store the secret, reporting stored only once the keychain hands the same bytes back.
 
         A backend that accepts writes and keeps nothing, which is exactly what `keyring --disable`
@@ -214,40 +320,27 @@ class KeyringVault:
         distinguish itself. Reading the value back is the only way to tell it apart from a keychain
         that really stored the credential, and the caller is about to drop its own copy on our word.
 
-        The secret is staged and read back before the live entry is touched, so a process stopped
-        between the live entry's delete and its add leaves it for the next read. A live write that
-        fails while the process is still running takes the staged copy back out, because the caller
-        then keeps the secret in the token file instead. A secret an earlier stopped write left only
-        in staging goes back into the live entry first, so replacing the staged copy never leaves it
-        in neither.
+        A renewal's secret is staged and read back before the live entry is touched, so a process
+        stopped anywhere after that leaves it for the next read. A live write that fails while the
+        process is still running takes the staged copy back out, because the caller then keeps the
+        secret in the token file instead. A secret an earlier stopped renewal left only in staging
+        goes back into the live entry first, so replacing the staged copy never leaves it in neither.
+        Any other write, a fresh login among them, goes to the live entry alone, since its staged copy
+        would pair with a token file that still describes the login it replaces.
 
-        The keychain is pre-flighted first, because one that blocks rather than answering would
-        otherwise hang `lite login` outright.
+        The keychain is pre-flighted first, unless `prepare_write` just did it, because one that blocks
+        rather than answering would otherwise hang `lite login` outright.
         """
         if self.stopped_answering.is_set():
             return KeyringUnreachable()
         api: Final = _keyring_api()
         if isinstance(api, (KeyringNotInstalled, KeyringDisabled)):
             return api
-        if not _answers_a_write(api, self.preflight_timeout_seconds):
-            self.stopped_answering.set()
+        preflighted: Final = self.prepared.is_set()
+        self.prepared.clear()
+        if not preflighted and not self._answers_the_preflight(api):
             return KeyringUnreachable()
-        _forget(api, KEYRING_PREFLIGHT_ACCOUNT)
-        try:
-            live: Final = api.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
-            unfinished: Final = api.get_password(KEYRING_SERVICE, KEYRING_STAGING_ACCOUNT)
-        except Exception:  # noqa: BLE001  # backends raise outside keyring.errors; never break the SDK
-            return KeyringUnreachable()
-        if live is None and unfinished is not None:
-            promoted: Final = _store(api, KEYRING_ACCOUNT, unfinished)
-            if not isinstance(promoted, SecretStored):
-                return promoted
-        staged: Final = _store(api, KEYRING_STAGING_ACCOUNT, blob)
-        if not isinstance(staged, SecretStored):
-            return staged
-        stored: Final = _store(api, KEYRING_ACCOUNT, blob)
-        _forget(api, KEYRING_STAGING_ACCOUNT)
-        return stored
+        return _renew(api, blob) if renewal else _replace(api, blob)
 
     def erase(self) -> SecretErase:
         """Remove our entries, reporting whether the keychain is guaranteed to be free of them.

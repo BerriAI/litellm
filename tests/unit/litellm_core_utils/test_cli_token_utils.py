@@ -1,5 +1,6 @@
 import errno
 import json
+import logging
 import os
 import stat
 import sys
@@ -1238,15 +1239,18 @@ class _ProcessKilled(BaseException):
 
 class _DeleteThenAddKeyringModule(_FakeKeyringModule):
     """How keyring replaces an entry on macOS: SecItemDelete, then SecItemAdd. `kill_at` names the one
-    step the process dies at, either just before an entry is replaced or between its delete and its add."""
+    step the process dies at, either just before an entry is replaced or between its delete and its add,
+    and `writes_left` dies just before the keychain write that brings it to zero."""
 
     def __init__(self, kill_at=None):
         super().__init__()
         self.kill_at = kill_at
+        self.writes_left = None
         self.refused = frozenset()
 
     def set_password(self, service_name, username, password):
         self.calls.append(("set", service_name, username))
+        self._count_a_write()
         if username in self.refused:
             raise RuntimeError(f"{username} refused")
         self._die_at(("replace", username))
@@ -1254,6 +1258,18 @@ class _DeleteThenAddKeyringModule(_FakeKeyringModule):
             del self.entries[username]
             self._die_at(("deleted", username))
         self.entries[username] = password
+
+    def delete_password(self, service_name, username):
+        self._count_a_write()
+        super().delete_password(service_name, username)
+
+    def _count_a_write(self):
+        if self.writes_left is None:
+            return
+        self.writes_left -= 1
+        if self.writes_left == 0:
+            self.writes_left = None
+            raise _ProcessKilled("write")
 
     def _die_at(self, step):
         if step == self.kill_at:
@@ -1318,12 +1334,27 @@ class TestKeyringVault:
         assert {call[1] for call in fake.calls} == {KEYRING_SERVICE}
         assert {call[2] for call in fake.calls} == {KEYRING_ACCOUNT, KEYRING_STAGING_ACCOUNT, KEYRING_PREFLIGHT_ACCOUNT}
 
+    def test_a_staged_copy_the_keychain_keeps_is_reported_and_goes_on_the_next_save(self, install_fake_keyring, caplog):
+        """A litellm version that predates staging logs out by deleting the live entry alone, so a staged copy
+        the keychain refused to delete would outlive that logout unless someone hears about it and it is retried."""
+        fake = install_fake_keyring(_FakeKeyringModule())
+        fake.delete_error = RuntimeError("the keychain refused the delete")
+
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            assert KeyringVault().write("blob-1", renewal=True) == SecretStored()
+
+        assert KEYRING_STAGING_ACCOUNT in fake.entries
+        assert any(KEYRING_STAGING_ACCOUNT in record.getMessage() for record in caplog.records), caplog.text
+        fake.delete_error = None
+        assert KeyringVault().write("blob-2", renewal=True) == SecretStored()
+        assert fake.entries == {KEYRING_ACCOUNT: "blob-2"}
+
     def test_a_settled_write_leaves_nothing_an_older_logout_would_miss(self, install_fake_keyring):
         """A litellm version that predates staging logs out by deleting the live entry alone, so a staged
         copy kept past the write it guarded would hand that login back on the next read."""
         fake = install_fake_keyring(_FakeKeyringModule())
 
-        KeyringVault().write("blob-1")
+        KeyringVault().write("blob-1", renewal=True)
         fake.delete_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
 
         assert KeyringVault().read() == SecretMissing()
@@ -1496,17 +1527,63 @@ class TestARenewalStoppedMidSave:
             save_cli_token(_about_to_expire(), vault=KeyringVault())
             fake.kill_at = step
             with pytest.raises(_ProcessKilled):
-                save_cli_token(_renewed(), vault=KeyringVault())
+                save_cli_token(_renewed(), vault=KeyringVault(), renewal=True)
             return fake
 
         return _stop
 
-    def test_the_next_process_signs_in_with_the_renewed_credential(self, renewal_stopped_at):
-        renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
+    @pytest.mark.parametrize(
+        "step",
+        [("replace", KEYRING_ACCOUNT), ("deleted", KEYRING_ACCOUNT)],
+        ids=["before-the-old-entry-goes", "between-the-delete-and-the-add"],
+    )
+    def test_the_next_process_signs_in_with_the_renewed_credential(self, renewal_stopped_at, step):
+        renewal_stopped_at(step)
 
         record = load_cli_token(vault=KeyringVault())
 
         assert (record.key, record.refresh_token) == ("sk-renewed", "rt-renewed")
+
+    def test_a_renewal_prepared_before_the_refresh_keeps_the_renewed_login_from_its_second_keychain_write(
+        self, isolated_home, install_fake_keyring
+    ):
+        """The proxy has already spent the old refresh token when the renewed pair comes back, so a stop at any
+        keychain write before that pair lands signs the user out once the old key expires."""
+        fake = install_fake_keyring(_DeleteThenAddKeyringModule())
+        save_cli_token(_about_to_expire(), vault=KeyringVault())
+        vault = KeyringVault()
+        vault.prepare_write()
+        fake.writes_left = 2
+
+        with pytest.raises(_ProcessKilled):
+            save_cli_token(_renewed(), vault=vault, renewal=True)
+        record = load_cli_token(vault=KeyringVault())
+
+        assert (record.key, record.refresh_token) == ("sk-renewed", "rt-renewed")
+
+    def test_a_login_stopped_between_the_delete_and_the_add_is_never_paired_with_the_login_it_replaced(
+        self, isolated_home, install_fake_keyring
+    ):
+        """Each login registers its own client, and the token file still names the replaced one, so its key
+        would show the wrong user and never renew."""
+        fake = install_fake_keyring(_DeleteThenAddKeyringModule())
+        save_cli_token(
+            CliTokenRecord(
+                base_url=SERVER, key="sk-alice", refresh_token="rt-alice", timestamp=1000.0, client_id="client-alice"
+            ),
+            vault=KeyringVault(),
+        )
+        fake.kill_at = ("deleted", KEYRING_ACCOUNT)
+
+        with pytest.raises(_ProcessKilled):
+            save_cli_token(
+                CliTokenRecord(
+                    base_url=SERVER, key="sk-bob", refresh_token="rt-bob", timestamp=2000.0, client_id="client-bob"
+                ),
+                vault=KeyringVault(),
+            )
+
+        assert load_cli_token(vault=KeyringVault()) is None
 
     @pytest.mark.parametrize("base_url", [OTHER_SERVER, SERVER], ids=["another-proxy", "the-same-proxy"])
     def test_a_login_stopped_before_the_old_entry_goes_keeps_the_login_the_token_file_names(
@@ -1553,7 +1630,7 @@ class TestARenewalStoppedMidSave:
         )
 
         with pytest.raises(_ProcessKilled):
-            save_cli_token(next_renewal, vault=KeyringVault())
+            save_cli_token(next_renewal, vault=KeyringVault(), renewal=True)
         record = load_cli_token(vault=KeyringVault())
 
         assert (record.key, record.refresh_token) == ("sk-renewed", "rt-renewed")
@@ -1581,6 +1658,7 @@ class TestARenewalStoppedMidSave:
         outcome = save_cli_token(
             CliTokenRecord(base_url=SERVER, key="sk-renewed", refresh_token="rt-renewed", timestamp=2000.0),
             vault=KeyringVault(),
+            renewal=True,
         )
         record = load_cli_token(vault=KeyringVault())
 
@@ -1596,7 +1674,7 @@ class TestARenewalStoppedMidSave:
         save_cli_token(_about_to_expire(), vault=KeyringVault())
         fake.refused = frozenset((KEYRING_ACCOUNT,))
 
-        outcome = save_cli_token(_renewed(), vault=KeyringVault())
+        outcome = save_cli_token(_renewed(), vault=KeyringVault(), renewal=True)
 
         assert outcome == KeyringUnreachable()
         assert load_cli_token(vault=KeyringVault()).key == "sk-renewed"

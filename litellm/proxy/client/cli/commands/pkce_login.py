@@ -505,12 +505,17 @@ def _ignore_warning(_message: str) -> None:
     return None
 
 
+def _nothing_to_prepare() -> None:
+    return None
+
+
 def fresh_api_key(
     token_data: Mapping[str, object],
     save: Callable[[CliTokenData], None],
     http: Http,
     *,
     reload: Callable[[], Mapping[str, object] | None],
+    before_refresh: Callable[[], None] = _nothing_to_prepare,
     now: Callable[[], float] = time.time,
     warn: Callable[[str], None] = _ignore_warning,
     lock_failure: Callable[[str], None] = _ignore_warning,
@@ -518,9 +523,10 @@ def fresh_api_key(
     """Refresh under the shared credential lock, reloading before spending a single-use token.
 
     A replaced or cleared login must not be renewed from the caller's stale snapshot.
-    The lock covers persistence, and the keychain stages the rotated pair before it replaces the
-    old one, so a save stopped between the old entry's delete and the new one's add leaves the
-    rotated pair for the next read. Neither recovers a lost token response or a stop before that delete.
+    The lock covers persistence. `before_refresh` runs before the token is spent, so the keychain can be
+    pre-flighted first, and the keychain stages the rotated pair before it replaces the old one, so a save
+    stopped once that staged copy lands leaves the rotated pair for the next read. Neither recovers a lost
+    token response or a stop before the staged copy lands.
     """
     expires_at: Final = token_data.get("expires_at")
     checked_at: Final = now()
@@ -529,7 +535,9 @@ def fresh_api_key(
         or checked_at < expires_at - CLI_TOKEN_FRESHNESS_BUFFER_SECONDS
         or _refresh_inputs(token_data) is None
     ):
-        return _fresh_api_key(token_data, save, http, reload=reload, now=lambda: checked_at, warn=warn)
+        return _fresh_api_key(
+            token_data, save, http, reload=reload, before_refresh=before_refresh, now=lambda: checked_at, warn=warn
+        )
     key: Final = token_data.get("key")
     try:
         lock: Final = cli_token_lock()
@@ -549,7 +557,10 @@ def fresh_api_key(
             return still_valid
         if not isinstance(current.get("expires_at"), (int, float)):
             return still_valid
-        return _fresh_api_key(current, save, http, reload=reload, now=now, warn=warn) or still_valid
+        return (
+            _fresh_api_key(current, save, http, reload=reload, before_refresh=before_refresh, now=now, warn=warn)
+            or still_valid
+        )
     finally:
         lock.release()
 
@@ -560,6 +571,7 @@ def _fresh_api_key(
     http: Http,
     *,
     reload: Callable[[], Mapping[str, object] | None],
+    before_refresh: Callable[[], None],
     now: Callable[[], float],
     warn: Callable[[str], None],
 ) -> str | None:
@@ -575,6 +587,7 @@ def _fresh_api_key(
     refresh_inputs: Final = _refresh_inputs(token_data)
     if refresh_inputs is None:
         return still_valid
+    before_refresh()
     refreshed: Final = refresh_credential(*refresh_inputs, http=http, now=now)
     if isinstance(refreshed, PkceFailure):
         sibling_key: Final = _key_rotated_by_a_sibling(reload(), token_data, now())

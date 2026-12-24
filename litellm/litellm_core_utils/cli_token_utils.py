@@ -202,15 +202,16 @@ def _load_cli_token(vault: SecretVault) -> CliTokenRecord | None:
     return _resolve_secret(record, vault)
 
 
-def save_cli_token(record: CliTokenRecord, *, vault: SecretVault = SYSTEM_KEYRING) -> SecretSave:
+def save_cli_token(record: CliTokenRecord, *, vault: SecretVault = SYSTEM_KEYRING, renewal: bool = False) -> SecretSave:
+    """`renewal` marks a record that continues the stored login, which the keychain may stage."""
     try:
         with cli_token_lock():
-            return _save_cli_token(record, vault)
+            return _save_cli_token(record, vault, renewal)
     except (OSError, Timeout) as error:
         return CredentialNotSaved(str(error))
 
 
-def _save_cli_token(record: CliTokenRecord, vault: SecretVault) -> SecretSave:
+def _save_cli_token(record: CliTokenRecord, vault: SecretVault, renewal: bool) -> SecretSave:
     """Store a freshly minted credential. Reports where its secret material ended up, and why.
 
     The token file is what makes a keychain-backed credential findable again, and it is also the
@@ -227,7 +228,9 @@ def _save_cli_token(record: CliTokenRecord, vault: SecretVault) -> SecretSave:
     staged: Final = _stage_token_file(_without_secret(stamped))
     if isinstance(staged, CredentialNotSaved):
         return staged
-    outcome: Final = vault.write(_encode_secret(stamped)) if _holds_a_secret(stamped) else SecretStored()
+    outcome: Final = (
+        vault.write(_encode_secret(stamped), renewal=renewal) if _holds_a_secret(stamped) else SecretStored()
+    )
     if isinstance(outcome, SecretStored):
         return outcome if _commit_token_file(staged) else CredentialNotRecorded()
     discard_staged_json(staged)
