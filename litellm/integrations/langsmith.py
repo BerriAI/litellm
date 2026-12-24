@@ -219,7 +219,6 @@ class LangsmithLogger(CustomBatchLogger):
 
         # LangSmith rejects the whole ingest batch unless a root run's trace_id
         # equals the run id embedded in the first segment of dotted_order
-        # and unless a child run's dotted_order extends its parent's
         posts_as_root: Final = ("parent_run_id" not in data or data["parent_run_id"] is None) and (
             "dotted_order" not in data or data["dotted_order"] is None
         )
@@ -275,13 +274,20 @@ class LangsmithLogger(CustomBatchLogger):
             if payload["error_str"] is not None and payload["status"] == "failure":
                 data["error"] = payload["error_str"]
 
-            parent_key: Final = ("parent_run_id",) if fields["dotted_order"] else ()
+            run_id: Final = fields["run_id"] or str(uuid.uuid4())
+            lineage: Final = {
+                **fields,
+                "run_id": run_id,
+                "dotted_order": fields["dotted_order"]
+                or self._child_dotted_order(fields["trace_id"], fields["parent_run_id"], run_id),
+            }
+            parent_key: Final = ("parent_run_id",) if lineage["dotted_order"] else ()
             for key in ("id", *parent_key, "trace_id", "session_id", "dotted_order"):
                 field_key = "run_id" if key == "id" else key
-                if fields[field_key]:
-                    data[key] = fields[field_key]
+                if lineage[field_key]:
+                    data[key] = lineage[field_key]
 
-            self._ensure_required_ids(data, fields["run_id"])
+            self._ensure_required_ids(data, run_id)
             verbose_logger.debug("Langsmith Logging data on langsmith: %s", data)
             return data
         except Exception:
@@ -714,6 +720,14 @@ class LangsmithLogger(CustomBatchLogger):
         )
 
         return _RUN_RESPONSE.validate_python(response.json())
+
+    def _child_dotted_order(self, trace_id: object, parent_run_id: object, run_id: object) -> str | None:
+        """LangSmith rejects a child run whose dotted_order does not run from its trace through its parent,
+        and accepts one minted from the ids alone, so a caller that names only its parent and trace still nests."""
+        if not trace_id or not parent_run_id:
+            return None
+        ancestors: Final = (trace_id,) if str(parent_run_id) == str(trace_id) else (trace_id, parent_run_id)
+        return ".".join(self.make_dot_order(run_id=ancestor) for ancestor in (*ancestors, run_id))
 
     def make_dot_order(self, run_id: object):
         st: Final = datetime.now(timezone.utc)

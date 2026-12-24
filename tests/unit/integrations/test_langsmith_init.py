@@ -628,6 +628,34 @@ class TestLangsmithRootRunIdConsistency:
         assert data["trace_id"] == data["id"]
         assert data["dotted_order"].endswith(data["id"])
 
+    def test_child_run_keeps_caller_trace_id(self):
+        data = self._prepare(
+            {
+                "trace_id": "trace-1",
+                "parent_run_id": "parent-1",
+                "run_id": "child-1",
+            }
+        )
+
+        assert data["trace_id"] == "trace-1"
+        assert data["id"] == "child-1"
+        assert data["parent_run_id"] == "parent-1"
+
+    def test_child_run_without_dotted_order_gets_one_running_from_its_trace_through_its_parent(self):
+        """LangSmith answers 400 "dotted_order must contain at least two parts for child runs" to a child whose
+        dotted_order is only its own segment, drops every other run in that batch with it, and accepts a chain minted
+        from the trace, parent, and run ids (checked against api.smith.langchain.com on 2026-12-24)."""
+        nested = self._prepare({"trace_id": "trace-1", "parent_run_id": "parent-1", "run_id": "child-1"})
+        under_root = self._prepare({"trace_id": "trace-1", "parent_run_id": "trace-1", "run_id": "child-2"})
+
+        assert [segment.split("Z", 1)[1] for segment in nested["dotted_order"].split(".")] == [
+            "trace-1",
+            "parent-1",
+            "child-1",
+        ]
+        assert [segment.split("Z", 1)[1] for segment in under_root["dotted_order"].split(".")] == ["trace-1", "child-2"]
+        assert (under_root["trace_id"], under_root["parent_run_id"]) == ("trace-1", "trace-1")
+
     def test_child_run_with_caller_dotted_order_keeps_caller_parent_and_trace(self):
         dotted = "20260820T000000000000Ztrace-1.20260820T000001000000Zchild-1"
         data = self._prepare(
@@ -644,17 +672,8 @@ class TestLangsmithRootRunIdConsistency:
         assert data["parent_run_id"] == "trace-1"
         assert data["dotted_order"] == dotted
 
-    def test_run_with_a_parent_but_no_dotted_order_posts_as_a_self_consistent_root(self):
-        """LangSmith answers 400 "dotted_order must contain at least two parts for child runs" to a child
-        whose dotted_order is only its own segment, and drops every other run in that batch with it
-        (checked against api.smith.langchain.com on 2026-12-24)."""
-        data = self._prepare(
-            {
-                "trace_id": "trace-1",
-                "parent_run_id": "parent-1",
-                "run_id": "child-1",
-            }
-        )
+    def test_run_with_a_parent_but_no_trace_posts_as_a_self_consistent_root(self):
+        data = self._prepare({"parent_run_id": "parent-1", "run_id": "child-1"})
 
         assert "parent_run_id" not in data
         assert data["id"] == "child-1"
