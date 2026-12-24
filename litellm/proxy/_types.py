@@ -3227,7 +3227,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     strict_organization_membership: bool | None = Field(
         None,
-        description="If True, a user added to a team that belongs to an organization must also be a member of that organization. A proxy admin, or an org admin of that organization, has the missing membership created for them as internal_user; a team admin or a self-join is refused. An org admin may only pull in a user who already belongs to another organization when they share an organization with that user. Default is False, which keeps today's behavior where team membership and organization membership are independent.",
+        description="If True, a user added to a team that belongs to an organization must also be a member of that organization. A proxy admin, or an org admin of that organization, has the missing membership created for them as internal_user; a team admin or a self-join is refused. An org admin may only pull in a user who already belongs to another organization when they are also an org admin of one of that user's organizations. Default is False, which keeps today's behavior where team membership and organization membership are independent.",
     )
     enforce_fallback_model_access: bool | None = Field(
         None,

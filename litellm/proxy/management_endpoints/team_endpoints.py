@@ -202,6 +202,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
 )
 from litellm.proxy.management_endpoints.organization_endpoints import (
     add_member_to_organization,
+    cross_organization_add_refusal,
 )
 from litellm.proxy.management_endpoints.ptu_consumption import single_team_id, with_ptu_consumption
 from litellm.proxy.management_endpoints.router_weights import validate_router_settings_weights
@@ -2496,6 +2497,14 @@ async def _auto_add_team_members_to_organization(
             )
 
 
+async def _is_organization_member(prisma_client: PrismaClient, user_id: str, organization_id: str) -> bool:
+    """Whether the writer already holds this organization membership, so a lost insert race counts as done."""
+    membership: Final = await OrganizationMembershipRepository(prisma_client, use_writer=True).table.find_unique(
+        where={"user_id_organization_id": {"user_id": user_id, "organization_id": organization_id}}
+    )
+    return membership is not None
+
+
 async def _enforce_strict_org_membership_for_team_add(
     organization_id: str | None,
     members: Sequence[Member],
@@ -2524,19 +2533,17 @@ async def _enforce_strict_org_membership_for_team_add(
     may_create: Final = scope is None or organization_id in scope
 
     member_user_ids: Final = frozenset(member.user_id for member in addable if member.user_id is not None)
-    already_members: Final = member_user_ids & frozenset(
-        row.user_id
-        for row in await find_many_in(
-            OrganizationMembershipRepository(prisma_client, use_writer=True).table,
-            "user_id",
-            sorted(member_user_ids),
-            where={"organization_id": organization_id},
-        )
+    memberships: Final = await find_many_in(
+        OrganizationMembershipRepository(prisma_client, use_writer=True).table,
+        "user_id",
+        sorted(member_user_ids),
+    )
+    already_members: Final = frozenset(row.user_id for row in memberships if row.organization_id == organization_id)
+    missing: Final = tuple(
+        member for member in addable if member.user_id is None or member.user_id not in already_members
     )
 
-    for member in addable:
-        if member.user_id is not None and member.user_id in already_members:
-            continue
+    for member in missing:
         if not may_create:
             raise HTTPException(
                 status_code=403,
@@ -2547,17 +2554,30 @@ async def _enforce_strict_org_membership_for_team_add(
                     )
                 },
             )
-        await add_member_to_organization(
-            member=OrgMember(
-                user_id=member.user_id,
-                user_email=member.user_email,
-                role=LitellmUserRoles.INTERNAL_USER,
-            ),
-            organization_id=organization_id,
-            prisma_client=prisma_client,
-            may_match_email=scope is None,
-            caller_org_admin_scope=scope,
+        other_org_ids = frozenset(
+            row.organization_id for row in memberships if row.user_id == member.user_id and member.user_id is not None
         )
+        if scope is not None and other_org_ids and not (other_org_ids & scope):
+            raise cross_organization_add_refusal(str(member.user_id), organization_id)
+
+    for member in missing:
+        try:
+            await add_member_to_organization(
+                member=OrgMember(
+                    user_id=member.user_id,
+                    user_email=member.user_email,
+                    role=LitellmUserRoles.INTERNAL_USER,
+                ),
+                organization_id=organization_id,
+                prisma_client=prisma_client,
+                may_match_email=scope is None,
+                caller_org_admin_scope=scope,
+            )
+        except ValueError:
+            if member.user_id is None or not await _is_organization_member(
+                prisma_client=prisma_client, user_id=member.user_id, organization_id=organization_id
+            ):
+                raise
 
 
 async def fetch_and_validate_organization(

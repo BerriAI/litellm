@@ -740,13 +740,14 @@ _KEY_FIELDS: Final = MappingProxyType(
 )
 
 
-async def _generate_key(prepared: _PreparedUser, generate_key: KeyGenerator) -> str:
+async def _generate_key(prepared: _PreparedUser, generate_key: KeyGenerator, with_team: bool = True) -> str:
+    fields: Final = _KEY_FIELDS if with_team else {name: True for name in _KEY_FIELDS if name != "team_id"}
     response: Final = _KEY_RESPONSE.validate_python(
         await generate_key(
             request_type="key",
             table_name="key",
             allowed_ips=None if prepared.allowed_ips is None else list(prepared.allowed_ips),
-            **prepared.row.model_dump(include=_KEY_FIELDS, exclude_none=True),
+            **prepared.row.model_dump(include=fields, exclude_none=True),
         )
     )
     return response.token
@@ -931,7 +932,7 @@ async def bulk_create_users(
     keys: Final = await _run_per_user(
         created,
         lambda user: user.pending.request.auto_create_key,
-        lambda user: _generate_key(user, generate_key),
+        lambda user: _generate_key(user, generate_key, with_team=not (strict and user.row.user_id in org_failed)),
     )
     await _write_audit_logs(prisma_client, created, user_api_key_dict, litellm_proxy_admin_name)
 
@@ -953,6 +954,14 @@ async def bulk_create_users(
                 *(
                     (f"Failed to add user to organizations: {_error_message(org_outcome)}",)
                     if isinstance(org_outcome, BaseException)
+                    else ()
+                ),
+                *(
+                    (
+                        "Skipped teams because the organization add failed: "
+                        + ", ".join(team.team_id for team in prepared.pending.teams),
+                    )
+                    if strict and prepared.row.user_id in org_failed and prepared.pending.teams
                     else ()
                 ),
             ),

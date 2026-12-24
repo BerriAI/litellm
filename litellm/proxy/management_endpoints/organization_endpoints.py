@@ -1839,6 +1839,19 @@ async def _remove_user_from_team_unless_already_gone(
         return
 
 
+def cross_organization_add_refusal(user_id: str, organization_id: str) -> HTTPException:
+    """The 403 for an org admin adding a user who belongs to an organization the admin does not administer."""
+    return HTTPException(
+        status_code=403,
+        detail={
+            "error": (
+                f"Cannot add user_id {user_id} to organization {organization_id}. "
+                "User already belongs to an organization you do not administer."
+            )
+        },
+    )
+
+
 async def _other_organization_ids(prisma_client: PrismaClient, user_id: str, organization_id: str) -> frozenset[str]:
     """Organization ids the user already belongs to besides ``organization_id``, read from the writer."""
     memberships: Final = await _table(OrganizationMembershipRepository(prisma_client, use_writer=True)).find_many(
@@ -1914,15 +1927,7 @@ async def add_member_to_organization(
                 organization_id=organization_id,
             )
             if other_org_ids and not (other_org_ids & caller_org_admin_scope):
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "error": (
-                            f"Cannot add user_id {existing_user.user_id} to organization {organization_id}. "
-                            "User already belongs to an organization you do not administer."
-                        )
-                    },
-                )
+                raise cross_organization_add_refusal(existing_user.user_id, organization_id)
         if existing_user is not None and create_budget is not None:
             memberships: Final = _table(OrganizationMembershipRepository(prisma_client, use_writer=True))
             existing_membership: Final = await memberships.find_unique(
