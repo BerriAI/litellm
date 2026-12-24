@@ -60,6 +60,67 @@ INFO_PERMISSION: Final[Mapping[str, Permission]] = MappingProxyType(
 )
 
 
+# What the gateway records about a server. Every other field is a setting.
+_RECORD: Final = frozenset(
+    {
+        "server_id",
+        "is_config",
+        "created_at",
+        "created_by",
+        "updated_at",
+        "updated_by",
+        "teams",
+        "status",
+        "last_health_check",
+        "health_check_error",
+        "approval_status",
+        "submitted_by",
+        "submitted_at",
+        "reviewed_at",
+        "review_notes",
+        "has_user_credential",
+        "connected_app_reachable",
+    }
+)
+# A submission that sets only these may be approved through a role. A field made editable later is not added by that.
+_APPROVABLE: Final = frozenset(
+    {
+        "server_name",
+        "alias",
+        "description",
+        "transport",
+        "url",
+        "auth_type",
+        "credentials",
+        "mcp_info",
+        "allowed_tools",
+        "tool_name_to_description",
+        "instructions",
+        "timeout",
+        "rpm",
+        "max_concurrent_requests",
+        "forward_client_meta",
+        "events",
+        "byok_description",
+        "byok_api_key_help_url",
+        "source_url",
+    }
+)
+_APPROVABLE_INFO: Final = frozenset(
+    {"server_name", "description", "logo_url", "protocol_version", "tool_allowlist_enforced"}
+)
+
+
+def _settings_of(server: LiteLLM_MCPServerTable) -> frozenset[str]:
+    return frozenset(
+        name
+        for name, field in LiteLLM_MCPServerTable.model_fields.items()
+        if name not in _RECORD
+        and getattr(server, name)
+        and getattr(server, name) != field.get_default(call_default_factory=True)
+    )
+
+
 def _needs(names: frozenset[str], table: Mapping[str, Permission]) -> frozenset[Permission] | None:
     """None when a name is in no permission's list."""
     return frozenset(table[name] for name in names) if names <= table.keys() else None
@@ -161,6 +222,25 @@ def gateway_only(server: ServerSettings) -> bool:
         or server.auth_type not in _AUTH_TYPES
         or _signs_in_as_the_gateway(server)
         or _sets_admin_only(server)
+    )
+
+
+def role_may_approve(submitted: LiteLLM_MCPServerTable, shown: LiteLLM_MCPServerTable) -> bool:
+    """``shown`` is what the reviewer gets. Every setting and ``mcp_info`` key that is set must be in it unchanged,
+    except ``credentials``: the submitter's own, which goes only to the address the reviewer is shown.
+    """
+    settings: Final = _settings_of(submitted)
+    info: Final = {key: value for key, value in (submitted.mcp_info or {}).items() if value is not None}
+    shown_info: Final = shown.mcp_info or {}
+    credentials: Final = frozenset(key for key, value in (submitted.credentials or {}).items() if value is not None)
+    return (
+        submitted.transport in _REMOTE
+        and submitted.auth_type in _AUTH_TYPES - _SENDS_CALLERS_TOKEN
+        and settings <= _APPROVABLE
+        and info.keys() <= _APPROVABLE_INFO
+        and credentials <= {"auth_value"}
+        and all(getattr(shown, name) == getattr(submitted, name) for name in settings - {"credentials", "mcp_info"})
+        and all(key in shown_info and shown_info[key] == value for key, value in info.items())
     )
 
 
