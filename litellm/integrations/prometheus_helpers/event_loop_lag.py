@@ -4,7 +4,6 @@ while the worker sits below its CPU limit."""
 from __future__ import annotations
 
 import asyncio
-from functools import lru_cache
 from typing import TYPE_CHECKING, Final, Protocol
 
 if TYPE_CHECKING:
@@ -32,15 +31,6 @@ async def sample_event_loop_lag(
         gauge.set(await _timer_lateness(loop, interval_seconds))
 
 
-@lru_cache(maxsize=1)
-def _event_loop_lag_gauge(gauge_class: type[Gauge]) -> Gauge:
-    return gauge_class(
-        EVENT_LOOP_LAG_METRIC,
-        "Seconds the worker's event loop ran its last one second timer late, a saturation signal",
-        multiprocess_mode="liveall",
-    )
-
-
 def start_event_loop_lag_sampler(gauge_class: type[Gauge]) -> asyncio.Task[None] | None:
     """Sample the running loop's lag into a gauge with one series per live worker. Returns None when no loop is
     running, since there is nothing to measure."""
@@ -48,4 +38,9 @@ def start_event_loop_lag_sampler(gauge_class: type[Gauge]) -> asyncio.Task[None]
         loop: Final = asyncio.get_running_loop()
     except RuntimeError:
         return None
-    return loop.create_task(sample_event_loop_lag(_event_loop_lag_gauge(gauge_class)))
+    gauge: Final = gauge_class(
+        EVENT_LOOP_LAG_METRIC,
+        "Seconds the worker's event loop ran its last one second timer late, a saturation signal",
+        multiprocess_mode="liveall",
+    )
+    return loop.create_task(sample_event_loop_lag(gauge))

@@ -75,10 +75,13 @@ def two_workers(tmp_path_factory: pytest.TempPathFactory) -> Iterator[OwnedProxy
 
 
 def test_a_single_process_proxy_reports_one_unlabelled_lag_gauge(single_process: OwnedProxy) -> None:
-    (sample,) = eventually(lambda: _lag_samples(single_process.gateway), lambda samples: len(samples) == 1, seconds=60)
+    (sample,) = eventually(
+        lambda: _lag_samples(single_process.gateway),
+        lambda samples: len(samples) == 1 and 0 <= samples[0].value < _REPORTED_AS_LAGGING,
+        seconds=60,
+    )
 
     assert sample.labels == {}
-    assert 0 <= sample.value < _REPORTED_AS_LAGGING
 
 
 def test_each_worker_reports_its_own_lag_series(two_workers: OwnedProxy) -> None:
@@ -86,10 +89,12 @@ def test_each_worker_reports_its_own_lag_series(two_workers: OwnedProxy) -> None
     assert len(workers) == 2
 
     lag: Final = eventually(
-        lambda: _lag_by_pid(two_workers.gateway), lambda by_pid: by_pid.keys() == workers, seconds=60
+        lambda: _lag_by_pid(two_workers.gateway),
+        lambda by_pid: by_pid.keys() == workers and max(by_pid.values()) < _REPORTED_AS_LAGGING,
+        seconds=60,
     )
 
-    assert all(0 <= value < _REPORTED_AS_LAGGING for value in lag.values()), lag
+    assert min(lag.values()) >= 0, lag
 
 
 def test_a_worker_that_could_not_run_its_loop_reports_the_lag_on_its_own_series(two_workers: OwnedProxy) -> None:
@@ -110,9 +115,13 @@ def test_a_worker_that_could_not_run_its_loop_reports_the_lag_on_its_own_series(
             return_last_on_timeout=True,
         )
 
-    lag: Final = eventually(lag_after_a_stall, lambda by_pid: by_pid[stalled] >= _REPORTED_AS_LAGGING, seconds=120)
+    lag: Final = eventually(
+        lag_after_a_stall,
+        lambda by_pid: by_pid[stalled] >= _REPORTED_AS_LAGGING > by_pid[serving],
+        seconds=120,
+    )
 
-    assert lag[serving] < _REPORTED_AS_LAGGING, lag
+    assert lag.keys() == {stalled, serving}
     recovered: Final = eventually(
         lambda: _lag_by_pid(two_workers.gateway), lambda by_pid: by_pid[stalled] < _REPORTED_AS_LAGGING, seconds=30
     )

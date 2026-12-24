@@ -1553,10 +1553,6 @@ class PrometheusLogger(CustomLogger):
                 labelnames=[],
             )
 
-            self._event_loop_lag_sampler: Final = (
-                start_event_loop_lag_sampler(Gauge) if self._is_metric_enabled(EVENT_LOOP_LAG_METRIC) else None
-            )
-
             ########################################
             # MCP Tool Call Metrics
             ########################################
@@ -1570,6 +1566,10 @@ class PrometheusLogger(CustomLogger):
                 name="litellm_mcp_tool_call_spend_metric",
                 documentation="Total spend on MCP tool calls, segmented by tool and server name",
                 labelnames=self.get_labels_for_metric("litellm_mcp_tool_call_spend_metric"),
+            )
+
+            self._event_loop_lag_sampler: Final = (
+                start_event_loop_lag_sampler(Gauge) if self._is_metric_enabled(EVENT_LOOP_LAG_METRIC) else None
             )
 
         except Exception as e:
