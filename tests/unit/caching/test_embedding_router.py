@@ -76,6 +76,8 @@ def test_build_metadata_drops_log_record_ids_and_keeps_trace_and_identity():
         "trace_id": "t-1",
         "existing_trace_id": "t-0",
         "parent_observation_id": "obs-0",
+        "parent_run_id": "run-0",
+        "gcs_log_id": "log-1",
         "session_id": "s-1",
         "tags": ["prod"],
     }
@@ -84,11 +86,9 @@ def test_build_metadata_drops_log_record_ids_and_keeps_trace_and_identity():
         "generation_id": "gen-1",
         "id": "run-1",
         "run_id": "run-1",
-        "parent_run_id": "run-0",
         "dotted_order": "20261223T000000000000Zrun-0.20261223T000000000001Zrun-1",
         "span_id": "span-1",
         "step_id": "step-1",
-        "gcs_log_id": "log-1",
     }
     request_metadata_before: Final = copy.deepcopy(request_metadata)
 

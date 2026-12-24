@@ -45,13 +45,15 @@ from litellm.types.utils import (
 BUDGET_RESERVATION_METADATA_KEYS: Final = frozenset({"user_api_key_budget_reservation"})
 
 LOGGING_RECORD_ID_METADATA_KEYS: Final = frozenset(
-    {"generation_id", "id", "run_id", "parent_run_id", "dotted_order", "span_id", "step_id", "gcs_log_id"}
+    {"generation_id", "id", "run_id", "dotted_order", "span_id", "step_id"}
 )
-"""Keys that name one log record (Langfuse, LangSmith, GCS bucket, Braintrust, Datadog LLM Obs, Literal AI), so
+"""Keys that name one log record (Langfuse, LangSmith, Braintrust, Datadog LLM Obs, Literal AI), so
 a sub-call that kept them would log under the request's own record id. Dropping them lets each logger mint the
-sub-call its own id, while trace-level keys (``trace_id``, ``existing_trace_id``, ``parent_observation_id``,
-``session_id``, tags) keep it in the request's trace. ``parent_run_id`` goes too because LangSmith needs a child's
-``dotted_order`` to extend its parent's, which the sub-call cannot build, so it logs as its own root run."""
+sub-call its own id, while trace and parent keys (``trace_id``, ``existing_trace_id``, ``parent_observation_id``,
+``parent_run_id``, ``session_id``, tags) keep it beside the request in the caller's trace. ``gcs_log_id`` stays because
+the GCS bucket logger already adds a fresh uuid to every object it names from it."""
+
+_LANGFUSE_HEADER_PREFIX: Final = "langfuse_"
 
 BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX: Final = "_background_cost"
 
@@ -231,6 +233,19 @@ def without_logging_record_ids(
     metadata: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: SDK metadata kwarg
     return {k: v for k, v in metadata.items() if k not in LOGGING_RECORD_ID_METADATA_KEYS}
+
+
+def _names_a_logging_record_id(header: str) -> bool:
+    return header.startswith(_LANGFUSE_HEADER_PREFIX) and (
+        header.removeprefix(_LANGFUSE_HEADER_PREFIX) in LOGGING_RECORD_ID_METADATA_KEYS
+    )
+
+
+def without_logging_record_id_headers(
+    headers: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: proxy_server_request headers kwarg
+    """Langfuse reads ``langfuse_<key>`` request headers as metadata, so these carry record ids too."""
+    return {k: v for k, v in headers.items() if not _names_a_logging_record_id(k)}
 
 
 def forwarded_internal_call_metadata(

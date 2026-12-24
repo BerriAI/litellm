@@ -219,6 +219,7 @@ class LangsmithLogger(CustomBatchLogger):
 
         # LangSmith rejects the whole ingest batch unless a root run's trace_id
         # equals the run id embedded in the first segment of dotted_order
+        # and unless a child run's dotted_order extends its parent's
         posts_as_root: Final = ("parent_run_id" not in data or data["parent_run_id"] is None) and (
             "dotted_order" not in data or data["dotted_order"] is None
         )
@@ -274,13 +275,8 @@ class LangsmithLogger(CustomBatchLogger):
             if payload["error_str"] is not None and payload["status"] == "failure":
                 data["error"] = payload["error_str"]
 
-            for key in (
-                "id",
-                "parent_run_id",
-                "trace_id",
-                "session_id",
-                "dotted_order",
-            ):
+            parent_key: Final = ("parent_run_id",) if fields["dotted_order"] else ()
+            for key in ("id", *parent_key, "trace_id", "session_id", "dotted_order"):
                 field_key = "run_id" if key == "id" else key
                 if fields[field_key]:
                     data[key] = fields[field_key]

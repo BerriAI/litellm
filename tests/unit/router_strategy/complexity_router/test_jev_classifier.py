@@ -225,7 +225,8 @@ async def test_jev_accounts_once_with_parent_identity_even_when_the_verdict_fail
         "user_api_key_auth": {"budget_reservation": {"reservation_id": "parent-reservation"}},
         "trace_id": "parent-trace",
         "generation_id": "parent-generation",
-        "parent_run_id": "parent-run",
+        "run_id": "parent-run",
+        "parent_run_id": "grandparent-run",
     }
     result: Final = await router.async_pre_routing_hook(
         model="jev-router",
@@ -267,7 +268,8 @@ async def test_jev_accounts_once_with_parent_identity_even_when_the_verdict_fail
     assert logged_metadata["user_api_key_auth"] == {}
     assert logged_metadata["trace_id"] == "parent-trace"
     assert "generation_id" not in logged_metadata
-    assert "parent_run_id" not in logged_metadata
+    assert "run_id" not in logged_metadata
+    assert logged_metadata["parent_run_id"] == "grandparent-run"
     assert metadata["user_api_key_budget_reservation"] == {"reservation_id": "parent-reservation"}
     assert params["litellm_session_id"] == "session-a"
     assert event["litellm_trace_id"] == "trace-a"

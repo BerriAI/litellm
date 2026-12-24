@@ -41,30 +41,30 @@ LOG_RECORD_IDS: Final = {
     "generation_id": "gen-1",
     "id": "run-1",
     "run_id": "run-1",
-    "parent_run_id": "run-0",
     "dotted_order": "20261223T000000000000Zrun-0.20261223T000000000001Zrun-1",
     "span_id": "span-1",
     "step_id": "step-1",
-    "gcs_log_id": "log-1",
 }
 
-TRACE_CONTEXT: Final = {
+KEPT_LOGGING_CONTEXT: Final = {
     "trace_id": "trace-1",
     "existing_trace_id": "trace-0",
     "parent_observation_id": "obs-0",
+    "parent_run_id": "run-0",
+    "gcs_log_id": "log-1",
     "session_id": "session-1",
     "tags": ["prod"],
 }
 
 
 def test_forwarded_metadata_drops_the_parents_log_record_ids_and_keeps_its_trace():
-    parent: Final = {**PARENT, **LOG_RECORD_IDS, **TRACE_CONTEXT}
+    parent: Final = {**PARENT, **LOG_RECORD_IDS, **KEPT_LOGGING_CONTEXT}
     parent_before: Final = copy.deepcopy(parent)
 
     result: Final = forwarded_internal_call_metadata(parent, "autorouter_classifier")
 
     assert result == {
-        **TRACE_CONTEXT,
+        **KEPT_LOGGING_CONTEXT,
         "user_api_key": "sk-hash",
         "user_api_key_hash": "sk-hash",
         "user_api_key_team_id": "team-1",

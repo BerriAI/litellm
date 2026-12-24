@@ -36,7 +36,11 @@ from litellm.litellm_core_utils.core_helpers import (
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
     without,
 )
-from litellm.litellm_core_utils.internal_call_metadata import without_budget_reservation
+from litellm.litellm_core_utils.internal_call_metadata import (
+    without_budget_reservation,
+    without_logging_record_id_headers,
+    without_logging_record_ids,
+)
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id, without_router_only_kwargs
 from litellm.responses.input_items_query import INPUT_ITEMS_QUERY_KEYS
 from litellm.responses.retrieve_stream_query import without_retrieve_stream_defaults
@@ -1681,7 +1685,7 @@ def _generic_silent_snapshot(
     copied: Final = as_dict(
         independent_snapshot({**request, **({"extra_body": body} if body else {})})  # pyright: ignore[reportUnknownArgumentType]  # as_dict validates the helper's untyped return
     )
-    metadata: Final = without_budget_reservation(as_dict(copied.get("litellm_metadata")))
+    metadata: Final = without_budget_reservation(without_logging_record_ids(as_dict(copied.get("litellm_metadata"))))
     metadata.pop("litellm_parent_otel_span", None)
     metadata.pop("standard_logging_guardrail_information", None)
     metadata["is_silent_experiment"] = True
@@ -1842,6 +1846,16 @@ def _silent_kwargs(kwargs: Mapping[str, object]) -> dict[str, object]:  # mutabl
     if isinstance(metadata, dict):
         metadata.pop("litellm_parent_otel_span", None)  # pyright: ignore[reportUnknownMemberType]  # the request's metadata dict
         metadata["is_silent_experiment"] = True
+        silent["metadata"] = without_logging_record_ids(as_dict(metadata))  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
+    litellm_metadata: Final = silent.get("litellm_metadata")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # litellm's untyped helpers and request values
+    if isinstance(litellm_metadata, dict):
+        silent["litellm_metadata"] = without_logging_record_ids(as_dict(litellm_metadata))  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
+    proxy_request: Final = as_dict(silent.get("proxy_server_request"))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # litellm's untyped helpers and request values
+    if "headers" in proxy_request:
+        silent["proxy_server_request"] = {
+            **proxy_request,
+            "headers": without_logging_record_id_headers(as_dict(proxy_request["headers"])),
+        }
     silent.pop("litellm_call_id", None)  # pyright: ignore[reportUnknownMemberType]  # litellm's untyped helpers and request values
     silent.pop("litellm_logging_obj", None)  # pyright: ignore[reportUnknownMemberType]  # litellm's untyped helpers and request values
     silent.pop("standard_logging_object", None)  # pyright: ignore[reportUnknownMemberType]  # litellm's untyped helpers and request values
