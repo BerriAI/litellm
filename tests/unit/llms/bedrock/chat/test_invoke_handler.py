@@ -81,7 +81,7 @@ def test_converse_reasoning_deltas_index_thinking_blocks_by_reasoning_block_for_
         {"type": "thinking", "thinking": "Step 1. ", "index": 0},
         {"type": "thinking", "thinking": "Step 2.", "index": 0},
         {"type": "thinking", "thinking": "", "signature": "sig-a", "index": 0},
-        {"type": "thinking", "thinking": "Step 3.", "index": 1},
+        {"type": "thinking", "thinking": "Step 3.", "index": 1, "text_offset": 5},
         {"type": "thinking", "thinking": "", "signature": "sig-b", "index": 1},
     )
 
@@ -1538,6 +1538,7 @@ async def test_converse_json_schema_stream_sends_claude_prose_only_when_claude_s
     transport: Final = httpx.MockTransport(handle_request)
     request: Final = {
         "model": "bedrock/anthropic.claude-opus-5",
+        "model_info": {"supports_native_structured_output": False},
         "messages": [{"role": "user", "content": "What is the LCM of 24 and 120? Reply in JSON."}],
         "response_format": {
             "type": "json_schema",

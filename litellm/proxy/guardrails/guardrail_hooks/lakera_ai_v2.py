@@ -8,6 +8,7 @@ from string import Formatter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
+import httpx
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
@@ -17,6 +18,7 @@ from litellm.integrations.custom_guardrail import (
     DEFAULT_ADVISORY_MESSAGE,
     CustomGuardrail,
 )
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
@@ -482,7 +484,20 @@ class LakeraAIGuardrail(CustomGuardrail):
         except Exception as e:
             status = "guardrail_failed_to_respond"
             exception_str = str(e)
-            raise e
+            if not isinstance(e, httpx.HTTPStatusError):
+                raise e
+            lakera_status: Final = e.response.status_code
+            status_code: Final = lakera_status if lakera_status in (408, 409, 429) or lakera_status >= 500 else 400
+            retry_after: Final = e.response.headers.get("retry-after")
+            raise BaseLLMException(
+                status_code=status_code,
+                message=f"Guardrail '{self.guardrail_name}' failed: Lakera returned {lakera_status}: {e.response.text}",
+                response=httpx.Response(
+                    status_code,
+                    headers={"retry-after": retry_after} if retry_after else None,
+                    request=httpx.Request("POST", e.request.url),
+                ),
+            ) from None
         finally:
             ####################################################
             # Create Guardrail Trace for logging on Langfuse, Datadog, etc.

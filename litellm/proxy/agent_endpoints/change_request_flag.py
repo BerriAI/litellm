@@ -1,36 +1,23 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+import sys
 from typing import Final
 
-from fastapi.routing import APIRoute
-from pydantic import TypeAdapter, ValidationError
-from starlette.routing import Match
-from starlette.types import Scope
+from pydantic import BaseModel, ConfigDict, ValidationError
 
-_FLAG: Final = TypeAdapter(bool)
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
 
 
-def change_requests_enabled(settings: Mapping[str, object] | None = None) -> bool:
-    """Whether change requests are on. A setting that is missing, invalid, or unreadable means off."""
+class _Settings(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    enable_change_requests: bool = False
+
+
+def change_requests_enabled() -> bool:
+    """Whether this proxy has the `enable_change_requests` general setting on. Without a proxy it is off."""
+    # Looked up, never imported: the alerting code that asks this also runs in the SDK, where FastAPI may be missing.
+    settings: Final = attribute_or_none(sys.modules.get("litellm.proxy.proxy_server"), "general_settings")
     try:
-        source: Final = _general_settings() if settings is None else settings
-        return _FLAG.validate_python(source.get("enable_change_requests", False))
-    except (ValidationError, TypeError, ValueError, LookupError, AttributeError, RuntimeError):
+        return _Settings.model_validate(settings).enable_change_requests
+    except ValidationError:
         return False
-
-
-def _general_settings() -> Mapping[str, object]:
-    from litellm.proxy.proxy_server import general_settings_view
-
-    return general_settings_view()
-
-
-class ChangeRequestGatedRoute(APIRoute):
-    """A route that does not exist while change requests are off."""
-
-    def matches(self, scope: Scope) -> tuple[Match, Scope]:
-        match, child = super().matches(scope)
-        if match is not Match.NONE and not change_requests_enabled():
-            return Match.NONE, {}
-        return match, child

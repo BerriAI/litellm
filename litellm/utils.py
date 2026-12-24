@@ -82,10 +82,13 @@ from litellm.constants import (
     MAX_RETRY_DELAY,
     MAX_TOKEN_TRIMMING_ATTEMPTS,
     MINIMUM_PROMPT_CACHE_TOKEN_COUNT_OVERRIDE,
+    MODEL_INFO_CACHE_SIZE,
     NON_INFERENCE_CALL_TYPES,
     OPENAI_EMBEDDING_PARAMS,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
+    PROVIDERS_WHOSE_MODEL_INFO_COMES_FROM_A_SERVER,
     PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS,
+    RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
     SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     TOGETHER_AI_API_KEY_ENV_VARS,
     TOOL_CHOICE_OBJECT_TOKEN_COUNT,
@@ -137,6 +140,7 @@ from litellm.litellm_core_utils.model_cost_table import (
     VersionCached,
     changed_in_place,
     model_cost_version,
+    row_fingerprint,
 )
 from litellm.litellm_core_utils.model_cost_table import (
     published as published_model_cost,
@@ -159,6 +163,7 @@ from litellm.litellm_core_utils.tool_fields import (
     resolve_deployment_tool_fields,
     tools_without_hosted_mcp,
 )
+from litellm.llms.custom_httpx.first_output_deadline import first_output_miss_or
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
 from litellm.rust_bridge._rust import ModelCostMap, RustPrices, RustRegistered
 from litellm.rust_bridge.catalog import decision
@@ -328,6 +333,9 @@ from litellm.types.utils import (
 )
 
 _CALL_TYPE_ENUM_MAP: Final[Mapping[str, CallTypes]] = {ct.value: ct for ct in CallTypes}
+_DEPLOYMENT_HOOK_CALL_TYPES: Final[Mapping[str, CallTypes]] = {
+    value: ct for value, ct in _CALL_TYPE_ENUM_MAP.items() if ct is not CallTypes.alist_batches
+}
 _BACKFILL_MODES: Final[frozenset[str]] = frozenset({"chat", "responses"})
 
 # +-----------------------------------------------+
@@ -895,6 +903,12 @@ def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, obje
             )
         return None
     mode: Final = credential.credential_values.get("anthropic_auth_type")
+    if mode == "claude_code_per_user":
+        raise BadRequestError(
+            message="This personal connection requires the local Claude Code client. Use lite claude --user-connection.",
+            model=None,
+            llm_provider="anthropic",
+        )
     if (
         "claude_subscription" in (mode, kwargs.get("anthropic_auth_type"))
         and kwargs.get("anthropic_auth_type", mode) != mode
@@ -1710,9 +1724,9 @@ def function_setup(
 
         if add_breadcrumb:
             try:
-                from litellm.litellm_core_utils.core_helpers import safe_deep_copy
+                from litellm.litellm_core_utils.core_helpers import safe_deep_copy, with_parent_otel_span_hidden
 
-                details_to_log = safe_deep_copy(kwargs)
+                details_to_log = safe_deep_copy(with_parent_otel_span_hidden(kwargs))
             except Exception:
                 details_to_log = kwargs
 
@@ -2224,10 +2238,7 @@ async def async_pre_call_deployment_hook(
 
     Use this instead of 'async_pre_call_hook' when you need to modify the request AFTER a deployment is selected, but BEFORE the request is sent.
     """
-    try:
-        typed_call_type = CallTypes(call_type)
-    except ValueError:
-        typed_call_type = None  # unknown call type
+    typed_call_type: Final = _DEPLOYMENT_HOOK_CALL_TYPES.get(call_type)
 
     route: Final[object] = getattr(kwargs.get("litellm_logging_obj"), "call_type", None)
     resolved: Final = resolve_deployment_tool_fields(kwargs, route)
@@ -2417,10 +2428,7 @@ async def async_post_call_failure_deployment_hook(
     every hop of the live fallback walk, so a callback calling ``.record()``
     on it would make the router skip a deployment it hasn't actually tried.
     """
-    try:
-        typed_call_type = CallTypes(call_type)
-    except ValueError:
-        typed_call_type = None  # unknown call type
+    typed_call_type: Final = _DEPLOYMENT_HOOK_CALL_TYPES.get(call_type)
 
     _raw_fallback_depth: Final = request_data.get("fallback_depth")
     fallback_depth: Final = _raw_fallback_depth if isinstance(_raw_fallback_depth, int) else None
@@ -2763,8 +2771,11 @@ def client(original_function):
                 with retrying_call(retries_itself=retries_itself):
                     result = original_function(*args, **kwargs)
             except Exception as deployment_error:
-                report_failed_sync_fallback_attempt(kwargs, call_type, deployment_error)
-                raise
+                attempt_error: Final = first_output_miss_or(deployment_error)
+                report_failed_sync_fallback_attempt(kwargs, call_type, attempt_error)
+                if attempt_error is deployment_error:
+                    raise
+                raise attempt_error from deployment_error
             end_time = datetime.datetime.now()
             if _returns_requested_stream(kwargs, call_type, result) or _is_converted_stream_result(result):
                 if "complete_response" in kwargs and kwargs["complete_response"] is True:
@@ -3130,8 +3141,7 @@ def client(original_function):
                 original_function=original_function,
                 rules_obj=rules_obj,
             )
-            # Only run if call_type is a valid value in CallTypes
-            _call_type_enum: Final = _CALL_TYPE_ENUM_MAP.get(call_type)
+            _call_type_enum: Final = _DEPLOYMENT_HOOK_CALL_TYPES.get(call_type)
             if _call_type_enum is not None:
                 result = await async_post_call_success_deployment_hook(
                     request_data=_guardrail_view_of_requested_stream(call_kwargs)
@@ -4550,25 +4560,32 @@ _BEDROCK_REGION_PREFIXES: Final = (
 )
 
 _TOKEN_COST_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
+_DERIVED_NATIVE_OUTPUT_FIELDS: Final = frozenset(
+    {"supports_native_structured_output", "supports_bedrock_native_structured_output_by_default"}
+)
 
 
 def _builtin_cost_map() -> dict[str, Mapping[str, object]]:
     return cast(dict[str, Mapping[str, object]], litellm.model_cost)
 
 
-def _without_synthesized_costs(
+def _without_synthesized_fields(
     model_info: Mapping[str, object], key: str, value: Mapping[str, object]
 ) -> Mapping[str, object]:
     """``_get_model_info_helper`` synthesizes ``input_cost_per_token`` / ``output_cost_per_token`` = 0 when the raw
     entry has neither (#30198). Persisting those zeros would turn a name-priced entry into a free one and make
-    ``_is_cost_explicitly_configured`` disable budget enforcement on the next re-registration."""
+    ``_is_cost_explicitly_configured`` disable budget enforcement on the next re-registration.
+
+    It also derives the native structured output flags from the row's other flags. Persisting the derived values
+    would rewrite the flags Bedrock batch reads from the row, so the row keeps the ones it was given."""
     builtin_cost_map: Final = _builtin_cost_map()
     raw_fields: Final = frozenset(builtin_cost_map.get(str(model_info["key"]), builtin_cost_map.get(key, {})))
     return MappingProxyType(
         {
             name: field_value
             for name, field_value in model_info.items()
-            if name not in _TOKEN_COST_FIELDS or name in raw_fields or name in value
+            if name not in _DERIVED_NATIVE_OUTPUT_FIELDS
+            and (name not in _TOKEN_COST_FIELDS or name in raw_fields or name in value)
         }
     )
 
@@ -4878,7 +4895,14 @@ def _get_builtin_model_info_for_registration(
     changing the map mid-walk, is retried, so a transient failure registers exactly
     where the untripped lookup would.
     """
-    lookups: Final = (lookup_catalog_model_info(model, custom_llm_provider) for _ in range(_REGISTRATION_ATTEMPTS))
+    lookups: Final = (
+        _lookup_mapped_model_info(
+            lambda: get_model_info_helper(
+                model=model, custom_llm_provider=custom_llm_provider, catalog_only=True, own_names_only=True
+            )
+        )
+        for _ in range(_REGISTRATION_ATTEMPTS)
+    )
     return next(
         (lookup for lookup in lookups if not (isinstance(lookup, ModelInfoLookupMiss) and lookup.tripped)),
         ModelInfoLookupMiss(tripped=True),
@@ -4921,7 +4945,7 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
     ):
         return Landing(
             key=builtin_model_info["key"],
-            base=dict(_without_synthesized_costs(builtin_model_info, key=key, value=value)),
+            base=dict(_without_synthesized_fields(builtin_model_info, key=key, value=value)),
             matched_builtin=True,
         )
     fallback: Final = _fallback_registration(key=key, provider=provider, value=value)
@@ -4963,9 +4987,28 @@ def _warn_unpriced_cache(unmatched: Mapping[str, Mapping[str, object]], warning_
             )
 
 
+def bedrock_native_output_default(model_info: Mapping[str, object]) -> bool | None:
+    legacy: Final = model_info.get("supports_bedrock_native_structured_output_by_default")
+    if isinstance(legacy, bool):
+        return legacy
+    current: Final = model_info.get("bedrock_supports_native_structured_output_by_default_v2")
+    return current if isinstance(current, bool) else None
+
+
+def bedrock_native_output_flag(model_info: Mapping[str, object]) -> bool | None:
+    opted_in: Final = model_info.get("supports_bedrock_native_structured_output")
+    by_default: Final = bedrock_native_output_default(model_info)
+    if isinstance(by_default, bool):
+        return by_default and opted_in is not False
+    if opted_in is True or model_info.get("supports_native_structured_output") is True:
+        return True
+    return False if opted_in is False else None
+
+
 def native_structured_output_support(model_info: Mapping[str, object]) -> bool | None:
-    if model_info.get("supports_bedrock_native_structured_output_by_default"):
-        return model_info.get("supports_bedrock_native_structured_output") is not False
+    flag: Final = bedrock_native_output_flag(model_info)
+    if isinstance(flag, bool):
+        return flag
     declared: Final = model_info.get("supports_native_structured_output")
     return declared if isinstance(declared, bool) else None
 
@@ -5393,15 +5436,33 @@ def get_optional_params_transcription(
         transcription_stream_unset,
     )
 
-    for k, v in special_params.items():
-        passed_params[k] = v
+    passed_params.update(
+        {k: v for k, v in special_params.items() if not is_kept_out_of_request_body(k, custom_llm_provider)}
+    )
 
     sends_through_openai_sdk: Final = custom_llm_provider in ("openai", "azure")
     drops_unsupported_params: Final = normalized_drop_params is True or litellm.drop_params is True
+    provider_config: Final = (
+        ProviderConfigManager.get_provider_audio_transcription_config(
+            model=model,
+            provider=LlmProviders(custom_llm_provider),
+        )
+        if custom_llm_provider is not None
+        else None
+    )
+    provider_keywords: Final = (
+        ("keywords",)
+        if provider_config is not None and "keywords" in provider_config.get_supported_openai_params(model=model)
+        else ()
+    )
     transcription_params: Final = (
         OPENAI_TRANSCRIPTION_PARAMS
         if sends_through_openai_sdk or drops_unsupported_params or custom_llm_provider == "gnani"
-        else [param for param in OPENAI_TRANSCRIPTION_PARAMS if param not in _OPENAI_SDK_ONLY_TRANSCRIPTION_PARAMS]
+        else [
+            param
+            for param in OPENAI_TRANSCRIPTION_PARAMS
+            if param not in _OPENAI_SDK_ONLY_TRANSCRIPTION_PARAMS or param in provider_keywords
+        ]
     )
     extra_openai_params: Final = GNANI_REJECTED_OPENAI_TRANSCRIPTION_PARAMS if custom_llm_provider == "gnani" else ()
     default_params: Final = {
@@ -5438,13 +5499,6 @@ def get_optional_params_transcription(
                         message=f"Setting `{k}` is not supported by {custom_llm_provider}. To drop it from the call, set `litellm.drop_params = True`.",
                     )
             return non_default_params
-
-    provider_config: BaseAudioTranscriptionConfig | None = None
-    if custom_llm_provider is not None:
-        provider_config = ProviderConfigManager.get_provider_audio_transcription_config(
-            model=model,
-            provider=LlmProviders(custom_llm_provider),
-        )
 
     if custom_llm_provider == "openai" or custom_llm_provider == "azure":
         optional_params = non_default_params
@@ -6082,21 +6136,25 @@ def remove_additional_properties(schema: _SchemaT) -> _SchemaT:
 _remove_additional_properties = remove_additional_properties
 
 
+_SCHEMA_NAME_MAPS: Final = frozenset(
+    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"}
+)
+
+
 def remove_strict_from_schema(schema: _SchemaT) -> _SchemaT:
     """
     Relevant Issues: https://github.com/BerriAI/litellm/issues/6136, https://github.com/BerriAI/litellm/issues/6088
     """
     if isinstance(schema, dict):
-        # Remove the 'additionalProperties' key if it exists and is set to False
-        if "strict" in schema:
-            del schema["strict"]
-
-        # Recursively process all dictionary values
+        schema.pop("strict", None)
         for key, value in schema.items():
-            remove_strict_from_schema(value)
+            if key in _SCHEMA_NAME_MAPS and isinstance(value, dict):
+                for named_schema in value.values():
+                    remove_strict_from_schema(named_schema)
+            else:
+                remove_strict_from_schema(value)
 
     elif isinstance(schema, list):
-        # Recursively process all items in the list
         for item in schema:
             remove_strict_from_schema(item)
 
@@ -6180,6 +6238,19 @@ def _provider_supports_vertex_params(custom_llm_provider: object) -> bool:
     return bool(getattr(provider_config, "supports_vertex_params", False))
 
 
+def is_kept_out_of_request_body(name: str, custom_llm_provider: object) -> bool:
+    return (
+        name == "aws_bedrock_project_id"
+        or name.startswith("aws_")
+        and custom_llm_provider != "bedrock"
+        and not require_attributes(custom_llm_provider, _SupportsStartswith, "startswith").startswith("sagemaker")
+        or name == "hf_model_name"
+        and custom_llm_provider != "sagemaker"
+        or name.startswith("vertex_")
+        and not _provider_supports_vertex_params(custom_llm_provider)
+    )
+
+
 class PreProcessNonDefaultParams:
     @staticmethod
     def base_pre_process_non_default_params(
@@ -6191,23 +6262,7 @@ class PreProcessNonDefaultParams:
         additional_endpoint_specific_params: list[str],
     ) -> dict:
         for k, v in special_params.items():
-            if k == "aws_bedrock_project_id":
-                # sent as a request header (read from litellm_params by the
-                # bedrock-mantle configs), never as a request body field
-                continue
-            if (
-                k.startswith("aws_")
-                and (
-                    custom_llm_provider != "bedrock"
-                    and not require_attributes(custom_llm_provider, _SupportsStartswith, "startswith").startswith(
-                        "sagemaker"
-                    )
-                )
-                or k == "hf_model_name"
-                and custom_llm_provider != "sagemaker"
-                or k.startswith("vertex_")
-                and not _provider_supports_vertex_params(custom_llm_provider)
-            ):  # allow dynamically setting boto3 init logic
+            if is_kept_out_of_request_body(k, custom_llm_provider):
                 continue
             passed_params[k] = v
 
@@ -6378,33 +6433,7 @@ def pre_process_optional_params(
 
     ## raise exception if function calling passed in for a provider that doesn't support it
     if "functions" in non_default_params or "function_call" in non_default_params or "tools" in non_default_params:
-        if (
-            custom_llm_provider == "ollama"
-            and custom_llm_provider != "text-completion-openai"
-            and custom_llm_provider != "azure"
-            and custom_llm_provider != "vertex_ai"
-            and custom_llm_provider != "anyscale"
-            and custom_llm_provider != "together_ai"
-            and custom_llm_provider != "groq"
-            and custom_llm_provider != "nvidia_nim"
-            and custom_llm_provider != "cerebras"
-            and custom_llm_provider != "xai"
-            and custom_llm_provider != "ai21_chat"
-            and custom_llm_provider != "volcengine"
-            and custom_llm_provider != "deepseek"
-            and custom_llm_provider != "codestral"
-            and custom_llm_provider != "mistral"
-            and custom_llm_provider != "anthropic"
-            and custom_llm_provider != "cohere_chat"
-            and custom_llm_provider != "cohere"
-            and custom_llm_provider != "bedrock"
-            and custom_llm_provider != "ollama_chat"
-            and custom_llm_provider != "openrouter"
-            and custom_llm_provider != "vercel_ai_gateway"
-            and custom_llm_provider != "nebius"
-            and custom_llm_provider != "wandb"
-            and custom_llm_provider not in litellm.openai_compatible_providers
-        ):
+        if tools_go_into_prompt(custom_llm_provider):
             if custom_llm_provider == "ollama":
                 if "tools" in non_default_params:
                     sent_tools: Final = _TOOL_LIST.validate_python(non_default_params.pop("tools"))
@@ -6431,6 +6460,10 @@ def pre_process_optional_params(
                 )
 
     return optional_params
+
+
+def tools_go_into_prompt(custom_llm_provider: str | None) -> bool:
+    return custom_llm_provider == "ollama"
 
 
 def _declared_reasoning_efforts(model_info: Mapping[str, object] | None) -> tuple[str, ...]:
@@ -6560,6 +6593,86 @@ def _warns_on_dropped_reasoning(value: object, model: str, custom_llm_provider: 
     return not (_turns_reasoning_off(value) and is_known_non_reasoning_model(model, custom_llm_provider))
 
 
+def _params_supported_at_api_base(
+    supported_params: Iterable[str], unsupported_at_api_base: Collection[str], allowed_openai_params: Iterable[str]
+) -> list[str]:  # mutable-ok: _check_valid_arg takes a list
+    return [param for param in supported_params if param not in unsupported_at_api_base] + list(allowed_openai_params)
+
+
+def _chat_params_at_api_base(
+    model: str,
+    custom_llm_provider: str | None,
+    base_model: str | None,
+    provider_config: BaseConfig | None,
+    bedrock_route: BedrockRoute | None,
+    api_base: str | None,
+    allowed_openai_params: object,
+) -> list[str]:  # mutable-ok: _check_valid_arg takes a list
+    return _params_supported_at_api_base(
+        _supported_chat_params(model, custom_llm_provider, base_model, provider_config, bedrock_route),
+        provider_config.openai_params_unsupported_at_api_base(api_base) if provider_config is not None else (),
+        allowed_openai_param_names(allowed_openai_params),
+    )
+
+
+def _chat_provider_config(model: str, custom_llm_provider: str | None, base_model: str | None) -> BaseConfig | None:
+    if custom_llm_provider is None or custom_llm_provider not in [provider.value for provider in LlmProviders]:
+        return None
+    return ProviderConfigManager.get_provider_chat_config(
+        model=model,
+        provider=LlmProviders(custom_llm_provider),
+        base_model=base_model,
+    )
+
+
+def _supported_chat_params(
+    model: str,
+    custom_llm_provider: str | None,
+    base_model: str | None,
+    provider_config: BaseConfig | None,
+    bedrock_route: BedrockRoute | None,
+) -> tuple[str, ...]:
+    get_supported_openai_params: Final[_SupportedOpenAIParamsGetter] = litellm_utils.get_supported_openai_params
+    supported: Final = (
+        litellm.AmazonConverseConfig().get_supported_openai_params(model=model)
+        if bedrock_route == "converse"
+        and isinstance(provider_config, litellm.AmazonBedrockRuntimeChatCompletionsConfig)
+        else get_supported_openai_params(model=model, custom_llm_provider=custom_llm_provider, base_model=base_model)
+    )
+    if supported is not None:
+        return tuple(supported)
+    fallback_config: Final = litellm.OpenAIConfig().config_for_openai_compatible_provider(model=model)
+    return tuple(fallback_config.get_supported_openai_params(model=model) or ())
+
+
+def supported_chat_params(
+    model: str,
+    custom_llm_provider: str,
+    base_model: str | None,
+    request_params: Mapping[str, object],
+    allowed_openai_params: object,
+    additional_drop_params: Sequence[str] | None,
+    model_info: Mapping[str, object] | None,
+    api_base: str | None,
+) -> frozenset[str]:
+    bedrock_route: Final = (
+        _bedrock_route_for_request(model, request_params, additional_drop_params, model_info)
+        if custom_llm_provider == "bedrock"
+        else None
+    )
+    return frozenset(
+        _chat_params_at_api_base(
+            model,
+            custom_llm_provider,
+            base_model,
+            _chat_provider_config(model, custom_llm_provider, base_model),
+            bedrock_route,
+            api_base,
+            allowed_openai_params,
+        )
+    )
+
+
 def get_optional_params(
     # use the openai defaults
     # https://platform.openai.com/docs/api-reference/chat/create
@@ -6608,11 +6721,13 @@ def get_optional_params(
     _litellm_reasoning_drop_logger: WarningLogger = verbose_logger,
     *,
     best_effort: object = None,
+    api_base: str | None = None,
     **kwargs: object,
 ):
     drop_params = normalize_drop_params(drop_params, best_effort=best_effort)  # rebind-ok: normalize before locals()
     passed_params: Final = locals().copy()
     passed_params.pop("best_effort")
+    passed_params.pop("api_base")
     passed_params.pop("kwargs")
     special_params: Final = kwargs
     # Remove base_model from passed_params so it doesn't interfere with
@@ -6621,13 +6736,7 @@ def get_optional_params(
     passed_params.pop("base_model", None)
     passed_params.pop("model_info", None)
     passed_params.pop("_litellm_reasoning_drop_logger", None)
-    provider_config: BaseConfig | None = None
-    if custom_llm_provider is not None and custom_llm_provider in [provider.value for provider in LlmProviders]:
-        provider_config = ProviderConfigManager.get_provider_chat_config(
-            model=model,
-            provider=LlmProviders(custom_llm_provider),
-            base_model=base_model,
-        )
+    provider_config: Final = _chat_provider_config(model, custom_llm_provider, base_model)
     non_default_params: Final = pre_process_non_default_params(
         passed_params=passed_params,
         special_params=special_params,
@@ -6694,23 +6803,10 @@ def get_optional_params(
         if custom_llm_provider == "bedrock"
         else None
     )
-    get_supported_openai_params: Final[_SupportedOpenAIParamsGetter] = litellm_utils.get_supported_openai_params
-    supported_params = (
-        litellm.AmazonConverseConfig().get_supported_openai_params(model=model)
-        if bedrock_route == "converse"
-        and isinstance(provider_config, litellm.AmazonBedrockRuntimeChatCompletionsConfig)
-        else get_supported_openai_params(model=model, custom_llm_provider=custom_llm_provider, base_model=base_model)
+    supported_params: Final = _chat_params_at_api_base(
+        model, custom_llm_provider, base_model, provider_config, bedrock_route, api_base, allowed_openai_params
     )
-    if supported_params is None:
-        fallback_config: Final = litellm.OpenAIConfig().config_for_openai_compatible_provider(model=model)
-        supported_params = fallback_config.get_supported_openai_params(model=model)
-
-    supported_params = supported_params or []
-    supported_params.extend(allowed_openai_param_names(allowed_openai_params))
-
-    _check_valid_arg(
-        supported_params=supported_params or [],
-    )
+    _check_valid_arg(supported_params=supported_params)
     ## raise exception if provider doesn't support passed in param
     if custom_llm_provider == "anthropic":
         ## check if unsupported param passed in
@@ -6898,7 +6994,12 @@ def get_optional_params(
                     drop_params=bool(drop_params),
                 )
         elif provider_config is not None:
-            optional_params = provider_config.map_openai_params(
+            from litellm.llms.bedrock.chat.mantle.transformation import AmazonMantleConfig
+
+            route_config: Final = (
+                AmazonMantleConfig(model_info=model_info) if bedrock_route == "mantle" else provider_config
+            )
+            optional_params = route_config.map_openai_params(
                 non_default_params=non_default_params,
                 optional_params=optional_params,
                 model=model,
@@ -7052,7 +7153,7 @@ def get_optional_params(
             drop_params=bool(drop_params),
         )
     elif custom_llm_provider == "bedrock_mantle":
-        optional_params = ProviderConfigManager.get_bedrock_mantle_config(model).map_openai_params(
+        optional_params = ProviderConfigManager.get_bedrock_mantle_config(model, model_info).map_openai_params(
             non_default_params=non_default_params,
             optional_params=optional_params,
             model=model,
@@ -7657,8 +7758,10 @@ def get_max_tokens(model: str) -> int | None:
             return None
 
     try:
-        if model in litellm.model_cost and "max_output_tokens" in litellm.model_cost[model]:
-            return litellm.model_cost[model]["max_output_tokens"]
+        if model in litellm.model_cost:
+            entry: Final = _get_model_info_from_model_cost(model)
+            if "max_output_tokens" in entry or entry.get("litellm_provider") in ("coreweave", "wandb"):
+                return litellm.model_cost[model].get("max_output_tokens")
         from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 
         model, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
@@ -7867,7 +7970,7 @@ def _has_registered_price(candidates: Sequence[str], custom_llm_provider: str | 
     )
 
 
-def _model_cost_lookup_order(
+def _own_model_cost_names(
     model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider
 ) -> tuple[str, ...]:
     return (
@@ -7879,6 +7982,33 @@ def _model_cost_lookup_order(
         potential_model_names["stripped_model_name"],
         potential_model_names["provider_prefixed_model_name"],
     )
+
+
+def _model_cost_lookup_order(
+    model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider
+) -> tuple[str, ...]:
+    return (
+        *_own_model_cost_names(model, potential_model_names),
+        *_provider_catalog_name_of_a_served_id(potential_model_names),
+    )
+
+
+def _provider_catalog_name_of_a_served_id(
+    potential_model_names: PotentialModelNamesAndCustomLLMProvider,
+) -> tuple[str, ...]:
+    provider: Final = potential_model_names["custom_llm_provider"]
+    provider_id_prefix: Final = f"{provider}/"
+    split_model: Final = potential_model_names["split_model"]
+    if not split_model.startswith(provider_id_prefix) or not provider_lists_served_model_ids(provider):
+        return ()
+    return (split_model.removeprefix(provider_id_prefix),)
+
+
+def provider_lists_served_model_ids(provider: str) -> bool:
+    if provider not in LlmProvidersSet:
+        return False
+    model_info: Final = ProviderConfigManager.get_provider_model_info(model=None, provider=LlmProviders(provider))
+    return model_info is not None and model_info.lists_served_model_ids()
 
 
 def potential_model_names_in_lookup_order(model: str, custom_llm_provider: str) -> tuple[str, ...]:
@@ -7894,10 +8024,11 @@ def _get_model_info_from_generalization(
 ) -> tuple[str, dict[str, object]] | None:
     """Resolve an unmapped model via the declarative capability generalization rules.
 
-    Tries the same name candidates as the exact lookups, in the same order, and
+    Tries the model's own name candidates, in the exact lookups' order, and
     returns ``(matched_name, model_info)`` for the first candidate matched by at
     least one capability rule, with ``litellm_provider`` backfilled from the
-    provider the caller requested. Rules lose to exact entries: if ANY candidate is
+    provider the caller requested. A served id's catalog name is left out, since it
+    names another model. Rules lose to exact entries: if ANY candidate is
     an exact ``litellm.model_cost`` key (necessarily provider-mismatched, or the
     exact lookups would have returned it), the model is known rather than unmapped,
     and resolving it from rules would hand an unpriced rule-derived entry to
@@ -7905,7 +8036,7 @@ def _get_model_info_from_generalization(
     still had a priced exact name to try. O(number of rules); only call after the
     exact lookups have missed.
     """
-    candidates: Final = _model_cost_lookup_order(model, potential_model_names)
+    candidates: Final = _own_model_cost_names(model, potential_model_names)
     if any(get_model_cost_key(candidate) is not None for candidate in candidates):
         return None
     for candidate in candidates:
@@ -8047,8 +8178,11 @@ def _get_max_position_embeddings(model_name: str) -> int | None:
         return None
 
 
-@VersionCached
-def cached_get_model_info_helper(
+def _model_cost_row_read(model_info: ModelInfoBase) -> int:
+    return row_fingerprint(model_info["key"])
+
+
+def _uncached_get_model_info_helper(
     model: str,
     custom_llm_provider: str | None,
     api_base: str | None = None,
@@ -8065,6 +8199,7 @@ def cached_get_model_info_helper(
     )
 
 
+cached_get_model_info_helper: Final = VersionCached(_uncached_get_model_info_helper, rows_read=_model_cost_row_read)
 _cached_get_model_info_helper = cached_get_model_info_helper
 
 
@@ -8134,6 +8269,7 @@ def get_model_info_helper(
     catalog_only: bool = False,
     preserve_unset_costs: bool = False,
     exact_key: bool = False,
+    own_names_only: bool = False,
 ) -> ModelInfoBase:
     """
     Helper for 'get_model_info'. Separated out to avoid infinite loop caused by returning 'supported_openai_param's
@@ -8146,6 +8282,7 @@ def get_model_info_helper(
         catalog_only=catalog_only,
         preserve_unset_costs=preserve_unset_costs,
         exact_key=exact_key,
+        own_names_only=own_names_only,
     )
     return looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
 
@@ -8160,6 +8297,7 @@ def _look_up_model_info(
     preserve_unset_costs: bool = False,
     declared_keys: AbstractSet[str] = frozenset(),
     exact_key: bool = False,
+    own_names_only: bool = False,
 ) -> ModelInfoBase | FailedLookup[ModelInfoBase]:
     from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 
@@ -8255,14 +8393,21 @@ def _look_up_model_info(
                litellm provider name. Checks "perplexity/perplexity/glm-5.2" if model="perplexity/glm-5.2" and
                custom_llm_provider="perplexity", where 1-6 all read the leading "perplexity/" as the litellm prefix
                and strip it. Tried last so no model that already resolves through 1-6 can change.
+            8. 'split_model' without its repeated provider prefix, for an OpenAI-compatible server's own id that
+               repeats it, on a provider whose live model list returns the server's own ids. Checks "gpt-5.4-nano" if
+               model="openai/openai/gpt-5.4-nano". Tried after 7 for the same reason. Skipped with own_names_only,
+               which registering a deployment's row sets, so its model_info never lands on the row 8 names.
             """
 
+            lookup_names: Final = (
+                _own_model_cost_names(model, potential_model_names)
+                if own_names_only
+                else _model_cost_lookup_order(model, potential_model_names)
+            )
             lookup: Final = (
                 (model, _get_model_info_from_model_cost(key=model))
                 if exact_key
-                else _first_registered_match(
-                    _model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
-                )
+                else _first_registered_match(lookup_names, model_cost_custom_llm_provider)
             )
             key: str | None = lookup[0]
             _model_info: dict[str, Any] | None = lookup[1]
@@ -8602,9 +8747,7 @@ def _look_up_model_info(
                 supports_bedrock_native_structured_output=_model_info.get(
                     "supports_bedrock_native_structured_output", None
                 ),
-                supports_bedrock_native_structured_output_by_default=_model_info.get(
-                    "supports_bedrock_native_structured_output_by_default", None
-                ),
+                supports_bedrock_native_structured_output_by_default=bedrock_native_output_default(_model_info),
                 supports_web_search=_model_info.get("supports_web_search", None),
                 supports_service_tier=_model_info.get("supports_service_tier", None),
                 supports_url_context=_model_info.get("supports_url_context", None),
@@ -8614,6 +8757,7 @@ def _look_up_model_info(
                 supports_legacy_thinking=_model_info.get("supports_legacy_thinking", None),
                 thinking_always_on=_model_info.get("thinking_always_on", None),
                 supports_between_tools_thinking=_model_info.get("supports_between_tools_thinking", None),
+                supports_thinking_block_binding=_model_info.get("supports_thinking_block_binding", None),
                 thinking_on_by_default=_model_info.get("thinking_on_by_default", None),
                 supports_tool_search=_model_info.get("supports_tool_search", None),
                 supports_per_turn_control=_model_info.get("supports_per_turn_control", None),
@@ -8628,6 +8772,7 @@ def _look_up_model_info(
                 supports_low_reasoning_effort=_model_info.get("supports_low_reasoning_effort", None),
                 supports_xhigh_reasoning_effort=_model_info.get("supports_xhigh_reasoning_effort", None),
                 supports_max_reasoning_effort=_model_info.get("supports_max_reasoning_effort", None),
+                supports_persistent_reasoning=_model_info.get("supports_persistent_reasoning", None),
                 reasoning_effort_levels=_model_info.get("reasoning_effort_levels", None),
                 reasoning_modes=_model_info.get("reasoning_modes", None),
                 reasoning_contexts=_model_info.get("reasoning_contexts", None),
@@ -8713,6 +8858,11 @@ def looks_up_model_info_at_runtime(model: str | None, custom_llm_provider: str |
     return provider in PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS
 
 
+def _model_info_comes_from_a_server(model: str | None, custom_llm_provider: str | None) -> bool:
+    provider: Final = custom_llm_provider or (model or "").partition("/")[0]
+    return provider in PROVIDERS_WHOSE_MODEL_INFO_COMES_FROM_A_SERVER
+
+
 def model_info_lookup_api_key(model: str | None, custom_llm_provider: str | None, api_key: str | None) -> str | None:
     return api_key if looks_up_model_info_at_runtime(model, custom_llm_provider) else None
 
@@ -8741,8 +8891,7 @@ def sent_bearer_credential(headers: object, api_key: object) -> str | None:
     return token.strip() or None if scheme.lower() == "bearer" else None
 
 
-@VersionCached
-def _cached_get_model_info(
+def _uncached_get_model_info(
     model: str,
     custom_llm_provider: str | None = None,
     api_base: str | None = None,
@@ -8751,8 +8900,18 @@ def _cached_get_model_info(
     return _build_model_info(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key)
 
 
-@VersionCached
-def get_catalog_model_info(model: str, custom_llm_provider: str | None = None) -> ModelInfo | FailedLookup[ModelInfo]:
+_cached_get_model_info: Final = VersionCached(
+    _uncached_get_model_info, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
+)
+_cached_get_server_derived_model_info: Final = VersionCached(_uncached_get_model_info)
+
+
+_cached_server_model_info: Final = VersionCached(_build_model_info, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE)
+
+
+def _uncached_get_catalog_model_info(
+    model: str, custom_llm_provider: str | None = None
+) -> ModelInfo | FailedLookup[ModelInfo]:
     """``get_model_info`` read from the cost map alone, never asking a provider's server about the model."""
     from litellm.cost.shared.batch_rates import with_batch_rates
 
@@ -8760,14 +8919,24 @@ def get_catalog_model_info(model: str, custom_llm_provider: str | None = None) -
     return FailedLookup(with_batch_rates(built.value)) if isinstance(built, FailedLookup) else with_batch_rates(built)
 
 
-@VersionCached
-def _cached_model_info_with_batch_rates(
+get_catalog_model_info: Final = VersionCached(
+    _uncached_get_catalog_model_info, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
+)
+
+
+def _uncached_model_info_with_batch_rates(
     model: str, custom_llm_provider: str | None = None, api_base: str | None = None
 ) -> ModelInfo | FailedLookup[ModelInfo]:
     from litellm.cost.shared.batch_rates import with_batch_rates
 
     built: Final = _build_model_info(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base)
     return FailedLookup(with_batch_rates(built.value)) if isinstance(built, FailedLookup) else with_batch_rates(built)
+
+
+_cached_model_info_with_batch_rates: Final = VersionCached(
+    _uncached_model_info_with_batch_rates, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
+)
+_cached_server_derived_model_info_with_batch_rates: Final = VersionCached(_uncached_model_info_with_batch_rates)
 
 
 def get_model_info(
@@ -8857,22 +9026,29 @@ def get_model_info(
     if api_key is not None:
         built: Final = _build_model_info(model, custom_llm_provider, api_base, api_key)
         return with_batch_rates(built.value if isinstance(built, FailedLookup) else built)
-    if not looks_up_model_info_at_runtime(model, custom_llm_provider):
+    if not _model_info_comes_from_a_server(model, custom_llm_provider):
         return _cached_model_info_with_batch_rates(model, custom_llm_provider)
-    return _cached_model_info_with_batch_rates(model, custom_llm_provider, api_base)
+    if not looks_up_model_info_at_runtime(model, custom_llm_provider):
+        return _cached_server_derived_model_info_with_batch_rates(model, custom_llm_provider)
+    return _cached_server_derived_model_info_with_batch_rates(model, custom_llm_provider, api_base)
 
 
 def get_model_info_for_call(
     model: str, custom_llm_provider: str | None, api_base: str | None, api_key: str | None
 ) -> ModelInfo:
-    if not looks_up_model_info_at_runtime(model, custom_llm_provider):
+    if not _model_info_comes_from_a_server(model, custom_llm_provider):
         return _cached_get_model_info(model, custom_llm_provider)
-    return _cached_get_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
+    if not looks_up_model_info_at_runtime(model, custom_llm_provider):
+        return _cached_get_server_derived_model_info(model, custom_llm_provider)
+    return _cached_server_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
 
 
 def _clear_model_info_caches() -> None:
     _cached_get_model_info.cache_clear()
+    _cached_get_server_derived_model_info.cache_clear()
+    _cached_server_model_info.cache_clear()
     _cached_model_info_with_batch_rates.cache_clear()
+    _cached_server_derived_model_info_with_batch_rates.cache_clear()
 
 
 get_model_info.cache_clear = _clear_model_info_caches
@@ -9383,6 +9559,9 @@ def validate_environment(
                 keys_in_environment = True
             else:
                 missing_keys.append("NEBIUS_API_KEY")
+        elif custom_llm_provider == "coreweave":
+            if not any(os.environ.get(name) for name in _provider_api_key_env_vars(custom_llm_provider)):
+                missing_keys.append("FORGE_API_KEY")
         elif custom_llm_provider == "wandb":
             if "WANDB_API_KEY" in os.environ:
                 keys_in_environment = True
@@ -10240,7 +10419,7 @@ def _infer_valid_provider_from_env_vars(
 
 
 def _provider_listing_params(
-    custom_llm_provider: str, litellm_params: LiteLLM_Params | None
+    custom_llm_provider: str, litellm_params: LiteLLM_Params | None, configured_params: LiteLLM_Params | None = None
 ) -> Mapping[str, object] | None:
     if litellm_params is None:
         return None
@@ -10251,7 +10430,10 @@ def _provider_listing_params(
     return {
         **params,
         "api_key": _secret_behind_api_key_reference(
-            api_key, model=litellm_params.model, llm_provider=custom_llm_provider, upstream=params
+            api_key,
+            model=litellm_params.model,
+            llm_provider=custom_llm_provider,
+            upstream=params if configured_params is None else configured_params.model_dump(exclude_none=True),
         ),
     }
 
@@ -10260,6 +10442,7 @@ def _get_valid_models_from_provider_api(
     provider_config: BaseLLMModelInfo,
     custom_llm_provider: str,
     litellm_params: LiteLLM_Params | None = None,
+    configured_params: LiteLLM_Params | None = None,
 ) -> list[str]:
     from litellm.llms.base_llm.auth.provider_oauth import OAuthTokenTimeout
 
@@ -10270,7 +10453,7 @@ def _get_valid_models_from_provider_api(
             if cached_result is not None:
                 return cached_result
             models: Final = provider_config.discover_models(
-                litellm_params=_provider_listing_params(custom_llm_provider, litellm_params)
+                litellm_params=_provider_listing_params(custom_llm_provider, litellm_params, configured_params)
             )
 
             _model_cache.set_cached_model_info(custom_llm_provider, litellm_params, models)
@@ -10286,6 +10469,20 @@ def _get_valid_models_from_provider_api(
             return []
 
 
+def _coreweave_models(provider: str, params: LiteLLM_Params) -> tuple[str, ...]:
+    _, _, api_key, api_base = litellm.get_llm_provider(
+        model=f"{provider}/*", api_key=params.api_key, api_base=params.api_base
+    )
+    if not api_key or not api_base or not api_base.strip():
+        return bundled_provider_models(provider)
+
+    listing_params: Final = params.model_copy(update={"api_key": api_key, "api_base": api_base})
+    ids: Final = _get_valid_models_from_provider_api(
+        litellm.WandbConfig(), provider, listing_params, configured_params=params
+    )
+    return tuple(f"{provider}/{model_id}" for model_id in ids)
+
+
 def bundled_provider_models(provider: str) -> tuple[str, ...]:
     bundled: Final[tuple[str, ...]] = tuple(litellm.models_by_provider.get(provider, ()))
     cost_map: Final = _builtin_cost_map()
@@ -10295,9 +10492,9 @@ def bundled_provider_models(provider: str) -> tuple[str, ...]:
 AZURE_MODEL_PLACEHOLDER: Final = "Azure-LLM"
 
 
-def _resolve_check_provider_endpoint(
+def resolve_check_provider_endpoint(
     check_provider_endpoint: bool | None,
-    litellm_params: LiteLLM_Params,
+    litellm_params: LiteLLM_Params | None,
 ) -> bool:
     if check_provider_endpoint is not None:
         return bool(check_provider_endpoint or litellm.check_provider_endpoint)
@@ -10340,7 +10537,7 @@ def get_valid_models(
             litellm_params.api_base = api_base
         #################################
 
-        resolved_check_provider_endpoint: Final = _resolve_check_provider_endpoint(
+        resolved_check_provider_endpoint: Final = resolve_check_provider_endpoint(
             check_provider_endpoint, litellm_params
         )
         # get keys set in .env
@@ -10355,16 +10552,16 @@ def get_valid_models(
             valid_providers = _infer_valid_provider_from_env_vars(custom_llm_provider)
 
         for provider in valid_providers:
-            provider_config = ProviderConfigManager.get_provider_model_info(
-                model=None,
-                provider=LlmProviders(provider),
-            )
+            provider_enum = LlmProviders(provider)
+            provider_config = ProviderConfigManager.get_provider_model_info(model=None, provider=provider_enum)
 
             if custom_llm_provider and provider != custom_llm_provider:
                 continue
 
             if provider == "azure":
                 valid_models.append(AZURE_MODEL_PLACEHOLDER)
+            elif resolved_check_provider_endpoint and provider in ("coreweave", "wandb"):
+                valid_models.extend(_coreweave_models(provider_enum.value, litellm_params))
             elif provider_config is not None and resolved_check_provider_endpoint:
                 valid_models.extend(
                     _get_valid_models_from_provider_api(
@@ -10811,20 +11008,18 @@ def validate_and_fix_openai_tools(tools: list | None) -> list[dict[str, object]]
 
 def validate_and_fix_thinking_param(
     thinking: AnthropicThinkingParam | bool | None,
-) -> AnthropicThinkingParam | None:
+) -> AnthropicThinkingParam | Literal[False] | None:
     """
-    Coerces bool thinking values (True becomes enabled with the default medium budget, False becomes None)
-    and normalizes camelCase keys in the thinking param to snake_case.
-    Handles clients that send budgetTokens instead of budget_tokens.
+    Coerces thinking=True to enabled with the default medium budget, keeps thinking=False for
+    completion() to resolve once the provider is known, and normalizes camelCase keys in the
+    thinking param to snake_case. Handles clients that send budgetTokens instead of budget_tokens.
     """
     if thinking is True:
         return cast(
             "AnthropicThinkingParam",
             {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET},
         )
-    if thinking is False:
-        return None
-    if thinking is None or not isinstance(thinking, dict):
+    if thinking is None or thinking is False or not isinstance(thinking, dict):
         return thinking
     normalized: Final = dict(thinking)
     if "budgetTokens" in normalized and "budget_tokens" not in normalized:
@@ -11253,10 +11448,10 @@ class ProviderConfigManager:
         return go_chat_config(model)
 
     @staticmethod
-    def get_bedrock_mantle_config(model: str) -> BaseConfig:
+    def get_bedrock_mantle_config(model: str, model_info: Mapping[str, object] | None = None) -> BaseConfig:
         from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
 
-        return bedrock_mantle_chat_config(model)
+        return bedrock_mantle_chat_config(model, model_info)
 
     _get_bedrock_mantle_config = get_bedrock_mantle_config
 
@@ -11460,10 +11655,11 @@ class ProviderConfigManager:
         present_version_params: list[str],
     ) -> BaseRerankConfig:
         if litellm.LlmProviders.COHERE == provider or litellm.LlmProviders.COHERE_CHAT == provider:
-            if should_use_cohere_v1_client(api_base, present_version_params):
-                return litellm.CohereRerankConfig()
-            else:
-                return litellm.CohereRerankV2Config()
+            return (
+                litellm.CohereRerankConfig()
+                if should_use_cohere_v1_client(api_base, present_version_params)
+                else litellm.CohereRerankV2Config()
+            )
         elif litellm.LlmProviders.AZURE_AI == provider:
             return litellm.AzureAIRerankConfig()
         elif litellm.LlmProviders.INFINITY == provider:
@@ -11488,6 +11684,10 @@ class ProviderConfigManager:
             return get_nvidia_nim_rerank_config(model)
         elif litellm.LlmProviders.VERTEX_AI == provider:
             return ProviderConfigManager._get_vertex_ai_rerank_config_cached()
+        elif litellm.LlmProviders.SAGEMAKER == provider:
+            from litellm.llms.sagemaker.rerank.transformation import SagemakerRerankConfig
+
+            return SagemakerRerankConfig()
         elif litellm.LlmProviders.FIREWORKS_AI == provider:
             return litellm.FireworksAIRerankConfig()
         elif litellm.LlmProviders.VOYAGE == provider:
@@ -12015,7 +12215,7 @@ class ProviderConfigManager:
             from litellm.llms.anthropic_google_cloud.count_tokens import anthropic_google_cloud_token_counter
 
             return anthropic_google_cloud_token_counter()
-        model_info: Final = ProviderConfigManager.get_provider_model_info(model=model, provider=provider)
+        model_info: Final = ProviderConfigManager.get_provider_token_counter_model_info(model=model, provider=provider)
         return None if model_info is None else model_info.get_token_counter()
 
     @staticmethod
@@ -12087,6 +12287,15 @@ class ProviderConfigManager:
 
             return OpenRouterModelInfo()
         return None
+
+    @staticmethod
+    def get_provider_token_counter_model_info(model: str, provider: LlmProviders) -> BaseLLMModelInfo | None:
+        if provider == LlmProviders.BEDROCK_MANTLE:
+            from litellm.llms.bedrock.common_utils import BedrockModelInfo
+            from litellm.llms.bedrock_mantle.common_utils import is_mantle_claude_model
+
+            return BedrockModelInfo() if is_mantle_claude_model(model) else None
+        return ProviderConfigManager.get_provider_model_info(model=model, provider=provider)
 
     @staticmethod
     def get_provider_passthrough_config(
@@ -12611,7 +12820,7 @@ class ProviderConfigManager:
         if LlmProviders.ELEVENLABS == provider:
             from litellm.llms.elevenlabs.realtime.transformation import elevenlabs_realtime_config
 
-            return elevenlabs_realtime_config(litellm_params, drop_params=drop_params)
+            return elevenlabs_realtime_config(litellm_params, model=model, drop_params=drop_params)
         return None
 
     @staticmethod
