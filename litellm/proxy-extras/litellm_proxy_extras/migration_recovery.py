@@ -180,18 +180,6 @@ def baseline_current_schema(
     )
 
 
-_LINE_COMMENT_RE: Final = re.compile(r"--[^\n\r]*")
-_BLOCK_COMMENT_RE: Final = re.compile(r"/\*.*?\*/", re.DOTALL)
-_NO_OP_STATEMENT_RE: Final = re.compile(r"^\s*SELECT\s+1\s*$", re.IGNORECASE)
-
-
-def is_inert_migration(script: str) -> bool:
-    """Whether a migration file changes nothing: only comments and `SELECT 1`, so
-    applying it can neither repeat nor skip a database change."""
-    stripped: Final = _LINE_COMMENT_RE.sub("", _BLOCK_COMMENT_RE.sub("", script))
-    return all(not part.strip() or _NO_OP_STATEMENT_RE.match(part) for part in stripped.split(";"))
-
-
 _SQL_TOKEN_RE: Final = re.compile(
     r"(?P<comment>--[^\n\r]*|/\*(?:(?!/\*).)*?\*/)|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[;,()]|[^'\";,()/-]+|[/-]",
     re.DOTALL,
@@ -205,6 +193,10 @@ _ADD_COLUMN_RE: Final = re.compile(_ADD_COLUMN_IF_NOT_EXISTS, re.IGNORECASE)
 _ADD_COLUMNS_RE: Final = re.compile(
     rf"ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?{_NAME}(?:\.{_NAME})?\s+{_ADD_COLUMN_IF_NOT_EXISTS}",
     re.IGNORECASE,
+)
+_SELECT_ONE_RE: Final = re.compile(r"SELECT\s+1", re.IGNORECASE)
+_CREATE_TABLE_AS_RE: Final = re.compile(
+    rf"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+{_NAME}(?:\.{_NAME})?\s*(?:\(.*?\))?\s*AS\b", re.IGNORECASE
 )
 _ADDITIVE_STATEMENT_RE: Final = re.compile(
     r"SET\s+LOCAL\b.*|SELECT\s+1|CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\b.*|CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\b.*",
@@ -242,7 +234,20 @@ def _statements(script: str) -> tuple[tuple[str, ...], ...] | None:
 def _is_additive(clauses: tuple[str, ...]) -> bool:
     if _ADD_COLUMNS_RE.fullmatch(clauses[0]):
         return all(_ADD_COLUMN_RE.fullmatch(clause) for clause in clauses[1:])
-    return len(clauses) == 1 and _ADDITIVE_STATEMENT_RE.fullmatch(clauses[0]) is not None
+    return (
+        len(clauses) == 1
+        and _ADDITIVE_STATEMENT_RE.fullmatch(clauses[0]) is not None
+        and _CREATE_TABLE_AS_RE.match(clauses[0]) is None
+    )
+
+
+def is_inert_migration(script: str) -> bool:
+    """Whether a migration file changes nothing: only comments and `SELECT 1`, so
+    applying it can neither repeat nor skip a database change."""
+    statements: Final = _statements(script)
+    return statements is not None and all(
+        len(statement) == 1 and _SELECT_ONE_RE.fullmatch(statement[0]) for statement in statements
+    )
 
 
 def is_additive_migration(script: str) -> bool:

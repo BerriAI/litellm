@@ -86,6 +86,7 @@ class TestIsInertMigration:
             "/* c */ ALTER TABLE t ADD COLUMN a TEXT",
             'SELECT 1; DROP INDEX "ix";',
             'SELECT 1; -- why\rDROP INDEX "ix";',
+            'SELECT 1; /* /* */ -- */ DROP INDEX "ix";',
         ),
         ids=(
             "select-2",
@@ -94,6 +95,7 @@ class TestIsInertMigration:
             "alter-after-block-comment",
             "drop-after-select-1",
             "drop-after-a-carriage-return",
+            "drop-after-a-nested-comment",
         ),
     )
     def test_any_statement_is_not_inert(self, script: str):
@@ -122,8 +124,9 @@ class TestIsAdditiveMigration:
             "CREATE TABLE IF NOT EXISTS \"t\" (\"a\" TEXT DEFAULT 'x;y', \"b\" INT REFERENCES \"u\"(\"id\"));",
             'ALTER TABLE "t" ADD COLUMN IF NOT EXISTS "a" TEXT, ADD COLUMN IF NOT EXISTS "b" NUMERIC(10,2);',
             "/* only comments */ -- and SELECT 1\nSELECT 1;",
+            'CREATE TABLE IF NOT EXISTS "t" ("a" INT, "b" INT GENERATED ALWAYS AS ("a" * 2) STORED);',
         ),
-        ids=("index-after-set-local", "semicolon-in-string", "several-added-columns", "inert"),
+        ids=("index-after-set-local", "semicolon-in-string", "several-added-columns", "inert", "generated-column"),
     )
     def test_statements_that_only_create_what_is_missing_are_additive(self, script: str):
         assert is_additive_migration(script) is True
@@ -141,6 +144,7 @@ class TestIsAdditiveMigration:
             'CREATE TABLE IF NOT EXISTS "t" ("a" INT); INSERT INTO "t" VALUES (1);',
             'CREATE TABLE IF NOT EXISTS "t" ("a" INT) /* ( /* nested */ */; DELETE FROM "u";',
             'CREATE TABLE IF NOT EXISTS "t" ("a" INT); -- why\rDELETE FROM "u";',
+            'CREATE TABLE IF NOT EXISTS "t" AS WITH "d" AS (DELETE FROM "u" RETURNING *) SELECT * FROM "d";',
         ),
         ids=(
             "delete-after-dashes-in-a-string",
@@ -153,6 +157,7 @@ class TestIsAdditiveMigration:
             "insert-after-a-table",
             "delete-after-a-nested-comment",
             "delete-after-a-carriage-return",
+            "table-filled-by-a-query",
         ),
     )
     def test_any_statement_that_can_change_existing_state_is_not_additive(self, script: str):
