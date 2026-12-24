@@ -22505,6 +22505,34 @@
               "description": "Additional metadata to include in the request",
               "title": "Metadata"
             },
+            "mint_gateway_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Gateway name you entered in Mint. Required unless api_base is set.",
+              "title": "Mint Gateway Name"
+            },
+            "mint_region": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "us",
+                    "eu"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Region of your Mint tenant. Defaults to us.",
+              "title": "Mint Region"
+            },
             "mock_redacted_text": {
               "anyOf": [
                 {

@@ -12567,6 +12567,9 @@
         "wingback": {
           "description": "Wingback 为 LiteLLM 提供运行时安全防护：通过 Wingback 连接器服务实现 PII 检测、提示词注入防护、有害内容检测和策略执行。"
         },
+        "mint_security": {
+          "description": "Mint Security (mint.security) 根据您在 Mint 中设置的策略检查提示词、回复和工具调用。可记录或阻止密钥和个人数据。如需同时检查 MCP 工具，请添加 pre_mcp_call 和 post_mcp_call 模式。"
+        },
         "airia": {
           "description": "Airia AI 安全与治理平台。提供针对提示词注入、数据泄露防护和负责任 AI 的运行时护栏，作用于每一条提示词和响应。"
         },

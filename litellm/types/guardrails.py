@@ -47,6 +47,9 @@ from litellm.types.proxy.guardrails.guardrail_hooks.ibm import (
 from litellm.types.proxy.guardrails.guardrail_hooks.litellm_content_filter import (
     ContentFilterCategoryConfig,
 )
+from litellm.types.proxy.guardrails.guardrail_hooks.mint_security import (
+    MintSecurityGuardrailConfigModel,
+)
 from litellm.types.proxy.guardrails.guardrail_hooks.ovalix import (
     OvalixGuardrailConfigModel,
 )
@@ -165,6 +168,7 @@ class SupportedGuardrailIntegrations(Enum):
     DECISION_MODEL = "decision_model"
     COLLIEAI = "collieai"
     REALMLABS = "realmlabs"
+    MINT_SECURITY = "mint-security"
 
 
 class Role(Enum):
@@ -1472,6 +1476,7 @@ class LitellmParams(  # pyright: ignore[reportIncompatibleVariableOverride]  # o
     RecoConfigModel,
     Agent365GuardrailConfigModel,
     WingbackGuardrailConfigModel,
+    MintSecurityGuardrailConfigModel,
 ):
     guardrail: str = Field(description="The type of guardrail integration to use")
     decision_model: str | None = Field(
