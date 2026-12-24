@@ -18,6 +18,8 @@ interface AgentsTableProps {
   agents: Agent[];
   isLoading: boolean;
   isAdmin: boolean;
+  /** The caller can propose changes, including to agents this list does not show them. */
+  canPropose?: boolean;
   healthCheckEnabled: boolean;
   isHealthCheckLoading: boolean;
   onHealthCheckToggle: (checked: boolean) => void;
@@ -27,18 +29,21 @@ interface AgentsTableProps {
 
 const DEFAULT_SORTING: SortingState = [{ id: "created_at", desc: true }];
 
-function EmptyState({ isFiltered }: { isFiltered: boolean }) {
+function EmptyState({ isFiltered, pointToProposals }: { isFiltered: boolean; pointToProposals: boolean }) {
   const { t } = useTranslation();
+  const none = pointToProposals
+    ? { title: t("agents.table.empty.memberTitle"), description: t("agents.table.empty.memberDescription") }
+    : { title: t("agents.table.empty.title"), description: t("agents.table.empty.description") };
   return (
     <div className="flex flex-col items-center gap-1 py-6">
       <div className="mb-1 flex size-10 items-center justify-center rounded-lg bg-muted">
         <Bot className="size-5 text-muted-foreground" />
       </div>
       <div className="text-sm font-medium text-foreground">
-        {isFiltered ? t("agents.table.empty.filteredTitle") : t("agents.table.empty.title")}
+        {isFiltered ? t("agents.table.empty.filteredTitle") : none.title}
       </div>
       <div className="text-sm text-muted-foreground">
-        {isFiltered ? t("agents.table.empty.filteredDescription") : t("agents.table.empty.description")}
+        {isFiltered ? t("agents.table.empty.filteredDescription") : none.description}
       </div>
     </div>
   );
@@ -48,6 +53,7 @@ const AgentsTable: React.FC<AgentsTableProps> = ({
   agents,
   isLoading,
   isAdmin,
+  canPropose = false,
   healthCheckEnabled,
   isHealthCheckLoading,
   onHealthCheckToggle,
@@ -83,7 +89,7 @@ const AgentsTable: React.FC<AgentsTableProps> = ({
       onSortingChange={setSorting}
       isLoading={isLoading}
       loadingMessage={t("agents.table.loading")}
-      noDataMessage={<EmptyState isFiltered={agents.length > 0} />}
+      noDataMessage={<EmptyState isFiltered={agents.length > 0} pointToProposals={canPropose && !isAdmin} />}
       size="compact"
       toolbar={() => (
         <div className="flex flex-wrap items-center justify-between gap-2">

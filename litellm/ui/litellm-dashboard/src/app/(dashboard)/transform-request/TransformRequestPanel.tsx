@@ -8,6 +8,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { transformRequestCall } from "@/components/networking";
 import { toast } from "@/lib/toast";
+import { formatRawRequestCurl } from "@/utils/curlUtils";
 
 interface TransformRequestPanelProps {
   accessToken: string | null;
@@ -34,33 +35,6 @@ const TransformRequestPanel: React.FC<TransformRequestPanelProps> = ({ accessTok
 
   const [transformedResponse, setTransformedResponse] = useState("");
   const [isLoading, setIsLoading] = useState(false);
-
-  // Function to format curl command from API response parts
-  const formatCurlCommand = (
-    apiBase: string,
-    requestBody: Record<string, any>,
-    requestHeaders: Record<string, string>,
-  ) => {
-    // Format the request body as nicely indented JSON with 2 spaces
-    const formattedBody = JSON.stringify(requestBody, null, 2)
-      // Add additional indentation for the entire body
-      .split("\n")
-      .map((line) => `  ${line}`)
-      .join("\n");
-
-    // Build headers string with consistent indentation
-    const headerString = Object.entries(requestHeaders)
-      .map(([key, value]) => `-H '${key}: ${value}'`)
-      .join(" \\\n  ");
-
-    // Build the curl command with consistent indentation
-    return `curl -X POST \\
-  ${apiBase} \\
-  ${headerString ? `${headerString} \\\n  ` : ""}-H 'Content-Type: application/json' \\
-  -d '{
-${formattedBody}
-  }'`;
-  };
 
   // Function to handle the transform request
   const handleTransform = async () => {
@@ -95,7 +69,7 @@ ${formattedBody}
       // Check if the response has the expected fields
       if (data.raw_request_api_base && data.raw_request_body) {
         // Format the curl command with the separate parts
-        const formattedCurl = formatCurlCommand(
+        const formattedCurl = formatRawRequestCurl(
           data.raw_request_api_base,
           data.raw_request_body,
           data.raw_request_headers || {},

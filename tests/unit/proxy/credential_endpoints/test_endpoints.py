@@ -32,6 +32,7 @@ from litellm.llms.github_copilot.per_user_auth import _SESSION_CACHE, _session_c
 from litellm.models.credentials import (
     CreateCredentialItem,
     CredentialSource,
+    ResolvedCredentialItem,
     UpdateCredentialItem,
     UserConnectionFlowHandle,
 )
@@ -51,6 +52,7 @@ from litellm.proxy.credential_endpoints.endpoints import (
     update_credential,
 )
 from litellm.proxy.proxy_server import app
+from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.types.utils import CredentialItem
 
 client = TestClient(app)
@@ -1140,7 +1142,9 @@ class TestNonAdminCannotPersistWifFieldsOnCredential:
         stored = CredentialItem(credential_name="existing", credential_values={"api_key": "sk-old"}, credential_info={})
         update_by_name = AsyncMock(return_value=None)
         router = MagicMock()
-        router.registry.return_value.deployment.return_value = {"model_name": "claude-opus-5-5"}
+        router.registry.return_value.deployment.return_value = Deployment(
+            model_name="claude-opus-5-5", litellm_params=LiteLLM_Params(model="claude-opus-5-5")
+        )
         router.registry.return_value.credentials.return_value = {
             "anthropic_keycloak_token_url": "https://keycloak.internal/token",
             "anthropic_keycloak_client_secret_ref": "os.environ/KEYCLOAK_CLIENT_SECRET",
@@ -1160,7 +1164,9 @@ class TestNonAdminCannotPersistWifFieldsOnCredential:
         stored = CredentialItem(credential_name="existing", credential_values={"api_key": "sk-old"}, credential_info={})
         update_by_name = AsyncMock(return_value=None)
         router = MagicMock()
-        router.registry.return_value.deployment.return_value = {"model_name": "claude-opus-5-5"}
+        router.registry.return_value.deployment.return_value = Deployment(
+            model_name="claude-opus-5-5", litellm_params=LiteLLM_Params(model="claude-opus-5-5")
+        )
         router.registry.return_value.credentials.return_value = {
             "anthropic_keycloak_token_url": "https://keycloak.internal/token"
         }
@@ -2097,7 +2103,9 @@ def test_update_credential_resolves_credential_values_from_model_id_like_create(
     )
     update_by_name = AsyncMock(return_value=None)
     router = MagicMock()
-    router.registry.return_value.deployment.return_value = {"model_name": "gpt-5.2"}
+    router.registry.return_value.deployment.return_value = Deployment(
+        model_name="gpt-5.2", litellm_params=LiteLLM_Params(model="gpt-5.2")
+    )
     router.registry.return_value.credentials.return_value = {"api_key": "sk-from-deployment"}
     credential_store(find_by_name=AsyncMock(return_value=stored), update_by_name=update_by_name, llm_router=router)
 
@@ -4262,3 +4270,271 @@ def test_invalid_uploaded_app_key_is_rejected_without_echoing_it(
     assert response.status_code == 400
     assert pem not in response.text
     create.assert_not_awaited()
+
+
+_PROVIDER_KEY_ENV: Final = "CREDENTIAL_ENDPOINT_REFERENCE_KEY"
+_PROVIDER_KEY_REFERENCE: Final = f"os.environ/{_PROVIDER_KEY_ENV}"
+
+
+def _masked(values: dict[str, object]) -> dict[str, object]:
+    return get_masked_values(values, unmasked_length=4, number_of_asterisks=4)
+
+
+def test_a_credential_saved_with_a_reference_serves_the_secret_and_reads_back_the_reference(
+    credential_store: _InstallCredentialStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(_PROVIDER_KEY_ENV, "secret-read-through-the-reference")
+    credential_store(create=AsyncMock(return_value=None))
+
+    created = _post_credential(
+        {
+            "credential_name": "vault-cred",
+            "credential_values": {"api_key": _PROVIDER_KEY_REFERENCE},
+            "credential_info": {},
+        }
+    )
+    listed = _list_credentials()
+    by_name = _call_as("GET", "/credentials/by_name/vault-cred")
+
+    assert (created.status_code, CredentialAccessor.get_credential_values("vault-cred")) == (
+        200,
+        {"api_key": "secret-read-through-the-reference"},
+    )
+    assert [credential["credential_values"] for credential in listed.json()["credentials"]] == [
+        _masked({"api_key": _PROVIDER_KEY_REFERENCE})
+    ]
+    assert by_name.json()["credential_values"] == _masked({"api_key": _PROVIDER_KEY_REFERENCE})
+
+
+def test_editing_a_credential_that_holds_a_reference_keeps_the_reference_and_serves_the_secret(
+    credential_store: _InstallCredentialStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(_PROVIDER_KEY_ENV, "secret-read-through-the-reference")
+    served = CredentialItem(
+        credential_name="vault-cred", credential_values={"api_key": _PROVIDER_KEY_REFERENCE}, credential_info={}
+    )
+    loaded_before = ResolvedCredentialItem(
+        credential_name="vault-cred",
+        credential_values={"api_key": "secret-read-through-the-reference"},
+        credential_info={},
+        references={"api_key": _PROVIDER_KEY_REFERENCE},
+    )
+    update_by_name = _serve_credential(credential_store, served, in_memory=(loaded_before,))
+
+    response = _patch_credential(
+        "vault-cred", {"credential_values": {"api_base": "https://provider.example"}, "credential_info": {}}
+    )
+
+    loaded = CredentialAccessor.find_credential("vault-cred")
+    assert response.status_code == 200, response.text
+    assert loaded is not None
+    assert (_written_values(update_by_name), loaded.credential_values, loaded.written_values) == (
+        {"api_key": _PROVIDER_KEY_REFERENCE, "api_base": "https://provider.example"},
+        {"api_key": "secret-read-through-the-reference", "api_base": "https://provider.example"},
+        {"api_key": _PROVIDER_KEY_REFERENCE, "api_base": "https://provider.example"},
+    )
+
+
+@pytest.mark.parametrize("auth, expected_status", [(_as_admin, 200), (_as_non_admin, 403)])
+@pytest.mark.parametrize("write", ["create", "update"])
+def test_only_a_proxy_admin_can_add_a_reference_to_a_credential(
+    credential_store: _InstallCredentialStore,
+    auth: Callable[[], UserAPIKeyAuth],
+    expected_status: int,
+    write: str,
+) -> None:
+    served = CredentialItem(
+        credential_name="plain-cred", credential_values={"api_key": "<API_KEY>"}, credential_info={}
+    )
+    update_by_name = AsyncMock(return_value=None)
+    create = AsyncMock(return_value=None)
+    credential_store(
+        find_by_name=AsyncMock(side_effect=lambda name: _encrypted_row(served) if name == "plain-cred" else None),
+        update_by_name=update_by_name,
+        create=create,
+    )
+    body = {"credential_values": {"api_key": _PROVIDER_KEY_REFERENCE}, "credential_info": {}}
+
+    response = (
+        _post_credential({**body, "credential_name": "new-cred"}, auth=auth)
+        if write == "create"
+        else _patch_credential("plain-cred", body, auth=auth)
+    )
+
+    assert response.status_code == expected_status, response.text
+    assert (update_by_name.await_count + create.await_count) == (expected_status == 200)
+
+
+@pytest.mark.parametrize("auth, expected_status", [(_as_admin, 200), (_as_non_admin, 403)])
+@pytest.mark.parametrize(
+    "edited_values",
+    [{"api_base": "https://provider.example"}, {"api_key": None, "api_base": "https://provider.example"}],
+    ids=["new-api-base", "null-api-key-and-new-api-base"],
+)
+def test_only_a_proxy_admin_can_edit_a_credential_that_holds_a_reference(
+    credential_store: _InstallCredentialStore,
+    auth: Callable[[], UserAPIKeyAuth],
+    expected_status: int,
+    edited_values: dict[str, str | None],
+) -> None:
+    served = CredentialItem(
+        credential_name="vault-cred", credential_values={"api_key": _PROVIDER_KEY_REFERENCE}, credential_info={}
+    )
+    update_by_name = _serve_credential(credential_store, served)
+
+    response = _patch_credential(
+        "vault-cred",
+        {"credential_values": edited_values, "credential_info": {}},
+        auth=auth,
+    )
+
+    assert (response.status_code, update_by_name.await_count) == (expected_status, int(expected_status == 200))
+
+
+def test_get_credential_by_model_shows_the_reference_its_named_credential_holds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.credential_endpoints.endpoints import get_credential_by_model
+
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            ResolvedCredentialItem(
+                credential_name="vault-cred",
+                credential_values={"api_key": "secret-read-through-the-reference"},
+                credential_info={},
+                references={"api_key": _PROVIDER_KEY_REFERENCE},
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "gpt",
+                    "litellm_params": {"model": "openai/gpt-4o-mini", "litellm_credential_name": "vault-cred"},
+                    "model_info": {"id": "dep-1"},
+                }
+            ]
+        ),
+    )
+
+    credential: Final = asyncio.run(
+        get_credential_by_model(
+            MagicMock(), MagicMock(), "dep-1", UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+        )
+    )
+
+    assert credential.credential_values["api_key"] == _masked({"api_key": _PROVIDER_KEY_REFERENCE})["api_key"]
+
+
+def _personal_claude():
+    return CredentialItem(
+        credential_name="personal",
+        credential_info={"custom_llm_provider": "Anthropic"},
+        credential_values={"anthropic_auth_type": "claude_code_per_user"},
+    )
+
+
+def test_personal_claude_connection_only_compares_the_authenticated_users_encrypted_identity(monkeypatch):
+    from datetime import datetime, timezone
+
+    from litellm.models.credentials import ClaudeCodeIdentity
+
+    path: Final = "/credentials/personal/user_connection/claude_code"
+    body: Final = {"account_hash": "a" * 64, "action": "check"}
+    table: Final = _patch_user_connection_env(monkeypatch, [_personal_claude()])
+    assert _call_as("POST", path, body, auth=_as_user()).json() == {"connected": False}
+    table.upsert.assert_not_called()
+    row: Final = SimpleNamespace(
+        credential_name="personal",
+        updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        provider="anthropic",
+        credential_b64=upc._encode(ClaudeCodeIdentity(account_hash=body["account_hash"])),
+    )
+    table.find_unique.return_value = row
+    table.find_many.return_value = [row]
+    connected: Final = _call_as("POST", path, {**body, "action": "connect"}, auth=_as_user())
+    assert connected.json() == {"connected": True}
+    created: Final = table.upsert.await_args.kwargs["data"]["create"]
+    assert created["user_id"] == "user-a" and created["provider"] == "anthropic"
+    assert body["account_hash"] not in created["credential_b64"]
+    assert upc.decode_user_provider_credential(created["credential_b64"]) is None
+    assert _call_as("POST", path, {**body, "account_hash": "b" * 64}, auth=_as_user()).json() == {"connected": False}
+    listed: Final = _call_as("GET", "/credentials/user_connections", auth=_as_user())
+    assert listed.json()["connections"][0]["connected"] is True
+    assert body["account_hash"] not in listed.text and row.credential_b64 not in listed.text
+    table.find_unique.return_value = None
+    assert _call_as("POST", path, body, auth=_as_user("user-b")).json() == {"connected": False}
+    table.find_unique.assert_awaited_with(
+        where={"user_id_credential_name": {"user_id": "user-b", "credential_name": "personal"}}
+    )
+    assert _call_as("DELETE", "/credentials/personal/user_connection", auth=_as_user("user-b")).status_code == 200
+    table.delete_many.assert_awaited_with(
+        where={"user_id": "user-b", "credential_name": "personal", "provider": "anthropic"}
+    )
+
+
+def test_claude_connections_reject_other_providers_and_caller_identity_overrides(monkeypatch):
+    table: Final = _patch_user_connection_env(monkeypatch, [_personal_claude(), _per_user_credential()])
+    path: Final = "/credentials/personal/user_connection/claude_code"
+    body: Final = {"account_hash": "b" * 64, "action": "connect"}
+    assert _call_as("POST", path, body, auth=_as_admin).status_code == 401
+    assert _call_as("POST", path, {**body, "user_id": "another"}, auth=_as_user()).status_code == 422
+    assert _call_as("POST", path, {**body, "access_token": "secret"}, auth=_as_user()).status_code == 422
+    assert _call_as("POST", path.replace("personal", "copilot-cred"), body, auth=_as_user()).status_code == 404
+    assert _call_as("POST", "/credentials/personal/user_connection/start", auth=_as_user()).status_code == 404
+    table.upsert.assert_not_called()
+
+
+def test_personal_claude_connection_cannot_be_used_as_a_shared_model_key(monkeypatch):
+    from litellm.utils import with_named_credential
+
+    _patch_user_connection_env(monkeypatch, [_personal_claude()])
+    with pytest.raises(litellm.BadRequestError, match="local Claude Code client"):
+        with_named_credential(
+            {"litellm_credential_name": "personal", "api_key": "fallback", "anthropic_auth_type": "api_key"}
+        )
+
+
+def test_personal_claude_disconnect_without_redis(monkeypatch):
+    table: Final = _patch_user_connection_env(monkeypatch, [_personal_claude()])
+    cache_write: Final = AsyncMock(return_value=False)
+    monkeypatch.setattr(
+        "litellm.proxy.credential_endpoints.endpoints.invalidate_user_provider_credential_cache", cache_write
+    )
+    response: Final = _call_as("DELETE", "/credentials/personal/user_connection", auth=_as_user())
+    assert response.status_code == 200, response.text
+    table.delete_many.assert_awaited_once_with(
+        where={"user_id": "user-a", "credential_name": "personal", "provider": "anthropic"}
+    )
+    cache_write.assert_not_awaited()
+
+
+@pytest.mark.parametrize("drop_old_mode", [False, True])
+def test_personal_claude_link_is_purged_on_switch_to_copilot(drop_old_mode):
+    from litellm.proxy import proxy_server
+
+    with _repository_holding(_personal_claude()):
+        table: Final = MagicMock()
+        table.find_many = AsyncMock(return_value=[])
+        table.delete_many = AsyncMock(return_value=None)
+        proxy_server.prisma_client.db.litellm_userprovidercredentials = table
+        proxy_server.prisma_client.writer_db = proxy_server.prisma_client.db
+        response: Final = _patch_credential(
+            "personal",
+            {
+                "credential_info": {"custom_llm_provider": "github_copilot"},
+                "credential_values": {"github_copilot_auth_type": "per_user_oauth"},
+                "credential_values_to_delete": ["anthropic_auth_type"] if drop_old_mode else [],
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    table.delete_many.assert_awaited_once_with(where={"credential_name": "personal"})

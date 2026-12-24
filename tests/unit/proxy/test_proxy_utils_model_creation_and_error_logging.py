@@ -524,6 +524,10 @@ _SYSTEMONE_REQUEST: Final[Mapping[str, object]] = {
     "state": {"message": "PROMPT-CANARY"},
     "questions": {"billing": {"type": "noul", "instructions": "Is this a billing request?"}},
 }
+_GOOGLE_DECISIONS_REQUEST: Final[Mapping[str, object]] = {
+    "input": [{"type": "text", "text": "PROMPT-CANARY"}],
+    "questions": {"billing": {"type": "noul", "instructions": "Is this a billing request?"}},
+}
 
 
 async def _rejected_request_log(
@@ -573,8 +577,9 @@ async def _rejected_request_log(
         ("/decisions", "adecisions", {**_DECISION_REQUEST, "prompt_cache_key": "tenant-7", "audio": []}),
         ("/v1/systemone", "asystemone", _SYSTEMONE_REQUEST),
         ("/systemone", "asystemone", {**_SYSTEMONE_REQUEST, "images": [{"url": "https://example.com/a.png"}]}),
+        ("/v1beta/decisions", "asystemone", _GOOGLE_DECISIONS_REQUEST),
     ],
-    ids=["v1_decisions", "decisions_with_cache_key", "v1_systemone", "systemone_with_images"],
+    ids=["v1_decisions", "decisions_with_cache_key", "v1_systemone", "systemone_with_images", "google_decisions"],
 )
 async def test_proxy_only_error_log_keeps_the_decision_request_as_the_logged_messages(
     route: str,
@@ -589,6 +594,19 @@ async def test_proxy_only_error_log_keeps_the_decision_request_as_the_logged_mes
     (message,) = details["messages"]
     assert message["role"] == "user"
     assert json.loads(message["content"]) == {name: value for name, value in caller_fields.items() if value != []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_logging_object", [False, True], ids=["rejected_before_setup", "rejected_after_setup"])
+async def test_proxy_only_error_log_of_a_systemone_request_leaves_out_a_field_systemone_does_not_take(
+    with_logging_object: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    details: Final = await _rejected_request_log(
+        "/v1/systemone", "asystemone", {**_SYSTEMONE_REQUEST, "input": "STRAY-CANARY"}, with_logging_object, monkeypatch
+    )
+
+    (message,) = details["messages"]
+    assert json.loads(message["content"]) == _SYSTEMONE_REQUEST
 
 
 @pytest.mark.asyncio
@@ -2389,6 +2407,7 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
 from typing import cast
 
 import litellm
+from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.proxy.utils import create_model_info_response
 from litellm.types.router import DeploymentModelListingInfo
 from litellm.types.utils import ModelInfo, ModelResponse, Usage
@@ -6404,3 +6423,52 @@ def test_create_model_info_response_keeps_supported_endpoints_off_names_sharing_
         "catalog-embed": ("/v1/embeddings",),
         "catalog-chat": None,
     }
+
+
+def test_create_model_info_response_resolves_each_deployment_once_across_listings_wider_than_the_model_info_cache():
+    names = tuple(f"listed-{index}" for index in range(DEFAULT_MAX_LRU_CACHE_SIZE + 1))
+    router = litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-key"}} for name in names
+        ]
+    )
+
+    def list_models():
+        return tuple(create_model_info_response(model_id=name, provider="openai", llm_router=router) for name in names)
+
+    first_listing = list_models()
+    resolved_by_first_listing = router.registry().deployment_model_info_cache().cache_info().misses
+
+    assert resolved_by_first_listing == len(names)
+    assert list_models() == first_listing
+    assert router.registry().deployment_model_info_cache().cache_info().misses == resolved_by_first_listing
+
+
+def test_create_model_info_response_reads_supported_endpoints_per_model_when_deployments_share_an_id(monkeypatch):
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    catalog_row = {"litellm_provider": "openai", "mode": "chat"}
+    litellm.register_model(
+        {
+            "openai/shared-id-first": {**catalog_row, "supported_endpoints": ["/v1/first"]},
+            "openai/shared-id-second": {**catalog_row, "supported_endpoints": ["/v1/second"]},
+        }
+    )
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": f"openai/{name}", "api_key": "test-key"},
+                "model_info": {"id": "shared-id"},
+            }
+            for name in ("shared-id-first", "shared-id-second")
+        ]
+    )
+
+    listed = {
+        name: create_model_info_response(model_id=name, provider="openai", llm_router=router).get(
+            "supported_endpoints"
+        )
+        for name in ("shared-id-first", "shared-id-second")
+    }
+
+    assert listed == {"shared-id-first": ("/v1/first",), "shared-id-second": ("/v1/second",)}

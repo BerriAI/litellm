@@ -2,7 +2,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 import httpx
@@ -43,6 +43,7 @@ GRAPH_SCOPE: Final = "https://graph.microsoft.com/.default"
 SCOPE_CACHE_TTL_SECONDS: Final = 3600.0
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_OBJECT_TUPLE: Final = TypeAdapter(tuple[object, ...])
 
 
 class GraphTokenResponse(TypedDict):
@@ -481,6 +482,35 @@ class PurviewGuardrailBase:
 
         return args
 
+    @staticmethod
+    def _sequence_items(value: object) -> tuple[object, ...]:
+        if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+            return _OBJECT_TUPLE.validate_python(value)
+        return ()
+
+    @classmethod
+    def _extract_reasoning_text_from_message(cls, message: object) -> tuple[str, ...]:
+        msg_map: Final = as_str_mapping(message)
+        if msg_map is None:
+            return ()
+        reasoning_content: Final = msg_map.get("reasoning_content")
+        reasoning_texts: Final = (
+            (reasoning_content.strip(),) if isinstance(reasoning_content, str) and reasoning_content.strip() else ()
+        )
+        thinking_blocks: Final = (
+            *cls._sequence_items(msg_map.get("thinking_blocks")),
+            *cls._sequence_items(msg_map.get("content")),
+        )
+        block_texts: Final = tuple(
+            thinking.strip()
+            for item in thinking_blocks
+            if (block := as_str_mapping(item)) is not None
+            and block.get("type") == "thinking"
+            and isinstance(thinking := block.get("thinking"), str)
+            and thinking.strip()
+        )
+        return (*reasoning_texts, *block_texts)
+
     def get_prompt_text_for_dlp(self, messages: list["AllMessageValues"]) -> str | None:
         """Concatenate text from every chat message (all roles) for pre-call DLP.
 
@@ -491,8 +521,9 @@ class PurviewGuardrailBase:
         detection accuracy across message boundaries.
 
         Tool-call arguments (``tool_calls[].function.arguments`` and
-        ``function_call.arguments``) are included alongside message content so
-        that sensitive data hidden in function arguments is not bypassed.
+        ``function_call.arguments``) and replayable reasoning fields
+        (``reasoning_content`` and ``thinking_blocks``) are included alongside
+        message content so that sensitive data hidden in them is not bypassed.
         """
         if not messages:
             return None
@@ -502,6 +533,7 @@ class PurviewGuardrailBase:
             content = convert_content_list_to_str(message=msg).strip()
             if content:
                 segments.append(content)
+            segments.extend(self._extract_reasoning_text_from_message(msg))
             segments.extend(self._extract_tool_call_args_from_message(msg))
             combined = "\n".join(segments)
             if combined.strip():

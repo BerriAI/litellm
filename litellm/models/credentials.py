@@ -6,6 +6,7 @@ layer; ``litellm.types.utils`` re-exports them for backwards compatibility.
 """
 
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Literal, TypeAlias
 
 from pydantic import ConfigDict, Field, model_validator
@@ -32,6 +33,23 @@ class CredentialItem(CredentialBase):
     credential_values_to_delete: tuple[str, ...] | None = Field(default=None, exclude=True)
     source: CredentialSource = Field(default="db", exclude=True)
 
+    @property
+    def written_values(self) -> Mapping[str, object]:
+        """The values as written, before any ``os.environ/`` reference in them was read."""
+        return self.credential_values
+
+
+class ResolvedCredentialItem(CredentialItem):
+    """A credential whose ``os.environ/`` references were read into ``credential_values``."""
+
+    model_config = ConfigDict(frozen=True)
+
+    references: Mapping[str, str] = Field(exclude=True)
+
+    @property
+    def written_values(self) -> Mapping[str, object]:
+        return MappingProxyType({**self.credential_values, **self.references})
+
 
 class CredentialView(CredentialBase):
     model_config = ConfigDict(frozen=True)
@@ -47,6 +65,8 @@ class CreateCredentialItem(CredentialBase):
     @model_validator(mode="before")
     @classmethod
     def check_credential_params(cls, values):
+        if isinstance(values, bytes):
+            return values
         if not values.get("credential_values") and not values.get("model_id"):
             raise ValueError("Either credential_values or model_id must be set")
         return values
@@ -59,6 +79,22 @@ class UpdateCredentialItem(LiteLLMBaseModel):
     credential_values: Mapping[str, object] | None = None
     model_id: str | None = None
     credential_values_to_delete: tuple[str, ...] | None = None
+
+
+class ClaudeCodeIdentity(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    account_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ClaudeCodeConnectionRequest(ClaudeCodeIdentity):
+    action: Literal["connect", "check"]
+
+
+class ClaudeCodeConnectionResponse(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    connected: bool
 
 
 class UserProviderConnection(LiteLLMBaseModel):
