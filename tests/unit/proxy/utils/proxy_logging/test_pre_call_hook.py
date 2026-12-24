@@ -1155,50 +1155,37 @@ async def test_a_clean_request_fallbacks_entry_passes_unchanged(proxy_logging, m
     ]
 
 
-def _request_with_content_entries(count: int) -> dict[str, object]:
-    return {
-        "model": "primary-chat",
-        "messages": [{"role": "user", "content": "hello there"}],
-        "metadata": {},
-        "fallbacks": [
-            {"model": f"backup-{index}", "messages": [{"role": "user", "content": "tell me about mangoes"}]}
-            for index in range(count)
-        ],
-    }
+
+
+class _NameTokenGuardrail(CustomGuardrail):
+    """Swaps a name for a numbered token and keeps the token map in the request metadata, the way a PII
+    guardrail does so it can put the name back into the answer."""
+
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="name-tokens", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        tokens: Final = data["metadata"].setdefault("pii_tokens", {})
+        messages: Final = data["messages"]
+        if "Margaret" not in messages[0]["content"]:
+            return data
+        token: Final = f"<PERSON_{len(tokens) + 1}>"
+        tokens[token] = "Margaret"
+        return {**data, "messages": [{"role": "user", "content": messages[0]["content"].replace("Margaret", token)}]}
 
 
 @pytest.mark.asyncio
-async def test_more_content_entries_than_the_cap_are_refused_while_a_guardrail_runs(
+async def test_a_token_a_guardrail_mints_for_a_fallbacks_entry_stays_in_the_request_metadata(
     proxy_logging, make_user_api_key_auth, monkeypatch
 ):
-    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.BLOCK)])
+    monkeypatch.setattr(litellm, "callbacks", [_NameTokenGuardrail()])
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
-
-    with pytest.raises(HTTPException) as refused:
-        await proxy_logging.pre_call_hook(
-            user_api_key_dict=make_user_api_key_auth(),
-            data=_request_with_content_entries(litellm.ROUTER_MAX_FALLBACKS + 1),
-            call_type="acompletion",
-        )
-    assert refused.value.status_code == 400
-    assert f"at most {litellm.ROUTER_MAX_FALLBACKS}" in str(refused.value.detail)
-
-
-@pytest.mark.asyncio
-async def test_an_opt_in_guardrail_the_request_did_not_pick_leaves_its_entries_alone(
-    proxy_logging, make_user_api_key_auth, monkeypatch
-):
-    opt_in: Final = ContentFilterGuardrail(
-        guardrail_name="fruit-filter",
-        event_hook=GuardrailEventHooks.pre_call,
-        default_on=False,
-        blocked_words=[BlockedWord(keyword="mangoes", action=ContentFilterAction.BLOCK)],
-    )
-    monkeypatch.setattr(litellm, "callbacks", [opt_in])
-    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
-    data: Final = _request_with_content_entries(litellm.ROUTER_MAX_FALLBACKS + 1)
 
     out: Final = await proxy_logging.pre_call_hook(
-        user_api_key_dict=make_user_api_key_auth(), data=data, call_type="acompletion"
+        user_api_key_dict=make_user_api_key_auth(),
+        data=_request_with_fallback_entry("My colleague Margaret will join"),
+        call_type="acompletion",
     )
-    assert out["fallbacks"] == _request_with_content_entries(litellm.ROUTER_MAX_FALLBACKS + 1)["fallbacks"]
+    (entry,) = out["fallbacks"]
+    assert entry["messages"] == [{"role": "user", "content": "My colleague <PERSON_1> will join"}]
+    assert out["metadata"]["pii_tokens"] == {"<PERSON_1>": "Margaret"}

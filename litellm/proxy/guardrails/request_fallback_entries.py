@@ -1,12 +1,17 @@
 import copy
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final, TypeAlias
 
 from fastapi import HTTPException
 
-from litellm.constants import SERVER_STREAMING_CLASSIFICATION_KEY
-from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
+from litellm.constants import (
+    OPENAI_CHAT_COMPLETION_PARAMS,
+    OPENAI_EMBEDDING_PARAMS,
+    SERVER_STREAMING_CLASSIFICATION_KEY,
+)
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY, PRE_CALL_CONTENT_KEYS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, independent_snapshot
 from litellm.proxy.auth.auth_utils import REQUEST_FALLBACK_FIELDS, ROUTER_SETTINGS_OVERRIDE_FIELD
 from litellm.proxy.litellm_pre_call_utils import UNTRUSTED_ROOT_CONTROL_FIELDS
@@ -16,11 +21,17 @@ EntryScanner: TypeAlias = Callable[[dict[str, object]], Awaitable[Mapping[str, o
 EntryMapper: TypeAlias = Callable[[Mapping[str, object]], Mapping[str, object]]
 
 _TARGET_LIST_FIELD: Final = "fallbacks"
+_EXTRA_BODY_FIELD: Final = "extra_body"
+_USER_CONFIG_FIELD: Final = "user_config"
+_NESTED_SOURCE_FIELDS: Final = (ROUTER_SETTINGS_OVERRIDE_FIELD, _USER_CONFIG_FIELD)
+_METADATA_FIELDS: Final = ("metadata", "litellm_metadata")
 _ROUTER_PARAM_KEYS: Final = frozenset(LiteLLMParamsTypedDict.__annotations__)
+_REQUEST_PARAM_KEYS: Final = (
+    frozenset(OPENAI_CHAT_COMPLETION_PARAMS) | frozenset(OPENAI_EMBEDDING_PARAMS) | _ROUTER_PARAM_KEYS
+) - PRE_CALL_CONTENT_KEYS
 _GUARDRAIL_SELECTION_FIELDS: Final = frozenset(
     {
-        "metadata",
-        "litellm_metadata",
+        *_METADATA_FIELDS,
         "litellm_params",
         "guardrails",
         "tags",
@@ -37,10 +48,23 @@ def _overlaid(key: str) -> bool:
     return key not in _KEPT_FROM_ENTRY
 
 
-def _carries_content(entry: Mapping[str, object]) -> bool:
-    return any(
-        isinstance(value, (str, list, dict)) for key, value in entry.items() if key != "model" and _overlaid(key)
-    )
+def _is_content(key: str, value: object) -> bool:
+    if key in PRE_CALL_CONTENT_KEYS:
+        return True
+    return key not in _REQUEST_PARAM_KEYS and key != _EXTRA_BODY_FIELD and isinstance(value, (str, list, dict))
+
+
+def _carries_own_content(entry: Mapping[str, object]) -> bool:
+    return any(_is_content(key, value) for key, value in entry.items() if _overlaid(key))
+
+
+def _extra_body_content(entry: Mapping[str, object]) -> Mapping[str, object]:
+    extra_body: Final = as_str_mapping(entry.get(_EXTRA_BODY_FIELD)) or {}
+    return {key: value for key, value in extra_body.items() if key in PRE_CALL_CONTENT_KEYS}
+
+
+def _needs_scan(entry: Mapping[str, object]) -> bool:
+    return _carries_own_content(entry) or bool(_extra_body_content(entry))
 
 
 def _entry_after_scan(entry: Mapping[str, object], scanned: Mapping[str, object]) -> Mapping[str, object]:
@@ -49,6 +73,13 @@ def _entry_after_scan(entry: Mapping[str, object], scanned: Mapping[str, object]
         for key, value in entry.items()
         if not _overlaid(key) or key in scanned
     }
+
+
+def _with_extra_body_after_scan(
+    entry: Mapping[str, object], content: Mapping[str, object], scanned: Mapping[str, object]
+) -> Mapping[str, object]:
+    extra_body: Final = as_str_mapping(entry.get(_EXTRA_BODY_FIELD)) or {}
+    return {**entry, _EXTRA_BODY_FIELD: {**extra_body, **{key: scanned[key] for key in content if key in scanned}}}
 
 
 def _sets_a_param(entry: Mapping[str, object] | None) -> bool:
@@ -84,9 +115,11 @@ def _list_targets(field: str, value: object) -> Iterator[Mapping[str, object]]:
         yield from _dict_targets(_group_chain(entry) or ())
 
 
-def _fallback_sources(request: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
-    override: Final = as_str_mapping(request.get(ROUTER_SETTINGS_OVERRIDE_FIELD))
-    return (request,) if override is None else (request, override)
+def _fallback_sources(request: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    yield request
+    for field in _NESTED_SOURCE_FIELDS:
+        if (source := as_str_mapping(request.get(field))) is not None:
+            yield source
 
 
 def _request_fallback_targets(request: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
@@ -96,7 +129,7 @@ def _request_fallback_targets(request: Mapping[str, object]) -> Iterator[Mapping
 
 
 def has_content_fallback_entries(request: Mapping[str, object]) -> bool:
-    return any(_carries_content(target) for target in _request_fallback_targets(request))
+    return any(_needs_scan(target) for target in _request_fallback_targets(request))
 
 
 def _mapped_target(target: object, mapper: EntryMapper) -> object:
@@ -125,56 +158,94 @@ def _mapped_fields(source: Mapping[str, object], mapper: EntryMapper) -> Mapping
     return {field: _mapped_list(field, source[field], mapper) for field in REQUEST_FALLBACK_FIELDS if field in source}
 
 
+def _mapped_nested_source(source: Mapping[str, object] | None, mapper: EntryMapper) -> Mapping[str, object] | None:
+    return None if source is None else {**source, **_mapped_fields(source, mapper)}
+
+
 def map_request_fallback_targets(
     request: dict[str, object],  # mutable-ok: the proxy request payload, returned as a new dict
     mapper: EntryMapper,
 ) -> dict[str, object]:  # mutable-ok: the proxy request payload callers keep handing on
-    override: Final = as_str_mapping(request.get(ROUTER_SETTINGS_OVERRIDE_FIELD))
-    override_fields: Final = (
-        {ROUTER_SETTINGS_OVERRIDE_FIELD: {**override, **_mapped_fields(override, mapper)}}
-        if override is not None
-        else {}
-    )
-    return {**request, **_mapped_fields(request, mapper), **override_fields}
+    nested: Final = {
+        field: mapped
+        for field in _NESTED_SOURCE_FIELDS
+        if (mapped := _mapped_nested_source(as_str_mapping(request.get(field)), mapper)) is not None
+    }
+    return {**request, **_mapped_fields(request, mapper), **nested}
 
 
 @dataclass(frozen=True, slots=True)
-class _EntryScan:
-    request: dict[str, object]  # mutable-ok: the checked request payload, only read
-    scanner: EntryScanner
-
-    async def scanned_entry(self, entry: Mapping[str, object]) -> Mapping[str, object]:
-        overlay: Final = {key: copy.deepcopy(value) for key, value in entry.items() if _overlaid(key)}
-        base: Final[Mapping[str, object]] = independent_snapshot(
-            {key: value for key, value in self.request.items() if key not in overlay}
-        )
-        scan_input: Final = {**base, **overlay}
-        scanned: Final = await self.scanner(scan_input)
-        return _entry_after_scan(entry, scan_input if scanned is None else scanned)
+class _Scanned:
+    scanned: Mapping[str, object]
+    request: dict[str, object]  # mutable-ok: the request carrying the metadata this scan's guardrails wrote
 
 
-def _refused(content_entries: int, max_content_entries: int) -> HTTPException:
+async def _scan_once(
+    request: dict[str, object],  # mutable-ok: the checked request payload, only read
+    overlay: Mapping[str, object],
+    scanner: EntryScanner,
+) -> _Scanned:
+    copied: Final = {key: copy.deepcopy(value) for key, value in overlay.items()}
+    base: Final[Mapping[str, object]] = independent_snapshot(
+        {key: value for key, value in request.items() if key not in copied}
+    )
+    scan_input: Final = {**base, **copied}
+    result: Final = await scanner(scan_input)
+    scanned: Final = scan_input if result is None else result
+    metadata: Final = {field: scanned[field] for field in _METADATA_FIELDS if isinstance(scanned.get(field), dict)}
+    return _Scanned(scanned=scanned, request={**request, **metadata})
+
+
+@dataclass(frozen=True, slots=True)
+class _ScanState:
+    request: dict[str, object]  # mutable-ok: the request carrying every scan's guardrail metadata so far
+    entries: Mapping[int, Mapping[str, object]]
+
+    def with_entry(
+        self,
+        target: Mapping[str, object],
+        entry: Mapping[str, object],
+        request: dict[str, object],  # mutable-ok: the request payload the next scan reads
+    ) -> "_ScanState":
+        return _ScanState(request=request, entries=MappingProxyType({**self.entries, id(target): entry}))
+
+    async def after_own_content(self, target: Mapping[str, object], scanner: EntryScanner) -> "_ScanState":
+        if not _carries_own_content(target):
+            return self.with_entry(target, target, self.request)
+        overlay: Final = {key: value for key, value in target.items() if _overlaid(key)}
+        result: Final = await _scan_once(self.request, overlay, scanner)
+        return self.with_entry(target, _entry_after_scan(target, result.scanned), result.request)
+
+    async def after_extra_body_content(self, target: Mapping[str, object], scanner: EntryScanner) -> "_ScanState":
+        entry: Final = self.entries[id(target)]
+        content: Final = _extra_body_content(entry)
+        if not content:
+            return self
+        result: Final = await _scan_once(self.request, content, scanner)
+        return self.with_entry(target, _with_extra_body_after_scan(entry, content, result.scanned), result.request)
+
+    async def after(self, target: Mapping[str, object], scanner: EntryScanner) -> "_ScanState":
+        return await (await self.after_own_content(target, scanner)).after_extra_body_content(target, scanner)
+
+
+def _malformed_messages() -> HTTPException:
     return HTTPException(
         status_code=400,
-        detail={
-            "error": (
-                f"Rejected Request: at most {max_content_entries} fallbacks entries can bring their own messages "
-                f"or other content while guardrails run, and this request has {content_entries}."
-            )
-        },
+        detail={"error": "Rejected Request: a fallbacks entry's messages must be a list of messages."},
     )
 
 
 async def scan_request_fallback_entries(
     request: dict[str, object],  # mutable-ok: the proxy request payload, returned as-is or replaced
     scanner: EntryScanner,
-    max_content_entries: int,
 ) -> dict[str, object]:  # mutable-ok: the proxy request payload callers keep handing on
-    content_targets: Final = tuple(target for target in _request_fallback_targets(request) if _carries_content(target))
-    if not content_targets:
+    targets: Final = tuple(target for target in _request_fallback_targets(request) if _needs_scan(target))
+    if not targets:
         return request
-    if len(content_targets) > max_content_entries:
-        raise _refused(len(content_targets), max_content_entries)
-    scan: Final = _EntryScan(request, scanner)
-    scanned: Final = {id(target): await scan.scanned_entry(target) for target in content_targets}
-    return map_request_fallback_targets(request, lambda entry: scanned.get(id(entry), entry))
+    if any("messages" in target and not isinstance(target["messages"], list) for target in targets):
+        raise _malformed_messages()
+    state: _ScanState = _ScanState(request, MappingProxyType({}))  # rebind-ok: each scan reads the last one's metadata
+    for target in targets:
+        state = await state.after(target, scanner)
+    final: Final = state
+    return map_request_fallback_targets(final.request, lambda entry: final.entries.get(id(entry), entry))

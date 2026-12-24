@@ -1413,7 +1413,7 @@ class CustomGuardrail(CustomLogger):
 
         target: Final = self._deployment_hook_target()
         scan_request: Final[dict[str, object]] = {  # mutable-ok: async_pre_call_hook writes into the dict it is handed
-            **{key: value for key, value in request_data.items() if key not in _PRE_CALL_CONTENT_KEYS},
+            **{key: value for key, value in request_data.items() if key not in PRE_CALL_CONTENT_KEYS},
             "messages": list(messages),
             **({} if target is self else _unified_hook_fields(self, request_data)),
         }
@@ -2063,7 +2063,7 @@ class CustomGuardrail(CustomLogger):
             return response
         is_pre_call: Final = event_type == GuardrailEventHooks.pre_call
         compared_response: Final[Mapping[str, object]] = (
-            MappingProxyType({key: value for key, value in response.items() if key in _PRE_CALL_CONTENT_KEYS})
+            MappingProxyType({key: value for key, value in response.items() if key in PRE_CALL_CONTENT_KEYS})
             if is_pre_call
             else response
         )
@@ -2367,7 +2367,7 @@ def _sync_guardrail_info_to_logging_obj(request_data: dict, logging_obj: object)
     _append_slg_to_litellm_params(mcd.get("litellm_params"), entries)
 
 
-_PRE_CALL_CONTENT_KEYS: Final = frozenset(
+PRE_CALL_CONTENT_KEYS: Final = frozenset(
     {"messages", "input", "prompt", "system", "instructions", "tools", "functions", "function_call", "tool_choice"}
 )
 _STREAM_CONTROL_KEYS: Final = frozenset({"stream_holdback_chars"})
@@ -2390,7 +2390,7 @@ def _original_inputs_for(
         return copy.deepcopy(inputs) if isinstance(inputs, dict) else None
     if event_type != GuardrailEventHooks.pre_call:
         return None
-    return {key: copy.deepcopy(value) for key, value in request_data.items() if key in _PRE_CALL_CONTENT_KEYS}
+    return {key: copy.deepcopy(value) for key, value in request_data.items() if key in PRE_CALL_CONTENT_KEYS}
 
 
 def log_guardrail_information(func):

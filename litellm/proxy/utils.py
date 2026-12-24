@@ -4314,7 +4314,7 @@ class ProxyLogging:
                 endpoint_type=endpoint_type,
             )
 
-        return await scan_request_fallback_entries(checked, scan_fallback_entry, litellm.ROUTER_MAX_FALLBACKS)
+        return await scan_request_fallback_entries(checked, scan_fallback_entry)
 
     async def _dispatch_pre_call(self, run: "_PreCallRun") -> dict[str, object] | None:  # mutable-ok: request dict
         try:
@@ -5076,7 +5076,6 @@ class ProxyLogging:
                     call_type=call_type,
                     guardrails_only=True,
                 ),
-                litellm.ROUTER_MAX_FALLBACKS,
             )
         return data
 
