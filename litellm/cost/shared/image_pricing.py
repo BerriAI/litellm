@@ -23,7 +23,7 @@ def prices_image_units(model_info: ModelInfo) -> bool:
 
 
 def _plain_price(value: object) -> bool:
-    return value is None or (type(value) in (int, float) and value >= 0)
+    return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0)
 
 
 def _rust_first_listed_unit_cost(
