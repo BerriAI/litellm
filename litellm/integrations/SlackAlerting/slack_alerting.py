@@ -3,15 +3,19 @@
 import asyncio
 import datetime
 import hashlib
+import html
 import json
 import os
 import random
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import timedelta
 from functools import partial
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias
+from urllib.parse import urlparse
 
 import httpx
 from cachetools import TTLCache
@@ -53,16 +57,19 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
+from litellm.models.alert import AlertSummaryGroup
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.table_repositories import InvitationLinkRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
+from litellm.secret_managers.main import get_secret_bool
 from litellm.types.integrations.slack_alerting import *
 from litellm.types.integrations.slack_alerting import (
+    AgentChangeAlertType,
+    AgentChangeEvent,
     AlertType,
     CallInfo,
     InvitationModel,
-    InvitationNew,
     Litellm_EntityType,
     VirtualKeyEvent,
     WebhookEvent,
@@ -79,6 +86,7 @@ from .batching_handler import send_to_webhook, squash_payloads
 from .budget_delivery import BudgetDelivery, DeliveryOutcome, DestinationSender, RateLimited, RedisDeliveryLease
 from .budget_digest import BudgetDigestQueue
 from .budget_email import send_budget_reminder
+from .change_alerts import ChangeAlerts
 from .ms_teams import (
     MS_TEAMS_ALERT_HEADERS,
     MS_TEAMS_ALERTING_DESTINATION,
@@ -104,8 +112,43 @@ def _destination_digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+_SPACED_COMMA_BEFORE_URL: Final = re.compile(r",\s+(?=https?://)")
+_COMMA_BEFORE_URL: Final = re.compile(r",(?=https?://)")
+_TRAILING_SEPARATORS: Final = ", \t\r\n\f\v"
+
+
+def _split_before_query(text: str) -> tuple[str, ...]:
+    before_query, query_mark, query = text.partition("?")
+    parts: Final = tuple(_COMMA_BEFORE_URL.split(before_query))
+    return (*parts[:-1], parts[-1] + query_mark + query)
+
+
+def _split_joined_webhooks(text: str) -> tuple[str, ...]:
+    pieces: Final = _SPACED_COMMA_BEFORE_URL.split(text.rstrip(_TRAILING_SEPARATORS))
+    return tuple(chain.from_iterable(_split_before_query(piece) for piece in pieces))
+
+
+def _is_http_url(url: str) -> bool:
+    try:
+        return urlparse(url).scheme in ("http", "https")
+    except ValueError:
+        return False
+
+
+def _usable_webhooks(configured: str | Sequence[str] | None) -> tuple[str, ...]:
+    candidates: Final = _split_joined_webhooks(configured) if isinstance(configured, str) else configured or ()
+    stripped: Final = (url.strip() for url in candidates)
+    return tuple(url for url in stripped if _is_http_url(url))
+
+
 class _SupportsLookup(Protocol):
     def get(self, key: str, default: object, /) -> object: ...
+
+
+def _key_shown_in_email(key: str) -> str:
+    if get_secret_bool("EMAIL_INCLUDE_API_KEY", default_value=True) is False:
+        return "[Key hidden for security - retrieve from dashboard]"
+    return key
 
 
 def _proxy_llm_router() -> Router | None:
@@ -174,9 +217,12 @@ class SlackAlerting(CustomBatchLogger):
         self.async_http_handler = async_http_handler or get_async_httpx_client(
             llm_provider=httpxSpecialProvider.LoggingCallback
         )
-        self.alert_to_webhook_url = process_slack_alerting_variables(alert_to_webhook_url=alert_to_webhook_url)
+        self.saved_alert_to_webhook_url = None if alert_to_webhook_url is None else dict(alert_to_webhook_url)
+        self.alert_to_webhook_url = process_slack_alerting_variables(
+            alert_to_webhook_url=None if alert_to_webhook_url is None else dict(alert_to_webhook_url)
+        )
         self.is_running = False
-        self.alerting_args = SlackAlertingArgs(**alerting_args)
+        self.alerting_args = SlackAlertingArgs.model_validate(alerting_args)
         self.default_webhook_url = default_webhook_url
         self.model_deprecations_enabled: Final = model_deprecations_enabled
         self.flush_lock = asyncio.Lock()
@@ -208,6 +254,7 @@ class SlackAlerting(CustomBatchLogger):
         super().__init__(**kwargs, flush_lock=self.flush_lock)
         self.log_queue: list[AlertQueueItem]  # mutable-ok: CustomBatchLogger owns and trims this queue
         self._budget_digests: Final = BudgetDigestQueue(self.internal_usage_cache, self._budget_chat_delivery["slack"])
+        self.change_alerts: Final = ChangeAlerts(self)
 
     def _ensure_periodic_flush_task(self) -> None:
         if self.periodic_started and (self._periodic_flush_task is None or not self._periodic_flush_task.done()):
@@ -233,19 +280,16 @@ class SlackAlerting(CustomBatchLogger):
         if alert_types is not None:
             self.alert_types = alert_types
         if alerting_args is not None:
-            self.alerting_args = SlackAlertingArgs(**alerting_args)
+            self.alerting_args = SlackAlertingArgs.model_validate(alerting_args)
             self._ensure_periodic_flush_task()
         if alert_type_config is not None:
             for key, val in alert_type_config.items():
                 self.alert_type_config[key] = AlertTypeConfig(**val) if isinstance(val, dict) else val
 
         if alert_to_webhook_url is not None:
-            # update the dict
-            if self.alert_to_webhook_url is None:
-                self.alert_to_webhook_url = process_slack_alerting_variables(alert_to_webhook_url=alert_to_webhook_url)
-            else:
-                _new_values: Final = process_slack_alerting_variables(alert_to_webhook_url=alert_to_webhook_url) or {}
-                self.alert_to_webhook_url.update(_new_values)
+            self.saved_alert_to_webhook_url = {**(self.saved_alert_to_webhook_url or {}), **alert_to_webhook_url}
+            _new_values: Final = process_slack_alerting_variables(alert_to_webhook_url=dict(alert_to_webhook_url)) or {}
+            self.alert_to_webhook_url = {**(self.alert_to_webhook_url or {}), **_new_values}
         if llm_router is not None:
             self.llm_router = llm_router
 
@@ -280,6 +324,14 @@ class SlackAlerting(CustomBatchLogger):
 
     async def deployment_removed_from_cooldown(self):
         pass
+
+    def selected_alert_types(self) -> Sequence[AlertType | AgentChangeAlertType]:
+        """The alerts that are on. An admin who never stored a list gets the agent change alerts with the feature."""
+        from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+
+        if self.alert_types is DEFAULT_ALERT_TYPES and change_requests_enabled():
+            return (*self.alert_types, *AgentChangeAlertType)
+        return self.alert_types
 
     def _all_possible_alert_types(self):
         # used by the UI to show all supported alert types
@@ -569,6 +621,8 @@ class SlackAlerting(CustomBatchLogger):
     async def response_taking_too_long(
         self,
         request_data: dict[str, object] | None = None,
+        user_api_key_dict: UserAPIKeyAuth | None = None,
+        is_tool_call: bool = False,
     ):
         if self.alerting is None or self.alert_types is None:
             return
@@ -576,7 +630,9 @@ class SlackAlerting(CustomBatchLogger):
         if AlertType.llm_requests_hanging not in self.alert_types:
             return
 
-        await self.hanging_request_check.add_request_to_hanging_request_check(request_data=request_data)
+        await self.hanging_request_check.add_request_to_hanging_request_check(
+            request_data=request_data, user_api_key_dict=user_api_key_dict, is_tool_call=is_tool_call
+        )
 
     async def failed_tracking_alert(self, error_message: str, failing_model: str):
         """
@@ -1226,7 +1282,7 @@ Model Info:
         await self.internal_usage_cache.async_set_cache(
             key=SlackAlertingCacheKeys.deprecation_alert_sent_key.value,
             value=time.time(),
-            ttl=DEFAULT_DEPRECATION_CHECK_INTERVAL_SECONDS,
+            ttl=self.alerting_args.model_deprecation_alert_ttl,
         )
         return True
 
@@ -1237,7 +1293,7 @@ Model Info:
         return (
             await pod_lock_manager.acquire_lock(
                 cronjob_id=SLACK_MODEL_DEPRECATION_LOCK_ID,
-                ttl=DEFAULT_DEPRECATION_CHECK_INTERVAL_SECONDS,
+                ttl=self.alerting_args.model_deprecation_alert_ttl,
                 allow_reentrant=False,
             )
         ) is not False
@@ -1276,16 +1332,26 @@ Model Info:
                 continue
             await asyncio.sleep(DEPRECATION_IDLE_POLL_SECONDS)
 
-    def performance_alert_webhooks(self) -> tuple[str, ...]:
-        if not self.alerting or "slack" not in self.alerting or AlertType.performance_alerts not in self.alert_types:
-            return ()
-        configured: Final = (self.alert_to_webhook_url or {}).get(AlertType.performance_alerts)
-        destination: Final = (
-            configured
-            or self.default_webhook_url
-            or os.getenv("SLACK_WEBHOOK_URL")
-            or os.getenv("ALERTING_WEBHOOK_URL")
+    def alert_summary_webhooks(self) -> tuple[tuple[AlertSummaryGroup, str], ...]:
+        """`performance_alerts` is the All alerts subscription. A webhook on it already receives every summary line,
+        so it is left out of the service and spend summaries."""
+        everything: Final = self._summary_webhooks(AlertType.performance_alerts)
+
+        def narrower(group: AlertSummaryGroup, alert_type: AlertType) -> tuple[tuple[AlertSummaryGroup, str], ...]:
+            return tuple(
+                (group, webhook) for webhook in self._summary_webhooks(alert_type) if webhook not in everything
+            )
+
+        return (
+            *(("all", webhook) for webhook in everything),
+            *narrower("service", AlertType.service_alerts),
+            *narrower("spend", AlertType.spend_alerts),
         )
+
+    def _summary_webhooks(self, alert_type: AlertType) -> tuple[str, ...]:
+        if not self.alerting or "slack" not in self.alerting or alert_type not in self.alert_types:
+            return ()
+        destination: Final = self._slack_webhook_url(alert_type)
         if isinstance(destination, list):
             return tuple(dict.fromkeys(destination))
         return (destination,) if destination else ()
@@ -1296,11 +1362,9 @@ Model Info:
         )
         return response.status_code == 200
 
-    async def send_webhook_alert(self, webhook_event: WebhookEvent) -> bool:
+    async def send_webhook_alert(self, webhook_event: WebhookEvent | AgentChangeEvent) -> bool:
         """
         Sends structured alert to webhook, if set.
-
-        Currently only implemented for budget alerts
 
         Returns -> True if sent, False if not.
 
@@ -1339,9 +1403,11 @@ Model Info:
             if email_logo_url is not None or email_support_contact is not None:
                 raise ValueError(f"Trying to Customize Email Alerting\n {CommonProxyErrors.not_premium_user.value}")
 
-    async def _construct_user_invitation_link(self, recipient_user_id: str | None, base_url: str) -> str:
+    async def _construct_user_invitation_link(
+        self, recipient_user_id: str | None, base_url: str, invited_by_proxy_admin: str | None = None
+    ) -> str:
         from litellm.proxy.management_helpers.user_invitation import (
-            create_invitation_for_user,
+            welcome_mail_invitation,
         )
         from litellm.proxy.proxy_server import prisma_client
 
@@ -1356,16 +1422,13 @@ Model Info:
                 ),
                 from_attributes=True,
             )
-            invitation: Final = (
-                existing_invitations[0]
-                if existing_invitations
-                else TypeAdapter(InvitationModel).validate_python(
-                    await create_invitation_for_user(
-                        data=InvitationNew(user_id=recipient_user_id),
-                        user_api_key_dict=UserAPIKeyAuth(user_id=recipient_user_id),
-                    ),
-                    from_attributes=True,
-                )
+            invitation: Final = TypeAdapter(InvitationModel).validate_python(
+                await welcome_mail_invitation(
+                    invitee=recipient_user_id,
+                    invited_by_proxy_admin=invited_by_proxy_admin,
+                    latest=existing_invitations[0] if existing_invitations else None,
+                ),
+                from_attributes=True,
             )
         except Exception as e:  # noqa: BLE001  # best-effort link build; any DB/creation failure falls back to base_url
             verbose_proxy_logger.error(
@@ -1377,7 +1440,9 @@ Model Info:
 
         return f"{base_url.rstrip('/')}/ui/onboarding?invitation_id={invitation.id}"
 
-    async def send_key_created_or_user_invited_email(self, webhook_event: WebhookEvent) -> bool:
+    async def send_key_created_or_user_invited_email(
+        self, webhook_event: WebhookEvent, virtual_key: str | None = None
+    ) -> bool:
         try:
             from litellm.proxy.utils import send_email
 
@@ -1423,7 +1488,7 @@ Model Info:
                     email_logo_url=email_logo_url,
                     recipient_email=recipient_email,
                     key_budget=key_budget,
-                    key_token=key_token,
+                    key_token=html.escape(_key_shown_in_email(virtual_key or key_token or "")),
                     base_url=base_url,
                     email_support_contact=email_support_contact,
                 )
@@ -1436,7 +1501,9 @@ Model Info:
                     if team_row is not None:
                         team_name = team_row.team_alias or "-"
                 invitation_link: Final = await self._construct_user_invitation_link(
-                    recipient_user_id=recipient_user_id, base_url=base_url
+                    recipient_user_id=recipient_user_id,
+                    base_url=base_url,
+                    invited_by_proxy_admin=webhook_event.invited_by_proxy_admin,
                 )
                 email_html_content = USER_INVITED_EMAIL_TEMPLATE.format(
                     email_logo_url=email_logo_url,
@@ -1647,7 +1714,7 @@ Model Info:
         self,
         message: str,
         level: Literal["Low", "Medium", "High"],
-        alert_type: AlertType,
+        alert_type: AlertType | AgentChangeAlertType,
         alerting_metadata: Mapping[str, object],
         user_info: WebhookEvent | None = None,
         request_model: str | None = None,
@@ -1657,7 +1724,7 @@ Model Info:
     ) -> None:
         if self.alerting is None:
             return
-        if alert_type not in self.alert_types:
+        if alert_type not in self.selected_alert_types():
             return
         if self.alerting:
             self._ensure_periodic_flush_task()
@@ -1687,7 +1754,7 @@ Model Info:
         self,
         message: str,
         level: Literal["Low", "Medium", "High"],
-        alert_type: AlertType,
+        alert_type: AlertType | AgentChangeAlertType,
         alerting_metadata: Mapping[str, object],
         extra: Mapping[str, object],
     ) -> str:
@@ -1719,20 +1786,22 @@ Model Info:
         formatted_message: str,
         message: str,
         level: Literal["Low", "Medium", "High"],
-        alert_type: AlertType,
+        alert_type: AlertType | AgentChangeAlertType,
         request_model: str | None,
         api_base: str | None,
     ) -> None:
         from datetime import datetime
 
+        slack_webhook_url: Final = self._slack_webhook_url(alert_type)
+        if slack_webhook_url is None:
+            verbose_proxy_logger.error(
+                "Slack alerting is enabled but no Slack webhook URL is set. Dropping alert type=%s", alert_type
+            )
+            return
         # Check if digest mode is enabled for this alert type
         alert_type_name_str: Final = getattr(alert_type, "value", str(alert_type))
         _atc: Final = self.alert_type_config.get(alert_type_name_str)
         if _atc is not None and _atc.digest:
-            _digest_webhook: Final = self._slack_webhook_url(alert_type)
-            if _digest_webhook is None:
-                raise ValueError("Missing SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL from environment")
-
             digest_key: Final = f"{alert_type_name_str}:{request_model or ''}:{api_base or ''}"
             async with self.digest_lock:
                 now: Final = datetime.now()
@@ -1749,13 +1818,10 @@ Model Info:
                         count=1,
                         start_time=now,
                         last_time=now,
-                        webhook_url=_digest_webhook,
+                        webhook_url=slack_webhook_url,
                     )
             return  # Suppress immediate alert; will be emitted by _flush_digest_buckets
 
-        slack_webhook_url: Final = self._slack_webhook_url(alert_type)
-        if slack_webhook_url is None:
-            raise ValueError("Missing SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL from environment")
         self._queue_slack_text(slack_webhook_url, formatted_message, alert_type)
 
     def _queue_slack_text(self, urls: Sequence[str], text: str, alert_type: str) -> None:
@@ -1767,14 +1833,18 @@ Model Info:
                 )
             )
 
-    def _slack_webhook_url(self, alert_type: AlertType) -> str | list[str] | None:
-        if self.alert_to_webhook_url is not None and alert_type in self.alert_to_webhook_url:
-            return self.alert_to_webhook_url[alert_type]
-        if self.default_webhook_url is not None:
-            return self.default_webhook_url
-        return os.getenv("SLACK_WEBHOOK_URL") or os.getenv("ALERTING_WEBHOOK_URL")
+    def has_slack_webhook(self, alert_type: AlertType | AgentChangeAlertType) -> bool:
+        return self._slack_webhook_url(alert_type) is not None
 
-    def _enqueue_ms_teams_alert(self, formatted_message: str, alert_type: AlertType) -> None:
+    def _slack_webhook_url(self, alert_type: AlertType | AgentChangeAlertType) -> str | list[str] | None:
+        webhooks_by_type: Final = self.alert_to_webhook_url or {}
+        stored: Final = webhooks_by_type.get(alert_type)  # pyright: ignore[reportArgumentType]  # str keys
+        urls: Final = _usable_webhooks(stored)
+        if urls:
+            return urls[0] if len(urls) == 1 else list(urls)
+        return self.default_webhook_url or os.getenv("SLACK_WEBHOOK_URL") or os.getenv("ALERTING_WEBHOOK_URL") or None
+
+    def _enqueue_ms_teams_alert(self, formatted_message: str, alert_type: AlertType | AgentChangeAlertType) -> None:
         ms_teams_webhook_url: Final = get_ms_teams_webhook_url()
         if ms_teams_webhook_url is None:
             verbose_proxy_logger.error(

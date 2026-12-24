@@ -14,7 +14,7 @@ import litellm
 from litellm import DualCache, EmbeddingResponse, ModelResponse, TextCompletionResponse
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import USAGE_ONLY_SETTLEMENT_KEY
+from litellm.constants import REALTIME_SESSION_SLOT_RELEASED_KEY, USAGE_ONLY_SETTLEMENT_KEY
 from litellm.exceptions import RateLimitType
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
@@ -35,6 +35,7 @@ from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.proxy.auth.user_api_key_auth import is_own_jwt_session_key
 from litellm.types.utils import CallTypes, LLMResponseTypes, Usage
 
 if TYPE_CHECKING:
@@ -110,7 +111,11 @@ def _slots_released(kwargs: Mapping[str, object]) -> int:
 
 
 def _released_by_its_request(kwargs: Mapping[str, object]) -> bool:
-    return kwargs.get(USAGE_ONLY_SETTLEMENT_KEY) is True or kwargs.get(SLOT_RELEASED_BEFORE_LOGGING) is True
+    return (
+        kwargs.get(USAGE_ONLY_SETTLEMENT_KEY) is True
+        or kwargs.get(SLOT_RELEASED_BEFORE_LOGGING) is True
+        or kwargs.get(REALTIME_SESSION_SLOT_RELEASED_KEY) is True
+    )
 
 
 def _request_count_for_an_uncounted_minute(kwargs: Mapping[str, object]) -> int:
@@ -167,6 +172,10 @@ def _token_limit_reached(scope: _RateLimitScope) -> bool:
 
 def _model_limit(limits: Mapping[str, int] | None, model: str | None) -> int | None:
     return limits.get(model) if limits and model is not None else None
+
+
+def _unless_session_key(api_key: str | None, metadata: Mapping[str, object]) -> str | None:
+    return None if is_own_jwt_session_key(api_key, metadata.get("user_api_key_user_id")) else api_key
 
 
 def _key_model_limits(user_api_key_dict: UserAPIKeyAuth, model: str | None) -> _KeyModelLimits | None:
@@ -402,7 +411,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
     async def _rate_limit_scopes(
         self, user_api_key_dict: UserAPIKeyAuth, model: str | None, model_limits: _KeyModelLimits | None
     ) -> tuple[_RateLimitScope, ...]:
-        api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
+        api_key: Final = LiteLLMProxyRequestSetup.get_own_api_key(user_api_key_dict)
         precise_minute: Final = _precise_minute(self._clock())
         key_counter: Final = f"{api_key}::{precise_minute}::request_count"
         key_model_counter: Final = f"{api_key}::{model}::{precise_minute}::request_count"
@@ -638,7 +647,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             key_metadata: Final = get_litellm_metadata_from_kwargs(
                 kwargs  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
             )
-            user_api_key: Final = key_metadata["user_api_key"]
+            user_api_key: Final = _unless_session_key(key_metadata["user_api_key"], key_metadata)  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
             user_api_key_user_id: Final = key_metadata.get("user_api_key_user_id", None)
             user_api_key_team_id: Final = key_metadata.get("user_api_key_team_id", None)
             user_api_key_model_max_budget: Final = key_metadata.get("user_api_key_model_max_budget", None)
@@ -839,7 +848,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                     kwargs  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
                 )
             )
-            user_api_key: Final = key_metadata.get("user_api_key", None)
+            logged_key: Final = key_metadata.get("user_api_key")
+            user_api_key: Final = _unless_session_key(logged_key if isinstance(logged_key, str) else None, key_metadata)
             team_id: Final = key_metadata.get("user_api_key_team_id", None)
             self.print_verbose(f"user_api_key: [set={user_api_key is not None}]")
 
@@ -928,6 +938,9 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             end_time=now,
         )
 
+    async def release_realtime_session_slot(self, user_api_key_dict: UserAPIKeyAuth) -> None:
+        await self.async_release_max_parallel_requests_on_disconnect(user_api_key_dict)
+
     @with_service_target(RATE_LIMITS_TARGET)
     async def async_release_slot_before_logging(self, logging_obj: "LiteLLMLoggingObj") -> None:
         now: Final = self._clock()
@@ -982,7 +995,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         """
         Retrieve the key's remaining rate limits.
         """
-        api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
+        api_key: Final = LiteLLMProxyRequestSetup.get_own_api_key(user_api_key_dict)
         precise_minute: Final = _precise_minute(self._clock())
         request_count_api_key: Final = f"{api_key}::{precise_minute}::request_count"
         current: Final[CurrentItemRateLimit | None] = await self.internal_usage_cache.async_get_cache(

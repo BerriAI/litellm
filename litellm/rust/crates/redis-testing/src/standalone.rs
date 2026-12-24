@@ -12,6 +12,9 @@ use crate::{
 
 pub(crate) const REDIS_TAG: &str =
     "7.4@sha256:44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b";
+// the last line before 7, where `RedisCache` pops a list one value at a time
+const BEFORE_SEVEN_TAG: &str =
+    "6.2@sha256:25e5c748e65892d29c2682a0f42d3b12765f9406cbe8eabe7acdc569f4708542";
 
 pub struct RedisServer {
     container: ContainerAsync<Redis>,
@@ -21,13 +24,19 @@ pub struct RedisServer {
 
 impl RedisServer {
     pub async fn start() -> Result<Self, Error> {
-        start_on_free_ports(|ports| Self::start_on(ports, &[])).await
+        start_on_free_ports(|ports| Self::start_on(REDIS_TAG, ports, &[])).await
+    }
+
+    /// A server on Redis 6.2, for what the clients send a server older than 7.
+    pub async fn start_before_seven() -> Result<Self, Error> {
+        start_on_free_ports(|ports| Self::start_on(BEFORE_SEVEN_TAG, ports, &[])).await
     }
 
     pub async fn start_owning_every_cluster_slot() -> Result<Self, Error> {
-        let server =
-            start_on_free_ports(|ports| Self::start_on(ports, &["--cluster-enabled", "yes"]))
-                .await?;
+        let server = start_on_free_ports(|ports| {
+            Self::start_on(REDIS_TAG, ports, &["--cluster-enabled", "yes"])
+        })
+        .await?;
         server
             .cli(&["CLUSTER", "ADDSLOTSRANGE", "0", "16383"])
             .await?;
@@ -43,9 +52,9 @@ impl RedisServer {
         Ok(server)
     }
 
-    async fn start_on([host_port]: [u16; 1], args: &[&str]) -> Result<Self, Error> {
+    async fn start_on(tag: &str, [host_port]: [u16; 1], args: &[&str]) -> Result<Self, Error> {
         let container = Redis::default()
-            .with_tag(REDIS_TAG)
+            .with_tag(tag)
             .with_cmd(std::iter::once("redis-server").chain(args.iter().copied()))
             .with_mapped_port(host_port, REDIS_PORT.tcp())
             .start()

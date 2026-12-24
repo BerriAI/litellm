@@ -189,6 +189,28 @@ async def test_request_metadata_is_narrowed_to_what_guardrails_read():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("key_team", "runs"), [("team-a", True), ("team-b", False)])
+async def test_a_team_guardrail_runs_on_records_only_for_the_key_team(key_team, runs):
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    guardrail = CustomGuardrail(guardrail_name="team-guard", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+    guardrail.team_id = "team-a"
+    decisions = []
+
+    failure = await _scan(
+        _jsonl(_record("a")),
+        FakeProxyLogging(
+            lambda d: decisions.append(guardrail.should_run_guardrail(data=d, event_type=GuardrailEventHooks.pre_call))
+        ),
+        metadata={"user_api_key_team_id": key_team},
+    )
+
+    assert failure is None
+    assert decisions == [runs]
+
+
+@pytest.mark.asyncio
 async def test_one_record_cannot_leak_a_metadata_write_into_the_next_one():
     """`headers` and `tags` are nested and shared; an in-place write must not cross records."""
     seen = []

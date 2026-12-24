@@ -10,8 +10,9 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm.proxy.prometheus_cleanup import (
     configured_directory,
+    forget_directory_when_only_pushed,
     prepare_shared_directory,
-    prometheus_callback_configured,
+    prometheus_scrape_configured,
 )
 
 _SETTINGS: Final = TypeAdapter[Mapping[str, object]](Mapping[str, object])
@@ -36,7 +37,9 @@ def shared_multiproc_dir(
     Without an operator directory each supervisor gets its own new one, so starting a second proxy on the host
     never wipes the files of one already running.
     """
-    if config_path is None or not prometheus_callback_configured(_litellm_settings(config_path)):
+    litellm_settings: Final = None if config_path is None else _litellm_settings(config_path)
+    if not prometheus_scrape_configured(litellm_settings):
+        forget_directory_when_only_pushed(litellm_settings, environ)
         return None
     if configured_directory(environ) is None:
         environ["PROMETHEUS_MULTIPROC_DIR"] = tempfile.mkdtemp(  # rebind-ok: exported to the children

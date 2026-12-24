@@ -307,6 +307,8 @@ pub struct SuccessReport {
     pub usage_model: Option<String>,
     /// See [`FailureReport::callbacks`].
     pub callbacks: OutcomeCallbacks,
+    /// See [`host::Served::cached_tokens`], of the tokens reported.
+    pub cached_tokens: f64,
 }
 
 impl Core {
@@ -497,6 +499,9 @@ impl Router {
                 name: &request.model,
                 fallback_depth: 0,
                 retry: 0,
+                excluded_ids: &request.excluded_ids,
+                skipped_ids: &request.retry_skipped_ids,
+                target_order: request.target_order,
             })
             .await?;
         let name = match routed {
@@ -611,6 +616,7 @@ impl Router {
         let Some(deployment) = snapshot.registry.deployment(id) else {
             return Ok(None);
         };
+        let tpm_tokens = deployment.tpm_tokens(total_tokens as u64, report.cached_tokens as u64);
         self.core
             .config
             .pre_call_checks
@@ -619,6 +625,7 @@ impl Router {
                 pre_call_checks::Settled::LoggedUsage {
                     deployment: &deployment,
                     total_tokens: total_tokens as u64,
+                    tpm_tokens,
                 },
                 self.core.clock.now(),
             )
@@ -635,7 +642,7 @@ impl Router {
             .add_usage(
                 &deployment,
                 report.usage_model.as_deref(),
-                total_tokens,
+                tpm_tokens as f64,
                 requests,
             )
             .await

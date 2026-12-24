@@ -23,9 +23,9 @@ use pyo3::{
 use rstest::rstest;
 use support::{
     HookScript, Interpreter, Log, MachineFactory, OpScript, Synthetic, binding, call_options,
-    draining_streaming_machine, failing_machine, handed, hooks, interpreter, lifecycle_module,
-    open_stream, open_stream_from, read_all, run_composed, run_scripted, settled, success_machine,
-    tailed_streaming_machine,
+    draining_streaming_machine, draining_streaming_machine_with_limit, failing_machine, handed,
+    hooks, interpreter, lifecycle_module, open_stream, open_stream_from, read_all, run_composed,
+    run_scripted, settled, success_machine, tailed_streaming_machine,
 };
 
 fn observed(capacity: usize) -> (CallOptions, impl FnMut() -> Vec<CallEvent>) {
@@ -473,21 +473,22 @@ fn a_draining_stream_reports_its_outcome_to_hooks_after_the_caller_closes(
 
 #[rstest]
 #[case::draining(
-    true,
+    Some(4),
     false,
     "cancelled",
     &["started", "begin", "opened", "delivered", "delivered", "delivered", "succeeded:None", "adapter.close"]
 )]
 #[case::drain_fails(
-    true,
+    Some(4),
     true,
     "cancelled",
     &["started", "begin", "opened", "delivered", "delivered", "failed:DetachedStream:classified: upstream stream failed", "adapter.close"]
 )]
-#[case::not_draining(false, false, "cancelled", &["started", "begin", "opened", "delivered", "adapter.close"])]
+#[case::not_draining(None, false, "cancelled", &["started", "begin", "opened", "delivered", "adapter.close"])]
+#[case::limit_zero(Some(0), false, "cancelled", &["started", "begin", "opened", "delivered", "adapter.close"])]
 fn a_caller_cancelled_mid_read_leaves_only_a_draining_stream_reading_on(
     #[from(interpreter)] _python: Interpreter,
-    #[case] drain: bool,
+    #[case] drain_limit: Option<usize>,
     #[case] fails: bool,
     #[case] outcome: &str,
     #[case] logged: &[&str],
@@ -499,8 +500,8 @@ fn a_caller_cancelled_mid_read_leaves_only_a_draining_stream_reading_on(
             run_call(
                 py,
                 move |_, _, request| {
-                    Ok(draining_streaming_machine(
-                        drain,
+                    Ok(draining_streaming_machine_with_limit(
+                        drain_limit,
                         std::time::Duration::from_millis(200),
                         fails,
                     )(request))
@@ -548,6 +549,89 @@ outcome = asyncio.run(read_then_cancel())
             .unwrap();
         assert_eq!(actual, outcome);
         assert_eq!(log.entries(), logged);
+    });
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::not_draining(None)]
+#[case::limit_zero(Some(0))]
+fn a_piped_caller_cancelled_mid_read_aborts_immediately_without_detached_drain(
+    #[from(interpreter)] _python: Interpreter,
+    #[case] drain_limit: Option<usize>,
+) {
+    Python::attach(|py| {
+        let log = Log::default();
+        let opened = handed(
+            py,
+            run_call(
+                py,
+                move |_, _, request| {
+                    Ok(draining_streaming_machine_with_limit(
+                        drain_limit,
+                        std::time::Duration::from_secs(5),
+                        false,
+                    )(request))
+                },
+                support::PipedStreamingBinding,
+                hooks(&log, HookScript::Plain),
+                PyDict::new(py).unbind(),
+                call_options(true),
+            ),
+            true,
+        )
+        .unwrap();
+        let locals = PyDict::new(py);
+        locals.set_item("opened", opened).unwrap();
+        let started = std::time::Instant::now();
+        py.run(
+            c"
+import asyncio
+
+async def read_then_cancel():
+    stream = await opened
+    first = await stream.__anext__()
+    reading = asyncio.ensure_future(stream.__anext__())
+    await asyncio.sleep(0.05)
+    reading.cancel()
+    try:
+        await reading
+    except asyncio.CancelledError:
+        outcome = 'cancelled'
+    else:
+        outcome = 'read'
+    await stream.aclose()
+    return first, outcome
+
+first, outcome = asyncio.run(read_then_cancel())
+",
+            Some(&locals),
+            Some(&locals),
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        let first: String = locals
+            .get_item("first")
+            .unwrap()
+            .unwrap()
+            .extract()
+            .unwrap();
+        let actual: String = locals
+            .get_item("outcome")
+            .unwrap()
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!(first, "first");
+        assert_eq!(actual, "cancelled");
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "piped cancellation waited {elapsed:?} for stalled upstream"
+        );
+        assert_eq!(
+            log.entries(),
+            &["started", "begin", "opened", "delivered", "adapter.close"]
+        );
     });
 }
 
@@ -914,5 +998,115 @@ fn cancellation_ends_the_call_without_terminal_dispatch(
             log,
             ["started", "begin", "project", "adapter.close", "host.close"]
         );
+    });
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::aclose_cancelled(false, false, &["started", "begin", "opened", "delivered", "delivered", "adapter.close"])]
+#[case::second_cancel_during_drain(true, true, &["started", "begin", "opened", "delivered", "adapter.close"])]
+fn cancelling_a_piped_stream_while_awaiting_the_pump_aborts_the_pump(
+    #[from(interpreter)] _python: Interpreter,
+    #[case] drain: bool,
+    #[case] cancel_drain: bool,
+    #[case] logged: &[&str],
+) {
+    use std::sync::mpsc;
+    struct DropSignal(mpsc::SyncSender<()>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            let _ = self.0.try_send(());
+        }
+    }
+
+    Python::attach(|py| {
+        let log = Log::default();
+        let (dropped_tx, dropped_rx) = mpsc::sync_channel(1);
+        let opened = handed(
+            py,
+            run_call(
+                py,
+                move |_, _, ()| {
+                    let guard = DropSignal(dropped_tx);
+                    let stalled = futures_util::stream::once(async move {
+                        let _guard = guard;
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        Ok("late")
+                    });
+                    let initial: Vec<Result<&'static str, support::Error>> = if cancel_drain {
+                        vec![Ok("first")]
+                    } else {
+                        vec![Ok("first"), Ok("second")]
+                    };
+                    Ok(litellm_host::call::hosted_call(
+                        (),
+                        None,
+                        move |(), _, _, _| async move {
+                            Ok(litellm_host::call::CallOutput::Stream {
+                                head: support::streaming_head(drain),
+                                chunks: Box::pin(futures_util::StreamExt::chain(
+                                    futures_util::stream::iter(initial),
+                                    stalled,
+                                )),
+                            })
+                        },
+                    ))
+                },
+                support::PipedStreamingBinding,
+                hooks(&log, HookScript::Plain),
+                PyDict::new(py).unbind(),
+                call_options(true),
+            ),
+            true,
+        )
+        .unwrap();
+        let locals = PyDict::new(py);
+        locals.set_item("opened", opened).unwrap();
+        locals.set_item("cancel_drain", cancel_drain).unwrap();
+        py.run(
+            c"
+import asyncio
+
+async def exercise():
+    stream = await opened
+    assert await stream.__anext__() == 'first'
+    if cancel_drain:
+        task = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        task.cancel()
+    else:
+        assert await stream.__anext__() == b'second'
+        task = asyncio.ensure_future(stream.aclose())
+        await asyncio.sleep(0.05)
+        task.cancel()
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
+    except asyncio.CancelledError:
+        return 'cancelled'
+    except TimeoutError:
+        return 'timeout'
+    return 'finished'
+
+outcome = asyncio.run(exercise())
+",
+            Some(&locals),
+            Some(&locals),
+        )
+        .unwrap();
+        let outcome: String = locals
+            .get_item("outcome")
+            .unwrap()
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!(outcome, "cancelled");
+        assert!(
+            dropped_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .is_ok()
+        );
+        assert_eq!(log.entries(), logged);
     });
 }

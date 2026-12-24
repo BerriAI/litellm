@@ -44,6 +44,7 @@ pub struct KeyView {
     pub budget_reset_at: Option<NaiveDateTime>,
     pub allowed_cache_controls: Option<Vec<String>>,
     pub allowed_routes: Option<Vec<String>>,
+    pub allowed_ips: Option<Vec<String>>,
     pub key_type: Option<String>,
     pub access_group_ids: Option<Vec<String>>,
     pub model_spend: RawJson,

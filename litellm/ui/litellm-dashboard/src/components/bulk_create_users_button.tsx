@@ -1,5 +1,7 @@
 import { displayDate } from "@/i18n/displayDate";
 import { availableRoleDisplayLabel } from "@/utils/roles";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import React, { useState, useEffect } from "react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -55,8 +57,11 @@ interface UISettings {
   SSO_ENABLED: boolean;
 }
 
+const headerRowDelimiter = (csv: string): string => Papa.parse(csv.split(/\r\n|\n|\r/, 1)[0]).meta.delimiter;
+
 const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCreated }: BulkCreateUsersProps) => {
   const { t, i18n: locale } = useTranslation();
+  const controlPlane = useControlPlane();
   const [isModalVisible, setIsModalVisible] = useState(false);
   const [parsedData, setParsedData] = useState<UserData[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -81,12 +86,12 @@ const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCre
       }
     };
 
-    fetchUISettings();
+    if (!controlPlane) fetchUISettings();
 
     // Set base URL
     const base = new URL("/", window.location.href);
     setBaseUrl(base.toString());
-  }, [accessToken]);
+  }, [accessToken, controlPlane]);
 
   const downloadTemplate = () => {
     const template = [
@@ -119,7 +124,7 @@ const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCre
       return;
     }
 
-    Papa.parse(file, {
+    const parseConfig: Papa.ParseLocalConfig<unknown, File> = {
       complete: (results) => {
         // Check if file is empty
         if (!results.data || results.data.length === 0) {
@@ -276,7 +281,9 @@ const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCre
         setParsedData([]);
       },
       header: false,
-    });
+      delimiter: headerRowDelimiter,
+    };
+    Papa.parse(file, parseConfig);
   };
 
   const handleFileInputChange = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -315,6 +322,7 @@ const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCre
   };
 
   const handleBulkCreate = async () => {
+    const isSameSession = captureProxySession();
     setIsProcessing(true);
     const updatedData = parsedData.map((user) => ({ ...user, status: "pending" }));
     setParsedData(updatedData);
@@ -322,6 +330,7 @@ const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCre
     let anySuccessful = false;
 
     for (let index = 0; index < updatedData.length; index++) {
+      if (!isSameSession()) break;
       const user = updatedData[index];
       try {
         // Create a clean user object with only non-empty values
@@ -379,44 +388,21 @@ const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCre
           anySuccessful = true;
           const user_id = response.data?.user_id || response.user_id;
 
-          // Create invitation link for the user
           try {
-            if (!uiSettings?.SSO_ENABLED) {
-              // Regular invitation flow
+            let invitationUrl: string | undefined;
+            if (!controlPlane && !uiSettings?.SSO_ENABLED) {
               const invitationData = await invitationCreateCall(accessToken, user_id);
-              const invitationUrl = getUiPageUrl(
+              invitationUrl = getUiPageUrl(
                 new URL(`/ui/onboarding?invitation_id=${invitationData.id}`, baseUrl).toString(),
               );
-
-              setParsedData((current) =>
-                current.map((u, i) =>
-                  i === index
-                    ? {
-                        ...u,
-                        status: "success",
-                        key: response.key || response.user_id,
-                        invitation_link: invitationUrl,
-                      }
-                    : u,
-                ),
-              );
-            } else {
-              // SSO flow - just use the base URL
-              const invitationUrl = new URL("/ui", baseUrl).toString();
-
-              setParsedData((current) =>
-                current.map((u, i) =>
-                  i === index
-                    ? {
-                        ...u,
-                        status: "success",
-                        key: response.key || response.user_id,
-                        invitation_link: invitationUrl,
-                      }
-                    : u,
-                ),
-              );
-            }
+            } else if (!controlPlane) invitationUrl = new URL("/ui", baseUrl).toString();
+            setParsedData((current) =>
+              current.map((u, i) =>
+                i === index
+                  ? { ...u, status: "success", key: response.key || response.user_id, invitation_link: invitationUrl }
+                  : u,
+              ),
+            );
           } catch (inviteError) {
             console.error("Error creating invitation:", inviteError);
             setParsedData((current) =>
@@ -450,8 +436,8 @@ const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCre
     setIsProcessing(false);
 
     // Call the callback if any users were successfully created
-    if (anySuccessful && onUsersCreated) {
-      onUsersCreated();
+    if (anySuccessful && isSameSession()) {
+      onUsersCreated?.();
     }
   };
 

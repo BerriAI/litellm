@@ -9,9 +9,10 @@ from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from itertools import chain
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Json, JsonValue, TypeAdapter
+from typing_extensions import ReadOnly
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.models.user import LiteLLM_UserTable, SCIMPlaceholder
@@ -27,6 +28,10 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
 
 _JSON_ENCODED_COLUMNS: Final = frozenset({"metadata", "model_spend", "model_max_budget", "budget_limits"})
+
+
+class _AuthLookupOptions(TypedDict, total=False):
+    read_only: ReadOnly[bool]
 
 
 class LensUserPrivacy(BaseModel):
@@ -59,6 +64,14 @@ WHERE user_id = $1
 RETURNING lens_self_opted_out AS opted_out, lens_admin_excluded AS excluded
 """
 
+_DEACTIVATE_SQL: Final = """
+UPDATE "LiteLLM_UserTable"
+SET metadata = CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata ELSE '{}'::jsonb END
+    || '{"scim_active": false}'::jsonb
+WHERE user_id = $1
+RETURNING metadata
+"""
+_METADATA_ROWS: Final = TypeAdapter(tuple[dict[str, dict[str, object]], ...])
 _SHADOWING_PLACEHOLDERS_SQL: Final = """
 SELECT p.user_id AS placeholder_user_id,
        array_agg(r.user_id ORDER BY r.user_id) AS resolved_user_ids,
@@ -211,6 +224,13 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         )
         return frozenset(row["user_id"] for row in rows)
 
+    async def deactivate(self, user_id: str) -> Mapping[str, object] | None:
+        """Mark the user deactivated in one statement, keeping metadata written since the row was read.
+
+        Returns the stored metadata, or None when the user no longer exists."""
+        rows: Final = _METADATA_ROWS.validate_python(await self._privacy_writer.query_raw(_DEACTIVATE_SQL, user_id))
+        return rows[0]["metadata"] if rows else None
+
     async def lens_privacy(self, user_id: str) -> LensUserPrivacy | None:
         rows: Final = _PRIVACY_ROWS.validate_python(
             await self._privacy_writer.query_raw(_GET_LENS_PRIVACY_SQL, user_id)
@@ -234,8 +254,10 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         email_verified: bool | None,
         links_any_user: bool,
         use_writer: bool = False,
+        read_only: bool = False,
     ) -> LiteLLM_UserTable | None:
-        """The user a sign-in resolves to by id, SSO id or email, linking the SSO id or email it proves, or None."""
+        """Match a sign-in by id, SSO id or email, linking the identity unless read_only is set."""
+        options: Final[_AuthLookupOptions] = {"read_only": True} if read_only else {}
         payload: Final = await rust_database.required_repository(RustUserRepository).resolve(
             user_id,
             sso_user_id=sso_user_id,
@@ -243,6 +265,7 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
             email_verified=email_verified,
             links_any_user=links_any_user,
             use_writer=use_writer,
+            **options,
         )
         return rust_database.decode(LiteLLM_UserTable, payload)
 

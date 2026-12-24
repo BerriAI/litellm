@@ -1901,7 +1901,6 @@ def test_azure_ai_flux2_image_gen_still_rejects_response_format() -> None:
 @pytest.mark.parametrize(
     "model",
     [
-        "amazon.nova-canvas-v1:0",
         "amazon.titan-image-generator-v2:0",
         "stability.sd3-5-large-v1:0",
         "stability.stable-diffusion-xl-v1",

@@ -164,21 +164,22 @@ class FocusLogger(CustomLogger):
             **trigger_kwargs,
         )
 
-    def _build_scheduler_trigger(self) -> dict[str, str | int]:
+    def _build_scheduler_trigger(self) -> dict[str, str | int | None]:
         """Return scheduler configuration for the selected frequency."""
         if self.frequency == "interval":
             seconds: Final = self.interval_seconds or 60
             return {"trigger": "interval", "seconds": seconds}
 
+        # a cron trigger given timezone None runs on the host's clock rather than the scheduler's UTC
         if self.frequency == "hourly":
             minute = max(0, min(59, self.cron_offset_minute))
-            return {"trigger": "cron", "minute": minute, "second": 0}
+            return {"trigger": "cron", "minute": minute, "second": 0, "timezone": None}
 
         if self.frequency == "daily":
             total_minutes: Final = max(0, self.cron_offset_minute)
             hour: Final = min(23, total_minutes // 60)
             minute = min(59, total_minutes % 60)
-            return {"trigger": "cron", "hour": hour, "minute": minute, "second": 0}
+            return {"trigger": "cron", "hour": hour, "minute": minute, "second": 0, "timezone": None}
 
         raise ValueError(f"Unsupported frequency: {self.frequency}")
 

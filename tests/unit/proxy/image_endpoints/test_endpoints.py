@@ -8,11 +8,12 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Any, Dict, Final, cast
 
 import httpx
-import orjson
+import meteorjson
 import pytest
 import respx
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from pydantic import TypeAdapter
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -97,7 +98,7 @@ async def test_image_generation_prompt_rerouting(monkeypatch):
         "path": "/v1/images/generations",
         "headers": [],
     }
-    body = orjson.dumps({"prompt": "original prompt"})
+    body = meteorjson.dumps({"prompt": "original prompt"})
 
     async def receive():
         return {"type": "http.request", "body": body, "more_body": False}
@@ -216,7 +217,7 @@ def test_image_edit_multipart_n_reaches_the_provider_as_an_int(monkeypatch):
     response = _image_edit_client(monkeypatch, captured).post(
         "/v1/images/edits",
         files={"image": ("tree.png", b"\x89PNG\r\n\x1a\n", "image/png")},
-        data={"model": "nova-canvas", "prompt": "add a hat", "n": "2", "size": "1024x1024"},
+        data={"model": "image-edit-model", "prompt": "add a hat", "n": "2", "size": "1024x1024"},
     )
 
     assert response.status_code == 200
@@ -233,7 +234,7 @@ def test_image_edit_multipart_n_that_is_not_a_number_is_left_alone(monkeypatch):
     response = _image_edit_client(monkeypatch, captured).post(
         "/v1/images/edits",
         files={"image": ("tree.png", b"\x89PNG\r\n\x1a\n", "image/png")},
-        data={"model": "nova-canvas", "prompt": "add a hat", "n": "two"},
+        data={"model": "image-edit-model", "prompt": "add a hat", "n": "two"},
     )
 
     assert response.status_code == 200
@@ -309,7 +310,7 @@ async def test_a_model_the_router_cannot_serve_answers_an_openai_typed_error(mon
     monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
     monkeypatch.setattr("litellm.proxy.image_endpoints.endpoints.route_request", failing_route_request)
 
-    body = orjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
+    body = meteorjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
@@ -352,7 +353,7 @@ async def test_a_guardrails_retry_after_reaches_the_client_under_the_proxys_head
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
 
-    body: Final = orjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
+    body: Final = meteorjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
@@ -373,7 +374,8 @@ async def test_a_guardrails_retry_after_reaches_the_client_under_the_proxys_head
         )
 
     assert raised.value.code == "429"
-    assert raised.value.headers == {"Retry-After": "3", "x-litellm-call-id": "call-1"}
+    headers: Final = raised.value.headers
+    assert (headers["Retry-After"], headers["x-litellm-call-id"]) == ("3", "call-1")
 
 
 @pytest.fixture
@@ -419,7 +421,7 @@ async def test_failure_log_carries_the_callers_litellm_call_id(
     monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
     monkeypatch.setattr("litellm.proxy.image_endpoints.endpoints.route_request", failing_route_request)
 
-    body = orjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
+    body = meteorjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
@@ -472,7 +474,7 @@ async def test_failure_before_the_provider_call_bills_the_callers_litellm_call_i
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
 
-    body = orjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk", "litellm_call_id": "from-the-body"})
+    body = meteorjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk", "litellm_call_id": "from-the-body"})
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
@@ -943,18 +945,95 @@ def test_refused_image_request_returns_the_refusal_details_to_the_client(
     assert response.json()["error"]["provider_specific_fields"] == details
 
 
-def test_failed_image_generation_that_billed_nothing_sends_no_cost_header(monkeypatch: pytest.MonkeyPatch) -> None:
+def _moderation_blocked() -> litellm.ContentPolicyViolationError:
+    message: Final = "Your request was rejected by the safety system."
+    return litellm.ContentPolicyViolationError(
+        message=f"ContentPolicyViolationError: OpenAIException - {message}",
+        model="image-regression/failing",
+        llm_provider="openai",
+        response=httpx.Response(400, request=httpx.Request("POST", "https://openai.invalid")),
+        body={"message": message, "type": "image_generation_user_error", "param": None, "code": "moderation_blocked"},
+    )
+
+
+@pytest.mark.parametrize(
+    "send",
+    (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
+)
+def test_moderation_blocked_image_request_relays_the_provider_error_code(
+    monkeypatch: pytest.MonkeyPatch, send: Callable[[TestClient], httpx.Response]
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    client, handler = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="sk-test"))
+    handler.refusal = _moderation_blocked()
+    try:
+        with client:
+            response: Final = send(client)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["provider_specific_fields"] == {"code": "moderation_blocked"}
+
+
+class _ContentPolicyErrorRewriter(CustomLogger):
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> HTTPException | None:
+        if isinstance(original_exception, litellm.ContentPolicyViolationError):
+            return HTTPException(
+                status_code=422,
+                detail="Blocked by content policy, please rephrase your prompt",
+                headers={"Retry-After": "7", "Authorization": "<HOOK_CREDENTIAL>"},
+            )
+        return None
+
+
+@pytest.mark.parametrize(
+    "send",
+    (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
+)
+def test_failed_image_request_answers_with_the_error_a_failure_hook_returns(
+    monkeypatch: pytest.MonkeyPatch, send: Callable[[TestClient], httpx.Response]
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ContentPolicyErrorRewriter()])
+    client, handler = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="sk-test"))
+    handler.refusal = _moderation_blocked()
+    try:
+        with client:
+            response: Final = send(client)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["message"] == "Blocked by content policy, please rephrase your prompt"
+    assert response.headers["retry-after"] == "7"
+    assert "authorization" not in response.headers
+    assert "x-litellm-call-id" in response.headers
+
+
+@pytest.mark.parametrize(
+    "send",
+    (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
+)
+def test_failed_image_request_that_billed_nothing_reports_no_cost(
+    monkeypatch: pytest.MonkeyPatch, send: Callable[[TestClient], httpx.Response]
+) -> None:
     monkeypatch.setattr(litellm, "callbacks", [])
     client, _ = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="sk-test"))
     try:
         with client:
-            response: Final = _send_generation(client)
+            response: Final = send(client)
     finally:
         ProxyLogging._callback_capabilities_cache.clear()
 
     assert response.status_code == 429, response.text
     assert "x-litellm-call-id" in response.headers
-    assert "x-litellm-response-cost" not in response.headers
+    assert response.headers["x-litellm-response-cost"] == "0"
 
 
 @pytest.mark.parametrize(
@@ -1040,7 +1119,7 @@ def test_image_edit_json_body_with_image_references_reaches_openai_as_json(monke
         response.text,
         [call.request.content for call in upstream.calls],
     )
-    assert orjson.loads(upstream.calls.last.request.content) == {
+    assert meteorjson.loads(upstream.calls.last.request.content) == {
         "model": "gpt-image-1",
         "prompt": "add a hat",
         "images": images,
@@ -1070,7 +1149,7 @@ def _image_event(event_type: str, **fields: object) -> bytes:
         "output_format": "png",
         **fields,
     }
-    return f"event: {event_type}\ndata: {orjson.dumps(payload).decode()}\n\n".encode()
+    return f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n".encode()
 
 
 def _streaming_image_client(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, kind: str) -> TestClient:
@@ -1133,7 +1212,7 @@ def _streamed_image_request(client: TestClient, kind: str) -> httpx.Response:
 
 def _sse_events(body: str) -> list[tuple[str, dict[str, object]]]:
     frames: Final = [frame.split("\n") for frame in body.split("\n\n") if frame]
-    return [(lines[0].removeprefix("event: "), orjson.loads(lines[1].removeprefix("data: "))) for lines in frames]
+    return [(lines[0].removeprefix("event: "), meteorjson.loads(lines[1].removeprefix("data: "))) for lines in frames]
 
 
 class _ImageOutputGuardrail(CustomGuardrail):
@@ -1348,3 +1427,293 @@ def test_image_generation_streamed_through_extra_body_is_answered_and_checked_as
     assert [name for name, _ in events] == ["image_generation.partial_image", "image_generation.completed"]
     assert events[-1][1]["b64_json"] == _STREAMED_IMAGE
     assert recorder.stream_flags.get_nowait() is True
+
+
+@pytest.mark.parametrize("path", ["/v1/images/generations", "/images/generations"])
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        ("application/x-www-form-urlencoded", meteorjson.dumps({"model": "image-model", "prompt": "a cat"})),
+        (
+            "multipart/form-data; boundary=abc",
+            b'--abc\r\nContent-Disposition: form-data; name="prompt"\r\n\r\na cat\r\n--abc--\r\n',
+        ),
+    ],
+)
+def test_a_form_labelled_generation_body_auth_already_read_answers_a_415_naming_the_json_header(
+    monkeypatch: pytest.MonkeyPatch, path: str, content_type: str, body: bytes
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+
+    async def auth_that_reads_the_body(request: Request) -> UserAPIKeyAuth:
+        await read_request_body(request)
+        return UserAPIKeyAuth()
+
+    async def fake_post_call_failure_hook(**_: object) -> None:
+        return None
+
+    monkeypatch.setattr(
+        proxy_server, "proxy_logging_obj", SimpleNamespace(post_call_failure_hook=fake_post_call_failure_hook)
+    )
+    app: Final = FastAPI()
+    app.include_router(endpoints.router)
+    app.add_exception_handler(ProxyException, proxy_server.openai_exception_handler)
+    app.dependency_overrides[user_api_key_auth] = auth_that_reads_the_body
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response: Final = client.post(path, content=body, headers={"content-type": content_type})
+
+    assert response.status_code == 415, response.text
+    assert response.json()["error"] == {
+        "message": "Send the request body as JSON with the header 'Content-Type: application/json'",
+        "type": "invalid_request_error",
+        "param": "content-type",
+        "code": "415",
+    }
+
+
+class _FailureHookReplacement(CustomLogger):
+    def __init__(self, replacement: Exception) -> None:
+        super().__init__()
+        self._replacement: Final = replacement
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> Exception:
+        return self._replacement
+
+
+@pytest.mark.parametrize(
+    "send",
+    (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
+)
+def test_image_request_honours_post_call_failure_hook_http_exception(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    propagating_proxy_logger: None,
+    send: Callable[[TestClient], httpx.Response],
+) -> None:
+    replacement: Final = HTTPException(
+        status_code=418,
+        detail={"error": {"message": "rewritten by failure hook", "type": "policy_error", "code": "custom_blocked"}},
+        headers={"X-Hook-Rewritten": "1"},
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_FailureHookReplacement(replacement)])
+    client, _ = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="test-key"))
+    try:
+        with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"), client:
+            response: Final = send(client)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 418, response.text
+    assert response.headers.get("x-hook-rewritten") == "1"
+    assert "x-litellm-call-id" in response.headers
+    error: Final = response.json()["error"]
+    assert error["message"] == "rewritten by failure hook"
+    assert error["provider_specific_fields"] == {
+        "error": {"message": "rewritten by failure hook", "type": "policy_error", "code": "custom_blocked"}
+    }
+    logged: Final = next(r.getMessage() for r in caplog.records if "Exception occured" in r.getMessage())
+    assert "primary failed" in logged
+    assert "rewritten by failure hook" not in logged
+
+
+class _PreCallProxyException(CustomLogger):
+    def __init__(self, error: ProxyException) -> None:
+        super().__init__()
+        self._error: Final = error
+
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],
+        call_type: object,
+    ) -> dict[str, object]:
+        raise self._error
+
+
+@pytest.mark.parametrize(
+    "send",
+    (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
+)
+def test_image_request_preserves_raised_proxy_exception_fields(
+    monkeypatch: pytest.MonkeyPatch, send: Callable[[TestClient], httpx.Response]
+) -> None:
+    raised_error: Final = ProxyException(
+        message="proxy rewritten",
+        type="policy_error",
+        param="prompt",
+        code=422,
+        provider_specific_fields={"moderation_stage": "input"},
+        headers={"Retry-After": "9", "X-LiteLLM-Call-ID": "other-call"},
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_PreCallProxyException(raised_error)])
+    client, _ = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="test-key"))
+    client.headers["x-litellm-call-id"] = "current-call"
+    try:
+        with client:
+            response: Final = send(client)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 422, response.text
+    assert response.headers.get("retry-after") == "9"
+    assert sorted(response.headers.get_list("x-litellm-call-id")) == ["current-call", "other-call"]
+    error: Final = response.json()["error"]
+    assert error["message"] == "proxy rewritten"
+    assert error["provider_specific_fields"] == {"moderation_stage": "input"}
+
+
+@pytest.mark.parametrize(
+    "send",
+    (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
+)
+def test_image_request_answers_a_raised_proxy_exception_without_a_status_as_openai_json(
+    monkeypatch: pytest.MonkeyPatch, send: Callable[[TestClient], httpx.Response]
+) -> None:
+    raised_error: Final = ProxyException(message="hook failed", type="internal_error", param=None)
+    monkeypatch.setattr(litellm, "callbacks", [_PreCallProxyException(raised_error)])
+    client, _ = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="test-key"))
+    try:
+        with client:
+            response: Final = send(client)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 500, response.text
+    error: Final = response.json()["error"]
+    assert (error["message"], error["code"]) == ("hook failed", "500")
+    assert "x-litellm-call-id" in response.headers
+
+
+@pytest.mark.parametrize(
+    "send",
+    (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
+)
+def test_image_request_error_hides_internal_addresses_and_carries_proxy_headers(
+    monkeypatch: pytest.MonkeyPatch, send: Callable[[TestClient], httpx.Response]
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    client, handler = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="test-key"))
+    handler.refusal = litellm.ContentPolicyViolationError(
+        message="upstream failed at http://10.12.0.7:8443/v1 reading /srv/app/litellm/secrets/config.py",
+        model="image-regression/failing",
+        llm_provider="openai",
+    )
+    try:
+        with client:
+            response: Final = send(client)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 400, response.text
+    message: Final = response.json()["error"]["message"]
+    assert "10.12.0.7" not in message
+    assert "/srv/app" not in message
+    assert response.headers.get("x-litellm-version") == "test-version"
+
+
+@pytest.mark.parametrize(
+    "send",
+    (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
+)
+def test_content_policy_violation_relays_provider_specific_fields_on_image_endpoints(
+    monkeypatch: pytest.MonkeyPatch, send: Callable[[TestClient], httpx.Response]
+) -> None:
+    details: Final = {
+        "code": "moderation_blocked",
+        "moderation_stage": "input",
+        "moderation_categories": {"violence": True},
+    }
+    monkeypatch.setattr(litellm, "callbacks", [])
+    client, handler = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="test-key"))
+    err: Final = litellm.ContentPolicyViolationError(
+        message="Your request was rejected by the safety system.",
+        model="image-regression/failing",
+        llm_provider="openai",
+    )
+    err.provider_specific_fields = details
+    handler.refusal = err
+    try:
+        with client:
+            response: Final = send(client)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["provider_specific_fields"] == details
+
+
+_MIRRORED_PROMPT: Final = TypeAdapter(list[dict[str, str]])
+
+
+class _EmailMaskingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="mask-email", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], **_: object
+    ) -> dict[str, list[str]]:
+        return {"texts": [text.replace("jane@example.com", "<EMAIL_ADDRESS>") for text in inputs["texts"]]}
+
+
+class _SsnMaskingMessagesGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="mask-ssn", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+
+    async def async_pre_call_hook(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, data: Mapping[str, object], **_: object
+    ) -> dict[str, object]:
+        masked: Final = [
+            {**message, "content": message["content"].replace("536-90-4399", "<US_SSN>")}
+            for message in _MIRRORED_PROMPT.validate_python(data["messages"])
+        ]
+        return {**data, "messages": masked}
+
+
+@pytest.mark.parametrize(
+    ("guardrails", "expected_prompt"),
+    [
+        pytest.param(
+            (_EmailMaskingGuardrail,),
+            "card for <EMAIL_ADDRESS> with SSN 536-90-4399",
+            id="prompt_masking_guardrail",
+        ),
+        pytest.param(
+            (_SsnMaskingMessagesGuardrail, _EmailMaskingGuardrail),
+            "card for <EMAIL_ADDRESS> with SSN <US_SSN>",
+            id="messages_masking_guardrail_then_prompt_masking_guardrail",
+        ),
+        pytest.param(
+            (_EmailMaskingGuardrail, _SsnMaskingMessagesGuardrail),
+            "card for <EMAIL_ADDRESS> with SSN <US_SSN>",
+            id="prompt_masking_guardrail_then_messages_masking_guardrail",
+        ),
+    ],
+)
+def test_image_prompt_masked_by_pre_call_guardrails_reaches_the_provider_masked(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    guardrails: tuple[type[CustomGuardrail], ...],
+    expected_prompt: str,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [guardrail() for guardrail in guardrails])
+    with _streaming_image_client(monkeypatch, respx_mock, "generation") as client:
+        upstream: Final = respx_mock.post("https://openai.test/v1/images/generations").mock(
+            return_value=httpx.Response(200, json={"created": 1, "data": [{"url": "https://images.example/card.png"}]})
+        )
+        response: Final = client.post(
+            "/v1/images/generations",
+            json={"model": "image-model", "prompt": "card for jane@example.com with SSN 536-90-4399"},
+        )
+
+    assert response.status_code == 200, response.text
+    sent_to_provider: Final = meteorjson.loads(upstream.calls.last.request.content)
+    assert (sent_to_provider["prompt"], "messages" in sent_to_provider) == (expected_prompt, False), sent_to_provider

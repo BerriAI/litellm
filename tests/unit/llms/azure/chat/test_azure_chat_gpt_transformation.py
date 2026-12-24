@@ -10,9 +10,7 @@ import httpx
 import pytest
 from pydantic import TypeAdapter
 
-sys.path.insert(
-    0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../.."))
-)
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../..")))
 
 from datetime import datetime
 from unittest.mock import AsyncMock
@@ -32,6 +30,7 @@ from litellm.types.llms.openai import AllMessageValues
 from litellm.utils import get_optional_params
 from litellm.litellm_core_utils.model_cost_table import publish
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
+from tests.thinking_after_text import FIRST, SECOND, TURN, assistant_turn_sent_upstream
 
 _MAPPED_PARAMS: Final = TypeAdapter(dict[str, object])
 _SUPPORTED_PARAMS: Final = TypeAdapter(list[str])
@@ -80,9 +79,7 @@ def test_map_openai_params_with_preview_api_version():
     model = "azure/gpt-4-1"
     drop_params = False
     api_version = "preview"
-    assert config.map_openai_params(
-        non_default_params, optional_params, model, drop_params, api_version
-    )
+    assert config.map_openai_params(non_default_params, optional_params, model, drop_params, api_version)
 
 
 def _map_tool_choice_on_pre_tool_choice_api_version(tool_choice: dict[str, object]) -> dict[str, object]:
@@ -112,7 +109,12 @@ def test_map_openai_params_drop_params_drops_allowed_tools_on_old_api_version():
 def test_map_openai_params_allowed_tools_on_old_api_version_is_a_400_without_drop_params():
     with pytest.raises(litellm.UnsupportedParamsError, match="2023-12-01-preview") as exc:
         AzureOpenAIConfig().map_openai_params(
-            {"tool_choice": {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": [{"type": "function"}]}}},
+            {
+                "tool_choice": {
+                    "type": "allowed_tools",
+                    "allowed_tools": {"mode": "auto", "tools": [{"type": "function"}]},
+                }
+            },
             {},
             "gpt-4o",
             drop_params=False,
@@ -457,6 +459,39 @@ class TestAzureToolSchemaCombinatorFlattening:
         assert request["temperature"] == 0.2
 
 
+@pytest.mark.parametrize(
+    ("model", "base_model", "forwarded_tier"),
+    [
+        ("gpt-4.1", None, "priority"),
+        ("tier-flagged-model", None, "priority"),
+        ("my-deployment", "tier-flagged-model", "priority"),
+        ("my-deployment", "azure/tier-flagged-model", "priority"),
+        ("tier-unflagged-model", None, None),
+        ("tier-flagged-model", "tier-unflagged-model", None),
+        ("my-deployment", None, None),
+    ],
+)
+def test_azure_chat_forwards_service_tier_only_for_models_flagged_in_cost_map(
+    monkeypatch: pytest.MonkeyPatch, model: str, base_model: str | None, forwarded_tier: str | None
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "azure/tier-flagged-model",
+        {"litellm_provider": "azure", "mode": "chat", "supports_service_tier": True},
+    )
+    monkeypatch.setitem(litellm.model_cost, "azure/tier-unflagged-model", {"litellm_provider": "azure", "mode": "chat"})
+
+    optional_params: Final = get_optional_params(
+        model=model,
+        custom_llm_provider="azure",
+        service_tier="priority",
+        drop_params=True,
+        base_model=base_model,
+    )
+
+    assert optional_params.get("service_tier") == forwarded_tier, optional_params
+
+
 @pytest.mark.parametrize("tool_choice", ["none", "auto"])
 def test_azure_drops_tool_choice_without_tools_or_functions(tool_choice: str) -> None:
     optional_params = {"tool_choice": tool_choice, "temperature": 0.2}
@@ -620,6 +655,7 @@ def _vcr_outcome_gate(request, vcr):
     yield
     record_vcr_outcome(request, vcr)
 
+
 @pytest.fixture(scope="function")
 def isolate_litellm_state():
     """
@@ -672,6 +708,7 @@ def isolate_litellm_state():
             setattr(litellm, attr, original_value)
     publish(litellm.model_cost)
 
+
 _SCALAR_DEFAULTS = {
     "num_retries": getattr(litellm, "num_retries", None),
     "num_retries_per_request": getattr(litellm, "num_retries_per_request", None),
@@ -691,6 +728,7 @@ _SCALAR_DEFAULTS = {
     "api_base": getattr(litellm, "api_base", None),
     "api_key": getattr(litellm, "api_key", None),
 }
+
 
 @pytest.fixture(scope="module")
 def setup_and_teardown():
@@ -714,6 +752,7 @@ def setup_and_teardown():
             litellm.in_memory_llm_clients_cache.flush_cache()
     yield
 
+
 @pytest.fixture
 def _pr4_azure_openai_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AZURE_AUTHORITY_HOST", raising=False)
@@ -722,6 +761,7 @@ def _pr4_azure_openai_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AZURE_TENANT_ID", "pr4-test-tenant-id")
     monkeypatch.setenv("AZURE_CLIENT_ID", "pr4-test-client-id")
     monkeypatch.setenv("AZURE_CLIENT_SECRET", "pr4-test-client-secret")
+
 
 @pytest.mark.usefixtures(
     "_pr4_azure_openai_env",
@@ -962,9 +1002,7 @@ def registered_azure_breakpoint_reader(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def _azure_request_parts(
-    config: AzureOpenAIConfig, model: str, litellm_params: dict[str, object]
-) -> object:
+def _azure_request_parts(config: AzureOpenAIConfig, model: str, litellm_params: dict[str, object]) -> object:
     request: Final = config.transform_request(
         model=model,
         messages=[{"role": "user", "content": list(_MARKED_AZURE_PARTS)}],
@@ -1092,3 +1130,20 @@ def test_azure_sends_an_assistant_turn_with_an_answer_or_tool_call_as_written(
     config: AzureOpenAIConfig, assistant_message: dict[str, object]
 ) -> None:
     assert _azure_assistant_message_sent_for(config, assistant_message) == assistant_message
+
+
+def test_azure_gateway_path_naming_gpt5_keeps_another_models_max_tokens() -> None:
+    params: Final = AzureOpenAIConfig().map_openai_params(
+        non_default_params={"temperature": 0.2, "max_tokens": 10},
+        optional_params={},
+        model="gpt-5-gateway/claude-3-5-sonnet",
+        drop_params=False,
+        api_version="2024-10-21",
+    )
+    assert params == {"temperature": 0.2, "max_tokens": 10}
+
+
+def test_azure_gets_replayed_thinking_blocks_without_text_offset() -> None:
+    sent: Final = assistant_turn_sent_upstream("azure/claude", api_version="2024-10-21")
+
+    assert sent == {**TURN, "thinking_blocks": [FIRST, SECOND]}

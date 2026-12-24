@@ -74,13 +74,17 @@ def choose_antigravity_model(url: str, key: str, *, back: bool = False) -> str |
     return None if choice == "back" else models[int(choice)].id
 
 
+def _valid_gateway_value(value: str) -> bool:
+    return bool(value) and not any(ord(char) <= 32 or ord(char) == 127 for char in value)
+
+
 def _valid_model(model: str) -> bool:
-    return bool(model) and not any(ord(char) <= 32 or ord(char) == 127 or char == "," for char in model)
+    return _valid_gateway_value(model) and "," not in model
 
 
 def launch_antigravity(url: str, key: str, model: str, args: tuple[str, ...], *, save_setup: bool = False) -> None:
     gateway: Final = _https_gateway(url)
-    if not key or any(ord(char) <= 32 or ord(char) == 127 for char in key):
+    if not _valid_gateway_value(key):
         raise click.UsageError("The LiteLLM virtual key must not be blank or contain whitespace or control characters.")
     if not _valid_model(model):
         raise click.UsageError("Enter one Gemini model name from the LiteLLM gateway.")
@@ -174,5 +178,7 @@ def _run_agy(args: tuple[str, ...], env: Mapping[str, str]) -> None:
         raise click.ClickException("Install the Antigravity CLI (agy) and make sure it is on your PATH.") from e
     except OSError as e:
         raise click.ClickException("Could not start the Antigravity CLI (agy).") from e
+    if result.returncode < 0:
+        raise click.exceptions.Exit(128 - result.returncode)
     if result.returncode:
         raise click.exceptions.Exit(result.returncode)

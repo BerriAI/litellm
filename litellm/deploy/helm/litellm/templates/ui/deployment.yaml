@@ -82,8 +82,8 @@ spec:
             - name: LITELLM_BACKEND_URL
               value: {{ include "litellm.ui.backendOrigin" . | quote }}
             {{- end }}
-            {{- with .Values.ui.extraEnv }}
-            {{- toYaml . | nindent 12 }}
+            {{- with include "litellm.extraEnv" .Values.ui }}
+            {{- . | nindent 12 }}
             {{- end }}
           {{- include "litellm.envFrom" .Values.ui | nindent 10 }}
           {{- with .Values.ui.volumeMounts }}

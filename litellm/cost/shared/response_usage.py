@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Final
 
 from pydantic import BaseModel
@@ -8,9 +9,11 @@ import litellm
 from litellm import verbose_logger
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE as _ATTRIBUTE_VALUE
 from litellm.cost.shared.constants import SupportsGet as _SupportsGet
+from litellm.cost.shared.constants import SupportsGetWithDefault as _SupportsGetWithDefault
 from litellm.cost.shared.usage import InteractionsUsageObjectTransformation, TranscriptionUsageObjectTransformation
 from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_attributes
+from litellm.litellm_core_utils.internal_call_metadata import requests_background
 from litellm.litellm_core_utils.service_tier_utils import GEMINI_TRAFFIC_TYPE_SERVICE_TIERS
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.rust_bridge._rust import billable_service_tier
@@ -24,7 +27,7 @@ from litellm.types.decisions import (
 )
 from litellm.types.extraction import ExtractionResponse, ExtractionUsage
 from litellm.types.interactions import InteractionsAPIResponse
-from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponseAPIUsage
+from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import (
     CacheCreationTokenDetails,
@@ -96,6 +99,45 @@ def normalize_service_tier(service_tier: object) -> str | None:
     if not isinstance(service_tier, str) or service_tier.lower() == ServiceTier.AUTO.value:
         return None
     return service_tier
+
+
+def requested_background_options(request_params: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    """The `background_options` a Responses API request sends the provider. `extra_body` is merged over the
+    request body, so a value it names replaces a top-level one."""
+    if not request_params:
+        return None
+    extra_body: Final = as_str_mapping(request_params.get("extra_body"))
+    sent: Final = extra_body if extra_body and "background_options" in extra_body else request_params
+    return as_str_mapping(sent.get("background_options")) or None
+
+
+_RESPONSES_CALL_TYPES: Final = frozenset({"responses", "aresponses", "get_responses", "aget_responses"})
+_INFERRED_CALL_TYPES: Final = frozenset({"completion", "acompletion"})
+
+
+def _is_responses_call(call_type: str | None, completion_response: object) -> bool:
+    """`completion_cost` reads a call type the caller left out as a completion, so a Responses API response
+    priced that way still counts."""
+    return call_type in _RESPONSES_CALL_TYPES or (
+        (call_type is None or call_type in _INFERRED_CALL_TYPES)
+        and isinstance(completion_response, ResponsesAPIResponse)
+    )
+
+
+def requested_completion_window(
+    call_type: str | None, completion_response: object, optional_params: Mapping[str, object] | None
+) -> str | None:
+    """The `background_options.completion_window` a background Responses API request asked for, which the
+    provider's response does not report back. Only a call the provider ran in the background has one."""
+    if (
+        not optional_params
+        or not _is_responses_call(call_type, completion_response)
+        or not requests_background(optional_params)
+    ):
+        return None
+    background_options: Final = requested_background_options(optional_params)
+    completion_window: Final = background_options.get("completion_window") if background_options else None
+    return completion_window if isinstance(completion_window, str) else None
 
 
 def served_image_service_tier(completion_response: object, usage_object: Usage | None) -> str | None:
@@ -270,6 +312,62 @@ def is_known_usage_objects(usage_obj: object) -> bool:
         or isinstance(usage_obj, OpenAIDecisionUsage)
         or isinstance(usage_obj, ExtractionUsage)
         or TranscriptionUsageObjectTransformation.is_transcription_usage_object(usage_obj)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ResponseTokenCounts:
+    prompt_tokens: int
+    completion_tokens: int
+    cache_creation_input_tokens: int | None
+    cache_read_input_tokens: int | None
+
+
+def _usage_as_mapping(usage_obj: object) -> Mapping[str, object]:
+    if isinstance(usage_obj, (DecisionsUsage, OpenAIDecisionUsage)):
+        return decisions_usage(usage_obj).model_dump()
+    if isinstance(usage_obj, ExtractionUsage):
+        return extraction_usage(usage_obj).model_dump()
+    if usage_obj is None:
+        return {}
+    if isinstance(usage_obj, BaseModel):
+        return usage_obj.model_dump()
+    return usage_obj  # pyright: ignore[reportReturnType]  # any usage offering get and in is priced, and anything else raises on first use
+
+
+def _chat_shaped_usage(usage: Mapping[str, object]) -> Mapping[str, object]:
+    if litellm.AnthropicConfig.is_anthropic_usage_object(usage):
+        return litellm.AnthropicConfig().calculate_usage(usage_object=usage, reasoning_content=None).model_dump()
+    if ResponseAPILoggingUtils.is_response_api_usage(usage):
+        return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage).model_dump()
+    if InteractionsUsageObjectTransformation.is_interactions_usage_object(usage):
+        return InteractionsUsageObjectTransformation.transform_interactions_usage_object(usage).model_dump()
+    return usage
+
+
+def response_token_counts(completion_response: object) -> ResponseTokenCounts:
+    usage_obj: Final[object] = (
+        completion_response.get("usage", {})
+        if isinstance(completion_response, dict)
+        else getattr(completion_response, "usage", {})
+    )
+    if isinstance(usage_obj, BaseModel) and not is_known_usage_objects(usage_obj=usage_obj):
+        setattr(
+            completion_response,
+            "usage",
+            usage_from_model(usage_obj),
+        )
+    usage: Final = _chat_shaped_usage(_usage_as_mapping(usage_obj))
+    prompt_tokens_details: Final = "prompt_tokens_details" in usage and usage["prompt_tokens_details"]
+    return ResponseTokenCounts(
+        prompt_tokens=usage.get("prompt_tokens", 0),  # pyright: ignore[reportArgumentType]  # provider counts pass through unchanged
+        completion_tokens=usage.get("completion_tokens", 0),  # pyright: ignore[reportArgumentType]  # provider counts pass through unchanged
+        cache_creation_input_tokens=usage.get("cache_creation_input_tokens", 0),  # pyright: ignore[reportArgumentType]  # provider counts pass through unchanged
+        cache_read_input_tokens=(
+            require_attributes(prompt_tokens_details, _SupportsGetWithDefault, "get").get("cached_tokens", 0)  # pyright: ignore[reportArgumentType]  # provider counts pass through unchanged
+            if prompt_tokens_details
+            else usage.get("cache_read_input_tokens", 0)  # pyright: ignore[reportArgumentType]  # provider counts pass through unchanged
+        ),
     )
 
 
