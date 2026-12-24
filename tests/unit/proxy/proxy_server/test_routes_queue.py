@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractContextManager
 from datetime import datetime, timezone
@@ -26,6 +27,7 @@ from starlette.types import Message
 from litellm import Router
 from litellm.exceptions import BadRequestError, ServiceUnavailableError
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
@@ -478,6 +480,71 @@ def test_a_queued_spend_row_stores_the_trace_id_the_caller_sent(
         end_time=now,
     )
     assert payload["session_id"] == "queue-trace-1"
+
+
+def _logged_queue_request(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
+    key_metadata: dict[str, object] | None = None,
+) -> dict[str, object]:
+    _queue_router(monkeypatch, default_priority=0)
+    logger: Final = _QueueRequestLogger()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    with auth_as(metadata=key_metadata or {}):
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]},
+            headers=headers,
+        )
+    assert response.status_code == 200, response.text
+    return logger.requests.get_nowait()
+
+
+@pytest.mark.parametrize("credential_header", ["authorization", "x-litellm-api-key", "x-api-key", "api-key"])
+def test_a_queued_call_logs_the_caller_headers_without_their_credentials(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    credential_header: str,
+) -> None:
+    credential: Final = "-".join(("sk", "queue", secrets.token_hex(8)))
+    sent: Final = f"Bearer {credential}" if credential_header == "authorization" else credential
+    litellm_params: Final = _logged_queue_request(
+        client, auth_as, monkeypatch, headers={credential_header: sent, "x-request-source": "queue-test"}
+    )["litellm_params"]
+    logged: Final = {
+        "proxy_server_request": litellm_params["proxy_server_request"]["headers"],
+        "metadata": litellm_params["metadata"]["headers"],
+    }
+    assert {where: credential in json.dumps(headers) for where, headers in logged.items()} == {
+        "proxy_server_request": False,
+        "metadata": False,
+    }
+    assert {where: headers.get("x-request-source") for where, headers in logged.items()} == {
+        "proxy_server_request": "queue-test",
+        "metadata": "queue-test",
+    }
+
+
+@pytest.mark.parametrize(("key_allows_opt_out", "redacted"), [(False, True), (True, False)])
+def test_a_queued_call_honors_the_message_redaction_opt_out_header_only_when_its_key_allows_it(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    key_allows_opt_out: bool,
+    redacted: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    logged_call: Final = _logged_queue_request(
+        client,
+        auth_as,
+        monkeypatch,
+        headers={"litellm-disable-message-redaction": "true"},
+        key_metadata={"allow_client_message_redaction_opt_out": key_allows_opt_out},
+    )
+    assert should_redact_message_logging(logged_call) is redacted
 
 
 def test_a_queued_stream_error_carries_the_call_id_in_its_header_and_body(
