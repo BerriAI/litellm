@@ -246,3 +246,28 @@ def role_may_approve(submitted: LiteLLM_MCPServerTable, shown: LiteLLM_MCPServer
 
 def in_service(approval_status: str | None) -> bool:
     return approval_status in (None, "approved", MCPApprovalStatus.active)
+
+
+def beyond_any_role(server: NewMCPServerRequest) -> bool:
+    """Whether a new server acts with the gateway's own power or passes on a caller's headers."""
+    token_header: Final = str((server.credentials or {}).get("upstream_token_header") or "")
+    return (
+        gateway_only(server)
+        or server.auth_type in _SENDS_CALLERS_TOKEN
+        or bool(server.delegate_auth_to_upstream or server.extra_headers or server.tool_name_to_display_name)
+        # A Host header can route a call to another site behind the same address.
+        or any(name.strip().lower() == "host" for name in (*(server.static_headers or {}), token_header))
+    )
+
+
+def add_needs(server: NewMCPServerRequest) -> Needs:
+    """What adding ``server`` asks for. No role adds one that keys reach without being granted it."""
+    reaches: Final = server.mcp_access_groups or server.allow_all_keys or server.oauth_passthrough
+    info: Final = server.mcp_info or {}
+    set_info: Final = frozenset(key for key, value in info.items() if value is not None)
+    # An import from the catalog titles the server with ``display_name``.
+    titled: Final = isinstance(info.get("display_name"), (str, type(None)))
+    settable: Final = set_info <= INFO_PERMISSION.keys() | {"display_name"} and titled
+    if reaches or beyond_any_role(server) or not settable:
+        return NeedsProxyAdmin()
+    return NeedsPermissions(frozenset({Permission.MCP_SERVER_CREATE}))
