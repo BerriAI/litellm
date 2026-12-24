@@ -1860,6 +1860,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "messages": [{"role": "user", "content": "hello"}],
         "mock_response": "free response",
         "mock_tool_calls": [{"id": "call_1"}],
+        "cache_hit": True,
         "is_streaming_request": "caller-value",
         "disable_global_guardrails": True,
         "enable_prompt_caching": True,
@@ -1883,6 +1884,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
 
     assert "mock_response" not in updated
     assert "mock_tool_calls" not in updated
+    assert "cache_hit" not in updated
     assert "disable_global_guardrails" not in updated
     assert "enable_prompt_caching" not in updated
     assert "routing_decision" not in updated
