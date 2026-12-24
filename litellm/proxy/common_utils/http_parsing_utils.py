@@ -463,7 +463,9 @@ def _text_nests_deeper_than_limit(text: str) -> bool:
     if text.count("[") + text.count("{") <= MAX_JSON_NESTING:
         return False
     outside_strings: Final = "".join(text.replace("\\\\", "").replace('\\"', "").split('"')[::2])
-    steps_plus_one: Final = outside_strings.encode(errors="ignore").translate(_NESTING_STEP_PLUS_ONE, _NOT_A_JSON_BRACKET)
+    steps_plus_one: Final = outside_strings.encode(errors="ignore").translate(
+        _NESTING_STEP_PLUS_ONE, _NOT_A_JSON_BRACKET
+    )
     return max(accumulate(map(sub, steps_plus_one, repeat(1))), default=0) > MAX_JSON_NESTING
 
 
@@ -478,7 +480,9 @@ def decode_json_within_nesting_limit(text: str | bytes) -> DecodedJson | Undecod
         return JsonNestedTooDeep()
     except (TypeError, ValueError) as e:
         return UndecodableJson(str(e))
-    too_deep: Final = _text_nests_deeper_than_limit(text) if isinstance(text, str) else _nested_deeper_than_limit(decoded)
+    too_deep: Final = (
+        _text_nests_deeper_than_limit(text) if isinstance(text, str) else _nested_deeper_than_limit(decoded)
+    )
     return JsonNestedTooDeep() if too_deep else DecodedJson(decoded)
 
 
