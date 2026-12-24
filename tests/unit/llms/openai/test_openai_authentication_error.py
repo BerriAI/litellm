@@ -197,3 +197,24 @@ def test_embedding_on_a_provider_sharing_the_openai_handler_maps_a_non_ascii_api
     assert "api_key contains a non-ASCII character at position 17 (counting from 0)" in str(error.value)
     assert api_key not in str(error.value)
     assert not respx_mock.calls
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_openai_embedding_does_not_blame_the_api_key_for_another_headers_non_ascii_value(
+    sync_mode: bool, respx_mock: respx.MockRouter
+) -> None:
+    api_key: Final = "pasted-text-with-ö-in-it"
+    request: Final = {
+        "model": "openai/non-ascii-key-embedding-model",
+        "input": ["hello"],
+        "api_key": api_key,
+        "extra_headers": {"Authorization": "Bearer ascii-override", "x-note": "Müller"},
+        "max_retries": 0,
+    }
+
+    with pytest.raises(litellm.InternalServerError) as error:
+        await _embed(sync_mode, request)
+
+    assert "codec can't encode" in str(error.value)
+    assert "api_key contains a non-ASCII character" not in str(error.value)
+    assert not respx_mock.calls
