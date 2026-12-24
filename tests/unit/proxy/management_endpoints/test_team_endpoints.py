@@ -6653,17 +6653,23 @@ async def test_new_team_max_budget_exceeds_user_max_budget():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("license_data", "expected_counts", "expected_code", "expected_message"),
+    ("license_data", "team_rows", "expected_counts", "expected_code", "expected_message"),
     [
-        (None, 0, "400", "already exists"),
-        ({}, 0, "400", "already exists"),
-        ({"max_users": 1}, 0, "400", "already exists"),
-        ({"max_teams": 10_000}, 1, "400", "already exists"),
-        ({"max_teams": 9_999}, 1, "403", "License is over limit"),
+        (None, 10_000, 0, "400", "already exists"),
+        ({}, 10_000, 0, "400", "already exists"),
+        ({"max_users": 1}, 10_000, 0, "400", "already exists"),
+        ({"max_teams": 10_000}, 10_000, 1, "400", "already exists"),
+        ({"max_teams": 9_999}, 10_000, 1, "403", "License is over limit"),
+        ({"max_teams": -1}, 0, 1, "400", "already exists"),
+        ({"max_teams": -1}, 1, 1, "403", "License is over limit"),
     ],
 )
 async def test_new_team_counts_teams_only_when_the_license_sets_a_team_limit(
-    license_data: dict[str, int] | None, expected_counts: int, expected_code: str, expected_message: str
+    license_data: dict[str, int] | None,
+    team_rows: int,
+    expected_counts: int,
+    expected_code: str,
+    expected_message: str,
 ) -> None:
     from litellm.proxy.auth.litellm_license import LicenseCheck
 
@@ -6673,7 +6679,7 @@ async def test_new_team_counts_teams_only_when_the_license_sets_a_team_limit(
         patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
         patch("litellm.proxy.proxy_server._license_check", license_check),
     ):
-        mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=10_000)
+        mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=team_rows)
         mock_prisma.get_data = AsyncMock(return_value=MagicMock())
 
         with pytest.raises(ProxyException) as rejected:

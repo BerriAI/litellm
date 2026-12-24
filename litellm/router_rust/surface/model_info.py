@@ -71,6 +71,7 @@ from litellm.types.router import (
     DiscoveredDeploymentModelInfo,
     LiteLLM_Params,
     ModelGroupInfo,
+    codex_priority_value,
 )
 from litellm.types.utils import COST_MAP_LOOKUP_KEY, ModelInfo, echoed_cost_map_fields
 from litellm.types.utils import ModelInfo as ModelMapInfo
@@ -281,6 +282,10 @@ def _operator_max_input_tokens(deployment: Mapping[str, object]) -> int | None:
     if catalog_entry is not None and "max_input_tokens" in echoed_cost_map_fields(model_info, catalog_entry):
         return None
     return coerce_token_limit(model_info.get("max_input_tokens"))
+
+
+def _operator_codex_priority(deployment: Mapping[str, object]) -> int | None:
+    return codex_priority_value(_configured_model_info(deployment).get("codex_priority"))
 
 
 # The ModelGroupInfo fields router-core's group merge compares against, as the model validated them.
@@ -1050,6 +1055,26 @@ class HostModelInfo:
         return tuple(
             _operator_max_input_tokens(deployment) for deployment in self._routable_deployments(model_name, team_id)
         )
+
+    def _core_get_configured_codex_priorities(
+        self, model_name: str, team_id: str | None = None
+    ) -> tuple[int | None, ...]:
+        """
+        Return the codex_priority each deployment a request from team_id to
+        model_name can route to (see _routable_deployments) sets in its own
+        model_info, in model_list order, None for a deployment that sets none
+        or a value that is not an integer. A wildcard-expanded name with no
+        deployment of its own takes the unpaused wildcard routes that serve it.
+
+        Returns an empty tuple for unknown names.
+        """
+        named: Final = self._routable_deployments(model_name, team_id)
+        deployments: Final = named or tuple(
+            deployment
+            for deployment in self._core_wildcard_route_deployments(model_name, team_id)
+            if _configured_model_info(deployment).get("blocked") is not True
+        )
+        return tuple(_operator_codex_priority(deployment) for deployment in deployments)
 
     def _core_get_routable_supported_endpoints(
         self, model_name: str, team_id: str | None = None

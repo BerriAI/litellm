@@ -22,7 +22,18 @@ import { ARIA_AGENT_LABEL } from "./aria-brand";
 import type { LiteAdminSession } from "./useLiteAdmin";
 import { LiteAdminContext } from "./LiteAdminContext";
 
-const loadAriaSession = () => lazy(() => import("./AriaSession"));
+const importAriaSession = () => import("./AriaSession");
+const loadAriaSession = () => lazy(importAriaSession);
+const preloadAriaSession = () => void importAriaSession().catch(() => undefined);
+const PRELOAD_DELAY_WITHOUT_IDLE_CALLBACK_MS = 3_000;
+const whenBrowserIdle = (task: () => void) => {
+  if (typeof window.requestIdleCallback !== "function") {
+    const timer = window.setTimeout(task, PRELOAD_DELAY_WITHOUT_IDLE_CALLBACK_MS);
+    return () => window.clearTimeout(timer);
+  }
+  const request = window.requestIdleCallback(task);
+  return () => window.cancelIdleCallback(request);
+};
 type AriaLoad = {
   Session: ReturnType<typeof loadAriaSession>;
   attempt: number;
@@ -135,6 +146,10 @@ export function LiteAdminFrame({ children }: { children: ReactNode }) {
   if (configured && started && aria.requestedFor === undefined) {
     setAria((load) => ({ ...load, requestedFor: configured.key }));
   }
+  useEffect(() => {
+    if (sessionKey === null || started) return;
+    return whenBrowserIdle(preloadAriaSession);
+  }, [sessionKey, started]);
   useEffect(() => {
     if (sessionKey === null) return;
     const onKeyDown = (event: KeyboardEvent) => {
