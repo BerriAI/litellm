@@ -649,6 +649,64 @@ async def test_lmi_failed_generation_raises_after_the_chunks_before_it(
     assert exc_info.value.message == message
 
 
+_ECHOED_SECRETS: Final = "fetch https://f.example/d?api_key='sk-q1'&x-api-key=sk-q2 with key=\"sk-q3\" in us-east-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("frames", "is_messages_api"),
+    [
+        pytest.param(
+            (
+                _payload_part(_TGI_EVENTS[0]),
+                _payload_part(f"data:{json.dumps({'error': _ECHOED_SECRETS, 'error_type': 'generation'})}\n\n"),
+            ),
+            False,
+            id="error-event",
+        ),
+        pytest.param(
+            (
+                _payload_part(
+                    "".join(
+                        f"{json.dumps(record, ensure_ascii=False)}\n"
+                        for record in (
+                            {"token": {"id": 1, "text": "Hél", "log_prob": -0.1}},
+                            {
+                                "token": {"id": 2, "text": "", "log_prob": 0.0, "error_msg": _ECHOED_SECRETS},
+                                "details": {"finish_reason": "error"},
+                            },
+                        )
+                    )
+                ),
+            ),
+            False,
+            id="failed-generation",
+        ),
+        pytest.param(
+            (
+                _payload_part(_VLLM_EVENTS[1]),
+                _frame(
+                    _MODEL_STREAM_ERROR_HEADERS, json.dumps({"Message": _ECHOED_SECRETS, "ErrorCode": "ModelError"})
+                ),
+            ),
+            True,
+            id="model-stream-error",
+        ),
+    ],
+)
+async def test_a_streamed_error_masks_echoed_key_values_and_keeps_the_rest(
+    frames: tuple[bytes, ...], is_messages_api: bool, mode: str
+):
+    stream: Final = _stream_frames(frames, is_messages_api, mode)
+
+    assert _text(await anext(stream), is_messages_api) == "Hél"
+    with pytest.raises(SagemakerError) as exc_info:
+        await anext(stream)
+    assert "sk-q" not in exc_info.value.message
+    assert "in us-east-1" in exc_info.value.message
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_model_stream_error_raises_after_the_chunks_before_it(mode: str):

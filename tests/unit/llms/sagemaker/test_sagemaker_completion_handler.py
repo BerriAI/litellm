@@ -980,7 +980,7 @@ async def test_a_key_in_the_models_message_is_masked_without_losing_the_containe
                 "Message": "Received client error (422) from primary",
                 "OriginalStatusCode": 422,
                 "OriginalMessage": '{"error":"could not fetch https://files.example/doc?key=sk-secret-1'
-                '&api_key=sk-secret-2&x-api-key=sk-secret-3 in us-east-1"}',
+                "&api_key=sk-secret-2&x-api-key=sk-secret-3 and API_KEY='sk-secret-4' in us-east-1\"}",
             },
         )
     )

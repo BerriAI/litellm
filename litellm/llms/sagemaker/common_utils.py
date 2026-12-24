@@ -137,7 +137,9 @@ def _failed_generation(record: Mapping[str, object]) -> "SagemakerError | None":
         return None
     return SagemakerError(
         status_code=500,
-        message=f"SageMaker endpoint streamed a failed generation: {error_message or 'no error message'}",
+        message=_masked_error_text(
+            f"SageMaker endpoint streamed a failed generation: {error_message or 'no error message'}"
+        ),
     )
 
 
@@ -257,11 +259,20 @@ def _container_status(original_status_code: int | None) -> int:
 
 _INFERENCE_COMPONENT_WITHOUT_CAPACITY: Final = "Inference Component has no capacity to process this request"
 _REDACTED_VALUE: Final = "[REDACTED_API_KEY]"
-_NAMED_KEY_VALUE: Final = re.compile(rf"""(?<=key=)(?!{re.escape(_REDACTED_VALUE)})[^&,\s"'\\<>]+""", re.IGNORECASE)
+_NAMED_KEY_VALUE: Final = re.compile(
+    rf"""(?<=key=)(?!{re.escape(_REDACTED_VALUE)})"""
+    + r"""(?:(?P<quote>\\?["'])(?!\[REDACTED)[^"'\\]*(?P=quote)|[^&,\s"'\\<>]+)""",
+    re.IGNORECASE,
+)
+
+
+def _masked_key_value(found: re.Match[str]) -> str:
+    quote: Final = found.group("quote") or ""
+    return f"{quote}{_REDACTED_VALUE}{quote}"
 
 
 def _masked_error_text(text: str) -> str:
-    return _NAMED_KEY_VALUE.sub(_REDACTED_VALUE, mask_key_values(text))
+    return _NAMED_KEY_VALUE.sub(_masked_key_value, mask_key_values(text))
 
 
 def _caller_status(
@@ -391,10 +402,13 @@ def _stream_exception_error(headers: Mapping[str, object], body: object) -> Sage
         detail: Final = _StreamExceptionBody.model_validate_json(body if isinstance(body, bytes) else b"")
     except ValidationError:
         return SagemakerError(
-            status_code=500, message=f"SageMaker stream failed with {name}: {headers.get(':error-message', '')}"
+            status_code=500,
+            message=_masked_error_text(f"SageMaker stream failed with {name}: {headers.get(':error-message', '')}"),
         )
     code: Final = f" ({detail.error_code})" if detail.error_code else ""
-    return SagemakerError(status_code=500, message=f"SageMaker stream failed with {name}{code}: {detail.message}")
+    return SagemakerError(
+        status_code=500, message=_masked_error_text(f"SageMaker stream failed with {name}{code}: {detail.message}")
+    )
 
 
 def _raise_undecoded_stream(tally: EventStreamTally, response_headers: Mapping[str, str] | None) -> None:
@@ -447,7 +461,7 @@ class AWSEventStreamDecoder:
         if fields.get("error") is not None or fields.get("object") == "error":
             return SagemakerError(
                 status_code=_streamed_error_status(fields),
-                message=f"SageMaker endpoint streamed an error: {json.dumps(record)}",
+                message=_masked_error_text(f"SageMaker endpoint streamed an error: {json.dumps(record)}"),
             )
         if failed_generation := _failed_generation(fields):
             return failed_generation
