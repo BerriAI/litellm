@@ -14580,6 +14580,8 @@
       "card": {
         "transport": "传输方式：",
         "submittedBy": "提交者：",
+        "addressHidden": "地址已隐藏",
+        "addressMayBeCut": "地址的部分内容可能已隐藏。此时只有代理管理员可以批准。",
         "rejectionReason": "拒绝原因：{{reason}}"
       },
       "errors": {
@@ -14589,6 +14591,7 @@
         "rulesSaved": "提交规则已保存",
         "rulesSaveFailed": "保存提交规则失败",
         "approved": "MCP 服务器“{{serverName}}”已批准",
+        "proxyAdminApproves": "此项需要代理管理员批准。它的名称可能已被使用，或者它使用了您的角色无法批准的设置或地址。",
         "approveFailed": "批准 MCP 服务器失败",
         "rejected": "MCP 服务器“{{serverName}}”已拒绝",
         "rejectFailed": "拒绝 MCP 服务器失败"
