@@ -1334,6 +1334,20 @@ class TestKeyringVault:
         assert {call[1] for call in fake.calls} == {KEYRING_SERVICE}
         assert {call[2] for call in fake.calls} == {KEYRING_ACCOUNT, KEYRING_STAGING_ACCOUNT, KEYRING_PREFLIGHT_ACCOUNT}
 
+    def test_a_preflight_whose_refresh_failed_is_never_trusted_later(self, install_fake_keyring):
+        """A refresh can fail after the keychain was readied for it, and a keychain that answered then can stop
+        answering by the next write, whose own pre-flight is what keeps the CLI from hanging on it."""
+        fake = install_fake_keyring(_FakeKeyringModule())
+        vault = KeyringVault()
+        vault.prepare_write()
+        fake.calls.clear()
+
+        vault.prepare_write()
+        assert ("set", KEYRING_SERVICE, KEYRING_PREFLIGHT_ACCOUNT) in fake.calls
+        fake.calls.clear()
+        vault.write("blob-1")
+        assert ("set", KEYRING_SERVICE, KEYRING_PREFLIGHT_ACCOUNT) in fake.calls
+
     def test_a_staged_copy_the_keychain_keeps_is_reported_and_goes_on_the_next_save(self, install_fake_keyring, caplog):
         """A litellm version that predates staging logs out by deleting the live entry alone, so a staged copy
         the keychain refused to delete would outlive that logout unless someone hears about it and it is retried."""

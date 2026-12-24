@@ -296,8 +296,10 @@ class KeyringVault:
         The probe and its cleanup are two keychain commits, and a process stopped after the proxy rotated
         the refresh token but before the new secret lands in the keychain is signed out once the old key
         expires. Running them first leaves the staged write as the first commit after the proxy answers.
+        Only a renewal's write may skip its pre-flight on the strength of this one, and every renewal runs
+        this again first, so a refresh that fails leaves no stale pre-flight for a later write to trust.
         """
-        if self.stopped_answering.is_set() or self.prepared.is_set():
+        if self.stopped_answering.is_set():
             return
         api: Final = _keyring_api()
         if isinstance(api, (KeyringNotInstalled, KeyringDisabled)):
@@ -336,7 +338,7 @@ class KeyringVault:
         api: Final = _keyring_api()
         if isinstance(api, (KeyringNotInstalled, KeyringDisabled)):
             return api
-        preflighted: Final = self.prepared.is_set()
+        preflighted: Final = renewal and self.prepared.is_set()
         self.prepared.clear()
         if not preflighted and not self._answers_the_preflight(api):
             return KeyringUnreachable()
