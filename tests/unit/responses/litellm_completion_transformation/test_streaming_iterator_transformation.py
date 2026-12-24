@@ -1853,6 +1853,36 @@ async def test_tool_call_streamed_with_a_split_id_finishes_on_an_item_the_client
 
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio
+async def test_id_split_into_repeated_pieces_finishes_on_an_item_the_client_saw_open(sync_mode: bool) -> None:
+    iterator: Final = _build_iterator(
+        [
+            _tool_call_piece_chunk("call_", "get_", ""),
+            _tool_call_piece_chunk("0", "wea", ""),
+            _tool_call_piece_chunk("0", "ther", '{"city": "Paris"}'),
+            _chunk("", finish_reason="tool_calls"),
+        ]
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    item_opened_for_the_last_piece: Final = [
+        (event.item.id, event.output_index)
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED
+        and getattr(event.item, "call_id", None) == "0"
+    ]
+    finished_calls: Final = [
+        ((event.item.id, event.output_index), event.item.call_id, event.item.name)
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE
+        and getattr(event.item, "type", None) == "function_call"
+    ]
+    assert finished_calls == [(item_opened_for_the_last_piece[0], "call_00", "get_weather")]
+    assert _event_text(events, ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA) == '{"city": "Paris"}'
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
 async def test_split_id_call_reusing_an_index_after_arguments_finishes_on_an_item_the_client_saw_open(
     sync_mode: bool,
 ) -> None:
