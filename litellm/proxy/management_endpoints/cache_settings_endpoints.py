@@ -200,23 +200,26 @@ def _saved_secret_is_reusable(incoming: Mapping[str, object], saved: Mapping[str
 
     A stored secret belongs to the stored connection target, so it is reused only
     when the request describes that same target on every dimension the stored
-    config pins (host/port, url, cluster nodes, sentinel nodes/service). This
-    prevents credential replay: a caller cannot omit the credential, point at a
-    different (or incomplete) target, and have the proxy send the stored secret
-    to a Redis of their choosing.
+    config pins (host/port, url, cluster nodes, sentinel nodes/service) and does
+    not introduce a new connection target (such as cluster or sentinel nodes) that
+    would redirect the connection elsewhere. This prevents credential replay: a
+    caller cannot omit the credential, point at a different (or incomplete)
+    target, and have the proxy send the stored secret to a Redis of their choosing.
 
     Non-secret target fields (host/port/nodes/service) must be supplied and match
     in normalized form, so equivalent representations (port "6379" vs 6379) are
-    not seen as a change while an omitted or different value is. ``url`` is the
-    exception: it is itself the secret and the form never re-prefills it, so a
-    redacted or omitted url means "keep the stored url" (same target) and only a
-    different supplied url blocks reuse.
+    not seen as a change while an omitted, added, or different value is. ``url``
+    is the exception: it is itself the secret and the form never re-prefills it,
+    so a redacted or omitted url means "keep the stored url" (same target) and
+    only a different supplied url blocks reuse.
     """
     for field in _CONNECTION_TARGET_FIELDS:
         saved_value = saved.get(field)
-        if saved_value in (None, "", [], {}):
-            continue  # the stored config does not pin this dimension
         incoming_value = incoming.get(field)
+        if saved_value in (None, "", [], {}):
+            if _has_connection_target(incoming_value):
+                return False
+            continue
         if field == "url":
             if incoming_value in (None, "", _REDACTED_VALUE):
                 continue  # url kept as-is (same target)

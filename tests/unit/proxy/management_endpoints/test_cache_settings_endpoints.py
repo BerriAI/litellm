@@ -506,20 +506,13 @@ class TestCacheSettingsManager:
 
         mock_prisma_client: Final = MagicMock()
         mock_cache_config: Final = MagicMock()
-        mock_cache_config.cache_settings = '{"type": "redis", "host": "db-redis", "port": "6379"}'
+        mock_cache_config.cache_settings = '{"type": "local", "ttl": 123}'
         mock_prisma_client.db.litellm_cacheconfig.find_unique = AsyncMock(return_value=mock_cache_config)
 
         proxy_config: Final = ProxyConfig()
         proxy_config.litellm_settings.load_yaml(yaml_litellm_settings)
 
-        created_caches: Final[list[dict[str, object]]] = []
-
-        def _fake_cache(**kwargs: object) -> MagicMock:
-            created_caches.append(dict(kwargs))
-            return MagicMock()
-
         monkeypatch.setattr(litellm, "cache", None)
-        monkeypatch.setattr(litellm, "Cache", _fake_cache)
 
         owned_by_config: Final = CacheSettingsManager.cache_settings_owned_by_config(proxy_config.litellm_settings)
         assert owned_by_config is (not expected_db_applied)
@@ -532,11 +525,12 @@ class TestCacheSettingsManager:
 
         if expected_db_applied:
             mock_prisma_client.db.litellm_cacheconfig.find_unique.assert_awaited_once()
-            assert len(created_caches) == 1
-            assert created_caches[0]["host"] == "db-redis"
+            assert isinstance(litellm.cache, litellm.Cache)
+            assert litellm.cache.type == "local"
+            assert litellm.cache.ttl == 123
         else:
             mock_prisma_client.db.litellm_cacheconfig.find_unique.assert_not_awaited()
-            assert created_caches == []
+            assert litellm.cache is None
 
 
 # ── Audit-log emission for /cache/settings ────────────────────────────────────
@@ -1405,6 +1399,36 @@ async def test_test_cache_connection_restores_config_yaml_password_when_owned_by
     assert len(captured_kwargs) == 1
     assert captured_kwargs[0]["password"] == "yaml-conn-secret"
     mock_prisma.db.litellm_cacheconfig.find_unique.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "added_target",
+    [
+        {"redis_startup_nodes": [{"host": "other-redis", "port": 6379}]},
+        {"sentinel_nodes": [["other-sentinel", 26379]]},
+        {"url": "redis://other-redis:6379"},
+    ],
+)
+def test_merge_over_saved_drops_secret_when_request_adds_redirecting_target(
+    added_target: Mapping[str, object],
+) -> None:
+    from litellm.proxy.management_endpoints.cache_settings_endpoints import _REDACTED_VALUE
+
+    saved: Final[dict[str, object]] = {
+        "type": "redis",
+        "host": "yaml-cache-redis",
+        "port": 6380,
+        "password": "yaml-conn-secret",
+    }
+    incoming: Final[dict[str, object]] = {
+        "type": "redis",
+        "host": "yaml-cache-redis",
+        "port": 6380,
+        "password": _REDACTED_VALUE,
+        **added_target,
+    }
+    merged: Final = _merge_over_saved(incoming, saved)
+    assert "password" not in merged
 
 
 @pytest.mark.asyncio
