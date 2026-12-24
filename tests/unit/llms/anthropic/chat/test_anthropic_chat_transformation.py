@@ -7350,13 +7350,34 @@ def test_vertex_ai_keeps_billing_blocks_out_of_the_cached_system_prefix(module_p
     assert _system_sent_upstream(module_path, class_name, billing_text) == ["real system prompt"]
 
 
-@pytest.mark.parametrize(("module_path", "class_name"), (*_BILLING_KEEPING_HOSTS, *_VERTEX_HOSTS))
-@pytest.mark.parametrize("billing_text", (BILLING_HEADER_BLOCK["text"], *_BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS))
+@pytest.mark.parametrize(
+    ("module_path", "class_name", "billing_text"),
+    (
+        *((*host, BILLING_HEADER_BLOCK["text"]) for host in _BILLING_KEEPING_HOSTS),
+        *(
+            (*host, billing_text)
+            for host, billing_text in itertools.product(
+                (*_BILLING_KEEPING_HOSTS, *_VERTEX_HOSTS), _BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS
+            )
+        ),
+    ),
+)
 def test_a_billing_prefixed_block_after_the_first_system_block_reaches_the_model(module_path, class_name, billing_text):
     """Only a block that leads the system prompt is billing metadata. Later text is the caller's instruction."""
     assert _system_sent_upstream(module_path, class_name, billing_text, texts_ahead=("be terse",)) == [
         "be terse",
         billing_text,
+        "real system prompt",
+    ]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), _VERTEX_HOSTS)
+def test_vertex_ai_keeps_claude_codes_billing_block_out_of_the_cached_prefix_after_other_system_text(
+    module_path, class_name
+):
+    """A hook or gateway can put its own text ahead of Claude Code's block, whose cch differs per conversation."""
+    assert _system_sent_upstream(module_path, class_name, BILLING_HEADER_BLOCK["text"], texts_ahead=("be terse",)) == [
+        "be terse",
         "real system prompt",
     ]
 
@@ -14527,3 +14548,37 @@ def test_a_parsed_turn_records_where_claude_ran_each_code_execution_step(
     message: Final = _parsed_assistant_message(copy.deepcopy(list(written)), "tool_use")
 
     assert message.provider_specific_fields.get("code_execution_positions") == expected_positions
+
+
+def test_json_tool_answer_after_prose_and_thinking_stays_one_parseable_message() -> None:
+    from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+
+    answer: Final = {"city": "Paris", "population": 2}
+    response: Final = AnthropicConfig().transform_parsed_response(
+        completion_response={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-6",
+            "content": [
+                {"type": "text", "text": "Here you go."},
+                {"type": "thinking", "thinking": "Paris.", "signature": "sig-one"},
+                {"type": "tool_use", "id": "toolu_1", "name": "json_tool_call", "input": answer},
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 5, "output_tokens": 5},
+        },
+        raw_response=httpx.Response(200, headers={}),
+        model_response=ModelResponse(),
+        json_mode=True,
+    )
+
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Which city?", responses_api_request={}, chat_completion_response=response
+    ).output
+
+    assert response.choices[0].message.thinking_blocks == [
+        {"type": "thinking", "thinking": "Paris.", "signature": "sig-one"}
+    ]
+    assert [item.type for item in output] == ["reasoning", "message"]
+    assert json.loads(output[1].content[0].text) == answer

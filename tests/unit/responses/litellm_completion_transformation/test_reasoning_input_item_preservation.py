@@ -290,6 +290,108 @@ class TestEncryptedReasoningRoundTrip:
         assert [message["thinking_blocks"] for message in assistants] == step_blocks
         assert [len(message["tool_calls"]) for message in assistants] == [1, 1]
 
+    @pytest.mark.parametrize(
+        "hosted_step",
+        [
+            pytest.param(
+                {
+                    "type": "code_interpreter_call",
+                    "id": "srvtoolu_1",
+                    "code": "print(2 + 2)",
+                    "container_id": "cntr_1",
+                    "status": "completed",
+                    "outputs": [{"type": "logs", "logs": "4"}],
+                },
+                id="code_execution",
+            ),
+            pytest.param(
+                {
+                    "type": "mcp_call",
+                    "id": "mcptoolu_1",
+                    "server_label": "deepwiki",
+                    "name": "read_wiki_structure",
+                    "arguments": "{}",
+                    "output": "docs",
+                },
+                id="remote_mcp",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("turn_shape", ["blocks_before_step", "text_before_step", "blocks_around_step"])
+    def test_hosted_step_before_a_client_tool_call_replays_only_the_newest_block(
+        self, hosted_step: dict[str, object], turn_shape: str
+    ) -> None:
+        hosted_turn_blocks: Final = [
+            {"type": "thinking", "thinking": "", "signature": f"sig-hosted-{position}"} for position in range(2)
+        ]
+        client_turn_blocks: Final = [
+            {"type": "thinking", "thinking": "", "signature": f"sig-client-{position}"} for position in range(2)
+        ]
+
+        def reasoning(item_id: str, blocks: list[dict[str, str]]) -> dict[str, object]:
+            return {"type": "reasoning", "id": item_id, "summary": [], "encrypted_content": json.dumps(blocks)}
+
+        messages: Final = _transform_input(
+            [
+                {"role": "user", "content": "Add 2 and 2, then record the result."},
+                *{
+                    "blocks_before_step": [reasoning("rs_1", hosted_turn_blocks), hosted_step],
+                    "text_before_step": [
+                        reasoning("rs_1", hosted_turn_blocks),
+                        {"type": "message", "role": "assistant", "content": "Adding them."},
+                        hosted_step,
+                    ],
+                    "blocks_around_step": [
+                        reasoning("rs_1", hosted_turn_blocks[:1]),
+                        hosted_step,
+                        reasoning("rs_2", hosted_turn_blocks[1:]),
+                    ],
+                }[turn_shape],
+                {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": '{"sum": 4}'},
+                {"type": "function_call_output", "call_id": "call_1", "output": "recorded"},
+                reasoning("rs_3", client_turn_blocks),
+                {"type": "function_call", "call_id": "call_2", "name": "record_result", "arguments": '{"sum": 4}'},
+                {"type": "function_call_output", "call_id": "call_2", "output": "recorded"},
+            ]
+        )
+        assistants: Final = [message for message in messages if message["role"] == "assistant"]
+        assert [message["thinking_blocks"] for message in assistants] == [hosted_turn_blocks[-1:], client_turn_blocks]
+        assert [[call["id"] for call in message["tool_calls"]] for message in assistants] == [["call_1"], ["call_2"]]
+
+    @pytest.mark.parametrize(
+        ("tools", "kept_blocks"),
+        [
+            pytest.param(
+                [{"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"}],
+                1,
+                id="remote_mcp_offered",
+            ),
+            pytest.param([], 2, id="client_tools_only"),
+        ],
+    )
+    def test_a_request_offering_remote_mcp_replays_only_the_newest_block_of_a_client_tool_call_turn(
+        self, tools: list[dict[str, object]], kept_blocks: int
+    ) -> None:
+        blocks: Final = [
+            {"type": "thinking", "thinking": "", "signature": "sig-before-mcp"},
+            {"type": "thinking", "thinking": "", "signature": "sig-after-mcp"},
+        ]
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Read the wiki, then record the result."},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
+                {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "recorded"},
+            ],
+            responses_api_request={
+                "tools": [*tools, {"type": "function", "name": "record_result", "parameters": {"type": "object"}}]
+            },
+            replay_reasoning=True,
+        )
+        assistants: Final = [message for message in messages if message["role"] == "assistant"]
+        assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
+        assert [len(message["tool_calls"]) for message in assistants] == [1]
+
     def test_merge_keeps_only_the_newest_block(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
             [
@@ -1216,6 +1318,52 @@ async def test_a_code_execution_turn_of_a_request_that_does_not_think_keeps_the_
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "written",
+    [
+        pytest.param(
+            (
+                _editor_create("write"),
+                _editor_created("write"),
+                _bash("run", "python3 /tmp/calc.py"),
+                _bash_result("run", "3379\n"),
+                _thinking("sig-check"),
+                _thinking("sig-plan-lookup"),
+                _INVENTORY_LOOKUP,
+            ),
+            id="code-steps-then-two-thinking-blocks",
+        ),
+        pytest.param(
+            (
+                _thinking("sig-opening"),
+                _thinking("sig-plan"),
+                _text("Writing the script. "),
+                _editor_create("write"),
+                _editor_created("write"),
+                _bash("run", "python3 /tmp/calc.py"),
+                _bash_result("run", "3379\n"),
+                _thinking("sig-check"),
+                _thinking("sig-plan-lookup"),
+                _INVENTORY_LOOKUP,
+            ),
+            id="two-thinking-blocks-text-then-code-steps-and-two-thinking-blocks",
+        ),
+    ],
+)
+async def test_a_turn_whose_code_steps_its_reasoning_carries_keeps_every_thinking_block_on_resend(
+    written: tuple[dict[str, object], ...],
+) -> None:
+    server: Final = _ScriptedClaudeTurn(written)
+
+    output: Final = await _claude_turn_then_follow_up(server)
+
+    assert "code_interpreter_call" in [getattr(item, "type", None) for item in output]
+    assert server.request_bodies[1]["messages"][1] == {"role": "assistant", "content": list(written)}, json.dumps(
+        server.request_bodies[1]["messages"][1]
+    )
+
+
 def _bridged_reasoning_item(model: str, written: Sequence[Mapping[str, object]]) -> Sequence[object]:
     reasoning_item: Final = {
         "type": "reasoning",
@@ -1238,3 +1386,72 @@ def test_a_reasoning_item_with_code_execution_steps_replays_like_its_thinking_al
     )
 
     assert with_code_steps == _bridged_reasoning_item(model, (plan, check))
+
+
+def test_blank_text_between_thinking_blocks_goes_back_without_a_placeholder() -> None:
+    first_thinking: Final = {"type": "thinking", "thinking": "Linz?", "signature": "sig-one"}
+    second_thinking: Final = {"type": "thinking", "thinking": "Yes, Linz.", "signature": "sig-two"}
+    turn: Final = litellm.ModelResponse(
+        choices=[
+            {
+                "finish_reason": "stop",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "\n\nLinz it is.",
+                    "thinking_blocks": [first_thinking, {**second_thinking, "text_offset": 2}],
+                    "reasoning_content": "Linz?Yes, Linz.",
+                },
+            }
+        ]
+    )
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Check a warehouse", responses_api_request={}, chat_completion_response=turn
+    ).output
+
+    replayed: Final = litellm.AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=_transform_input(
+            [
+                {"role": "user", "content": "Check a warehouse"},
+                *(item.model_dump(exclude_none=True) for item in output),
+                {"role": "user", "content": "Thanks"},
+            ]
+        ),
+        optional_params={"thinking": {"type": "adaptive"}},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert replayed[1] == {
+        "role": "assistant",
+        "content": [first_thinking, second_thinking, {"type": "text", "text": "Linz it is."}],
+    }
+
+
+class _RoleReadCounter(dict[str, object]):
+    reads = 0
+
+    def get(self, key: str, default: object = None) -> object:
+        if key == "role":
+            _RoleReadCounter.reads += 1
+        return super().get(key, default)
+
+
+def test_replaying_many_reasoning_and_text_pairs_reads_each_message_a_fixed_number_of_times() -> None:
+    def _message(position: int) -> _RoleReadCounter:
+        if position % 2:
+            return _RoleReadCounter(role="assistant", content="step")
+        return _RoleReadCounter(
+            role="assistant",
+            content=None,
+            thinking_blocks=[{"type": "thinking", "thinking": "t", "signature": f"sig-{position}"}],
+        )
+
+    def _role_reads_per_message(pairs: int) -> float:
+        _RoleReadCounter.reads = 0
+        messages: Final = [_message(position) for position in range(2 * pairs)]
+        LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(messages)
+        return _RoleReadCounter.reads / len(messages)
+
+    assert _role_reads_per_message(400) == pytest.approx(_role_reads_per_message(50), rel=0.1)

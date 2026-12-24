@@ -1,5 +1,6 @@
 import time
 import uuid
+from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
 from itertools import filterfalse
 from types import MappingProxyType
@@ -298,11 +299,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._accumulated_reasoning_content_parts: list[str] = []
         self._open_message_text_parts: list[str] = []  # mutable-ok: text streamed into the open message item
         self._closed_message_text_length: int = 0
-        self._closed_message_text_lengths: tuple[int, ...] = ()
+        self._closed_message_text_lengths: list[int] = []  # mutable-ok: grows once per closed message item
         self._reasoning_first_chunk: int = 0
-        self._closed_message_ids: tuple[str, ...] = ()
-        self._closed_reasoning_ids: tuple[str, ...] = ()
-        self._closed_item_output_indexes: Mapping[str, int] = MappingProxyType({})
+        self._closed_message_ids: list[str] = []  # mutable-ok: grows once per closed message item
+        self._closed_reasoning_ids: list[str] = []  # mutable-ok: grows once per closed reasoning item
+        self._closed_item_output_indexes: dict[str, int] = {}  # mutable-ok: grows once per closed item
         self._code_steps_seen: int = 0
         self._unplaced_code_steps: tuple[str, ...] = ()
         self._unplaced_code_steps_follow_text: bool = False
@@ -1248,13 +1249,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             and self._reasoning_output_index is not None
             else {}
         )
-        self._closed_item_output_indexes = MappingProxyType(
-            {**self._closed_item_output_indexes, **closed_reasoning, item_id: output_index}
-        )
-        self._closed_message_ids = (*self._closed_message_ids, item_id)
-        self._closed_reasoning_ids = (*self._closed_reasoning_ids, *closed_reasoning)
+        self._closed_item_output_indexes.update({**closed_reasoning, item_id: output_index})
+        self._closed_message_ids.append(item_id)
+        self._closed_reasoning_ids.extend(closed_reasoning)
         self._closed_message_text_length += len(text)
-        self._closed_message_text_lengths = (*self._closed_message_text_lengths, self._closed_message_text_length)
+        self._closed_message_text_lengths.append(self._closed_message_text_length)
         self._open_message_text_parts = []
         self._cached_item_id = None
         self._message_output_index = None
@@ -1362,8 +1361,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 ),
             )
         )
-        self._closed_item_output_indexes = MappingProxyType({**self._closed_item_output_indexes, item_id: output_index})
-        self._closed_reasoning_ids = (*self._closed_reasoning_ids, item_id)
+        self._closed_item_output_indexes[item_id] = output_index
+        self._closed_reasoning_ids.append(item_id)
 
     def _code_steps_of(self, step_ids: Sequence[str]) -> tuple[CodeExecutionStep, ...]:
         return tuple(
@@ -1400,12 +1399,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _thinking_where_the_stream_split(
         self, blocks: Sequence[Mapping[str, object]]
     ) -> tuple[Mapping[str, object], ...]:
+        cuts: Final = (0, *self._closed_message_text_lengths)
         streamed: Final = tuple(
-            max(
-                (cut for cut in self._closed_message_text_lengths if cut <= _int_or_zero(block.get("text_offset"))),
-                default=0,
-            )
-            for block in blocks
+            cuts[max(bisect_right(cuts, _int_or_zero(block.get("text_offset"))) - 1, 0)] for block in blocks
         )
         return tuple(
             {
