@@ -18,6 +18,7 @@ import litellm
 from litellm._logging import redact_string
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
+    EXACT_CACHE_PARTITION_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
     X_LITELLM_DISABLE_CALLBACKS,
@@ -337,6 +338,7 @@ PROXY_SUB_CALL_METADATA_KEYS: Final = (
     "litellm_call_id",
     "litellm_parent_otel_span",
     "headers",
+    EXACT_CACHE_PARTITION_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
     CALLER_SESSION_ID_METADATA_KEY,
 )

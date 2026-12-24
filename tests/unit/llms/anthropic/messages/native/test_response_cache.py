@@ -20,6 +20,7 @@ from litellm.caching.caching import Cache, CacheMode, LiteLLMCacheType
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, LLMCachingHandler, in_memory_cache_obj
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
+from litellm.constants import EXACT_CACHE_NO_PARTITION, EXACT_CACHE_PARTITION_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -1288,6 +1289,72 @@ async def test_a_keyed_repeat_on_an_opt_in_cache_reuses_the_safeguards_verdict_w
     assert (upstream.call_count, classifier.call_count) == (1, 1)
     assert repeat["content"] == fresh["content"]
     assert repeat["safeguard_results"] == fresh["safeguard_results"]
+
+
+@pytest.mark.parametrize(
+    "partitions, provider_calls",
+    [
+        pytest.param(("team-a", "team-b", "team-a"), (2, 2), id="another-partition-pays-its-own-verdict"),
+        pytest.param((EXACT_CACHE_NO_PARTITION, EXACT_CACHE_NO_PARTITION), (2, 2), id="withheld-cache-never-stores"),
+    ],
+)
+@pytest.mark.parametrize(
+    "model_params, upstream_url, upstream_body",
+    [
+        pytest.param(_OPENAI_MODEL, _RESPONSES_URL, _WEATHER_CALL_RESPONSES_BODY, id="responses-bridge"),
+        pytest.param(_SELF_HOSTED_MODEL, _VLLM_CHAT_URL, _WEATHER_CALL_CHAT_BODY, id="chat-bridge"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_cached_safeguards_verdict_stays_inside_the_callers_exact_cache_partition(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+    partitions: Sequence[str],
+    provider_calls: tuple[int, int],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL, mode=CacheMode.default_off))
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}
+    )
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+    classifier: Final = respx_mock.post(url__regex=_CLASSIFIER_URL).mock(
+        return_value=httpx.Response(200, json=_CLASSIFIER_BODY)
+    )
+    classifier_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "classifier",
+                "litellm_params": {"model": "openai/classifier", "api_key": "<API_KEY>"},
+            }
+        ],
+        cache_responses=True,
+    )
+
+    async def keyed_call(partition: str) -> None:
+        await handler.anthropic_messages(
+            **model_params,
+            max_tokens=16,
+            messages=[{"role": "user", "content": "what is the weather in paris?"}],
+            tools=[_WEATHER_TOOL],
+            safeguards=[{"type": "dangerous_tool_use"}],
+            litellm_router=classifier_router,
+            cache_key=caller_cache_key,
+            cache={"use-cache": True},
+            litellm_metadata={EXACT_CACHE_PARTITION_METADATA_KEY: partition},
+        )
+        await _await_cache_writes()
+
+    for partition in partitions:
+        await keyed_call(partition)
+
+    assert (upstream.call_count, classifier.call_count) == provider_calls
 
 
 async def _responses_call(cache_key: str) -> object:
