@@ -4656,8 +4656,10 @@
             "output_config_effort_ceiling": "xhigh",
             "supports_native_structured_output_by_default": true,
             "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+            "supports_tool_schema_defs": true,
+            "token_count_model": {"litellm_provider":"bedrock_mantle","model":"anthropic.claude-opus-4-8","region":"ap-northeast-1"}
+        },
+        "token_count_model": {"model":"anthropic.claude-opus-4-8","litellm_provider":"bedrock_mantle","region":"ap-northeast-1"}
     },
     "anthropic.claude-sonnet-4-6": {
         "supports_adaptive_thinking": true,
@@ -101125,8 +101127,10 @@
             "output_config_effort_ceiling": "xhigh",
             "supports_native_structured_output_by_default": true,
             "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+            "supports_tool_schema_defs": true,
+            "token_count_model": {"litellm_provider":"bedrock_mantle","model":"anthropic.claude-opus-5-5","region":"ap-southeast-4"}
+        },
+        "token_count_model": {"model":"anthropic.claude-opus-5-5","litellm_provider":"bedrock_mantle","region":"ap-southeast-4"}
     },
     "au.anthropic.claude-haiku-5-5": {
         "token_count_model": {
