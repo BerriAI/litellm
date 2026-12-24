@@ -297,15 +297,13 @@ def rust_token_kind_cost(
 
 def rust_video_cost(
     model: str,
-    custom_llm_provider: str | None,
+    custom_llm_provider: str,
     duration_seconds: float,
     resolution: str | None,
     video_count: int,
     billable_input_images: int,
     row: Mapping[str, object] | None = None,
 ) -> float | None:
-    if custom_llm_provider is None or duration_seconds < 0:
-        return None
     receipt: Final = price_query(
         "video",
         _header(model, custom_llm_provider),
