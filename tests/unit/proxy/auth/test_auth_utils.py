@@ -564,6 +564,20 @@ _CALLER_AWS_KEYS: Final = {
     "aws_region_name": "us-east-1",
 }
 _SELF_HOSTED_KEY_ENV_VARS: Final = ("OLLAMA_API_KEY", "HOSTED_VLLM_API_KEY", "VLLM_API_KEY", "INFINITY_API_KEY")
+_PROXY_CREDENTIAL_ENV_VARS: Final = (
+    *_SELF_HOSTED_KEY_ENV_VARS,
+    "AWS_REGION_NAME",
+    "AWS_PROFILE_NAME",
+    "AWS_WEB_IDENTITY_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "BEDROCK_MANTLE_API_KEY",
+    "AZURE_OPENAI_AD_TOKEN",
+    "AZURE_USERNAME",
+    "WATSONX_TOKEN",
+    "WATSONX_ZENAPIKEY",
+    "GIGACHAT_ACCESS_TOKEN",
+    "DUCKDUCKGO_API_BASE",
+)
 
 
 def _check_user_config(request_body: Mapping[str, object], route: str = "/v1/chat/completions") -> bool:
@@ -582,7 +596,7 @@ def _one_deployment(litellm_params: Mapping[str, object], **user_config: object)
 
 @pytest.fixture
 def proxy_holds_no_self_hosted_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in _SELF_HOSTED_KEY_ENV_VARS:
+    for name in _PROXY_CREDENTIAL_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(litellm, "api_key", None)
 
@@ -617,6 +631,7 @@ def proxy_holds_no_self_hosted_keys(monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.param({"model": "oci/xai.grok-4", "api_key": "caller-key"}, id="oci_signs_with_its_own_keys"),
         pytest.param({"model": "github_copilot/gpt-5.4-mini", "api_key": "caller-key"}, id="github_copilot_host_token"),
         pytest.param({"model": None}, id="no_model"),
+        pytest.param({"model": "hosted_vllm/caller-model"}, id="self_hosted_without_its_own_server"),
         pytest.param({"model": "vertex_ai/gemini-3.8-flash"}, id="vertex_default_credentials"),
         pytest.param(
             {"model": "vertex_ai/gemini-3.8-flash", "vertex_credentials": "/var/run/proxy-service-account.json"},
@@ -632,6 +647,7 @@ def proxy_holds_no_self_hosted_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     ),
 )
 @pytest.mark.parametrize("slot", ("model_list", "default_litellm_params"))
+@pytest.mark.usefixtures("proxy_holds_no_self_hosted_keys")
 def test_user_config_deployment_without_its_own_credential_is_refused(
     litellm_params: Mapping[str, object], slot: str
 ) -> None:
@@ -666,6 +682,7 @@ def test_user_config_deployment_without_its_own_credential_is_refused(
         ),
     ),
 )
+@pytest.mark.usefixtures("proxy_holds_no_self_hosted_keys")
 def test_user_config_search_tool_without_its_own_api_key_is_refused(request_body: Mapping[str, object]) -> None:
     with pytest.raises(ValueError, match="'caller-search' carries no tavily credential of its own"):
         _check_user_config(request_body, route="/v1/search")
@@ -689,8 +706,17 @@ def test_user_config_search_tool_without_its_own_api_key_is_refused(request_body
             "/v1/rerank",
             id="bedrock_rerank_ignores_a_bearer",
         ),
+        pytest.param(
+            _one_deployment(
+                {"model": "omni-moderation-latest", "custom_llm_provider": "openai"},
+                default_litellm_params={"custom_llm_provider": "triton", "api_base": "http://caller-host:8000"},
+            ),
+            "/v1/moderations",
+            id="a_default_provider_does_not_hide_the_deployments_own",
+        ),
     ),
 )
+@pytest.mark.usefixtures("proxy_holds_no_self_hosted_keys")
 def test_a_credential_the_call_would_not_use_does_not_count(request_body: Mapping[str, object], route: str) -> None:
     with pytest.raises(ValueError, match=r"carries no .* credential of its own"):
         _check_user_config(request_body, route=route)
@@ -719,6 +745,14 @@ def test_a_credential_the_call_would_not_use_does_not_count(request_body: Mappin
             id="bedrock_session_keys_without_region",
         ),
         pytest.param(_one_deployment({"model": _BEDROCK_MODEL, "api_key": "caller-bearer"}), id="bedrock_bearer_on_chat"),
+        pytest.param(
+            _one_deployment({"model": "bedrock_mantle/openai.gpt-oss-120b", **_CALLER_AWS_KEYS}),
+            id="bedrock_mantle_keys",
+        ),
+        pytest.param(_one_deployment({"model": "watsonx/ibm/granite-4-h-small", "token": "caller"}), id="watsonx_token"),
+        pytest.param(
+            _one_deployment({"model": "watsonx/ibm/granite-4-h-small", "zen_api_key": "caller"}), id="watsonx_zen_api_key"
+        ),
         pytest.param(
             _one_deployment({"model": "bedrock_mantle/openai.gpt-oss-120b", "api_key": "caller-bearer"}),
             id="bedrock_mantle_bearer",
@@ -749,6 +783,7 @@ def test_a_credential_the_call_would_not_use_does_not_count(request_body: Mappin
         ),
     ),
 )
+@pytest.mark.usefixtures("proxy_holds_no_self_hosted_keys")
 def test_user_config_deployment_with_its_own_credential_is_allowed(request_body: Mapping[str, object]) -> None:
     assert _check_user_config(request_body) is True
 
@@ -8242,3 +8277,89 @@ def test_a_search_tool_that_takes_no_key_is_allowed_without_one(proxy_holds_no_s
     search_tool: Final = {"search_tool_name": "caller-search", "litellm_params": {"search_provider": "duckduckgo"}}
 
     assert _check_user_config({"user_config": {"search_tools": [search_tool]}}, route="/v1/search") is True
+
+
+@pytest.mark.parametrize(
+    ("request_body", "proxy_env_var", "route"),
+    (
+        pytest.param(
+            _one_deployment({"model": "watsonx/ibm/granite-4-h-small", "api_key": "caller"}),
+            "WATSONX_TOKEN",
+            "/v1/chat/completions",
+            id="watsonx_token_outranks_api_key",
+        ),
+        pytest.param(
+            _one_deployment({"model": "gigachat/GigaChat-2-Max", "api_key": "caller"}),
+            "GIGACHAT_ACCESS_TOKEN",
+            "/v1/chat/completions",
+            id="gigachat_access_token_outranks_api_key",
+        ),
+        pytest.param(
+            _one_deployment({"model": _BEDROCK_MODEL, **_CALLER_AWS_KEYS}),
+            "AWS_PROFILE_NAME",
+            "/v1/chat/completions",
+            id="aws_profile_outranks_keys",
+        ),
+        pytest.param(
+            _one_deployment({"model": _BEDROCK_MODEL, **_CALLER_AWS_KEYS}),
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "/v1/chat/completions",
+            id="bedrock_env_bearer_outranks_keys",
+        ),
+        pytest.param(
+            _one_deployment({"model": "azure/gpt-5.4-mini", "api_key": "caller"}),
+            "AZURE_OPENAI_AD_TOKEN",
+            "/v1/chat/completions",
+            id="azure_env_ad_token_outranks_api_key",
+        ),
+        pytest.param(
+            {"user_config": {"search_tools": [{"search_tool_name": "caller-search", "litellm_params": {"search_provider": "duckduckgo"}}]}},
+            "DUCKDUCKGO_API_BASE",
+            "/v1/search",
+            id="duckduckgo_without_a_server_goes_to_the_proxys",
+        ),
+    ),
+)
+def test_a_caller_credential_the_proxys_own_env_outranks_does_not_count(
+    request_body: Mapping[str, object],
+    proxy_env_var: str,
+    route: str,
+    proxy_holds_no_self_hosted_keys: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _check_user_config(request_body, route=route) is True
+
+    monkeypatch.setenv(proxy_env_var, "proxy-owned-value")
+    with pytest.raises(ValueError, match="Rejected Request: user_config deployment"):
+        _check_user_config(request_body, route=route)
+
+
+def test_a_region_from_the_proxy_env_completes_the_callers_aws_keys(
+    proxy_holds_no_self_hosted_keys: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keys_without_region: Final = {k: v for k, v in _CALLER_AWS_KEYS.items() if k != "aws_region_name"}
+    request_body: Final = _one_deployment({"model": _BEDROCK_MODEL, **keys_without_region})
+    with pytest.raises(ValueError, match="carries no bedrock credential of its own"):
+        _check_user_config(request_body)
+
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    assert _check_user_config(request_body) is True
+
+
+@pytest.mark.parametrize(
+    ("api_key", "allowed"),
+    (pytest.param("caller-login:caller-password", True, id="login_and_password"), pytest.param("caller", False, id="bare")),
+)
+def test_a_dataforseo_search_tool_counts_only_a_login_and_password_key(
+    api_key: str, allowed: bool, proxy_holds_no_self_hosted_keys: None
+) -> None:
+    search_tool: Final = {
+        "search_tool_name": "caller-search",
+        "litellm_params": {"search_provider": "dataforseo", "api_key": api_key},
+    }
+    request_body: Final = {"user_config": {"search_tools": [search_tool]}}
+    if allowed:
+        assert _check_user_config(request_body, route="/v1/search") is True
+    else:
+        with pytest.raises(ValueError, match="carries no dataforseo credential of its own"):
+            _check_user_config(request_body, route="/v1/search")
