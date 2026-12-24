@@ -301,7 +301,7 @@ def test_watsonx_custom_auth_header(with_custom_auth_header, watsonx_chat_comple
 def test_watsonx_token_in_env_var(monkeypatch, watsonx_chat_completion_call, env_var_key):
     monkeypatch.setenv(env_var_key, "my-custom-token")
 
-    mock_post, _ = watsonx_chat_completion_call(patch_token_call=False)
+    mock_post, _ = watsonx_chat_completion_call(api_key=None, patch_token_call=False)
 
     assert mock_post.call_count == 1
     if env_var_key == "WATSONX_ZENAPIKEY":

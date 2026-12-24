@@ -6,7 +6,7 @@ Docs - https://cloud.ibm.com/apidocs/watsonx-ai#text-rerank
 
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Final, cast
+from typing import Final
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -14,7 +14,6 @@ from pydantic import ConfigDict, TypeAdapter
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import LiteLLMLoggingObj
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
-from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.watsonx import (
     WatsonXAIEndpoint,
 )
@@ -24,7 +23,7 @@ from litellm.types.rerank import (
     RerankTokens,
 )
 
-from ..common_utils import IBMWatsonXMixin, generate_watsonx_token, get_api_params
+from ..common_utils import IBMWatsonXMixin, get_api_params, optional_str, watsonx_authorization_header
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _JSON_OBJECTS: Final = TypeAdapter(Iterable[Mapping[str, object]], config=ConfigDict(hide_input_in_errors=True))
@@ -78,24 +77,11 @@ class IBMWatsonXRerankConfig(IBMWatsonXMixin, BaseRerankConfig):
             "Accept": "application/json",
         }
 
+        token: Final = optional_str(optional_params.pop("token", None))
+        zen_api_key: Final = optional_str(optional_params.pop("zen_api_key", None))
         if "Authorization" in headers:
             return {**default_headers, **headers}
-        token = cast(
-            str | None,
-            optional_params.pop("token", None) or get_secret_str("WATSONX_TOKEN"),
-        )
-        zen_api_key: Final = cast(
-            str | None,
-            optional_params.pop("zen_api_key", None) or get_secret_str("WATSONX_ZENAPIKEY"),
-        )
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        elif zen_api_key:
-            headers["Authorization"] = f"ZenApiKey {zen_api_key}"
-        else:
-            token = generate_watsonx_token(api_key=api_key, token=token)
-            # build auth headers
-            headers["Authorization"] = f"Bearer {token}"
+        headers["Authorization"] = watsonx_authorization_header(token, zen_api_key, api_key)
         return {**default_headers, **headers}
 
     def map_cohere_rerank_params(

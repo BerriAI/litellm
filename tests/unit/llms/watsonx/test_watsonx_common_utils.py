@@ -1,9 +1,13 @@
+from typing import Final
 from unittest.mock import MagicMock, call, patch
+from urllib.parse import parse_qs
 
+import httpx
 import pytest
+import respx
 
-
-from litellm.llms.watsonx.common_utils import generate_iam_token
+import litellm
+from litellm.llms.watsonx.common_utils import generate_iam_token, iam_token_cache
 
 
 class TestGenerateIAMToken:
@@ -239,3 +243,114 @@ class TestGenerateIAMToken:
         # Verify get_secret_str and client.post were NOT called (cache hit)
         mock_get_secret_str.assert_not_called()
         mock_client.post.assert_not_called()
+
+_WATSONX_ENV: Final = (
+    "WATSONX_TOKEN",
+    "WATSONX_ZENAPIKEY",
+    "WATSONX_APIKEY",
+    "WATSONX_API_KEY",
+    "WX_API_KEY",
+    "WATSONX_IAM_URL",
+    "WATSONX_API_BASE",
+    "WATSONX_URL",
+    "WX_URL",
+    "WML_URL",
+)
+
+
+def _use_watsonx_env(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> None:
+    for name in _WATSONX_ENV:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in {"WATSONX_PROJECT_ID": "test-project", **env}.items():
+        monkeypatch.setenv(name, value)
+    iam_token_cache.flush_cache()
+
+
+def _iam_token_for_apikey(request: httpx.Request) -> httpx.Response:
+    apikey: Final = parse_qs(request.content.decode())["apikey"][0]
+    return httpx.Response(200, json={"access_token": f"iam-for-{apikey}", "expires_in": 3600})
+
+
+_CHAT_RESPONSE: Final = {
+    "id": "chat-1",
+    "model_id": "ibm/granite-3-8b-instruct",
+    "created": 1,
+    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(
+    ("env", "call_params", "expected_authorization"),
+    (
+        ({"WATSONX_TOKEN": "env-token"}, {"api_key": "caller-apikey"}, "Bearer iam-for-caller-apikey"),
+        ({"WATSONX_ZENAPIKEY": "env-zen"}, {"api_key": "caller-apikey"}, "Bearer iam-for-caller-apikey"),
+        ({"WATSONX_TOKEN": "env-token"}, {"zen_api_key": "caller-zen"}, "ZenApiKey caller-zen"),
+        ({"WATSONX_TOKEN": "env-token"}, {"token": "caller-token"}, "Bearer caller-token"),
+        ({"WATSONX_TOKEN": "env-token", "WATSONX_APIKEY": "host-apikey"}, {"api_key": "host-apikey"}, "Bearer env-token"),
+        ({"WATSONX_TOKEN": "env-token"}, {"api_key": ""}, "Bearer env-token"),
+        ({"WATSONX_TOKEN": "env-token"}, {}, "Bearer env-token"),
+        ({"WATSONX_ZENAPIKEY": "env-zen"}, {}, "ZenApiKey env-zen"),
+    ),
+    ids=(
+        "own api key over env token",
+        "own api key over env zen key",
+        "own zen key over env token",
+        "own token over env token",
+        "host api key keeps env token",
+        "blank api key keeps env token",
+        "env token fallback",
+        "env zen key fallback",
+    ),
+)
+def test_watsonx_chat_reads_env_credentials_only_when_the_call_brings_none(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    env: dict[str, str],
+    call_params: dict[str, str],
+    expected_authorization: str,
+):
+    _use_watsonx_env(monkeypatch, env)
+    respx_mock.post("https://iam.cloud.ibm.com/identity/token").mock(side_effect=_iam_token_for_apikey)
+    chat_route: Final = respx_mock.post(url__startswith="https://wx.example/ml/v1/text/chat").mock(
+        return_value=httpx.Response(200, json=_CHAT_RESPONSE)
+    )
+
+    litellm.completion(
+        model="watsonx/ibm/granite-3-8b-instruct",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://wx.example",
+        **call_params,
+    )
+
+    assert chat_route.calls.last.request.headers["authorization"] == expected_authorization
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(
+    "send",
+    (
+        lambda: litellm.embedding(model="watsonx/ibm/slate-30m-english-rtrvr", input="hi", url="https://caller.example"),
+        lambda: litellm.rerank(model="watsonx/ibm/slate-rr", query="q", documents=["a"], url="https://caller.example"),
+        lambda: litellm.completion(
+            model="watsonx_text/ibm/granite-3-8b-instruct",
+            messages=[{"role": "user", "content": "hi"}],
+            url="https://caller.example",
+        ),
+    ),
+    ids=("embedding", "rerank", "text completion"),
+)
+def test_a_url_param_never_redirects_the_host_credentials(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, send
+):
+    _use_watsonx_env(monkeypatch, {"WATSONX_APIKEY": "host-apikey", "WATSONX_URL": "https://wx.example"})
+    respx_mock.post("https://iam.cloud.ibm.com/identity/token").mock(side_effect=_iam_token_for_apikey)
+    caller_route: Final = respx_mock.post(url__startswith="https://caller.example").mock(
+        return_value=httpx.Response(200, json={})
+    )
+
+    with pytest.raises(litellm.BadRequestError, match="api_base"):
+        send()
+
+    assert caller_route.call_count == 0

@@ -26,6 +26,7 @@ from ..common_utils import (
     aconvert_watsonx_messages_to_prompt,
     convert_watsonx_messages_to_prompt,
     get_api_params,
+    reject_url_param,
 )
 
 if TYPE_CHECKING:
@@ -391,6 +392,7 @@ class IBMWatsonXAIConfig(IBMWatsonXMixin, BaseConfig):
 
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
         params: Final = target.optional_params
+        reject_url_param(params)
         api_key: Final = (
             target.api_key
             or params.pop("apikey", None)
@@ -400,7 +402,7 @@ class IBMWatsonXAIConfig(IBMWatsonXMixin, BaseConfig):
         )
         api_base: Final = (
             target.api_base
-            or params.pop("url", params.pop("api_base", params.pop("base_url", None)))
+            or params.pop("api_base", params.pop("base_url", None))
             or get_secret_str("WATSONX_API_BASE")
             or get_secret_str("WATSONX_URL")
             or get_secret_str("WX_URL")

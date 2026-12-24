@@ -3,6 +3,7 @@
 import json
 from typing import Final
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -10,6 +11,7 @@ import respx
 from pydantic import ValidationError
 
 import litellm
+from litellm.llms.watsonx.common_utils import iam_token_cache
 
 from litellm.llms.watsonx.embed.transformation import IBMWatsonXEmbeddingConfig
 from litellm.types.utils import EmbeddingResponse
@@ -165,3 +167,63 @@ async def test_watsonx_embedding_sends_the_bearer_token_to_the_regional_endpoint
     assert json.loads(route.calls.last.request.content)["inputs"] == ["good morning from litellm"]
     assert response.data == [{"object": "embedding", "index": 0, "embedding": [0.0, 1.0]}]
     assert (response.usage.prompt_tokens, response.usage.total_tokens) == (8, 8)
+
+_WATSONX_ENV: Final = (
+    "WATSONX_TOKEN",
+    "WATSONX_ZENAPIKEY",
+    "WATSONX_APIKEY",
+    "WATSONX_API_KEY",
+    "WX_API_KEY",
+    "WATSONX_IAM_URL",
+    "WATSONX_API_BASE",
+    "WATSONX_URL",
+    "WX_URL",
+    "WML_URL",
+)
+
+
+def _use_watsonx_env(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> None:
+    for name in _WATSONX_ENV:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in {"WATSONX_PROJECT_ID": "test-project", **env}.items():
+        monkeypatch.setenv(name, value)
+    iam_token_cache.flush_cache()
+
+
+def _iam_token_for_apikey(request: httpx.Request) -> httpx.Response:
+    apikey: Final = parse_qs(request.content.decode())["apikey"][0]
+    return httpx.Response(200, json={"access_token": f"iam-for-{apikey}", "expires_in": 3600})
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(
+    ("env", "call_params", "expected_authorization"),
+    (
+        ({"WATSONX_APIKEY": "host-apikey"}, {"token": "caller-token"}, "Bearer caller-token"),
+        (
+            {"WATSONX_APIKEY": "host-apikey", "WATSONX_TOKEN": "env-token"},
+            {"api_key": "caller-apikey"},
+            "Bearer iam-for-caller-apikey",
+        ),
+        ({"WATSONX_APIKEY": "host-apikey", "WATSONX_TOKEN": "env-token"}, {}, "Bearer env-token"),
+        ({"WATSONX_APIKEY": "host-apikey"}, {}, "Bearer iam-for-host-apikey"),
+    ),
+    ids=("own token", "own api key over env token", "env token fallback", "env api key fallback"),
+)
+def test_watsonx_embedding_authenticates_with_the_calls_own_credential(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    env: dict[str, str],
+    call_params: dict[str, str],
+    expected_authorization: str,
+):
+    _use_watsonx_env(monkeypatch, env)
+    respx_mock.post("https://iam.cloud.ibm.com/identity/token").mock(side_effect=_iam_token_for_apikey)
+    route: Final = respx_mock.post(url__startswith="https://wx.example/ml/v1/text/embeddings").respond(
+        json={"results": [{"embedding": [0.0, 1.0]}], "input_token_count": 1}
+    )
+
+    litellm.embedding(model="watsonx/ibm/slate-30m-english-rtrvr", input="hi", api_base="https://wx.example", **call_params)
+
+    assert route.calls.last.request.headers["authorization"] == expected_authorization
+    assert "caller-token" not in route.calls.last.request.content.decode()

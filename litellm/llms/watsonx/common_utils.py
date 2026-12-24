@@ -1,4 +1,4 @@
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Final, cast
 
 import httpx
@@ -88,6 +88,40 @@ def generate_watsonx_token(api_key: str | None, token: str | None) -> str:
 
 
 _generate_watsonx_token = generate_watsonx_token
+
+_HOST_API_KEY_ENV_VARS: Final = ("WX_API_KEY", "WATSONX_API_KEY", "WATSONX_APIKEY", "WATSONX_ZENAPIKEY")
+
+
+def reject_url_param(params: Mapping[str, object]) -> None:
+    if params.get("url") is not None:
+        raise WatsonXAIError(
+            status_code=400,
+            message="Error: watsonx does not take its endpoint from 'url'. Pass it as 'api_base=' or set WATSONX_URL.",
+        )
+
+
+def optional_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _is_host_api_key(api_key: str | None) -> bool:
+    return not api_key or api_key in frozenset(get_secret_str(name) for name in _HOST_API_KEY_ENV_VARS)
+
+
+def watsonx_authorization_header(token: str | None, zen_api_key: str | None, api_key: str | None) -> str:
+    if token:
+        return f"Bearer {token}"
+    if zen_api_key:
+        return f"ZenApiKey {zen_api_key}"
+    if not _is_host_api_key(api_key):
+        return f"Bearer {generate_watsonx_token(api_key=api_key, token=None)}"
+    env_token: Final = get_secret_str("WATSONX_TOKEN")
+    if env_token:
+        return f"Bearer {env_token}"
+    env_zen_api_key: Final = get_secret_str("WATSONX_ZENAPIKEY")
+    if env_zen_api_key:
+        return f"ZenApiKey {env_zen_api_key}"
+    return f"Bearer {generate_watsonx_token(api_key=api_key, token=None)}"
 
 
 def get_api_params(params: dict, model: str | None = None) -> WatsonXAPIParams:
@@ -253,24 +287,11 @@ class IBMWatsonXMixin:
             "Accept": "application/json",
         }
 
+        token: Final = optional_str(optional_params.pop("token", None))
+        zen_api_key: Final = optional_str(optional_params.pop("zen_api_key", None))
         if "Authorization" in headers:
             return {**default_headers, **headers}
-        token = cast(
-            str | None,
-            optional_params.get("token") or get_secret_str("WATSONX_TOKEN"),
-        )
-        zen_api_key: Final = cast(
-            str | None,
-            optional_params.pop("zen_api_key", None) or get_secret_str("WATSONX_ZENAPIKEY"),
-        )
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        elif zen_api_key:
-            headers["Authorization"] = f"ZenApiKey {zen_api_key}"
-        else:
-            token = generate_watsonx_token(api_key=api_key, token=token)
-            # build auth headers
-            headers["Authorization"] = f"Bearer {token}"
+        headers["Authorization"] = watsonx_authorization_header(token, zen_api_key, api_key)
         return {**default_headers, **headers}
 
     def _get_base_url(self, api_base: str | None) -> str:
@@ -309,12 +330,13 @@ class IBMWatsonXMixin:
             or get_secret_str("WATSONX_ZENAPIKEY")
         )
 
+        call_params: Final = cast(  # cast-ok: the caller's optional_params dict is untyped, read here as plain values
+            "Mapping[str, object]", optional_params
+        )
+        reject_url_param(call_params)
         api_base = (
             api_base
-            or optional_params.pop(
-                "url",
-                optional_params.pop("api_base", optional_params.pop("base_url", None)),
-            )
+            or optional_params.pop("api_base", optional_params.pop("base_url", None))
             or get_secret_str("WATSONX_API_BASE")
             or get_secret_str("WATSONX_URL")
             or get_secret_str("WX_URL")
@@ -326,7 +348,8 @@ class IBMWatsonXMixin:
             optional_params.pop("watsonx_credentials", None),  # follow {provider}_credentials, same as vertex ai
         )
 
-        token: str | None = None
+        call_token: Final = optional_str(call_params.get("token"))
+        token: str | None = call_token
 
         if wx_credentials is not None:
             api_base = wx_credentials.get("url", api_base)
@@ -334,7 +357,7 @@ class IBMWatsonXMixin:
             token = wx_credentials.get(
                 "token",
                 wx_credentials.get(
-                    "watsonx_token", None
+                    "watsonx_token", call_token
                 ),  # follow format of {provider}_token, same as azure - e.g. 'azure_ad_token=..'
             )
         if api_key is None or not isinstance(api_key, str):
