@@ -15275,6 +15275,7 @@ _OTHER_PRINCIPAL_METADATA: Final = MappingProxyType(
         "requester_ip_address": "203.0.113.9",
         "standard_logging_guardrail_information": [{"guardrail_name": "never-ran", "guardrail_status": "success"}],
         "tags": ["litellm:forged-system-tag", "caller-tag"],
+        "user_api_end_user_max_budget": 0.000000001,
     }
 )
 
@@ -15357,6 +15358,7 @@ async def test_user_config_metadata_cannot_change_who_the_request_is_attributed_
     assert metadata.get("requester_ip_address") == "127.0.0.1"
     assert metadata.get("standard_logging_guardrail_information") is None
     assert "litellm:forged-system-tag" not in (metadata.get("tags") or [])
+    assert metadata.get("user_api_end_user_max_budget") is None
 
 
 async def _pre_call_user_config(user_config: object) -> object:
@@ -15611,9 +15613,10 @@ async def test_a_user_config_deployments_litellm_metadata_is_not_sent_to_the_pro
 _USER_CONFIG_FALLBACK_API_BASE: Final = "https://user-config-fallback.example/v1"
 
 
+@pytest.mark.parametrize("fallback_list", ["fallbacks", "default_fallbacks"])
 @pytest.mark.asyncio
 async def test_a_user_config_fallback_target_cannot_change_who_the_fallback_call_is_attributed_to(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fallback_list: str
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     recorder: Final = _CallbackMetadataRecorder()
@@ -15632,7 +15635,7 @@ async def test_a_user_config_fallback_target_cannot_change_who_the_fallback_call
             },
         ],
         "num_retries": 0,
-        "fallbacks": [{"user-config-chat": [target]}],
+        fallback_list: [{"user-config-chat": [target]}] if fallback_list == "fallbacks" else [target],
     }
     caller: Final = UserAPIKeyAuth(api_key="hashed-caller-key", user_id="key-user")
     updated: Final = await add_litellm_data_to_request(

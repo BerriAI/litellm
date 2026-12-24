@@ -1215,9 +1215,9 @@ def _strip_router_reserved_metadata(
 
 
 _METADATA_SLOTS: Final = ("metadata", "litellm_metadata")
-_FALLBACK_LIST_KEYS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+_FALLBACK_LIST_KEYS: Final = ("fallbacks", "default_fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 _CALLER_UNSETTABLE_METADATA_FIELDS: Final = ROUTER_RESERVED_METADATA_FIELDS | frozenset(
-    {"standard_logging_guardrail_information"}
+    {"standard_logging_guardrail_information", "user_api_end_user_max_budget"}
 )
 
 
