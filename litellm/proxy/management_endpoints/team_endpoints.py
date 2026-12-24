@@ -133,6 +133,7 @@ from litellm.proxy.auth.auth_utils import (
     enforce_vector_store_index_grants_are_admin_only,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
+from litellm.proxy.auth.litellm_license import LicenseCheck
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     broadcast_evictions,
@@ -1891,6 +1892,13 @@ def _should_auto_add_team_creator(
 
 
 #### TEAM MANAGEMENT ####
+async def _license_blocks_new_team(license_check: LicenseCheck, prisma_client: PrismaClient) -> bool:
+    if license_check.team_limit() is None:
+        return False
+    total_teams: Final = await _team_db(prisma_client).count()
+    return total_teams > 0 and license_check.is_team_count_over_limit(team_count=total_teams)
+
+
 @router.post(
     "/team/new",
     tags=["team management"],
@@ -2090,9 +2098,7 @@ async def new_team(
         )
 
         # Check if license is over limit
-        if _license_check.team_limit() is not None and _license_check.is_team_count_over_limit(
-            team_count=await _team_db(prisma_client).count()
-        ):
+        if await _license_blocks_new_team(_license_check, prisma_client):
             raise HTTPException(
                 status_code=403,
                 detail="License is over limit. Please contact support@berri.ai to upgrade your license.",
