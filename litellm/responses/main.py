@@ -1162,6 +1162,13 @@ def _continues_stored_responses(provider_config: BaseResponsesAPIConfig, model: 
     return "previous_response_id" in provider_config.get_supported_openai_params(model)
 
 
+def _vertex_location_for_cost(kwargs: Mapping[str, object]) -> Mapping[str, str]:
+    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+
+    location: Final = VertexBase.explicit_vertex_ai_location(kwargs)
+    return {} if location is None else {"vertex_location": location}
+
+
 def _api_base_kwarg(kwargs: Mapping[str, object]) -> str | None:
     api_base: Final = kwargs.get("api_base")
     return api_base if isinstance(api_base, str) else None
@@ -2370,6 +2377,7 @@ def responses(
                 "data_residency": infer_openai_data_residency(custom_llm_provider, litellm_params.api_base),
                 "metadata": (kwargs["litellm_metadata"] if "litellm_metadata" in kwargs else kwargs.get("metadata")),
                 "provider_affinity_header": litellm_params.provider_affinity_header,
+                **_vertex_location_for_cost(kwargs),
             },
             custom_llm_provider=custom_llm_provider,
         )

@@ -1,7 +1,9 @@
 import json
+from datetime import datetime
 from typing import Final
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlparse
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -713,6 +715,58 @@ async def test_a_router_deployment_in_us_bills_the_regional_multiplier(
     global_cost: Final = _billed(respx_mock, "gpt-6.2-sol", usage)
     assert RATE.validate_python(response.hidden_params["response_cost"]) == pytest.approx(
         RATE.validate_python(_row("gpt-6.2-sol")["regional_endpoint_uplift_multiplier"]) * global_cost
+    )
+
+
+async def _proxy_style_cost(endpoint: str, location: str) -> float:
+    request: Final = (
+        {"input": "Say hello"}
+        if endpoint == "responses"
+        else {"messages": [{"role": "user", "content": "Say hello"}]}
+    )
+    logging_obj, _ = litellm.utils.function_setup(
+        original_function=f"a{endpoint}",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="sol",
+        litellm_call_id=str(uuid4()),
+        **request,
+    )
+    deployment: Final = {
+        "model": "vertex_ai/openai/gpt-6.2-sol",
+        "vertex_project": "unit-project",
+        "vertex_location": location,
+        "litellm_logging_obj": logging_obj,
+        "num_retries": 0,
+    }
+    if endpoint == "responses":
+        response: Final = await litellm.aresponses(**deployment, **request)
+        return RATE.validate_python(response.hidden_params["response_cost"])
+    completion: Final = await litellm.acompletion(**deployment, **request)
+    return RATE.validate_python(completion._hidden_params["response_cost"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ("responses", "completion"))
+@pytest.mark.parametrize("env_location", (None, "global", "us", "us-central1"))
+async def test_a_proxy_call_bills_the_deployment_location_whatever_vertexai_location_says(
+    endpoint: str, env_location: str | None, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    usage: Final = _usage(47, cached_tokens=11)
+    for endpoint in (ENDPOINT, US_ENDPOINT):
+        respx_mock.post(endpoint).mock(return_value=httpx.Response(200, json=_response("gpt-6.2-sol", usage)))
+    if env_location is not None:
+        monkeypatch.setenv("VERTEXAI_LOCATION", env_location)
+    row: Final = _row("gpt-6.2-sol")
+    global_rates: Final = (
+        36 * RATE.validate_python(row["input_cost_per_token"])
+        + 11 * RATE.validate_python(row["cache_read_input_token_cost"])
+        + 7 * RATE.validate_python(row["output_cost_per_token"])
+    )
+    assert await _proxy_style_cost(endpoint, "global") == pytest.approx(global_rates)
+    assert await _proxy_style_cost(endpoint, "us") == pytest.approx(
+        RATE.validate_python(row["regional_endpoint_uplift_multiplier"]) * global_rates
     )
 
 
