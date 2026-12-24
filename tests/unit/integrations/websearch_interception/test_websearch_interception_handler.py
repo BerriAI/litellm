@@ -20,7 +20,7 @@ from litellm.integrations.websearch_interception.handler import (
 )
 from litellm.integrations.websearch_interception.tools import get_litellm_web_search_tool_openai
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
-from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
+from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.proxy._types import (
     LiteLLM_ObjectPermissionTable,
@@ -449,7 +449,7 @@ async def test_execute_search_keeps_the_parents_ids_and_passes_on_only_a_session
 
     forwarded = mock_asearch.await_args.kwargs
     assert forwarded["litellm_trace_id"] == forwarded["litellm_session_id"] == "trace-abc"
-    assert get_caller_session_id(get_litellm_params(**forwarded)) == session
+    assert get_sent_session_id(get_litellm_params(**forwarded)) == session
 
 
 @pytest.mark.asyncio

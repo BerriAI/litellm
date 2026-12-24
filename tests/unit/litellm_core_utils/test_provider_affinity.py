@@ -11,12 +11,13 @@ from litellm.constants import (
 from litellm.litellm_core_utils.provider_affinity import (
     add_provider_affinity_header,
     get_caller_session_id,
+    get_sent_session_id,
     get_stable_session_id,
 )
 from litellm.proxy.litellm_pre_call_utils import get_chain_id_from_headers
 
 
-@pytest.mark.parametrize("resolve", [get_stable_session_id, get_caller_session_id])
+@pytest.mark.parametrize("resolve", [get_stable_session_id, get_caller_session_id, get_sent_session_id])
 @pytest.mark.parametrize(
     ("litellm_params", "expected"),
     [
@@ -47,7 +48,7 @@ def test_a_call_made_for_a_request_does_not_take_its_trace_id_header_as_the_sess
 ) -> None:
     child_call: Final = {"litellm_session_id": session, metadata_key: {"headers": {"X-LiteLLM-Trace-Id": "trace"}}}
 
-    assert get_caller_session_id(child_call) == expected
+    assert get_sent_session_id(child_call) == expected
 
 
 CODEX: Final = {"User-Agent": "codex_cli_rs/0.180.0"}
@@ -85,7 +86,7 @@ CODEX: Final = {"User-Agent": "codex_cli_rs/0.180.0"}
 def test_a_call_logged_with_only_a_trace_id_takes_its_session_from_the_request_headers(
     headers: dict[str, str], expected: str | None
 ) -> None:
-    assert get_caller_session_id({"litellm_trace_id": "trace-id-1", "metadata": {"headers": headers}}) == expected
+    assert get_sent_session_id({"litellm_trace_id": "trace-id-1", "metadata": {"headers": headers}}) == expected
     proxy_headers: Final = {key: value for key, value in headers.items() if key != "x-litellm-trace-id"}
     assert get_chain_id_from_headers(proxy_headers) == expected
 
@@ -112,10 +113,11 @@ def test_a_follow_up_does_not_take_the_session_of_the_first_turn(
         },
     }
 
-    assert get_caller_session_id(litellm_params) == expected
+    assert get_sent_session_id(litellm_params) == expected
+    assert get_caller_session_id(litellm_params) == preserved
 
 
-@pytest.mark.parametrize("resolve", [get_stable_session_id, get_caller_session_id])
+@pytest.mark.parametrize("resolve", [get_stable_session_id, get_caller_session_id, get_sent_session_id])
 @pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
 def test_generated_sessions_are_ignored(metadata_key: str, resolve: Callable[[object], str | None]) -> None:
     assert (

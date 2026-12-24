@@ -12,7 +12,7 @@ import respx
 
 import litellm
 from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, SESSION_ID_GENERATED_METADATA_KEY
-from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
+from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
 from litellm.llms import compaction as native
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.caching.dual_cache import DualCache
@@ -291,7 +291,7 @@ async def test_compaction_passes_on_a_session_the_caller_sent_and_never_the_trac
     wire: tuple[respx.Route, respx.Route], surface: Surface, sent: Mapping[str, object], session: str | None
 ) -> None:
     _, child = await _compaction_child(surface, {"headers": {"x-litellm-trace-id": "parent-session"}, **sent})
-    assert get_caller_session_id(child) == session
+    assert get_sent_session_id(child) == session
     assert child["litellm_session_id"] == "parent-session"
 
 
