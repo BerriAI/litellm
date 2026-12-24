@@ -1751,6 +1751,29 @@ async def test_proxy_caller_region_reaches_only_a_deployment_that_opts_in(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
+async def test_proxy_caller_region_reaches_only_the_batch_members_that_opt_in(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    bedrock: Final = respx_mock.post(host__regex=r"bedrock-runtime\..*\.amazonaws\.com").mock(
+        return_value=_aws_answer("bedrock")
+    )
+
+    await _pinned_and_region_opted_in_bedrock_router().abatch_completion(
+        models=["region-opted-in", "pinned"],
+        messages=[{"role": "user", "content": "hi"}],
+        aws_region_name="us-west-2",
+        metadata=_proxy_caller_metadata(),
+    )
+
+    assert sorted(call.request.url.host for call in bedrock.calls) == [
+        "bedrock-runtime.us-east-1.amazonaws.com",
+        "bedrock-runtime.us-west-2.amazonaws.com",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
 async def test_proxy_caller_region_does_not_reach_a_pinned_prompt_managed_deployment(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

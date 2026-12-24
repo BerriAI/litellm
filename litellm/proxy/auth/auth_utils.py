@@ -860,7 +860,7 @@ def _opt_in_model_groups(
 _MAX_OPT_IN_FALLBACK_MODELS: Final = 100
 
 
-def _runs_as_comma_batch(route: str | None, body_skips_batch: bool) -> bool:
+def runs_as_comma_batch(route: str | None, body_skips_batch: bool) -> bool:
     return not body_skips_batch and (
         route is None or (route.endswith("/chat/completions") and not route.startswith("/queue/"))
     )
@@ -1320,7 +1320,7 @@ def is_request_body_safe(
             served_fallback_models=served_fallback_models,
             unresolved=unresolved,
             aws_fields_reach_provider=aws_fields_reach_provider,
-            runs_as_batch=_runs_as_comma_batch(route, body_skips_batch),
+            runs_as_batch=runs_as_comma_batch(route, body_skips_batch),
         )
     )
     _check_banned_params(

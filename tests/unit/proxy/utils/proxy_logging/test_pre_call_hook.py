@@ -1069,20 +1069,34 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "front_matter, call_type, body_fields, is_allowed",
+    "front_matter, call_type, route, body_fields, is_allowed",
     [
-        ("model: pinned-bedrock", "acompletion", {"aws_region_name": "us-west-2"}, False),
+        ("model: pinned-bedrock", "acompletion", "/v1/chat/completions", {"aws_region_name": "us-west-2"}, False),
         (
             "model: pinned-bedrock",
             "acompletion",
+            "/v1/chat/completions",
             {"aws_access_key_id": None, "aws_secret_access_key": None, "aws_session_token": None},
             False,
         ),
-        ("model: pinned-bedrock", "aresponses", {"aws_region_name": "us-west-2"}, False),
-        ("model: region-optin", "acompletion", {"aws_region_name": "us-west-2"}, True),
-        ("model: pinned-bedrock\naws_region_name: us-west-2", "acompletion", {}, True),
-        ("model: region-optin,pinned-bedrock", "acompletion", {"aws_region_name": "us-west-2"}, False),
-        ("model: region-optin,pinned-bedrock", "aresponses", {"aws_region_name": "us-west-2"}, True),
+        ("model: pinned-bedrock", "aresponses", "/v1/responses", {"aws_region_name": "us-west-2"}, False),
+        ("model: region-optin", "acompletion", "/v1/chat/completions", {"aws_region_name": "us-west-2"}, True),
+        ("model: pinned-bedrock\naws_region_name: us-west-2", "acompletion", "/v1/chat/completions", {}, True),
+        (
+            "model: region-optin,pinned-bedrock",
+            "acompletion",
+            "/v1/chat/completions",
+            {"aws_region_name": "us-west-2"},
+            False,
+        ),
+        ("model: region-optin,pinned-bedrock", "aresponses", "/v1/responses", {"aws_region_name": "us-west-2"}, True),
+        (
+            "model: region-optin,pinned-bedrock",
+            "acompletion",
+            "/queue/chat/completions",
+            {"aws_region_name": "us-west-2"},
+            True,
+        ),
     ],
     ids=[
         "template_swaps_in_pinned_group_with_body_region",
@@ -1092,6 +1106,7 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
         "template_sets_its_own_region",
         "chat_batches_a_comma_template_model_into_a_pinned_member",
         "responses_serves_a_comma_named_opted_in_group_whole",
+        "queued_chat_serves_a_comma_named_opted_in_group_whole",
     ],
 )
 async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_swaps_in(
@@ -1100,6 +1115,7 @@ async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_sw
     monkeypatch: pytest.MonkeyPatch,
     front_matter: str,
     call_type: CallTypesLiteral,
+    route: str,
     body_fields: dict[str, object],
     is_allowed: bool,
 ) -> None:
@@ -1169,11 +1185,13 @@ async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_sw
 
     if is_allowed:
         result: Final = await proxy_logging.pre_call_hook(
-            user_api_key_dict=make_user_api_key_auth(), data=data, call_type=call_type
+            user_api_key_dict=make_user_api_key_auth(request_route=route), data=data, call_type=call_type
         )
         assert result is not None and result["model"] != "openai-chat"
         return
     with pytest.raises(ProxyException) as rejection:
-        await proxy_logging.pre_call_hook(user_api_key_dict=make_user_api_key_auth(), data=data, call_type=call_type)
+        await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(request_route=route), data=data, call_type=call_type
+        )
     assert int(rejection.value.code) == 401
     assert next(iter(body_fields)) in str(rejection.value)

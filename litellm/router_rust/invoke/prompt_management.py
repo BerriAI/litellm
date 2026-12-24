@@ -112,8 +112,14 @@ async def prompt_management_acompletion(
     )
     cache_params, cache_kwargs, ignored = with_model_cache_controls(data, guarded)
     filtered_data: Final = without(cache_params, *_PROMPT_MANAGEMENT_PARAMS)
-    caller_kwargs: Final = without_caller_aws_fields_the_target_does_not_opt_in(
-        cache_kwargs, {**params, "model": rendered_model if isinstance(rendered_model, str) else None}
+    target_list: Final = core.group_deployments(model_name=str(rendered_model))  # pyright: ignore[reportUnknownArgumentType]  # the core's host registry
+    calls_directly: Final = target_list is None or len(target_list) == 0
+    caller_kwargs: Final = (
+        without_caller_aws_fields_the_target_does_not_opt_in(
+            cache_kwargs, {**params, "model": rendered_model if isinstance(rendered_model, str) else None}
+        )
+        if calls_directly
+        else cache_kwargs
     )
     dropped: Final = frozenset(cache_kwargs) - frozenset(caller_kwargs)
     final: Final[dict[str, object]] = {**filtered_data, **caller_kwargs, **without(optional_params, *dropped)}  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]  # mutable-ok: the call's kwargs
@@ -123,8 +129,7 @@ async def prompt_management_acompletion(
     final["prompt_id"] = prompt_id
     final["prompt_variables"] = prompt_variables
     final["prompt_label"] = prompt_label
-    target_list: Final = core.group_deployments(model_name=str(rendered_model))  # pyright: ignore[reportUnknownArgumentType]  # the core's host registry
-    if target_list is None or len(target_list) == 0:  # a direct call to the rendered model
+    if calls_directly:
         _ = final.pop("original_function")
         response: Final = await core.host.invoke("acompletion")(**final)  # pyright: ignore[reportUnknownMemberType]  # the core's host
         report_ignored_cache_controls(response, ignored)
