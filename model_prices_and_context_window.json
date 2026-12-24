@@ -52690,13 +52690,13 @@
         "supports_vision": false
     },
     "inferenceapis/deepseek-ai/DeepSeek-V4-Pro": {
-        "cache_read_input_token_cost": 1.7e-07,
-        "input_cost_per_token": 1.72e-06,
+        "cache_read_input_token_cost": 1.3e-07,
+        "input_cost_per_token": 1.7e-06,
         "litellm_provider": "inferenceapis",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 5.15e-06,
+        "output_cost_per_token": 3.4e-06,
         "source": "https://inferenceapis.com/pricing",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -52711,13 +52711,13 @@
         "supports_vision": false
     },
     "inferenceapis/deepseek-ai/DeepSeek-V4-Pro-0813": {
-        "cache_read_input_token_cost": 1.7e-07,
-        "input_cost_per_token": 1.72e-06,
+        "cache_read_input_token_cost": 1.3e-07,
+        "input_cost_per_token": 1.7e-06,
         "litellm_provider": "inferenceapis",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 5.15e-06,
+        "output_cost_per_token": 3.4e-06,
         "source": "https://inferenceapis.com/pricing",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -52732,13 +52732,13 @@
         "supports_vision": false
     },
     "inferenceapis/deepseek-ai/DeepSeek-V4.1-Flash": {
-        "cache_read_input_token_cost": 1e-08,
-        "input_cost_per_token": 4e-07,
+        "cache_read_input_token_cost": 4e-09,
+        "input_cost_per_token": 1.3e-07,
         "litellm_provider": "inferenceapis",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 1.6e-06,
+        "output_cost_per_token": 3.9e-07,
         "source": "https://inferenceapis.com/pricing",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -52750,7 +52750,7 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
-        "supports_vision": false
+        "supports_vision": true
     },
     "inferenceapis/deepseek-chat": {
         "cache_read_input_token_cost": 4e-08,
@@ -52774,13 +52774,13 @@
         "supports_vision": false
     },
     "inferenceapis/deepseek-flash": {
-        "cache_read_input_token_cost": 1e-08,
-        "input_cost_per_token": 4e-07,
+        "cache_read_input_token_cost": 4e-09,
+        "input_cost_per_token": 1.3e-07,
         "litellm_provider": "inferenceapis",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 1.6e-06,
+        "output_cost_per_token": 3.9e-07,
         "source": "https://inferenceapis.com/pricing",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -52792,7 +52792,7 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
-        "supports_vision": false
+        "supports_vision": true
     },
     "inferenceapis/deepseek-reasoner": {
         "cache_read_input_token_cost": 4e-08,
@@ -52858,13 +52858,13 @@
         "supports_vision": false
     },
     "inferenceapis/deepseek-v4-pro": {
-        "cache_read_input_token_cost": 1.7e-07,
-        "input_cost_per_token": 1.72e-06,
+        "cache_read_input_token_cost": 1.3e-07,
+        "input_cost_per_token": 1.7e-06,
         "litellm_provider": "inferenceapis",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 5.15e-06,
+        "output_cost_per_token": 3.4e-06,
         "source": "https://inferenceapis.com/pricing",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -52879,13 +52879,13 @@
         "supports_vision": false
     },
     "inferenceapis/deepseek-v4.1-flash": {
-        "cache_read_input_token_cost": 1e-08,
-        "input_cost_per_token": 4e-07,
+        "cache_read_input_token_cost": 4e-09,
+        "input_cost_per_token": 1.3e-07,
         "litellm_provider": "inferenceapis",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 1.6e-06,
+        "output_cost_per_token": 3.9e-07,
         "source": "https://inferenceapis.com/pricing",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -52897,16 +52897,16 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
-        "supports_vision": false
+        "supports_vision": true
     },
     "inferenceapis/glm-5.3": {
         "cache_read_input_token_cost": 3.4e-07,
-        "input_cost_per_token": 1.82e-06,
+        "input_cost_per_token": 1.64e-06,
         "litellm_provider": "inferenceapis",
         "max_input_tokens": 1048575,
         "max_output_tokens": 1048575,
         "mode": "chat",
-        "output_cost_per_token": 5.72e-06,
+        "output_cost_per_token": 5.15e-06,
         "source": "https://inferenceapis.com/pricing",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -52942,12 +52942,13 @@
         "supports_vision": false
     },
     "inferenceapis/gpt-oss-120b": {
-        "input_cost_per_token": 2e-07,
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 5e-08,
         "litellm_provider": "inferenceapis",
         "max_input_tokens": 131072,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 8e-07,
+        "output_cost_per_token": 2.2e-07,
         "source": "https://inferenceapis.com/pricing",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -52956,6 +52957,7 @@
         ],
         "supports_function_calling": true,
         "supports_native_streaming": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": false
@@ -53260,12 +53262,13 @@
         "supports_vision": true
     },
     "inferenceapis/openai/gpt-oss-120b": {
-        "input_cost_per_token": 2e-07,
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 5e-08,
         "litellm_provider": "inferenceapis",
         "max_input_tokens": 131072,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 8e-07,
+        "output_cost_per_token": 2.2e-07,
         "source": "https://inferenceapis.com/pricing",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -53274,6 +53277,7 @@
         ],
         "supports_function_calling": true,
         "supports_native_streaming": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": false
@@ -53398,12 +53402,12 @@
     },
     "inferenceapis/zai-org/GLM-5.3": {
         "cache_read_input_token_cost": 3.4e-07,
-        "input_cost_per_token": 1.82e-06,
+        "input_cost_per_token": 1.64e-06,
         "litellm_provider": "inferenceapis",
         "max_input_tokens": 1048575,
         "max_output_tokens": 1048575,
         "mode": "chat",
-        "output_cost_per_token": 5.72e-06,
+        "output_cost_per_token": 5.15e-06,
         "source": "https://inferenceapis.com/pricing",
         "supported_endpoints": [
             "/v1/chat/completions",
