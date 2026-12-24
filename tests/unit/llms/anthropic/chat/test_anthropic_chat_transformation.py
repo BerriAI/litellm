@@ -7356,8 +7356,9 @@ def test_vertex_ai_keeps_billing_blocks_out_of_the_cached_system_prefix(module_p
         *((*host, BILLING_HEADER_BLOCK["text"]) for host in _BILLING_KEEPING_HOSTS),
         *(
             (*host, billing_text)
-            for host in (*_BILLING_KEEPING_HOSTS, *_VERTEX_HOSTS)
-            for billing_text in _BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS
+            for host, billing_text in itertools.product(
+                (*_BILLING_KEEPING_HOSTS, *_VERTEX_HOSTS), _BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS
+            )
         ),
     ),
 )
