@@ -111,7 +111,7 @@ def _codex_json_object_request(request: Mapping[str, object], base_instructions:
 def _httpx_json_body(request: Mapping[str, object]) -> bytes | None:
     try:
         return json.dumps(request, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    except ValueError:
+    except (TypeError, ValueError):
         return None
 
 

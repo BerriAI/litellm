@@ -7,6 +7,7 @@ Source: litellm/llms/chatgpt/responses/transformation.py
 import base64
 import json
 from collections.abc import Generator
+from decimal import Decimal
 from pathlib import Path
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -1093,8 +1094,12 @@ def _error_type_without_a_codex_call(text_format: dict[str, object], **unencodab
 @pytest.mark.usefixtures("chatgpt_token_dir")
 @pytest.mark.parametrize(
     "unencodable",
-    [{"max_output_tokens": float("nan")}, {"input": [{"role": "user", "content": "Paris \ud800"}]}],
-    ids=["nan", "lone_surrogate"],
+    [
+        {"max_output_tokens": float("nan")},
+        {"input": [{"role": "user", "content": "Paris \ud800"}]},
+        {"extra_body": {"price": Decimal("1.5")}},
+    ],
+    ids=["nan", "lone_surrogate", "decimal"],
 )
 def test_json_object_request_httpx_cannot_encode_fails_like_a_request_whose_instructions_stay(
     unencodable: dict[str, object],
