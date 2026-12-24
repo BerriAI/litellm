@@ -1297,9 +1297,10 @@ async def test_sync_keeps_serving_a_broken_route_beside_a_working_route_on_the_s
         _registered_pass_through_routes.update(saved_registry)
 
 
+@pytest.mark.parametrize("kept_methods", [["GET", "POST"], ["get", "post"]])
 @pytest.mark.asyncio
 async def test_sync_serves_a_working_replacement_ahead_of_the_kept_version_of_a_broken_route_on_its_methods(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, kept_methods: list[str]
 ) -> None:
     from fastapi import FastAPI
 
@@ -1313,7 +1314,7 @@ async def test_sync_serves_a_working_replacement_ahead_of_the_kept_version_of_a_
         monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
         monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
         await initialize_pass_through_endpoints(
-            [{"path": "/sync-overlap", "target": "http://old.test", "methods": ["GET", "POST"]}]
+            [{"path": "/sync-overlap", "target": "http://old.test", "methods": kept_methods}]
         )
 
         await initialize_pass_through_endpoints(

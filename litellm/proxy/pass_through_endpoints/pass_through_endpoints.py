@@ -5241,7 +5241,7 @@ class PassThroughRouteFailure:
 
 def _route_methods(route: _RegisteredPassThroughRoute) -> frozenset[str]:
     methods: Final = route["methods"]
-    return frozenset(methods) if isinstance(methods, (list, tuple)) else frozenset()
+    return frozenset(method.upper() for method in methods) if isinstance(methods, (list, tuple)) else frozenset()
 
 
 def _served_methods(
