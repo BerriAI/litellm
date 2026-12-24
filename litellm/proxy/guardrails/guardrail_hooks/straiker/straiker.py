@@ -110,6 +110,9 @@ V3_BLOCK_DECISIONS: Final = frozenset({"block", "deny"})
 V3_UNDECIDED: Final = frozenset({"ask"})
 V3_BLOCKED_TURN_MEMORY: Final = 10_000
 V3_BLOCKED_TURN_TTL_SECONDS: Final = 24 * 60 * 60
+_V3_BLOCKED_TURNS: Final = InMemoryCache(
+    max_size_in_memory=V3_BLOCKED_TURN_MEMORY, default_ttl=V3_BLOCKED_TURN_TTL_SECONDS
+)
 # An allowlist: the hook's request dict merges the client body with proxy state (`deployment`
 # carries the resolved credential), so only fields named here are relayed.
 _V3_PROVIDER_BODY_KEYS: Final = frozenset(
@@ -1132,6 +1135,7 @@ class StraikerGuardrail(CustomGuardrail):
         metadata: dict[str, str] | None = None,
         verbose: bool = False,
         async_handler: httpx.AsyncClient | None = None,
+        blocked_turns: InMemoryCache | None = None,
         **kwargs: object,
     ) -> None:
         if not api_key:
@@ -1161,10 +1165,11 @@ class StraikerGuardrail(CustomGuardrail):
         # Blocked conversations by session, so a resend or a conversation grown past a blocked
         # turn is blocked again here: Straiker de-duplicates turns it has already scored per
         # session and answers a replay `allow`, whatever the original verdict was (measured
-        # 2026-09-20). Per process; a replica that did not see the block asks Straiker.
-        self._v3_blocked_turns = InMemoryCache(
-            max_size_in_memory=V3_BLOCKED_TURN_MEMORY, default_ttl=V3_BLOCKED_TURN_TTL_SECONDS
-        )
+        # 2026-09-20). Shared by every copy on the same Straiker account in this process, since
+        # a pooled copy that did not see the block would otherwise get that `allow`; another
+        # process asks Straiker.
+        self._v3_blocked_turns = blocked_turns if blocked_turns is not None else _V3_BLOCKED_TURNS
+        self._v3_account = hashlib.sha256(f"{self.api_base}\0{api_key}".encode()).hexdigest()
         self.source = source
         self.max_retries = max(0, int(max_retries))
         self.initial_backoff = max(0.0, float(initial_backoff))
@@ -1627,7 +1632,8 @@ class StraikerGuardrail(CustomGuardrail):
             # not remembered: the question that produced it may be harmless.
             if input_type == "request" and prefixes and parsed.blocked_by:
                 self._v3_blocked_turns.set_cache(
-                    f"{scope}\0{prefixes[-1]}", _RememberedBlock(message, parsed.blocked_by, parsed.turn_id)
+                    f"{self._v3_account}\0{scope}\0{prefixes[-1]}",
+                    _RememberedBlock(message, parsed.blocked_by, parsed.turn_id),
                 )
             self._block(
                 request_data=request_data,
@@ -1642,7 +1648,7 @@ class StraikerGuardrail(CustomGuardrail):
         """The block a conversation already earned, when this request repeats or extends a
         conversation this process blocked in the same scope (session or principal)."""
         for prefix in prefixes:
-            remembered: object = self._v3_blocked_turns.get_cache(f"{scope}\0{prefix}")
+            remembered: object = self._v3_blocked_turns.get_cache(f"{self._v3_account}\0{scope}\0{prefix}")
             if isinstance(remembered, _RememberedBlock):
                 if self.verbose:
                     verbose_proxy_logger.info(

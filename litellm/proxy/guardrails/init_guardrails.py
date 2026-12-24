@@ -12,7 +12,7 @@ from litellm.router_api import ChangeSet
 
 # v2 implementation
 from litellm.types.guardrails import Guardrail, GuardrailItem, GuardrailItemSpec, coerce_stream_scope, is_blank
-from litellm.types.router import GuardrailLiteLLMParams
+from litellm.types.router import GuardrailLiteLLMParams, GuardrailTypedDict
 
 all_guardrails: list[GuardrailItem] = []
 
@@ -134,6 +134,20 @@ def _with_weight(params: GuardrailLiteLLMParams, guardrail_name: str | None, wei
     return {**params, "weight": valid_weight}
 
 
+def _pool_types(guardrails: Sequence[GuardrailTypedDict], name: str) -> frozenset[str]:
+    return frozenset(
+        guardrail["litellm_params"]["guardrail"] for guardrail in guardrails if guardrail["guardrail_name"] == name
+    )
+
+
+def _mixed_type_pools(guardrails: Sequence[GuardrailTypedDict]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    types_by_name: Final = {
+        guardrail["guardrail_name"]: tuple(sorted(_pool_types(guardrails, guardrail["guardrail_name"])))
+        for guardrail in guardrails
+    }
+    return tuple((name, types) for name, types in sorted(types_by_name.items()) if name and len(types) > 1)
+
+
 def _populate_router_guardrail_list(guardrail_list: list[Guardrail], router: Router | None = None) -> None:
     """
     Populate the router's guardrail_list from initialized guardrails.
@@ -143,7 +157,6 @@ def _populate_router_guardrail_list(guardrail_list: list[Guardrail], router: Rou
     """
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
     from litellm.proxy.proxy_server import llm_router
-    from litellm.types.router import GuardrailTypedDict
 
     target_router: Final = router if router is not None else llm_router
     if target_router is None:
@@ -183,6 +196,13 @@ def _populate_router_guardrail_list(guardrail_list: list[Guardrail], router: Rou
 
         router_guardrail_list.append(router_guardrail)
 
+    for name, types in _mixed_type_pools(router_guardrail_list):
+        verbose_proxy_logger.warning(
+            "Guardrails named %r are different guardrail types (%s), so each check runs only one of them, picked by "
+            "weight. Give each its own guardrail_name to run all of them",
+            name,
+            ", ".join(types),
+        )
     target_router.apply(ChangeSet(assign={"guardrail_list": router_guardrail_list}))
     verbose_proxy_logger.debug("Populated router guardrail_list with %s guardrails", len(router_guardrail_list))
 

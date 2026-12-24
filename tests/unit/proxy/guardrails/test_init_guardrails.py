@@ -1117,3 +1117,52 @@ def test_init_guardrails_v2_publishes_initialized_guardrail_to_the_proxy_router(
         "callback": registered,
         "id": "aporia-1",
     }
+
+
+def _aporia_copy(name: str, project: str) -> dict[str, object]:
+    return {
+        "guardrail_name": name,
+        "litellm_params": {
+            "guardrail": "aporia",
+            "mode": "during_call",
+            "api_key": "aporia-key",
+            "api_base": f"https://aporia.example.test/{project}",
+        },
+    }
+
+
+def test_init_guardrails_v2_warns_when_one_guardrail_name_lists_different_guardrail_types(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy.guardrails import guardrail_registry
+
+    router: Final = litellm.Router(model_list=[])
+    monkeypatch.setattr(guardrail_registry, "IN_MEMORY_GUARDRAIL_HANDLER", InMemoryGuardrailHandler())
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    presidio: Final = {
+        "guardrail_name": "safety",
+        "litellm_params": {
+            "guardrail": "presidio",
+            "mode": "pre_call",
+            "presidio_analyzer_api_base": "https://presidio.invalid/analyze",
+            "presidio_anonymizer_api_base": "https://presidio.invalid/anonymize",
+        },
+    }
+
+    init_guardrails_v2(
+        all_guardrails=[
+            _aporia_copy("safety", "a"),
+            presidio,
+            _aporia_copy("aporia-pool", "east"),
+            _aporia_copy("aporia-pool", "west"),
+        ],
+        llm_router=router,
+    )
+
+    warnings: Final = [
+        record.getMessage() for record in caplog.records if "different guardrail types" in record.getMessage()
+    ]
+    assert len(warnings) == 1, warnings
+    assert "'safety'" in warnings[0] and "aporia" in warnings[0] and "presidio" in warnings[0], warnings[0]

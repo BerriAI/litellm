@@ -6657,7 +6657,7 @@ class ProxyLogging:
                     unified_guardrail.async_post_call_streaming_iterator_hook,
                     user_api_key_dict=user_api_key_dict,
                     request_data=request_data,
-                    guardrail_to_apply=resolved_callback,
+                    guardrail_to_apply=resolved_callback if isinstance(resolved_callback, CustomGuardrail) else None,
                     buffer_until_moderated_default=(kind == "override"),
                     moderate_each_chunk_default=stream_call_type in A2A_CALL_TYPES,
                 )
