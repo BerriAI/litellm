@@ -26,10 +26,15 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     GetModelCostMap,
     ModelCostMapReloaded,
     ModelCostMapReloadUnavailable,
+    adopt_model_cost_map,
     fetch_registration_document,
+    get_model_cost_map,
     get_model_cost_map_provenance,
+    get_model_cost_map_source_info,
     git_blob_id,
     install_model_cost_map,
+    load_model_cost_map_for_import,
+    model_cost_inputs,
     refetch_model_cost_map,
     registration_rows,
 )
@@ -1079,3 +1084,81 @@ def test_a_price_edited_in_place_is_charged_on_the_next_call_while_the_model_is_
     finally:
         monkeypatch.undo()
         changed_in_place()
+
+
+@pytest.mark.usefixtures("own_model_cost")
+def test_local_cost_map_startup_honors_replaced_backup_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    replacement: Final = _document_with(
+        **{"gpt-4o-mini": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-05}}
+    )
+    saved_state: Final = model_cost_inputs.snapshot()
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(GetModelCostMap, "read_local_model_cost_map_bytes", staticmethod(lambda: replacement))
+    try:
+        rows: Final = load_model_cost_map_for_import("http://127.0.0.1:9/unused.json")
+        adopt_model_cost_map(rows)
+        rates: Final = model_cost_inputs.rates("gpt-4o-mini")
+        info: Final = get_model_cost_map_source_info()
+
+        assert rows["gpt-4o-mini"]["input_cost_per_token"] == 1e-05
+        assert litellm.get_model_info("gpt-4o-mini")["input_cost_per_token"] == 1e-05
+        assert rates is not None and rates.input_cost_per_token == 1e-05
+        assert info["source"] == "local"
+        assert info["is_env_forced"] is True
+        assert info["source_revision"] == git_blob_id(replacement)
+    finally:
+        model_cost_inputs.restore(saved_state)
+
+
+@pytest.mark.usefixtures("own_model_cost")
+def test_local_cost_map_reload_honors_replaced_backup_and_keeps_last_on_invalid(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    replacement: Final = _document_with(
+        **{"gpt-4o-mini": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 2e-05}}
+    )
+    saved_state: Final = model_cost_inputs.snapshot()
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    try:
+        monkeypatch.setattr(GetModelCostMap, "read_local_model_cost_map_bytes", staticmethod(lambda: replacement))
+        reloaded: Final = asyncio.run(refetch_model_cost_map(url="http://127.0.0.1:9/unused.json"))
+
+        assert isinstance(reloaded, ModelCostMapReloaded)
+        assert reloaded.source == "local"
+        assert litellm.model_cost["gpt-4o-mini"]["input_cost_per_token"] == 2e-05
+        assert get_model_cost_map_provenance()["source_revision"] == git_blob_id(replacement)
+
+        monkeypatch.setattr(GetModelCostMap, "read_local_model_cost_map_bytes", staticmethod(lambda: b"{invalid"))
+        with caplog.at_level(logging.WARNING, logger=litellm.verbose_logger.name):
+            failed: Final = asyncio.run(refetch_model_cost_map(url="http://127.0.0.1:9/unused.json"))
+
+        assert isinstance(failed, ModelCostMapReloadUnavailable)
+        assert litellm.model_cost["gpt-4o-mini"]["input_cost_per_token"] == 2e-05
+        assert get_model_cost_map_provenance()["source_revision"] == git_blob_id(replacement)
+    finally:
+        model_cost_inputs.restore(saved_state)
+
+
+@pytest.mark.usefixtures("own_model_cost")
+@pytest.mark.parametrize(
+    "bad_reader",
+    [
+        staticmethod(lambda: b"{not valid json"),
+        staticmethod(lambda: (_ for _ in ()).throw(OSError("missing backup file"))),
+    ],
+    ids=["invalid-json", "os-error"],
+)
+def test_local_cost_map_startup_falls_back_to_bundled_when_backup_file_unusable(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, bad_reader: object
+) -> None:
+    saved_state: Final = model_cost_inputs.snapshot()
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(GetModelCostMap, "read_local_model_cost_map_bytes", bad_reader)
+    try:
+        with caplog.at_level(logging.WARNING, logger=litellm.verbose_logger.name):
+            rows: Final = get_model_cost_map("http://127.0.0.1:9/unused.json")
+
+        assert "gpt-4o-mini" in rows
+        assert "Using compiled-in bundled map" in caplog.text
+    finally:
+        model_cost_inputs.restore(saved_state)
