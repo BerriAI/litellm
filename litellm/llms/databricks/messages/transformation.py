@@ -5,6 +5,7 @@ from typing import Final
 import httpx
 
 import litellm
+from litellm.litellm_core_utils.clientside_credential_handler import client_chose_api_base
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items, loads_json_object
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.common_utils import (
@@ -168,6 +169,7 @@ class DatabricksAnthropicMessagesConfig(DatabricksBase, AnthropicMessagesConfig)
             custom_endpoint=False,
             headers={key: value for key, value in headers.items() if key not in client_anthropic_headers},
             custom_user_agent=self.configured_user_agent(litellm_params),
+            client_chose_api_base=client_chose_api_base(litellm_params),
         )
         workspace_api_base: Final = messages_api_base.removesuffix(DATABRICKS_ANTHROPIC_MESSAGES_PATH)
         normalized_headers: Final = {

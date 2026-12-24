@@ -60,6 +60,7 @@ class DatabricksResponsesAPIConfig(DatabricksBase, OpenAIResponsesAPIConfig):
             endpoint_type="chat_completions",
             custom_endpoint=False,
             headers=headers,
+            client_chose_api_base=litellm_params.anthropic_disable_workload_identity_federation is True,
         )
 
         headers["Content-Type"] = "application/json"

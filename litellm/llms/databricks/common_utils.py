@@ -44,6 +44,20 @@ class DatabricksException(BaseLLMException):
     pass
 
 
+_CLIENT_API_BASE_MESSAGE: Final = (
+    "This request chose its own api_base, so LiteLLM won't send the proxy's Databricks OAuth M2M or SDK "
+    "credentials there. Send your own Databricks token as api_key."
+)
+
+
+def client_api_base_needs_own_key() -> DatabricksException:
+    return DatabricksException(status_code=401, message=_CLIENT_API_BASE_MESSAGE)
+
+
+def _carries_authorization(headers: Mapping[str, str] | None) -> bool:
+    return headers is not None and any(name.lower() == "authorization" for name in headers)
+
+
 DATABRICKS_ANTHROPIC_MESSAGES_PATH: Final = "/anthropic/v1/messages"
 DATABRICKS_SERVING_ENDPOINTS_MESSAGES_PATH: Final = f"/serving-endpoints{DATABRICKS_ANTHROPIC_MESSAGES_PATH}"
 DATABRICKS_AI_GATEWAY_ANTHROPIC_PATH: Final = "/ai-gateway/anthropic"
@@ -434,6 +448,7 @@ class DatabricksBase:
         custom_endpoint: bool | None,
         headers: dict[str, str] | None,
         custom_user_agent: str | None = None,
+        client_chose_api_base: bool = False,
     ) -> tuple[str, dict[str, str]]:  # mutable-ok: becomes the outbound headers
         """
         Validate and configure the Databricks environment.
@@ -450,15 +465,20 @@ class DatabricksBase:
             custom_endpoint: Whether using a custom endpoint URL
             headers: Existing headers dict
             custom_user_agent: Optional custom user agent to prefix
+            client_chose_api_base: Whether the request, not the deployment, set api_base
 
         Returns:
             Tuple of (api_base, headers) with authentication configured
         """
         from litellm._logging import verbose_logger
 
+        if api_key is None and client_chose_api_base and not _carries_authorization(headers):
+            raise client_api_base_needs_own_key()
+
         # Check for OAuth M2M credentials (recommended for production)
-        client_id: Final = os.getenv("DATABRICKS_CLIENT_ID")
-        client_secret: Final = os.getenv("DATABRICKS_CLIENT_SECRET")
+        mints_env_oauth_token: Final = api_key is None and not client_chose_api_base
+        client_id: Final = os.getenv("DATABRICKS_CLIENT_ID") if mints_env_oauth_token else None
+        client_secret: Final = os.getenv("DATABRICKS_CLIENT_SECRET") if mints_env_oauth_token else None
 
         # Determine api_base first
         if api_base is None:

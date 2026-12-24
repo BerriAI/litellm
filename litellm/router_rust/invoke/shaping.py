@@ -28,11 +28,13 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import (
+    DISABLE_WORKLOAD_IDENTITY_PARAM,
     blank_request_credentials_over_configured,
     configures_credential,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     is_clientside_credential,
     is_whitespace_only,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    redirects_api_base,
     uses_claude_subscription,
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
@@ -821,6 +823,8 @@ def update_kwargs_with_deployment(
                 function_name,
             )
         )
+        if redirects_api_base(kwargs):
+            kwargs[DISABLE_WORKLOAD_IDENTITY_PARAM] = True  # rebind-ok: the request kwargs are shaped in place
     model_info = model_info_with_tpm_counts_cached_tokens(  # rebind-ok: rebound as the Python router rebinds it
         deployment_params, model_info
     )

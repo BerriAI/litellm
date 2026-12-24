@@ -3,12 +3,14 @@ Calling logic for Databricks embeddings
 """
 
 import os
+from collections.abc import Mapping
 from typing import Final
 
+from litellm.litellm_core_utils.clientside_credential_handler import client_chose_api_base
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.utils import EmbeddingResponse
 
-from ...openai_like.embedding.handler import OpenAILikeEmbeddingHandler
+from ...openai_like.embedding.handler import CallLogger, OpenAILikeEmbeddingHandler
 from ..common_utils import DatabricksBase
 
 
@@ -18,7 +20,7 @@ class DatabricksEmbeddingHandler(OpenAILikeEmbeddingHandler, DatabricksBase):
         model: str,
         input: list,
         timeout: float,
-        logging_obj,
+        logging_obj: CallLogger,
         api_key: str | None,
         api_base: str | None,
         optional_params: dict,
@@ -28,6 +30,7 @@ class DatabricksEmbeddingHandler(OpenAILikeEmbeddingHandler, DatabricksBase):
         custom_endpoint: bool | None = None,
         headers: dict[str, str] | None = None,
         drop_params: bool = False,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> EmbeddingResponse:
         # Check for custom user agent in optional_params or environment
         # This allows partners building on LiteLLM to set their own telemetry
@@ -46,6 +49,7 @@ class DatabricksEmbeddingHandler(OpenAILikeEmbeddingHandler, DatabricksBase):
             custom_endpoint=custom_endpoint,
             headers=headers,
             custom_user_agent=custom_user_agent,
+            client_chose_api_base=client_chose_api_base(litellm_params),
         )
         return super().embedding(
             model=model,

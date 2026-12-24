@@ -109,6 +109,14 @@ def is_whitespace_only(value: object) -> bool:
     return isinstance(value, str) and value != "" and not value.strip()
 
 
+def redirects_api_base(request_kwargs: Mapping[str, object]) -> bool:
+    return any(not is_blank_credential(request_kwargs.get(key)) for key in _ENDPOINT_KEYS)
+
+
+def client_chose_api_base(litellm_params: Mapping[str, object] | None) -> bool:
+    return litellm_params is not None and litellm_params.get(DISABLE_WORKLOAD_IDENTITY_PARAM) is True
+
+
 def _named_credential_values(
     request: Mapping[str, object], configured: tuple[Mapping[str, object], ...]
 ) -> Mapping[str, object]:

@@ -5,6 +5,7 @@ import pytest
 
 import litellm
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.clientside_credential_handler import DISABLE_WORKLOAD_IDENTITY_PARAM
 from litellm.models.credentials import CredentialItem
 from litellm.router_python_host import Endpoint
 from litellm.utils import with_named_credential
@@ -195,3 +196,27 @@ async def test_a_null_request_api_key_keeps_the_deployments_own_when_listing_bat
 
     (listed,) = host.listed
     assert listed["api_key"] == _CONFIGURED
+
+
+@pytest.mark.parametrize("key", ["api_base", "base_url"])
+@pytest.mark.asyncio
+async def test_a_request_endpoint_marks_the_attempt_as_client_chosen(key: str) -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(host, model_list=[_deployment()], num_retries=0)
+
+    await complete(core, **{key: "https://caller.example/v1"})
+
+    (call,) = host.calls_to("acompletion")
+    assert call.kwargs[DISABLE_WORKLOAD_IDENTITY_PARAM] is True
+
+
+@pytest.mark.parametrize("sent", [{"api_base": ""}, {"api_base": None}, {"api_key": "caller-key"}, {}])
+@pytest.mark.asyncio
+async def test_a_request_without_its_own_endpoint_leaves_the_attempt_unmarked(sent: dict[str, object]) -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(host, model_list=[_deployment(api_base=_CONFIGURED)], num_retries=0)
+
+    await complete(core, **sent)
+
+    (call,) = host.calls_to("acompletion")
+    assert DISABLE_WORKLOAD_IDENTITY_PARAM not in call.kwargs

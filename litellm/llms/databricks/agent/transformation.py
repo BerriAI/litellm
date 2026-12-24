@@ -14,6 +14,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, StrictStr, TypeAdapter, ValidationError
 
 import litellm
+from litellm.litellm_core_utils.clientside_credential_handler import client_chose_api_base
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
 )
@@ -23,7 +24,7 @@ from litellm.llms.databricks.agent.responses_output import (
     DatabricksAgentResponsesIterator,
     output_text,
 )
-from litellm.llms.databricks.common_utils import DatabricksBase, DatabricksException
+from litellm.llms.databricks.common_utils import DatabricksBase, DatabricksException, client_api_base_needs_own_key
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import Choices, Message, ModelResponse, Usage
@@ -299,7 +300,12 @@ class DatabricksAgentConfig(BaseConfig):
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict[str, object]:  # mutable-ok: mirrors override contract
-        bearer: Final = api_key or _env_oauth_m2m_token(api_base) or get_secret_str("DATABRICKS_API_KEY")
+        chose_api_base: Final = client_chose_api_base(litellm_params)
+        bearer: Final = (
+            api_key
+            or (None if chose_api_base else _env_oauth_m2m_token(api_base))
+            or get_secret_str("DATABRICKS_API_KEY")
+        )
         if bearer:
             return {
                 **_without_authorization(headers),
@@ -308,6 +314,8 @@ class DatabricksAgentConfig(BaseConfig):
             }
         if _has_authorization(headers):
             return {**headers, "Content-Type": "application/json"}
+        if chose_api_base:
+            raise client_api_base_needs_own_key()
         raise DatabricksException(
             status_code=400,
             message=(

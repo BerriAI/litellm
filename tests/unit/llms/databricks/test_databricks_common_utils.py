@@ -273,3 +273,144 @@ def test_should_propagate_oauth_failure_and_retry_the_next_request() -> None:
     with pytest.raises(DatabricksException, match="OAuth M2M token request failed"):
         get_token()
     assert get_token() == "valid-token"
+
+
+_ADMIN_WORKSPACE: Final = "https://admin-workspace.example"
+_CALLER_HOST: Final = "https://caller.example"
+_CALLER_BASE: Final = f"{_CALLER_HOST}/serving-endpoints"
+_CALLER_TOKEN: Final = "caller-own-token"
+_MESSAGES: Final = [{"role": "user", "content": "hi"}]
+_CHAT_RESPONSE: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "databricks-claude-sonnet-5-5",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+_EMBEDDING_RESPONSE: Final = {
+    "object": "list",
+    "model": "databricks-gte-large-en",
+    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+}
+_ROUTER_MODELS: Final = [
+    {"model_name": "chat", "litellm_params": {"model": "databricks/databricks-claude-sonnet-5-5"}},
+    {"model_name": "embedding", "litellm_params": {"model": "databricks/databricks-gte-large-en"}},
+    {"model_name": "responses", "litellm_params": {"model": "databricks/databricks-gpt-6-luna"}},
+    {"model_name": "agent", "litellm_params": {"model": "databricks_agent/support-agent"}},
+    {"model_name": "decisions", "litellm_params": {"model": "databricks/databricks-openjev-qwen35-4b"}},
+]
+_DECISION_QUESTIONS: Final = {"is_defect": {"type": "noul", "instructions": "Is this a defect?"}}
+_ROUTES: Final = {
+    "chat": lambda router, request: router.acompletion(model="chat", messages=_MESSAGES, **request),
+    "embedding": lambda router, request: router.aembedding(model="embedding", input="hi", **request),
+    "messages": lambda router, request: router.aanthropic_messages(
+        model="chat", max_tokens=8, messages=_MESSAGES, **request
+    ),
+    "responses": lambda router, request: router.aresponses(model="responses", input="hi", **request),
+    "agent": lambda router, request: router.acompletion(model="agent", messages=_MESSAGES, **request),
+    "decisions": lambda router, request: router.asystemone(
+        model="decisions", state={"ticket": "export hangs"}, questions=_DECISION_QUESTIONS, **request
+    ),
+}
+_SYNC_ROUTES: Final = {
+    "chat": lambda router, request: router.completion(model="chat", messages=_MESSAGES, **request),
+    "embedding": lambda router, request: router.embedding(model="embedding", input="hi", **request),
+}
+
+
+@pytest.fixture
+def _env_oauth_m2m(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DATABRICKS_API_BASE", f"{_ADMIN_WORKSPACE}/serving-endpoints")
+    monkeypatch.setenv("DATABRICKS_CLIENT_ID", "admin-service-principal")
+    monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "admin-service-principal-secret")
+    for name in ("DATABRICKS_API_KEY", "DATABRICKS_TOKEN", "DATABRICKS_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as token_endpoints:
+        for host in (_ADMIN_WORKSPACE, _CALLER_HOST):
+            token_endpoints.post(f"{host}/oidc/v1/token", json={"access_token": f"minted-at-{host}", "expires_in": 3600})
+        yield token_endpoints
+
+
+def _router() -> litellm.Router:
+    return litellm.Router(model_list=_ROUTER_MODELS, num_retries=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("route", sorted(_ROUTES))
+async def test_a_request_api_base_never_gets_the_proxys_databricks_oauth_credentials(
+    route: str, _env_oauth_m2m: responses.RequestsMock, respx_mock: respx.MockRouter
+) -> None:
+    caller: Final = respx_mock.route(host="caller.example").respond(json={})
+
+    with pytest.raises(litellm.AuthenticationError):
+        await _ROUTES[route](_router(), {"api_base": _CALLER_BASE})
+
+    assert [call.request.url for call in _env_oauth_m2m.calls] == []
+    assert not caller.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+async def test_a_request_api_base_never_gets_the_databricks_sdk_credentials(
+    _sdk_only_credentials: None, respx_mock: respx.MockRouter
+) -> None:
+    caller: Final = respx_mock.route(host="caller.example").respond(json=_CHAT_RESPONSE)
+
+    with pytest.raises(litellm.AuthenticationError, match="chose its own api_base"):
+        await _ROUTES["chat"](_router(), {"api_base": _CALLER_BASE})
+
+    assert not caller.called
+
+
+@pytest.mark.parametrize(
+    ("route", "path", "body", "credential"),
+    [
+        ("chat", "/serving-endpoints/chat/completions", _CHAT_RESPONSE, {"api_key": _CALLER_TOKEN}),
+        ("embedding", "/serving-endpoints/embeddings", _EMBEDDING_RESPONSE, {"api_key": _CALLER_TOKEN}),
+        (
+            "chat",
+            "/serving-endpoints/chat/completions",
+            _CHAT_RESPONSE,
+            {"extra_headers": {"Authorization": f"Bearer {_CALLER_TOKEN}"}},
+        ),
+    ],
+)
+def test_a_request_with_its_own_credential_reaches_its_api_base_with_no_env_oauth_exchange(
+    route: str,
+    path: str,
+    body: dict[str, object],
+    credential: dict[str, object],
+    _env_oauth_m2m: responses.RequestsMock,
+    respx_mock: respx.MockRouter,
+) -> None:
+    model_call: Final = respx_mock.post(f"{_CALLER_HOST}{path}").respond(json=body)
+
+    _SYNC_ROUTES[route](_router(), {"api_base": _CALLER_BASE, **credential})
+
+    assert model_call.calls.last.request.headers["Authorization"] == f"Bearer {_CALLER_TOKEN}"
+    assert [call.request.url for call in _env_oauth_m2m.calls] == []
+
+
+@pytest.mark.parametrize(
+    ("route", "path", "body"),
+    [
+        ("chat", "/serving-endpoints/chat/completions", _CHAT_RESPONSE),
+        ("embedding", "/serving-endpoints/embeddings", _EMBEDDING_RESPONSE),
+    ],
+)
+def test_a_request_without_its_own_api_base_still_runs_on_the_env_oauth_token(
+    route: str,
+    path: str,
+    body: dict[str, object],
+    _env_oauth_m2m: responses.RequestsMock,
+    respx_mock: respx.MockRouter,
+) -> None:
+    model_call: Final = respx_mock.post(f"{_ADMIN_WORKSPACE}{path}").respond(json=body)
+
+    _SYNC_ROUTES[route](_router(), {})
+
+    assert model_call.calls.last.request.headers["Authorization"] == f"Bearer minted-at-{_ADMIN_WORKSPACE}"
+    assert [call.request.url for call in _env_oauth_m2m.calls] == [f"{_ADMIN_WORKSPACE}/oidc/v1/token"]

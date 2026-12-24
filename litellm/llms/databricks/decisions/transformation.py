@@ -6,6 +6,7 @@ from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.clientside_credential_handler import client_chose_api_base
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
 from litellm.llms.databricks.common_utils import DatabricksBase
@@ -81,6 +82,8 @@ class DatabricksDecisionsConfig(BaseDecisionsConfig):
     ) -> str | None:
         if api_key:
             return api_key
+        if client_chose_api_base(litellm_params):
+            return None
         client_id: Final = get_secret_str("DATABRICKS_CLIENT_ID")
         client_secret: Final = get_secret_str("DATABRICKS_CLIENT_SECRET")
         if not client_id or not client_secret:
