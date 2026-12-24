@@ -124,7 +124,8 @@ func resourceLiteLLMModel() *schema.Resource {
 			"codex_priority": {
 				Type:        schema.TypeInt,
 				Optional:    true,
-				Description: "Integer priority stored in model_info.codex_priority to order the model in the Codex model catalog",
+				Computed:    true,
+				Description: "Integer priority stored in model_info.codex_priority to order the model in the Codex model catalog. When omitted, any stored priority on the model is preserved with no diff.",
 			},
 			"access_groups": {
 				Type:        schema.TypeSet,
