@@ -514,6 +514,7 @@ def _logged_queue_request(
         ("x-litellm-api-key", {}),
         ("x-api-key", {}),
         ("api-key", {}),
+        ("x-mcp-github-authorization", {}),
         ("x-team-key", {"litellm_key_header_name": "x-team-key"}),
     ],
 )
@@ -542,6 +543,17 @@ def test_a_queued_call_logs_the_caller_headers_without_their_credentials(
         "proxy_server_request": "queue-test",
         "metadata": "queue-test",
     }
+
+
+def test_a_queued_call_logs_the_request_body_without_the_caller_provider_key(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    credential: Final = "-".join(("sk", "body", secrets.token_hex(8)))
+    logged_body: Final = _logged_queue_request(client, auth_as, monkeypatch, headers={}, body={"api_key": credential})[
+        "litellm_params"
+    ]["proxy_server_request"]["body"]
+    assert credential not in json.dumps(logged_body, default=str)
+    assert logged_body["messages"] == [{"role": "user", "content": "hi"}]
 
 
 @pytest.mark.parametrize(

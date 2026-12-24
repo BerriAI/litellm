@@ -860,6 +860,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     key_or_team_allows_client_message_redaction_opt_out,
     logging_safe_headers_from,
     parse_litellm_settings_drop_params,
+    refresh_proxy_server_request_body_snapshot,
     request_routing_metadata,
     request_served_model,
     sanitize_for_log,
@@ -21683,8 +21684,9 @@ async def async_queue_request(
             "url": str(request.url),
             "method": request.method,
             "headers": logged_headers,
-            "body": copy.copy(data),  # use copy instead of deepcopy
+            "body": None,
         }
+        refresh_proxy_server_request_body_snapshot(data)
 
         data["model"] = (
             general_settings.get("completion_model", None)  # server default
