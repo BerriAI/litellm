@@ -2330,7 +2330,7 @@ async def pass_through_request(
             api_key="",
             additional_args={
                 "complete_input_dict": upstream_body,
-                "api_base": str(logging_url),
+                "api_base": redact_key_query_param(logging_url),
                 "headers": redact_credential_headers(outbound_headers),
             },
         )

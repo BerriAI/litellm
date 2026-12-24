@@ -16328,3 +16328,27 @@ def test_pass_through_logging_kwargs_carry_the_request_url_with_the_query_key_ma
         f"?alt=sse&key={REDACTED_HEADER_VALUE}"
     )
 
+
+@pytest.mark.asyncio
+async def test_pass_through_logs_the_upstream_url_with_its_key_query_masked(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class _LoggedApiBases(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.api_bases: list[object] = []
+
+        def log_pre_api_call(self, model, messages, kwargs):
+            self.api_bases.append(kwargs["additional_args"]["api_base"])
+
+    logged: Final = _LoggedApiBases()
+    monkeypatch.setattr(litellm, "input_callback", [logged])
+
+    await _run_pass_through_and_capture_wire_url(
+        target="https://upstream.example.test/v1beta/models",
+        incoming_query="key=query-key-of-the-caller&pageSize=5",
+    )
+
+    assert logged.api_bases == [f"https://upstream.example.test/v1beta/models?key={REDACTED_HEADER_VALUE}&pageSize=5"]
+
