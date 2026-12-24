@@ -2092,3 +2092,50 @@ async def test_workers_in_different_timezones_share_one_count_for_the_same_minut
     await _log_successes(serving, FAST_CAPPED_ID, 3, seconds=1.0, sync_mode=sync_mode)
 
     assert await _picked(routing, _capped_deployments(limits), sync_mode) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_cache_hit_does_not_record_latency_or_usage(sync_mode: bool) -> None:
+    """Response-cache hits must not record latency samples or tpm/rpm usage (#61224)."""
+    cache = DualCache()
+    handler = LowestLatencyLoggingHandler(router_cache=cache)
+    start_time = datetime(2026, 1, 1, 12, 0, 0)
+    end_time = datetime(2026, 1, 1, 12, 0, 0, 1000)
+    cache_hit_kwargs = {**KWARGS, "cache_hit": True}
+
+    if sync_mode:
+        handler.log_success_event(
+            response_obj=_embedding_response(),
+            kwargs=cache_hit_kwargs,
+            start_time=start_time,
+            end_time=end_time,
+        )
+    else:
+        await handler.async_log_success_event(
+            response_obj=_embedding_response(),
+            kwargs=cache_hit_kwargs,
+            start_time=start_time,
+            end_time=end_time,
+        )
+
+    assert cache.get_cache(key="gemini-embedding-001_map") is None
+
+    # Non-cache hits still record latency and usage normally.
+    miss_kwargs = {**KWARGS, "cache_hit": False}
+    if sync_mode:
+        handler.log_success_event(
+            response_obj=_embedding_response(),
+            kwargs=miss_kwargs,
+            start_time=start_time,
+            end_time=datetime(2026, 1, 1, 12, 0, 1),
+        )
+    else:
+        await handler.async_log_success_event(
+            response_obj=_embedding_response(),
+            kwargs=miss_kwargs,
+            start_time=start_time,
+            end_time=datetime(2026, 1, 1, 12, 0, 1),
+        )
+
+    assert _recorded_latencies(cache) == [pytest.approx(1.0)]
