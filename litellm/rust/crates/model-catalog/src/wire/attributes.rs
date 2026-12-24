@@ -66,6 +66,8 @@ attributes! {
     bedrock_provider_config: BedrockProviderCostMapConfig,
     /// Whether Bedrock Converse serves the ultrafast service tier for this model.
     bedrock_supports_converse_ultrafast_service_tier: bool,
+    /// Whether Bedrock Converse takes the model's unsigned reasoning back as reasoningContent in history.
+    bedrock_supports_converse_unsigned_reasoning_replay: bool,
     /// Native structured output by default when the row has no `supports_bedrock_native_structured_output_by_default`.
     bedrock_supports_native_structured_output_by_default_v2: bool,
     bedrock_supports_tool_call_streaming: bool,
@@ -367,6 +369,7 @@ provider_config! {
         supports_converse_reasoning_effort_block: bool,
         supports_converse_tool_result_images: bool,
         supports_converse_ultrafast_service_tier: bool,
+        supports_converse_unsigned_reasoning_replay: bool,
         supports_embedding_image_input: bool,
         supports_image_input: bool,
         supports_invoke_messages: bool,
@@ -675,6 +678,9 @@ mod tests {
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
     #[case::bedrock_native_output_default_v2("bedrock_supports_native_structured_output_by_default_v2", json!(true), true)]
     #[case::bedrock_native_output_default_v2_not_a_flag("bedrock_supports_native_structured_output_by_default_v2", json!("false"), false)]
+    #[case::bedrock_unsigned_reasoning_replay("bedrock_supports_converse_unsigned_reasoning_replay", json!(true), true)]
+    #[case::bedrock_unsigned_reasoning_replay_not_a_flag("bedrock_supports_converse_unsigned_reasoning_replay", json!("yes"), false)]
+    #[case::bedrock_unsigned_reasoning_replay_in_provider_config("bedrock_provider_config", json!({"supports_converse_unsigned_reasoning_replay": true}), true)]
     #[case::gemini_thinking_level("gemini_uses_thinking_level", json!(false), true)]
     #[case::gemini_thinking_level_not_a_flag("gemini_uses_thinking_level", json!("yes"), false)]
     #[case::gemini_media_resolution("gemini_supports_media_resolution", json!(false), true)]
