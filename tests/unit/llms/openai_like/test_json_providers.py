@@ -658,3 +658,54 @@ def test_sparkmaas_chat_uses_the_maas_key_and_forwards_thinking(
     assert payload["thinking"] == {"type": thinking}
     assert payload["messages"] == [{"role": "user", "content": "Find \"Zürich\"\n"}]
     assert response.choices[0].message.content == "ok"
+
+
+@pytest.mark.parametrize(
+    ("model", "requested", "sent"),
+    (
+        ("spark-x2.6-4b", "minimal", "low"),
+        ("spark-x2.6-4b", "medium", "high"),
+        ("spark-x2.6-4b", "max", "xhigh"),
+        ("spark-x2.6-4b", "low", "low"),
+        ("spark-x2.6", "medium", "medium"),
+        ("spark-x2.6", "max", "max"),
+    ),
+)
+def test_sparkmaas_sends_only_reasoning_efforts_the_model_accepts(
+    monkeypatch: pytest.MonkeyPatch, model: str, requested: str, sent: str
+):
+    import respx
+
+    import litellm
+
+    monkeypatch.setenv("SPARKMAAS_API_KEY", uuid.uuid4().hex)
+    monkeypatch.delenv("SPARKMAAS_API_BASE", raising=False)
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions").respond(
+            200, json={**_CHAT_COMPLETION, "model": model}
+        )
+        litellm.completion(
+            model=f"sparkmaas/{model}",
+            messages=[{"role": "user", "content": "hi"}],
+            reasoning_effort=requested,
+        )
+
+    assert json.loads(route.calls.last.request.content)["reasoning_effort"] == sent
+
+
+def test_sparkmaas_api_base_env_points_calls_at_the_international_host(monkeypatch: pytest.MonkeyPatch):
+    import respx
+
+    import litellm
+
+    monkeypatch.setenv("SPARKMAAS_API_KEY", uuid.uuid4().hex)
+    monkeypatch.setenv("SPARKMAAS_API_BASE", "https://api.xhtoken.ai/v1")
+
+    with respx.mock() as upstream:
+        international: Final = upstream.post("https://api.xhtoken.ai/v1/chat/completions").respond(
+            200, json={**_CHAT_COMPLETION, "model": "spark-x2.6"}
+        )
+        litellm.completion(model="sparkmaas/spark-x2.6", messages=[{"role": "user", "content": "hi"}])
+
+    assert international.call_count == 1

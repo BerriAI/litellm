@@ -4274,6 +4274,16 @@
         "field_type": "password",
         "options": null,
         "default_value": null
+      },
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://maas-api.cn-huabei-1.xf-yun.com/v2",
+        "tooltip": "Leave empty for the China platform. International accounts use https://api.xhtoken.ai/v1.",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
       }
     ],
     "default_model_placeholder": "sparkmaas/spark-x2.6"

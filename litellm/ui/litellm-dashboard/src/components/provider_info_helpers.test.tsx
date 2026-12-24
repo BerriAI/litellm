@@ -64,7 +64,10 @@ describe("provider_info_helpers", () => {
         provider: "SparkMaaS",
         provider_display_name: "Spark MaaS",
         default_model_placeholder: getPlaceholder(Providers.SparkMaaS),
-        credential_fields: [{ key: "api_key", field_type: "password", required: true }],
+        credential_fields: [
+          { key: "api_key", field_type: "password", required: true },
+          { key: "api_base", field_type: "text", required: false, default_value: null },
+        ],
       },
     ]);
     expect(getProviderLogoAndName("sparkmaas")).toEqual({

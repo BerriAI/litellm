@@ -62774,13 +62774,14 @@
     },
     "sparkmaas/spark-x2.6": {
         "cache_read_input_token_cost": 1.1967e-08,
+        "comment": "These are the Spark MaaS China catalog's promotional rates (40% off), billed until 2026-12-31 10:00 Beijing time (02:00 UTC). Update then. The list rates per 1M tokens are CNY 1.50 input, CNY 0.14 cached input and CNY 6.00 output. USD values use 6.684937 CNY per USD.",
         "input_cost_per_token": 1.34631e-07,
         "litellm_provider": "sparkmaas",
         "max_input_tokens": 1024000,
         "max_output_tokens": 262144,
         "mode": "chat",
         "output_cost_per_token": 5.38524e-07,
-        "source": "https://maas.xfyun.cn/document/guide/2%E3%80%81%E6%A8%A1%E5%9E%8B%E4%BB%8B%E7%BB%8D/2.1.1%20Spark-X2.6.html",
+        "source": "https://maas.xfyun.cn/modelSquare",
         "supported_endpoints": [
             "/v1/chat/completions"
         ],
@@ -62791,18 +62792,27 @@
         "supports_system_messages": true
     },
     "sparkmaas/spark-x2.6-4b": {
+        "cache_read_input_token_cost": 0,
+        "comment": "The Spark MaaS China catalog lists this model as free until 2026-12-31 10:00 Beijing time (02:00 UTC) and publishes no regular rate yet. Update then. It accepts reasoning_effort none, low, high and xhigh, and answers 400 to minimal, medium and max.",
         "input_cost_per_token": 0,
         "litellm_provider": "sparkmaas",
         "max_input_tokens": 1024000,
         "max_output_tokens": 262144,
         "mode": "chat",
         "output_cost_per_token": 0,
-        "source": "https://maas.xfyun.cn/document/guide/2%E3%80%81%E6%A8%A1%E5%9E%8B%E4%BB%8B%E7%BB%8D/2.1.1%20Spark-X2.6.html",
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "xhigh"
+        ],
+        "source": "https://maas.xfyun.cn/modelSquare",
         "supported_endpoints": [
             "/v1/chat/completions"
         ],
         "supports_function_calling": true,
         "supports_native_streaming": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_system_messages": true
     },
