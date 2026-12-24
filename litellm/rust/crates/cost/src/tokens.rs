@@ -500,6 +500,25 @@ mod tests {
     use crate::row::{Provenance, ProviderEntry, RowFacts};
     use crate::testing::{TestRow, TestSource, candidate, row_ref, text_row, tokens_query, usage};
 
+    #[rstest]
+    #[case::split_in_the_token_ratio(1.0, 3.0, Some((0.5, 1.5)))]
+    #[case::nothing_priced_bills_the_output(0.0, 0.0, Some((0.0, 2.0)))]
+    fn a_reported_total_is_split_as_the_token_math_splits(
+        #[case] prompt: f64,
+        #[case] completion: f64,
+        #[case] expected: Option<(f64, f64)>,
+    ) {
+        let split = split_reported(
+            2.0,
+            Usd::new(prompt).unwrap(),
+            Usd::new(completion).unwrap(),
+        );
+        assert_eq!(
+            split.map(|(input, output)| (input.get(), output.get())),
+            expected
+        );
+    }
+
     fn priced(outcome: PriceOutcome) -> Receipt {
         match outcome {
             PriceOutcome::Priced(receipt) => *receipt,

@@ -241,3 +241,15 @@ def rust_a2a_cost(
         },
     )
     return None if receipt is None else receipt.total
+
+
+def rust_returned_image_cost(
+    model: str, custom_llm_provider: str, returned_images: int, billable_input_images: int
+) -> float | None:
+    """The cost of an image call billed for each returned image, and for DashScope each billable input image."""
+    receipt: Final = price_query(
+        "image",
+        _header(model, custom_llm_provider),
+        {"returned_images": returned_images, "billable_input_images": billable_input_images},
+    )
+    return None if receipt is None else receipt.total

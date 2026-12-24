@@ -409,6 +409,28 @@ mod tests {
     }
 
     #[rstest]
+    #[case::total_already_holds_the_reasoning(Some(150), 50)]
+    #[case::total_leaves_the_reasoning_out(Some(170), 70)]
+    #[case::no_total_reported(None, 50)]
+    fn xai_adds_reasoning_the_completion_count_left_out(
+        #[case] total_tokens: Option<u64>,
+        #[case] billed_output: u64,
+    ) {
+        let usage = TokenUsage {
+            prompt_tokens: 100,
+            output: Modalities {
+                text: 30,
+                ..Modalities::default()
+            },
+            reasoning: 20,
+            total_tokens,
+            ..TokenUsage::default()
+        };
+        let billed = Rule::Xai.billed(&usage);
+        assert_eq!((billed.output.text, billed.reasoning), (billed_output, 0));
+    }
+
+    #[rstest]
     #[case::anthropic_medium_per_request(
         Rule::Anthropic,
         search(3, Some(SearchContextSize::High)),

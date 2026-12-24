@@ -10,6 +10,7 @@ from litellm.cost.shared.constants import IMAGE_CALL_TYPES
 from litellm.cost.shared.image_pricing import default_image_cost_calculator, prices_image_units
 from litellm.cost.shared.image_token_cost import ImageTokenCostReporter, prices_tokens
 from litellm.cost.shared.rate_keys import deployment_pricing
+from litellm.cost.shared.rust_routes import rust_returned_image_cost
 from litellm.types.utils import CallTypes, ImageResponse, ModelInfo
 
 _IMAGE_REQUEST_PARAMS: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
@@ -143,6 +144,50 @@ def _model_priced_image_cost_calculator(
             return None
 
 
+_RETURNED_IMAGE_PROVIDERS: Final = frozenset(
+    {
+        litellm.LlmProviders.RECRAFT.value,
+        litellm.LlmProviders.AIML.value,
+        litellm.LlmProviders.COMETAPI.value,
+        litellm.LlmProviders.DASHSCOPE.value,
+    }
+)
+
+
+def _rust_returned_image_cost(
+    model: str, custom_llm_provider: str | None, image_response: ImageResponse, pricing: ModelInfo | None
+) -> float | None:
+    """The Rust cost core's price for a provider billed per returned image. None when the deployment sets its own
+    prices, which the typed query does not carry yet."""
+    if custom_llm_provider not in _RETURNED_IMAGE_PROVIDERS or pricing is not None:
+        return None
+    input_images: Final = image_response.hidden_params.get("billable_input_image_count")
+    return rust_returned_image_cost(
+        model,
+        custom_llm_provider,
+        len(image_response.data or ()),
+        input_images if type(input_images) is int and input_images > 0 else 0,
+    )
+
+
+def _model_priced_image_cost(
+    custom_llm_provider: str | None,
+    model: str,
+    image_response: ImageResponse,
+    pricing: ModelInfo | None,
+    report_token_cost: ImageTokenCostReporter | None,
+    call_type: str | None,
+) -> float | None:
+    """The cost from the Rust cost core, else from the provider's own calculator. None when the provider has neither."""
+    rust_cost: Final = _rust_returned_image_cost(model, custom_llm_provider, image_response, pricing)
+    if rust_cost is not None:
+        return rust_cost
+    calculator: Final = _model_priced_image_cost_calculator(
+        custom_llm_provider, model, pricing, report_token_cost, call_type
+    )
+    return None if calculator is None else calculator(model=model, image_response=image_response, model_info=pricing)
+
+
 class CostCalculatorUtils:
     @staticmethod
     def call_type_has_image_response(call_type: str) -> bool:
@@ -217,12 +262,11 @@ class CostCalculatorUtils:
             )
             if xai_cost is not None:
                 return xai_cost
-        model_priced_calculator: Final = _model_priced_image_cost_calculator(
-            custom_llm_provider, model, pricing, report_token_cost, call_type
+        model_priced_cost: Final = _model_priced_image_cost(
+            custom_llm_provider, model, completion_response, pricing, report_token_cost, call_type
         )
-
-        if model_priced_calculator is not None:
-            return model_priced_calculator(model=model, image_response=completion_response, model_info=pricing)
+        if model_priced_cost is not None:
+            return model_priced_cost
         if custom_llm_provider == litellm.LlmProviders.VERTEX_AI.value:
             if isinstance(completion_response, ImageResponse):
                 return vertex_ai_image_cost_calculator(
