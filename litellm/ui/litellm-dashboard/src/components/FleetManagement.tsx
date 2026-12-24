@@ -28,6 +28,14 @@ type Props = {
   planes: readonly ControlPlaneDataplane[];
 };
 
+function useInventoryRefreshOnRemoval(targets: readonly { state: string }[] | undefined) {
+  const queryClient = useQueryClient();
+  const removed = targets?.filter((target) => target.state === "deleted").length ?? 0;
+  useEffect(() => {
+    if (removed) void queryClient.invalidateQueries({ queryKey: ["fleet"] });
+  }, [removed, queryClient]);
+}
+
 function useFleetResources({ kind, api, principal, planes }: Props) {
   const { t } = useTranslation("translation", { keyPrefix: "controlPlane" });
   const queryClient = useQueryClient();
@@ -67,10 +75,7 @@ function useFleetResources({ kind, api, principal, planes }: Props) {
     refetchInterval: 5_000,
   };
   const status = useQuery(statusOptions);
-  const removedEverywhere = Boolean(status.data?.length) && status.data?.every((target) => target.state === "deleted");
-  useEffect(() => {
-    if (removedEverywhere) void queryClient.invalidateQueries({ queryKey: ["fleet"] });
-  }, [removedEverywhere, queryClient]);
+  useInventoryRefreshOnRemoval(status.data);
   let draft: FleetDraft | undefined;
   if (!reason) {
     if (editor?.mode === "adopt") draft = { mode: "adopt", kind };
@@ -84,11 +89,16 @@ function useFleetResources({ kind, api, principal, planes }: Props) {
     await queryClient.invalidateQueries({ queryKey });
   }
 
-  async function changed({ action, resource }: FleetLifecycle) {
+  function changed({ action, resource }: FleetLifecycle) {
     setLifecycle(undefined);
-    if (action === "delete") setSelected(resource);
-    else if (selected?.id === resource.id) setSelected(undefined);
-    await queryClient.invalidateQueries({ queryKey });
+    if (action === "delete") {
+      setSelected(resource);
+      queryClient.setQueryData<{ id: string; deleted: boolean }[]>([...queryKey, "list"], (rows) =>
+        rows?.map((row) => (row.id === resource.id ? { ...row, deleted: true } : row)),
+      );
+    } else if (selected?.id === resource.id) setSelected(undefined);
+    void queryClient.invalidateQueries({ queryKey });
+    void queryClient.invalidateQueries({ queryKey: ["fleet"] });
   }
 
   return {
