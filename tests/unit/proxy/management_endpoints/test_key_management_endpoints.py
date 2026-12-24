@@ -1326,10 +1326,12 @@ async def test_key_update_prepares_json_object_permission_and_upserts_new_row():
 
     written: Final = await _write_key_with_permission(mock_prisma_client, existing_key_row, edit)
 
-    assert written["object_permission_id"] == edit.write.object_permission_id
+    saved_id: Final = permission_upsert.await_args.kwargs["where"]["object_permission_id"]
+    record: Final = {**edit.write.record, "object_permission_id": saved_id}
+    assert written["object_permission_id"] == saved_id
     permission_upsert.assert_awaited_once_with(
-        where={"object_permission_id": edit.write.object_permission_id},
-        data={"create": edit.write.record, "update": edit.write.record},
+        where={"object_permission_id": saved_id},
+        data={"create": record, "update": record},
     )
 
 
@@ -8137,6 +8139,9 @@ async def _run_bulk_update_on_one_key(
     transaction: Final = mock_prisma_client.tx.return_value.__aenter__.return_value
     transaction.query_raw = AsyncMock(return_value=[key_in_db.model_dump()])
     transaction.execute_raw = AsyncMock()
+    transaction.litellm_objectpermissiontable.find_unique = (
+        mock_prisma_client.db.litellm_objectpermissiontable.find_unique
+    )
     transaction.litellm_objectpermissiontable.upsert = mock_prisma_client.db.litellm_objectpermissiontable.upsert
     transaction.litellm_verificationtoken.update = AsyncMock(
         side_effect=lambda **written: key_in_db.model_copy(
@@ -23400,6 +23405,7 @@ async def test_project_assignment_write_upserts_object_permission_in_same_tx():
     tx.query_raw = AsyncMock(return_value=[{"object_permission_id": None}])
     tx.execute_raw = AsyncMock()
     tx.litellm_verificationtoken.update_many = AsyncMock(return_value=1)
+    tx.litellm_objectpermissiontable.find_unique = AsyncMock(return_value=None)
     tx.litellm_objectpermissiontable.upsert = AsyncMock()
     row = MagicMock()
     row.model_dump = MagicMock(return_value={"project_id": "project-orbit"})
