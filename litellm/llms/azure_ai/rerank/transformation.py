@@ -9,6 +9,7 @@ import httpx
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials
 from litellm.llms.azure_ai.common_utils import get_azure_ai_auth_headers
 from litellm.llms.cohere.rerank.transformation import CohereRerankConfig
 from litellm.secret_managers.main import get_secret_str
@@ -25,7 +26,7 @@ class AzureAIRerankConfig(CohereRerankConfig):
         self,
         api_base: str | None,
         model: str,
-        optional_params: dict | None = None,
+        optional_params: Mapping[str, object] | None = None,
     ) -> str:
         if api_base is None:
             raise ValueError(
@@ -65,10 +66,10 @@ class AzureAIRerankConfig(CohereRerankConfig):
         headers: dict,
         model: str,
         api_key: str | None = None,
-        optional_params: dict | None = None,
+        optional_params: Mapping[str, object] | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> dict:
-        if api_key is None:
+        if api_key is None and not has_explicit_azure_entra_credentials(litellm_params):
             api_key = get_secret_str("AZURE_AI_API_KEY") or litellm.azure_key
 
         default_headers: Final = {
@@ -91,7 +92,7 @@ class AzureAIRerankConfig(CohereRerankConfig):
         model_response: RerankResponse,
         logging_obj: LiteLLMLoggingObj,
         api_key: str | None = None,
-        request_data: dict = {},
+        request_data: dict[str, object] = {},
         optional_params: dict = {},
         litellm_params: dict = {},
     ) -> RerankResponse:

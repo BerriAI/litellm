@@ -17,7 +17,7 @@ pub struct Settings {
     jwt_auth: bool,
     /// [`litellm_jwtauth.custom_validate`](litellm_config::JwtAuthSettings::custom_validate) is set
     jwt_operator_code: bool,
-    /// An enterprise license (`HostFacts::premium`), which JWT auth and
+    /// An enterprise license ([`HostFacts::premium`](crate::HostFacts::premium)), which JWT auth and
     /// OAuth2 introspection need.
     premium: bool,
 }
@@ -62,7 +62,7 @@ pub enum Plan {
     OAuth2Introspection,
     OAuth2Proxy,
     /// A JWT the operator's `custom_validate` also judges. Only a host with
-    /// `OperatorHooks` authenticates it, and any other hands the request
+    /// [`OperatorHooks`](crate::OperatorHooks) authenticates it, and any other hands the request
     /// to one before authenticating.
     JwtWithOperatorCode,
     Jwt,
@@ -110,11 +110,11 @@ fn bearer_token<'a>(request: &Request<'a>, settings: &Settings) -> BearerToken<'
     }
 }
 
-pub fn is_public_route(route: &str, settings: &Settings) -> bool {
+pub(crate) fn is_public_route(route: &str, settings: &Settings) -> bool {
     settings.public_routes.contains(route)
 }
 
-pub fn oauth2_introspection_applies(request: &Request<'_>, settings: &Settings) -> bool {
+pub(crate) fn oauth2_introspection_applies(request: &Request<'_>, settings: &Settings) -> bool {
     settings
         .introspection
         .applies(request, bearer_token(request, settings))
@@ -155,6 +155,7 @@ mod tests {
                 "/spend/calculate".to_owned(),
                 "/metrics".to_owned(),
                 "/metrics/".to_owned(),
+                "/v1/model*".to_owned(),
             ]))),
             ..GeneralSettings::default()
         };
@@ -247,6 +248,12 @@ mod tests {
     #[case::additional_wildcard("/public-api/users/1", true, Ok(Plan::Public))]
     #[case::additional_needs_license("/spend/calculate", false, Ok(Plan::Key))]
     #[case::builtin_without_license("/", false, Ok(Plan::Public))]
+    #[case::models_wildcard("/v1/models/gpt-4o", true, Ok(Plan::Public))]
+    #[case::models_wildcard_skips_gemini_v1(
+        "/v1/models/gemini-text:generateContent",
+        true,
+        Ok(Plan::Key)
+    )]
     fn public_routes(
         #[case] route: &str,
         #[case] premium: bool,

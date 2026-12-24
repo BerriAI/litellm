@@ -11,7 +11,7 @@ from litellm.caching.redis_cache import RedisCache
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
 from litellm.router_strategy.base_routing_strategy import BaseRoutingStrategy
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from tests.unit.redis.stores.router_usage_double import FakeUsageHandle, usage_store
 
 _A: Final = UsageCounter.for_deployment("dep-a", "openai/gpt-5.4-nano", "rpm", "12-34")
@@ -89,7 +89,7 @@ async def test_cache_keys_management():
 
 class _RefusedHandle(FakeUsageHandle):
     def increment_remote(self, increments: Sequence[CounterIncrement]) -> asyncio.Future[list[float] | None]:
-        raise NativeRedisStoreError("breaker_open", "the Redis circuit breaker is open")
+        raise RedisStoreError("breaker_open", "the Redis circuit breaker is open")
 
 
 @pytest.mark.asyncio

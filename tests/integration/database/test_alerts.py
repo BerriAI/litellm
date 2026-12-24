@@ -28,6 +28,16 @@ from tests.integration._support.client import Gateway
 from tests.integration._support.database import read_rows, write_rows
 
 
+PROMPT_CACHE_EVIDENCE: Final = {
+    "config_fingerprint": "config-1",
+    "provider": "anthropic",
+    "provider_model": "claude-sonnet-5-5",
+    "consecutive_misses": 3,
+    "proven_write_tokens": 2048,
+    "ttl_seconds": 300,
+}
+
+
 def saved_alert(content: bytes) -> Alert:
     view: Final = AlertView.model_validate_json(content)
     return Alert.model_validate(view.model_dump(exclude={"resource_name", "history"}))
@@ -48,6 +58,17 @@ class Alerts:
 
     def detection(self, kind: AlertType = "spend", day: int = 0) -> AlertDetection:
         start: Final = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(days=day)
+        if kind == "prompt_cache":
+            return AlertDetection.model_validate(
+                {
+                    "type": kind,
+                    "resource_type": "deployment",
+                    "resource_id": self.resource_id,
+                    "window_start": start,
+                    "window_end": start + timedelta(seconds=3),
+                    "evidence": {**PROMPT_CACHE_EVIDENCE, "prefix_fingerprint": f"prefix-{day}"},
+                }
+            )
         evidence: Final = (
             {"deprecation_date": "2026-03-01", "replacement_model": "example/replacement"}
             if kind == "model_deprecation"
@@ -88,7 +109,7 @@ async def alerts() -> AsyncIterator[Alerts]:
             await client.disconnect()
 
 
-@pytest.mark.parametrize("kind", ("spend", "traffic", "latency", "reliability", "model_deprecation"))
+@pytest.mark.parametrize("kind", ("spend", "traffic", "latency", "reliability", "model_deprecation", "prompt_cache"))
 @pytest.mark.asyncio
 async def test_each_alert_type_round_trips_through_api_and_status_changes(
     alerts: Alerts, gateway: Gateway, kind: AlertType
@@ -316,6 +337,82 @@ async def test_daily_history_matches_scope_and_weighted_metrics(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("email", "alias", "expected"),
+    (
+        ("person@example.com", "Example user", "person@example.com"),
+        ("person@example.com", None, "person@example.com"),
+        (None, "Example user", "Example user"),
+        ("", "Example user", "Example user"),
+        ("   ", "Example user", "Example user"),
+        (None, None, None),
+    ),
+)
+async def test_user_alerts_display_email_in_list_and_detail(
+    alerts: Alerts, gateway: Gateway, email: str | None, alias: str | None, expected: str | None
+) -> None:
+    write_rows(
+        'INSERT INTO "LiteLLM_UserTable" (user_id, user_email, user_alias) VALUES (%s, %s, %s)',
+        (alerts.resource_id, email, alias),
+    )
+    try:
+        saved: Final = await alerts.repository.record(alerts.detection().model_copy(update={"resource_type": "user"}))
+        detail: Final = gateway.request("GET", f"/alerts/{saved.id}")
+        assert detail.status_code == 200, detail.text
+        view: Final = AlertView.model_validate_json(detail.content)
+        assert view.resource_name == expected
+        assert view.resource_id == alerts.resource_id
+        assert view.evidence == saved.evidence
+        listed: Final = gateway.request("GET", "/alerts", params={"type": "spend", "limit": "1"})
+        assert listed.status_code == 200, listed.text
+        assert AlertViewPage.model_validate_json(listed.content).data == (view,)
+    finally:
+        write_rows('DELETE FROM "LiteLLM_UserTable" WHERE user_id=%s', (alerts.resource_id,))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ("resolved", "dismissed"))
+async def test_bulk_status_updates_all_matching_open_pages_and_preserves_other_alerts(
+    alerts: Alerts, gateway: Gateway, status: str
+) -> None:
+    saved: Final = tuple([await alerts.repository.record(alerts.detection(day=day)) for day in range(30)])
+    other: Final = await alerts.repository.record(alerts.detection("traffic"))
+    already_resolved: Final = await alerts.repository.set_status(int(saved[0].id), "resolved", "previous-admin")
+    response: Final = gateway.request("PATCH", "/alerts", {"status": status, "type": "spend"})
+    assert response.status_code == 200, response.text
+    assert response.json() == {"updated": 29}
+    for alert in saved[1:]:
+        changed: Final = await alerts.repository.get(int(alert.id))
+        assert changed is not None
+        assert changed.status == status
+        assert changed.updated_by
+        assert changed.evidence == alert.evidence
+    assert await alerts.repository.get(int(saved[0].id)) == already_resolved
+    assert await alerts.repository.get(int(other.id)) == other
+    repeat: Final = gateway.request("PATCH", "/alerts", {"status": status, "type": "spend"})
+    assert repeat.status_code == 200, repeat.text
+    assert repeat.json() == {"updated": 0}
+
+
+@pytest.mark.asyncio
+async def test_bulk_performance_filter_leaves_prompt_cache_until_all_alerts_are_updated(
+    alerts: Alerts, gateway: Gateway
+) -> None:
+    spend: Final = await alerts.repository.record(alerts.detection())
+    cache: Final = await alerts.repository.record(alerts.detection("prompt_cache"))
+    performance: Final = gateway.request("PATCH", "/alerts", {"status": "resolved", "type": "performance"})
+    assert performance.status_code == 200, performance.text
+    resolved: Final = await alerts.repository.get(int(spend.id))
+    assert resolved is not None and resolved.status == "resolved"
+    assert await alerts.repository.get(int(cache.id)) == cache
+    all_alerts: Final = gateway.request("PATCH", "/alerts", {"status": "dismissed"})
+    assert all_alerts.status_code == 200, all_alerts.text
+    dismissed: Final = await alerts.repository.get(int(cache.id))
+    assert dismissed is not None and dismissed.status == "dismissed"
+    assert await alerts.repository.get(int(spend.id)) == resolved
+
+
+@pytest.mark.asyncio
 async def test_type_filter_applies_before_cursor_limit(alerts: Alerts, gateway: Gateway) -> None:
     oldest: Final = await alerts.repository.record(alerts.detection("traffic"))
     await alerts.repository.record(alerts.detection("spend"))
@@ -329,10 +426,52 @@ async def test_type_filter_applies_before_cursor_limit(alerts: Alerts, gateway: 
     following: Final = gateway.request("GET", "/alerts", params={"type": "traffic", "limit": "1", "cursor": newest.id})
     assert following.status_code == 200, following.text
     assert AlertViewPage.model_validate_json(following.content).data[0].id == oldest.id
+    cache: Final = await alerts.repository.record(alerts.detection("prompt_cache"))
     performance: Final = gateway.request("GET", "/alerts", params={"type": "performance"})
     assert performance.status_code == 200, performance.text
-    assert all(
-        alert.type != "model_deprecation" for alert in AlertViewPage.model_validate_json(performance.content).data
+    assert {alert.type for alert in AlertViewPage.model_validate_json(performance.content).data} <= {
+        "spend",
+        "traffic",
+        "latency",
+        "reliability",
+    }
+    incidents: Final = gateway.request("GET", "/alerts", params={"type": "prompt_cache"})
+    assert incidents.status_code == 200, incidents.text
+    assert [alert.id for alert in AlertViewPage.model_validate_json(incidents.content).data] == [cache.id]
+
+
+@pytest.mark.asyncio
+async def test_a_dismissed_prompt_cache_incident_stays_the_only_one_for_its_configuration(alerts: Alerts) -> None:
+    first: Final = await alerts.repository.record(alerts.detection("prompt_cache"))
+    dismissed: Final = await alerts.repository.set_status(int(first.id), "dismissed", "reviewer")
+    assert await alerts.repository.record(alerts.detection("prompt_cache", day=3)) == dismissed
+    assert read_rows('SELECT count(*) AS count FROM "LiteLLM_Alert" WHERE resource_id=%s', (alerts.resource_id,)) == [
+        {"count": 1}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_each_daily_summary_carries_only_its_own_alert_types(alerts: Alerts) -> None:
+    expected: Final = {
+        "all": {"spend", "traffic", "latency", "reliability", "prompt_cache"},
+        "service": {"traffic", "latency", "reliability"},
+        "spend": {"spend", "prompt_cache"},
+    }
+    for kind in ("spend", "traffic", "latency", "reliability", "prompt_cache", "model_deprecation"):
+        sent: Final = await alerts.repository.record(alerts.detection(kind))
+        for group, kinds in expected.items():
+            found: Final = await alerts.repository.summaries(int(sent.id) - 1, int(sent.id), group)
+            assert [summary.id for summary in found] == ([sent.id] if kind in kinds else []), (kind, group)
+
+
+@pytest.mark.asyncio
+async def test_prompt_cache_summary_names_the_model_and_the_miss_count(alerts: Alerts) -> None:
+    sent: Final = await alerts.repository.record(alerts.detection("prompt_cache"))
+    (found,) = await alerts.repository.summaries(int(sent.id) - 1, int(sent.id), "spend")
+    assert (found.resource_name, found.misses, found.evidence) == (
+        PROMPT_CACHE_EVIDENCE["provider_model"],
+        PROMPT_CACHE_EVIDENCE["consecutive_misses"],
+        None,
     )
 
 
@@ -386,7 +525,7 @@ async def test_daily_performance_summary_deduplicates_workers_and_keeps_failed_d
 
     destination: Final = f"test:{alerts.resource_id}"
     notifier: Final = PerformanceAlertNotifier(alerts.config, alerts.repository)
-    first: Final = await alerts.repository.record(alerts.detection())
+    first: Final = await alerts.repository.record(alerts.detection("latency"))
     now: Final = first.created_at + timedelta(minutes=1)
     delivered: Final[list[str]] = []  # mutable-ok: captures the external delivery boundary
 
@@ -400,7 +539,7 @@ async def test_daily_performance_summary_deduplicates_workers_and_keeps_failed_d
     await notifier.deliver(destination, send, now)
     assert len(delivered) == 1
     for day in range(1, 8):
-        await alerts.repository.record(alerts.detection(day=day))
+        await alerts.repository.record(alerts.detection("latency", day))
     restarted: Final = PerformanceAlertNotifier(alerts.config, alerts.repository)
     await restarted.deliver(destination, send, now + timedelta(hours=23))
     assert len(delivered) == 1
@@ -426,7 +565,7 @@ async def test_first_summary_does_not_replay_old_alerts(alerts: Alerts) -> None:
     from litellm.integrations.performance_alert_notifications import PerformanceAlertNotifier
     from litellm.models.alert import AlertSummary
 
-    saved: Final = await alerts.repository.record(alerts.detection())
+    saved: Final = await alerts.repository.record(alerts.detection("latency"))
     delivered: Final[list[tuple[AlertSummary, ...]]] = []  # mutable-ok: captures the external delivery boundary
 
     async def send(rows: Sequence[AlertSummary], receipt: str) -> bool:
@@ -437,7 +576,7 @@ async def test_first_summary_does_not_replay_old_alerts(alerts: Alerts) -> None:
     now: Final = saved.created_at + timedelta(days=2)
     await notifier.deliver(f"test:{alerts.resource_id}", send, now)
     assert delivered == []
-    recent: Final = await alerts.repository.record(alerts.detection(day=1))
+    recent: Final = await alerts.repository.record(alerts.detection("latency", 1))
     await notifier.deliver(f"test:{alerts.resource_id}", send, now + timedelta(minutes=5))
     assert tuple(row.id for row in delivered[0]) == (recent.id,)
 
@@ -448,8 +587,8 @@ async def test_failed_first_summary_does_not_replay_old_alerts_on_retry(alerts: 
     from litellm.integrations.performance_alert_notifications import PerformanceAlertNotifier
     from litellm.models.alert import AlertSummary
 
-    old: Final = await alerts.repository.record(alerts.detection())
-    recent: Final = await alerts.repository.record(alerts.detection(day=1))
+    old: Final = await alerts.repository.record(alerts.detection("latency"))
+    recent: Final = await alerts.repository.record(alerts.detection("latency", 1))
     now: Final = recent.created_at + timedelta(days=2)
     write_rows('UPDATE "LiteLLM_Alert" SET created_at=%s WHERE id=%s', (now, int(recent.id)))
     write_rows('UPDATE "LiteLLM_Alert" SET created_at=%s WHERE id=%s', (now - timedelta(days=2), int(old.id)))
@@ -492,3 +631,20 @@ async def test_model_deprecation_preference_persists_without_changing_performanc
         assert refreshed.json() == updated.json()
     finally:
         await alerts.config.set_model_deprecations_enabled(before["model_deprecations_enabled"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", (True, False))
+async def test_prompt_cache_alert_switch_persists_without_changing_other_monitoring(
+    gateway: Gateway, enabled: bool
+) -> None:
+    previous: Final = gateway.request("GET", "/alerts/monitoring")
+    assert previous.status_code == 200, previous.text
+    try:
+        updated: Final = gateway.request("PATCH", "/alerts/monitoring", {"prompt_cache_alerts_enabled": enabled})
+        assert updated.status_code == 200, updated.text
+        assert updated.json() == {**previous.json(), "prompt_cache_alerts_enabled": enabled}
+        refreshed: Final = gateway.request("GET", "/alerts/monitoring")
+        assert refreshed.json() == updated.json()
+    finally:
+        write_rows('DELETE FROM "LiteLLM_Config" WHERE param_name=%s', ("prompt_cache_alerts_enabled",))

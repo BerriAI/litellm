@@ -19,6 +19,8 @@ import httpx
 import pytest
 import respx
 
+import litellm
+
 if TYPE_CHECKING:
     from litellm.proxy.auth.login_throttle import LoginThrottle
 
@@ -51,6 +53,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.login_utils import (
     LoginResult,
     authenticate_user,
+    create_ui_token_object,
     get_ui_credentials,
     is_env_credential_login_enabled,
     screen_login_password_for_breach,
@@ -448,26 +451,6 @@ async def test_authenticate_user_admin_login_with_non_ascii_characters():
                     assert result.user_id == LITELLM_PROXY_ADMIN_NAME
                     assert result.key == "test-token-123"
                     assert result.user_role == LitellmUserRoles.PROXY_ADMIN
-
-
-def test_authenticate_user_non_ascii_direct_comparison():
-    """Test that non-ASCII characters can be compared directly (unit test for fix)"""
-    import secrets
-
-    # This test verifies the fix handles non-ASCII by encoding to bytes
-    username = "admin£test"
-    password = "pass£word"
-
-    # This would fail without encoding:
-    # secrets.compare_digest(username, username)  # TypeError!
-
-    # But works with the fix:
-    result = secrets.compare_digest(username.encode("utf-8"), username.encode("utf-8"))
-    assert result is True
-
-    # And correctly returns False for different passwords
-    result = secrets.compare_digest(password.encode("utf-8"), "different£pass".encode("utf-8"))
-    assert result is False
 
 
 @pytest.mark.asyncio
@@ -1510,13 +1493,16 @@ async def test_a_failed_redis_delete_still_clears_this_workers_counter(monkeypat
 @pytest.mark.asyncio
 async def test_counters_do_not_share_the_key_authentication_cache(monkeypatch):
     """Regression: throttle entries must not evict cached credentials from user_api_key_cache."""
-    from litellm.constants import LOGIN_THROTTLE_CACHE_KEY_PREFIX
     from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import UserAPIKeyAuth, hash_token
     from litellm.proxy.auth.login_throttle import LoginThrottle
+    from litellm.redis.stores.auth_cache import AuthObject
 
     monkeypatch.setenv("UI_USERNAME", "admin")
     monkeypatch.setenv("UI_PASSWORD", "right")
-    auth_cache_keys_before = set(ps.user_api_key_cache.in_memory_cache.cache_dict)
+    credential: Final = AuthObject.virtual_key(hash_token("sk-throttle-regression"))
+    ps.user_api_key_cache.set_cache(credential, UserAPIKeyAuth(user_id="kept"), model_type=UserAPIKeyAuth)
+    auth_cache_sizes_before: Final = ps.user_api_key_cache.store.len_local()
 
     request = MagicMock()
     request.headers = {}
@@ -1527,8 +1513,9 @@ async def test_counters_do_not_share_the_key_authentication_cache(monkeypatch):
     for i in range(25):
         assert await _fail(throttle, username=f"made-up-{i}@example.com") == "401"
 
-    added = set(ps.user_api_key_cache.in_memory_cache.cache_dict) - auth_cache_keys_before
-    assert not [k for k in added if str(k).startswith(LOGIN_THROTTLE_CACHE_KEY_PREFIX)]
+    assert ps.user_api_key_cache.store.len_local() == auth_cache_sizes_before
+    cached: Final = ps.user_api_key_cache.get_local(credential)
+    assert isinstance(cached, dict) and cached["user_id"] == "kept"
 
 
 def test_settings_that_arrive_as_environment_strings_are_honored():
@@ -1743,6 +1730,12 @@ def _patch_sso_configured(stack: ExitStack, *, configured: bool) -> None:
             "litellm.proxy.auth.login_utils.is_sso_provider_fully_configured", return_value=configured
         )
     )
+    stack.enter_context(
+        patch(  # test-quality-ok: no HTTP boundary here; async counterpart of is_sso_provider_fully_configured
+            "litellm.proxy.auth.login_utils.async_is_sso_provider_fully_configured",
+            new=AsyncMock(return_value=configured),
+        )
+    )
 
 
 def _patch_successful_admin_login_deps(stack: ExitStack) -> None:
@@ -1778,6 +1771,60 @@ class TestDisablePasswordLoginWhenSSOEnabled:
     admin fallback) once SSO is configured, so SSO becomes the only way to
     reach the Admin UI. It must not affect logins when SSO is unconfigured,
     so admins can never lock themselves out with no SSO to fall back to."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("managed_secret", "rejected_status"), [("configured", "403"), (None, "401")])
+    async def test_login_throttle_limits_microsoft_secret_reads(
+        self, monkeypatch: pytest.MonkeyPatch, managed_secret: str | None, rejected_status: str
+    ) -> None:
+        import litellm
+        from litellm.integrations.custom_secret_manager import CustomSecretManager
+        from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+        reads: Final[list[str]] = []  # mutable-ok: records each call across all sign-in attempts
+
+        class RecordingSecretManager(CustomSecretManager):
+            def sync_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | httpx.Timeout | None = None,
+            ) -> str | None:
+                raise AssertionError("Sign-in must use the async secret manager")
+
+            async def async_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | httpx.Timeout | None = None,
+            ) -> str | None:
+                reads.append(secret_name)
+                return managed_secret
+
+        monkeypatch.setattr(litellm, "secret_manager_client", RecordingSecretManager())
+        monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+        monkeypatch.setattr(
+            litellm,
+            "_key_management_settings",
+            KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+        )
+        _set_throttle_clock(monkeypatch, now=100)
+        throttle: Final = _throttle(source_limit=1, user_limit=10)
+
+        with patch.dict(os.environ, {"MICROSOFT_CLIENT_ID": "ms-client", "MICROSOFT_TENANT": "ms-tenant"}, clear=True):
+            for username, expected_status in (("first", rejected_status), ("second", rejected_status), ("third", "429")):
+                with pytest.raises(ProxyException) as rejected:
+                    await authenticate_user(
+                        username=username,
+                        password="wrong",
+                        master_key=MASTER_KEY,
+                        prisma_client=None,
+                        throttle=throttle,
+                        general_settings={"disable_password_login_when_sso_enabled": True},
+                    )
+                assert rejected.value.code == expected_status
+
+        assert reads == ["MICROSOFT_CLIENT_SECRET"] * 2
 
     @pytest.mark.asyncio
     async def test_rejects_correct_admin_credentials_when_sso_configured(self):
@@ -2523,3 +2570,34 @@ async def test_standard_login_past_the_throttle_keeps_its_answer_when_its_user_g
     result: Final = await _login_whose_user_gets_blocked_during_the_row_lookup(monkeypatch, _SCRYPT_ROW)
 
     assert result.key == "sk-ui"
+
+
+@pytest.mark.parametrize(
+    ("user_role", "forced_to_custom_key"),
+    [
+        (LitellmUserRoles.PROXY_ADMIN.value, False),
+        (LitellmUserRoles.PROXY_ADMIN, False),
+        (LitellmUserRoles.INTERNAL_USER.value, True),
+        (LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value, True),
+    ],
+)
+def test_ui_session_disables_personal_keys_only_for_roles_outside_the_allowlist(
+    monkeypatch: pytest.MonkeyPatch, user_role: str, forced_to_custom_key: bool
+) -> None:
+    monkeypatch.setattr(
+        litellm, "key_generation_settings", {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}}
+    )
+
+    session: Final = create_ui_token_object(
+        login_result=LoginResult(
+            user_id="user-1",
+            key="ui-session-key",
+            user_email="user@example.com",
+            user_role=user_role,
+            login_method="username_password",
+        ),
+        general_settings={},
+        premium_user=False,
+    )
+
+    assert session["disabled_non_admin_personal_key_creation"] is forced_to_custom_key, session

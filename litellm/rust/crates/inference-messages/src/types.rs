@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use litellm_host::call::CallOutput;
+use litellm_llms::prompt_cache::{CacheLimits, Policy};
 use litellm_llms::{
     ErrorDetail,
     base_llm::messages::context::{MessagesModelCapabilities, MessagesShapeOptions},
@@ -61,8 +62,26 @@ pub enum MessagesBody {
 pub struct MessagesShaping {
     #[serde(default)]
     pub capabilities: MessagesModelCapabilities,
+    #[serde(default)]
+    pub vertex: VertexShaping,
+    /// The prompt cache breakpoints the route places on the normalized request. The Python host
+    /// places its own before the call, so it projects none.
+    #[serde(skip)]
+    pub cache_policy: Policy,
+    /// What the deployment's model allows those breakpoints, from its cost map entry.
+    #[serde(skip)]
+    pub cache_limits: CacheLimits,
     #[serde(flatten)]
     pub settings: MessagesSettings,
+}
+
+/// What a Python host knows of a Claude on Vertex AI call that the login and URL depend on.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VertexShaping {
+    /// The model map's `supported_regions`, which Python's `VertexBase.get_vertex_region`
+    /// routes the call by.
+    #[serde(default)]
+    pub supported_regions: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -105,9 +124,20 @@ pub struct MessagesSettings {
     #[serde(skip)]
     pub module_api_key: Option<SecretValue>,
     #[serde(default)]
+    pub base_model: Option<String>,
+    #[serde(default)]
     pub detached_drain_timeout: Option<f64>,
     #[serde(default)]
     pub detached_drain_limit: Option<usize>,
+    /// Python's async client retries a request whose connection failed to open, once.
+    #[serde(default)]
+    pub connect_retry: bool,
+    /// The deployment facts the route prices the call with. Absent when the host prices the call itself
+    #[serde(default)]
+    pub pricing: Option<crate::pricing::PricingIdentity>,
+    /// Each streamed usage event carries its cost as `usage.cost`
+    #[serde(default)]
+    pub inject_stream_cost: bool,
 }
 
 impl MessagesSettings {
@@ -115,15 +145,19 @@ impl MessagesSettings {
         MessagesShapeOptions {
             reasoning_auto_summary: self.reasoning_auto_summary,
             presanitized: self.presanitized,
+            drops_unsupported_params: self.drops_unsupported_params,
         }
     }
 
     /// Python's Bedrock Messages relay keeps reading the provider stream after its client leaves,
-    /// for at most this long and in at most this many calls at once.
+    /// for at most this long and in at most this many calls at once. A limit of 0 disables
+    /// detached draining so the host aborts the upstream immediately on disconnect without
+    /// waiting for the next chunk.
     pub fn detached_drain(&self) -> Option<litellm_host::protocol::DetachedDrain> {
+        let limit = self.detached_drain_limit.filter(|&limit| limit > 0)?;
         Some(litellm_host::protocol::DetachedDrain {
             timeout: Duration::try_from_secs_f64(self.detached_drain_timeout?).ok()?,
-            limit: self.detached_drain_limit?,
+            limit,
         })
     }
 
@@ -182,8 +216,10 @@ mod tests {
         json!({
             "capabilities": {
                 "supports_reasoning": true,
+                "known_non_reasoning": true,
                 "supports_adaptive_thinking": true,
                 "thinking_always_on": false,
+                "thinking_on_by_default": true,
                 "supports_legacy_thinking": false,
                 "supports_output_config": true,
                 "supports_sampling_params": false,
@@ -197,6 +233,9 @@ mod tests {
             "drops_unsupported_params": true
         }),
         MessagesShaping {
+            vertex: VertexShaping::default(),
+            cache_policy: Default::default(),
+            cache_limits: Default::default(),
             settings: MessagesSettings {
                 drop_params: true,
                 reasoning_auto_summary: true,
@@ -207,14 +246,17 @@ mod tests {
             },
             capabilities: MessagesModelCapabilities {
                 supports_reasoning: true,
+                known_non_reasoning: true,
                 supports_adaptive_thinking: true,
                 thinking_always_on: false,
-                thinking_on_by_default: false,
+                supports_between_tools_thinking: false,
+                thinking_on_by_default: true,
                 supports_legacy_thinking: false,
                 supports_output_config: true,
                 supports_sampling_params: false,
                 supports_speed: true,
                 supports_mid_conversation_system: false,
+                supports_per_turn_effort: false,
                 bedrock: Default::default(),
                 effort_tiers: SupportedEffortTiers {
                     minimal: false,
@@ -254,5 +296,30 @@ mod tests {
             serialized["capabilities"],
             serde_json::to_value(expected.capabilities).unwrap()
         );
+    }
+
+    #[rstest]
+    #[case::disabled_when_limit_zero(Some(600.0), Some(0), None)]
+    #[case::disabled_when_limit_unset(Some(600.0), None, None)]
+    #[case::disabled_when_timeout_unset(None, Some(100), None)]
+    #[case::enabled_with_positive_limit(
+        Some(600.0),
+        Some(100),
+        Some(litellm_host::protocol::DetachedDrain {
+            timeout: Duration::from_secs(600),
+            limit: 100,
+        })
+    )]
+    fn detached_drain_disables_when_limit_is_zero(
+        #[case] timeout: Option<f64>,
+        #[case] limit: Option<usize>,
+        #[case] expected: Option<litellm_host::protocol::DetachedDrain>,
+    ) {
+        let settings = MessagesSettings {
+            detached_drain_timeout: timeout,
+            detached_drain_limit: limit,
+            ..MessagesSettings::default()
+        };
+        assert_eq!(settings.detached_drain(), expected);
     }
 }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fnmatch
 import itertools
+import json
 import os
 import re
 import shlex
@@ -223,11 +224,9 @@ def _changed_files_selected_by(tmp_path: Path, pathspecs: tuple[str, ...], files
     )
 
 
-def test_workflow_still_carries_the_ruff_format_e2e_basedpyright_and_e2e_harness_diff_gates() -> None:
-    assert len(GATES) == 3
-    assert frozenset(gate[0] for gate in GATES) == frozenset(
-        {":(glob)litellm/**/*.py", ":(glob)tests/e2e/**/*.py", "tests/e2e"}
-    )
+def test_workflow_still_carries_the_ruff_format_and_e2e_basedpyright_diff_gates() -> None:
+    assert len(GATES) == 2
+    assert frozenset(gate[0] for gate in GATES) == frozenset({":(glob)litellm/**/*.py", ":(glob)tests/e2e/**/*.py"})
 
 
 @pytest.mark.parametrize("pathspecs", PYTHON_GATES, ids=" ".join)
@@ -248,7 +247,10 @@ def test_diff_gate_selects_top_level_and_nested_python_files_only(tmp_path: Path
     (
         "tests/e2e_harness/top_level_module.py",
         "tests/e2e_harness/pkg/sub/nested_module.py",
+        "litellm/router.py",
+        "litellm/proxy-extras/litellm_proxy_extras/pkg/nested_module.py",
         "pyproject.toml",
+        "uv.lock",
     ),
 )
 def test_e2e_basedpyright_gate_also_fires_on_harness_python_and_pyrightconfig(tmp_path: Path, trigger: str) -> None:
@@ -260,42 +262,13 @@ def test_e2e_basedpyright_gate_also_fires_on_harness_python_and_pyrightconfig(tm
     assert selected == frozenset({trigger})
 
 
-@pytest.mark.parametrize(
-    "trigger",
-    (
-        "tests/e2e/claude_code/cron_vm/install_claude_code.sh",
-        "tests/e2e/notes.md",
-        "tests/e2e/pkg/sub/nested_module.py",
-        "tests/e2e_harness/claude_code/test_driver.py",
-        "pyproject.toml",
-        "uv.lock",
-        ".github/workflows/test-linting.yml",
-    ),
-)
-def test_e2e_harness_gate_fires_on_any_e2e_or_harness_file_its_dependency_manifests_and_workflow(
-    tmp_path: Path, trigger: str
-) -> None:
-    selected = _changed_files_selected_by(
-        tmp_path,
-        _gate_rooted_at("tests/e2e"),
-        (
-            trigger,
-            "tests/e2e/ui/spec.ts",
-            "tests/e2e/ui/pkg/page.py",
-            "elsewhere/pyproject.toml",
-            "tests/e2e_other/module.py",
-        ),
-    )
-    assert selected == frozenset({trigger})
-
-
 def _event_context(pull_request: Mapping[str, str]) -> Mapping[str, str]:
     return MappingProxyType(
         {
             "github.repository": REPOSITORY,
             "github.token": "fake-token",
             "github.event_name": "pull_request",
-            "github.sha": pull_request["head.sha"],
+            "github.sha": pull_request.get("head.sha", ""),
             **{f"github.event.pull_request.{field}": value for field, value in pull_request.items()},
         }
     )
@@ -423,10 +396,13 @@ def _merge_base_and_tip(upstream: StaleBaseUpstream, ref: str) -> tuple[str, str
 CONSUMERS: Final = MappingProxyType(
     {
         "test-linting.yml:python": Consumer(_gate_base_exported, _merge_base),
+        "test-linting.yml:typecheck": Consumer(_gate_base_exported, _merge_base),
         "test-linting.yml:ui": Consumer(_ui_files_queued_for_prettier, _ui_files_changed_since_merge_base),
         "test-unit.yml:ui-unit": Consumer(_ui_files_passed_to_vitest_related, _ui_files_changed_since_merge_base),
         "test-unit.yml:unit": Consumer(_schema_base_commit_and_its_type_in_the_checkout, _merge_base_as_a_commit),
-        "spend-logs-guard.yml:spend-logs-guard": Consumer(_guard_base_argument_and_checkout, _merge_base_and_tip),
+        "test-unit.yml:unit-python-310": Consumer(
+            _schema_base_commit_and_its_type_in_the_checkout, _merge_base_as_a_commit
+        ),
         "cost-map-guard.yml:cost-map-guard": Consumer(_guard_base_argument_and_checkout, _merge_base_and_tip),
     }
 )
@@ -555,6 +531,69 @@ def test_merge_group_steps_use_the_group_revisions_and_lint_all_ui_files(
     assert consumer.observe(run) == consumer.expect(upstream, "main")
 
 
+COST_MAP: Final = "model_prices_and_context_window.json"
+FAKE_CARGO_LOADER: Final = r"""#!/usr/bin/env bash
+cp "${@: -1}" "$RUNNER_TEMP/loaded_cost_map.json"
+"""
+
+
+def _commit_cost_map(repo: Path, rows: Mapping[str, Mapping[str, str]], message: str) -> str:
+    (repo / COST_MAP).write_text(json.dumps(dict(rows), indent=4) + "\n")
+    _git(repo, "add", COST_MAP)
+    _git(repo, "commit", "-qm", message)
+    return _sha(repo, "HEAD")
+
+
+def test_cost_map_guard_loads_the_cost_map_the_merge_would_ship(tmp_path: Path) -> None:
+    repo: Final = tmp_path / "upstream"
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "config", "user.email", "t@t")
+    _git(repo, "config", "user.name", "t")
+    base_rows: Final = MappingProxyType(
+        {"row-main-drops": {"mode": "evaluation"}, "row-nobody-edits": {"mode": "chat"}, "row-pr-edits": {"mode": "chat"}}
+    )
+    merge_base: Final = _commit_cost_map(repo, base_rows, "cost map when the pull request branched")
+    _git(repo, "checkout", "-q", "-b", "feature")
+    head: Final = _commit_cost_map(repo, {**base_rows, "row-pr-edits": {"mode": "embedding"}}, "pull request edits a row")
+    _git(repo, "checkout", "-q", "main")
+    tip: Final = _commit_cost_map(
+        repo, {key: row for key, row in base_rows.items() if key != "row-main-drops"}, "main drops a mode"
+    )
+    upstream: Final = StaleBaseUpstream(
+        path=repo,
+        stale_base=merge_base,
+        head=head,
+        tip_by_ref=MappingProxyType({"main": tip}),
+        merge_base_by_ref=MappingProxyType({"main": merge_base}),
+    )
+    pull_request: Final = MappingProxyType(
+        {
+            "number": "1",
+            "base.ref": "main",
+            "base.sha": merge_base,
+            "head.sha": head,
+            "head.ref": "feature",
+            "user.type": "User",
+        }
+    )
+    runner: Final = _runner(tmp_path, upstream, _event_context(pull_request), "main")
+    _install_tool(runner.tools / "cargo", FAKE_CARGO_LOADER)
+    job: Final = _workflow(WORKFLOWS_DIR / "cost-map-guard.yml").jobs["cost-map-guard"]
+    _check_out_like_the_job(job, runner)
+    revisions: Final = next(step for step in job.steps if step.id == "revisions")
+    _run_step(revisions, job, runner.context, runner)
+    outputs: Final = {
+        f"steps.revisions.outputs.{name}": value for name, value in _key_values(runner.github_output).items()
+    }
+    load: Final = next(step for step in job.steps if step.name == "Load the cost map through model-catalog")
+    _run_step(load, job, MappingProxyType({**runner.context, **outputs}), runner)
+
+    assert json.loads((runner.temp / "loaded_cost_map.json").read_text()) == {
+        "row-nobody-edits": {"mode": "chat"},
+        "row-pr-edits": {"mode": "embedding"},
+    }
+
+
 UI_API_TYPES_DETECT: Final[str] = next(
     step["run"]
     for step in yaml.safe_load(WORKFLOW.read_text())["jobs"]["ui-api-types"]["steps"]
@@ -594,7 +633,7 @@ def _ui_api_types_relevant(tmp_path: Path, changed: str) -> bool:
     (
         "litellm/proxy/proxy_server.py",
         "litellm/types/router.py",
-        "litellm/tracing/generated/models.py",
+        "litellm/integrations/lens/generated/models.py",
         "litellm/router_strategy/complexity_router/config.py",
         "litellm/models/credentials.py",
         "litellm/enterprise/litellm_enterprise/types/proxy/audit_logging_endpoints.py",
@@ -664,3 +703,84 @@ def test_a_pull_request_changing_any_route_file_runs_the_terraform_provider_endp
     ).splitlines()
     assert route_files
     assert [name for name in route_files if not any(fnmatch.fnmatch(name, pattern) for pattern in triggers)] == []
+
+
+FAKE_PYTHON: Final = r"""#!/usr/bin/env bash
+[ -f "$1" ] || { echo "python: can't open file '$PWD/$1': [Errno 2] No such file or directory" >&2; exit 2; }
+"""
+FAKE_UV: Final = r"""#!/usr/bin/env bash
+[ "${1-} ${2-}" = "run --no-sync" ] || exit 0
+shift 2
+[ "$1" = python ] && exec python "${@:2}"
+while [ $# -gt 1 ]; do
+  [ "$1" != --config ] || [ -f "$2" ] || { echo "ruff: config file '$PWD/$2' does not exist" >&2; exit 2; }
+  shift
+done
+"""
+LAYOUT_BEFORE_THE_TOOL_MOVES: Final[Mapping[str, str]] = MappingProxyType(
+    {"litellm/scripts": "scripts", ".github/linters/ruff-tests.toml": "ruff-tests.toml"}
+)
+LAYOUTS: Final[Mapping[str, Mapping[str, str]]] = MappingProxyType(
+    {"current": MappingProxyType({}), "before the tool moves": LAYOUT_BEFORE_THE_TOOL_MOVES}
+)
+
+
+def _checks_out_the_pr_head(job: WorkflowJob) -> bool:
+    return any(
+        step.uses.startswith("actions/checkout@") and "pull_request.head.sha" in step.with_.get("ref", "")
+        for step in job.steps
+    )
+
+
+HEAD_CHECKOUT_JOBS: Final = tuple(
+    job_id for job_id, job in _workflow(WORKFLOW).jobs.items() if _checks_out_the_pr_head(job)
+)
+
+
+def _mirror(source: Path, target: Path, moved_away: frozenset[str]) -> None:
+    target.mkdir(parents=True, exist_ok=True)
+    for entry in source.iterdir():
+        _mirror_entry(entry, target / entry.name, moved_away)
+
+
+def _mirror_entry(entry: Path, target: Path, moved_away: frozenset[str]) -> None:
+    relative: Final = entry.relative_to(REPO_ROOT).as_posix()
+    if entry.name == ".git" or relative in moved_away:
+        return
+    if any(moved.startswith(f"{relative}/") for moved in moved_away):
+        _mirror(entry, target, moved_away)
+        return
+    target.symlink_to(entry)
+
+
+def _check_out_repo_in_layout(checkout: Path, moves: Mapping[str, str]) -> str:
+    _mirror(REPO_ROOT, checkout, frozenset(moves))
+    for current, before in moves.items():
+        (checkout / before).parent.mkdir(parents=True, exist_ok=True)
+        (checkout / before).symlink_to(REPO_ROOT / current)
+    _git(checkout, "init", "-q", "-b", "main")
+    _git(checkout, "config", "user.email", "t@t")
+    _git(checkout, "config", "user.name", "t")
+    _git(checkout, "commit", "-q", "--allow-empty", "-m", "head")
+    return _sha(checkout, "HEAD")
+
+
+def _with_exported_env(step: WorkflowStep, runner: Runner) -> WorkflowStep:
+    return step.model_copy(update={"env": MappingProxyType({**step.env, **_key_values(runner.github_env)})})
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("job_id", HEAD_CHECKOUT_JOBS)
+def test_a_job_on_the_pr_head_runs_its_lint_tools_from_wherever_the_head_keeps_them(
+    tmp_path: Path, upstream: StaleBaseUpstream, job_id: str, layout: str
+) -> None:
+    job: Final = _workflow(WORKFLOW).jobs[job_id]
+    runner: Final = _runner(tmp_path, upstream, _event_context(MappingProxyType({})), "main")
+    _install_tool(runner.tools / "uv", FAKE_UV)
+    _install_tool(runner.tools / "python", FAKE_PYTHON)
+    head: Final = _check_out_repo_in_layout(runner.checkout, LAYOUTS[layout])
+    runner.github_env.write_text(f"GATE_BASE_SHA={head}\n")
+    for step in job.steps:
+        if step.uses or "merge_base_commit" in step.run:
+            continue
+        _run_step(_with_exported_env(step, runner), job, runner.context, runner)

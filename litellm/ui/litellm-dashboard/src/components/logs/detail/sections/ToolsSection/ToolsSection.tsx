@@ -26,6 +26,9 @@ export function ToolsSection({ log }: ToolsSectionProps) {
   // Calculate summary stats
   const totalTools = tools.length;
   const calledTools = tools.filter((t) => t.called).length;
+  const summaryKey = tools.some((tool) => tool.called === null)
+    ? "logs.detail.tools.summaryWithUnattributedSearch"
+    : "logs.detail.tools.summary";
 
   // Get preview of first 2 tool names
   const toolNamePreview = tools
@@ -46,7 +49,7 @@ export function ToolsSection({ log }: ToolsSectionProps) {
           <div className="flex flex-wrap items-center gap-3">
             <h3 className="text-lg font-medium text-foreground">{t("logs.detail.tools.title")}</h3>
             <span className="text-sm text-muted-foreground">
-              {t("logs.detail.tools.summary", { provided: totalTools, called: calledTools })}
+              {t(summaryKey, { provided: totalTools, called: calledTools })}
             </span>
             <span className="text-sm text-muted-foreground">
               • {toolNamePreview}
@@ -57,7 +60,7 @@ export function ToolsSection({ log }: ToolsSectionProps) {
         <CollapsibleContent keepMounted>
           <div className="flex flex-col gap-2 px-4 pb-4">
             {tools.map((tool) => (
-              <ToolItem key={tool.name} tool={tool} />
+              <ToolItem key={`${tool.index}-${tool.name}`} tool={tool} />
             ))}
           </div>
         </CollapsibleContent>

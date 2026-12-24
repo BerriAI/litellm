@@ -14,9 +14,10 @@ Requires:
 * `pip install boto3>=1.28.57`
 """
 
+import asyncio
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final
 
@@ -27,6 +28,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
+from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.web_identity_session_policy import SECRETS_MANAGER_SESSION_POLICY, WebIdentitySessionPolicy
@@ -51,6 +53,16 @@ class _SecretStringResponse(TypedDict):
 
 _SECRET_STRING_RESPONSE: Final = TypeAdapter(_SecretStringResponse)
 _AWS_SECRET_MANAGER_RESPONSE: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True))
+_PRIMARY_SECRET_JSON: Final = TypeAdapter(object)
+AWS_BOOTSTRAP_ENV_VARS: Final = frozenset(
+    {
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_REGION_NAME",
+        "AWS_REGION",
+        "AWS_BEDROCK_RUNTIME_ENDPOINT",
+    }
+)
 
 
 class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
@@ -67,7 +79,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         aws_sts_endpoint: str | None = None,
         replica_regions: list[str] | None = None,
         kms_key_id: str | None = None,
-        **kwargs,
+        **kwargs: object,
     ):
         BaseSecretManager.__init__(self, **kwargs)
         BaseAWSLLM.__init__(self, **kwargs)
@@ -137,7 +149,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
     async def async_read_secret(
         self,
         secret_name: str,
-        optional_params: dict | None = None,
+        optional_params: dict[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
         primary_secret_name: str | None = None,
     ) -> str | None:
@@ -154,7 +166,8 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
                 secret_name=secret_name, primary_secret_name=primary_secret_name
             )
 
-        endpoint_url, headers, body = self._prepare_request(
+        endpoint_url, headers, body = await asyncio.to_thread(
+            self._prepare_request,
             action="GetSecretValue",
             secret_name=secret_name,
             optional_params=optional_params,
@@ -182,7 +195,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
     def sync_read_secret(
         self,
         secret_name: str,
-        optional_params: dict | None = None,
+        optional_params: dict[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
         primary_secret_name: str | None = None,
     ) -> str | None:
@@ -192,13 +205,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         Done for backwards compatibility with existing codebase, since get_secret is a sync function
         """
         # self._prepare_request uses these env vars, we cannot read them from AWS Secrets Manager. If we do we'd get stuck in an infinite loop
-        if secret_name in [
-            "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_REGION_NAME",
-            "AWS_REGION",
-            "AWS_BEDROCK_RUNTIME_ENDPOINT",
-        ]:
+        if secret_name in AWS_BOOTSTRAP_ENV_VARS:
             return os.getenv(secret_name)
 
         if primary_secret_name:
@@ -246,7 +253,8 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         Returns:
             Dictionary of key-value pairs from the primary secret
         """
-        return json.loads(primary_secret_json_str or "{}")
+        decoded: Final = _PRIMARY_SECRET_JSON.validate_python(json.loads(primary_secret_json_str or "{}"))
+        return require_attributes(decoded, dict[str, object], "get")
 
     def sync_read_secret_from_primary_secret(self, secret_name: str, primary_secret_name: str) -> str | None:
         """
@@ -269,10 +277,10 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         secret_name: str,
         secret_value: str,
         description: str | None = None,
-        optional_params: dict | None = None,
+        optional_params: dict[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
-        tags: dict | list | None = None,
-    ) -> dict:
+        tags: Mapping[str, object] | Sequence[object] | None = None,
+    ) -> dict[str, object]:
         """
         Async function to write a secret to AWS Secrets Manager
 
@@ -344,7 +352,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         self,
         secret_name: str,
         request_data: Mapping[str, object],
-        optional_params: dict | None,
+        optional_params: dict[str, object] | None,
         timeout: float | httpx.Timeout | None,
     ) -> dict[str, object]:
         try:
@@ -402,7 +410,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
     async def _async_is_scheduled_for_deletion(
         self,
         secret_name: str,
-        optional_params: dict | None,
+        optional_params: dict[str, object] | None,
         timeout: float | httpx.Timeout | None,
     ) -> bool:
         try:
@@ -422,7 +430,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         action: str,
         secret_name: str,
         request_data: Mapping[str, object] | None,
-        optional_params: dict | None,
+        optional_params: dict[str, object] | None,
         timeout: float | httpx.Timeout | None,
     ) -> dict[str, object]:
         endpoint_url, headers, body = self._prepare_request(
@@ -505,9 +513,9 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         self,
         secret_name: str,
         secret_value: str,
-        optional_params: dict | None = None,
+        optional_params: dict[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Async function to update an existing secret's value in AWS Secrets Manager.
 
@@ -558,9 +566,9 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         current_secret_name: str,
         new_secret_name: str,
         new_secret_value: str,
-        optional_params: dict | None = None,
+        optional_params: dict[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Rotate a secret. When current_secret_name == new_secret_name (in-place
         update), uses PutSecretValue instead of create+delete to avoid
@@ -591,9 +599,9 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         self,
         secret_name: str,
         recovery_window_in_days: int | None = 7,
-        optional_params: dict | None = None,
+        optional_params: dict[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Async function to delete a secret from AWS Secrets Manager
 
@@ -638,8 +646,8 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         action: str,  # "GetSecretValue" or "PutSecretValue"
         secret_name: str,
         secret_value: str | None = None,
-        optional_params: dict | None = None,
-        request_data: dict | None = None,
+        optional_params: dict[str, object] | None = None,
+        request_data: Mapping[str, object] | None = None,
     ) -> tuple[str, "HTTPHeaders", bytes]:
         """Prepare the AWS Secrets Manager request"""
         ensure_optional_import("botocore")

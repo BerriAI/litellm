@@ -12,6 +12,7 @@ import json
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from litellm.proxy._types import UserAPIKeyAuth
@@ -1544,11 +1545,15 @@ async def test_handle_streamable_http_mcp_true_passthrough_without_token_surface
         pytest.skip("MCP server not available")
 
     upstream_challenge = 'Bearer resource_metadata="https://upstream.example.com/.well-known/oauth-protected-resource"'
-    probe_response = MagicMock()
-    probe_response.status_code = 401
-    probe_response.headers = {"www-authenticate": upstream_challenge}
+    tp_server = _build_passthrough_mode_server("tp_server", MCPAuth.true_passthrough)
+    probe_url = tp_server.url
+    assert probe_url is not None
+    probe_request = httpx.Request("POST", probe_url)
+    probe_response = httpx.Response(401, headers={"www-authenticate": upstream_challenge}, request=probe_request)
     probe_client = MagicMock()
-    probe_client.post = AsyncMock(return_value=probe_response)
+    probe_client.post = AsyncMock(
+        side_effect=httpx.HTTPStatusError("Unauthorized", request=probe_request, response=probe_response)
+    )
 
     scope = _passthrough_mode_scope("tp_server")
     receive = AsyncMock(
@@ -1561,7 +1566,6 @@ async def test_handle_streamable_http_mcp_true_passthrough_without_token_surface
     send = AsyncMock()
     user_auth = UserAPIKeyAuth()
     user_auth.user_id = None
-    tp_server = _build_passthrough_mode_server("tp_server", MCPAuth.true_passthrough)
 
     with (
         patch(

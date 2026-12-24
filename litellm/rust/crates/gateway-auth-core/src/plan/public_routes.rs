@@ -1,15 +1,15 @@
 use litellm_config::{GeneralSettings, RouteList};
 
-use crate::routes::{RouteGroup, RouteGroups, matches_wildcard, table::METRICS};
+use crate::routes::{RouteGroup, RouteGroups, grants_route, table::METRICS};
 
 /// Routes a request reaches without any credential.
 #[derive(Clone, Debug, Default)]
 pub struct PublicRoutes {
     route_groups: RouteGroups,
     /// [`general_settings.public_routes`](GeneralSettings::public_routes), exact or ending in `*`.
-    /// Empty without an enterprise license (`HostFacts::premium`).
+    /// Empty without an enterprise license ([`HostFacts::premium`](crate::HostFacts::premium)).
     configured: Box<[String]>,
-    /// `litellm.require_auth_for_metrics_endpoint` (`HostFacts::metrics_require_auth`)
+    /// `litellm.require_auth_for_metrics_endpoint` ([`HostFacts::metrics_require_auth`](crate::HostFacts::metrics_require_auth))
     /// keeps `/metrics` behind auth even when `public_routes` lists it.
     metrics_require_auth: bool,
 }
@@ -46,7 +46,7 @@ impl PublicRoutes {
             || self
                 .configured
                 .iter()
-                .any(|pattern| matches_wildcard(route, pattern))
+                .any(|pattern| grants_route(route, pattern))
     }
 }
 

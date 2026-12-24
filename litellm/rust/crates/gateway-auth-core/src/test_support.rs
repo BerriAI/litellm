@@ -53,9 +53,16 @@ pub fn route_table() -> Vec<(String, Vec<String>)> {
                 "/v1/chat/completions",
                 "/engines/{model}/chat/completions",
                 "/openai/deployments/{model}/chat/completions",
+                "/fine_tuning/jobs",
+                "/v1/fine_tuning/jobs",
+                "/fine_tuning/jobs/{fine_tuning_job_id}",
+                "/v1/fine_tuning/jobs/{fine_tuning_job_id}",
+                "/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
+                "/v1/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
             ],
         ),
         group("info_routes", &["/key/info", "/user/info", "/team/list"]),
+        group("management_routes", &["/key/generate"]),
         group(
             "mcp_routes",
             &["/mcp/tools/list", "/mcp/tools/call", "/token"],
@@ -68,7 +75,14 @@ pub fn route_table() -> Vec<(String, Vec<String>)> {
         group("spend_tracking_routes", &["/spend/logs"]),
         group(
             "google_routes",
-            &["/v1beta/models/{model_name:path}:generateContent"],
+            &[
+                "/v1beta/models/{model_name:path}:generateContent",
+                "/v1/models/{model_name:path}:generateContent",
+            ],
+        ),
+        group(
+            "internal_user_routes",
+            &["/v1/models", "/v1/models/{model_id}"],
         ),
     ]
 }

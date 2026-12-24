@@ -5,14 +5,16 @@ litellm.Router Types - includes RouterConfig, UpdateRouterConfig, ModelInfo etc
 import datetime
 import enum
 import functools
+import hashlib
+import hmac
 import re
+import secrets
 from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Annotated,
-    Any,
     ClassVar,
     Final,
     Generic,
@@ -32,6 +34,7 @@ from pydantic import (
     Field,
     JsonValue,
     StrictInt,
+    TypeAdapter,
     ValidationError,
     ValidationInfo,
     ValidatorFunctionWrapHandler,
@@ -44,12 +47,13 @@ from typing_extensions import Protocol, ReadOnly, Required, TypedDict, runtime_c
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
-from litellm.litellm_core_utils.core_helpers import normalize_drop_params
+from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias, normalize_drop_params
 from litellm.litellm_core_utils.provider_affinity import validate_provider_affinity_header_name
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router_weights import RouterWeights
 
 if TYPE_CHECKING:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.router_api import RoutingContext as RouterContext
 
 from .completion import CompletionRequest
@@ -84,6 +88,8 @@ from .utils import (
 
 AllowedModelRegion: TypeAlias = Literal["eu", "us"]
 
+_OPAQUE_VALUE: Final = TypeAdapter(object)
+
 
 class SilentExperimentFlag(TypedDict, total=False):
     is_silent_experiment: ReadOnly[bool]
@@ -93,6 +99,7 @@ class FallbackSkipReason(str, enum.Enum):
     NOT_AUTHORIZED = "not_authorized"
     OVER_BUDGET = "over_budget"
     RATE_LIMITED = "rate_limited"
+    MODE_INCOMPATIBLE = "mode_incompatible"
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,6 +302,14 @@ def _whole_float_as_int(value: object) -> object:
     return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
+def _reject_bool_keepalive_timeout(value: object) -> object:
+    if isinstance(value, bool):
+        raise ValueError(  # noqa: TRY004  # Pydantic BeforeValidator only converts ValueError to ValidationError
+            "keepalive_timeout must be a non-negative number, not a boolean"
+        )
+    return value
+
+
 class ModelInfo(MirroredPricingParams):
     enforce_supported_endpoints: bool | None = None
     id: str | None  # Allow id to be optional on input, but it will always be present as a str in the model instance
@@ -358,11 +373,13 @@ class ModelInfo(MirroredPricingParams):
 
     max_embedding_batch_size: Annotated[int, Field(gt=0)] | None = None
 
+    batch_enqueued_token_limit: Annotated[int, Field(gt=0)] | None = None
+
     # deployments that set the same value share one provider encryption boundary, so encrypted reasoning
     # minted on one can be replayed to another (e.g. regional endpoints of one OpenAI organization)
     encrypted_content_boundary: Annotated[str, Field(min_length=1)] | None = None
 
-    def __init__(self, id: str | int | None = None, **params) -> None:
+    def __init__(self, id: str | int | None = None, **params: object) -> None:
         if id is None:
             id = str(uuid.uuid4())  # Generate a UUID if id is None or not provided
         elif isinstance(id, int):
@@ -388,19 +405,19 @@ class ModelInfo(MirroredPricingParams):
 
     model_config = ConfigDict(extra="allow")
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None) -> object:
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key) -> object:
+    def __getitem__(self, key: str) -> object:
         # Allow dictionary-style access to attributes
-        return getattr(self, key)
+        return _OPAQUE_VALUE.validate_python(getattr(self, key))
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
@@ -432,6 +449,7 @@ class CredentialLiteLLMParams(LiteLLMBaseModel):
     vertex_credentials: str | dict | None = None
     ## UNIFIED PROJECT/REGION ##
     region_name: str | None = None
+    workspace_id: str | None = Field(default=None, coerce_numbers_to_str=True)
 
     ## OBJECT STORAGE (files / batches) ##
     gcs_bucket_name: str | None = None
@@ -465,6 +483,8 @@ class CredentialLiteLLMParams(LiteLLMBaseModel):
     bedrock_tags: list | None = None
     ## IBM WATSONX ##
     watsonx_region_name: str | None = None
+
+    anthropic_auth_type: Literal["api_key", "claude_subscription"] | None = None
 
     ## ANTHROPIC WORKLOAD IDENTITY FEDERATION ##
     # Without these, get_deployment_credentials_with_provider silently drops a
@@ -560,7 +580,7 @@ _RESERVED_INIT_KEYS: Final = frozenset({"self", "params", "__class__"})
 
 _STRICT_LITELLM_PARAMS: Final = MappingProxyType({"strict_litellm_params": True})
 
-_StrictlyValidatedParams: Final = TypeVar("_StrictlyValidatedParams", bound=BaseModel)
+_StrictlyValidatedParams = TypeVar("_StrictlyValidatedParams", bound=BaseModel)
 
 
 def validate_litellm_params_strictly(
@@ -573,7 +593,7 @@ def _none_when_malformed_outside_strict_validation(
     value: object, handler: ValidatorFunctionWrapHandler, info: ValidationInfo
 ) -> object:
     try:
-        return handler(value)
+        return _OPAQUE_VALUE.validate_python(handler(value))
     except ValidationError:
         if info.context is _STRICT_LITELLM_PARAMS:
             raise
@@ -603,6 +623,11 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         def __init__(self, /, **data: object) -> None: ...  # kwargs-ok: provider parameters vary by deployment
 
     custom_llm_provider: str | None = None
+    oauth_client_credentials: bool | None = None
+    oauth_token_url: str | None = None
+    oauth_client_id: str | None = None
+    oauth_client_secret: str | None = Field(default=None, repr=False)
+    oauth_scope: str | None = None
     responses_api_version: str | None = None
     tpm: int | None = None
     rpm: int | None = None
@@ -611,9 +636,22 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     tpd: int | None = None
     rpd: int | None = None
     daily_reset_time: str | None = None
+    tpm_counts_cached_tokens: bool | None = None
     timeout: float | str | httpx.Timeout | SDKTimeout | None = None  # if str, pass in as os.environ/
     # read timeout of a live stream, a faked stream takes the longer of this and timeout. If str, pass in as os.environ/
     stream_timeout: float | str | None = None
+    # time to first model output, not counting lifecycle or keepalive frames. Router streams from completion,
+    # acompletion, atext_completion, anthropic_messages, aanthropic_messages and non-background aresponses honor it.
+    # Sync text_completion, sync responses, background aresponses and every other call ignore it
+    stream_ttft_timeout: float | str | None = None
+    keepalive_timeout: (
+        Annotated[
+            float,
+            BeforeValidator(_reject_bool_keepalive_timeout),
+            Field(ge=0, allow_inf_nan=False),
+        ]
+        | None
+    ) = None
     # per service_tier overrides of timeout / stream_timeout, used when the request's service_tier matches a key
     timeout_by_service_tier: Mapping[str, float] | None = None
     stream_timeout_by_service_tier: Mapping[str, float] | None = None
@@ -623,6 +661,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     configurable_clientside_auth_params: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS = None
     litellm_credential_name: str | None = None
     provider_affinity_header: str | None = None
+    check_provider_endpoint: bool | None = None
 
     ## LOGGING PARAMS ##
     litellm_trace_id: str | None = None
@@ -737,9 +776,10 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         2. Convert max_retries from string to int if needed.
         """
         if isinstance(data, dict):
-            filtered: Final = {k: v for k, v in data.items() if k not in _RESERVED_INIT_KEYS}
+            filtered: Final[dict[str, object]] = {k: v for k, v in data.items() if k not in _RESERVED_INIT_KEYS}
+            apply_best_effort_alias(filtered)
             if "max_retries" in filtered and isinstance(filtered["max_retries"], str):
-                filtered["max_retries"] = int(filtered["max_retries"])
+                filtered["max_retries"] = int(filtered["max_retries"]) if filtered["max_retries"].strip() else None
             return filtered
         return data
 
@@ -755,19 +795,19 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
             verbose_logger.warning("drop_params=%r is not a flag value, treating it as unset", value)
         return None
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None) -> object:
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key) -> object:
+    def __getitem__(self, key: str) -> object:
         # Allow dictionary-style access to attributes
-        return getattr(self, key)
+        return _OPAQUE_VALUE.validate_python(getattr(self, key))
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
@@ -784,19 +824,19 @@ class LiteLLM_Params(GenericLiteLLMParams):
     model: str
     model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None) -> object:
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key) -> object:
+    def __getitem__(self, key: str) -> object:
         # Allow dictionary-style access to attributes
-        return getattr(self, key)
+        return _OPAQUE_VALUE.validate_python(getattr(self, key))
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
@@ -830,8 +870,9 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     tpd: ReadOnly[int | None]
     rpd: ReadOnly[int | None]
     daily_reset_time: ReadOnly[str | None]
+    tpm_counts_cached_tokens: ReadOnly[bool | None]
     order: int | None
-    weight: int | None
+    weight: ReadOnly[int | float | None]
     max_parallel_requests: int | None
     api_key: str | None
     api_base: str | None
@@ -854,6 +895,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     ## PASS-THROUGH ENDPOINTS ##
     use_in_pass_through: bool | None
     kubernetes_pod_discovery: ReadOnly[bool | None]
+    check_provider_endpoint: ReadOnly[bool | None]
     litellm_credential_name: str | None
     ## UNIFIED PROJECT/REGION ##
     region_name: str | None
@@ -930,7 +972,7 @@ class Deployment(LiteLLMBaseModel):
         model_name: str,
         litellm_params: LiteLLM_Params,
         model_info: ModelInfo | dict | None = None,
-        **params,
+        **params: object,
     ) -> None:
         if model_info is None:
             model_info = ModelInfo()
@@ -956,19 +998,19 @@ class Deployment(LiteLLMBaseModel):
             # if using pydantic v1
             return self.dict(**kwargs)
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default=None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str) -> object:
         # Allow dictionary-style access to attributes
-        return getattr(self, key)
+        return _OPAQUE_VALUE.validate_python(getattr(self, key))
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
@@ -977,6 +1019,7 @@ class Deployment(LiteLLMBaseModel):
 class DiscoveredDeploymentModelInfo:
     deployment: Mapping[str, object]
     limits: Mapping[str, int]
+    limits_by_model: Mapping[str, Mapping[str, int]] = field(default_factory=lambda: MappingProxyType({}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1082,7 +1125,9 @@ class ModelGroupInfo(LiteLLMBaseModel):
     input_cost_per_pixel: float | None = None
     mode: (
         str
-        | Literal["chat", "embedding", "completion", "image_generation", "audio_transcription", "rerank", "moderations"]
+        | Literal[
+            "chat", "embedding", "completion", "image_generation", "audio_transcription", "rerank", "moderations", "ocr"
+        ]
         | None
     ) = Field(default="chat")
     tpm: int | None = None
@@ -1104,16 +1149,11 @@ class ModelGroupInfo(LiteLLMBaseModel):
     supported_endpoints: tuple[str, ...] | None = None
     deployment_pricing: tuple[DeploymentPricing, ...] = ()
 
-    def __init__(self, **data) -> None:
+    def __init__(self, **data: object) -> None:
         for field_name, field_type in _resolved_annotations(self.__class__).items():
             if field_type is bool and data.get(field_name) is None:
                 data[field_name] = False
         super().__init__(**data)
-
-
-class AssistantsTypedDict(TypedDict):
-    custom_llm_provider: Literal["azure", "openai"]
-    litellm_params: LiteLLMParamsTypedDict
 
 
 class SearchToolLiteLLMParams(TypedDict, total=False):
@@ -1128,6 +1168,7 @@ class SearchToolLiteLLMParams(TypedDict, total=False):
     timeout: float | str | httpx.Timeout | None
     max_retries: int | None
     input_cost_per_query: ReadOnly[float | None]
+    search_tool_name: ReadOnly[str | None]
 
 
 class SearchToolInfoTypedDict(TypedDict, total=False):
@@ -1174,7 +1215,7 @@ class GuardrailTypedDict(TypedDict, total=False):
 
     guardrail_name: Required[str]
     litellm_params: Required[GuardrailLiteLLMParams]
-    callback: Any  # The CustomGuardrail instance
+    callback: "CustomGuardrail | None"
     id: str | None  # Unique identifier for the guardrail deployment
 
 
@@ -1267,7 +1308,7 @@ class RouterRateLimitError(ValueError):
         model: str,
         cooldown_time: float,
         enable_pre_call_checks: bool,
-        cooldown_list: list,
+        cooldown_list: Sequence[object],
         model_ids: Sequence[str] = (),
         cooldown_deployments: Sequence[CooldownDeploymentInfo] | None = None,
     ) -> None:
@@ -1425,9 +1466,10 @@ class PreRoutingHookResponse(LiteLLMBaseModel):
     """
 
     model: str
-    messages: list[dict[str, Any]] | None
+    messages: list[dict[str, object]] | None
     routing_decision: StandardLoggingRoutingDecision | None = None
     session_affinity_ttl_seconds: int | None = None
+    session_affinity_conversation_id: str | None = None
     litellm_params: Mapping[str, object] | None = None
 
 
@@ -1479,9 +1521,9 @@ class PreRoutingStrategy(Protocol):
     async def async_pre_routing_hook(
         self,
         model: str,
-        request_kwargs: dict[str, Any],
-        messages: list[dict[str, Any]] | None = None,
-        input: "str | list[Any] | None" = None,
+        request_kwargs: dict[str, object],
+        messages: list[dict[str, object]] | None = None,
+        input: "str | list[object] | None" = None,
         specific_deployment: bool | None = False,
         call_type: str | None = None,
     ) -> "PreRoutingHookResponse | None": ...
@@ -1550,7 +1592,7 @@ class AdaptiveRouterWeights(LiteLLMBaseModel):
 
     @field_validator("cost")
     @classmethod
-    def _weights_sum_to_one(cls, v, info):
+    def _weights_sum_to_one(cls, v: float, info):
         q: Final = info.data.get("quality", 0.7)
         if abs(q + v - 1.0) > 0.001:
             raise ValueError(f"weights must sum to 1.0, got quality={q} + cost={v} = {q + v}")
@@ -1602,6 +1644,39 @@ def reject_server_owned_wif_fields(body: Mapping[str, object]) -> None:
 
 
 def server_owned_param_kind(param: str) -> str:
+    if param == "anthropic_auth_type":
+        return "Anthropic authentication"
     if param in _github_copilot_oauth_litellm_params:
         return "GitHub Copilot authentication"
     return "workload identity federation or OAuth token exchange"
+
+
+_FORWARDED_HEADER_DIGEST_KEY: Final = secrets.token_bytes(32)
+
+
+def _forwarded_header_digest(value: object) -> str:
+    return hmac.new(_FORWARDED_HEADER_DIGEST_KEY, str(value).encode(), hashlib.sha256).hexdigest()
+
+
+class ForwardedClientHeaders(BaseModel):
+    """The client headers the proxy copied into a request's ``headers``, stamped on its ``proxy_server_request``
+    as a keyed digest of each value under its lowercased name, so the logged stamp reveals no header value.
+    ``model_group_scoped`` is true when only a model group's ``forward_client_headers_to_llm_api`` scope admitted
+    them, so a fallback group re-checks that scope."""
+
+    model_config = ConfigDict(frozen=True)
+
+    digests: Mapping[str, str]
+    model_group_scoped: bool
+
+    @classmethod
+    def of(cls, headers: Mapping[str, object], *, model_group_scoped: bool) -> "ForwardedClientHeaders":
+        return cls(
+            digests={name.lower(): _forwarded_header_digest(value) for name, value in headers.items()},
+            model_group_scoped=model_group_scoped,
+        )
+
+    def still_forwarded(self, name: str, value: object) -> bool:
+        """Whether ``name`` still holds the value the proxy forwarded, rather than one a later hook set."""
+        stamped: Final = self.digests.get(name.lower())
+        return stamped is not None and hmac.compare_digest(stamped, _forwarded_header_digest(value))

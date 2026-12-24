@@ -9,9 +9,11 @@ description = "The router core behind litellm.Router: registry, settings, health
 [dependencies]
 litellm-python-compat.workspace = true
 arc-swap.workspace = true
-async-trait.workspace = true
 litellm-cache.workspace = true
+litellm-core-utils.workspace = true
+litellm-llms-types.workspace = true
 litellm-router-types.workspace = true
+litellm-standard-logging.workspace = true
 jiff = { version = "0.2.37", default-features = false, features = ["std", "tzdb-zoneinfo", "tzdb-bundle-always"] }
 parking_lot.workspace = true
 rand.workspace = true
@@ -22,6 +24,7 @@ sha2.workspace = true
 strum.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+veil.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
