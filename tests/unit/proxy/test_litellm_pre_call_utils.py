@@ -1234,6 +1234,19 @@ async def test_body_fields_leave_out_a_blank_endpoint_the_stored_body_keeps(blan
 
 
 @pytest.mark.asyncio
+async def test_refreshed_body_fields_follow_a_blank_endpoint_a_hook_filled() -> None:
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    data: Final = await _request_data_added_by_the_proxy({"api_base": None}, {}, {})
+    filled: Final = {**data, "api_base": "https://hook.example/v1"}
+
+    refresh_proxy_server_request_body_snapshot(filled)
+
+    assert "body_fields" not in filled["proxy_server_request"]
+    assert filled["proxy_server_request"]["body"]["api_base"] == "https://hook.example/v1"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blank", [None, ""])
 async def test_credential_fields_leave_out_a_blank_api_key(blank: str | None) -> None:
     updated: Final = await _request_data_added_by_the_proxy({"api_key": blank}, {}, {})

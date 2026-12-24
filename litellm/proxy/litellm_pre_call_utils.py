@@ -3630,6 +3630,8 @@ def refresh_proxy_server_request_body_snapshot(
     blank_fields: Final = frozenset(key for key, value in body.items() if is_blank_configurable_credential(key, value))
     if blank_fields:
         proxy_server_request["body_fields"] = tuple(sorted(frozenset(body) - blank_fields))
+    else:
+        proxy_server_request.pop("body_fields", None)
     if guardrails_applied and isinstance(logging_obj, Logging):
         metadata: Final = data.get(get_metadata_variable_name_from_kwargs(data))
         logging_obj.shadow_eval_request_snapshot = GuardrailRequestSnapshot.capture(
