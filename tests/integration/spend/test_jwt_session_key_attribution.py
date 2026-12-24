@@ -603,3 +603,91 @@ def test_shared_rollups_keep_users_whose_session_key_and_model_join_to_the_same_
             ("customer", f"jwt-session-{jane}", "claude_haiku"): 3,
             ("customer", f"jwt-session-{jane_claude}", "haiku"): 3,
         }
+
+
+PER_USER_ANALYTICS_AGENT: Final = "jwtcli/1.2.3"
+SESSION_KEY_ROLLUPS: Final = """SELECT 'tag' AS rollup, api_key, tag AS entity, sum(api_requests)::int AS requests
+FROM "LiteLLM_DailyTagSpend" WHERE api_key IN (%s, %s) GROUP BY api_key, tag
+UNION ALL
+SELECT 'user', api_key, user_id, sum(api_requests)::int
+FROM "LiteLLM_DailyUserSpend" WHERE api_key IN (%s, %s) GROUP BY api_key, user_id"""
+
+
+def _per_user_analytics(proxy: Gateway, users: frozenset[str], params: Mapping[str, str]) -> dict[str, JsonValue]:
+    response: Final = proxy.request(
+        "GET", "/tag/user-agent/per-user-analytics", params={"page_size": "1000", **params}
+    )
+    assert response.status_code == 200, response.text
+    return {row["user_id"]: row for row in response.json()["results"] if row["user_id"] in users}
+
+
+@pytest.mark.parametrize("keyless_proxy", ["jwt"], indirect=True)
+def test_per_user_analytics_lists_each_jwt_user_under_their_own_user_id(keyless_proxy: JwtProxy) -> None:
+    proxy: Final = keyless_proxy.gateway
+    with proxy.scenario() as scenario:
+        model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+        alice: Final = scenario.user(user_role="internal_user", user_email=f"alice-{uuid.uuid4().hex}@example.com")
+        bob: Final = scenario.user(user_role="internal_user", user_email=f"bob-{uuid.uuid4().hex}@example.com")
+        team: Final = scenario.team(
+            models=[model],
+            members_with_roles=[{"role": "user", "user_id": alice}, {"role": "user", "user_id": bob}],
+        )
+        sent: Final = {
+            user: [
+                proxy.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    {"model": model, "messages": [{"role": "user", "content": f"per user {uuid.uuid4().hex}"}]},
+                    key=keyless_proxy.token(team, user),
+                    headers={"User-Agent": PER_USER_ANALYTICS_AGENT},
+                )
+                for _ in range(requests)
+            ]
+            for user, requests in ((alice, 2), (bob, 1))
+        }
+        assert {user: [response.status_code for response in responses] for user, responses in sent.items()} == {
+            alice: [200, 200],
+            bob: [200],
+        }, [response.text for responses in sent.values() for response in responses]
+        session_keys: Final = (f"jwt-session-{alice}", f"jwt-session-{bob}")
+        rollups: Final = eventually(
+            lambda: {
+                (row["rollup"], row["api_key"], row["entity"]): row["requests"]
+                for row in proxy.rows(SESSION_KEY_ROLLUPS, session_keys * 2)
+            },
+            lambda found: sum(found.values()) == 9,
+            seconds=70,
+            return_last_on_timeout=True,
+        )
+        assert rollups == {
+            ("tag", session_keys[0], "User-Agent: jwtcli"): 2,
+            ("tag", session_keys[0], f"User-Agent: {PER_USER_ANALYTICS_AGENT}"): 2,
+            ("user", session_keys[0], alice): 2,
+            ("tag", session_keys[1], "User-Agent: jwtcli"): 1,
+            ("tag", session_keys[1], f"User-Agent: {PER_USER_ANALYTICS_AGENT}"): 1,
+            ("user", session_keys[1], bob): 1,
+        }
+        emails: Final = {
+            row["user_id"]: row["user_email"]
+            for row in proxy.rows(
+                'SELECT user_id, user_email FROM "LiteLLM_UserTable" WHERE user_id IN (%s, %s)', (alice, bob)
+            )
+        }
+        expected: Final = {
+            user: {
+                "user_id": user,
+                "user_email": emails[user],
+                "user_agent": "User-Agent: jwtcli",
+                "successful_requests": len(responses),
+                "failed_requests": 0,
+                "total_requests": len(responses),
+                "total_tokens": sum(response.json()["usage"]["total_tokens"] for response in responses),
+                "spend": pytest.approx(
+                    sum(float(response.headers["x-litellm-response-cost"]) for response in responses)
+                ),
+            }
+            for user, responses in sent.items()
+        }
+
+        assert _per_user_analytics(proxy, frozenset(sent), {}) == expected
+        assert _per_user_analytics(proxy, frozenset(sent), {"tag_filters": "User-Agent: jwtcli"}) == expected

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Final
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ConfigDict, TypeAdapter
 
+from litellm.constants import JWT_SESSION_KEY_PREFIX
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -143,18 +144,25 @@ _ACTIVE_USERS_ROWS: Final = TypeAdapter(list[_ActiveUsersRow])
 _TAG_SUMMARY_ROWS: Final = TypeAdapter(list[_TagSummaryRow])
 _PER_USER_ROWS: Final = TypeAdapter(list[_PerUserRow])
 
-_USER_TOTALS: Final = """
+_ROLLUP_WITH_OWNER: Final = f"""
+    FROM {{rollup}}
+    LEFT JOIN "LiteLLM_VerificationToken" vt ON vt.token = rollup.api_key
+    CROSS JOIN LATERAL (
+        SELECT COALESCE(vt.user_id, substring(rollup.api_key FROM '^{JWT_SESSION_KEY_PREFIX}-(.+)$')) AS user_id
+    ) owner
+"""
+
+_USER_TOTALS: Final = f"""
     SELECT
-        vt.user_id,
+        owner.user_id,
         SUM(rollup.successful_requests) AS successful_requests,
         SUM(rollup.failed_requests) AS failed_requests,
         SUM(rollup.api_requests) AS total_requests,
         SUM(rollup.prompt_tokens + rollup.completion_tokens) AS total_tokens,
         SUM(rollup.spend) AS spend
-    FROM {rollup}
-    JOIN "LiteLLM_VerificationToken" vt ON vt.token = rollup.api_key
-    WHERE rollup.date >= $1 AND rollup.date <= $2 AND vt.user_id IS NOT NULL AND vt.user_id <> ''{tag_condition}
-    GROUP BY vt.user_id
+    {_ROLLUP_WITH_OWNER}
+    WHERE rollup.date >= $1 AND rollup.date <= $2 AND owner.user_id <> ''{{tag_condition}}
+    GROUP BY owner.user_id
 """
 
 
@@ -730,12 +738,11 @@ async def get_per_user_analytics(
         sql_query: Final = f"""
         WITH user_totals AS ({user_totals}),
         top_tag AS (
-            SELECT DISTINCT ON (vt.user_id) vt.user_id, rollup.tag
-            FROM "LiteLLM_DailyTagSpend" rollup
-            JOIN "LiteLLM_VerificationToken" vt ON vt.token = rollup.api_key
+            SELECT DISTINCT ON (owner.user_id) owner.user_id, rollup.tag
+            {_ROLLUP_WITH_OWNER.format(rollup='"LiteLLM_DailyTagSpend" rollup')}
             WHERE rollup.date >= $1 AND rollup.date <= $2 AND {tag_condition or "rollup.tag LIKE 'User-Agent:%'"}
-            GROUP BY vt.user_id, rollup.tag
-            ORDER BY vt.user_id, SUM(rollup.api_requests) DESC, rollup.tag
+            GROUP BY owner.user_id, rollup.tag
+            ORDER BY owner.user_id, SUM(rollup.api_requests) DESC, rollup.tag
         )
         SELECT
             ut.user_id,
