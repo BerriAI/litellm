@@ -207,6 +207,13 @@ describe("OrgS3LoggingSection", () => {
     });
   });
 
+  it("marks an entry that only carries the bucket's display name as not used", () => {
+    renderSection({ org: { ...org, metadata: { logging: [{ ...s3, callback_name: "Amazon S3" }] } }, canEdit: false });
+
+    expect(screen.getByText(/^Not used/)).toBeInTheDocument();
+    expect(screen.queryByText("org-logs")).not.toBeInTheDocument();
+  });
+
   it("does not drop an unsupported entry the admin left in place", async () => {
     const { patchOrganization, user } = renderSection({ org: orgWithLangfuse });
 

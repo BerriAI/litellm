@@ -68,7 +68,8 @@ export function LoggingIntegrationList({ loggingConfigs, level = "key_team" }: L
     <div className="space-y-3">
       {loggingConfigs.map((config, index) => {
         const displayName = getLoggingDisplayName(config.callback_name);
-        const paramLabels = callbackInfo[displayName]?.dynamic_param_labels;
+        const isSupported = Object.values(callback_map).includes(config.callback_name);
+        const paramLabels = isSupported ? callbackInfo[displayName]?.dynamic_param_labels : undefined;
         const eventTypeNote =
           level === "organization" ? organizationEventTypeNote(config.callback_name, config.callback_type) : undefined;
 
@@ -99,7 +100,7 @@ export function LoggingIntegrationList({ loggingConfigs, level = "key_team" }: L
                     })}
                   </span>
                 )}
-                {level === "organization" && !paramLabels && (
+                {level === "organization" && !isSupported && (
                   <span className="block text-xs text-muted-foreground">
                     {t("teams.loggingSettings.organization.notUsed")}
                   </span>
