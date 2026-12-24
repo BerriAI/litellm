@@ -116425,8 +116425,12 @@
     },
     "fal_ai/fal-ai/gemini-3-pro-image-preview": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"priced by the request's resolution field (1K default, 2K, 4K); the web search surcharge is not modeled"},
         "mode": "image_generation",
         "output_cost_per_image": 0.15,
+        "output_cost_per_image_1K": 0.15,
+        "output_cost_per_image_2K": 0.15,
+        "output_cost_per_image_4K": 0.3,
         "source": "https://fal.ai/models/fal-ai/gemini-3-pro-image-preview",
         "supported_endpoints": [
             "/v1/images/generations"
@@ -116434,8 +116438,12 @@
     },
     "fal_ai/fal-ai/gemini-3-pro-image-preview/edit": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"priced by the request's resolution field (1K default, 2K, 4K); the web search surcharge is not modeled"},
         "mode": "image_generation",
         "output_cost_per_image": 0.15,
+        "output_cost_per_image_1K": 0.15,
+        "output_cost_per_image_2K": 0.15,
+        "output_cost_per_image_4K": 0.3,
         "source": "https://fal.ai/models/fal-ai/gemini-3-pro-image-preview/edit",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -116445,8 +116453,13 @@
     },
     "fal_ai/fal-ai/gemini-3.1-flash-image-preview": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"priced by the request's resolution field (0.5K, 1K default, 2K, 4K); the web search and high thinking surcharges are not modeled"},
         "mode": "image_generation",
         "output_cost_per_image": 0.08,
+        "output_cost_per_image_0.5K": 0.06,
+        "output_cost_per_image_1K": 0.08,
+        "output_cost_per_image_2K": 0.12,
+        "output_cost_per_image_4K": 0.16,
         "source": "https://fal.ai/models/fal-ai/gemini-3.1-flash-image-preview",
         "supported_endpoints": [
             "/v1/images/generations"
@@ -116454,8 +116467,13 @@
     },
     "fal_ai/fal-ai/gemini-3.1-flash-image-preview/edit": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"priced by the request's resolution field (0.5K, 1K default, 2K, 4K); the web search and high thinking surcharges are not modeled"},
         "mode": "image_generation",
         "output_cost_per_image": 0.08,
+        "output_cost_per_image_0.5K": 0.06,
+        "output_cost_per_image_1K": 0.08,
+        "output_cost_per_image_2K": 0.12,
+        "output_cost_per_image_4K": 0.16,
         "source": "https://fal.ai/models/fal-ai/gemini-3.1-flash-image-preview/edit",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -118823,8 +118841,13 @@
     },
     "fal_ai/fal-ai/nano-banana-2/edit": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"priced by the request's resolution field (0.5K, 1K default, 2K, 4K); the web search and high thinking surcharges are not modeled"},
         "mode": "image_generation",
         "output_cost_per_image": 0.08,
+        "output_cost_per_image_0.5K": 0.06,
+        "output_cost_per_image_1K": 0.08,
+        "output_cost_per_image_2K": 0.12,
+        "output_cost_per_image_4K": 0.16,
         "source": "https://fal.ai/models/fal-ai/nano-banana-2/edit",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -118834,8 +118857,12 @@
     },
     "fal_ai/fal-ai/nano-banana-pro/edit": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"priced by the request's resolution field (1K default, 2K, 4K); the web search surcharge is not modeled"},
         "mode": "image_generation",
         "output_cost_per_image": 0.15,
+        "output_cost_per_image_1K": 0.15,
+        "output_cost_per_image_2K": 0.15,
+        "output_cost_per_image_4K": 0.3,
         "source": "https://fal.ai/models/fal-ai/nano-banana-pro/edit",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -125668,11 +125695,11 @@
     },
     "fal_ai/luma/agent/ray/v3.2/text-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second derived from the 5s and 10s clip prices by resolution ($0.50/$1.00 at 540p, $1.00/$2.00 at 720p, $2.00/$4.00 at 1080p); output_cost_per_second is the default resolution 540p rate, which has no tier field"},
+        "metadata": {"comment":"per second derived from the 5s clip prices by resolution ($0.15 at 540p, $0.30 at 720p, $1.20 at 1080p); output_cost_per_second is the default resolution 540p rate, which has no tier field; HDR ($0.60 at 720p, $2.40 at 1080p per 5s) and HDR+EXR ($0.90, $3.60) are not modeled"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.1,
-        "output_cost_per_second_1080p": 0.4,
-        "output_cost_per_second_720p": 0.2,
+        "output_cost_per_second": 0.03,
+        "output_cost_per_second_1080p": 0.24,
+        "output_cost_per_second_720p": 0.06,
         "source": "https://fal.ai/models/luma/agent/ray/v3.2/text-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -157064,5 +157091,24 @@
         "supports_xhigh_reasoning_effort": true,
         "vertex_ai_provider_config": {"regional_endpoint_uplift_multiplier":1.1,"supports_logprobs":false,"supports_search_tools_with_functions":true,"supports_url_context":true},
         "web_search_billing_unit": "per_query"
+    },
+    "fal_ai/kling/v4.5-preview/reference-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution, $0.246 at 1080p and $0.066 at 480p Draft Mode; output_cost_per_second is the default resolution 1080p rate; converting a 480p draft to 1080p with kling/v4.5-preview/draft-to-video is billed separately"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.246,
+        "output_cost_per_second_1080p": 0.246,
+        "output_cost_per_second_480p": 0.066,
+        "source": "https://fal.ai/models/kling/v4.5-preview/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
     }
 }
