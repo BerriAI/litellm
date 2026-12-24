@@ -110,6 +110,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     is_base64_encoded_unified_file_id,
     prepare_data_with_credentials,
     provider_upload_model_id,
+    resolved_deployment_model_info,
     router_default_drop_params,
     validate_file_list_limit,
     validate_managed_files_requirement,
@@ -570,6 +571,7 @@ async def route_create_file(
             routed_upload: Final[OpenAIFileObject] = await litellm.acreate_file(
                 **upload_request,
                 custom_llm_provider=credentials["custom_llm_provider"],
+                model_info=resolved_deployment_model_info(llm_router, model),
             )
 
         provider_file_id: Final = routed_upload.id
