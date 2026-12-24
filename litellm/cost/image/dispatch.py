@@ -401,8 +401,10 @@ def _rust_token_image_cost(
     image_response: ImageResponse,
     *,
     infer_full_cache_split: bool = False,
+    images: int | None = None,
 ) -> float | None:
-    """The Rust cost core's price for a call billed on the tokens its response reports, else on each returned image.
+    """The Rust cost core's price for a call billed on the tokens its response reports, else on each returned image,
+    or on the ``images`` the request asked for where the provider bills those.
     None for a call that ran search grounding, which Python bills on top."""
     if attribute_or_none(image_response.usage, "web_search_requests"):
         return None
@@ -413,6 +415,7 @@ def _rust_token_image_cost(
         {
             "returned_images": len(image_response.data or ()),
             **({} if usage is None else {"tokens": {"usage": billed_usage(usage), "itemized": True}}),
+            **({} if images is None else {"images": images}),
         },
     )
 
@@ -425,13 +428,75 @@ def _rust_first_token_image_cost(
     report_token_cost: ImageTokenCostReporter | None,
     *,
     infer_full_cache_split: bool = False,
+    images: int | None = None,
+    regional: bool = False,
 ) -> float | None:
-    """The Rust cost core's price for a token-billed image call. None for a deployment's own prices and for a call
-    that stores its cost by token type, which the provider's Python calculator handles."""
-    if pricing is not None or report_token_cost is not None:
+    """The Rust cost core's price for a token-billed image call. None for a deployment's own prices, a call that
+    stores its cost by token type, and a ``regional`` call that names a Vertex AI location or a service tier, which
+    the provider's Python calculator handles."""
+    if pricing is not None or report_token_cost is not None or regional:
+        return None
+    if images is not None and images < 0:
         return None
     return _rust_token_image_cost(
-        model, custom_llm_provider, image_response, infer_full_cache_split=infer_full_cache_split
+        model, custom_llm_provider, image_response, infer_full_cache_split=infer_full_cache_split, images=images
+    )
+
+
+def _gemini_image_cost(
+    model: str,
+    image_response: ImageResponse,
+    pricing: ModelInfo | None,
+    report_token_cost: ImageTokenCostReporter | None,
+    call_type: str | None,
+) -> float:
+    """The cost from the Rust cost core, else from the Gemini generation or edit calculator."""
+    rust_cost: Final = _rust_first_token_image_cost(
+        model, litellm.LlmProviders.GEMINI.value, image_response, pricing, report_token_cost
+    )
+    if rust_cost is not None:
+        return rust_cost
+    if call_type in _IMAGE_EDIT_CALL_TYPES:
+        from litellm.cost.image.providers.gemini_edit import cost_calculator as gemini_image_edit_cost_calculator
+
+        return gemini_image_edit_cost_calculator(
+            model=model, image_response=image_response, model_info=pricing, report_token_cost=report_token_cost
+        )
+    from litellm.cost.image.providers.gemini import cost_calculator as gemini_image_cost_calculator
+
+    return gemini_image_cost_calculator(
+        model=model, image_response=image_response, model_info=pricing, report_token_cost=report_token_cost
+    )
+
+
+def _vertex_ai_image_cost(
+    model: str,
+    image_response: ImageResponse,
+    pricing: ModelInfo | None,
+    report_token_cost: ImageTokenCostReporter | None,
+    vertex_location: str | None,
+    service_tier: str | None,
+) -> float:
+    """The cost from the Rust cost core, else from the Vertex AI calculator."""
+    from litellm.cost.image.providers.vertex_ai import cost_calculator as vertex_ai_image_cost_calculator
+
+    rust_cost: Final = _rust_first_token_image_cost(
+        model,
+        litellm.LlmProviders.VERTEX_AI.value,
+        image_response,
+        pricing,
+        report_token_cost,
+        regional=vertex_location is not None or service_tier is not None,
+    )
+    if rust_cost is not None:
+        return rust_cost
+    return vertex_ai_image_cost_calculator(
+        model=model,
+        image_response=image_response,
+        model_info=pricing,
+        vertex_location=vertex_location,
+        service_tier=service_tier,
+        report_token_cost=report_token_cost,
     )
 
 
@@ -520,12 +585,6 @@ class CostCalculatorUtils:
         from litellm.cost.image.providers.azure_ai import (
             cost_calculator as azure_ai_image_cost_calculator,
         )
-        from litellm.cost.image.providers.gemini import (
-            cost_calculator as gemini_image_cost_calculator,
-        )
-        from litellm.cost.image.providers.vertex_ai import (
-            cost_calculator as vertex_ai_image_cost_calculator,
-        )
 
         resolved_size: Final = (
             size or completion_response.size or _requested_image_size(optional_params) or "1024-x-1024"
@@ -548,58 +607,27 @@ class CostCalculatorUtils:
             return model_priced_cost
         if custom_llm_provider == litellm.LlmProviders.VERTEX_AI.value:
             if isinstance(completion_response, ImageResponse):
-                vertex_rust_cost: Final = (
-                    _rust_first_token_image_cost(
-                        model, custom_llm_provider, completion_response, pricing, report_token_cost
-                    )
-                    if vertex_location is None and service_tier is None
-                    else None
-                )
-                if vertex_rust_cost is not None:
-                    return vertex_rust_cost
-                return vertex_ai_image_cost_calculator(
-                    model=model,
-                    image_response=completion_response,
-                    model_info=pricing,
-                    vertex_location=vertex_location,
-                    service_tier=service_tier,
-                    report_token_cost=report_token_cost,
+                return _vertex_ai_image_cost(
+                    model, completion_response, pricing, report_token_cost, vertex_location, service_tier
                 )
         elif custom_llm_provider == litellm.LlmProviders.BEDROCK.value:
             if isinstance(completion_response, ImageResponse):
                 return _bedrock_image_cost(model, completion_response, resolved_size, optional_params)
             raise TypeError("completion_response must be of type ImageResponse for bedrock image cost calculation")
         elif custom_llm_provider == litellm.LlmProviders.GEMINI.value:
-            gemini_rust_cost: Final = _rust_first_token_image_cost(
-                model, custom_llm_provider, completion_response, pricing, report_token_cost
-            )
-            if gemini_rust_cost is not None:
-                return gemini_rust_cost
-            if call_type in (
-                CallTypes.image_edit.value,
-                CallTypes.aimage_edit.value,
-            ):
-                from litellm.cost.image.providers.gemini_edit import (
-                    cost_calculator as gemini_image_edit_cost_calculator,
-                )
-
-                return gemini_image_edit_cost_calculator(
-                    model=model,
-                    image_response=completion_response,
-                    model_info=pricing,
-                    report_token_cost=report_token_cost,
-                )
-            from litellm.cost.image.providers.gemini import (
-                cost_calculator as gemini_image_cost_calculator,
-            )
-
-            return gemini_image_cost_calculator(
-                model=model,
-                image_response=completion_response,
-                model_info=pricing,
-                report_token_cost=report_token_cost,
-            )
+            return _gemini_image_cost(model, completion_response, pricing, report_token_cost, call_type)
         elif custom_llm_provider == litellm.LlmProviders.AZURE_AI.value:
+            azure_ai_rust_cost: Final = _rust_first_token_image_cost(
+                model,
+                custom_llm_provider,
+                completion_response,
+                pricing,
+                report_token_cost,
+                infer_full_cache_split=True,
+                images=resolved_n,
+            )
+            if azure_ai_rust_cost is not None:
+                return azure_ai_rust_cost
             return azure_ai_image_cost_calculator(
                 model=model,
                 image_response=completion_response,
