@@ -596,7 +596,8 @@ class PreRoutingStrategies:
 
         def baseline_version() -> object:
             registry: Final = ctx.registry()  # pyright: ignore[reportAttributeAccessIssue, reportAny]  # see above
-            return registry.version, registry.prices_version  # pyright: ignore[reportAny]  # see above
+            alias_target: Final = registry.resolve(config.models.capable, kind="alias")  # pyright: ignore[reportAny]  # see above
+            return registry.version, registry.prices_version, alias_target  # pyright: ignore[reportAny]  # see above
 
         router: Final = SwitchyardRouter(
             deployment.model_name,

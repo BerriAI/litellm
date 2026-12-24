@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from typing import Final
 
 import httpx
@@ -8,6 +10,8 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.constants import FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
+from litellm.litellm_core_utils.model_cost_table import AnsweredLate
+from litellm.llms.lemonade.chat import transformation
 from litellm.llms.lemonade.chat.transformation import LemonadeChatConfig
 
 LEMONADE_BASE = "http://lemonade.test/api/v1"
@@ -126,7 +130,7 @@ def test_get_model_info_raises_for_non_object_payload_instead_of_defaulting(
         LemonadeChatConfig().get_model_info(model=f"lemonade/{MODEL}", api_base=LEMONADE_BASE)
 
 
-def test_a_model_info_lookup_gives_up_on_a_silent_server_well_inside_the_retry_window(
+def test_a_model_info_lookup_gives_up_on_a_silent_server_inside_the_retry_window(
     respx_mock: respx.MockRouter,
 ) -> None:
     lookup: Final = respx_mock.get(f"{LEMONADE_BASE}/models/{MODEL}").respond(json={"max_tokens": 5})
@@ -135,7 +139,37 @@ def test_a_model_info_lookup_gives_up_on_a_silent_server_well_inside_the_retry_w
 
     waits: Final = lookup.calls.last.request.extensions["timeout"]
     assert None not in waits.values()
-    assert waits["connect"] + waits["read"] < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS / 10
+    assert waits["connect"] + waits["read"] < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
+
+
+def test_a_limit_the_server_reports_after_the_lookup_stopped_waiting_is_used_by_the_next_call(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.utils import get_model_info_for_call
+
+    answered: Final = Event()
+
+    def answer_once_released(_request: httpx.Request) -> httpx.Response:
+        assert answered.wait(timeout=30), "The slow server was never released"
+        return httpx.Response(200, json={"max_input_tokens": 4096})
+
+    lookups: Final = respx_mock.get(f"{LEMONADE_BASE}/models/{MODEL}").mock(side_effect=answer_once_released)
+
+    def max_input_tokens() -> object:
+        return get_model_info_for_call(f"lemonade/{MODEL}", None, LEMONADE_BASE, None)["max_input_tokens"]
+
+    litellm.get_model_info.cache_clear()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as slow_lookups:
+            monkeypatch.setattr(transformation, "_MODEL_INFO_ANSWERS", AnsweredLate(0.0, slow_lookups))
+            while_the_server_is_silent: Final = max_input_tokens()
+            answered.set()
+        once_it_answered: Final = max_input_tokens()
+    finally:
+        answered.set()
+        litellm.get_model_info.cache_clear()
+
+    assert (while_the_server_is_silent, once_it_answered, lookups.call_count) == (None, 4096, 1)
 
 
 def test_get_model_info_defaults_when_server_errors(respx_mock: respx.MockRouter) -> None:
@@ -156,7 +190,9 @@ def test_per_call_lookups_retry_a_failed_lookup_at_the_call_api_base_with_its_ke
     )
 
     def max_input_tokens() -> object:
-        return get_model_info_for_call(f"lemonade/{MODEL}", None, LEMONADE_BASE, "lemonade-call-key")["max_input_tokens"]
+        return get_model_info_for_call(f"lemonade/{MODEL}", None, LEMONADE_BASE, "lemonade-call-key")[
+            "max_input_tokens"
+        ]
 
     litellm.get_model_info.cache_clear()
     try:

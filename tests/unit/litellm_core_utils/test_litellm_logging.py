@@ -107,7 +107,13 @@ from litellm.types.integrations.custom_logger_v2 import MetadataKind as V2Metada
 from litellm.types.integrations.custom_logger_v2 import Outcome as V2RecordOutcome
 from litellm.types.integrations.custom_logger_v2 import Usage as V2Usage
 from litellm.types.integrations.custom_logger_v2 import UsageRecord as V2UsageRecord
-from litellm.types.llms.openai import AllMessageValues, ResponseAPIUsage, ResponseCompletedEvent, ResponsesAPIResponse
+from litellm.types.llms.openai import (
+    AllMessageValues,
+    ResponseAPIUsage,
+    ResponseCompletedEvent,
+    ResponseIncompleteEvent,
+    ResponsesAPIResponse,
+)
 from litellm.types.mcp import MCPPostCallResponseObject
 from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.rerank import RerankResponse
@@ -5310,8 +5316,10 @@ async def _log_vllm_response_through_a_logging_only_guardrail(
     earlier_chunks: tuple[ModelResponseStream, ...] = (),
     optional_params: Mapping[str, object] = _VLLM_ASKED_FOR_PROMPT_FIELDS,
     text_completion: bool = False,
+    served_reply: str | None = None,
 ) -> tuple[Mapping[str, object], object, ModelResponse | TextCompletionResponse]:
     from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.litellm_core_utils.served_output_texts import record_served_output_texts, served_output_texts
     from litellm.types.guardrails import GuardrailEventHooks
 
     logged: Final[list[tuple[Mapping[str, object], object]]] = []
@@ -5362,6 +5370,8 @@ async def _log_vllm_response_through_a_logging_only_guardrail(
     logging_obj.update_environment_variables(
         litellm_params={"acompletion": is_async}, optional_params=copy.deepcopy(dict(optional_params))
     )
+    if served_reply is not None:
+        record_served_output_texts(logging_obj.model_call_details, served_output_texts(_chat_reply(served_reply)))
 
     for result in (*earlier_chunks, client_response):
         if is_async:
@@ -5371,6 +5381,21 @@ async def _log_vllm_response_through_a_logging_only_guardrail(
 
     assert len(logged) == 1
     return logged[0][0], logged[0][1], client_response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_logging_only_guardrail_that_masks_nothing_keeps_vllm_prompt_fields_on_a_reply_a_post_call_guardrail_masked(
+    is_async: bool, stream: bool
+) -> None:
+    logged_kwargs, logged_response, _ = await _log_vllm_response_through_a_logging_only_guardrail(
+        is_async, stream, False, {"role": "user", "content": "hi"}, served_reply="[MASKED]"
+    )
+
+    assert _reply_text(logged_response) == "[MASKED]"
+    assert _VLLM_PHONE in json.dumps(logged_response, default=str)
+    assert _VLLM_PHONE in json.dumps(logged_kwargs["standard_logging_object"]["response"], default=str)
 
 
 @pytest.mark.asyncio
@@ -6332,6 +6357,831 @@ async def test_a_held_sync_log_runs_its_logging_hooks_on_the_request_before_an_a
 
     assert await asyncio.to_thread(sync_logged.get, timeout=10) == ("<MASKED>",)
     assert hook_saw.get_nowait() == (("my email is jane.doe@example.com",), "ok")
+
+
+_PHONE: Final = "(212) 555-0187"
+_PROMPT_WITH_PHONE: Final = f"Repeat my phone number {_PHONE}"
+_REPLY_WITH_PHONE: Final = f"Your phone number is {_PHONE}"
+_STREAMED_REPLY_KEYS: Final = ("complete_streaming_response", "async_complete_streaming_response")
+
+
+def _phone_masked(text: str) -> str:
+    return text.replace(_PHONE, "<PHONE_NUMBER>")
+
+
+def _chat_reply(content: str) -> ModelResponse:
+    return ModelResponse(
+        model="gpt-4o",
+        choices=[{"message": {"role": "assistant", "content": content}, "finish_reason": "stop", "index": 0}],
+    )
+
+
+def _reply_text(response: object) -> object:
+    return ModelResponse.model_validate(response).choices[0].model_dump()["message"]["content"]
+
+
+@dataclass(frozen=True, slots=True)
+class _LoggedSuccess:
+    kwargs: Mapping[str, object]
+    response_obj: object
+
+    @property
+    def standard_logging_object(self) -> Mapping[str, object]:
+        return TypeAdapter(dict[str, object]).validate_python(self.kwargs["standard_logging_object"])
+
+    @property
+    def streamed_reply_texts(self) -> tuple[object, ...]:
+        return tuple(_reply_text(self.kwargs[key]) for key in _STREAMED_REPLY_KEYS if self.kwargs.get(key) is not None)
+
+
+def _phone_masked_responses_reply(reply: ResponsesAPIResponse) -> ResponsesAPIResponse:
+    return reply.model_copy(
+        update={
+            "output": [type(item).model_validate_json(_phone_masked(item.model_dump_json())) for item in reply.output]
+        }
+    )
+
+
+def _phone_masked_result(result: object) -> object:
+    if isinstance(result, ModelResponse):
+        return ModelResponse(**json.loads(_phone_masked(result.model_dump_json())))
+    if isinstance(result, ResponsesAPIResponse):
+        return _phone_masked_responses_reply(result)
+    if isinstance(result, ResponseCompletedEvent | ResponseIncompleteEvent):
+        return result.model_copy(update={"response": _phone_masked_responses_reply(result.response)})
+    if isinstance(result, dict):
+        return json.loads(_phone_masked(json.dumps(result)))
+    return result
+
+
+def _phone_masking_guardrail(masks: bool) -> CustomLogger:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    class PhoneMaskingGuardrail(CustomGuardrail):
+        def logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            if not masks:
+                return {**kwargs, "scanned": True}, result
+            return (
+                {**kwargs, "messages": json.loads(_phone_masked(json.dumps(kwargs["messages"])))},
+                _phone_masked_result(result),
+            )
+
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            return self.logging_hook(kwargs, result, call_type)
+
+    return PhoneMaskingGuardrail(
+        guardrail_name="mask-phone", default_on=True, event_hook=GuardrailEventHooks.logging_only
+    )
+
+
+def _logging_only_guardrail(
+    hook: Callable[[dict[str, object], object], tuple[dict[str, object], object]],
+) -> CustomLogger:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    class HookGuardrail(CustomGuardrail):
+        def logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            return hook(kwargs, result)
+
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            return hook(kwargs, result)
+
+    return HookGuardrail(guardrail_name="hook", default_on=True, event_hook=GuardrailEventHooks.logging_only)
+
+
+async def _log_through_a_phone_masking_guardrail(
+    is_async: bool, stream: bool, masks: bool, reply: str = _REPLY_WITH_PHONE, served_reply: str | None = None
+) -> tuple[_LoggedSuccess, ModelResponse]:
+    return await _log_through_a_logging_only_guardrail(
+        is_async, stream, _phone_masking_guardrail(masks), reply=reply, served_reply=served_reply
+    )
+
+
+async def _log_through_a_logging_only_guardrail(
+    is_async: bool,
+    stream: bool,
+    guardrail: CustomLogger,
+    reply: str = _REPLY_WITH_PHONE,
+    served_reply: str | None = None,
+    prompt_content: object = _PROMPT_WITH_PHONE,
+) -> tuple[_LoggedSuccess, ModelResponse]:
+    from litellm.litellm_core_utils.served_output_texts import record_served_output_texts, served_output_texts
+
+    logged: Final[list[_LoggedSuccess]] = []
+
+    class RecordingLogger(CustomLogger):
+        def log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(_LoggedSuccess(kwargs, response_obj))
+
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(_LoggedSuccess(kwargs, response_obj))
+
+    callbacks: Final[list[str | Callable[..., object] | CustomLogger]] = [guardrail, RecordingLogger()]
+    client_response: Final = _chat_reply(reply)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": prompt_content}],
+        stream=stream,
+        call_type="acompletion" if is_async else "completion",
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="logging-only-masking",
+        function_id="logging-only-masking",
+        dynamic_success_callbacks=None if is_async else callbacks,
+        dynamic_async_success_callbacks=callbacks if is_async else None,
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": is_async}, optional_params={})
+    record_served_output_texts(
+        logging_obj.model_call_details,
+        served_output_texts(_chat_reply(reply if served_reply is None else served_reply)),
+    )
+
+    if is_async:
+        await logging_obj.async_success_handler(result=client_response)
+    else:
+        logging_obj.success_handler(result=client_response, cache_hit=False)
+
+    assert len(logged) == 1
+    return logged[0], client_response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_logging_only_guardrail_that_masks_the_call_masks_the_standard_logging_payload_too(
+    is_async: bool, stream: bool
+) -> None:
+    logged, client_response = await _log_through_a_phone_masking_guardrail(is_async, stream, masks=True)
+
+    assert logged.standard_logging_object["messages"] == [
+        {"role": "user", "content": _phone_masked(_PROMPT_WITH_PHONE)}
+    ]
+    assert _reply_text(logged.standard_logging_object["response"]) == _phone_masked(_REPLY_WITH_PHONE)
+    assert logged.streamed_reply_texts == ((_phone_masked(_REPLY_WITH_PHONE),) if stream else ())
+    assert _reply_text(logged.response_obj) == _phone_masked(_REPLY_WITH_PHONE)
+    assert _reply_text(client_response) == _REPLY_WITH_PHONE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("strip", [False, True])
+async def test_a_logging_only_guardrail_that_masks_a_prompt_logs_its_image_only_without_strip_base64_files_from_logs(
+    is_async: bool, strip: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    text: Final = {"type": "text", "text": _PROMPT_WITH_PHONE}
+    image: Final = {"type": "image_url", "image_url": {"url": "https://example.com/scan.png"}}
+
+    logged, _ = await _log_through_a_logging_only_guardrail(
+        is_async, False, _phone_masking_guardrail(masks=True), prompt_content=[text, image]
+    )
+
+    masked_text: Final = {"type": "text", "text": _phone_masked(_PROMPT_WITH_PHONE)}
+    assert logged.standard_logging_object["messages"] == [
+        {"role": "user", "content": [masked_text] if strip else [masked_text, image]}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_logging_only_guardrail_that_masks_nothing_leaves_the_standard_logging_payload_as_built(
+    is_async: bool, stream: bool
+) -> None:
+    served_reply: Final = "Your phone number is [rewritten by a post-call guardrail]"
+
+    logged, _ = await _log_through_a_phone_masking_guardrail(is_async, stream, masks=False, served_reply=served_reply)
+
+    assert logged.standard_logging_object["messages"] == [{"role": "user", "content": _PROMPT_WITH_PHONE}]
+    assert _reply_text(logged.standard_logging_object["response"]) == served_reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_logging_only_guardrail_masks_the_reply_a_post_call_guardrail_already_rewrote_for_the_caller(
+    is_async: bool, stream: bool
+) -> None:
+    raw_reply: Final = f"{_REPLY_WITH_PHONE}, card 4111 1111 1111 1111"
+    served_reply: Final = f"{_REPLY_WITH_PHONE}, card <CREDIT_CARD>"
+
+    logged, client_response = await _log_through_a_phone_masking_guardrail(
+        is_async, stream, masks=True, reply=raw_reply, served_reply=served_reply
+    )
+
+    assert _reply_text(logged.standard_logging_object["response"]) == _phone_masked(served_reply)
+    assert _reply_text(client_response) == raw_reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_logging_only_guardrail_with_nothing_left_to_mask_logs_the_reply_a_post_call_guardrail_masked(
+    is_async: bool, stream: bool
+) -> None:
+    served_reply: Final = _phone_masked(_REPLY_WITH_PHONE)
+
+    logged, client_response = await _log_through_a_phone_masking_guardrail(
+        is_async, stream, masks=True, reply=_REPLY_WITH_PHONE, served_reply=served_reply
+    )
+
+    assert _reply_text(logged.response_obj) == served_reply
+    assert logged.streamed_reply_texts == ((served_reply,) if stream else ())
+    assert _reply_text(logged.standard_logging_object["response"]) == served_reply
+    assert _reply_text(client_response) == _REPLY_WITH_PHONE
+
+
+@pytest.mark.asyncio
+async def test_sync_callbacks_of_an_async_call_log_what_an_async_logging_only_guardrail_masked() -> None:
+    from litellm.litellm_core_utils.served_output_texts import record_served_output_texts, served_output_texts
+
+    sync_logged: Final[queue.Queue[_LoggedSuccess]] = queue.Queue()
+
+    class SyncOnlyLogger(CustomLogger):
+        def log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            sync_logged.put_nowait(_LoggedSuccess(kwargs, response_obj))
+
+    start: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": _PROMPT_WITH_PHONE}],
+        stream=False,
+        call_type="acompletion",
+        start_time=start,
+        litellm_call_id="sync-callbacks-after-async-mask",
+        function_id="sync-callbacks-after-async-mask",
+        dynamic_success_callbacks=[SyncOnlyLogger()],
+        dynamic_async_success_callbacks=[_phone_masking_guardrail(masks=True)],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    record_served_output_texts(logging_obj.model_call_details, served_output_texts(_chat_reply(_REPLY_WITH_PHONE)))
+
+    await logging_obj.async_success_handler(result=_chat_reply(_REPLY_WITH_PHONE), start_time=start, end_time=start)
+
+    logged: Final = await asyncio.to_thread(sync_logged.get, timeout=10)
+    assert logged.standard_logging_object["messages"] == [
+        {"role": "user", "content": _phone_masked(_PROMPT_WITH_PHONE)}
+    ]
+    assert _reply_text(logged.standard_logging_object["response"]) == _phone_masked(_REPLY_WITH_PHONE)
+
+
+@pytest.mark.asyncio
+async def test_a_held_sync_log_logs_what_its_logging_only_guardrail_masked_in_the_standard_logging_payload() -> None:
+    sync_logged: Final[queue.Queue[_LoggedSuccess]] = queue.Queue()
+
+    class ReadsBeforeMasking(CustomLogger):
+        def reads_messages_before_masking(self, call_type: str) -> bool:
+            return True
+
+    class SyncOnlyLogger(CustomLogger):
+        def log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            sync_logged.put_nowait(_LoggedSuccess(kwargs, response_obj))
+
+    masking: Final = _phone_masking_guardrail(masks=True)
+    start: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": _PROMPT_WITH_PHONE}],
+        stream=False,
+        call_type="acompletion",
+        start_time=start,
+        litellm_call_id="held-sync-log-masked",
+        function_id="held-sync-log-masked",
+        dynamic_success_callbacks=[SyncOnlyLogger(), masking],
+        dynamic_async_success_callbacks=[masking, ReadsBeforeMasking()],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    client_response: Final = _chat_reply(_REPLY_WITH_PHONE)
+
+    logging_obj.handle_sync_success_callbacks_for_async_calls(result=client_response, start_time=start, end_time=start)
+    await logging_obj.async_success_handler(result=client_response, start_time=start, end_time=start)
+
+    logged: Final = await asyncio.to_thread(sync_logged.get, timeout=10)
+    assert logged.standard_logging_object["messages"] == [
+        {"role": "user", "content": _phone_masked(_PROMPT_WITH_PHONE)}
+    ]
+    assert _reply_text(logged.standard_logging_object["response"]) == _phone_masked(_REPLY_WITH_PHONE)
+    assert _reply_text(client_response) == _REPLY_WITH_PHONE
+
+
+@pytest.mark.asyncio
+async def test_a_logging_only_guardrail_that_masks_a_responses_api_reply_keeps_the_usage_the_payload_logs() -> None:
+    async def logged_response(masks: bool) -> Mapping[str, object]:
+        logged: Final[queue.Queue[_LoggedSuccess]] = queue.Queue()
+
+        class RecordingLogger(CustomLogger):
+            async def async_log_success_event(
+                self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+            ) -> None:
+                logged.put_nowait(_LoggedSuccess(kwargs, response_obj))
+
+        logging_obj: Final = LitellmLogging(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": _PROMPT_WITH_PHONE}],
+            stream=False,
+            call_type="aresponses",
+            start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+            litellm_call_id="responses-masking",
+            function_id="responses-masking",
+            dynamic_async_success_callbacks=[_phone_masking_guardrail(masks), RecordingLogger()],
+        )
+        logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+        await logging_obj.async_success_handler(result=_responses_api_response_with_text(_REPLY_WITH_PHONE))
+        return TypeAdapter(dict[str, object]).validate_python(logged.get_nowait().standard_logging_object["response"])
+
+    masked: Final = await logged_response(masks=True)
+    unmasked: Final = await logged_response(masks=False)
+
+    assert _PHONE not in json.dumps(masked)
+    assert _phone_masked(_REPLY_WITH_PHONE) in json.dumps(masked)
+    assert masked["usage"] == unmasked["usage"]
+
+
+_RESPONSES_TERMINAL_EVENTS: Final = pytest.mark.parametrize(
+    "event_class, event_type",
+    [(ResponseCompletedEvent, "response.completed"), (ResponseIncompleteEvent, "response.incomplete")],
+)
+
+
+def _responses_terminal_event(
+    event_class: type[ResponseCompletedEvent | ResponseIncompleteEvent], event_type: str
+) -> ResponseCompletedEvent | ResponseIncompleteEvent:
+    return event_class.model_validate(
+        {"type": event_type, "response": _responses_api_response_with_text(_REPLY_WITH_PHONE)}
+    )
+
+
+def _responses_reply_text(reply: object) -> str:
+    assert isinstance(reply, ResponsesAPIResponse), reply
+    return reply.output_text
+
+
+@dataclass(frozen=True, slots=True)
+class _LoggedResponsesStream:
+    logged: _LoggedSuccess
+    later_hook_saw: tuple[object, ...]
+
+    @property
+    def streamed_reply_texts(self) -> tuple[str, ...]:
+        return tuple(
+            _responses_reply_text(self.logged.kwargs[key])
+            for key in _STREAMED_REPLY_KEYS
+            if self.logged.kwargs.get(key) is not None
+        )
+
+
+async def _log_a_streamed_responses_reply(
+    is_async: bool,
+    guardrail: CustomLogger,
+    event: ResponseCompletedEvent | ResponseIncompleteEvent,
+    served_as_chat: bool = False,
+) -> _LoggedResponsesStream:
+    logged: Final[list[_LoggedSuccess]] = []
+    later_hook_saw: Final[list[object]] = []
+
+    class RecordingLogger(CustomLogger):
+        def log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(_LoggedSuccess(kwargs, response_obj))
+
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(_LoggedSuccess(kwargs, response_obj))
+
+    class LaterLoggingHook(CustomLogger):
+        def logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            later_hook_saw.append(result)
+            return kwargs, result
+
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            return self.logging_hook(kwargs, result, call_type)
+
+    callbacks: Final[list[str | Callable[..., object] | CustomLogger]] = [
+        guardrail,
+        LaterLoggingHook(),
+        RecordingLogger(),
+    ]
+    async_call_type, sync_call_type = ("acompletion", "completion") if served_as_chat else ("aresponses", "responses")
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": _PROMPT_WITH_PHONE}],
+        stream=True,
+        call_type=async_call_type if is_async else sync_call_type,
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="streamed-responses-masking",
+        function_id="streamed-responses-masking",
+        dynamic_success_callbacks=None if is_async else callbacks,
+        dynamic_async_success_callbacks=callbacks if is_async else None,
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": is_async}, optional_params={})
+    if served_as_chat:
+        logging_obj.record_bridged_chat_request({"stream": True}, {})
+
+    if is_async:
+        await logging_obj.async_success_handler(result=event)
+    else:
+        logging_obj.success_handler(result=event, cache_hit=False)
+
+    assert len(logged) == 1
+    return _LoggedResponsesStream(logged[0], tuple(later_hook_saw))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@_RESPONSES_TERMINAL_EVENTS
+async def test_a_logging_only_guardrail_masks_a_streamed_responses_api_reply_and_hands_on_its_terminal_event_masked(
+    is_async: bool, event_class: type[ResponseCompletedEvent | ResponseIncompleteEvent], event_type: str
+) -> None:
+    event: Final = _responses_terminal_event(event_class, event_type)
+
+    stream: Final = await _log_a_streamed_responses_reply(is_async, _phone_masking_guardrail(masks=True), event)
+
+    logged_response: Final = json.dumps(stream.logged.standard_logging_object["response"])
+    assert _PHONE not in logged_response
+    assert _phone_masked(_REPLY_WITH_PHONE) in logged_response
+    assert stream.streamed_reply_texts == (_phone_masked(_REPLY_WITH_PHONE),)
+    assert _responses_reply_text(stream.logged.response_obj) == _phone_masked(_REPLY_WITH_PHONE)
+    (handed_on,) = stream.later_hook_saw
+    assert type(handed_on) is event_class
+    assert isinstance(handed_on, event_class)
+    assert handed_on.response.output_text == _phone_masked(_REPLY_WITH_PHONE)
+    assert event.response.output_text == _REPLY_WITH_PHONE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_a_logging_only_guardrail_that_masks_the_terminal_event_masks_a_chat_stream_served_by_the_responses_api(
+    is_async: bool,
+) -> None:
+    event: Final = _responses_terminal_event(ResponseCompletedEvent, "response.completed")
+
+    stream: Final = await _log_a_streamed_responses_reply(
+        is_async, _phone_masking_guardrail(masks=True), event, served_as_chat=True
+    )
+
+    assert _reply_text(stream.logged.standard_logging_object["response"]) == _phone_masked(_REPLY_WITH_PHONE)
+    assert stream.logged.streamed_reply_texts == (_phone_masked(_REPLY_WITH_PHONE),)
+    assert _reply_text(stream.logged.response_obj) == _phone_masked(_REPLY_WITH_PHONE)
+    assert event.response.output_text == _REPLY_WITH_PHONE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@_RESPONSES_TERMINAL_EVENTS
+async def test_a_logging_only_guardrail_that_masks_nothing_hands_on_the_streamed_responses_api_terminal_event_itself(
+    is_async: bool, event_class: type[ResponseCompletedEvent | ResponseIncompleteEvent], event_type: str
+) -> None:
+    event: Final = _responses_terminal_event(event_class, event_type)
+
+    stream: Final = await _log_a_streamed_responses_reply(is_async, _phone_masking_guardrail(masks=False), event)
+
+    (handed_on,) = stream.later_hook_saw
+    assert handed_on is event
+    assert stream.streamed_reply_texts == (_REPLY_WITH_PHONE,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@_RESPONSES_TERMINAL_EVENTS
+async def test_a_logging_only_guardrail_hook_gets_the_streamed_responses_api_terminal_event_not_the_reply_inside_it(
+    is_async: bool, event_class: type[ResponseCompletedEvent | ResponseIncompleteEvent], event_type: str
+) -> None:
+    received: Final[list[object]] = []
+    event: Final = _responses_terminal_event(event_class, event_type)
+
+    def records_the_reply(
+        kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+        result: object,
+    ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+        received.append(result)
+        return kwargs, result
+
+    await _log_a_streamed_responses_reply(is_async, _logging_only_guardrail(records_the_reply), event)
+
+    (hook_input,) = received
+    assert type(hook_input) is event_class
+    assert hook_input == event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_a_logging_only_guardrail_that_returns_an_equal_copy_of_a_streamed_responses_api_event_hands_on_the_event(
+    is_async: bool,
+) -> None:
+    event: Final = _responses_terminal_event(ResponseCompletedEvent, "response.completed")
+
+    stream: Final = await _log_a_streamed_responses_reply(
+        is_async, _logging_only_guardrail(lambda kwargs, result: (kwargs, copy.deepcopy(result))), event
+    )
+
+    (handed_on,) = stream.later_hook_saw
+    assert handed_on is event
+    assert stream.streamed_reply_texts == (_REPLY_WITH_PHONE,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masks, action", [(True, "masked"), (False, "passed")])
+async def test_guardrail_action_metrics_count_a_streamed_responses_api_reply_as_masked_only_when_the_guardrail_masked_it(
+    monkeypatch: pytest.MonkeyPatch, masks: bool, action: str
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+
+    recorded: Final[list[tuple[str, str, str]]] = []
+
+    class GuardrailActionRecorder(PrometheusLogger):
+        @property
+        def guardrail_action_metrics_enabled(self) -> bool:
+            return True
+
+        @property
+        def guardrail_action_pattern_enabled(self) -> bool:
+            return False
+
+        def record_guardrail_action_metrics(
+            self,
+            guardrail_name: str,
+            action: str,
+            patterns: Sequence[str] = (),
+            team_alias: str = "",
+            api_key_alias: str = "",
+            hook_type: str = "",
+        ) -> None:
+            recorded.append((guardrail_name, hook_type, action))
+
+    monkeypatch.setattr(litellm, "callbacks", [GuardrailActionRecorder.__new__(GuardrailActionRecorder)])
+
+    await _log_a_streamed_responses_reply(
+        True, _phone_masking_guardrail(masks), _responses_terminal_event(ResponseCompletedEvent, "response.completed")
+    )
+
+    assert recorded == [("mask-phone", "logging_only", action)]
+
+
+class _Unencodable:
+    pass
+
+
+@pytest.mark.asyncio
+async def test_a_logging_only_guardrail_that_masks_a_reply_holding_a_value_json_cannot_encode_logs_the_masked_reply() -> (
+    None
+):
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    logged: Final[list[_LoggedSuccess]] = []
+
+    class RecordingLogger(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(_LoggedSuccess(kwargs, response_obj))
+
+    class ReplyMaskingGuardrail(CustomGuardrail):
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            assert isinstance(result, ModelResponse), result
+            return kwargs, result.model_copy(update={"choices": _chat_reply(_phone_masked(_REPLY_WITH_PHONE)).choices})
+
+    client_response: Final = ModelResponse(
+        model="gpt-4o",
+        choices=[{"message": {"role": "assistant", "content": _REPLY_WITH_PHONE}, "finish_reason": "stop", "index": 0}],
+        provider_handle=_Unencodable(),
+    )
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": _PROMPT_WITH_PHONE}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="unencodable-reply-masking",
+        function_id="unencodable-reply-masking",
+        dynamic_async_success_callbacks=[
+            ReplyMaskingGuardrail(
+                guardrail_name="mask-reply", default_on=True, event_hook=GuardrailEventHooks.logging_only
+            ),
+            RecordingLogger(),
+        ],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+
+    await logging_obj.async_success_handler(result=client_response)
+
+    (success,) = logged
+    assert _reply_text(success.standard_logging_object["response"]) == _phone_masked(_REPLY_WITH_PHONE)
+    assert _reply_text(client_response) == _REPLY_WITH_PHONE
+
+
+@pytest.mark.asyncio
+async def test_a_stream_reply_the_logger_cannot_assemble_leaves_the_assembled_reply_logged_and_passes_the_masked_one_on() -> (
+    None
+):
+    from litellm.litellm_core_utils.litellm_logging import _LogHookRun
+
+    assembled: Final = _chat_reply(_REPLY_WITH_PHONE)
+    built: Final = {"messages": [{"role": "user", "content": "hi"}], "response": assembled.model_dump()}
+    event: Final = {"type": "response.output_text.done", "text": _REPLY_WITH_PHONE}
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="unassembled-stream-reply",
+        function_id="unassembled-stream-reply",
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    logging_obj.model_call_details = {
+        **logging_obj.model_call_details,
+        "async_complete_streaming_response": assembled,
+        "standard_logging_object": built,
+    }
+    run: Final = _LogHookRun(details=logging_obj.model_call_details, result=event)
+
+    await logging_obj._async_logging_hook(run, _phone_masking_guardrail(masks=True))
+
+    assert run.result == {**event, "text": _phone_masked(_REPLY_WITH_PHONE)}
+    assert run.details["async_complete_streaming_response"] is assembled
+    assert run.details["standard_logging_object"] == built
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_a_logging_only_guardrail_that_rewrites_the_messages_into_its_own_type_logs_that_rewrite(
+    is_async: bool,
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import _LogHookRun
+
+    @dataclass(frozen=True, slots=True)
+    class RedactedPrompt:
+        text: str
+
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": _PROMPT_WITH_PHONE}],
+        stream=False,
+        call_type="acompletion" if is_async else "completion",
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="messages-rewritten-into-a-custom-type",
+        function_id="messages-rewritten-into-a-custom-type",
+    )
+    logging_obj.model_call_details = {
+        **logging_obj.model_call_details,
+        "standard_logging_object": {"messages": [{"role": "user", "content": _PROMPT_WITH_PHONE}], "response": {}},
+    }
+    run: Final = _LogHookRun(details=logging_obj.model_call_details, result=_chat_reply("ok"))
+    guardrail: Final = _logging_only_guardrail(
+        lambda kwargs, result: ({**kwargs, "messages": RedactedPrompt(_phone_masked(_PROMPT_WITH_PHONE))}, result)
+    )
+
+    hooked: Final = (
+        await logging_obj._async_logging_hook_run(run, guardrail)
+        if is_async
+        else logging_obj._sync_logging_hook_run(run, guardrail)
+    )
+
+    assert hooked is not None
+    assert TypeAdapter(dict[str, object]).validate_python(hooked.details["standard_logging_object"])["messages"] == (
+        RedactedPrompt(_phone_masked(_PROMPT_WITH_PHONE))
+    )
+
+
+def _masks_the_prompt_in_place(
+    kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+    result: object,
+) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+    messages: Final = kwargs["messages"]
+    assert isinstance(messages, list)
+    messages[0]["content"] = _phone_masked(_PROMPT_WITH_PHONE)
+    return kwargs, result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_logging_only_guardrail_that_masks_the_messages_in_place_masks_the_logged_messages(
+    is_async: bool, stream: bool
+) -> None:
+    logged, _ = await _log_through_a_logging_only_guardrail(
+        is_async, stream, _logging_only_guardrail(_masks_the_prompt_in_place)
+    )
+
+    assert logged.standard_logging_object["messages"] == [
+        {"role": "user", "content": _phone_masked(_PROMPT_WITH_PHONE)}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_a_logging_only_guardrail_that_returns_an_equal_copy_of_the_reply_logs_the_original_reply(
+    is_async: bool,
+) -> None:
+    logged, client_response = await _log_through_a_logging_only_guardrail(
+        is_async, False, _logging_only_guardrail(lambda kwargs, result: (kwargs, copy.deepcopy(result)))
+    )
+
+    assert logged.response_obj is client_response
+    assert _reply_text(logged.standard_logging_object["response"]) == _REPLY_WITH_PHONE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_a_logging_only_guardrail_that_changes_nothing_never_serializes_the_prompt_or_the_reply(
+    is_async: bool,
+) -> None:
+    from pydantic import model_serializer
+
+    from litellm.litellm_core_utils.litellm_logging import _LogHookRun
+
+    serialized: Final[list[str]] = []
+
+    class SerializationCountingImage(BaseModel):
+        url: str
+
+        @model_serializer
+        def counted(self) -> dict[str, str]:
+            serialized.append(type(self).__name__)
+            return {"url": self.url}
+
+    image: Final = SerializationCountingImage(url=f"data:image/png;base64,{'A' * 4 * 1024 * 1024}")
+    reply: Final = ModelResponse(
+        model="gpt-4o",
+        choices=[{"message": {"role": "assistant", "content": "a cat"}, "finish_reason": "stop", "index": 0}],
+        provider_image=image,
+    )
+    built: Final = {"messages": [], "response": {}}
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion" if is_async else "completion",
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="unchanged-content-not-serialized",
+        function_id="unchanged-content-not-serialized",
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": is_async}, optional_params={})
+    logging_obj.model_call_details = {
+        **logging_obj.model_call_details,
+        "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": image}]}],
+        "standard_logging_object": built,
+    }
+    run: Final = _LogHookRun(details=logging_obj.model_call_details, result=reply)
+    guardrail: Final = _logging_only_guardrail(lambda kwargs, result: (kwargs, result))
+
+    hooked: Final = (
+        await logging_obj._async_logging_hook_run(run, guardrail)
+        if is_async
+        else logging_obj._sync_logging_hook_run(run, guardrail)
+    )
+
+    assert serialized == []
+    assert hooked is not None
+    assert hooked.result is reply
+    assert hooked.details["standard_logging_object"] == built
 
 
 def test_get_user_agent_tags():
@@ -10534,6 +11384,25 @@ def test_get_error_information_logs_http_status_for_context_window_overflow():
     info = StandardLoggingPayloadSetup.get_error_information(original_exception=overflow)
 
     assert (overflow.code, info["error_code"]) == ("context_length_exceeded", "400")
+
+
+def test_get_error_information_keeps_overflow_code_when_the_error_has_no_http_status():
+    """A streamed reply that overflows after HTTP 200 raises an error with the overflow
+    code and no status, so the code is the only error code there is to log."""
+    import httpx
+    import openai
+
+    from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+
+    mid_stream_overflow = openai.APIError(
+        message="This model's maximum context length is 8192 tokens",
+        request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"),
+        body={"code": "context_length_exceeded"},
+    )
+
+    info = StandardLoggingPayloadSetup.get_error_information(original_exception=mid_stream_overflow)
+
+    assert (getattr(mid_stream_overflow, "status_code", None), info["error_code"]) == (None, "context_length_exceeded")
 
 
 def test_get_error_information_prefers_message_attribute_over_empty_str():

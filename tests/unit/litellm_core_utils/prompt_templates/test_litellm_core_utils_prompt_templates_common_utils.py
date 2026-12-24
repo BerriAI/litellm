@@ -1743,3 +1743,22 @@ def test_defs_expand_past_counts_only_the_definitions_the_schema_body_reaches() 
 
     assert defs_expand_past({"anyOf": [{"$ref": "#/$defs/Level0"}, {"type": "null"}], "$defs": doubling}, 10_000_000)
     assert not defs_expand_past({"anyOf": [{"type": "string"}, {"type": "null"}], "$defs": doubling}, 10_000_000)
+
+
+def test_anthropic_pdf_check_reads_the_media_type_without_copying_the_document() -> None:
+    data: Final = "A" * (8 * 1024 * 1024)
+    messages: Final = (
+        {
+            "role": "user",
+            "content": [{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}}],
+        },
+    )
+    tracemalloc.start()
+    try:
+        found: Final = common_utils.messages_have_anthropic_pdf_document(messages)
+        peak_bytes: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert found
+    assert peak_bytes < len(data)
