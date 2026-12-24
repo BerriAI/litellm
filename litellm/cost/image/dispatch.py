@@ -248,6 +248,33 @@ def _runwayml_image_cost(
     )
 
 
+def _bedrock_image_cost(
+    model: str, image_response: ImageResponse, size: str, optional_params: Mapping[str, object] | None
+) -> float:
+    """The cost from the Rust cost core, else from the Bedrock model family's calculator."""
+    from litellm.cost.image.providers.bedrock import cost_calculator as bedrock_image_cost_calculator
+
+    steps: Final = (optional_params or {}).get("steps")
+    rust_cost: Final = (
+        rust_image_cost(
+            model,
+            litellm.LlmProviders.BEDROCK.value,
+            {"returned_images": len(image_response.data or ()), "requested_size": size, "steps": steps},
+        )
+        # a step count that is not a whole number is compared by Python its own way
+        if steps is None or (type(steps) is int and steps >= 0)
+        else None
+    )
+    if rust_cost is not None:
+        return rust_cost
+    return bedrock_image_cost_calculator(
+        model=model,
+        size=size,
+        image_response=image_response,
+        optional_params=None if optional_params is None else dict(optional_params),
+    )
+
+
 def _model_priced_image_cost(
     custom_llm_provider: str | None,
     model: str,
@@ -312,9 +339,6 @@ class CostCalculatorUtils:
         from litellm.cost.image.providers.azure_ai import (
             cost_calculator as azure_ai_image_cost_calculator,
         )
-        from litellm.cost.image.providers.bedrock import (
-            cost_calculator as bedrock_image_cost_calculator,
-        )
         from litellm.cost.image.providers.gemini import (
             cost_calculator as gemini_image_cost_calculator,
         )
@@ -361,12 +385,7 @@ class CostCalculatorUtils:
                 )
         elif custom_llm_provider == litellm.LlmProviders.BEDROCK.value:
             if isinstance(completion_response, ImageResponse):
-                return bedrock_image_cost_calculator(
-                    model=model,
-                    size=resolved_size,
-                    image_response=completion_response,
-                    optional_params=None if optional_params is None else dict(optional_params),
-                )
+                return _bedrock_image_cost(model, completion_response, resolved_size, optional_params)
             raise TypeError("completion_response must be of type ImageResponse for bedrock image cost calculation")
         elif custom_llm_provider == litellm.LlmProviders.GEMINI.value:
             if call_type in (
