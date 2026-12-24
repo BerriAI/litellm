@@ -63,7 +63,12 @@ def _settings(**overrides) -> ScheduledJobStaggerSettings:
 
 
 def _stagger(scheduler: AsyncIOScheduler, identity: str = "pod-a:1", **overrides):
-    return apply_scheduled_job_stagger(scheduler=scheduler, settings=_settings(**overrides), identity=identity)
+    return apply_scheduled_job_stagger(
+        scheduler=scheduler,
+        settings=_settings(**overrides),
+        owner_election_available=True,
+        identity=identity,
+    )
 
 
 def _fire_times(trigger, start: datetime, steps: int) -> tuple[datetime, ...]:
@@ -237,6 +242,7 @@ def test_a_job_registered_after_startup_still_gets_its_offset():
         trigger=base,
         period_seconds=3600,
         settings=_settings(),
+        owner_election_available=True,
         identity="pod-a:1",
     )
     start = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
@@ -311,7 +317,7 @@ def test_job_timing_is_logged_with_scheduled_and_actual_start(caplog):
 # Single-owner jobs: same instant on every replica, different instant per job
 
 
-def _single_owner_offsets(job_id: str, **overrides) -> list[int]:
+def _single_owner_offsets(job_id: str, *, owner_election_available: bool = True, **overrides) -> list[int]:
     return [
         _offset_for(
             job_id=job_id,
@@ -319,6 +325,7 @@ def _single_owner_offsets(job_id: str, **overrides) -> list[int]:
             staggerable=True,
             settings=_settings(**overrides),
             identity=identity,
+            owner_election_available=owner_election_available,
         )
         for identity in ("pod-a:1", "pod-b:1", "pod-c:1", "pod-a:2")
     ]
@@ -334,6 +341,13 @@ def test_every_replica_of_a_single_owner_job_shares_one_instant(job_id: str):
     day. Firing them together is what lets the election settle it.
     """
     assert len(set(_single_owner_offsets(job_id))) == 1
+
+
+@pytest.mark.parametrize("job_id", sorted(SINGLE_OWNER_JOB_IDS))
+def test_a_single_owner_job_stays_spread_when_no_election_can_run(job_id: str):
+    """Without Redis the lease is never taken and every replica runs the body, so sharing
+    one instant would start the same unguarded work everywhere at once."""
+    assert len(set(_single_owner_offsets(job_id, owner_election_available=False))) > 1
 
 
 @pytest.mark.parametrize("job_id", ("update_spend_job", "periodic_reload_job", "update_gateway_requests_job"))
@@ -377,6 +391,7 @@ def test_an_operator_offset_override_still_wins_for_a_single_owner_job():
         staggerable=True,
         settings=_settings(offsets={"key_rotation_job": 17}),
         identity="pod-a:1",
+        owner_election_available=True,
     )
 
     assert overridden == 17

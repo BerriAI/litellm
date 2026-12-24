@@ -359,7 +359,7 @@ from litellm.proxy.common_utils.scheduled_job_stagger import (
     parse_stagger_settings,
     stagger_trigger,
 )
-from litellm.proxy.common_utils.single_owner_job import JobRole, claim_once_per_window
+from litellm.proxy.common_utils.single_owner_job import JobRole, can_elect_owner, claim_once_per_window
 from litellm.proxy.common_utils.swagger_utils import ERROR_RESPONSES
 from litellm.proxy.common_utils.timezone_utils import (
     get_budget_reset_settings,
@@ -6361,6 +6361,9 @@ class ProxyConfig:
                             trigger=IntervalTrigger(seconds=interval_seconds),
                             period_seconds=interval_seconds,
                             settings=parse_stagger_settings(general_settings),
+                            owner_election_available=can_elect_owner(
+                                proxy_logging_obj.db_spend_update_writer.pod_lock_manager
+                            ),
                         ),
                         args=[prisma_client],
                         id="spend_log_cleanup_job",
@@ -9211,6 +9214,7 @@ class ProxyStartupEvent:
         apply_scheduled_job_stagger(
             scheduler=scheduler,
             settings=parse_stagger_settings(general_settings),
+            owner_election_available=can_elect_owner(proxy_logging_obj.db_spend_update_writer.pod_lock_manager),
         )
 
         # Start the scheduler immediately without processing backlogs

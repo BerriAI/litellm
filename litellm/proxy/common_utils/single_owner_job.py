@@ -98,6 +98,10 @@ class WhenLockUnavailable(Enum):
     SKIP = "skip"
 
 
+def can_elect_owner(pod_lock_manager: PodLockManager | None) -> bool:
+    return pod_lock_manager is not None and pod_lock_manager.redis_cache is not None
+
+
 async def run_as_single_owner(
     *,
     pod_lock_manager: PodLockManager | None,
@@ -122,7 +126,7 @@ async def run_as_single_owner(
     the run.
     """
     manager: Final = pod_lock_manager
-    if manager is None or manager.redis_cache is None:
+    if manager is None or not can_elect_owner(manager):
         return await run(JobLease.UNGUARDED)
 
     lease: Final = await _acquire(
