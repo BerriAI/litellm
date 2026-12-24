@@ -112,6 +112,9 @@ class AmazonAnthropicClaudeMessagesConfig(
     def should_strip_malformed_billing_metadata(self) -> bool:
         return True
 
+    def should_strip_only_leading_billing_metadata(self) -> bool:
+        return True
+
     def tools_for_upstream(self, tools: Sequence[object], model: str, drop_params: object) -> Sequence[object]:
         return tools
 
@@ -805,7 +808,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         if isinstance(existing_output_config, dict):
             anthropic_messages_request["output_config"] = dict(existing_output_config)
         apply_bedrock_invoke_structured_output(
-            model=model,
+            model=bedrock_capability_model(model, getattr(litellm_params, "base_model", None)),
             request_body=anthropic_messages_request,
             model_info=_MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
         )

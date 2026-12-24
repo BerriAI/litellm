@@ -4,6 +4,7 @@ import copy
 import inspect
 import json
 import socket
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from datetime import datetime, time, timezone
 from pathlib import Path
@@ -33,6 +34,7 @@ from litellm.proxy._types import (
     ReconcileOutcome,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.model_checks import AvailableModels
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.management_endpoints.model_management_endpoints import (
@@ -40,8 +42,10 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (
     ModelManagementAuthChecks,
     _effective_strategy_router_params,
     _get_team_deployments,
+    _ModelRowChangedBeforeLock,
     _raise_if_model_update_adds_missing_rate_limits,
     _raise_if_rate_limits_required_but_missing,
+    _update_team_model_in_db,
     clear_cache,
     compare_fleet_model,
     delete_team_models,
@@ -3115,8 +3119,8 @@ class TestModelInfoEndpoint:
             patch("litellm.proxy.proxy_server.llm_router") as mock_router,
             patch("litellm.proxy.proxy_server.general_settings", {}),
             patch(
-                "litellm.proxy.utils.get_available_models_for_user",
-                new=AsyncMock(return_value=["gpt-4", "claude-3", "gpt-3.5-turbo"]),
+                "litellm.proxy.utils.get_available_model_listing_for_user",
+                new=AsyncMock(return_value=AvailableModels(("gpt-4", "claude-3", "gpt-3.5-turbo"))),
             ),
             patch("litellm.get_llm_provider", return_value=(None, "openai", None, None)),
         ):
@@ -3154,8 +3158,8 @@ class TestModelInfoEndpoint:
             patch("litellm.proxy.proxy_server.llm_router") as mock_router,
             patch("litellm.proxy.proxy_server.general_settings", {}),
             patch(
-                "litellm.proxy.utils.get_available_models_for_user",
-                new=AsyncMock(return_value=["gpt-4"]),
+                "litellm.proxy.utils.get_available_model_listing_for_user",
+                new=AsyncMock(return_value=AvailableModels(("gpt-4",))),
             ),
         ):
             mock_router.get_fully_blocked_model_names.return_value = set()
@@ -3189,8 +3193,8 @@ class TestModelInfoEndpoint:
             patch("litellm.proxy.proxy_server.llm_router") as mock_router,
             patch("litellm.proxy.proxy_server.general_settings", {}),
             patch(
-                "litellm.proxy.utils.get_available_models_for_user",
-                new=AsyncMock(return_value=["team-model-1"]),
+                "litellm.proxy.utils.get_available_model_listing_for_user",
+                new=AsyncMock(return_value=AvailableModels(("team-model-1",))),
             ),
             patch("litellm.get_llm_provider", return_value=(None, "custom", None, None)),
         ):
@@ -4270,6 +4274,51 @@ def test_model_info_page_shows_and_does_not_pin_limits_read_from_the_provider(
     assert {(request.url.host, request.headers.get("authorization")) for request in provider_lookups} == {
         (host, authorization)
     }
+
+
+@pytest.mark.parametrize("team_id", [None, "team-1"])
+async def test_saving_the_model_info_page_leaves_the_event_loop_free_while_the_model_server_answers(
+    team_id: str | None, monkeypatch: pytest.MonkeyPatch
+):
+    """The server only answers once the event loop has run something else."""
+    asked_while_loop_ran: Final = threading.Barrier(2)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked_while_loop_ran.wait(timeout=5)
+        return httpx.Response(200, json={"max_input_tokens": 32768})
+
+    async def write_row(row: Mapping[str, object]) -> _ModelRowChangedBeforeLock:
+        written.append(row)
+        return _ModelRowChangedBeforeLock()
+
+    written: Final[list[Mapping[str, object]]] = []
+    with httpx.Client(transport=httpx.MockTransport(answer)) as client:
+        monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=client))
+        await asyncio.gather(
+            _update_team_model_in_db(
+                db_model=Deployment(
+                    model_name="local",
+                    litellm_params=LiteLLM_Params(
+                        model=f"lemonade/unlisted-{uuid.uuid4().hex}", api_base="http://own.test"
+                    ),
+                    model_info=ModelInfo(id="m1", team_id=team_id),
+                ),
+                patch_data=updateDeployment(
+                    model_info=ModelInfo.model_validate(
+                        {"id": "m1", "team_id": team_id, "key": "shown", "max_input_tokens": 32768, "tpm": 5}
+                    )
+                ),
+                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+                prisma_client=MagicMock(),
+                write_row=write_row,
+                authorized_destination=LiteLLM_TeamTable(team_id=team_id) if team_id is not None else None,
+            ),
+            asyncio.to_thread(asked_while_loop_ran.wait, timeout=5),
+        )
+
+    (row,) = written
+    stored: Final = json.loads(row["model_info"])
+    assert (stored.get("tpm"), stored.get("max_input_tokens")) == (5, None)
 
 
 def test_model_info_page_reads_lemonade_limits_from_the_server_a_named_credential_holds(

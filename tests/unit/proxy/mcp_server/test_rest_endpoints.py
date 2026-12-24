@@ -2606,6 +2606,7 @@ class TestCallToolRestAPI:
         assert logging_obj.model_call_details["mcp_tool_call_metadata"] == {
             "name": "demo-tool",
             "mcp_server_name": "Example server",
+            "mcp_server_id": "server-1",
         }
 
     @pytest.mark.parametrize(

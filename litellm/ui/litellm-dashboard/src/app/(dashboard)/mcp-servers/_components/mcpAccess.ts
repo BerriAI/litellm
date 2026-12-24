@@ -1,4 +1,4 @@
-import { AUTH_TYPE, TRANSPORT, type MCPServer } from "@/components/mcp_tools/types";
+import { AUTH_TYPE, MCP_OAUTH2_FLOW_M2M, TRANSPORT, type MCPServer } from "@/components/mcp_tools/types";
 import { hasPermission, type PermissionName, type Permissions } from "@/utils/permissions";
 import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
 
@@ -25,6 +25,8 @@ const PROXY_ADMIN_AUTH_TYPES: ReadonlySet<string> = new Set([
   AUTH_TYPE.AWS_SIGV4,
 ]);
 
+const CALLER_TOKEN_AUTH_TYPES: ReadonlySet<string> = new Set([AUTH_TYPE.TRUE_PASSTHROUGH, AUTH_TYPE.OAUTH_DELEGATE]);
+
 export const canChooseAuthType = (authType: string, editable: ReadonlySet<EditGroup>): boolean =>
   editable.has("proxy_admin") || !PROXY_ADMIN_AUTH_TYPES.has(authType);
 
@@ -34,7 +36,7 @@ export const canDecideSubmission = (
   userId: string | null,
 ): boolean => {
   if (isFullAdmin) return true;
-  const submittedByAnotherUser = !!submitted_by && submitted_by !== userId;
+  const submittedByAnotherUser = !!submitted_by && userId !== null && submitted_by !== userId;
   return canDecideSubmissions && approval_status === "pending_review" && submittedByAnotherUser;
 };
 
@@ -74,14 +76,32 @@ export const groupOfField = (name: string): EditGroup => FIELD_GROUP.get(name.sp
 
 export const groupOfInfo = (key: string): EditGroup => INFO_GROUP.get(key) ?? "proxy_admin";
 
-export const editableGroups = (managesEverything: boolean, permissions: Permissions): ReadonlySet<EditGroup> =>
+type ServerSettings = Partial<Pick<MCPServer, "transport" | "auth_type" | "oauth2_flow">>;
+
+// Mirrors the server's rule: such a server acts with the gateway's own power, so only a proxy admin edits its connection.
+const actsAsGateway = ({ transport, auth_type, oauth2_flow }: ServerSettings): boolean =>
+  PROXY_ADMIN_TRANSPORTS.has(transport ?? "") ||
+  PROXY_ADMIN_AUTH_TYPES.has(auth_type ?? "") ||
+  oauth2_flow === MCP_OAUTH2_FLOW_M2M;
+
+export const editableGroups = (
+  managesEverything: boolean,
+  permissions: Permissions,
+  server: ServerSettings = {},
+): ReadonlySet<EditGroup> =>
   managesEverything
     ? EVERY_GROUP
     : new Set(
-        GROUP_PERMISSIONS.filter(([, names]) => names.every((name) => hasPermission(permissions, name))).map(
-          ([group]) => group,
-        ),
+        GROUP_PERMISSIONS.filter(
+          ([group, names]) =>
+            names.every((name) => hasPermission(permissions, name)) &&
+            !(group === "connection" && actsAsGateway(server)),
+        ).map(([group]) => group),
       );
+
+/** No role approves a server that acts as the gateway or passes on a caller's token. */
+export const roleMayApprove = (server: ServerSettings): boolean =>
+  !actsAsGateway(server) && !CALLER_TOKEN_AUTH_TYPES.has(server.auth_type ?? "");
 
 export const mcpPageAccess = (
   role: string | null,

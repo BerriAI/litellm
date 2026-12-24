@@ -154,6 +154,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     message_has_gemini_slices,
     message_without_gemini_slices,
     messages_have_pdf_file_part,
+    messages_have_user_turn,
     messages_without_pdf_file_parts,
 )
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
@@ -196,6 +197,7 @@ from litellm.llms.bedrock.common_utils import (
     for_bedrock_json_tool_retry,
     invoke_model_with_base_model_provider,
     is_bedrock_service_tier_rejection,
+    requests_native_output,
     with_prompt_template_for_routed_model,
     without_bedrock_route_prefix,
 )
@@ -584,7 +586,7 @@ def _declared_pdf_input_support(
             return _cost_map_pdf_input_support(model, custom_llm_provider)
 
 
-def _pdf_input_unreadable(
+def pdf_input_unreadable(
     model: str,
     custom_llm_provider: str,
     model_info: Mapping[str, object] | None,
@@ -600,6 +602,12 @@ def _pdf_input_unreadable(
             return False
 
 
+def pdf_only_request_error(model: str, custom_llm_provider: str) -> str:
+    return (
+        f"{custom_llm_provider}/{model} does not accept PDF input, and no user message is left once the PDF is dropped"
+    )
+
+
 def _messages_without_unreadable_pdfs(
     messages: Sequence[AllMessageValues],
     model: str,
@@ -608,7 +616,7 @@ def _messages_without_unreadable_pdfs(
     base_model: str | None,
     drop_params: bool,
 ) -> tuple[AllMessageValues, ...] | None:
-    if not messages_have_pdf_file_part(messages) or not _pdf_input_unreadable(
+    if not messages_have_pdf_file_part(messages) or not pdf_input_unreadable(
         model, custom_llm_provider, model_info, base_model, drop_params
     ):
         return None
@@ -622,12 +630,9 @@ def _messages_without_unreadable_pdfs(
             llm_provider=custom_llm_provider,
         )
     readable_messages: Final = messages_without_pdf_file_parts(messages)
-    if not any(message["role"] == "user" for message in readable_messages):
+    if not messages_have_user_turn(readable_messages):
         raise litellm.BadRequestError(
-            message=(
-                f"{custom_llm_provider}/{model} does not accept PDF input, "
-                "and no user message is left once the PDF is dropped"
-            ),
+            message=pdf_only_request_error(model, custom_llm_provider),
             model=model,
             llm_provider=custom_llm_provider,
         )
@@ -3748,12 +3753,37 @@ def _buffered_stream_fallback(
 
 def _native_output_attempt_timeout(
     ctx: CompletionDispatchContext, fallback: NativeOutputFallback | None
-) -> float | str | httpx.Timeout | None:
+) -> float | httpx.Timeout | None:
     if fallback is None:
         return ctx.timeout
     retry_timeout: Final = ctx.timeout_for_optional_params(fallback.optional_params)
     ctx.logging.record_applied_timeout(retry_timeout)
     return retry_timeout
+
+
+def _complete_bedrock_mantle(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    requested_params: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(ctx.optional_params)
+
+    def mantle_attempt(fallback: NativeOutputFallback | None) -> NativeOutputAttemptResult:
+        if fallback is None:
+            return _complete_with_provider_config(ctx)
+        return _complete_with_provider_config(
+            replace(
+                ctx,
+                optional_params=dict(fallback.optional_params),
+                litellm_params=dict(fallback.litellm_params),
+                timeout=_native_output_attempt_timeout(ctx, fallback),
+            )
+        )
+
+    return call_with_native_output_fallback(
+        mantle_attempt,
+        partial(_native_output_fallback, ctx, requested_params, dict(ctx.litellm_params))
+        if requests_native_output(requested_params)
+        else None,
+        ctx.model,
+        logging_obj=ctx.logging,
+    )
 
 
 def _complete_bedrock_with_signed_thinking_retry(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
@@ -3782,6 +3812,8 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     tier: Final = params.get("service_tier")
     converse_params: Final = as_str_mapping(params.get("serviceTier"))
     requested_tier: Final = converse_params.get("type") if converse_params is not None else tier
+    if requested_tier is None:
+        ctx.logging.record_service_tier_dropped_before_sending()
     if not isinstance(requested_tier, str) or not drops_unsupported_params(ctx.litellm_params.get("drop_params")):
         return complete_with_profile_thinking_retry(ctx, _complete_bedrock_with_signed_thinking_retry)
 
@@ -4539,6 +4571,32 @@ def _bridge_params_with_chat_names_for_converse_fields(
     }
 
 
+def _top_p_converse_refuses_after_a_responses_call(
+    chat_params: Mapping[str, object],
+    provider_params: Mapping[str, object],
+    *,
+    model: str,
+    routing_kwargs: Mapping[str, object],
+    deployment_model_info: Mapping[str, object] | None,
+) -> bool:
+    from litellm.llms.bedrock.responses.transformation import is_kimi_k3
+
+    if chat_params.get("top_p") is None or not is_kimi_k3(model):
+        return False
+    route: Final = bedrock_route_for_request(
+        model,
+        {**chat_params, **provider_params},
+        tuple(drop_policy(routing_kwargs).additional_drop_params),
+        deployment_model_info,
+    )
+    if route != "converse":
+        return False
+    verbose_logger.warning(
+        "Not sending top_p=%r for Bedrock model=%r because the Converse API refuses it.", chat_params["top_p"], model
+    )
+    return True
+
+
 def _responses_bridge_optional_params(
     mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     summary_alias: object,
@@ -4558,7 +4616,9 @@ def _responses_bridge_optional_params(
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
     mapped_params = (  # rebind-ok: Converse-named fields go back to the chat names the Responses bridge reads
         _bridge_params_with_chat_names_for_converse_fields(
-            mapped_params, chat_params, drop_policy(routing_kwargs).additional_drop_params
+            mapped_params,
+            chat_params,
+            drop_policy(routing_kwargs).additional_drop_params,
         )
         if custom_llm_provider == "bedrock"
         else mapped_params
@@ -4719,7 +4779,7 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "xai": _complete_with_provider_config,
             "groq": _complete_with_provider_config,
             "opencode_go": _complete_with_provider_config,
-            "bedrock_mantle": _complete_with_provider_config,
+            "bedrock_mantle": _complete_bedrock_mantle,
             "a2a": _complete_with_provider_config,
             "gigachat": _complete_with_provider_config,
             "sap": _complete_sap,
@@ -5421,7 +5481,7 @@ def completion(
             )
             else cast(list[str] | None, kwargs.get("allowed_openai_params"))  # cast-ok: read from untyped kwargs
         )
-        optional_param_args: Final[Mapping[str, object]] = {
+        requested_param_args: Final[Mapping[str, object]] = {
             "functions": functions,
             "function_call": function_call,
             "temperature": temperature,
@@ -5469,6 +5529,19 @@ def completion(
             "allowed_openai_params": allowed_openai_params,
             "base_model": base_model,
         }
+        optional_param_args: Final[Mapping[str, object]] = (
+            {**requested_param_args, "top_p": None}
+            if skip_responses_api_bridge
+            and custom_llm_provider == "bedrock"
+            and _top_p_converse_refuses_after_a_responses_call(
+                requested_param_args,
+                provider_params,
+                model=model,
+                routing_kwargs=routing_kwargs,
+                deployment_model_info=deployment_model_info,
+            )
+            else requested_param_args
+        )
         provider_reasoning_effort: Final = reasoning_effort_with_summary_alias(
             resolved_reasoning_effort,
             provider_params,
@@ -6875,6 +6948,7 @@ def embedding(
                 optional_params=optional_params,
                 model_response=EmbeddingResponse(),
                 print_verbose=print_verbose,
+                additional_drop_params=request_kwargs.get("additional_drop_params"),
             )
         elif custom_llm_provider == "mistral":
             api_key = api_key or litellm.api_key or get_secret_str("MISTRAL_API_KEY")

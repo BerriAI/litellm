@@ -46,8 +46,8 @@ use crate::bedrock::{
     common_utils::{
         bedrock_service_error, bedrock_service_error_type,
         structured_output::{
-            NATIVE_OUTPUT_UNSUPPORTED, bedrock_native_output_format,
-            bedrock_native_output_retry_requested, is_bedrock_native_output_rejection,
+            bedrock_native_output_format, bedrock_native_output_retry_requested,
+            is_bedrock_native_output_rejection, is_native_output_unsupported,
             requested_output_format, sent_output_config_format,
         },
         validated_region,
@@ -263,8 +263,8 @@ pub(crate) fn should_retry_anthropic_messages_without_native_output(
     let retries = sent_output_config_format(request_body)
         && is_bedrock_native_output_rejection(status, error_text);
     if retries {
-        let opt_out_advice = if error_text.contains(NATIVE_OUTPUT_UNSUPPORTED) {
-            " Set `supports_bedrock_native_structured_output: false` in this deployment's model_info to skip the rejected call."
+        let opt_out_advice = if is_native_output_unsupported(error_text) {
+            " Set `supports_native_structured_output: false` in this deployment's model_info to skip the rejected call."
         } else {
             ""
         };

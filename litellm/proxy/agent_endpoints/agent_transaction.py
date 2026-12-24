@@ -25,6 +25,9 @@ _DEADLINE_SECONDS: Final = 20
 # A waiting save holds a connection, and chat needs the rest of the pool.
 _SLOTS: Final = asyncio.Semaphore(4)
 _UNIQUE_VIOLATION: Final = "23505"
+_DEADLOCK_DETECTED: Final = "40P01"
+_LOCK_NOT_AVAILABLE: Final = "55P03"
+_CONTENTION_STATES: Final = (_DEADLOCK_DETECTED, _LOCK_NOT_AVAILABLE)
 # SQLSTATE classes: connection, out of resources, server shutdown or statement timeout, system error. 25006: read-only
 _OUTAGE_STATES: Final = ("08", "53", "57", "58", "25006")
 _OUTAGE_CODES: Final = ("P1001", "P2024")  # Prisma: cannot reach the server, no free pooled connection
@@ -57,6 +60,9 @@ def _refusal_for(error: Exception) -> Refused | None:
 
 
 def _is_contention(error: Exception) -> bool:
+    state: Final = PrismaDBExceptionHandler.postgres_sqlstate(error)
+    if state is not None:
+        return state in _CONTENTION_STATES
     return PrismaDBExceptionHandler.is_deadlock_error(error) or PrismaDBExceptionHandler.is_lock_timeout_error(error)
 
 
