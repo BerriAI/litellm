@@ -16495,7 +16495,6 @@ def _get_provider_token_counter(
             api_key=deployment.get("litellm_params", {}).get("api_key"),
         )
 
-        # Switch case pattern using get_provider_token_counter_model_info
         from litellm.utils import ProviderConfigManager
 
         # Convert string provider to LlmProviders enum

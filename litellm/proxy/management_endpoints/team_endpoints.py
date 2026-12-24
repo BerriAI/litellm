@@ -3112,25 +3112,28 @@ async def update_team(
         org_id_to_check: Final[object] = _as_object(
             data.organization_id if data.organization_id is not None else existing_team_row.organization_id
         )
-        org_allocation: _OrgAllocation | None = None  # rebind-ok: set once the org check ran
-        if org_id_to_check is not None and isinstance(org_id_to_check, str) and prisma_client is not None:
-            org_table: Final = await get_org_object(
+        org_table: Final = (
+            await get_org_object(
                 org_id=org_id_to_check,
                 user_api_key_cache=user_api_key_cache,
                 prisma_client=prisma_client,
                 include_budget_table=True,
             )
-            if org_table is not None:
-                await _check_org_team_limits(
-                    org_table=org_table,
-                    data=data,
-                    prisma_client=prisma_client,
-                    llm_router=llm_router,
-                )
-                if _requests_guaranteed_throughput(data):
-                    org_allocation = _OrgAllocation(  # rebind-ok: set once the org check ran
-                        org_table=org_table, data=data
-                    )
+            if isinstance(org_id_to_check, str) and prisma_client is not None
+            else None
+        )
+        if org_table is not None:
+            await _check_org_team_limits(
+                org_table=org_table,
+                data=data,
+                prisma_client=prisma_client,
+                llm_router=llm_router,
+            )
+        org_allocation: Final = (
+            _OrgAllocation(org_table=org_table, data=data)
+            if org_table is not None and _requests_guaranteed_throughput(data)
+            else None
+        )
 
         # A team admin grows its own team's spend ceiling only when granted raise_max_budget, and then
         # within the org limits _check_org_team_limits() enforced above. Org admins are governed by those alone.

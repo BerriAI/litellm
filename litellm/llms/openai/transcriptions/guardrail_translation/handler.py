@@ -1779,7 +1779,6 @@ class OpenAIAudioTranscriptionHandler(BaseTranslation):
 
             async def scan(texts: tuple[str, ...]) -> tuple[str, ...]:
                 inputs: Final = GenericGuardrailAPIInputs(texts=list(texts))
-                # Include model information from the response if available
                 if hasattr(response, "model") and response.model:
                     inputs["model"] = response.model
                 guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(

@@ -4137,7 +4137,6 @@ async def _execute_mcp_server_tool_call(
             "litellm_session_id": chain_id,
             **sent_session_kwargs({"metadata": {"headers": raw_headers}}),
         }
-        # Create a body date for logging
         body_data: Final = {"name": params.name, "arguments": params.arguments, **(chain_ids if chain_id else {})}
 
         request: Final = build_synthetic_mcp_request(

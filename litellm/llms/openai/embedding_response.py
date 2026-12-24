@@ -9,7 +9,6 @@ except ImportError:
     from json import loads as _loads
 
 _FLOAT_ONLY: Final = frozenset({float})
-_NO_VECTOR: Final[Sequence[object]] = ()
 
 
 def _as_floats(vector: object) -> object:
