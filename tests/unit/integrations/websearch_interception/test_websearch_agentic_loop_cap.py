@@ -2922,3 +2922,42 @@ async def test_chat_completion_on_a_provider_not_verified_to_search_through_web_
     )
 
     assert converted is None
+
+
+class TestFollowUpLogsUnderItsOwnRecordId:
+    @pytest.mark.asyncio
+    async def test_the_follow_up_drops_the_callers_log_record_ids_and_keeps_its_trace(self, monkeypatch):
+        """The follow-up logs as its own record, so it keeps the request's trace and identity but none of the log
+        record ids the request was sent with, in its metadata or in a Langfuse request header."""
+        followup_calls: list[dict] = []
+
+        async def fake_acreate(**call_kwargs):
+            followup_calls.append(call_kwargs)
+            return {
+                "id": "msg_followup",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "final answer"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 20, "output_tokens": 5},
+            }
+
+        monkeypatch.setattr("litellm.anthropic_interface.messages.acreate", fake_acreate)
+
+        await _run_hooks(
+            BaseLLMHTTPHandler(),
+            _InterceptingCallback(),
+            kwargs={
+                "_agentic_loop_depth": 0,
+                "max_agentic_loops": 3,
+                "litellm_metadata": {"generation_id": "gen-1", "trace_id": "trace-1", "user_api_key_team_id": "team-a"},
+                "proxy_server_request": {
+                    "headers": {"langfuse_generation_id": "gen-header", "langfuse_trace_id": "trace-header"}
+                },
+            },
+        )
+
+        (followup,) = followup_calls
+        assert followup["litellm_metadata"] == {"trace_id": "trace-1", "user_api_key_team_id": "team-a"}
+        assert followup["proxy_server_request"] == {"headers": {"langfuse_trace_id": "trace-header"}}
