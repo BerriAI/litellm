@@ -37,11 +37,16 @@ SELECT
     END,
     '{}'::jsonb,
     n BETWEEN 6 AND 10,
-    CASE WHEN n <= 5 THEN 1 ELSE 0 END,
     CASE
-        WHEN n <= 5 THEN (NOW() AT TIME ZONE 'UTC') - interval '1 minute'
+        WHEN n <= 5 THEN 1
+        WHEN n > 15 AND n % 4 = 2 THEN 1
+        ELSE 0
+    END,
+    CASE
+        WHEN n <= 5 THEN (NOW() AT TIME ZONE 'UTC') - interval '2 minutes'
         WHEN n BETWEEN 11 AND 15 THEN (NOW() AT TIME ZONE 'UTC') - interval '3 days'
-        WHEN n > 15 AND n % 2 = 0 THEN (NOW() AT TIME ZONE 'UTC') - interval '1 minute'
+        WHEN n > 15 AND n % 4 = 2 THEN (NOW() AT TIME ZONE 'UTC') - interval '2 minutes'
+        WHEN n > 15 AND n % 4 = 0 THEN (NOW() AT TIME ZONE 'UTC') - interval '1 minute'
         ELSE (NOW() AT TIME ZONE 'UTC')
     END,
     CASE
@@ -147,7 +152,7 @@ done
 
 seed_spend_log_deliveries 1 100000
 delivery_queries=(
-    '_CLAIM_RETRY|500|5|force_generic_plan'
+    '_CLAIM_RETRY|500|500|force_generic_plan'
     '_CLAIM_FRESH|500|500|force_generic_plan'
     '_STORAGE||1|force_generic_plan'
     'cleanup_applied|1, 1000|0|auto'
