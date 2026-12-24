@@ -447,12 +447,12 @@ export const allowsSsoTransport = (root: string): boolean => {
 };
 
 export const runSsoSignIn = async (deps: SsoDeps, root: string, cancel: AbortSignal): Promise<SignInResult> => {
-  if (!allowsSsoTransport(root)) {
-    return failed(HTTPS_REQUIRED_REASON);
-  }
   const contract = await discoverCliAuth(deps.fetch, root, cancel);
   if (contract.kind !== "ok") {
     return contract;
+  }
+  if (!allowsSsoTransport(root)) {
+    return failed(HTTPS_REQUIRED_REASON);
   }
   const state = randomBytes(32).toString("base64url");
   const loopback = await startLoopback(state);

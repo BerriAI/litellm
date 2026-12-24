@@ -174,8 +174,10 @@ export const withinOneEdit = (left: string, right: string): boolean => {
     : shorter.slice(firstDifference) === longer.slice(firstDifference + 1);
 };
 
+const ROUTING_KEYS: readonly string[] = [POLICY_KEYS.gatewayUrl, POLICY_KEYS.signIn, POLICY_KEYS.lockConnection, POLICY_KEYS.connectCopilotSeat];
+
 export const knownKeyLike = (key: string): string | undefined =>
-  [...KNOWN_KEYS].find(
+  ROUTING_KEYS.find(
     (known) => known.toLowerCase() === key.toLowerCase() || (key.toLowerCase().startsWith(POLICY_KEY_PREFIX) && withinOneEdit(known, key)),
   );
 

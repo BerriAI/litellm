@@ -382,3 +382,21 @@ describe("a policy key that looks like a known one", () => {
     expect(withinOneEdit("signIn", "signOut")).toBe(false);
   });
 });
+
+describe("near-misses of keys that do not decide routing or sign-in", () => {
+  it("only logs a lookalike of the display name or the hide-models key, so a harmless typo does not block requests", () => {
+    ["litellm.organisation", "litellm.Organization", "litellm.hideModelsOutsideGatway"].forEach((key) =>
+      expect(parsePolicy(JSON.stringify({ "litellm.gatewayUrl": "https://litellm.corp.example.com", "litellm.lockConnection": true, [key]: "x" }))).toEqual({
+        kind: "loaded",
+        policy: expect.objectContaining({ lockConnection: true }),
+        warnings: [`${key} is not a LiteLLM policy key, ignoring it`],
+      }),
+    );
+  });
+
+  it("still blocks on a lookalike of a key that decides where requests go or how developers sign in", () => {
+    ["litellm.gatewayurl", "litellm.signin", "litellm.lockconnection", "litellm.connectCopilotSeats"].forEach((key) =>
+      expect(parsePolicy(JSON.stringify({ [key]: true })).kind).toBe("broken"),
+    );
+  });
+});

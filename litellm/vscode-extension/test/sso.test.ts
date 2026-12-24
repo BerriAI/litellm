@@ -296,21 +296,33 @@ describe("runSsoSignIn", () => {
     });
   });
 
-  it("refuses an http gateway that is not on this machine before it sends anything", async () => {
+  it("refuses SSO on an http gateway that is not on this machine before sending any token, once the gateway offers SSO", async () => {
+    const root = "http://litellm.example.com";
     const calls: string[] = [];
     const recording: SsoDeps = {
       ...deps(approvingBrowser),
       fetch: async (input) => {
         calls.push(String(input));
-        return new Response("{}", { status: 404 });
+        return new Response(JSON.stringify(discovery(root)), { status: 200, headers: { "content-type": "application/json" } });
       },
     };
-    expect(await runSsoSignIn(recording, "http://litellm.example.com", new AbortController().signal)).toEqual({
-      kind: "failed",
-      reason: HTTPS_REQUIRED_REASON,
-    });
-    expect(calls).toEqual([]);
+    expect(await runSsoSignIn(recording, root, new AbortController().signal)).toEqual({ kind: "failed", reason: HTTPS_REQUIRED_REASON });
+    expect(calls).toEqual([`${root}${CLI_AUTH_DISCOVERY_PATH}`]);
     expect(HTTPS_REQUIRED_REASON).toMatch(/needs an https gateway URL/);
+  });
+
+  it("sends a plain http gateway without SSO to the virtual key prompt instead of the https error", async () => {
+    const root = "http://litellm.example.com";
+    const calls: string[] = [];
+    const recording: SsoDeps = {
+      ...deps(approvingBrowser),
+      fetch: async (input) => {
+        calls.push(String(input));
+        return new Response('{"detail":"Not Found"}', { status: 404 });
+      },
+    };
+    expect(await runSsoSignIn(recording, root, new AbortController().signal)).toEqual({ kind: "no_sso" });
+    expect(calls).toEqual([`${root}${CLI_AUTH_DISCOVERY_PATH}`]);
   });
 
   it("accepts https anywhere and plain http only on a loopback address", () => {
