@@ -5035,6 +5035,24 @@ def test_redact_prompt_leaks_combined_quoted_key_and_pydantic_assignment():
         (r'upstream said "input": \"secret\"', r'upstream said "input": \"REDACTED_BY_LITELM\"'),
         ("{'input': 'don't leak this', 'x': 1}", "{'input': \"REDACTED_BY_LITELM\", 'x': 1}"),
         ('{"input"\x1c: "secret prompt"}', '{"input"\x1c: "REDACTED_BY_LITELM"}'),
+        (
+            r"""Error code: 422 - {'error': {'metadata': {'raw': '{"detail": [{"input": "Return JSON like {\\"k\\": """
+            r"""\\"v\\"} secret tail"}]}'}}}""",
+            r"""Error code: 422 - {'error': {'metadata': {'raw': '{"detail": [{"input": "REDACTED_BY_LITELM"}]}'}}}""",
+        ),
+        (
+            r"""Error code: 422 - {'error': {'metadata': {'raw': '{"detail": [{"input": "My TV is 55\\" wide, what """
+            r"""fits? secret"}]}'}}}""",
+            r"""Error code: 422 - {'error': {'metadata': {'raw': '{"detail": [{"input": "REDACTED_BY_LITELM"}]}'}}}""",
+        ),
+        (
+            r"""{'raw': '{"input": "data {\\"a\\": \\"b\\"}, {\\"c\\": \\"secret\\"}", "model": "m"}'}""",
+            r"""{'raw': '{"input": "REDACTED_BY_LITELM", "model": "m"}'}""",
+        ),
+        (
+            r'{"input": "secret prompt ending in \\", "Messages": ["secret"], "model": "m"}',
+            '{"input": "REDACTED_BY_LITELM", "Messages": "REDACTED_BY_LITELM", "model": "m"}',
+        ),
     ],
     ids=[
         "every_prompt_key_in_any_case",
@@ -5045,6 +5063,10 @@ def test_redact_prompt_leaks_combined_quoted_key_and_pydantic_assignment():
         "escaped_value_after_a_plain_key",
         "repr_string_holding_an_apostrophe",
         "control_character_before_the_colon",
+        "python_repr_of_a_json_body_whose_prompt_holds_json",
+        "python_repr_of_a_json_body_whose_prompt_holds_a_quote",
+        "python_repr_of_a_json_body_whose_prompt_holds_json_objects_and_a_comma",
+        "top_level_value_ending_in_a_backslash_before_another_key",
     ],
 )
 def test_redact_prompt_leaks_redacts_the_value_after_every_prompt_key(error_text: str, redacted: str) -> None:

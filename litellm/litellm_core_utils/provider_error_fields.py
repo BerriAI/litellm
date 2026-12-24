@@ -40,6 +40,7 @@ _CLOSING_BRACKETS: Final = MappingProxyType({"[": "]", "{": "}"})
 _BACKSLASH_RUN: Final = re.compile(r"\\*")
 _LINE_BREAKS: Final = r"\n\r"
 _CLOSES: Final = "(?![A-Za-z0-9_])"
+_VALUE_CONTINUES: Final = r"(?:[ \t\n\r]*[}\])])*[ \t\n\r]*(?:,[ \t\n\r]*[\"']|\Z)"
 _LITELLM_ADDED_LINE: Final = re.compile(
     re.escape(ROUTER_OUTCOME_LEAD)
     + r"|\n\n(?:The above exception was the direct cause of the following exception"
@@ -62,7 +63,11 @@ def _backslashes(count: int) -> str:
 
 def _string_body(quote: str, run: int, excluded: str) -> str:
     other: Final = "[^" + quote + r"\\" + excluded + "]"
-    escape: Final = _escape(other, quote, run, excluded) if run else r"(?:\\[\s\S]|" + quote + "(?=[A-Za-z0-9_]))"
+    escape: Final = (
+        _escape(other, quote, run, excluded)
+        if run
+        else r"(?:\\(?:\\\\)*[^\\]|(?:\\\\)+(?!" + quote + _VALUE_CONTINUES + r")[^\\]|" + quote + "(?=[A-Za-z0-9_]))"
+    )
     return other + "*(?:" + escape + other + "*)*"
 
 
@@ -80,7 +85,17 @@ def _quoted_string(quote: str, run: int) -> str:
 def _string_rest(quote: str, run: int) -> str:
     closing: Final = _backslashes(run) + quote
     if not run:
-        return _string_body(quote, run, "") + closing + _CLOSES
+        return (
+            _string_body(quote, run, "")
+            + "(?:"
+            + closing
+            + _CLOSES
+            + r"|(?:\\\\)+"
+            + quote
+            + "(?="
+            + _VALUE_CONTINUES
+            + "))"
+        )
     same_line: Final = _string_body(quote, run, _LINE_BREAKS) + closing
     return "(?:" + same_line + "|" + _string_body(quote, run, "") + closing + _CLOSES + ")"
 

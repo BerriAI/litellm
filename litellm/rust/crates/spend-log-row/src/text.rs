@@ -99,10 +99,34 @@ fn string_end(text: &[u8], from: usize, quoting: Quoting) -> Option<usize> {
                 after + 1
             }
             _ if run == 0 && quoting.run == 0 && followed_by_word(text, after + 1) => after + 1,
+            _ if quoting.run == 0 && after > index && !value_continues(text, after + 1) => {
+                after + 1
+            }
             _ if run == quoting.run => return closed_string_end(text, after + 1, crossed_line),
             _ if run == quoting.run + period / 2 => after + 1,
             _ => return None,
         };
+    }
+}
+
+fn skip_blanks(text: &[u8], at: usize) -> usize {
+    at + text[at..]
+        .iter()
+        .take_while(|&&byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+        .count()
+}
+
+fn value_continues(text: &[u8], at: usize) -> bool {
+    let mut index = skip_blanks(text, at);
+    loop {
+        match text.get(index) {
+            Some(b'}' | b']' | b')') => index = skip_blanks(text, index + 1),
+            Some(b',') => {
+                return matches!(text.get(skip_blanks(text, index + 1)), Some(b'"' | b'\''));
+            }
+            None => return true,
+            Some(_) => return false,
+        }
     }
 }
 
@@ -493,6 +517,22 @@ mod tests {
     #[case::control_character_before_the_colon(
         "{\"input\"\x1c: \"secret prompt\"}",
         "{\"input\"\x1c: \"REDACTED_BY_LITELM\"}"
+    )]
+    #[case::python_repr_of_a_json_body_whose_prompt_holds_json(
+        r#"Error code: 422 - {'error': {'metadata': {'raw': '{"detail": [{"input": "Return JSON like {\\"k\\": \\"v\\"} secret tail"}]}'}}}"#,
+        r#"Error code: 422 - {'error': {'metadata': {'raw': '{"detail": [{"input": "REDACTED_BY_LITELM"}]}'}}}"#
+    )]
+    #[case::python_repr_of_a_json_body_whose_prompt_holds_a_quote(
+        r#"Error code: 422 - {'error': {'metadata': {'raw': '{"detail": [{"input": "My TV is 55\\" wide, what fits? secret"}]}'}}}"#,
+        r#"Error code: 422 - {'error': {'metadata': {'raw': '{"detail": [{"input": "REDACTED_BY_LITELM"}]}'}}}"#
+    )]
+    #[case::python_repr_of_a_json_body_whose_prompt_holds_json_objects_and_a_comma(
+        r#"{'raw': '{"input": "data {\\"a\\": \\"b\\"}, {\\"c\\": \\"secret\\"}", "model": "m"}'}"#,
+        r#"{'raw': '{"input": "REDACTED_BY_LITELM", "model": "m"}'}"#
+    )]
+    #[case::top_level_value_ending_in_a_backslash_before_another_key(
+        r#"{"input": "secret prompt ending in \\", "Messages": ["secret"], "model": "m"}"#,
+        r#"{"input": "REDACTED_BY_LITELM", "Messages": "REDACTED_BY_LITELM", "model": "m"}"#
     )]
     fn redacts_the_value_after_every_prompt_key(#[case] text: &str, #[case] redacted: &str) {
         assert_eq!(redact_prompt_leaks_in_error_string(text), redacted);
