@@ -66,6 +66,8 @@ attributes! {
     bedrock_provider_config: BedrockProviderCostMapConfig,
     /// Whether Bedrock Converse serves the ultrafast service tier for this model.
     bedrock_supports_converse_ultrafast_service_tier: bool,
+    /// Whether Bedrock Converse takes the model's unsigned reasoning back as reasoningContent in history.
+    bedrock_supports_converse_unsigned_reasoning_replay: bool,
     /// Native structured output by default when the row has no `supports_bedrock_native_structured_output_by_default`.
     bedrock_supports_native_structured_output_by_default_v2: bool,
     bedrock_supports_tool_call_streaming: bool,
@@ -367,6 +369,7 @@ provider_config! {
         supports_converse_reasoning_effort_block: bool,
         supports_converse_tool_result_images: bool,
         supports_converse_ultrafast_service_tier: bool,
+        supports_converse_unsigned_reasoning_replay: bool,
         supports_embedding_image_input: bool,
         supports_image_input: bool,
         supports_invoke_messages: bool,
