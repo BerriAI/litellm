@@ -1355,15 +1355,21 @@ class AnthropicModelInfo(BaseLLMModelInfo):
     def _get_model_capability(model: str, key: str) -> bool | None:
         """Read boolean capability ``key`` from the model map, or None when
         no entry declares it."""
+        return AnthropicModelInfo._get_first_model_capability(model, (key,))
+
+    @staticmethod
+    def _get_first_model_capability(model: str, keys: tuple[str, ...]) -> bool | None:
+        """Read the first of ``keys`` an entry declares as a boolean, every live map entry before the bundled map, or None."""
         from litellm.utils import get_bundled_model_cost_map
 
         try:
             candidates: Final = AnthropicModelInfo._model_map_lookup_candidates(model)
             for model_cost in (litellm.model_cost, get_bundled_model_cost_map()):
                 for cand in candidates:
-                    value = model_cost.get(cand, {}).get(key)
-                    if isinstance(value, bool):
-                        return value
+                    for key in keys:
+                        value = model_cost.get(cand, {}).get(key)
+                        if isinstance(value, bool):
+                            return value
         except Exception:
             pass
         return None

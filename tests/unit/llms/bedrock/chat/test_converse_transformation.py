@@ -10892,6 +10892,27 @@ def test_converse_sampling_flag_wins_over_the_general_one(
     assert ("temperature" in sent) is sends_temperature, sent
 
 
+@pytest.mark.parametrize(
+    ("route", "row"), [("us.moonshotai.kimi-k3", "us.moonshotai.kimi-k3"), ("converse/global.xai.grok-4.7", "global.xai.grok-4.7")]
+)
+def test_an_operators_live_map_sampling_answer_wins_over_the_bundled_converse_flag(
+    monkeypatch: pytest.MonkeyPatch, route: str, row: str
+) -> None:
+    bundled_row: Final = litellm.utils.get_bundled_model_cost_map()[row]
+    assert bundled_row["bedrock_converse_supports_sampling_params"] is False
+    operator_row: Final = {
+        **{key: value for key, value in bundled_row.items() if key != "bedrock_converse_supports_sampling_params"},
+        "supports_sampling_params": True,
+    }
+    monkeypatch.setitem(litellm.model_cost, row, operator_row)
+
+    sent: Final = litellm.utils.get_optional_params(
+        model=route, custom_llm_provider="bedrock", temperature=0.2, drop_params=True
+    )
+
+    assert sent.get("temperature") == 0.2, sent
+
+
 def test_converse_sampling_params_forwarded_on_models_that_accept_them():
     config = AmazonConverseConfig()
 

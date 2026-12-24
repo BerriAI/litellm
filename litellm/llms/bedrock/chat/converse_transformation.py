@@ -1443,22 +1443,6 @@ class AmazonConverseConfig(BaseConfig):
         """
         return self._is_deepseek_r1_model(model=model, base_model=base_model)
 
-    @staticmethod
-    def _declared_sampling_support(model: str, keys: tuple[str, ...]) -> bool | None:
-        return next(
-            (
-                flag
-                for key in keys
-                if (
-                    flag := AnthropicModelInfo._get_model_capability(  # pyright: ignore[reportPrivateUsage]  # Shared API
-                        model, key
-                    )
-                )
-                is not None
-            ),
-            None,
-        )
-
     @classmethod
     def _supports_sampling_params(
         cls,
@@ -1470,7 +1454,11 @@ class AmazonConverseConfig(BaseConfig):
             return True
         candidates: Final = (model, *(f"{prefix}{base_model}" for prefix in ("global.", "us.", "eu.")))
         for candidate in candidates:
-            if (flag := cls._declared_sampling_support(candidate, keys)) is not None:
+            if (
+                flag := AnthropicModelInfo._get_first_model_capability(  # pyright: ignore[reportPrivateUsage]  # Shared API
+                    candidate, keys
+                )
+            ) is not None:
                 return flag
         routed_model: Final = model.removeprefix("converse_like/")
         return routed_model == model or cls._supports_sampling_params(routed_model, keys)
