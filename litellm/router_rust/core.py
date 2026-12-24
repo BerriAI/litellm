@@ -5637,6 +5637,8 @@ class _Driver:
         kwargs: Mapping[str, object],
         slot: "contextlib.ExitStack | None" = None,
         pod_lease: PodAttemptLease | None = None,
+        *,
+        queue_capacity: str | None = None,
     ) -> StreamAttempt:
         def number(key: str) -> int:
             value: Final = step.get(key)
@@ -5666,6 +5668,8 @@ class _Driver:
             explain_failure=self._hop_failure_explainer(step),
             caller_key_origin=self._caller_key_origin,
             total_deadline=current_total_deadline(),
+            request_queue=current_request_queue(),
+            queue_capacity=queue_capacity,
         )
 
     def _is_create_that_may_already_exist(self, error: BaseException) -> bool:
@@ -5975,12 +5979,12 @@ class _Driver:
     async def _admit(
         self, request: Mapping[str, object], deployment: Mapping[str, object], call: "AttemptCall"
     ) -> Admission | None:
-        """Only an async non-streaming chat attempt waits, on the deployment its ordinary pick chose."""
+        """Only an async chat attempt waits, on the deployment its ordinary pick chose."""
         request_queue: Final = current_request_queue()
         capacity: Final = capacity_of(deployment)
         if request_queue is None or capacity is None:
             return None
-        if self._plan.sync or self._plan.kind != "chat" or call.kwargs.get("stream"):
+        if self._plan.sync or self._plan.kind != "chat":
             return None
         if not self._core.queues_on(request)(deployment):
             return None
@@ -6165,6 +6169,7 @@ class _Driver:
                     call.kwargs,
                     slot,
                     None if lease is not None and is_cached_stream_response(answered) else lease,
+                    queue_capacity=capacity_of(deployment) if admission is not None else None,
                 )
                 logs_failure = first_to_log  # rebind-ok: the stream's own failure logging, for its first chunk
                 in_call = True  # rebind-ok: see above
@@ -6199,7 +6204,13 @@ class _Driver:
             return await self._attempt_failure(
                 step, deployment, call, error, admission, reading_stream, logs_failure=logs_failure, in_call=in_call
             )
-        await self._report_served(admission)
+        try:
+            await self._report_served(admission)
+        except BaseException:
+            if stream.reports_outcome:
+                _ = self._take_pending_pod_stream()
+                await close_unclaimed_attempt_stream(response, stream)
+            raise
         served: Final = self._succeeded(call, response, call.host_op, stream)
         # The session re-pin the Python core's success callback runs; a wrapped stream runs it when it ends.
         if not served.get("deferred") and self._core.outcome_callbacks(call.kwargs, sync=False).get("success", True):
