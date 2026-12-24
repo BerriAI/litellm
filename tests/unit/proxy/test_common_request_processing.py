@@ -20187,6 +20187,56 @@ def test_an_unknown_model_error_reports_the_model_name_as_typed(model_name: str)
     assert (reported["message"], reported["provider_specific_fields"]) == (expected, {"error": expected})
 
 
+def _cut_short_echo_then_failed_fallback() -> litellm.BadRequestError:
+    return litellm.BadRequestError(
+        message="bedrock does not support service_tier='GET\n/x\n\nhost:h\nx-amz-date:1"
+        "\n\nLiteLLM: model group 'qa-primary' failed with the error above. Fallback to qa-backup also failed: "
+        "No deployments available - crossed budget",
+        model="qa-primary",
+        llm_provider="bedrock",
+    )
+
+
+def test_a_route_error_keeps_the_fallback_status_when_a_cut_short_aws_echo_comes_first() -> None:
+    from litellm.proxy.common_request_processing import proxy_exception_from_route_error
+
+    mapped: Final = proxy_exception_from_route_error(_cut_short_echo_then_failed_fallback())
+
+    assert mapped.code == "429"
+    assert "x-amz-date:1" not in mapped.message
+
+
+@pytest.mark.asyncio
+async def test_a_failed_request_keeps_the_fallback_status_when_a_cut_short_aws_echo_comes_first() -> None:
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+
+    with pytest.raises(ProxyException) as raised:
+        await ProxyBaseLLMRequestProcessing(data={})._handle_llm_api_exception(
+            e=_cut_short_echo_then_failed_fallback(),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+    assert raised.value.code == "429"
+    assert "x-amz-date:1" not in raised.value.message
+
+
+def test_a_stream_error_frame_keeps_the_fallback_status_when_a_cut_short_aws_echo_comes_first() -> None:
+    from litellm.proxy.common_request_processing import _stream_failure_frame
+
+    frame: Final = _stream_failure_frame(
+        _cut_short_echo_then_failed_fallback(),
+        serialize_error=lambda error: json.dumps(error.to_dict()),
+        seal_open_frame=None,
+        recent_tail=b"",
+    )
+
+    assert json.loads(frame)["code"] == "429"
+    assert "x-amz-date:1" not in frame
+
+
 _RESPONSES_TOOL_TURN_INPUT: Final = (
     {"role": "user", "content": "What is the weather in Bogota?"},
     {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Bogota"}'},
