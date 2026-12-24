@@ -3121,7 +3121,7 @@ class GuardedResponsesWsFrame:
 
 
 ResponsesWsFrameGuard: TypeAlias = Callable[[str], Awaitable[GuardedResponsesWsFrame]]
-ResponsesWsModelCheck: TypeAlias = Callable[[str], Awaitable[bool | Exception]]
+ResponsesWsModelCheck: TypeAlias = Callable[[str, Mapping[str, object]], Awaitable[bool | Exception]]
 ResponsesWsTurnUsageRecorder: TypeAlias = Callable[[Mapping[str, object], int], Awaitable[None]]
 
 
@@ -4562,8 +4562,10 @@ class ManagedResponsesWebSocketHandler:
             # cross-connection multi-turn when spend logs are committed)
             call_kwargs["previous_response_id"] = previous_response_id
 
-    async def _is_socket_model(self, name: str) -> bool | Exception:
-        return name == self.model_group or (self.socket_model_check is not None and await self.socket_model_check(name))
+    async def _is_socket_model(self, name: str, turn: Mapping[str, object]) -> bool | Exception:
+        return name == self.model_group or (
+            self.socket_model_check is not None and await self.socket_model_check(name, turn)
+        )
 
     @staticmethod
     def _resolve_provider(model: str | None) -> str | None:
@@ -4796,7 +4798,11 @@ class ManagedResponsesWebSocketHandler:
         call_kwargs["stream"] = True
 
         requested_model: Final[str | None] = _optional_str(call_kwargs.pop("model", None))
-        socket_model: Final = True if requested_model is None else await self._is_socket_model(requested_model)
+        socket_model: Final = (
+            True
+            if requested_model is None
+            else await self._is_socket_model(requested_model, MappingProxyType(dict(call_kwargs)))
+        )
         if isinstance(socket_model, Exception):
             if self._failure is None:
                 self._failure = socket_model

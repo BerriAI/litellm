@@ -2339,7 +2339,9 @@ def _responses_ws_failure_frame(failure: Exception) -> str:
     return responses_ws_error_frame(status, responses_ws_error_type(status), proxy_exception.message)
 
 
-def _ws_pre_call_request(websocket: WebSocket, model: str) -> Request:
+def _ws_pre_call_request(
+    websocket: WebSocket, model: str, turn: Mapping[str, object] = MappingProxyType({})
+) -> Request:
     scope: Final[dict[str, object]] = {
         "type": "http",
         "method": "POST",
@@ -2349,7 +2351,7 @@ def _ws_pre_call_request(websocket: WebSocket, model: str) -> Request:
     }
     request: Final = Request(scope=scope)
     request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage
-    body: Final = json.dumps({"model": model}).encode()
+    body: Final = json.dumps({**turn, "model": model}).encode()
 
     async def return_body() -> bytes:
         return body
@@ -2365,6 +2367,7 @@ async def _enforce_responses_ws_first_frame_model_auth(
     llm_router: "Router | None",
     *,
     sub_call: bool = False,
+    turn: Mapping[str, object] = MappingProxyType({}),
 ) -> None:
     from litellm.proxy.auth.user_api_key_auth import (
         enforce_key_and_fallback_model_access,
@@ -2377,7 +2380,7 @@ async def _enforce_responses_ws_first_frame_model_auth(
         user_custom_auth,
     )
 
-    request_data: Final[dict[str, object]] = {"model": model}
+    request_data: Final[dict[str, object]] = {**turn, "model": model}
     route: Final = request.scope.get("path") or "/v1/responses"
     if master_key is None and not (
         general_settings.get("enable_jwt_auth", False)
@@ -2652,21 +2655,28 @@ def _served_group(
 async def _turn_model_refusal(
     websocket: WebSocket,
     model: str,
+    turn: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
     caller_group_alias: Mapping[str, object],
     llm_router: Router | None,
 ) -> ProxyException | None:
+    from litellm.proxy.auth.auth_exception_handler import (
+        _as_proxy_exception,  # pyright: ignore[reportPrivateUsage]  # one auth-failure mapping, shared with user_api_key_auth
+    )
+    from litellm.proxy.proxy_server import current_general_settings
+
     routed: Final = resolve_model_group_alias(caller_group_alias, model) or model
     try:
         await _enforce_responses_ws_first_frame_model_auth(
-            request=_ws_pre_call_request(websocket, routed),
+            request=_ws_pre_call_request(websocket, routed, turn),
             model=routed,
             user_api_key_dict=user_api_key_dict.model_copy(),
             llm_router=llm_router,
             sub_call=True,
+            turn=turn,
         )
     except Exception as refusal:  # noqa: BLE001  # the shared auth checks refuse with plain Exception too, and the turn answers with the refusal HTTP gives
-        return proxy_exception_from_route_error(refusal)
+        return _as_proxy_exception(refusal, current_general_settings())
     return None
 
 
@@ -2687,7 +2697,7 @@ def _socket_model_check(
         else _served_group(opened_as, user_api_key_dict, caller_group_alias, router_aliases, llm_router)
     )
 
-    async def is_socket_model(name: str) -> bool | ProxyException:
+    async def is_socket_model(name: str, turn: Mapping[str, object]) -> bool | ProxyException:
         if (
             group is None
             or _served_group(name, user_api_key_dict, caller_group_alias, router_aliases, llm_router) != group
@@ -2695,7 +2705,9 @@ def _socket_model_check(
             return False
         if name == opened_as:
             return True
-        refusal: Final = await _turn_model_refusal(websocket, name, user_api_key_dict, caller_group_alias, llm_router)
+        refusal: Final = await _turn_model_refusal(
+            websocket, name, turn, user_api_key_dict, caller_group_alias, llm_router
+        )
         return True if refusal is None else refusal
 
     return is_socket_model
