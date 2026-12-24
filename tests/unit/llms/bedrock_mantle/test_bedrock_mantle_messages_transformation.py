@@ -15,6 +15,8 @@ import pytest
 
 import litellm
 from litellm.constants import BEDROCK_MIN_THINKING_BUDGET_TOKENS
+from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+from litellm.llms.bedrock.messages.mantle_transformation import AmazonMantleMessagesConfig
 from litellm.llms.bedrock_mantle.messages.transformation import (
     BedrockMantleAnthropicMessagesConfig,
     build_mantle_native_messages_url,
@@ -256,3 +258,56 @@ class TestRequestBody:
             headers={},
         )
         assert body["tools"] == [{"name": "Read", "input_schema": schema, "defer_loading": True}]
+
+
+@pytest.mark.parametrize(
+    ("config", "model"),
+    (
+        (BedrockMantleAnthropicMessagesConfig(), "anthropic.claude-sonnet-5"),
+        (AmazonMantleMessagesConfig(), "mantle/anthropic.claude-sonnet-5"),
+    ),
+    ids=("bedrock_mantle", "bedrock_mantle_route"),
+)
+@pytest.mark.parametrize(
+    ("env", "deployment", "served"),
+    (
+        ({}, {"aws_region_name": "us-gov-west-1"}, False),
+        ({}, {"api_base": "https://bedrock-mantle.us-gov-west-1.api.aws"}, False),
+        ({"AWS_REGION_NAME": "us-gov-east-1"}, {}, False),
+        ({"AWS_REGION": "us-gov-west-1"}, {}, False),
+        ({}, {"aws_region_name": "us-east-1"}, True),
+    ),
+    ids=("govcloud_region_param", "govcloud_api_base", "aws_region_name_env", "aws_region_env", "commercial_region"),
+)
+def test_mantle_messages_forward_resumption_only_outside_govcloud(
+    local_beta_headers_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    config: AnthropicMessagesConfig,
+    model: str,
+    env: dict[str, str],
+    deployment: dict[str, object],
+    served: bool,
+) -> None:
+    """Anthropic's resumption docs list Bedrock as "Not available in AWS GovCloud"
+    (https://platform.claude.com/docs/en/build-with-claude/resumption, read 2026-12-24)."""
+    for name in ("AWS_REGION", "AWS_REGION_NAME", "AWS_DEFAULT_REGION", "BEDROCK_MANTLE_REGION", "BEDROCK_MANTLE_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    headers: Final = {"anthropic-beta": "resumption-2026-10-08"}
+
+    body: Final = config.transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 64,
+            "resumption": {"type": "enabled"},
+            "server_timeout_minutes": 30,
+        },
+        litellm_params=GenericLiteLLMParams(**deployment),
+        headers=headers,
+    )
+
+    assert ("resumption-2026-10-08" in headers.get("anthropic-beta", "")) is served
+    assert ({"resumption", "server_timeout_minutes"} <= set(body)) is served
+    assert ({"resumption", "server_timeout_minutes"} & set(body) == set()) is not served

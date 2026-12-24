@@ -71,9 +71,11 @@ fn model_specific_anthropic_betas(
 }
 
 /// The resumption beta is a per-model capability on Bedrock InvokeModel only; Mantle follows its
-/// beta map column.
+/// beta map column. GovCloud serves it on neither.
 fn serves_resumption(capabilities: &MessagesModelCapabilities, provider: BetaProvider) -> bool {
-    provider == BetaProvider::Bedrock && capabilities.bedrock.supports_resumption
+    provider == BetaProvider::Bedrock
+        && capabilities.bedrock.supports_resumption
+        && !capabilities.bedrock.targets_govcloud
 }
 
 fn header_value<'a>(headers: &'a Headers, name: &str) -> Option<&'a str> {
@@ -431,6 +433,7 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
         .filter_map(|beta| on_provider(beta, settings.beta_headers_provider))
         .chain(model_supported.cloned())
         .chain(served_resumption)
+        .filter(|beta| !(capabilities.bedrock.targets_govcloud && beta == RESUMPTION))
         .collect();
     let dropped: Vec<&String> = user
         .iter()

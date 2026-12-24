@@ -7,10 +7,11 @@ The bedrock-mantle endpoint uses the Anthropic Messages API format but is served
 at a different endpoint (bedrock-mantle.{region}.api.aws) with AWS SigV4 auth.
 """
 
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
-from litellm.anthropic_beta_headers_manager import is_beta_header_supported_by_bundled_config
+from litellm.anthropic_beta_headers_manager import is_beta_header_forwarded
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.image_handling import async_inline_remote_media
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest
 from litellm.llms.anthropic.common_utils import requests_resumption
@@ -24,6 +25,7 @@ from litellm.llms.bedrock.common_utils import (
     get_anthropic_beta_from_headers,
     schema_property_count,
 )
+from litellm.llms.bedrock_mantle.common_utils import mantle_targets_govcloud
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
@@ -37,15 +39,23 @@ else:
     LiteLLMLoggingObj = Any
 
 
+_RESUMPTION_FIELDS: Final = frozenset({"resumption", "server_timeout_minutes"})
+
+
+def mantle_serves_resumption(url: str, params: Mapping[str, object]) -> bool:
+    return is_beta_header_forwarded(
+        ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value, "bedrock_mantle"
+    ) and not mantle_targets_govcloud(url, params)
+
+
 def with_requested_resumption_beta(
-    headers: Mapping[str, object], request_data: Mapping[str, object]
+    headers: Mapping[str, object], request_data: Mapping[str, object], url: str, params: Mapping[str, object]
 ) -> dict[str, object]:  # mutable-ok: sign_request takes a dict
-    resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
-    if not requests_resumption(request_data) or not is_beta_header_supported_by_bundled_config(
-        resumption, "bedrock_mantle"
-    ):
+    if not requests_resumption(request_data) or not mantle_serves_resumption(url, params):
         return dict(headers)
-    betas: Final = dict.fromkeys((*get_anthropic_beta_from_headers(headers), resumption))
+    betas: Final = dict.fromkeys(
+        (*get_anthropic_beta_from_headers(headers), ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value)
+    )
     return {**headers, "anthropic-beta": ", ".join(beta for beta in betas if beta)}
 
 
@@ -142,10 +152,14 @@ class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
         # The parent strips "model" and "stream" from the body (Invoke API puts
         # the model in the URL and streams via a dedicated endpoint). The mantle
         # endpoint (Messages API) requires both in the body.
-        return self._restore_mantle_body_fields(
-            request=request,
-            model_id=model_id,
-            optional_params=optional_params,
+        return self._without_unserved_mantle_resumption(
+            self._restore_mantle_body_fields(
+                request=request,
+                model_id=model_id,
+                optional_params=optional_params,
+            ),
+            model,
+            {**litellm_params, **optional_params},
         )
 
     async def async_transform_request(
@@ -171,8 +185,48 @@ class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
         model: str,
         litellm_params: Mapping[str, object],
     ) -> Mapping[str, object]:
-        return AnthropicConfig.transform_extra_body(
-            self, extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
+        return self._without_unserved_mantle_resumption(
+            AnthropicConfig.transform_extra_body(
+                self, extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
+            ),
+            model,
+            litellm_params,
+        )
+
+    def update_headers_with_optional_anthropic_beta(
+        self,
+        headers: dict[str, str],  # mutable-ok: overrides AnthropicConfig, which adds betas to the request's headers
+        optional_params: Mapping[str, object],
+        messages: Sequence[object] = (),
+    ) -> dict[str, str]:  # mutable-ok: overrides AnthropicConfig's dict return
+        return super().update_headers_with_optional_anthropic_beta(
+            headers,
+            {key: value for key, value in optional_params.items() if key not in _RESUMPTION_FIELDS},
+            messages,
+        )
+
+    def _without_unserved_mantle_resumption(
+        self, request: Mapping[str, object], model: str, params: Mapping[str, object]
+    ) -> dict[str, object]:  # mutable-ok: transform_request returns a dict
+        if (
+            not requests_resumption(request)
+            or not drops_unsupported_params(params.get("drop_params"))
+            or self._serves_mantle_resumption(model, params)
+        ):
+            return dict(request)
+        return {key: value for key, value in request.items() if key not in _RESUMPTION_FIELDS}
+
+    def _serves_mantle_resumption(self, model: str, params: Mapping[str, object]) -> bool:
+        api_base: Final = params.get("api_base")
+        return mantle_serves_resumption(
+            self.get_complete_url(  # pyright: ignore[reportUnknownMemberType]  # declared with a bare dict
+                api_base=api_base if isinstance(api_base, str) else None,
+                api_key=None,
+                model=model,
+                optional_params=dict(params),
+                litellm_params=dict(params),
+            ),
+            params,
         )
 
     def sign_request(
@@ -187,7 +241,7 @@ class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
         fake_stream: bool | None = None,
     ) -> tuple[dict[str, object], bytes | None]:  # mutable-ok: the base sign_request returns a dict
         return super().sign_request(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # declared with a bare dict
-            headers=with_requested_resumption_beta(headers, request_data),
+            headers=with_requested_resumption_beta(headers, request_data, api_base, optional_params),
             optional_params=dict(optional_params),
             request_data=dict(request_data),
             api_base=api_base,

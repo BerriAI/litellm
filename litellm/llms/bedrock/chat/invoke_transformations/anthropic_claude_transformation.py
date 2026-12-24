@@ -267,8 +267,8 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         )
 
         self._convert_document_url_sources_to_base64(_anthropic_request)
-        serves_resumption: Final = self._serves_resumption(
-            model, optional_params.get("aws_region_name") or litellm_params.get("aws_region_name"), litellm_params
+        serves_resumption: Final = requests_resumption(optional_params) and self._serves_resumption(
+            model, {**litellm_params, **optional_params}
         )
         beta_list: Final = self._compute_bedrock_invoke_beta_headers(
             model=model,
@@ -305,9 +305,10 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         unguarded: Final = AnthropicConfig.transform_extra_body(
             self, extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
         )
-        serves_resumption: Final = self._serves_resumption(model, litellm_params.get("aws_region_name"), litellm_params)
+        sent: Final = {**request, **unguarded}
+        serves_resumption: Final = requests_resumption(sent) and self._serves_resumption(model, litellm_params)
         stripped: Final = strip_beta_gated_request_body(
-            self._without_unserved_resumption({**request, **unguarded}, serves_resumption, litellm_params),
+            self._without_unserved_resumption(sent, serves_resumption, litellm_params),
             {},
             drop_params=litellm_params.get("drop_params"),
             model=model,
@@ -327,11 +328,10 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         )
         return {**{key: stripped[key] for key in unguarded if key in stripped}, **betas}
 
-    @staticmethod
-    def _serves_resumption(model: str, aws_region_name: object, litellm_params: Mapping[str, object]) -> bool:
-        return not targets_govcloud(model, aws_region_name) and bedrock_supports_resumption(
-            bedrock_capability_model(model, litellm_params.get("base_model")), deployment_model_info(litellm_params)
-        )
+    def _serves_resumption(self, model: str, params: Mapping[str, object]) -> bool:
+        return bedrock_supports_resumption(
+            bedrock_capability_model(model, params.get("base_model")), deployment_model_info(params)
+        ) and not targets_govcloud(model, params.get("model_id"), self.bedrock_runtime_region(model, params))
 
     @staticmethod
     def _without_unserved_resumption(

@@ -844,6 +844,21 @@ class BaseAWSLLM(SignsRequestsWithAWS):
     ) -> str:
         return self._get_aws_region_name(optional_params, model, model_id)
 
+    def bedrock_runtime_region(self, model: str, params: Mapping[str, object]) -> str:
+        """The region a Bedrock runtime call is sent to and signed for: the host region of its ``api_base`` or
+        runtime endpoint, else the region ``get_complete_url`` builds the runtime URL for."""
+        from litellm.llms.bedrock.common_utils import bedrock_runtime_endpoint
+
+        api_base: Final = params.get("api_base")
+        model_id: Final = params.get("model_id")
+        return get_bedrock_host_region(
+            (api_base if isinstance(api_base, str) else None) or bedrock_runtime_endpoint(params)
+        ) or self.get_aws_region_name(
+            {"aws_region_name": params.get("aws_region_name")},
+            model,
+            model_id if isinstance(model_id, str) and contains_bedrock_arn(model_id) else None,
+        )
+
     @staticmethod
     def _validate_aws_region_name(aws_region_name: str | None) -> None:
         """

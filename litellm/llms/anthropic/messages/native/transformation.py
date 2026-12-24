@@ -17,7 +17,7 @@ from litellm.anthropic_beta_gated_fields import (
 from litellm.anthropic_beta_headers_manager import (
     get_unsupported_headers,
     has_beta_headers_config,
-    is_beta_header_supported,
+    is_beta_header_forwarded,
     is_beta_header_supported_by_bundled_config,
 )
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError
@@ -232,10 +232,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         the resumption beta, so they are kept only when this build adds that beta and, on any host but
         Anthropic's own, the loaded beta map that filters the outgoing betas still forwards it.
         """
-        resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
-        return is_beta_header_supported_by_bundled_config(resumption, self._beta_headers_provider) and (
-            self._beta_headers_provider == "anthropic"
-            or is_beta_header_supported(resumption, self._beta_headers_provider)
+        return is_beta_header_forwarded(
+            ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value, self._beta_headers_provider
         )
 
     def drop_unserved_resumption(
@@ -244,7 +242,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         model: str,
         litellm_params: GenericLiteLLMParams,
     ) -> None:
-        if not self.supports_resumption(model, litellm_params):
+        if ("resumption" in params or "server_timeout_minutes" in params) and not self.supports_resumption(
+            model, litellm_params
+        ):
             params.pop("resumption", None)
             params.pop("server_timeout_minutes", None)
 

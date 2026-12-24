@@ -383,6 +383,14 @@ def is_beta_header_supported_by_bundled_config(beta_header: str, provider: str) 
     return _served_by(config, beta_header, _beta_provider_name(provider, config.get("provider_aliases")))
 
 
+def is_beta_header_forwarded(beta_header: str, provider: str) -> bool:
+    """Whether a beta this build adds reaches the provider: the bundled map serves it and, on any host but
+    Anthropic's own, the loaded map that filters the outgoing betas still forwards it."""
+    return is_beta_header_supported_by_bundled_config(beta_header, provider) and (
+        provider == "anthropic" or is_beta_header_supported(beta_header, provider)
+    )
+
+
 def get_provider_beta_header(
     anthropic_beta_header: str,
     provider: str,

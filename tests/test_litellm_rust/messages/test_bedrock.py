@@ -1706,3 +1706,71 @@ async def test_claude_platform_signs_over_a_forwarded_authorization(server: Reco
     [sent] = server.requests
     assert _platform_wire(sent) == _PLATFORM_WIRE["auth_sigv4_params"]
     assert_served_natively(server)
+
+
+_GOVCLOUD_PROFILE_ARN: Final = "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:application-inference-profile/abc"
+
+
+def _sends_resumption(request: RecordedRequest, betas: Sequence[str] | None) -> tuple[bool, bool]:
+    body: Final = _OBJECT.validate_python(request.body)
+    return "resumption-2026-10-08" in (betas or ()), "resumption" in body or "server_timeout_minutes" in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_beta_headers")
+@pytest.mark.parametrize(
+    ("env", "deployment", "served"),
+    (
+        pytest.param({}, {}, True, id="commercial"),
+        pytest.param({}, {"model_id": _GOVCLOUD_PROFILE_ARN}, False, id="govcloud_model_id"),
+        pytest.param({"AWS_REGION_NAME": "us-gov-west-1"}, {"aws_region_name": None}, False, id="govcloud_env_region"),
+    ),
+)
+async def test_bedrock_invoke_forwards_resumption_only_outside_govcloud(
+    server: RecordingServer,
+    monkeypatch: pytest.MonkeyPatch,
+    env: Mapping[str, str],
+    deployment: Mapping[str, object],
+    served: bool,
+) -> None:
+    """Anthropic's resumption docs list Bedrock as "Not available in AWS GovCloud"
+    (https://platform.claude.com/docs/en/build-with-claude/resumption, read 2026-12-24)."""
+    for name in ("AWS_REGION", "AWS_REGION_NAME", "AWS_DEFAULT_REGION"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+
+    await _rust(server, resumption={"type": "enabled"}, server_timeout_minutes=30, **deployment)
+
+    [rust_sent] = server.requests
+    sent_betas: Final = TypeAdapter(list[str] | None).validate_python(
+        _OBJECT.validate_python(rust_sent.body).get("anthropic_beta")
+    )
+    assert _sends_resumption(rust_sent, sent_betas) == (served, served)
+    assert_served_natively(server)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_beta_headers")
+@pytest.mark.parametrize(
+    ("region", "served"),
+    (pytest.param("us-east-1", True, id="commercial"), pytest.param("us-gov-west-1", False, id="govcloud")),
+)
+async def test_bedrock_mantle_forwards_resumption_only_outside_govcloud(
+    server: RecordingServer, region: str, served: bool
+) -> None:
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+
+    await _mantle(
+        _RUST_ENTRY,
+        server,
+        aws_region_name=region,
+        resumption={"type": "enabled"},
+        server_timeout_minutes=30,
+        extra_headers={"anthropic-beta": "resumption-2026-10-08"},
+    )
+
+    [rust_sent] = server.requests
+    assert _sends_resumption(rust_sent, _betas(rust_sent)) == (served, served)
+    assert_served_natively(server)

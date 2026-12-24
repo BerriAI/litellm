@@ -47,7 +47,7 @@ class BedrockMantleClaudeChatConfig(BedrockMantleAuthMixin, AmazonMantleConfig):
         fake_stream: bool | None = None,
     ) -> tuple[dict[str, object], bytes | None]:  # mutable-ok: the base sign_request returns a dict
         return super().sign_request(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # declared with a bare dict
-            headers=with_requested_resumption_beta(headers, request_data),
+            headers=with_requested_resumption_beta(headers, request_data, api_base, optional_params),
             optional_params=dict(optional_params),
             request_data=dict(request_data),
             api_base=api_base,

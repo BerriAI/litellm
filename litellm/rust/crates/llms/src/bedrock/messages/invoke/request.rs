@@ -1193,7 +1193,10 @@ mod tests {
                 .all(|(key, value)| wire.get(key) == Some(value)),
             "{wire}"
         );
-        assert!(sent_betas(&wire).contains(&json!("resumption-2026-10-08")), "{wire}");
+        assert!(
+            sent_betas(&wire).contains(&json!("resumption-2026-10-08")),
+            "{wire}"
+        );
     }
 
     #[rstest]
@@ -1207,7 +1210,40 @@ mod tests {
         );
         assert_eq!(wire.get("resumption"), None, "{wire}");
         assert_eq!(wire.get("server_timeout_minutes"), None, "{wire}");
-        assert!(!sent_betas(&wire).contains(&json!("resumption-2026-10-08")), "{wire}");
+        assert!(
+            !sent_betas(&wire).contains(&json!("resumption-2026-10-08")),
+            "{wire}"
+        );
+    }
+
+    #[rstest]
+    fn a_govcloud_call_sends_no_resumption_beta_or_fields_even_on_a_model_that_serves_them() {
+        let capabilities = MessagesModelCapabilities {
+            bedrock: BedrockCapabilities {
+                supports_resumption: true,
+                targets_govcloud: true,
+                ..BedrockCapabilities::default()
+            },
+            ..MessagesModelCapabilities::default()
+        };
+        let (wire, _) = transformed_with(
+            hello(
+                "anthropic.claude-3",
+                json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30}),
+            ),
+            &context(capabilities, false),
+            vec![(
+                "anthropic-beta".to_string(),
+                "resumption-2026-10-08".to_string(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(wire.get("resumption"), None, "{wire}");
+        assert_eq!(wire.get("server_timeout_minutes"), None, "{wire}");
+        assert!(
+            !sent_betas(&wire).contains(&json!("resumption-2026-10-08")),
+            "{wire}"
+        );
     }
 
     #[rstest]
@@ -1226,7 +1262,11 @@ mod tests {
             )],
         )
         .unwrap();
-        assert_eq!(sent_betas(&wire).contains(&json!("resumption-2026-10-08")), forwarded, "{wire}");
+        assert_eq!(
+            sent_betas(&wire).contains(&json!("resumption-2026-10-08")),
+            forwarded,
+            "{wire}"
+        );
     }
 
     #[rstest]

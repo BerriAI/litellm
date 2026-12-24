@@ -20,11 +20,13 @@ use litellm_llms::{
     },
     base_llm::messages::context::{BedrockCapabilities, MessagesModelCapabilities},
     bedrock::chat::invoke_handler::BedrockStreamRaise,
-    bedrock::common_utils::targets_govcloud,
     bedrock::messages::claude_platform::transformation::{
         is_claude_platform_route, is_missing_region, logged_model as claude_platform_logged_model,
     },
-    bedrock_mantle::messages::transformation::{mantle_capability_lookup, mantle_logged_model},
+    bedrock::messages::invoke::transformation::invoke_targets_govcloud,
+    bedrock_mantle::messages::transformation::{
+        mantle_capability_lookup, mantle_logged_model, mantle_targets_govcloud,
+    },
 };
 use litellm_llms_types::headers::ProviderSpecificHeaders;
 use litellm_router_types::LitellmParams;
@@ -801,33 +803,83 @@ impl MessagesPythonHost {
             Some(AZURE_AI_PROVIDER) => Some(azure_module_settings(|name| module_global(py, name))?),
             _ => None,
         };
+        let module_api_key = azure.as_ref().and_then(|azure| azure.api_key.clone());
         let bedrock = custom_llm_provider.as_deref() == Some(BEDROCK_PROVIDER) || mantle.is_some();
         let base_model: Option<String> =
             argument("base_model")?.and_then(|value| value.extract().ok());
+        let provider_fields: Vec<&str> = match custom_llm_provider.as_deref() {
+            Some(FEDERATING_PROVIDER) => anthropic_auth_fields(py)?
+                .iter()
+                .map(String::as_str)
+                .collect(),
+            Some(AZURE_AI_PROVIDER) => ENTRA_ID_PARAMS.to_vec(),
+            _ => Vec::new(),
+        };
+        let settled = match (azure, bedrock) {
+            (Some(azure), _) => {
+                azure_settled_params(azure, argument(CALLER_TOKEN_PROVIDER_PARAM)?)?
+            }
+            (None, true) => bedrock_litellm_params(py, argument)?,
+            (None, false) if custom_llm_provider.as_deref() == Some(VERTEX_AI_PROVIDER) => {
+                vertex_litellm_params(py, argument)?
+            }
+            (None, false) => Map::new(),
+        };
+        let mut litellm_params =
+            project_litellm_params(provider_fields, settled, argument, |name| {
+                module_global(py, name)
+            })?;
+        if bedrock && let Ok(params) = litellm_params.as_mut() {
+            bedrock_session_identity(params, |name| module_global(py, name), &|name| {
+                std::env::var(name).ok()
+            })?;
+        }
+        let process_env = |name: &str| std::env::var(name).ok();
+        let projected_params = litellm_params.as_ref().ok();
         let capabilities = match &mantle {
-            Some(_) => super::model_catalog::route_capabilities(
-                py,
-                &model,
-                custom_llm_provider.as_deref(),
-                argument("model_info")?,
-            )?,
+            Some(_) => {
+                let route = super::model_catalog::route_capabilities(
+                    py,
+                    &model,
+                    custom_llm_provider.as_deref(),
+                    argument("model_info")?,
+                )?;
+                let targets_govcloud = projected_params.is_some_and(|params| {
+                    mantle_targets_govcloud(
+                        custom_llm_provider.as_deref().unwrap_or_default(),
+                        api_base.as_deref(),
+                        &model,
+                        params,
+                        &process_env,
+                    )
+                });
+                MessagesModelCapabilities {
+                    bedrock: BedrockCapabilities {
+                        targets_govcloud,
+                        ..route.bedrock
+                    },
+                    ..route
+                }
+            }
             None if bedrock => {
                 let requested = self.capabilities(py, &model, custom_llm_provider.as_deref())?;
-                let aws_region_name: Option<String> =
-                    argument("aws_region_name")?.and_then(|value| value.extract().ok());
                 let catalog = super::model_catalog::bedrock_capabilities(
                     py,
                     &model,
                     base_model.as_deref(),
                     argument("model_info")?,
                 )?;
-                let bedrock = BedrockCapabilities {
-                    supports_resumption: catalog.supports_resumption
-                        && !targets_govcloud(&model, aws_region_name.as_deref()),
-                    ..catalog
-                };
+                let targets_govcloud = projected_params.is_some_and(|params| {
+                    invoke_targets_govcloud(api_base.as_deref(), &model, params, &process_env)
+                });
                 MessagesModelCapabilities {
-                    bedrock: with_invoke_flags(bedrock, &requested),
+                    bedrock: with_invoke_flags(
+                        BedrockCapabilities {
+                            targets_govcloud,
+                            ..catalog
+                        },
+                        &requested,
+                    ),
                     ..requested
                 }
             }
@@ -858,39 +910,12 @@ impl MessagesPythonHost {
                 presanitized,
                 intercepted: self.may_intercept(py)?,
                 unencodable_request_header,
-                module_api_key: azure.as_ref().and_then(|azure| azure.api_key.clone()),
+                module_api_key,
                 global_drop_params: global_drop_params(py)?,
                 base_model,
                 ..settings.settings
             },
         };
-        let provider_fields: Vec<&str> = match custom_llm_provider.as_deref() {
-            Some(FEDERATING_PROVIDER) => anthropic_auth_fields(py)?
-                .iter()
-                .map(String::as_str)
-                .collect(),
-            Some(AZURE_AI_PROVIDER) => ENTRA_ID_PARAMS.to_vec(),
-            _ => Vec::new(),
-        };
-        let settled = match (azure, bedrock) {
-            (Some(azure), _) => {
-                azure_settled_params(azure, argument(CALLER_TOKEN_PROVIDER_PARAM)?)?
-            }
-            (None, true) => bedrock_litellm_params(py, argument)?,
-            (None, false) if custom_llm_provider.as_deref() == Some(VERTEX_AI_PROVIDER) => {
-                vertex_litellm_params(py, argument)?
-            }
-            (None, false) => Map::new(),
-        };
-        let mut litellm_params =
-            project_litellm_params(provider_fields, settled, argument, |name| {
-                module_global(py, name)
-            })?;
-        if bedrock && let Ok(params) = litellm_params.as_mut() {
-            bedrock_session_identity(params, |name| module_global(py, name), &|name| {
-                std::env::var(name).ok()
-            })?;
-        }
         // Python's Claude Platform config falls back to `litellm.api_base` before its env bases.
         let api_base = match (api_base, claude_platform) {
             (None, true) => module_global(py, "api_base")?

@@ -743,7 +743,21 @@ def _redacted_provider_specific_fields(fields: Mapping[str, object]) -> Mapping[
             if "web_search_calls" in fields
             else {}
         ),
+        **(
+            {"stop_details": stop_details}
+            if (stop_details := _stop_details_without_resumption_token(fields.get("stop_details"))) is not None
+            else {}
+        ),
     }
+
+
+def _stop_details_without_resumption_token(stop_details: object) -> Mapping[str, object] | None:
+    """A paused answer's stop details with its resumption token, the encrypted answer state, redacted."""
+    details: Final = _as_mapping(stop_details)
+    resumption: Final = None if details is None else _as_mapping(details.get("resumption"))
+    if details is None or resumption is None or resumption.get("token") is None:
+        return None
+    return {**details, "resumption": {**resumption, "token": REDACTED_BY_LITELLM}}
 
 
 def _redacted_tool_call_dict(call: object) -> object:

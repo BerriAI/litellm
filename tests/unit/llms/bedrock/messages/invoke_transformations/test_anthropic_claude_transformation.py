@@ -3731,3 +3731,51 @@ async def test_bedrock_chat_fallback_to_anthropic_sends_the_tool_bedrock_cleaned
 
     (body,) = upstream.anthropic_bodies
     assert body["tools"] == [{"name": "get_weather", "input_schema": schema, **sent_extras}]
+
+
+@pytest.mark.parametrize(
+    ("env", "deployment"),
+    (
+        ({}, {"model_id": "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:application-inference-profile/abc"}),
+        ({}, {"aws_bedrock_runtime_endpoint": "https://bedrock-runtime.us-gov-west-1.amazonaws.com"}),
+        ({}, {"api_base": "https://bedrock-runtime.us-gov-east-1.amazonaws.com"}),
+        ({"AWS_REGION_NAME": "us-gov-west-1"}, {}),
+        ({"AWS_REGION": "us-gov-east-1"}, {}),
+        ({"AWS_REGION_NAME": "us-east-1"}, {}),
+    ),
+    ids=(
+        "govcloud_model_id",
+        "govcloud_runtime_endpoint",
+        "govcloud_api_base",
+        "aws_region_name_env",
+        "aws_region_env",
+        "commercial_region_env",
+    ),
+)
+def test_bedrock_invoke_messages_forward_resumption_only_outside_govcloud(
+    local_model_cost_map: None,
+    local_beta_headers_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    env: Mapping[str, str],
+    deployment: Mapping[str, object],
+) -> None:
+    """Anthropic's resumption docs list Bedrock as "Not available in AWS GovCloud"
+    (https://platform.claude.com/docs/en/build-with-claude/resumption, read 2026-12-24)."""
+    from litellm.types.router import GenericLiteLLMParams
+
+    for name in ("AWS_REGION", "AWS_REGION_NAME", "AWS_DEFAULT_REGION", "AWS_BEDROCK_RUNTIME_ENDPOINT", "AWS_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    served: Final = not any("us-gov" in str(value) for value in (*env.values(), *deployment.values()))
+
+    request: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model="anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "resumption": {"type": "enabled"}},
+        litellm_params=GenericLiteLLMParams(**deployment),
+        headers={"anthropic-beta": "resumption-2026-10-08"},
+    )
+
+    assert ("resumption-2026-10-08" in (request.get("anthropic_beta") or ())) is served
+    assert ("resumption" in request) is served

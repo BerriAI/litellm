@@ -67,6 +67,12 @@ def mantle_url_region(api_base: str, params: Mapping[str, object]) -> str:
     return host_match.group(1) if host_match else resolve_mantle_region({**params, "api_base": api_base})
 
 
+def mantle_targets_govcloud(url: str, params: Mapping[str, object]) -> bool:
+    """AWS GovCloud serves no resumption beta on Mantle either: true when the public Mantle host the call is sent to,
+    else the region it is signed for, is a GovCloud region."""
+    return mantle_url_region(url, params).startswith("us-gov")
+
+
 def resolve_mantle_region(params: Mapping[str, object]) -> str:
     region: Final = params.get("aws_region_name")
     if isinstance(region, str) and region:

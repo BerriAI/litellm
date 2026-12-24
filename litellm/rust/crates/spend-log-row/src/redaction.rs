@@ -196,6 +196,25 @@ fn redacted_provider_specific_fields(fields: &Value) -> Value {
         if let Some(calls) = get(source, "web_search_calls") {
             copy.set("web_search_calls", redacted_web_search_calls(calls));
         }
+        if let Some(details) = get(source, "stop_details").and_then(without_resumption_token) {
+            copy.set("stop_details", details);
+        }
+    })
+}
+
+/// `_stop_details_without_resumption_token(stop_details)`: a paused answer's stop details with its
+/// resumption token, the encrypted answer state, redacted.
+fn without_resumption_token(details: &Value) -> Option<Value> {
+    let resumption = get_or_none(details, "resumption");
+    (is_mapping(resumption) && is_set(resumption, "token")).then(|| {
+        edit_dict(details, |_, copy| {
+            copy.set(
+                "resumption",
+                edit_dict(resumption, |_, resumption| {
+                    resumption.set("token", redaction_marker())
+                }),
+            );
+        })
     })
 }
 
@@ -736,6 +755,29 @@ mod tests {
         assert_eq!(
             json::dumps_compact(&redacted_response(&parsed("[1]"))).unwrap(),
             r#"{"text":"redacted-by-litellm"}"#
+        );
+    }
+
+    #[rstest]
+    #[case::message(
+        r#"{"choices":[{"message":{"content":"Once","provider_specific_fields":{"stop_reason":"server_timeout","stop_details":{"type":"server_timeout","resumption":{"type":"available","token":"encrypted-answer"}}}}}]}"#,
+        r#"{"choices":[{"message":{"content":"redacted-by-litellm","provider_specific_fields":{"stop_reason":"server_timeout","stop_details":{"type":"server_timeout","resumption":{"type":"available","token":"redacted-by-litellm"}}}}}]}"#
+    )]
+    #[case::delta(
+        r#"{"choices":[{"delta":{"content":"Once","provider_specific_fields":{"stop_details":{"type":"max_tokens","resumption":{"type":"available","token":"encrypted-answer"}}}}}]}"#,
+        r#"{"choices":[{"delta":{"content":"redacted-by-litellm","provider_specific_fields":{"stop_details":{"type":"max_tokens","resumption":{"type":"available","token":"redacted-by-litellm"}}}}}]}"#
+    )]
+    #[case::refusal_without_token(
+        r#"{"choices":[{"message":{"content":"No","provider_specific_fields":{"stop_details":{"type":"refusal","explanation":"unsafe"}}}}]}"#,
+        r#"{"choices":[{"message":{"content":"redacted-by-litellm","provider_specific_fields":{"stop_details":{"type":"refusal","explanation":"unsafe"}}}}]}"#
+    )]
+    fn a_paused_answer_keeps_its_stop_details_without_its_resumption_token(
+        #[case] response: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            json::dumps_compact(&redacted_response(&parsed(response))).unwrap(),
+            expected
         );
     }
 

@@ -3745,6 +3745,14 @@ def _buffered_stream_fallback(
     )
 
 
+def _with_bedrock_model_id(
+    litellm_params: dict[str, object],  # mutable-ok: base_llm_http_handler.completion takes the call's own dict
+    optional_params: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: base_llm_http_handler.completion takes a dict
+    model_id: Final = optional_params.get("model_id")
+    return litellm_params if model_id is None else {**litellm_params, "model_id": model_id}
+
+
 def _native_output_attempt_timeout(
     ctx: CompletionDispatchContext, fallback: NativeOutputFallback | None
 ) -> float | httpx.Timeout | None:
@@ -4023,6 +4031,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
             converse_like_model, litellm_params.get("base_model"), converse_like_attempt
         )
     else:
+        invoke_litellm_params: Final = _with_bedrock_model_id(litellm_params, ctx.optional_params)
 
         def invoke_attempt(fallback: NativeOutputFallback | None) -> NativeOutputAttemptResult:
             return base_llm_http_handler.completion(
@@ -4033,7 +4042,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 api_base=api_base,
                 model_response=model_response,
                 optional_params=optional_params if fallback is None else dict(fallback.optional_params),
-                litellm_params=litellm_params if fallback is None else dict(fallback.litellm_params),
+                litellm_params=invoke_litellm_params if fallback is None else dict(fallback.litellm_params),
                 custom_llm_provider="bedrock",
                 timeout=_native_output_attempt_timeout(ctx, fallback),
                 headers=headers,
@@ -4049,12 +4058,12 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
         ) and provider_config.uses_native_output(model, invoke_params, litellm_params)
         response = call_with_native_output_fallback(
             invoke_attempt,
-            partial(_native_output_fallback, ctx, invoke_params, dict(litellm_params))
+            partial(_native_output_fallback, ctx, invoke_params, dict(invoke_litellm_params))
             if invoke_uses_native_output
             else None,
             model,
             buffered_stream_fallback=(
-                partial(_buffered_stream_fallback, invoke_params, dict(litellm_params))
+                partial(_buffered_stream_fallback, invoke_params, dict(invoke_litellm_params))
                 if invoke_uses_native_output
                 else None
             ),

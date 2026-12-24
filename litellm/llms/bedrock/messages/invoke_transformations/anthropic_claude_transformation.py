@@ -73,6 +73,7 @@ else:
 
 _MODEL_INFO: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 _MESSAGE_LIST: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+_REQUEST_REGION_PARAMS: Final = ("api_base", "aws_bedrock_runtime_endpoint", "aws_region_name", "model_id")
 
 
 class AmazonAnthropicClaudeMessagesConfig(
@@ -133,12 +134,16 @@ class AmazonAnthropicClaudeMessagesConfig(
     def _serves_resumption(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
         return (
             self.beta_headers_provider == "bedrock"
-            and not targets_govcloud(model, getattr(litellm_params, "aws_region_name", None))
             and bedrock_supports_resumption(
                 bedrock_capability_model(model, getattr(litellm_params, "base_model", None)),
                 _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
             )
+            and not self._targets_govcloud(model, litellm_params)
         )
+
+    def _targets_govcloud(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
+        params: Final = {key: getattr(litellm_params, key, None) for key in _REQUEST_REGION_PARAMS}
+        return targets_govcloud(model, params["model_id"], self.bedrock_runtime_region(model, params))
 
     def model_specific_anthropic_betas(self, model: str, litellm_params: GenericLiteLLMParams) -> frozenset[str]:
         per_turn_control: Final = bedrock_supports_per_turn_control(
@@ -650,10 +655,11 @@ class AmazonAnthropicClaudeMessagesConfig(
 
         model_supported_betas: Final = self.model_specific_anthropic_betas(model, litellm_params) & user_beta_set
         resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
-        served_resumption: Final = (
-            frozenset({resumption})
-            if resumption in beta_set and self._serves_resumption(model, litellm_params)
-            else frozenset[str]()
+        resumption_requested: Final = resumption in beta_set
+        resumption_served: Final = resumption_requested and self.supports_resumption(model, litellm_params)
+        served_resumption: Final = frozenset({resumption}) if resumption_served else frozenset[str]()
+        unserved_resumption: Final = (
+            frozenset({resumption}) if resumption_requested and not resumption_served else frozenset[str]()
         )
         beta_provider: Final = self.beta_headers_provider
         filtered_betas: Final = sorted(
@@ -665,12 +671,16 @@ class AmazonAnthropicClaudeMessagesConfig(
                 *model_supported_betas,
                 *served_resumption,
             }
+            - unserved_resumption
         )
 
         dropped_user_betas: Final = sorted(
-            b
-            for b in user_beta_set - model_supported_betas - served_resumption
-            if not filter_and_transform_beta_headers([b], provider=beta_provider)
+            {
+                b
+                for b in user_beta_set - model_supported_betas - served_resumption
+                if not filter_and_transform_beta_headers([b], provider=beta_provider)
+            }
+            | (user_beta_set & unserved_resumption)
         )
         if dropped_user_betas:
             verbose_logger.warning(

@@ -2654,3 +2654,83 @@ def test_bedrock_invoke_claude_extra_body_answers_400_for_guarded_keys_without_d
 
     with pytest.raises(litellm.BadRequestError, match="extra_body can't set messages, model, system, tools"):
         _bedrock_invoke_claude_with_extra_body(_GUARDED_EXTRA_BODY, drop_params=False)
+
+
+_GOVCLOUD_PROFILE_ARN: Final = "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:application-inference-profile/abc"
+
+
+def _invoke_message(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude",
+            "content": [{"type": "text", "text": "OK"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        },
+    )
+
+
+def _sent_invoke_body(monkeypatch: pytest.MonkeyPatch, env: Mapping[str, str], **kwargs: object) -> dict[str, object]:
+    for name in ("AWS_REGION", "AWS_REGION_NAME", "AWS_DEFAULT_REGION", "AWS_BEDROCK_RUNTIME_ENDPOINT", "AWS_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    respond: Final = MagicMock(wraps=_invoke_message)
+    litellm.completion(
+        model="bedrock/invoke/anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "Reply with OK"}],
+        max_tokens=16,
+        aws_access_key_id="AKIAEXAMPLE",
+        aws_secret_access_key="fake-secret",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        **kwargs,
+    )
+    return json.loads(respond.call_args.args[0].content)
+
+
+@pytest.mark.parametrize(
+    ("env", "deployment"),
+    (
+        ({}, {"model_id": _GOVCLOUD_PROFILE_ARN}),
+        ({}, {"aws_bedrock_runtime_endpoint": "https://bedrock-runtime.us-gov-west-1.amazonaws.com"}),
+        ({"AWS_REGION_NAME": "us-gov-west-1"}, {}),
+        ({"AWS_REGION": "us-gov-east-1"}, {}),
+    ),
+    ids=("govcloud_model_id", "govcloud_runtime_endpoint", "aws_region_name_env", "aws_region_env"),
+)
+@pytest.mark.parametrize(
+    "resumption_fields",
+    ({"resumption": {"type": "enabled"}}, {"extra_body": {"resumption": {"type": "enabled"}}}),
+    ids=("top_level", "extra_body"),
+)
+def test_bedrock_chat_invoke_on_govcloud_sends_no_resumption_beta_and_drops_the_fields_only_under_drop_params(
+    local_model_cost_map,
+    local_beta_headers_config,
+    monkeypatch: pytest.MonkeyPatch,
+    env: Mapping[str, str],
+    deployment: Mapping[str, object],
+    resumption_fields: Mapping[str, object],
+) -> None:
+    """Anthropic's resumption docs list Bedrock as "Not available in AWS GovCloud"
+    (https://platform.claude.com/docs/en/build-with-claude/resumption, read 2026-12-24)."""
+    kept: Final = _sent_invoke_body(monkeypatch, env, **deployment, **resumption_fields)
+    dropped: Final = _sent_invoke_body(monkeypatch, env, **deployment, **resumption_fields, drop_params=True)
+
+    assert "resumption-2026-10-08" not in (kept.get("anthropic_beta") or []) + (dropped.get("anthropic_beta") or [])
+    assert kept["resumption"] == {"type": "enabled"}
+    assert "resumption" not in dropped
+
+
+def test_bedrock_chat_invoke_outside_govcloud_sends_the_resumption_beta(
+    local_model_cost_map, local_beta_headers_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: Final = _sent_invoke_body(
+        monkeypatch, {"AWS_REGION_NAME": "us-east-1"}, resumption={"type": "enabled"}, drop_params=True
+    )
+
+    assert "resumption-2026-10-08" in sent["anthropic_beta"]
+    assert sent["resumption"] == {"type": "enabled"}

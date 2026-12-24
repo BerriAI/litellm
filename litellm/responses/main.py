@@ -834,10 +834,21 @@ def _bridge_kwargs(
         forwarded_keys, _explicitly_dropped_fields(kwargs)
     )
     untranslatable: Final = tuple(sorted(key for key in candidate_keys if kwargs.get(key) is not None))
-    if untranslatable and not drops_unsupported_params(kwargs.get("drop_params")):
-        return _UntranslatableResponsesFields(untranslatable)
+    extra_body: Final = as_str_mapping(kwargs.get("extra_body")) or {}
+    lost_in_extra_body: Final = frozenset(
+        key for key in candidate_keys.intersection(lost_fields) if extra_body.get(key) is not None
+    )
+    if (untranslatable or lost_in_extra_body) and not drops_unsupported_params(kwargs.get("drop_params")):
+        return _UntranslatableResponsesFields(tuple(sorted(lost_in_extra_body.union(untranslatable))))
     dropped_keys: Final = _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED.union(untranslatable)
-    return MappingProxyType({key: value for key, value in kwargs.items() if key not in dropped_keys})
+    kept_extra_body: Final = (
+        {"extra_body": {key: value for key, value in extra_body.items() if key not in lost_in_extra_body}}
+        if lost_in_extra_body
+        else {}
+    )
+    return MappingProxyType(
+        {**{key: value for key, value in kwargs.items() if key not in dropped_keys}, **kept_extra_body}
+    )
 
 
 def _without_top_logprobs_the_bridged_reply_loses(
@@ -2335,7 +2346,7 @@ def responses(
 
         if _bridges_to_chat_completions(responses_api_provider_config, use_chat_completions_api):
             chat_kwargs: Final = _chat_completions_bridge_kwargs(
-                kwargs,
+                {**kwargs, "extra_body": extra_body},
                 responses_api_provider_config,
                 allowed_openai_params,
                 model,
@@ -2353,7 +2364,7 @@ def responses(
                 extra_headers=effective_extra_headers,
                 request_kwargs={
                     **chat_kwargs,
-                    "extra_body": extra_body,
+                    "extra_body": chat_kwargs.get("extra_body", extra_body),
                     "timeout": timeout if timeout is not None else request_timeout,
                     "allowed_openai_params": allowed_openai_params,
                 },

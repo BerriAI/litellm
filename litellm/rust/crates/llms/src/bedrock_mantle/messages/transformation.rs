@@ -430,6 +430,50 @@ pub fn cost_region(
     }
 }
 
+/// Whether a Mantle call goes to AWS GovCloud, which serves no resumption beta: the region of the
+/// public Mantle host it is sent to, else the region it is signed in. `false` for any other call.
+pub fn mantle_targets_govcloud(
+    provider: &str,
+    api_base: Option<&str>,
+    model: &str,
+    litellm_params: &LitellmParams,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let config = match provider {
+        BEDROCK_MANTLE => &BEDROCK_MANTLE_MESSAGES_CONFIG,
+        BEDROCK => &BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG,
+        _ => return false,
+    };
+    config
+        .request_region(api_base, model, litellm_params, env_lookup)
+        .is_ok_and(|region| region.starts_with("us-gov"))
+}
+
+impl BedrockMantleMessagesConfig {
+    fn request_region(
+        &self,
+        api_base: Option<&str>,
+        model: &str,
+        litellm_params: &LitellmParams,
+        env_lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<String, Error> {
+        let url = parse_mantle_base(&self.get_complete_url(
+            api_base,
+            model,
+            litellm_params,
+            false,
+            env_lookup,
+        )?)?;
+        match (mantle_host_region(&url), self.route) {
+            (Some(region), _) => Ok(region.to_string()),
+            (None, MantleRoute::BedrockMantle) => {
+                resolve_mantle_region(&url, litellm_params, env_lookup)
+            }
+            (None, MantleRoute::Bedrock) => Ok(bedrock_region(model, litellm_params, env_lookup)),
+        }
+    }
+}
+
 /// Python's `_mantle_api_base_from_env`.
 fn mantle_api_base_from_env(env_lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let base = env_lookup(MANTLE_API_BASE_ENV)?;
@@ -942,7 +986,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::base_llm::messages::transformation::BaseMessagesConfig;
+    use crate::base_llm::messages::{
+        context::BedrockCapabilities, transformation::BaseMessagesConfig,
+    };
 
     #[rstest]
     #[case::bedrock_mantle_region_prefix(
@@ -2048,6 +2094,92 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[rstest]
+    #[case::region_in_the_model_path(BEDROCK_MANTLE, None, "us-gov-west-1/anthropic.claude-sonnet-5", None, &[], true)]
+    #[case::region_param(BEDROCK_MANTLE, None, "anthropic.claude-sonnet-5", Some("us-gov-west-1"), &[], true)]
+    #[case::govcloud_api_base(
+        BEDROCK_MANTLE,
+        Some("https://bedrock-mantle.us-gov-west-1.api.aws"),
+        "anthropic.claude-sonnet-5",
+        None,
+        &[],
+        true
+    )]
+    #[case::aws_region_name_env(BEDROCK_MANTLE, None, "anthropic.claude-sonnet-5", None, &[(AWS_REGION_NAME, "us-gov-east-1")], true)]
+    #[case::custom_host_signed_in_govcloud(
+        BEDROCK_MANTLE,
+        Some("https://mantle.proxy.test"),
+        "anthropic.claude-sonnet-5",
+        Some("us-gov-west-1"),
+        &[],
+        true
+    )]
+    #[case::commercial(BEDROCK_MANTLE, None, "anthropic.claude-sonnet-5", Some("us-east-1"), &[], false)]
+    #[case::route_region_param(BEDROCK, None, "mantle/anthropic.claude-sonnet-5", Some("us-gov-west-1"), &[], true)]
+    #[case::route_aws_region_env(BEDROCK, None, "mantle/anthropic.claude-sonnet-5", None, &[(AWS_REGION, "us-gov-west-1")], true)]
+    #[case::route_commercial(BEDROCK, None, "mantle/anthropic.claude-sonnet-5", Some("us-east-1"), &[], false)]
+    #[case::not_mantle("anthropic", None, "claude-sonnet-5", Some("us-gov-west-1"), &[], false)]
+    fn govcloud_follows_the_region_the_mantle_call_is_sent_to(
+        #[case] provider: &str,
+        #[case] api_base: Option<&str>,
+        #[case] model: &str,
+        #[case] region: Option<&str>,
+        #[case] env_pairs: &'static [(&'static str, &'static str)],
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            mantle_targets_govcloud(
+                provider,
+                api_base,
+                model,
+                &params(None, region),
+                &env(env_pairs)
+            ),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::govcloud(true, None)]
+    #[case::commercial(false, Some("resumption-2026-10-08"))]
+    fn a_govcloud_mantle_call_sends_no_resumption_beta_or_fields(
+        #[case] targets_govcloud: bool,
+        #[case] expected_beta: Option<&str>,
+        #[values(&BEDROCK_MANTLE_MESSAGES_CONFIG, &BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG)]
+        config: &BedrockMantleMessagesConfig,
+    ) {
+        let request: MessagesRequest = serde_json::from_value(request(
+            "anthropic.claude-sonnet-5",
+            json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30}),
+        ))
+        .unwrap();
+        let capabilities = MessagesModelCapabilities {
+            bedrock: BedrockCapabilities {
+                targets_govcloud,
+                ..BedrockCapabilities::default()
+            },
+            ..MessagesModelCapabilities::default()
+        };
+        let (request, headers) = config
+            .finalize_request(
+                request,
+                headers(&[("anthropic-beta", "resumption-2026-10-08")]),
+                &MessagesTransformContext::new(capabilities, false),
+            )
+            .unwrap();
+        let body = config.wire_body(serde_json::to_value(&request).unwrap());
+        assert_eq!(
+            header(&headers, "anthropic-beta").first().copied(),
+            expected_beta,
+            "{headers:?}"
+        );
+        assert_eq!(
+            ["resumption", "server_timeout_minutes"].map(|field| body.get(field).is_some()),
+            [!targets_govcloud; 2],
+            "{body}"
+        );
     }
 
     #[rstest]

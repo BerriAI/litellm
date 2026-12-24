@@ -5198,3 +5198,90 @@ def test_retried_request_body_is_redacted_when_message_logging_is_off(mode: str)
         slo_in_place: Final = details["standard_logging_object"]
         assert isinstance(slo_in_place, Mapping)
         assert slo_in_place["recovered_provider_errors"] == expected_recovered
+
+
+_RESUMPTION_TOKEN: Final = "encrypted-paused-answer-state"
+
+
+def _paused_stop_details() -> dict[str, object]:
+    return {"type": "server_timeout", "resumption": {"type": "available", "token": _RESUMPTION_TOKEN}}
+
+
+def _paused_answer(shape: str) -> object:
+    body: Final = {
+        "role": "assistant",
+        "content": SECRET,
+        "provider_specific_fields": {"stop_reason": "server_timeout", "stop_details": _paused_stop_details()},
+    }
+    match shape:
+        case "object" | "streamed":
+            return ModelResponse(choices=[{"index": 0, "finish_reason": "length", "message": body}])
+        case "dict_message":
+            return ModelResponse(choices=[{"index": 0, "finish_reason": "length", "message": body}]).model_dump()
+        case "hidden_params":
+            response: Final = ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": SECRET}}])
+            response._hidden_params = {"provider_specific_fields": body["provider_specific_fields"]}
+            return response
+        case _:
+            return {"choices": [{"index": 0, "delta": copy.deepcopy(body)}]}
+
+
+@pytest.mark.parametrize("shape", ["object", "streamed", "dict_message", "dict_delta", "hidden_params"])
+def test_redaction_hides_a_paused_answers_resumption_token_and_keeps_its_stop_details(shape: str) -> None:
+    answer: Final = _paused_answer(shape)
+    details: Final[dict[str, object]] = {
+        "litellm_params": _request_params({}),
+        **({"stream": True, "complete_streaming_response": answer} if shape == "streamed" else {}),
+    }
+
+    redacted: Final = perform_redaction(details, None if shape == "streamed" else answer)
+    logged_answer: Final = details["complete_streaming_response"] if shape == "streamed" else redacted
+    logged: Final = str((logged_answer, getattr(logged_answer, "_hidden_params", None)))
+
+    assert _RESUMPTION_TOKEN not in logged, logged
+    assert "'resumption': {'type': 'available', 'token': 'redacted-by-litellm'}" in logged, logged
+    assert "'type': 'server_timeout'" in logged, logged
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+async def test_a_logged_messages_api_pause_reaches_callbacks_without_its_resumption_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    recorder: Final = TestCustomLogger()
+    served: Final = {
+        "id": "msg_paused",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-5-5",
+        "content": [{"type": "text", "text": SECRET}],
+        "stop_reason": "server_timeout",
+        "stop_sequence": None,
+        "stop_details": _paused_stop_details(),
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }
+    logging_obj: Final = Logging(
+        model="claude-haiku-5-5",
+        messages=[{"role": "user", "content": SECRET}],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=_LOGGED_AT,
+        litellm_call_id="paused-messages-call",
+        function_id="paused-messages-call",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="claude-haiku-5-5",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": "paused-messages-call", "metadata": {}},
+        custom_llm_provider="anthropic",
+    )
+
+    await logging_obj.async_success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+
+    assert recorder.logged_standard_logging_payload is not None
+    logged: Final = str((recorder.logged_standard_logging_payload, recorder.response_obj))
+    assert _RESUMPTION_TOKEN not in logged and SECRET not in logged
+    assert "'type': 'server_timeout'" in logged

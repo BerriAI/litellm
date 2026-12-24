@@ -347,6 +347,9 @@ def _effort_outranks_output_config(request_params: object, *, drop_params: bool)
     return thinking is not None and _effort_block_thinking_effort(thinking, drop_params=drop_params) is not None
 
 
+_FIELDS_ONLY_INVOKE_MODEL_SERVES: Final = frozenset({"resumption", "server_timeout_minutes"})
+
+
 def _with_extra_body_fields(params: Mapping[str, object], drop_params: bool) -> Mapping[str, object]:
     extra_body: Final = params.get("extra_body")
     without_extra_body: Final = {key: value for key, value in params.items() if key != "extra_body"}
@@ -3327,9 +3330,12 @@ class AmazonConverseConfig(BaseConfig):
         optional_params: dict[str, object],  # mutable-ok: the internal marker is popped off the caller's params
         litellm_params: Mapping[str, object],
     ) -> dict[str, object]:  # mutable-ok: the tool block and thinking checks edit the params they are given
-        request_params: Final = dict(
-            _with_extra_body_fields(optional_params, drops_unsupported_params(litellm_params.get("drop_params")))
-        )
+        drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
+        request_params: Final = {
+            key: value
+            for key, value in _with_extra_body_fields(optional_params, drop_params).items()
+            if not drop_params or key not in _FIELDS_ONLY_INVOKE_MODEL_SERVES
+        }
         optional_params.pop(_OUTPUT_CONFIG_NORMALIZED, None)
         optional_params.pop(_OUTPUT_CONFIG_EFFORT_OUTRANKED, None)
         return request_params
