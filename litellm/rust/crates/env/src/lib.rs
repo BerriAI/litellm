@@ -9,13 +9,13 @@ pub trait Lookup {
         self.get(name).filter(|value| !value.is_empty())
     }
 
-    fn enabled(&self, name: &str) -> Option<bool> {
+    fn is_enabled(&self, name: &str) -> Option<bool> {
         self.get(name)
             .is_some_and(|value| str_to_bool(&value) == Some(true))
             .then_some(true)
     }
 
-    fn parsed<T: FromStr>(&self, name: &str) -> Option<T>
+    fn get_parsed<T: FromStr>(&self, name: &str) -> Option<T>
     where
         Self: Sized,
     {
@@ -35,6 +35,26 @@ impl Lookup for ProcessEnvironment {
     fn get(&self, name: &str) -> Option<String> {
         std::env::var(name).ok()
     }
+}
+
+/// The process environment captured once, as `(name, value)` pairs in the order `os.environ`
+/// lists them, for code that reads several variables and must see them all as of one moment.
+pub type Environment = [(String, String)];
+
+/// The process environment, as `os.environ` holds it: every variable whose name and value are
+/// valid Unicode.
+pub fn process_environment() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
+/// The value `environment` holds for `name`, the first one when it is listed twice.
+pub fn variable<'a>(environment: &'a Environment, name: &str) -> Option<&'a str> {
+    environment
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
 }
 
 pub fn resolve_non_empty(
@@ -101,20 +121,20 @@ mod tests {
             ("OFF", "false"),
             ("ONE", "1"),
         ]);
-        assert_eq!(env.enabled("LOWER"), Some(true));
-        assert_eq!(env.enabled("PADDED"), Some(true));
-        assert_eq!(env.enabled("OFF"), None);
-        assert_eq!(env.enabled("ONE"), None);
-        assert_eq!(env.enabled("ABSENT"), None);
+        assert_eq!(env.is_enabled("LOWER"), Some(true));
+        assert_eq!(env.is_enabled("PADDED"), Some(true));
+        assert_eq!(env.is_enabled("OFF"), None);
+        assert_eq!(env.is_enabled("ONE"), None);
+        assert_eq!(env.is_enabled("ABSENT"), None);
     }
 
     #[test]
     fn parsed_trims_and_skips_values_that_do_not_parse() {
         let env = env_of(&[("PADDED", " 45 "), ("WORD", "soon"), ("FRACTION", "0.5")]);
-        assert_eq!(env.parsed::<u32>("PADDED"), Some(45));
-        assert_eq!(env.parsed::<u32>("WORD"), None);
-        assert_eq!(env.parsed::<f64>("FRACTION"), Some(0.5));
-        assert_eq!(env.parsed::<u32>("ABSENT"), None);
+        assert_eq!(env.get_parsed::<u32>("PADDED"), Some(45));
+        assert_eq!(env.get_parsed::<u32>("WORD"), None);
+        assert_eq!(env.get_parsed::<f64>("FRACTION"), Some(0.5));
+        assert_eq!(env.get_parsed::<u32>("ABSENT"), None);
     }
 
     #[derive(Debug, Default, PartialEq)]
@@ -182,6 +202,21 @@ mod tests {
             _ => None,
         };
         assert_eq!(resolve_non_empty(value, &env, names).as_deref(), expected);
+    }
+
+    #[rstest]
+    #[case::present("SET", Some("value"))]
+    #[case::empty_is_kept("EMPTY", Some(""))]
+    #[case::first_of_two("TWICE", Some("first"))]
+    #[case::absent("ABSENT", None)]
+    fn variable_reads_a_captured_environment(#[case] name: &str, #[case] expected: Option<&str>) {
+        let environment = [
+            ("SET".to_owned(), "value".to_owned()),
+            ("EMPTY".to_owned(), String::new()),
+            ("TWICE".to_owned(), "first".to_owned()),
+            ("TWICE".to_owned(), "second".to_owned()),
+        ];
+        assert_eq!(variable(&environment, name), expected);
     }
 
     #[rstest]

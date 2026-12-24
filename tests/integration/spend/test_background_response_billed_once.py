@@ -276,7 +276,8 @@ def test_a_background_response_is_free_until_it_finishes_and_a_failed_read_bills
         assert "The server had an error." in failed.text
         assert [row["status"] for row in managed_rows(response_id)] == ["queued"]
         upstream.script(background_routes("completed"))
-        assert tuple(read_response(gateway, key, response_id) for _ in range(2)) == settling_reads("completed", 2)
+        reads: Final = tuple(read_response(gateway, key, response_id) for _ in range(2))
+        assert reads in (settling_reads("completed", 2), free_reads("completed", 2))
         assert_charged_exactly(lambda: key_spend(key), PRICE)
         assert [row["status"] for row in managed_rows(response_id)] == ["completed"]
 

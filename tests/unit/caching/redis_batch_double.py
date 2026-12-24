@@ -10,7 +10,7 @@ from typing import Any, Final, Generic, NoReturn, TypeVar
 from litellm._service_logger import ServiceLogging
 from litellm.caching.redis_cache import RedisCache, RedisHealth
 from litellm.redis.store_settings import RedisBreakerSettings, RedisStoreSettings
-from litellm.rust_bridge._native import NativeRedisBreaker
+from litellm.rust_bridge._rust import RedisBreaker
 
 _Answer = TypeVar("_Answer")
 
@@ -26,7 +26,7 @@ class FakeRedisCache(RedisCache):
             failure_threshold=failure_threshold, recovery_timeout=30.0, timeout_min_duration=5.0
         )
         self._health = RedisHealth(  # pyright: ignore[reportGeneralTypeIssues]  # the fake skips RedisCache.__init__, which sets it
-            NativeRedisBreaker.shared(self.redis_kwargs, breaker), self.service_logger_obj
+            RedisBreaker.for_server(self.redis_kwargs, breaker), self.service_logger_obj
         )
         self.store_settings = RedisStoreSettings(
             redis_kwargs=self.redis_kwargs, namespace=namespace, default_ttl=60, breaker=breaker
@@ -50,10 +50,12 @@ class FakeRedisCache(RedisCache):
 
 @dataclass
 class FakeNativeRequest:
-    """Stands in for ``NativeRequestRedis``: records each flush in ``events`` next to what the test's pendings log."""
+    """Stands in for ``RequestRedis``: records each flush in ``events`` next to what the test's pendings log.
+    ``tracked_writes_settled`` answers what the test sets, since the native request owns that rule."""
 
     post_call_deadline: float
     events: list[str] = field(default_factory=list)
+    tracked_writes_settled: bool = False
 
     async def flush_pre(self) -> None:
         self.events.append("flush_pre")
@@ -87,7 +89,7 @@ class FakeNativePending(Generic[_Answer]):
 
 @dataclass
 class ReadyPending(Generic[_Answer]):
-    """An op declared with ``NativeSend.Now()``: it answers whenever it is resolved."""
+    """An op declared with ``RustSend.Now()``: it answers whenever it is resolved."""
 
     answer: Callable[[], _Answer]
 
@@ -96,7 +98,7 @@ class ReadyPending(Generic[_Answer]):
 
 
 def fake_send(_phase: object, request: FakeNativeRequest) -> FakeNativeRequest:
-    """A ``native_send_factory`` for ``FakeNatives``: the fake request stands in for its ``NativeSend``."""
+    """A ``native_send_factory`` for ``FakeNatives``: the fake request stands in for its ``RustSend``."""
     return request
 
 

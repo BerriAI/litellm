@@ -1,26 +1,30 @@
 import json
+import socket
+import types
+import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from functools import partial
 from datetime import datetime, timezone
-from types import MappingProxyType
-from typing import Dict, Final, List, Literal, NamedTuple, Optional
+from types import MappingProxyType, ModuleType
+from typing import Dict, Final, List, Literal, NamedTuple, Optional, cast
 from unittest.mock import AsyncMock, Mock, create_autospec
 
 import httpx
 import pytest
 import yaml
-from fastapi import FastAPI, HTTPException
-from pydantic import JsonValue
+from fastapi import FastAPI, HTTPException, Request
+from pydantic import JsonValue, ValidationError
 from pytest_mock import MockerFixture
 
 import litellm
 from litellm.caching.dual_cache import DualCache
+from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import ConfigGeneralSettings, LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.guardrails.content_filter_data import DATA_ROOTS
 from litellm.proxy.guardrails.guardrail_endpoints import (
@@ -53,8 +57,10 @@ from litellm.proxy.guardrails.guardrail_hooks.azure.prompt_shield import AzureCo
 from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
 MOCK_ADMIN_USER = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+_REQUEST: Final = Request(scope={"type": "http"})
 from litellm.proxy.guardrails.guardrail_registry import (
     InMemoryGuardrailHandler,
     encrypt_guardrail_litellm_params,
@@ -69,6 +75,15 @@ from litellm.types.guardrails import (
     LitellmParams,
 )
 from litellm.types.utils import GenericGuardrailAPIInputs
+
+
+@pytest.fixture(autouse=True)
+def _hostnames_resolve_to_a_public_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    def getaddrinfo(host: str, port: int, *args: object, **kwargs: object) -> list[tuple[object, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr("litellm.litellm_core_utils.url_utils.socket.getaddrinfo", getaddrinfo)
+
 
 # Mock data for testing
 MOCK_DB_GUARDRAIL = {
@@ -180,7 +195,7 @@ MOCK_CONFIG_GUARDRAIL = {
     "guardrail_id": "test-config-guardrail",
     "guardrail_name": "Test Config Guardrail",
     "litellm_params": {
-        "guardrail": "custom_guardrail.myCustomGuardrail",
+        "guardrail": "hide-secrets",
         "mode": "during_call",
     },
     "guardrail_info": {"description": "Test guardrail from config"},
@@ -196,7 +211,7 @@ MOCK_CREATE_REQUEST = CreateGuardrailRequest(guardrail=MOCK_GUARDRAIL)
 MOCK_UPDATE_REQUEST = UpdateGuardrailRequest(guardrail=MOCK_GUARDRAIL)
 MOCK_PATCH_REQUEST = PatchGuardrailRequest(
     guardrail_name="Updated Test Guardrail",
-    litellm_params={"guardrail": "updated.guardrail", "mode": "post_call"},
+    litellm_params={"guardrail": "presidio", "mode": "post_call"},
     guardrail_info={"description": "Updated test guardrail"},
 )
 
@@ -210,6 +225,11 @@ class _PatchScopeSupportedGuardrail(CustomGuardrail):
         logging_obj: object | None = None,
     ) -> GenericGuardrailAPIInputs:
         return inputs
+
+
+class _PatchDescriptionScanGuardrail(_PatchScopeSupportedGuardrail):
+    def supports_scan_tool_descriptions_as_text(self) -> bool:
+        return True
 
 
 class _PatchScopeUnsupportedGuardrail(_PatchScopeSupportedGuardrail):
@@ -437,7 +457,7 @@ async def test_get_guardrail_info_404s_stale_db_backed_entry(mocker, mock_prisma
     mock_in_memory_handler.get_source.return_value = "db"
 
     with pytest.raises(HTTPException) as exc_info:
-        await get_guardrail_info("stale-db-id")
+        await get_guardrail_info("stale-db-id", request=_REQUEST)
 
     assert exc_info.value.status_code == 404
     assert "not found" in str(exc_info.value.detail)
@@ -642,7 +662,7 @@ async def test_get_guardrail_info_from_db(mocker, mock_prisma_client):
     """Test getting guardrail info from DB"""
     mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
 
-    response: Final = await get_guardrail_info("test-db-guardrail")
+    response: Final = await get_guardrail_info("test-db-guardrail", request=_REQUEST)
 
     assert response.guardrail_id == "test-db-guardrail"
     assert response.guardrail_name == "Test DB Guardrail"
@@ -663,9 +683,34 @@ async def test_get_guardrail_info_tolerates_invalid_stored_stream_scope(mocker, 
         }
     )
 
-    response = await get_guardrail_info("test-db-guardrail")
+    response = await get_guardrail_info("test-db-guardrail", request=_REQUEST)
 
     assert response.litellm_params.stream_scope is None
+
+
+@pytest.mark.asyncio
+async def test_get_guardrail_info_masks_header_secrets_but_not_user_chosen_names(mocker, mock_prisma_client):
+    authorization = "-".join(("bearer", "header", "value", "one"))
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+    mock_prisma_client.db.litellm_guardrailstable.find_unique = AsyncMock(
+        return_value={
+            **MOCK_DB_GUARDRAIL,
+            "litellm_params": {
+                **MOCK_DB_GUARDRAIL["litellm_params"],
+                "mode": {"tags": {"secret-project": "pre_call", "team-a": "post_call"}, "default": "pre_call"},
+                "headers": {"Authorization": authorization, "X-Trace": "visible"},
+                "custom_headers": {"X-Api-Token": authorization},
+                "pii_entities_config": {"API_KEY": "BLOCK", "EMAIL_ADDRESS": "MASK"},
+            },
+        }
+    )
+
+    params = (await get_guardrail_info("test-db-guardrail", request=_REQUEST)).litellm_params.model_dump(mode="json")
+
+    assert params["headers"] == {"Authorization": "be****ne", "X-Trace": "visible"}
+    assert params["custom_headers"] == {"X-Api-Token": "be****ne"}
+    assert params["mode"]["tags"] == {"secret-project": "pre_call", "team-a": "post_call"}
+    assert params["pii_entities_config"] == {"API_KEY": "BLOCK", "EMAIL_ADDRESS": "MASK"}
 
 
 async def test_get_guardrail_info_normalizes_invalid_scope_from_db(
@@ -680,7 +725,7 @@ async def test_get_guardrail_info_normalizes_invalid_scope_from_db(
         mock_in_memory_handler,
     )
 
-    response: Final = await get_guardrail_info("invalid-scope-db-guardrail")
+    response: Final = await get_guardrail_info("invalid-scope-db-guardrail", request=_REQUEST)
 
     assert response.guardrail_id == "invalid-scope-db-guardrail"
     assert response.litellm_params is not None
@@ -701,7 +746,7 @@ async def test_get_guardrail_info_from_config(mocker, mock_prisma_client, mock_i
     # Mock DB to return None
     mock_prisma_client.db.litellm_guardrailstable.find_unique = AsyncMock(return_value=None)
 
-    response = await get_guardrail_info("test-config-guardrail")
+    response = await get_guardrail_info("test-config-guardrail", request=_REQUEST)
 
     assert response.guardrail_id == "test-config-guardrail"
     assert response.guardrail_name == "Test Config Guardrail"
@@ -723,7 +768,7 @@ async def test_get_guardrail_info_not_found(mocker, mock_prisma_client, mock_in_
     mock_in_memory_handler.get_guardrail_by_id.return_value = None
 
     with pytest.raises(HTTPException) as exc_info:
-        await get_guardrail_info("non-existent-guardrail")
+        await get_guardrail_info("non-existent-guardrail", request=_REQUEST)
 
     assert exc_info.value.status_code == 404
     assert "not found" in str(exc_info.value.detail)
@@ -782,7 +827,7 @@ async def test_get_guardrail_info_without_prisma_returns_config_guardrail(mocker
         mock_in_memory_handler,
     )
 
-    response = await get_guardrail_info("test-config-guardrail")
+    response = await get_guardrail_info("test-config-guardrail", request=_REQUEST)
 
     assert response.guardrail_id == "test-config-guardrail"
     assert response.guardrail_name == "Test Config Guardrail"
@@ -799,7 +844,7 @@ async def test_get_guardrail_info_without_prisma_404s_unknown_id(mocker, mock_in
     mock_in_memory_handler.get_guardrail_by_id.return_value = None
 
     with pytest.raises(HTTPException) as exc_info:
-        await get_guardrail_info("non-existent-guardrail")
+        await get_guardrail_info("non-existent-guardrail", request=_REQUEST)
 
     assert exc_info.value.status_code == 404
 
@@ -921,7 +966,11 @@ def test_get_provider_specific_params():
     assert "optional_params" in fields
 
     # Check the structure of a simple field
-    assert fields["api_key"]["description"] == "API key for the Azure Content Safety Prompt Shield guardrail"
+    assert fields["api_key"]["description"] == (
+        "API key for the Azure Content Safety resource. Optional: omit it to authenticate with "
+        "Microsoft Entra ID, which needs the Cognitive Services User role on the resource and a "
+        "custom subdomain api_base"
+    )
     assert fields["api_key"]["required"] == False
     assert fields["api_key"]["type"] == "string"  # Should be string, not None
 
@@ -1337,7 +1386,7 @@ async def test_create_guardrail_endpoint(
         assert result["guardrail_name"] == "Test DB Guardrail"
 
         mock_guardrail_registry.add_guardrail_to_db.assert_called_once_with(
-            guardrail=MOCK_CREATE_REQUEST.guardrail, prisma_client=mocker.ANY
+            guardrail=MOCK_CREATE_REQUEST.guardrail, prisma_client=mocker.ANY, activated_mounted_class=None
         )
 
         mock_in_memory_handler.initialize_guardrail.assert_called_once()
@@ -1472,6 +1521,8 @@ async def test_update_guardrail_endpoint(
             guardrail_id="test-guardrail-id",
             guardrail=MOCK_UPDATE_REQUEST.guardrail,
             prisma_client=mocker.ANY,
+            activated_mounted_class=None,
+            preserve_activation=False,
         )
 
         mock_in_memory_handler.sync_guardrail_from_db.assert_called_once_with(
@@ -1697,6 +1748,67 @@ async def test_patch_guardrail_clears_scope_when_logging_only_mode_is_removed(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_params", "patch_params"),
+    [
+        (
+            {"mode": "pre_call", "scan_tool_descriptions_as_text": True},
+            BaseLitellmParams(mode="post_call"),
+        ),
+        ({"mode": "post_call"}, BaseLitellmParams(scan_tool_descriptions_as_text=True)),
+    ],
+    ids=["mode_drops_pre_call", "description_scan_added_to_post_call"],
+)
+async def test_patch_guardrail_rejects_description_scan_that_never_runs_with_422(
+    mocker, monkeypatch, mock_guardrail_registry, stored_params: dict[str, object], patch_params: BaseLitellmParams
+):
+    handler, stored_guardrail = _setup_patch_scope_guardrail(
+        mocker,
+        monkeypatch,
+        mock_guardrail_registry,
+        _PatchDescriptionScanGuardrail,
+        "patch_description_scan_test",
+        stored_params,
+    )
+    request = PatchGuardrailRequest(litellm_params=patch_params)
+
+    try:
+        with pytest.raises(HTTPException) as exc_info:
+            await patch_guardrail(stored_guardrail["guardrail_id"], request, user_api_key_dict=MOCK_ADMIN_USER)
+
+        assert exc_info.value.status_code == 422
+        assert "tool descriptions would never be scanned" in str(exc_info.value.detail)
+        assert mock_guardrail_registry.update_guardrail_in_db.call_args.kwargs["guardrail"] == stored_guardrail
+    finally:
+        handler.delete_in_memory_guardrail(stored_guardrail["guardrail_id"])
+
+
+@pytest.mark.asyncio
+async def test_patch_guardrail_keeps_accepting_unrelated_edits_on_a_stored_unscanned_description_setting(
+    mocker, monkeypatch, mock_guardrail_registry
+):
+    handler, stored_guardrail = _setup_patch_scope_guardrail(
+        mocker,
+        monkeypatch,
+        mock_guardrail_registry,
+        _PatchDescriptionScanGuardrail,
+        "patch_description_scan_test",
+        {"mode": "post_call", "scan_tool_descriptions_as_text": True},
+    )
+    request = PatchGuardrailRequest(litellm_params=BaseLitellmParams(default_on=True))
+
+    try:
+        result = await patch_guardrail(stored_guardrail["guardrail_id"], request, user_api_key_dict=MOCK_ADMIN_USER)
+
+        assert result["guardrail_id"] == stored_guardrail["guardrail_id"]
+        callback = handler.guardrail_id_to_custom_guardrail[stored_guardrail["guardrail_id"]]
+        assert callback.default_on is True
+        assert callback.scan_tool_descriptions_as_text is None
+    finally:
+        handler.delete_in_memory_guardrail(stored_guardrail["guardrail_id"])
+
+
+@pytest.mark.asyncio
 async def test_patch_guardrail_with_blank_value_clears_the_stored_value(mocker, monkeypatch, mock_guardrail_registry):
     """
     Regression: blank litellm_params were dropped before validation, so a PATCH that cleared
@@ -1717,6 +1829,83 @@ async def test_patch_guardrail_with_blank_value_clears_the_stored_value(mocker, 
 
         persisted_guardrail = mock_guardrail_registry.update_guardrail_in_db.call_args.kwargs["guardrail"]
         assert persisted_guardrail["litellm_params"].api_base is None
+    finally:
+        handler.delete_in_memory_guardrail(stored_guardrail["guardrail_id"])
+
+
+async def _patch_params(guardrail_id: str, params: dict[str, object]) -> None:
+    await patch_guardrail(
+        guardrail_id,
+        PatchGuardrailRequest.model_validate({"litellm_params": params}),
+        user_api_key_dict=MOCK_ADMIN_USER,
+    )
+
+
+async def _put_params(guardrail_id: str, params: dict[str, object]) -> None:
+    guardrail = {"guardrail_name": "Patch scope test", "litellm_params": {"guardrail": "masked_values_test", **params}}
+    await update_guardrail(
+        guardrail_id, UpdateGuardrailRequest.model_validate({"guardrail": guardrail}), user_api_key_dict=MOCK_ADMIN_USER
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send", (_patch_params, _put_params), ids=("patch", "put"))
+async def test_guardrail_update_keeps_stored_values_the_reads_showed_masked(
+    mocker, monkeypatch, mock_guardrail_registry, send
+):
+    api_key = "-".join(("api", "key", "top", "level"))
+    authorization = "-".join(("bearer", "header", "value", "one"))
+    header_key = "-".join(("api", "key", "header", "value"))
+    client_secret = "-".join(("deep", "client", "secret", "value"))
+    rotated_token = "-".join(("rotated", "token", "value"))
+    handler, stored_guardrail = _setup_patch_scope_guardrail(
+        mocker,
+        monkeypatch,
+        mock_guardrail_registry,
+        _PatchScopeSupportedGuardrail,
+        "masked_values_test",
+        {
+            "mode": "pre_call",
+            "api_key": api_key,
+            "headers": {
+                "Authorization": authorization,
+                "X-API-Key": header_key,
+                "X-Upstream-Token": rotated_token,
+                "X-Trace": "old",
+            },
+            "service_credentials": {"oauth_token": {"client_secret": client_secret, "region": "us"}},
+        },
+    )
+
+    try:
+        await send(
+            stored_guardrail["guardrail_id"],
+            {
+                "mode": "pre_call",
+                "api_key": "ap****el",
+                "headers": {
+                    "Authorization": "be****ne",
+                    "X-API-Key": "replaced-key",
+                    "X-Upstream-Token": "or****en",
+                    "X-Trace": "tr****ce",
+                    "X-Added": "x",
+                },
+                "service_credentials": {"oauth_token": {"client_secret": "de****ue", "region": "eu"}},
+            },
+        )
+
+        persisted = mock_guardrail_registry.update_guardrail_in_db.call_args.kwargs["guardrail"]["litellm_params"]
+        assert {name: persisted.model_dump()[name] for name in ("api_key", "headers", "service_credentials")} == {
+            "api_key": api_key,
+            "headers": {
+                "Authorization": authorization,
+                "X-API-Key": "replaced-key",
+                "X-Upstream-Token": rotated_token,
+                "X-Trace": "tr****ce",
+                "X-Added": "x",
+            },
+            "service_credentials": {"oauth_token": {"client_secret": client_secret, "region": "eu"}},
+        }
     finally:
         handler.delete_in_memory_guardrail(stored_guardrail["guardrail_id"])
 
@@ -2523,6 +2712,27 @@ class _InputDirectionGuardrail(_NativeFindingGuardrail):
         return {"texts": [input_type]}
 
 
+class _BusyGuardrail(_NativeFindingGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        raise HTTPException(
+            status_code=429,
+            detail="busy, retry later",
+            headers={
+                "Retry-After": "3",
+                "Content-Length": "1",
+                "Access-Control-Allow-Origin": "*",
+                "Authorization": "<GUARDRAIL_CREDENTIAL>",
+                "X-Busy-Reason": "queue full \u2192 retry",
+            },
+        )
+
+
 async def _apply_finding_guardrail_over_http(
     mocker: MockerFixture,
     findings: tuple[object, ...],
@@ -2562,6 +2772,19 @@ async def test_apply_guardrail_native_response_preserves_structured_findings(
     )
     assert result.status_code == 200
     assert result.json() == findings
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_answers_with_the_retry_after_a_busy_guardrail_raised(mocker: MockerFixture) -> None:
+    result: Final = await _apply_finding_guardrail_over_http(
+        mocker, (), {"guardrail_name": "grounding", "text": "hi"}, guardrail=_BusyGuardrail(())
+    )
+
+    assert result.status_code == 429, result.text
+    assert result.headers.get("retry-after") == "3", result.headers
+    assert result.headers.get("content-length") == str(len(result.content)), result.headers
+    assert "access-control-allow-origin" not in result.headers, result.headers
+    assert "authorization" not in result.headers, result.headers
 
 
 @pytest.mark.asyncio
@@ -2719,6 +2942,34 @@ async def test_a_guardrail_vendors_rejection_is_labelled_the_way_chat_labels_it(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "runs"),
+    [
+        (UserAPIKeyAuth(team_id="team-a"), True),
+        (UserAPIKeyAuth(team_id="team-b"), False),
+        (UserAPIKeyAuth(), False),
+        (MOCK_ADMIN_USER, True),
+    ],
+    ids=["own-team", "other-team", "no-team", "proxy-admin"],
+)
+async def test_apply_guardrail_runs_a_team_guardrail_only_for_its_team_or_an_admin(mocker, caller, runs):
+    from litellm.proxy._types import ProxyException
+
+    mock_guardrail = _patch_apply_guardrail_env(mocker, {"texts": ["ok"]})
+    mock_guardrail.team_id = "team-a"
+    mock_guardrail.team_scope_allows = types.MethodType(CustomGuardrail.team_scope_allows, mock_guardrail)
+    request: Final = ApplyGuardrailRequest(guardrail_name="test-guardrail", text="hello")
+
+    try:
+        await apply_guardrail(fastapi_request=mocker.Mock(), request=request, user_api_key_dict=caller)
+        status = 200
+    except ProxyException as e:
+        status = int(e.code)
+
+    assert (status, mock_guardrail.apply_guardrail.await_count) == ((200, 1) if runs else (404, 0))
+
+
+@pytest.mark.asyncio
 async def test_apply_guardrail_forwards_metadata_to_guardrail(mocker):
     """Client-supplied metadata must reach apply_guardrail via request_data so
     parameterized custom guardrails can read per-request configuration."""
@@ -2847,7 +3098,7 @@ async def test_get_guardrail_info_endpoint_config_guardrail(mocker):
     )
 
     # Call endpoint and expect GuardrailInfoResponse
-    result = await get_guardrail_info(guardrail_id="test-config-guardrail")
+    result = await get_guardrail_info(guardrail_id="test-config-guardrail", request=_REQUEST)
 
     # Verify the response is of the correct type
     assert isinstance(result, GuardrailInfoResponse)
@@ -2881,7 +3132,7 @@ async def test_get_guardrail_info_endpoint_db_guardrail(mocker):
     )
 
     # Call endpoint and expect GuardrailInfoResponse
-    result = await get_guardrail_info(guardrail_id="test-db-guardrail")
+    result = await get_guardrail_info(guardrail_id="test-db-guardrail", request=_REQUEST)
 
     # Verify the response is of the correct type
     assert isinstance(result, GuardrailInfoResponse)
@@ -3893,6 +4144,29 @@ async def test_add_guardrail_rolls_back_a_custom_code_guardrail_that_fails_to_co
 
 
 @pytest.mark.asyncio
+async def test_add_guardrail_rolls_back_a_content_filter_with_an_uncompilable_regex(mocker: MockerFixture) -> None:
+    table: Final = Mock()
+    table.create = AsyncMock(return_value=Mock(guardrail_id="content-filter-bad-regex"))
+    table.delete = AsyncMock()
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", Mock(db=Mock(litellm_guardrailstable=table)))
+    guardrail: Final = Guardrail(
+        guardrail_name="content-filter-bad-regex",
+        litellm_params=LitellmParams(
+            guardrail="litellm_content_filter",
+            mode="pre_call",
+            patterns=[{"pattern_type": "regex", "pattern": "([a-z", "name": "bad", "action": "MASK"}],
+        ),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await create_guardrail(CreateGuardrailRequest(guardrail=guardrail), user_api_key_dict=MOCK_ADMIN_USER)
+
+    assert exc_info.value.status_code == 400
+    assert "'bad'" in exc_info.value.detail
+    table.delete.assert_awaited_once_with(where={"guardrail_id": "content-filter-bad-regex"})
+
+
+@pytest.mark.asyncio
 async def test_test_custom_code_endpoint_reports_a_system_exit_as_an_execution_error():
     request = TestCustomCodeGuardrailRequest(
         custom_code="def apply_guardrail(inputs, request_data, input_type):\n    raise SystemExit('bye')\n",
@@ -4215,7 +4489,10 @@ async def test_guardrail_success_delivers_sync_callback_once_with_overlapping_wo
 
 
 _GUARDRAIL_RECORDS: Final = "standard_logging_guardrail_information"
+_PNG_BASE64: Final = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+_PNG: Final = f"data:image/png;base64,{_PNG_BASE64}"
 _BEDROCK_TEXT_ALLOWED: Final = {"action": "NONE", "outputs": [], "assessments": []}
+_BEDROCK_IMAGE_ALLOWED: Final = {**_BEDROCK_TEXT_ALLOWED, "guardrailCoverage": {"images": {"guarded": 1, "total": 1}}}
 _BEDROCK_BLOCKED: Final = {
     "action": "GUARDRAIL_INTERVENED",
     "outputs": [{"text": "blocked"}],
@@ -4269,6 +4546,24 @@ def _bedrock_guard(handler: AsyncHTTPHandler, latest_user_message_only: bool = F
         experimental_use_latest_role_message_only=latest_user_message_only,
         event_hook=GuardrailEventHooks.pre_call,
     )
+
+
+def _bedrock_guard_answering_blocks(handler: AsyncHTTPHandler) -> CustomGuardrail:
+    return BedrockGuardrail(
+        guardrail_name="bedrock-guard",
+        guardrailIdentifier="gr-1",
+        guardrailVersion="1",
+        aws_region_name="us-east-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=handler,
+        disable_exception_on_block=True,
+        event_hook=GuardrailEventHooks.pre_call,
+    )
+
+
+def _another_provider_guard(handler: AsyncHTTPHandler) -> CustomGuardrail:
+    return CustomGuardrail(guardrail_name="bedrock-guard", event_hook=GuardrailEventHooks.pre_call)
 
 
 async def _apply_bedrock_guardrail_over_http(
@@ -4336,6 +4631,10 @@ def _logged_verdicts(call: _BedrockGuardrailCall) -> list[tuple[object, object]]
     return [(record["guardrail_name"], record["guardrail_status"]) for record in call.logged["guardrail_information"]]
 
 
+def _scanned_content(call: _BedrockGuardrailCall) -> list[list[str]]:
+    return [[next(iter(item)) for item in payload["content"]] for payload in call.bedrock_payloads]
+
+
 @pytest.mark.asyncio
 async def test_apply_guardrail_logs_a_blocked_request_with_the_guardrail_verdict(mocker: MockerFixture) -> None:
     call: Final = await _apply_bedrock_guardrail_over_http(mocker, (_BEDROCK_BLOCKED,), {"text": "hello"})
@@ -4351,6 +4650,67 @@ async def test_apply_guardrail_logs_a_blocked_request_with_the_guardrail_verdict
         record["guardrail_status"]
         for record in call.spend_rows[0]["kwargs"]["litellm_params"]["metadata"][_GUARDRAIL_RECORDS]
     ] == ["guardrail_intervened"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response_format", "expected_body"),
+    [("standard", {"response_text": "blocked"}), ("native", _BEDROCK_BLOCKED)],
+)
+async def test_apply_guardrail_answers_a_block_with_200_when_exceptions_on_block_are_disabled(
+    mocker: MockerFixture, response_format: str, expected_body: Mapping[str, object]
+) -> None:
+    call: Final = await _apply_bedrock_guardrail_over_http(
+        mocker,
+        (_BEDROCK_BLOCKED,),
+        {"text": "hello", "response_format": response_format},
+        guardrail=_bedrock_guard_answering_blocks,
+    )
+
+    assert call.response.status_code == 200, call.response.text
+    assert call.response.json() == expected_body
+    assert _logged_verdicts(call) == [("bedrock-guard", "guardrail_intervened")]
+
+
+class _ReplyingGuardrail(CustomGuardrail):
+    def __init__(self, log_as_failure: bool) -> None:
+        super().__init__(guardrail_name="bedrock-guard", event_hook=GuardrailEventHooks.pre_call)
+        self.log_as_failure: Final = log_as_failure
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        raise ModifyResponseException(
+            message="no explosives",
+            model="apply_guardrail",
+            request_data=request_data,
+            guardrail_name=self.guardrail_name,
+            log_as_failure=self.log_as_failure,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_format", ["standard", "native"])
+@pytest.mark.parametrize("log_as_failure", [False, True])
+async def test_apply_guardrail_keeps_failing_a_block_from_a_guardrail_that_did_not_disable_exceptions_on_block(
+    mocker: MockerFixture, response_format: str, log_as_failure: bool
+) -> None:
+    call: Final = await _apply_bedrock_guardrail_over_http(
+        mocker,
+        (),
+        {"text": "hello", "response_format": response_format},
+        guardrail=lambda handler: _ReplyingGuardrail(log_as_failure),
+    )
+
+    assert call.response.status_code == 500, call.response.text
+    assert call.response.json()["error"]["message"] == "no explosives"
+    assert call.logged["status"] == "failure"
+    assert [row["kwargs"]["litellm_params"]["metadata"]["status"] for row in call.spend_rows] == ["failure"]
+    assert call.failure_hook_request != {}
 
 
 @pytest.mark.asyncio
@@ -4388,11 +4748,16 @@ async def test_apply_guardrail_never_logs_a_verdict_the_caller_supplied(mocker: 
             MappingProxyType({}),
             id="callback-sets-message-logging-false",
         ),
-        pytest.param(_CapturingLogger, MappingProxyType({"litellm-enable-message-redaction": "true"}), id="request-header"),
+        pytest.param(
+            _CapturingLogger, MappingProxyType({"litellm-enable-message-redaction": "true"}), id="request-header"
+        ),
     ],
 )
 async def test_apply_guardrail_keeps_the_prompt_out_of_the_verdict_a_redacting_callback_receives(
-    mocker: MockerFixture, bedrock_action: str, capture_logger: Callable[[], _CapturingLogger], headers: Mapping[str, str]
+    mocker: MockerFixture,
+    bedrock_action: str,
+    capture_logger: Callable[[], _CapturingLogger],
+    headers: Mapping[str, str],
 ) -> None:
     answer: Final = {
         "action": "GUARDRAIL_INTERVENED",
@@ -4417,7 +4782,9 @@ async def test_apply_guardrail_keeps_the_prompt_out_of_the_verdict_a_redacting_c
     )
 
     assert [name for name, _ in _logged_verdicts(call)] == ["bedrock-guard"]
-    redacted_fields: Final = str({field: call.logged[field] for field in ("messages", "response", "guardrail_information")})
+    redacted_fields: Final = str(
+        {field: call.logged[field] for field in ("messages", "response", "guardrail_information")}
+    )
     assert "please bill my card" not in redacted_fields
     assert "4111111111111111" not in redacted_fields
 
@@ -4432,7 +4799,9 @@ async def test_one_callback_opting_out_of_message_logging_leaves_the_guardrail_d
         "assessments": [
             {
                 "sensitiveInformationPolicy": {
-                    "piiEntities": [{"type": "CREDIT_DEBIT_CARD_NUMBER", "match": "4111111111111111", "action": "ANONYMIZED"}]
+                    "piiEntities": [
+                        {"type": "CREDIT_DEBIT_CARD_NUMBER", "match": "4111111111111111", "action": "ANONYMIZED"}
+                    ]
                 }
             }
         ],
@@ -4446,3 +4815,515 @@ async def test_one_callback_opting_out_of_message_logging_leaves_the_guardrail_d
     assert "please bill my card" in str(call.logged["guardrail_information"])
     assert [record["guardrail_name"] for record in opted_out.logged[0]["guardrail_information"]] == ["bedrock-guard"]
     assert "please bill my card" not in str(opted_out.logged[0]["guardrail_information"])
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_scans_an_image_sent_without_text(mocker: MockerFixture) -> None:
+    call: Final = await _apply_bedrock_guardrail_over_http(mocker, (_BEDROCK_IMAGE_ALLOWED,), {"images": [_PNG]})
+
+    assert call.response.status_code == 200
+    assert call.response.json() == {"response_text": ""}
+    assert _scanned_content(call) == [["image"]]
+    assert _logged_verdicts(call) == [("bedrock-guard", "success")]
+    assert _PNG_BASE64 not in json.dumps(call.logged, default=str)
+    assert [[part["type"] for part in message["content"]] for message in call.logged["messages"]] == [["image_url"]]
+    assert call.logged["messages"][0]["content"][0]["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_scans_an_image_and_its_text_separately(mocker: MockerFixture) -> None:
+    call: Final = await _apply_bedrock_guardrail_over_http(
+        mocker, (_BEDROCK_IMAGE_ALLOWED, _BEDROCK_TEXT_ALLOWED), {"text": "hello", "images": [_PNG]}
+    )
+
+    assert call.response.json() == {"response_text": "hello"}
+    assert _scanned_content(call) == [["image"], ["text"]]
+    assert call.logged["messages"][0]["content"][0] == {"type": "text", "text": "hello"}
+    assert [part["type"] for part in call.logged["messages"][0]["content"]] == ["text", "image_url"]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_stops_at_a_blocked_image(mocker: MockerFixture) -> None:
+    call: Final = await _apply_bedrock_guardrail_over_http(
+        mocker, (_BEDROCK_BLOCKED, _BEDROCK_TEXT_ALLOWED), {"text": "hello", "images": [_PNG]}
+    )
+
+    assert call.response.status_code == 400
+    assert _scanned_content(call) == [["image"]]
+    assert _logged_verdicts(call) == [("bedrock-guard", "guardrail_intervened")]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_stores_the_image_in_the_spend_log_request(mocker: MockerFixture) -> None:
+    call: Final = await _apply_bedrock_guardrail_over_http(mocker, (_BEDROCK_BLOCKED,), {"images": [_PNG]})
+    mocker.patch("litellm.proxy.proxy_server.general_settings", {"store_prompts_in_spend_logs": True})
+    spend_row: Final = call.spend_rows[0]
+
+    stored_request: Final = get_logging_payload(
+        kwargs=spend_row["kwargs"],
+        response_obj=spend_row["completion_response"],
+        start_time=spend_row["start_time"],
+        end_time=spend_row["end_time"],
+    )["proxy_server_request"]
+
+    assert call.response.status_code == 400
+    assert json.loads(stored_request)["images"] == [_PNG]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_keeps_the_image_out_of_the_spend_log_when_message_logging_is_off(
+    mocker: MockerFixture,
+) -> None:
+    mocker.patch.object(litellm, "turn_off_message_logging", True)
+    call: Final = await _apply_bedrock_guardrail_over_http(mocker, (_BEDROCK_BLOCKED,), {"images": [_PNG]})
+    mocker.patch("litellm.proxy.proxy_server.general_settings", {"store_prompts_in_spend_logs": True})
+    spend_row: Final = call.spend_rows[0]
+
+    stored_request: Final = get_logging_payload(
+        kwargs=spend_row["kwargs"],
+        response_obj=spend_row["completion_response"],
+        start_time=spend_row["start_time"],
+        end_time=spend_row["end_time"],
+    )["proxy_server_request"]
+
+    assert call.response.status_code == 400
+    assert _PNG_BASE64[:64] not in stored_request
+
+
+_ENV_KEY: Final = "os.environ/QA_GUARD_KEY"
+_ENV_BASE: Final = "os.environ/QA_GUARD_BASE"
+_RESOLVED: Final = ("real-guard-key", "https://guard.example.com/beta/litellm_basic_guardrail_api")
+_LITERAL: Final = (_ENV_KEY, f"{_ENV_BASE}/beta/litellm_basic_guardrail_api")
+_Flow = Callable[[MockerFixture, InMemoryGuardrailHandler], Awaitable[None]]
+
+
+def _env_guardrail(team_id: str | None) -> Guardrail:
+    params: Final = {
+        "guardrail": "generic_guardrail_api",
+        "mode": "pre_call",
+        "api_base": _ENV_BASE,
+        "api_key": _ENV_KEY,
+    }
+    row: Final = {"guardrail_id": "g-1", "guardrail_name": "g-1", "litellm_params": params, "guardrail_info": {}}
+    return cast(Guardrail, row | ({} if team_id is None else {"team_id": team_id}))
+
+
+def _init(source: str, team_id: str | None) -> _Flow:
+    async def flow(mocker: MockerFixture, handler: InMemoryGuardrailHandler) -> None:
+        handler.initialize_guardrail(guardrail=_env_guardrail(team_id), source=source)
+
+    return flow
+
+
+async def _approve(mocker: MockerFixture, handler: InMemoryGuardrailHandler) -> None:
+    prisma: Final = mocker.Mock()
+    row: Final = mocker.Mock(status="pending_review", **_env_guardrail("team-a"))
+    prisma.db.litellm_guardrailstable.find_unique = AsyncMock(return_value=row)
+    prisma.db.litellm_guardrailstable.update = AsyncMock()
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", prisma)  # test-quality-ok: reused pattern
+    await approve_guardrail_submission("g-1", MOCK_ADMIN_USER)
+
+
+async def _patch(mocker: MockerFixture, handler: InMemoryGuardrailHandler) -> None:
+    row: Final = _env_guardrail("team-a")
+    registry: Final = mocker.Mock(
+        get_guardrail_by_id_from_db=AsyncMock(return_value=row), update_guardrail_in_db=AsyncMock(return_value=row)
+    )
+    handler.initialize_guardrail(guardrail=row, source="db")
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", mocker.Mock())  # test-quality-ok: reused pattern
+    mocker.patch(  # test-quality-ok: reused pattern
+        "litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", registry
+    )
+    await patch_guardrail(
+        "g-1", PatchGuardrailRequest(litellm_params={"mode": "post_call"}), user_api_key_dict=MOCK_ADMIN_USER
+    )
+    assert handler.IN_MEMORY_GUARDRAILS["g-1"]["litellm_params"].mode == "post_call"
+
+
+async def _put(mocker: MockerFixture, handler: InMemoryGuardrailHandler) -> None:
+    row: Final = _env_guardrail("team-a")
+    updated: Final = cast(Guardrail, {**row, "litellm_params": {**row["litellm_params"], "mode": "post_call"}})
+    registry: Final = mocker.Mock(
+        get_guardrail_by_id_from_db=AsyncMock(return_value=row), update_guardrail_in_db=AsyncMock(return_value=updated)
+    )
+    handler.initialize_guardrail(guardrail=row, source="db")
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", mocker.Mock())  # test-quality-ok: reused pattern
+    mocker.patch(  # test-quality-ok: reused pattern
+        "litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", registry
+    )
+    await update_guardrail("g-1", UpdateGuardrailRequest(guardrail=updated), user_api_key_dict=MOCK_ADMIN_USER)
+    assert handler.IN_MEMORY_GUARDRAILS["g-1"]["litellm_params"].mode == "post_call"
+
+
+async def _restore(mocker: MockerFixture, handler: InMemoryGuardrailHandler) -> None:
+    row: Final = _env_guardrail("team-a")
+    handler.initialize_guardrail(guardrail=row, source="db")
+    invalid: Final = cast(Guardrail, {**row, "litellm_params": {**row["litellm_params"], "streaming_sampling_rate": 0}})
+    with pytest.raises(ValueError, match="Guardrail initialization failed"):
+        handler.reinitialize_guardrail(guardrail=invalid, source="db")
+
+
+async def _sync(mocker: MockerFixture, handler: InMemoryGuardrailHandler) -> None:
+    handler.sync_guardrail_from_db(guardrail=guardrail_from_db_row(_env_guardrail("team-a").items()))
+
+
+async def _admin_create(mocker: MockerFixture, handler: InMemoryGuardrailHandler) -> None:
+    registry: Final = mocker.Mock(
+        add_guardrail_to_db=AsyncMock(
+            side_effect=lambda guardrail, prisma_client, activated_mounted_class: {**guardrail, "guardrail_id": "g-1"}
+        )
+    )
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", mocker.Mock())  # test-quality-ok: reused pattern
+    mocker.patch(  # test-quality-ok: reused pattern
+        "litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", registry
+    )
+    await create_guardrail(
+        CreateGuardrailRequest(guardrail=_env_guardrail("team-a")), user_api_key_dict=MOCK_ADMIN_USER
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("flow", "settings", "expected"),
+    [
+        (_init("config", None), {}, _RESOLVED),
+        (_init("config", "team-a"), {}, _RESOLVED),
+        (_init("db", None), {}, _RESOLVED),
+        (_init("db", ""), {}, _RESOLVED),
+        (_init("db", "team-a"), {}, _LITERAL),
+        (_init("db", "team-a"), {"team_guardrails_resolve_os_environ": False}, _LITERAL),
+        (_init("db", "team-a"), {"team_guardrails_resolve_os_environ": "true"}, _LITERAL),
+        (_init("db", "team-a"), {"team_guardrails_resolve_os_environ": True}, _RESOLVED),
+        (_approve, {}, _LITERAL),
+        (_approve, {"team_guardrails_resolve_os_environ": True}, _RESOLVED),
+        (_patch, {}, _LITERAL),
+        (_put, {}, _LITERAL),
+        (_put, {"team_guardrails_resolve_os_environ": True}, _RESOLVED),
+        (_restore, {}, _LITERAL),
+        (_sync, {}, _LITERAL),
+        (_admin_create, {}, _RESOLVED),
+    ],
+    ids=[
+        "config",
+        "config-with-team-id-key",
+        "db-admin",
+        "db-empty-team-id",
+        "db-team",
+        "db-team-setting-false",
+        "db-team-setting-string",
+        "db-team-setting-true",
+        "approve",
+        "approve-setting-true",
+        "patch",
+        "put",
+        "put-setting-true",
+        "failed-update-restore",
+        "sync-from-db-row",
+        "admin-create-drops-team-id",
+    ],
+)
+async def test_env_references_resolve_only_for_operator_guardrails_unless_the_setting_is_true(
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    flow: _Flow,
+    settings: dict[str, object],
+    expected: tuple[str, str],
+) -> None:
+    monkeypatch.setenv("QA_GUARD_KEY", "real-guard-key")
+    monkeypatch.setenv("QA_GUARD_BASE", "https://guard.example.com")
+    mocker.patch("litellm.proxy.proxy_server.general_settings", settings)
+    handler: Final = InMemoryGuardrailHandler()
+    mocker.patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", handler)
+
+    await flow(mocker, handler)
+
+    callback: Final = handler.guardrail_id_to_custom_guardrail["g-1"]
+    assert (callback.headers.get("x-api-key"), callback.api_base) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "team_id"),
+    [("config", None), ("config", "team-a"), ("db", None), ("db", "")],
+    ids=["config", "config-with-team-id-key", "db-admin", "db-empty-team-id"],
+)
+def test_general_settings_are_read_only_for_database_guardrails_with_a_team(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, source: str, team_id: str | None
+) -> None:
+    monkeypatch.setenv("QA_GUARD_KEY", "real-guard-key")
+    monkeypatch.setenv("QA_GUARD_BASE", "https://guard.example.com")
+    mocker.patch.dict(sys.modules, {"litellm.proxy.proxy_server": ModuleType("proxy_server_without_settings")})
+    handler: Final = InMemoryGuardrailHandler()
+
+    handler.initialize_guardrail(guardrail=_env_guardrail(team_id), source=source)
+
+    callback: Final = handler.guardrail_id_to_custom_guardrail["g-1"]
+    assert (callback.headers.get("x-api-key"), callback.api_base) == _RESOLVED
+
+
+def test_config_general_settings_requires_a_boolean_for_team_guardrail_env_references() -> None:
+    assert ConfigGeneralSettings.model_validate({"team_guardrails_resolve_os_environ": True})
+    with pytest.raises(ValidationError):
+        ConfigGeneralSettings.model_validate({"team_guardrails_resolve_os_environ": "true"})
+
+
+@pytest.mark.parametrize("request_model", [CreateGuardrailRequest, UpdateGuardrailRequest])
+@pytest.mark.parametrize("team_id", [123, ["team-a"], {"id": "team-a"}, "team-a", None])
+def test_guardrail_request_bodies_accept_any_team_id_value(
+    request_model: type[CreateGuardrailRequest] | type[UpdateGuardrailRequest], team_id: object
+) -> None:
+    body: Final = {"guardrail_name": "g", "litellm_params": {"guardrail": "generic_guardrail_api", "mode": "pre_call"}}
+
+    assert request_model(guardrail=cast(Guardrail, body | {"team_id": team_id})).guardrail["guardrail_name"] == "g"
+
+
+def _request_data(team_id: str | None, *, requested: bool) -> dict[str, object]:
+    return {
+        "metadata": {} if team_id is None else {"user_api_key_team_id": team_id},
+        **({"guardrails": ["g-1"]} if requested else {}),
+    }
+
+
+def _scoped_guardrail(team_id: str | None, *, default_on: bool) -> Guardrail:
+    params: Final = {"guardrail": "generic_guardrail_api", "mode": "pre_call", "api_base": _ENV_BASE}
+    row: Final = {
+        "guardrail_id": "g-1",
+        "guardrail_name": "g-1",
+        "litellm_params": {**params, "default_on": default_on},
+        "guardrail_info": {},
+    }
+    return cast(Guardrail, row | ({} if team_id is None else {"team_id": team_id}))
+
+
+@pytest.mark.parametrize(
+    ("source", "owner", "default_on", "request_team", "settings", "runs"),
+    [
+        ("db", "team-a", True, "team-a", {}, True),
+        ("db", "team-a", True, "team-b", {}, False),
+        ("db", "team-a", True, None, {}, False),
+        ("db", "team-a", False, "team-a", {}, True),
+        ("db", "team-a", False, "team-b", {}, False),
+        ("db", "team-a", False, None, {}, False),
+        ("db", None, True, "team-b", {}, True),
+        ("db", None, False, "team-b", {}, True),
+        ("db", "", True, "team-b", {}, True),
+        ("config", None, True, "team-b", {}, True),
+        ("config", "team-a", True, "team-b", {}, True),
+        ("db", "team-a", True, "team-b", {"team_guardrails_apply_to_all_teams": True}, True),
+        ("db", "team-a", False, "team-b", {"team_guardrails_apply_to_all_teams": True}, True),
+        ("db", "team-a", True, None, {"team_guardrails_apply_to_all_teams": True}, True),
+        ("db", "team-a", True, "team-b", {"team_guardrails_apply_to_all_teams": "true"}, False),
+    ],
+    ids=[
+        "default-on-own-team",
+        "default-on-other-team",
+        "default-on-key-without-team",
+        "requested-own-team",
+        "requested-other-team",
+        "requested-key-without-team",
+        "admin-default-on",
+        "admin-requested",
+        "empty-team-id-default-on",
+        "config-default-on",
+        "config-with-team-id-key",
+        "setting-true-default-on",
+        "setting-true-requested",
+        "setting-true-key-without-team",
+        "setting-string",
+    ],
+)
+def test_team_guardrail_runs_only_for_the_submitting_team_unless_the_setting_is_true(
+    mocker: MockerFixture,
+    source: str,
+    owner: str | None,
+    default_on: bool,
+    request_team: str | None,
+    settings: dict[str, object],
+    runs: bool,
+) -> None:
+    mocker.patch("litellm.proxy.proxy_server.general_settings", settings)
+    handler: Final = InMemoryGuardrailHandler()
+
+    handler.initialize_guardrail(guardrail=_scoped_guardrail(owner, default_on=default_on), source=source)
+
+    callback: Final = handler.guardrail_id_to_custom_guardrail["g-1"]
+    data: Final = _request_data(request_team, requested=not default_on)
+    assert callback.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call) is runs
+
+
+@pytest.mark.parametrize(
+    ("data_for", "event"),
+    [
+        (lambda team: {"metadata": {"user_api_key_team_id": team}}, GuardrailEventHooks.pre_call),
+        (
+            lambda team: {"metadata": {"user_api_key_team_id": team}, "litellm_metadata": {}},
+            GuardrailEventHooks.pre_call,
+        ),
+        (lambda team: {"litellm_metadata": {"user_api_key_team_id": team}}, GuardrailEventHooks.pre_call),
+        (
+            lambda team: {"litellm_params": {"metadata": {"user_api_key_team_id": team}}},
+            GuardrailEventHooks.logging_only,
+        ),
+        (
+            lambda team: {"litellm_params": {"litellm_metadata": {"user_api_key_team_id": team}}},
+            GuardrailEventHooks.logging_only,
+        ),
+    ],
+    ids=[
+        "metadata",
+        "metadata-with-empty-litellm-metadata",
+        "litellm-metadata",
+        "params-metadata",
+        "params-litellm-metadata",
+    ],
+)
+def test_team_guardrail_finds_the_key_team_wherever_the_call_site_stamped_it(
+    mocker: MockerFixture,
+    data_for: Callable[[str], dict[str, object]],
+    event: GuardrailEventHooks,
+) -> None:
+    mocker.patch("litellm.proxy.proxy_server.general_settings", {})
+    handler: Final = InMemoryGuardrailHandler()
+    row: Final = _scoped_guardrail("team-a", default_on=True)
+    cast(dict[str, dict[str, object]], row)["litellm_params"]["mode"] = [event.value]
+    handler.initialize_guardrail(guardrail=row, source="db")
+
+    callback: Final = handler.guardrail_id_to_custom_guardrail["g-1"]
+
+    assert callback.should_run_guardrail(data=data_for("team-a"), event_type=event) is True
+    assert callback.should_run_guardrail(data=data_for("team-b"), event_type=event) is False
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "other_team_runs"),
+    [(True, False, False), (False, True, True)],
+    ids=["setting-turned-off", "setting-turned-on"],
+)
+def test_sync_rescopes_a_loaded_team_guardrail_when_the_setting_changes(
+    mocker: MockerFixture, before: bool, after: bool, other_team_runs: bool
+) -> None:
+    handler: Final = InMemoryGuardrailHandler()
+    row: Final = _scoped_guardrail("team-a", default_on=True)
+    mocker.patch("litellm.proxy.proxy_server.general_settings", {"team_guardrails_apply_to_all_teams": before})
+    handler.initialize_guardrail(guardrail=row, source="db")
+    callback: Final = handler.guardrail_id_to_custom_guardrail["g-1"]
+    event: Final = GuardrailEventHooks.pre_call
+
+    mocker.patch("litellm.proxy.proxy_server.general_settings", {"team_guardrails_apply_to_all_teams": after})
+    handler.sync_guardrail_from_db(guardrail=guardrail_from_db_row(row.items()))
+
+    assert callback.should_run_guardrail(data=_request_data("team-b", requested=False), event_type=event) is (
+        other_team_runs
+    )
+    assert callback.should_run_guardrail(data=_request_data("team-a", requested=False), event_type=event) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flow", [_approve, _sync, _restore], ids=["approve", "sync-from-db-row", "failed-update-restore"]
+)
+async def test_a_team_guardrail_keeps_its_team_through_every_load_path(mocker: MockerFixture, flow: _Flow) -> None:
+    mocker.patch("litellm.proxy.proxy_server.general_settings", {})
+    handler: Final = InMemoryGuardrailHandler()
+    mocker.patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", handler)
+
+    await flow(mocker, handler)
+
+    callback: Final = handler.guardrail_id_to_custom_guardrail["g-1"]
+    event: Final = GuardrailEventHooks.pre_call
+    assert callback.should_run_guardrail(data=_request_data("team-a", requested=True), event_type=event) is True
+    assert callback.should_run_guardrail(data=_request_data("team-b", requested=True), event_type=event) is False
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ({"text": "hello", "images": [_PNG, _PNG]}, "at most 1 item"),
+        ({}, "Provide 'text', 'images', or both"),
+    ],
+    ids=["two-images", "neither-text-nor-image"],
+)
+def test_apply_guardrail_request_refuses_a_body_it_cannot_judge(body: Mapping[str, object], reason: str) -> None:
+    with pytest.raises(ValidationError, match=reason):
+        ApplyGuardrailRequest.model_validate({"guardrail_name": "bedrock-guard", **body})
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_refuses_an_unreadable_image_without_calling_the_guardrail(mocker: MockerFixture) -> None:
+    call: Final = await _apply_bedrock_guardrail_over_http(
+        mocker, (_BEDROCK_IMAGE_ALLOWED,), {"text": "hello", "images": [f"data:image/webp;base64,{_PNG_BASE64}"]}
+    )
+
+    assert call.response.status_code == 422
+    assert call.bedrock_payloads == ()
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_native_response_returns_the_image_findings(mocker: MockerFixture) -> None:
+    call: Final = await _apply_bedrock_guardrail_over_http(
+        mocker, (_BEDROCK_IMAGE_ALLOWED,), {"images": [_PNG], "response_format": "native"}
+    )
+
+    assert call.response.status_code == 200
+    assert call.response.json() == _BEDROCK_IMAGE_ALLOWED
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_scans_a_response_image_as_model_output(mocker: MockerFixture) -> None:
+    call: Final = await _apply_bedrock_guardrail_over_http(
+        mocker, (_BEDROCK_IMAGE_ALLOWED,), {"images": [_PNG], "input_type": "response"}
+    )
+
+    assert call.response.status_code == 200
+    assert [payload["source"] for payload in call.bedrock_payloads] == ["OUTPUT"]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_blocks_text_sent_with_an_allowed_image(mocker: MockerFixture) -> None:
+    call: Final = await _apply_bedrock_guardrail_over_http(
+        mocker, (_BEDROCK_IMAGE_ALLOWED, _BEDROCK_BLOCKED), {"text": "hello", "images": [_PNG]}
+    )
+
+    assert call.response.status_code == 400
+    assert _logged_verdicts(call) == [("bedrock-guard", "success"), ("bedrock-guard", "guardrail_intervened")]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_still_scans_message_text_sent_with_an_image(mocker: MockerFixture) -> None:
+    call: Final = await _apply_bedrock_guardrail_over_http(
+        mocker,
+        (_BEDROCK_IMAGE_ALLOWED, _BEDROCK_BLOCKED),
+        {"images": [_PNG], "messages": [{"role": "user", "content": "hello"}]},
+        guardrail=lambda handler: _bedrock_guard(handler, latest_user_message_only=True),
+    )
+
+    assert call.response.status_code == 400
+    assert _scanned_content(call) == [["image"], ["text"]]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_refuses_message_text_a_bedrock_guardrail_would_not_scan(mocker: MockerFixture) -> None:
+    call: Final = await _apply_bedrock_guardrail_over_http(
+        mocker, (), {"images": [_PNG], "messages": [{"role": "user", "content": "hello"}]}
+    )
+
+    assert call.response.status_code == 422
+    assert "ignores 'messages'" in call.response.text
+    assert call.bedrock_payloads == ()
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_refuses_an_image_for_a_guardrail_that_cannot_scan_it(mocker: MockerFixture) -> None:
+    call: Final = await _apply_bedrock_guardrail_over_http(
+        mocker, (), {"text": "hello", "images": [_PNG]}, guardrail=_another_provider_guard
+    )
+
+    assert call.response.status_code == 422
+    assert call.logged.get("guardrail_information") in (None, [])
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_still_accepts_an_explicitly_empty_text(mocker: MockerFixture) -> None:
+    call: Final = await _apply_bedrock_guardrail_over_http(mocker, (_BEDROCK_TEXT_ALLOWED,), {"text": ""})
+
+    assert call.response.status_code == 200
+    assert call.response.json() == {"response_text": ""}

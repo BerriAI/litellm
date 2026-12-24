@@ -1,6 +1,11 @@
 import asyncio
 import os
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+import threading
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, contextmanager
+from datetime import timedelta
+from itertools import chain, count
 from pathlib import Path
 from typing import Final
 from urllib.parse import urlsplit, urlunsplit
@@ -8,17 +13,30 @@ from urllib.parse import urlsplit, urlunsplit
 import psycopg
 import pytest
 import pytest_asyncio
+from litellm_proxy_extras.request_log_indexes import (
+    REQUEST_LOG_INDEXES,
+    RequestLogIndex,
+    ensure_request_log_indexes,
+)
 from prisma import Prisma
 
+from litellm.proxy.db.db_spend_update_writer import lock_teams
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
+    DeliveryBatchResult,
     DeliveryProjection,
+    DrainLock,
     LedgerTransaction,
 )
 from litellm.repositories.spend_log_insert import spend_log_insert_statement
 from tests.integration._support.database import scratch_database
+from tests.integration._support.timing import assert_enforced_within
 
 _MIGRATIONS: Final = Path(__file__).resolve().parents[3] / "litellm/proxy-extras/litellm_proxy_extras/migrations"
+_RUST_DELIVERY_INSERT: Final = (
+    Path(__file__).resolve().parents[3]
+    / "litellm/rust/crates/repositories/src/spend_log/queries/insert_spend_log_deliveries.sql"
+)
 
 
 @pytest.fixture
@@ -81,7 +99,7 @@ async def test_delivery_first_acceptance_deduplicates_all_storage_modes(
 ):
     from types import SimpleNamespace
 
-    from litellm.repositories.table_repositories import SpendLogsRepository
+    from litellm.repositories.spend_logs_repository import SpendLogsRepository
 
     if partitioned:
         delivery_database.execute('ALTER TABLE "LiteLLM_SpendLogs" RENAME TO spend_template')
@@ -122,7 +140,7 @@ async def test_delivery_first_acceptance_deduplicates_all_storage_modes(
 async def test_duplicate_rows_in_one_flush_keep_first_accounting_payload(delivery_database, delivery_client, mode):
     from types import SimpleNamespace
 
-    from litellm.repositories.table_repositories import SpendLogsRepository
+    from litellm.repositories.spend_logs_repository import SpendLogsRepository
 
     repository = SpendLogsRepository(SimpleNamespace(db=delivery_client, writer_db=delivery_client))
     first = {**_with_payload(_row("repeated")), "accounting_log_disabled": mode == "disabled"}
@@ -146,7 +164,7 @@ async def test_batch_charged_before_the_ledger_is_not_charged_again(
 ):
     from types import SimpleNamespace
 
-    from litellm.repositories.table_repositories import SpendLogsRepository
+    from litellm.repositories.spend_logs_repository import SpendLogsRepository
 
     batch: Final = {**_row("batch_legacy"), "call_type": "aretrieve_batch", "status": "success"}
     _insert(delivery_database, ({**batch, "spend": legacy_spend},), ledger=False)
@@ -164,7 +182,7 @@ async def test_transaction_a_rolls_back_payload_and_log_on_failure(delivery_data
     from prisma.errors import PrismaError
     from psycopg import sql
 
-    from litellm.repositories.table_repositories import SpendLogsRepository
+    from litellm.repositories.spend_logs_repository import SpendLogsRepository
 
     delivery_database.execute(
         sql.SQL("ALTER TABLE {} ADD CONSTRAINT reject_poison CHECK (request_id <> 'poison')").format(
@@ -220,8 +238,11 @@ async def test_worker_rolls_back_destinations_and_parks_only_isolated_failure(
 
 
 @pytest.mark.asyncio
-async def test_a_locked_database_never_parks_a_valid_delivery(delivery_database, delivery_client):
-    _insert(delivery_database, (_row("valid"),))
+async def test_a_locked_database_defers_new_and_retried_deliveries_for_seconds_without_spending_an_attempt(
+    delivery_database, delivery_client
+):
+    _insert(delivery_database, (_row("new"), _row("retried")))
+    delivery_database.execute("""UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 8 WHERE delivery_id = 'retried'""")
 
     async def apply(transaction, deliveries):
         await transaction.execute_raw("SET LOCAL lock_timeout = '50ms'")
@@ -234,35 +255,435 @@ async def test_a_locked_database_never_parks_a_valid_delivery(delivery_database,
         urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
     ) as locker:
         locker.execute("LOCK TABLE totals IN ACCESS EXCLUSIVE MODE")
-        for _ in range(4):
-            result = await repository.apply_pending(apply, max_attempts=2)
-            assert result.failed == 1 and result.parked == ()
+        for _ in range(3):
+            new = await repository.apply_pending(apply, max_attempts=2, retry_only=False)
+            assert (new.applied, new.failed, new.deferred, new.parked, new.error) == (0, 0, 1, (), "LockTimeout")
+            retried = await repository.apply_pending(apply, max_attempts=2, retry_only=True)
+            assert (retried.applied, retried.failed, retried.deferred, retried.parked, retried.error) == (
+                0,
+                0,
+                1,
+                (),
+                "LockTimeout",
+            )
+            assert delivery_database.execute(
+                """SELECT bool_and(next_attempt_at <= (NOW() AT TIME ZONE 'UTC') + interval '15 seconds')
+                FROM "LiteLLM_SpendLogDelivery" """
+            ).fetchone() == (True,), "a lock timeout waits seconds however many attempts the delivery already spent"
             delivery_database.execute('UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = CURRENT_TIMESTAMP')
-    assert delivery_database.execute('SELECT state::text, attempts FROM "LiteLLM_SpendLogDelivery"').fetchall() == [
-        ("pending", 4)
-    ]
-    assert (await repository.apply_pending(apply, max_attempts=2)).applied == 1
-    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.5,)
+    assert delivery_database.execute(
+        'SELECT delivery_id, state::text, attempts, last_error FROM "LiteLLM_SpendLogDelivery" ORDER BY delivery_id'
+    ).fetchall() == [("new", "pending", 0, "LockTimeout"), ("retried", "pending", 8, "LockTimeout")]
+    assert (await repository.apply_pending(apply, max_attempts=2, retry_only=False)).applied == 1
+    assert (await repository.apply_pending(apply, max_attempts=2, retry_only=True)).applied == 1
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.0,)
+
+
+def _team(delivery: DeliveryProjection) -> tuple[str, ...]:
+    return (str(delivery.row["request_id"]).split("-")[0],)
+
+
+def _teams_of(
+    deliveries: tuple[DeliveryProjection, ...], lock_group: Callable[[DeliveryProjection], tuple[str, ...]] = _team
+) -> tuple[str, ...]:
+    return tuple(sorted(frozenset(chain.from_iterable(map(lock_group, deliveries)))))
+
+
+async def _charge_teams(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+    await transaction.execute_raw("SET LOCAL lock_timeout = '50ms'")
+    await lock_teams(transaction, _teams_of(deliveries))
+    for delivery in deliveries:
+        await transaction.execute_raw(
+            "UPDATE team_totals SET spend = spend + $1::float8 WHERE team = $2",
+            float(str(delivery.row["spend"])),
+            _team(delivery)[0],
+        )
+
+
+def _team_totals(connection: psycopg.Connection[tuple[object, ...]], teams: Sequence[str]) -> None:
+    connection.execute("CREATE TABLE team_totals (team text PRIMARY KEY, spend float8 NOT NULL DEFAULT 0)")
+    connection.execute("INSERT INTO team_totals (team) SELECT unnest(%s::text[])", (list(teams),))
+
+
+@contextmanager
+def _teams_locked_elsewhere(connection: psycopg.Connection[tuple[object, ...]], teams: Sequence[str]) -> Iterator[None]:
+    url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{connection.info.dbname}"))
+    with psycopg.connect(url) as locker:
+        locker.execute("SELECT pg_advisory_xact_lock(hashtext(team)) FROM unnest(%s::text[]) AS team", (list(teams),))
+        yield
+
+
+def _utc_now(connection: psycopg.Connection[tuple[object, ...]]) -> object:
+    return connection.execute("SELECT NOW() AT TIME ZONE 'UTC'").fetchall()[0][0]
+
+
+def _deliveries(connection: psycopg.Connection[tuple[object, ...]], since: object) -> list[tuple[object, ...]]:
+    return connection.execute(
+        """SELECT delivery_id, state::text, attempts, next_attempt_at > %s
+        FROM "LiteLLM_SpendLogDelivery" ORDER BY delivery_id""",
+        (since,),
+    ).fetchall()
 
 
 @pytest.mark.asyncio
-async def test_an_unreachable_database_reported_as_a_data_error_never_parks_a_delivery(
-    delivery_database, delivery_client
-):
-    from prisma.errors import DataError
+async def test_a_lock_held_on_one_team_leaves_only_that_teams_deliveries_for_a_later_flush(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _team_totals(delivery_database, ("free", "held"))
+    _insert(delivery_database, tuple(_row(name) for name in ("free-1", "held-1", "free-2", "held-2")))
+    before: Final = _utc_now(delivery_database)
+    repository: Final = AccountingDeliveryRepository(delivery_client)
 
-    _insert(delivery_database, (_row("valid"),))
+    with _teams_locked_elsewhere(delivery_database, ("held",)):
+        result: Final = await repository.apply_pending(_charge_teams, lock_group=_team)
 
-    async def unreachable(transaction, deliveries):
-        raise DataError(data={"user_facing_error": {"message": "Can't reach database server at `db`:`5432`"}})
-
-    repository = AccountingDeliveryRepository(delivery_client)
-    for _ in range(3):
-        assert (await repository.apply_pending(unreachable, max_attempts=2)).parked == ()
-        delivery_database.execute('UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = CURRENT_TIMESTAMP')
-    assert delivery_database.execute('SELECT state::text, attempts FROM "LiteLLM_SpendLogDelivery"').fetchall() == [
-        ("pending", 3)
+    assert (result.applied, result.failed, result.deferred, result.parked) == (2, 0, 2, ())
+    assert _deliveries(delivery_database, before) == [
+        ("free-1", "applied", 0, False),
+        ("free-2", "applied", 0, False),
+        ("held-1", "pending", 0, True),
+        ("held-2", "pending", 0, True),
+    ], "the free team's deliveries apply while the held team's wait at attempt 0 for a later flush"
+    assert delivery_database.execute("SELECT team, spend FROM team_totals ORDER BY team").fetchall() == [
+        ("free", 1.0),
+        ("held", 0.0),
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_lock_held_on_one_team_leaves_only_that_teams_retries_waiting_seconds_at_the_same_attempt(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _team_totals(delivery_database, ("free", "held"))
+    _insert(delivery_database, tuple(_row(name) for name in ("free-1", "held-1", "free-2", "held-2")))
+    delivery_database.execute("""UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 8, last_error = 'RawQueryError'""")
+    _schedule_all(delivery_database, "2000-01-01")
+    batches: Final[asyncio.Queue[tuple[str, ...]]] = asyncio.Queue()
+
+    async def charge(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+        await batches.put(tuple(str(item.row["request_id"]) for item in deliveries))
+        await _charge_teams(transaction, deliveries)
+
+    before: Final = _utc_now(delivery_database)
+    repository: Final = AccountingDeliveryRepository(delivery_client, clock=lambda: 0.0)
+
+    with _teams_locked_elsewhere(delivery_database, ("held",)):
+        result: Final = await repository.apply_pending(charge, retry_only=True, retry_batch_size=4, lock_group=_team)
+
+    assert (result.applied, result.failed, result.deferred, result.parked, result.error) == (2, 0, 2, (), "LockTimeout")
+    assert [batches.get_nowait() for _ in range(2)] == [("free-1", "free-2", "held-1", "held-2"), ("free-1", "free-2")]
+    assert batches.empty(), "the held team's retries back off without waiting on its lock again"
+    assert delivery_database.execute(
+        """SELECT delivery_id, state::text, attempts, last_error,
+            next_attempt_at BETWEEN %s AND (NOW() AT TIME ZONE 'UTC') + interval '15 seconds'
+        FROM "LiteLLM_SpendLogDelivery" ORDER BY delivery_id""",
+        (before,),
+    ).fetchall() == [
+        ("free-1", "applied", 8, None, False),
+        ("free-2", "applied", 8, None, False),
+        ("held-1", "pending", 8, "LockTimeout", True),
+        ("held-2", "pending", 8, "LockTimeout", True),
+    ], "the held team's retries wait seconds at the same attempt while the free team's apply"
+    assert delivery_database.execute("SELECT team, spend FROM team_totals ORDER BY team").fetchall() == [
+        ("free", 1.0),
+        ("held", 0.0),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("names", "batches", "rows"),
+    [
+        (
+            ("free-1", "held-1"),
+            [("free-1", "held-1"), ("free-1",)],
+            [("free-1", "applied", None, False), ("held-1", "pending", None, True)],
+        ),
+        (("held-1",), [("held-1",)], [("held-1", "pending", None, True)]),
+    ],
+    ids=["split-by-team", "one-team"],
+)
+async def test_a_delivery_another_worker_deferred_after_a_lock_timeout_keeps_that_workers_delay(
+    delivery_database: psycopg.Connection[tuple[object, ...]],
+    delivery_client: Prisma,
+    names: tuple[str, ...],
+    batches: list[tuple[str, ...]],
+    rows: list[tuple[object, ...]],
+) -> None:
+    _team_totals(delivery_database, ("free", "held"))
+    _insert(delivery_database, tuple(_row(name) for name in names))
+    applied: Final[asyncio.Queue[tuple[str, ...]]] = asyncio.Queue()
+
+    async def charge(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+        await applied.put(tuple(str(item.row["request_id"]) for item in deliveries))
+        await _charge_teams(transaction, deliveries)
+
+    repository: Final = AccountingDeliveryRepository(
+        _ChangedElsewhereBeforeSecondTransaction(
+            delivery_client,
+            delivery_database,
+            """UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = '2999-01-01' WHERE delivery_id = 'held-1'""",
+        ),
+        clock=lambda: 0.0,
+    )
+
+    with _teams_locked_elsewhere(delivery_database, ("held",)):
+        await repository.apply_pending(charge, lock_group=_team)
+
+    assert [applied.get_nowait() for _ in range(applied.qsize())] == batches
+    assert (
+        delivery_database.execute(
+            """SELECT delivery_id, state::text, last_error, next_attempt_at = '2999-01-01'
+        FROM "LiteLLM_SpendLogDelivery" ORDER BY delivery_id"""
+        ).fetchall()
+        == rows
+    ), "a delivery another worker deferred keeps that worker's delay and is not retried again"
+
+
+def _key(delivery: DeliveryProjection) -> str:
+    return str(delivery.row["request_id"]).split("-")[1]
+
+
+def _team_unless_solo(delivery: DeliveryProjection) -> tuple[str, ...]:
+    return () if _team(delivery) == ("solo",) else _team(delivery)
+
+
+async def _lock_teams_then_charge_keys(
+    transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]
+) -> None:
+    await transaction.execute_raw("SET LOCAL lock_timeout = '50ms'")
+    await lock_teams(transaction, _teams_of(deliveries, _team_unless_solo))
+    await _charge_keys(transaction, deliveries)
+
+
+async def _charge_keys(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+    for delivery in deliveries:
+        await transaction.execute_raw(
+            "UPDATE key_totals SET spend = spend + $1::float8 WHERE key = $2",
+            float(str(delivery.row["spend"])),
+            _key(delivery),
+        )
+
+
+_KEY_B_ROW: Final = "SELECT key FROM key_totals WHERE key = 'b' FOR UPDATE"
+
+
+def _retried(connection: psycopg.Connection[tuple[object, ...]], names: Sequence[str]) -> None:
+    _insert(connection, tuple(_row(name) for name in names))
+    connection.execute("""UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 1""")
+    _schedule_all(connection, "2000-01-01")
+
+
+def _new(connection: psycopg.Connection[tuple[object, ...]], names: Sequence[str]) -> None:
+    _insert(connection, tuple(_row(name) for name in names))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("seed", "names", "held_elsewhere", "batches", "rows", "spend"),
+    [
+        (
+            _retried,
+            ("hot-a-1", "hot-b-2", "hot-a-3"),
+            _KEY_B_ROW,
+            [("hot-a-1", "hot-a-3", "hot-b-2")],
+            [
+                ("hot-a-1", "pending", 1, "LockTimeout"),
+                ("hot-a-3", "pending", 1, "LockTimeout"),
+                ("hot-b-2", "pending", 1, "LockTimeout"),
+            ],
+            [("a", 0.0), ("b", 0.0)],
+        ),
+        (
+            _retried,
+            ("hot-a-1", "hot-b-2", "hot-a-3"),
+            "SELECT pg_advisory_xact_lock(hashtext('hot'))",
+            [("hot-a-1", "hot-a-3", "hot-b-2")],
+            [
+                ("hot-a-1", "pending", 1, "LockTimeout"),
+                ("hot-a-3", "pending", 1, "LockTimeout"),
+                ("hot-b-2", "pending", 1, "LockTimeout"),
+            ],
+            [("a", 0.0), ("b", 0.0)],
+        ),
+        (
+            _new,
+            ("hot-a-1", "hot-b-2", "hot-a-3"),
+            _KEY_B_ROW,
+            [("hot-a-1", "hot-a-3", "hot-b-2")],
+            [
+                ("hot-a-1", "pending", 0, "LockTimeout"),
+                ("hot-a-3", "pending", 0, "LockTimeout"),
+                ("hot-b-2", "pending", 0, "LockTimeout"),
+            ],
+            [("a", 0.0), ("b", 0.0)],
+        ),
+        (
+            _retried,
+            ("cold-a-1", "hot-b-2", "hot-a-3"),
+            _KEY_B_ROW,
+            [("cold-a-1", "hot-a-3", "hot-b-2"), ("cold-a-1",), ("hot-a-3", "hot-b-2")],
+            [
+                ("cold-a-1", "applied", 1, None),
+                ("hot-a-3", "pending", 1, "LockTimeout"),
+                ("hot-b-2", "pending", 1, "LockTimeout"),
+            ],
+            [("a", 0.5), ("b", 0.0)],
+        ),
+    ],
+    ids=[
+        "one-key-row-on-a-team",
+        "the-teams-lock",
+        "one-key-row-on-new-rows",
+        "one-key-row-across-two-teams",
+    ],
+)
+async def test_a_lock_timeout_holds_back_every_delivery_of_the_lock_group_that_met_it_at_the_same_attempt(
+    delivery_database: psycopg.Connection[tuple[object, ...]],
+    delivery_client: Prisma,
+    seed: Callable[[psycopg.Connection[tuple[object, ...]], Sequence[str]], None],
+    names: tuple[str, ...],
+    held_elsewhere: str,
+    batches: list[tuple[str, ...]],
+    rows: list[tuple[object, ...]],
+    spend: list[tuple[object, ...]],
+) -> None:
+    delivery_database.execute("CREATE TABLE key_totals (key text PRIMARY KEY, spend float8 NOT NULL DEFAULT 0)")
+    delivery_database.execute("INSERT INTO key_totals (key) VALUES ('a'), ('b')")
+    seed(delivery_database, names)
+    url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
+    repository: Final = AccountingDeliveryRepository(delivery_client, clock=lambda: 0.0)
+    applied: Final[asyncio.Queue[tuple[str, ...]]] = asyncio.Queue()
+
+    async def charge(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+        await applied.put(tuple(str(item.row["request_id"]) for item in deliveries))
+        await _lock_teams_then_charge_keys(transaction, deliveries)
+
+    with psycopg.connect(url) as locker:
+        locker.execute(held_elsewhere)
+        await repository.apply_pending(
+            charge,
+            batch_size=3,
+            retry_batch_size=3,
+            lock_group=_team_unless_solo,
+        )
+
+    assert (
+        delivery_database.execute(
+            """SELECT delivery_id, state::text, attempts, last_error FROM "LiteLLM_SpendLogDelivery"
+        ORDER BY delivery_id"""
+        ).fetchall()
+        == rows
+    ), "a locked row holds back its whole team's deliveries and never costs one an attempt"
+    assert [applied.get_nowait() for _ in range(applied.qsize())] == batches, "a batch that waits whole waits once"
+    assert delivery_database.execute("SELECT key, spend FROM key_totals ORDER BY key").fetchall() == spend
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_batch_steps_aside_so_newer_deliveries_apply_on_the_next_call(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _team_totals(delivery_database, ("free", "held"))
+    _insert(delivery_database, tuple(_row(name) for name in ("held-1", "held-2", "free-1")))
+    delivery_database.execute(
+        """UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = (NOW() AT TIME ZONE 'UTC') - interval '1 minute'
+        WHERE delivery_id LIKE 'held-%'"""
+    )
+    repository: Final = AccountingDeliveryRepository(delivery_client)
+
+    with _teams_locked_elsewhere(delivery_database, ("held",)):
+        first: Final = await repository.apply_pending(_charge_teams, batch_size=2, lock_group=_team)
+        second: Final = await repository.apply_pending(_charge_teams, batch_size=2, lock_group=_team)
+
+    assert (first.applied, first.deferred) == (0, 2)
+    assert (second.applied, second.deferred) == (1, 0)
+    assert delivery_database.execute("SELECT team, spend FROM team_totals ORDER BY team").fetchall() == [
+        ("free", 0.5),
+        ("held", 0.0),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_after_two_locked_teams_the_rest_of_the_batch_waits_untried_at_the_head_of_the_queue(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _team_totals(delivery_database, ("t1", "t2", "t3", "t4"))
+    _insert(delivery_database, tuple(_row(f"{team}-1") for team in ("t1", "t2", "t3", "t4")))
+    before: Final = _utc_now(delivery_database)
+    repository: Final = AccountingDeliveryRepository(delivery_client)
+
+    with _teams_locked_elsewhere(delivery_database, ("t1", "t2", "t3")):
+        first: Final = await repository.apply_pending(_charge_teams, lock_group=_team)
+        assert (first.applied, first.failed, first.deferred) == (0, 0, 4)
+        assert _deliveries(delivery_database, before) == [
+            ("t1-1", "pending", 0, True),
+            ("t2-1", "pending", 0, True),
+            ("t3-1", "pending", 0, False),
+            ("t4-1", "pending", 0, False),
+        ], "only the two teams that timed out step aside, and the untried rest stay due"
+        second: Final = await repository.apply_pending(_charge_teams, lock_group=_team)
+
+    assert (second.applied, second.deferred) == (1, 1)
+    assert _deliveries(delivery_database, before) == [
+        ("t1-1", "pending", 0, True),
+        ("t2-1", "pending", 0, True),
+        ("t3-1", "pending", 0, True),
+        ("t4-1", "applied", 0, False),
+    ]
+
+
+class _ChangedElsewhereBeforeSecondTransaction:
+    def __init__(
+        self,
+        client: Prisma,
+        database: psycopg.Connection[tuple[object, ...]],
+        statement: str,
+        timeout: timedelta = timedelta(minutes=1),
+    ) -> None:
+        self._client: Final = client
+        self._database: Final = database
+        self._statement: Final = statement
+        self._timeout: Final = timeout
+        self._transactions: Final = count(1)
+
+    def tx(self, *, timeout: timedelta) -> AbstractAsyncContextManager[Prisma]:
+        if next(self._transactions) == 2:
+            self._database.execute(self._statement)
+        return self._client.tx(timeout=min(timeout, self._timeout))
+
+
+@pytest.mark.asyncio
+async def test_a_failed_full_batch_is_scheduled_for_retry_within_one_short_transaction(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    batch: Final = 5000
+    _insert(delivery_database, tuple(_row(f"request-{index}") for index in range(batch)))
+    delivery_database.execute("""UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 3 WHERE delivery_id = 'request-0'""")
+
+    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+        raise ConnectionError("database went away")
+
+    repository: Final = AccountingDeliveryRepository(
+        _ChangedElsewhereBeforeSecondTransaction(
+            delivery_client,
+            delivery_database,
+            """UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 7 WHERE delivery_id = 'request-1'""",
+            timedelta(seconds=2),
+        )
+    )
+    before_failure: Final = delivery_database.execute("SELECT NOW() AT TIME ZONE 'UTC'").fetchall()[0][0]
+    result: Final = await repository.apply_pending(apply, batch_size=batch, retry_only=False)
+
+    assert (result.failed, result.parked, result.error) == (batch - 1, (), "ConnectionError")
+    assert delivery_database.execute(
+        """SELECT state::text, attempts, last_error, bool_and(next_attempt_at > %s), count(*)
+        FROM "LiteLLM_SpendLogDelivery" GROUP BY 1, 2, 3 ORDER BY attempts""",
+        (before_failure,),
+    ).fetchall() == [
+        ("pending", 1, "ConnectionError", True, batch - 2),
+        ("pending", 3, None, False, 1),
+        ("pending", 7, None, False, 1),
+    ], "every claimed delivery backs off once, and one another worker already retried is left alone"
 
 
 @pytest_asyncio.fixture(loop_scope="function")
@@ -278,12 +699,47 @@ async def delivery_client(delivery_database: psycopg.Connection[tuple[object, ..
         await client.disconnect()
 
 
+_RETRY_INDEX_NAME: Final = "LiteLLM_SpendLogDelivery_retry_due_idx"
+_RETRY_INDEXES: Final = tuple(index for index in REQUEST_LOG_INDEXES if index.name == _RETRY_INDEX_NAME)
+
+
+_BATCH_INDEXES: Final = tuple(
+    index for index in REQUEST_LOG_INDEXES if index.name == "LiteLLM_SpendLogDelivery_batch_idx"
+)
+_FRESH_INDEXES: Final = tuple(
+    index for index in REQUEST_LOG_INDEXES if index.name == "LiteLLM_SpendLogDelivery_fresh_due_idx"
+)
+
+
+def _ensure_indexes(connection: psycopg.Connection[tuple[object, ...]], indexes: tuple[RequestLogIndex, ...]) -> bool:
+    url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{connection.info.dbname}"))
+    schema: Final = connection.execute("SELECT current_schema()").fetchone()
+    assert schema is not None
+    return ensure_request_log_indexes(url, str(schema[0]), indexes=indexes)
+
+
+def _ensure_retry_index(connection: psycopg.Connection[tuple[object, ...]]) -> bool:
+    return _ensure_indexes(connection, _RETRY_INDEXES)
+
+
+def _partial_retry_indexes(connection: psycopg.Connection[tuple[object, ...]]) -> tuple[tuple[object, ...], ...]:
+    return tuple(
+        connection.execute(
+            "SELECT c.relname, x.indexrelid::int FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid "
+            "WHERE x.indrelid = '\"LiteLLM_SpendLogDelivery\"'::regclass AND x.indpred IS NOT NULL"
+        ).fetchall()
+    )
+
+
+@pytest.mark.parametrize("attempts", [0, 1], ids=["fresh", "retry"])
 @pytest.mark.asyncio
-async def test_two_workers_claim_disjoint_rows_and_apply_once(
+async def test_two_drains_at_once_claim_different_rows_and_charge_each_once(
     delivery_database: psycopg.Connection[tuple[object, ...]],
     delivery_client: Prisma,
+    attempts: int,
 ) -> None:
     _insert(delivery_database, (_row("first"), _row("second")))
+    delivery_database.execute('UPDATE "LiteLLM_SpendLogDelivery" SET attempts = %s', (attempts,))
     entered: Final[asyncio.Queue[str]] = asyncio.Queue()
     release: Final = asyncio.Event()
 
@@ -291,23 +747,361 @@ async def test_two_workers_claim_disjoint_rows_and_apply_once(
         assert len(rows) == 1
         await entered.put(str(rows[0].row["request_id"]))
         await release.wait()
+        await charge(transaction, rows)
+
+    async def charge(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
         await transaction.execute_raw("UPDATE totals SET spend = spend + $1::float8", float(str(rows[0].row["spend"])))
 
     repository: Final = AccountingDeliveryRepository(delivery_client)
     first: Final = asyncio.create_task(repository.apply_pending(apply, batch_size=1))
-    first_id: Final = await asyncio.wait_for(entered.get(), timeout=10)
-    second: Final = asyncio.create_task(repository.apply_pending(apply, batch_size=1))
     try:
-        second_id: Final = await asyncio.wait_for(entered.get(), timeout=10)
-        assert first_id != second_id
+        await asyncio.wait_for(entered.get(), timeout=10)
+        other: Final = await asyncio.wait_for(repository.apply_pending(charge, batch_size=1), timeout=10)
+        assert other.applied == 1
     finally:
         release.set()
-        results: Final = await asyncio.gather(first, second)
-    assert sum(result.applied for result in results) == 2
+        result: Final = await first
+    assert result.applied == 1
+    assert (await repository.apply_pending(charge, batch_size=1)).applied == 0
     assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.0,)
     assert delivery_database.execute(
         "SELECT COUNT(*) FROM \"LiteLLM_SpendLogDelivery\" WHERE state = 'applied'"
     ).fetchone() == (2,)
+
+
+async def _charge_total(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
+    await transaction.execute_raw(
+        "UPDATE totals SET spend = spend + $1::float8", sum(float(str(delivery.row["spend"])) for delivery in rows)
+    )
+
+
+def _draining(client: Prisma, holder: str) -> AccountingDeliveryRepository:
+    """One flush of the pod ``holder``, which takes the drain lock with its first batch."""
+    return AccountingDeliveryRepository(client, drain_lock=DrainLock(holder, timedelta(seconds=60)))
+
+
+def _drain_lock(connection: psycopg.Connection[tuple[object, ...]]) -> tuple[object, ...] | None:
+    return connection.execute(
+        """SELECT pod_id, ROUND(EXTRACT(EPOCH FROM ttl - last_updated)), ttl > (NOW() AT TIME ZONE 'UTC')
+        FROM "LiteLLM_CronJob" WHERE cronjob_id = 'accounting_delivery'"""
+    ).fetchone()
+
+
+def _expire_drain_lock(connection: psycopg.Connection[tuple[object, ...]]) -> None:
+    connection.execute("""UPDATE "LiteLLM_CronJob" SET ttl = (NOW() AT TIME ZONE 'UTC') - interval '1 second'""")
+
+
+@pytest.mark.asyncio
+async def test_one_pod_drains_at_a_time_and_the_next_pod_drains_as_soon_as_the_first_ends_its_flush(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
+    first: Final = _draining(delivery_client, "first")
+    _insert(delivery_database, (_row("a"), _row("b"), _row("c")))
+
+    assert (await first.apply_pending(_charge_total, batch_size=1)).applied == 1
+    assert _drain_lock(delivery_database) == ("first", 60, True)
+    assert await _draining(delivery_client, "second").apply_pending(_charge_total) == DeliveryBatchResult()
+    delivery_database.execute("""UPDATE "LiteLLM_CronJob" SET ttl = (NOW() AT TIME ZONE 'UTC') + interval '1 second'""")
+    assert (await first.apply_pending(_charge_total, batch_size=1)).applied == 1
+    assert _drain_lock(delivery_database) == ("first", 1, True), "a flush never extends the lock it took"
+
+    assert await _draining(delivery_client, "first").apply_pending(_charge_total) == DeliveryBatchResult(), (
+        "a second flush of the pod that holds the lock does not drain alongside the first"
+    )
+    assert _drain_lock(delivery_database) == ("first", 1, True), "and does not extend the lock"
+    await _draining(delivery_client, "second").release_drain_lock()
+    assert _drain_lock(delivery_database) == ("first", 1, True), "only the holder can end the lock"
+    await first.release_drain_lock()
+    assert (await _draining(delivery_client, "second").apply_pending(_charge_total)).applied == 1
+    assert _drain_lock(delivery_database) == ("second", 60, True)
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.5,)
+
+
+@pytest.mark.asyncio
+async def test_a_pod_stuck_in_a_drain_past_its_lock_does_not_stop_the_next_pod_and_its_rows_are_charged_once(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
+    _insert(delivery_database, (_row("first"), _row("second")))
+    entered: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def stall(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
+        entered.set()
+        await release.wait()
+        await _charge_total(transaction, rows)
+
+    stuck: Final = _draining(delivery_client, "stuck")
+    slow: Final = asyncio.create_task(stuck.apply_pending(stall))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        assert await _draining(delivery_client, "next").apply_pending(_charge_total) == DeliveryBatchResult()
+        _expire_drain_lock(delivery_database)
+        _insert(delivery_database, (_row("third"),))
+        following: Final = _draining(delivery_client, "next")
+        assert (await asyncio.wait_for(following.apply_pending(_charge_total), timeout=10)).applied == 1
+        assert _drain_lock(delivery_database) == ("next", 60, True)
+    finally:
+        release.set()
+        outlived: Final = await slow
+    assert outlived.applied == 2
+    await stuck.release_drain_lock()
+    assert _drain_lock(delivery_database) == ("next", 60, True), "a flush that outlived its lock leaves the new one"
+    assert (await following.apply_pending(_charge_total)).applied == 0
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.5,)
+
+
+@pytest.mark.asyncio
+async def test_a_flush_that_outlived_its_lock_does_not_end_the_lock_a_later_flush_of_the_same_pod_took(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
+    _insert(delivery_database, (_row("a"), _row("b")))
+    outlived: Final = _draining(delivery_client, "pod")
+    assert (await outlived.apply_pending(_charge_total, batch_size=1)).applied == 1
+    _expire_drain_lock(delivery_database)
+    later: Final = _draining(delivery_client, "pod")
+    assert (await later.apply_pending(_charge_total, batch_size=1)).applied == 1
+
+    await outlived.release_drain_lock()
+
+    assert _drain_lock(delivery_database) == ("pod", 60, True)
+    await later.release_drain_lock()
+    assert _drain_lock(delivery_database) == ("pod", 0, False), "the flush that took the lock still ends it"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lock_seconds", "applied", "attempts", "spend"),
+    [(60, 1, 0, 0.5), (17, 0, 1, 0.0)],
+    ids=["batch-ends-inside-the-lock", "batch-would-outlast-the-lock"],
+)
+async def test_a_batch_that_would_still_be_running_when_its_drain_lock_expires_is_rolled_back_whole_and_retried(
+    delivery_database: psycopg.Connection[tuple[object, ...]],
+    delivery_client: Prisma,
+    lock_seconds: int,
+    applied: int,
+    attempts: int,
+    spend: float,
+) -> None:
+    delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
+    _insert(delivery_database, (_row("slow"),))
+
+    async def charge_slowly(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
+        await transaction.execute_raw("SELECT pg_sleep(3)")
+        await _charge_total(transaction, rows)
+
+    repository: Final = AccountingDeliveryRepository(
+        delivery_client, drain_lock=DrainLock("slow", timedelta(seconds=lock_seconds))
+    )
+    result: Final = await repository.apply_pending(charge_slowly)
+
+    assert result.applied == applied
+    assert delivery_database.execute(
+        """SELECT state::text, attempts FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id = 'slow'"""
+    ).fetchone() == ("applied" if applied else "pending", attempts)
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (spend,)
+
+
+@pytest.mark.asyncio
+async def test_retries_are_claimed_one_at_a_time_before_fresh_work_and_each_lane_keeps_its_order(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    due: Final = {
+        "retry-b": (2, "2026-01-01 00:00:01"),
+        "retry-a": (2, "2026-01-01 00:00:02"),
+        "fresh-b": (0, "2026-01-01 00:00:03"),
+        "negative": (-1, "2026-01-01 00:00:03"),
+        "fresh-a": (0, "2026-01-01 00:00:04"),
+        "retry-later": (1, "2999-01-01 00:00:00"),
+    }
+    _insert(delivery_database, tuple(_row(request_id) for request_id in due))
+    for request_id, (attempts, next_attempt_at) in due.items():
+        delivery_database.execute(
+            'UPDATE "LiteLLM_SpendLogDelivery" SET attempts = %s, next_attempt_at = %s WHERE delivery_id = %s',
+            (attempts, next_attempt_at, request_id),
+        )
+    claimed: Final[asyncio.Queue[tuple[str, ...]]] = asyncio.Queue()
+
+    async def apply(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
+        claimed.put_nowait(tuple(str(row.row["request_id"]) for row in rows))
+
+    repository: Final = AccountingDeliveryRepository(delivery_client)
+    await repository.apply_pending(apply, batch_size=2)
+    assert claimed.get_nowait() == ("retry-b",)
+    await repository.apply_pending(apply, batch_size=2, retry_only=False)
+    assert claimed.get_nowait() == ("fresh-b", "negative")
+    await repository.apply_pending(apply, batch_size=2, retry_only=True)
+    assert claimed.get_nowait() == ("retry-a",)
+    assert (await repository.apply_pending(apply, batch_size=2, retry_only=True)).applied == 0
+    assert claimed.empty()
+    await repository.apply_pending(apply, batch_size=2)
+    assert claimed.get_nowait() == ("fresh-a",)
+    assert delivery_database.execute(
+        "SELECT delivery_id FROM \"LiteLLM_SpendLogDelivery\" WHERE state = 'pending'"
+    ).fetchall() == [("retry-later",)]
+
+
+@pytest.mark.parametrize("delivery_database", ["public", "ledger_tenant"], indirect=True)
+def test_a_hand_built_due_retry_index_is_adopted_in_its_own_schema_and_a_rerun_builds_nothing(
+    delivery_database: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    delivery_database.execute(
+        'CREATE INDEX retry_due_by_hand ON "LiteLLM_SpendLogDelivery" (next_attempt_at, delivery_id) '
+        "WHERE state = 'pending' AND attempts > 0"
+    )
+    ((_, hand_built),) = _partial_retry_indexes(delivery_database)
+
+    assert _ensure_retry_index(delivery_database) is True
+    assert _partial_retry_indexes(delivery_database) == ((_RETRY_INDEX_NAME, hand_built),)
+    assert _ensure_retry_index(delivery_database) is True
+    assert _partial_retry_indexes(delivery_database) == ((_RETRY_INDEX_NAME, hand_built),)
+
+
+@pytest.mark.parametrize("plan_cache_mode", ["force_generic_plan", "force_custom_plan"])
+@pytest.mark.parametrize("delivery_database", ["public", "ledger_tenant"], indirect=True)
+@pytest.mark.parametrize("due_retries", [0, 2])
+def test_a_retry_claim_reads_only_due_retries_behind_a_large_fresh_backlog(
+    delivery_database: psycopg.Connection[tuple[object, ...]], plan_cache_mode: str, due_retries: int
+) -> None:
+    from litellm.repositories.accounting_delivery_repository import _CLAIM_RETRY
+
+    delivery_database.execute(
+        'INSERT INTO "LiteLLM_SpendLogDelivery" (delivery_id, request_id, accounting_payload, is_batch, next_attempt_at) '
+        "SELECT 'fresh-' || n, 'fresh-' || n, jsonb_build_object('payload', repeat(md5(n::text), 32)), false, "
+        "TIMESTAMP '2026-01-01' FROM generate_series(1, 20000) AS n"
+    )
+    assert _ensure_retry_index(delivery_database) is True
+    delivery_database.execute('ANALYZE "LiteLLM_SpendLogDelivery"')
+    table_pages: Final = delivery_database.execute(
+        "SELECT relpages FROM pg_class WHERE oid = '\"LiteLLM_SpendLogDelivery\"'::regclass"
+    ).fetchone()
+    assert table_pages is not None and table_pages[0] > 1000
+    delivery_database.execute(f"SET plan_cache_mode = {plan_cache_mode}")
+    delivery_database.execute(f"PREPARE retry_claim(integer) AS {_CLAIM_RETRY}")
+
+    delivery_database.execute(
+        'UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 1 WHERE delivery_id = ANY(%s::text[])',
+        ([f"fresh-{n}" for n in range(1, due_retries + 1)],),
+    )
+    explained: Final = delivery_database.execute(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE retry_claim(1)"
+    ).fetchone()
+    assert explained is not None
+    plan: Final = explained[0][0]["Plan"]
+    assert plan["Actual Rows"] == min(due_retries, 1), plan
+    assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] < table_pages[0] / 20, plan
+
+
+@pytest.mark.parametrize("plan_cache_mode", ["force_generic_plan", "force_custom_plan"])
+@pytest.mark.parametrize("delivery_database", ["public", "ledger_tenant"], indirect=True)
+@pytest.mark.parametrize("fresh_rows", [0, 2])
+def test_a_fresh_claim_reads_only_fresh_rows_behind_a_large_due_retry_backlog(
+    delivery_database: psycopg.Connection[tuple[object, ...]], plan_cache_mode: str, fresh_rows: int
+) -> None:
+    from litellm.repositories.accounting_delivery_repository import _CLAIM_FRESH
+
+    delivery_database.execute(
+        'INSERT INTO "LiteLLM_SpendLogDelivery" '
+        "(delivery_id, request_id, accounting_payload, is_batch, attempts, next_attempt_at) "
+        "SELECT 'retry-' || n, 'retry-' || n, jsonb_build_object('payload', repeat(md5(n::text), 32)), false, 1, "
+        "TIMESTAMP '2026-01-01' FROM generate_series(1, 20000) AS n"
+    )
+    assert _FRESH_INDEXES, "the fresh claim index is in the list the proxy builds"
+    assert _ensure_indexes(delivery_database, _FRESH_INDEXES) is True
+    delivery_database.execute('ANALYZE "LiteLLM_SpendLogDelivery"')
+    table_pages: Final = delivery_database.execute(
+        "SELECT relpages FROM pg_class WHERE oid = '\"LiteLLM_SpendLogDelivery\"'::regclass"
+    ).fetchone()
+    assert table_pages is not None and table_pages[0] > 1000
+    delivery_database.execute(f"SET plan_cache_mode = {plan_cache_mode}")
+    delivery_database.execute(f"PREPARE fresh_claim(integer) AS {_CLAIM_FRESH}")
+
+    delivery_database.execute(
+        "UPDATE \"LiteLLM_SpendLogDelivery\" SET attempts = 0, next_attempt_at = TIMESTAMP '2026-01-02' "
+        "WHERE delivery_id = ANY(%s::text[])",
+        ([f"retry-{n}" for n in range(1, fresh_rows + 1)],),
+    )
+    explained: Final = delivery_database.execute(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE fresh_claim(1)"
+    ).fetchone()
+    assert explained is not None
+    plan: Final = explained[0][0]["Plan"]
+    assert plan["Actual Rows"] == min(fresh_rows, 1), plan
+    assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] < table_pages[0] / 20, plan
+
+
+@pytest.mark.parametrize("delivery_database", ["public", "ledger_tenant"], indirect=True)
+@pytest.mark.parametrize("batch_rows", [0, 40])
+def test_the_storage_report_counts_batch_rows_without_reading_a_large_non_batch_table(
+    delivery_database: psycopg.Connection[tuple[object, ...]], batch_rows: int
+) -> None:
+    from litellm.repositories.accounting_delivery_repository import _STORAGE
+
+    delivery_database.execute(
+        'INSERT INTO "LiteLLM_SpendLogDelivery" (delivery_id, request_id, accounting_payload, is_batch) '
+        "SELECT 'row-' || n, 'row-' || n, jsonb_build_object('payload', repeat(md5(n::text), 32)), "
+        "n %% 500 = 0 AND n <= %s FROM generate_series(1, 20000) AS n",
+        (batch_rows * 500,),
+    )
+    assert _BATCH_INDEXES, "the batch index is in the list the proxy builds"
+    assert _ensure_indexes(delivery_database, _BATCH_INDEXES) is True
+    delivery_database.execute('ANALYZE "LiteLLM_SpendLogDelivery"')
+    table_pages: Final = delivery_database.execute(
+        "SELECT relpages FROM pg_class WHERE oid = '\"LiteLLM_SpendLogDelivery\"'::regclass"
+    ).fetchone()
+    assert table_pages is not None and table_pages[0] > 1000
+
+    counted: Final = delivery_database.execute(_STORAGE).fetchone()
+    assert counted is not None and counted[0] == batch_rows
+    explained: Final = delivery_database.execute(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {_STORAGE}").fetchone()
+    assert explained is not None
+    plan: Final = explained[0][0]["Plan"]
+    assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] < table_pages[0] / 20, plan
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_the_rust_writer_stores_is_due_on_a_database_behind_utc(
+    delivery_database: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    from psycopg.types.json import Jsonb
+
+    name: Final = delivery_database.info.dbname
+    delivery_database.execute(f"ALTER DATABASE \"{name}\" SET timezone = 'America/Los_Angeles'")
+    delivery_database.execute("CREATE TABLE totals (spend float8 NOT NULL)")
+    delivery_database.execute("INSERT INTO totals VALUES (0)")
+    delivery_database.execute("SET TimeZone = 'UTC'")
+    _insert(delivery_database, (_row("utc"),), ledger=False)
+    delivery_database.execute(
+        _RUST_DELIVERY_INSERT.read_text().replace("$1", "%s"),
+        (
+            Jsonb(
+                [
+                    {
+                        "delivery_id": "utc",
+                        "request_id": "utc",
+                        "accounting_payload": dict(_row("utc")),
+                        "is_batch": False,
+                    }
+                ]
+            ),
+        ),
+    )
+
+    async def apply(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
+        await transaction.execute_raw("UPDATE totals SET spend = spend + $1::float8", float(str(rows[0].row["spend"])))
+
+    url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{name}"))
+    client: Final = Prisma(datasource={"url": url})
+    await client.connect()
+    try:
+        assert (await client.query_raw("SHOW TimeZone"))[0]["TimeZone"] == "America/Los_Angeles"
+        result: Final = await AccountingDeliveryRepository(client).apply_pending(apply)
+    finally:
+        await client.disconnect()
+    assert result.applied == 1
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.5,)
 
 
 @pytest.mark.asyncio
@@ -558,7 +1352,7 @@ async def test_invalid_cleanup_settings_preserve_receipts(delivery_database, del
     ]
 
 
-@pytest.mark.parametrize("setting", ["max_attempts", "batch_size"])
+@pytest.mark.parametrize("setting", ["max_attempts", "batch_size", "retry_batch_size"])
 @pytest.mark.asyncio
 async def test_invalid_worker_settings_preserve_pending_work(delivery_database, delivery_client, setting):
     from unittest.mock import AsyncMock
@@ -571,3 +1365,201 @@ async def test_invalid_worker_settings_preserve_pending_work(delivery_database, 
     assert delivery_database.execute(
         'SELECT request_id, state::text, attempts FROM "LiteLLM_SpendLogDelivery"'
     ).fetchall() == [("protected", "pending", 0)]
+
+
+def _schedule_all(connection: psycopg.Connection[tuple[object, ...]], at: str) -> None:
+    connection.execute(
+        """UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = %s::timestamp WHERE state = 'pending'""", (at,)
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_batch_waiting_on_a_row_lock_is_ended_by_the_database_at_the_cutoff_before_its_drain_lock_expires(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
+    _insert(delivery_database, (_row("a"),))
+    url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
+    release: Final = threading.Event()
+    holding: Final = threading.Event()
+
+    def hold_the_totals() -> None:
+        with psycopg.connect(url) as holder:
+            holder.execute("SELECT spend FROM totals FOR UPDATE")
+            holding.set()
+            assert release.wait(timeout=120)
+
+    holder: Final = asyncio.create_task(asyncio.to_thread(hold_the_totals))
+    assert await asyncio.to_thread(holding.wait, 30)
+    repository: Final = AccountingDeliveryRepository(
+        delivery_client, drain_lock=DrainLock("pod", timedelta(seconds=20))
+    )
+    started: Final = time.monotonic()
+    try:
+        result: Final = await repository.apply_pending(_charge_total)
+        waited: Final = time.monotonic() - started
+        still_waiting: Final = delivery_database.execute(
+            "SELECT query FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()"
+        ).fetchall()
+    finally:
+        release.set()
+        await holder
+
+    assert_enforced_within(waited, configured=20 - 15, slack=10)
+    assert still_waiting == [], "the statement that waited on the held row is gone from the server"
+    assert (result.applied, result.failed) == (0, 1)
+    assert delivery_database.execute(
+        """SELECT state::text, attempts FROM "LiteLLM_SpendLogDelivery" WHERE true"""
+    ).fetchall() == [("pending", 1)]
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.0,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalled_seconds", [46.0, 61.0], ids=["inside-the-lock-margin", "after-the-lock-expired"])
+async def test_a_flush_that_stalls_until_its_drain_lock_is_about_to_end_starts_no_further_batch(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma, stalled_seconds: float
+) -> None:
+    delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
+    _insert(delivery_database, (_row("a"),))
+    now: Final[list[float]] = [0.0]  # mutable-ok: the test moves the clock to where the stalled flush resumes
+    repository: Final = AccountingDeliveryRepository(
+        delivery_client, drain_lock=DrainLock("pod", timedelta(seconds=60)), clock=lambda: now[0]
+    )
+    assert (await repository.apply_pending(_charge_total)).applied == 1
+
+    _insert(delivery_database, (_row("b"),))
+    now[0] = stalled_seconds
+    late: Final = await repository.apply_pending(_charge_total)
+
+    assert (late.applied, late.failed, late.deferred) == (0, 0, 0)
+    assert delivery_database.execute(
+        """SELECT delivery_id, state::text, attempts FROM "LiteLLM_SpendLogDelivery" ORDER BY delivery_id"""
+    ).fetchall() == [("a", "applied", 0), ("b", "pending", 0)]
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.5,)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_batch_whose_attempt_cannot_be_recorded_stops_holding_its_rows_when_its_drain_lock_ends(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
+    _insert(delivery_database, (_row("a"),))
+    url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
+    release: Final = threading.Event()
+
+    def hold_the_delivery_rows() -> None:
+        with psycopg.connect(url) as holder:
+            holder.execute("""SELECT delivery_id FROM "LiteLLM_SpendLogDelivery" FOR UPDATE""")
+            assert release.wait(timeout=120)
+
+    holders: Final[list[asyncio.Task[None]]] = []  # mutable-ok: the row holder starts once the batch is claimed
+
+    async def fail_once_the_rows_are_wanted_elsewhere(
+        transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]
+    ) -> None:
+        holders.append(asyncio.create_task(asyncio.to_thread(hold_the_delivery_rows)))
+        while not delivery_database.execute(
+            "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE'"
+        ).fetchall():
+            await asyncio.sleep(0.05)
+        raise RuntimeError("this batch cannot be charged")
+
+    repository: Final = AccountingDeliveryRepository(
+        delivery_client, drain_lock=DrainLock("pod", timedelta(seconds=18))
+    )
+    started: Final = time.monotonic()
+    try:
+        with pytest.raises(Exception, match=r"(?i)transaction|timeout|expired|closed"):
+            await repository.apply_pending(fail_once_the_rows_are_wanted_elsewhere)
+        waited: Final = time.monotonic() - started
+    finally:
+        release.set()
+        await asyncio.gather(*holders)
+
+    assert_enforced_within(waited, configured=18 - 5, slack=15)
+    assert delivery_database.execute(
+        """SELECT state::text, attempts FROM "LiteLLM_SpendLogDelivery" WHERE true"""
+    ).fetchall() == [("pending", 0)]
+
+
+async def _charge_unless_bad(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
+    await _charge_total(transaction, rows)
+    if any(row.row["request_id"] == "bad" for row in rows):
+        raise RuntimeError("this delivery cannot be charged")
+
+
+async def _charge_slowly(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
+    await _charge_total(transaction, rows)
+    await transaction.execute_raw("SELECT pg_sleep(3)")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("apply", "transaction_seconds", "error"),
+    [(_charge_unless_bad, 60, "RuntimeError"), (_charge_slowly, 1, "StatementTimeout")],
+    ids=["one-delivery-cannot-be-charged", "the-database-is-too-slow-for-the-batch"],
+)
+async def test_a_batch_that_keeps_failing_is_retried_whole_after_4_then_8_seconds_and_parks_whole_on_its_third_failure(
+    delivery_database: psycopg.Connection[tuple[object, ...]],
+    delivery_client: Prisma,
+    apply: Callable[[LedgerTransaction, tuple[DeliveryProjection, ...]], Awaitable[None]],
+    transaction_seconds: int,
+    error: str,
+) -> None:
+    _insert(delivery_database, (_row("a"), _row("bad"), _row("c")))
+    repository: Final = AccountingDeliveryRepository(
+        delivery_client, transaction_timeout=timedelta(seconds=transaction_seconds)
+    )
+
+    def rows() -> list[tuple[object, ...]]:
+        return delivery_database.execute(
+            """SELECT delivery_id, state::text, attempts, last_error,
+                ROUND(EXTRACT(EPOCH FROM next_attempt_at - (NOW() AT TIME ZONE 'UTC')))::integer
+            FROM "LiteLLM_SpendLogDelivery" ORDER BY delivery_id"""
+        ).fetchall()
+
+    first: Final = await repository.apply_pending(apply, batch_size=3, retry_batch_size=3)
+    assert (first.applied, first.failed, first.parked) == (0, 3, ())
+    assert rows() == [(name, "pending", 1, error, 4) for name in ("a", "bad", "c")]
+
+    _schedule_all(delivery_database, "2000-01-01")
+    second: Final = await repository.apply_pending(apply, batch_size=3, retry_batch_size=3)
+    assert (second.applied, second.failed, second.parked) == (0, 3, ())
+    assert rows() == [(name, "pending", 2, error, 8) for name in ("a", "bad", "c")]
+
+    _schedule_all(delivery_database, "2000-01-01")
+    third: Final = await repository.apply_pending(apply, batch_size=3, retry_batch_size=3)
+    assert (third.applied, third.failed, sorted(third.parked)) == (0, 3, ["a", "bad", "c"])
+    assert [row[:4] for row in rows()] == [(name, "parked", 3, error) for name in ("a", "bad", "c")], (
+        "every delivery of the batch parks with it, the ones that could have been charged included"
+    )
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.0,)
+    assert (await repository.apply_pending(apply, batch_size=3, retry_batch_size=3)).failed == 0, (
+        "parked deliveries are not claimed again"
+    )
+
+
+@pytest.mark.asyncio
+async def test_healthy_retries_apply_together_in_one_batch(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _retried(delivery_database, ("r1", "r2", "r3"))
+    batches: Final[asyncio.Queue[tuple[str, ...]]] = asyncio.Queue()
+
+    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+        await batches.put(tuple(str(item.row["request_id"]) for item in deliveries))
+        await transaction.execute_raw(
+            "UPDATE totals SET spend = spend + $1::float8", sum(float(str(item.row["spend"])) for item in deliveries)
+        )
+
+    result: Final = await AccountingDeliveryRepository(delivery_client, clock=lambda: 0.0).apply_pending(
+        apply, retry_only=True, retry_batch_size=3
+    )
+
+    assert (result.applied, result.failed, result.deferred) == (3, 0, 0)
+    assert batches.get_nowait() == ("r1", "r2", "r3")
+    assert batches.empty(), "the whole retry batch applies in a single transaction"
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.5,)
+    assert delivery_database.execute(
+        """SELECT state::text, attempts, COUNT(*) FROM "LiteLLM_SpendLogDelivery" GROUP BY 1, 2"""
+    ).fetchall() == [("applied", 1, 3)]

@@ -22,7 +22,7 @@ pub fn config(endpoint: &str) -> S3CacheConfig {
         endpoint: Some(S3Endpoint {
             url: endpoint.to_string(),
         }),
-        credentials: AwsCredentialsProvider::configured(
+        credentials: AwsCredentialsProvider::new(
             AwsAuthService::default(),
             AwsAuthConfig {
                 access_key_id: Some("key".into()),

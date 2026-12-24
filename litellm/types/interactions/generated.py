@@ -4,12 +4,14 @@
 
 from __future__ import annotations
 
+import builtins
 from enum import Enum
-from typing import Any, Final, Literal
+from typing import Final, Literal
 
-from pydantic import AwareDatetime, Base64Str, Field, RootModel
+from pydantic import AwareDatetime, Base64Str, Field
 
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.llms.base_model import LiteLLMRootModel
 
 
 class Annotation(LiteLLMBaseModel):
@@ -33,7 +35,7 @@ class DocumentContent(LiteLLMBaseModel):
 
 class FunctionCallContent(LiteLLMBaseModel):
     name: str = Field(..., description="The name of the tool to call.")
-    arguments: dict[str, Any] = Field(..., description="The arguments to pass to the function.")
+    arguments: dict[str, builtins.object] = Field(..., description="The arguments to pass to the function.")
     type: Literal["function_call"] = Field(
         ..., description="Used as the OpenAPI type discriminator for the content oneof."
     )
@@ -56,7 +58,7 @@ class UrlContextCallArguments(LiteLLMBaseModel):
 class McpServerToolCallContent(LiteLLMBaseModel):
     name: str = Field(..., description="The name of the tool which was called.")
     server_name: str = Field(..., description="The name of the used MCP server.")
-    arguments: dict[str, Any] = Field(..., description="The JSON object of arguments for the function.")
+    arguments: dict[str, builtins.object] = Field(..., description="The JSON object of arguments for the function.")
     type: Literal["mcp_server_tool_call"] = Field(
         ..., description="Used as the OpenAPI type discriminator for the content oneof."
     )
@@ -123,7 +125,7 @@ class DynamicAgentConfig(LiteLLMBaseModel):
 class Function(LiteLLMBaseModel):
     name: str | None = Field(None, description="The name of the function.")
     description: str | None = Field(None, description="A description of the function.")
-    parameters: Any | None = Field(None, description="The JSON Schema for the function's parameters.")
+    parameters: builtins.object | None = Field(None, description="The JSON Schema for the function's parameters.")
     type: Literal["function"]
 
 
@@ -218,7 +220,7 @@ class ThoughtSignatureDelta(LiteLLMBaseModel):
 
 class FunctionCallDelta(LiteLLMBaseModel):
     name: str | None = None
-    arguments: dict[str, Any] | None = None
+    arguments: dict[str, builtins.object] | None = None
     type: Literal["function_call"] = Field(
         ..., description="Used as the OpenAPI type discriminator for the content oneof."
     )
@@ -252,7 +254,7 @@ class GoogleSearchCallDelta(LiteLLMBaseModel):
 class McpServerToolCallDelta(LiteLLMBaseModel):
     name: str | None = None
     server_name: str | None = None
-    arguments: dict[str, Any] | None = None
+    arguments: dict[str, builtins.object] | None = None
     type: Literal["mcp_server_tool_call"] = Field(
         ..., description="Used as the OpenAPI type discriminator for the content oneof."
     )
@@ -351,7 +353,7 @@ class Status3(Enum):
     REQUIRES_CONTINUATION = "requires_continuation"
 
 
-class ModelOption(RootModel[str]):
+class ModelOption(LiteLLMRootModel[str]):
     root: str = Field(
         ...,
         description="The model that will complete your prompt.\\n\\nSee [models](https://ai.google.dev/gemini-api/docs/models) for additional details.",
@@ -359,19 +361,19 @@ class ModelOption(RootModel[str]):
     )
 
 
-class AgentOption(RootModel[str]):
+class AgentOption(LiteLLMRootModel[str]):
     root: str = Field(..., description="The agent to interact with.", title="Agent")
 
 
-class ImageMimeTypeOption(RootModel[str]):
+class ImageMimeTypeOption(LiteLLMRootModel[str]):
     root: str = Field(..., description="The mime type of the image.", title="ImageMimeType")
 
 
-class AudioMimeTypeOption(RootModel[str]):
+class AudioMimeTypeOption(LiteLLMRootModel[str]):
     root: str = Field(..., description="The mime type of the audio.", title="AudioMimeType")
 
 
-class VideoMimeTypeOption(RootModel[str]):
+class VideoMimeTypeOption(LiteLLMRootModel[str]):
     root: str = Field(..., description="The mime type of the video.", title="VideoMimeType")
 
 
@@ -404,11 +406,11 @@ class VideoContent(LiteLLMBaseModel):
     resolution: MediaResolution | None = Field(None, description="The resolution of the media.")
 
 
-class ThoughtSummary1(RootModel[TextContent | ImageContent]):
+class ThoughtSummary1(LiteLLMRootModel[TextContent | ImageContent]):
     root: TextContent | ImageContent = Field(..., discriminator="type")
 
 
-class ThoughtSummary(RootModel[list[ThoughtSummary1]]):
+class ThoughtSummary(LiteLLMRootModel[list[ThoughtSummary1]]):
     root: list[ThoughtSummary1] = Field(..., description="A summary of the thought.")
 
 
@@ -448,7 +450,7 @@ class FunctionResultContent(LiteLLMBaseModel):
     type: Literal["function_result"] = Field(
         ..., description="Used as the OpenAPI type discriminator for the content oneof."
     )
-    result: Result | dict[str, Any] | str = Field(..., description="The result of the tool call.")
+    result: Result | dict[str, builtins.object] | str = Field(..., description="The result of the tool call.")
     call_id: str = Field(..., description="ID to match the ID from the function call block.")
 
 
@@ -481,7 +483,7 @@ class McpServerToolResultContent(LiteLLMBaseModel):
     type: Literal["mcp_server_tool_result"] = Field(
         ..., description="Used as the OpenAPI type discriminator for the content oneof."
     )
-    result: Result | dict[str, Any] | str = Field(..., description="The result of the tool call.")
+    result: Result | dict[str, builtins.object] | str = Field(..., description="The result of the tool call.")
     call_id: str = Field(..., description="ID to match the ID from the MCP server tool call block.")
 
 
@@ -589,7 +591,9 @@ class ToolChoiceConfig(LiteLLMBaseModel):
     allowed_tools: AllowedTools | None = None
 
 
-class Tool(RootModel[Function | GoogleSearch | CodeExecution | UrlContext | ComputerUse | McpServer | FileSearch]):
+class Tool(
+    LiteLLMRootModel[Function | GoogleSearch | CodeExecution | UrlContext | ComputerUse | McpServer | FileSearch]
+):
     root: Function | GoogleSearch | CodeExecution | UrlContext | ComputerUse | McpServer | FileSearch = Field(
         ..., discriminator="type"
     )
@@ -604,7 +608,7 @@ class ThoughtContent(LiteLLMBaseModel):
     summary: ThoughtSummary | None = Field(None, description="A summary of the thought.")
 
 
-class ToolChoice(RootModel[ToolChoiceType | ToolChoiceConfig]):
+class ToolChoice(LiteLLMRootModel[ToolChoiceType | ToolChoiceConfig]):
     root: ToolChoiceType | ToolChoiceConfig = Field(..., description="The configuration for tool choice.")
 
 
@@ -672,7 +676,7 @@ class ContentDelta(LiteLLMBaseModel):
 
 
 class Content(
-    RootModel[
+    LiteLLMRootModel[
         TextContent
         | ImageContent
         | AudioContent
@@ -788,7 +792,7 @@ class Interaction(LiteLLMBaseModel):
         None,
         description="The requested modalities of the response (TEXT, IMAGE, AUDIO).",
     )
-    response_format: Any | None = Field(
+    response_format: builtins.object | None = Field(
         None,
         description="Enforces that the generated response is a JSON object that complies with\nthe JSON schema specified in this field.",
     )
@@ -848,7 +852,7 @@ class CreateModelInteractionParams(LiteLLMBaseModel):
         None,
         description="The requested modalities of the response (TEXT, IMAGE, AUDIO).",
     )
-    response_format: Any | None = Field(
+    response_format: builtins.object | None = Field(
         None,
         description="Enforces that the generated response is a JSON object that complies with\nthe JSON schema specified in this field.",
     )
@@ -903,7 +907,7 @@ class CreateAgentInteractionParams(LiteLLMBaseModel):
         None,
         description="The requested modalities of the response (TEXT, IMAGE, AUDIO).",
     )
-    response_format: Any | None = Field(
+    response_format: builtins.object | None = Field(
         None,
         description="Enforces that the generated response is a JSON object that complies with\nthe JSON schema specified in this field.",
     )
@@ -943,7 +947,7 @@ class StepStart(LiteLLMBaseModel):
 
     event_type: Literal["step.start"] = "step.start"
     index: int | None = None
-    step: dict[str, Any] | None = Field(
+    step: dict[str, builtins.object] | None = Field(
         None,
         description="The initial step data (type, content, signature, etc.).",
     )
@@ -958,7 +962,7 @@ class StepDelta(LiteLLMBaseModel):
 
     event_type: Literal["step.delta"] = "step.delta"
     index: int | None = None
-    delta: dict[str, Any] | None = Field(
+    delta: dict[str, builtins.object] | None = Field(
         None,
         description="Incremental content delta (e.g. text, arguments_delta for function calls).",
     )
@@ -987,7 +991,7 @@ class InteractionCreated(LiteLLMBaseModel):
     """Emitted when the interaction is first created (replaces interaction.start)."""
 
     event_type: Literal["interaction.created"] = "interaction.created"
-    interaction: dict[str, Any] | None = None
+    interaction: dict[str, builtins.object] | None = None
     event_id: str | None = Field(
         None,
         description="The event_id token to be used to resume the interaction stream.",
@@ -1009,7 +1013,7 @@ class InteractionCompleted(LiteLLMBaseModel):
     """Emitted when the interaction finishes (replaces interaction.complete)."""
 
     event_type: Literal["interaction.completed"] = "interaction.completed"
-    interaction: dict[str, Any] | None = None
+    interaction: dict[str, builtins.object] | None = None
     event_id: str | None = Field(
         None,
         description="The event_id token to be used to resume the interaction stream.",
@@ -1028,7 +1032,7 @@ class InteractionRequiresAction(LiteLLMBaseModel):
 
 
 class InteractionSseEvent(
-    RootModel[
+    LiteLLMRootModel[
         # New schema events (Api-Revision: 2026-05-20)
         StepStart
         | StepDelta
@@ -1098,10 +1102,10 @@ class InteractionsAPIResponse(BaseLiteLLMOpenAIResponseObject):
     created: str | None = None
     updated: str | None = None
     # Legacy schema field (Api-Revision: 2026-05-07). Remove after June 8, 2026.
-    outputs: list[dict[str, Any]] | None = None
+    outputs: list[dict[str, builtins.object]] | None = None
     # New schema field (Api-Revision: 2026-05-20).
-    steps: list[dict[str, Any]] | None = None
-    usage: dict[str, Any] | None = None
+    steps: list[dict[str, builtins.object]] | None = None
+    usage: dict[str, builtins.object] | None = None
     continuation_token: str | None = None
 
     _hidden_params: dict = PrivateAttr(default_factory=dict)
@@ -1139,16 +1143,16 @@ class InteractionsAPIStreamingResponse(BaseLiteLLMOpenAIResponseObject):
     created: str | None = None
     updated: str | None = None
     # Legacy schema field (Api-Revision: 2026-05-07). Remove after June 8, 2026.
-    outputs: list[dict[str, Any]] | None = None
+    outputs: list[dict[str, builtins.object]] | None = None
     # New schema field (Api-Revision: 2026-05-20).
-    steps: list[dict[str, Any]] | None = None
-    usage: dict[str, Any] | None = None
-    delta: dict[str, Any] | None = None
+    steps: list[dict[str, builtins.object]] | None = None
+    usage: dict[str, builtins.object] | None = None
+    delta: dict[str, builtins.object] | None = None
     # New schema streaming fields
     index: int | None = None
-    step: dict[str, Any] | None = None
+    step: dict[str, builtins.object] | None = None
     interaction_id: str | None = None
-    interaction: dict[str, Any] | None = None
+    interaction: dict[str, builtins.object] | None = None
     continuation_token: str | None = None
 
     _hidden_params: dict = PrivateAttr(default_factory=dict)
@@ -1199,7 +1203,7 @@ class CancelInteractionResult(BaseLiteLLMOpenAIResponseObject):
 # Backwards compatibility aliases
 InteractionTool = Tool
 InteractionToolChoiceConfig: Final = ToolChoiceConfig
-InteractionsAPIOptionalRequestParams = dict[str, Any]
+InteractionsAPIOptionalRequestParams = dict[str, builtins.object]
 
 # Agent interaction execution environment
-InteractionEnvironment = str | dict[str, Any]
+InteractionEnvironment = str | dict[str, builtins.object]

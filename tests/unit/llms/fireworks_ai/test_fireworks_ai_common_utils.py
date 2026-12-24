@@ -3,7 +3,11 @@ from typing import Final
 import pytest
 
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-from litellm.llms.fireworks_ai.common_utils import ROUTER_SHORT_NAMES, resolve_fireworks_resource_name
+from litellm.llms.fireworks_ai.common_utils import (
+    ROUTER_SHORT_NAMES,
+    get_fireworks_served_model,
+    resolve_fireworks_resource_name,
+)
 
 
 @pytest.mark.parametrize(
@@ -55,6 +59,19 @@ from litellm.llms.fireworks_ai.common_utils import ROUTER_SHORT_NAMES, resolve_f
 )
 def test_resolve_fireworks_resource_name(model, expected):
     assert resolve_fireworks_resource_name(model) == expected
+
+
+@pytest.mark.parametrize(
+    "hidden_params, expected",
+    [
+        ({"additional_headers": {"LLM_Provider-X-FireRouter-Served-Model": " glm-5p3-flash "}}, "glm-5p3-flash"),
+        ({"additional_headers": {"llm_provider-x-firerouter-served-model": "   "}}, None),
+        ({"additional_headers": {}}, None),
+        (None, None),
+    ],
+)
+def test_get_fireworks_served_model_handles_casing_and_blanks(hidden_params, expected):
+    assert get_fireworks_served_model(hidden_params) == expected
 
 
 def _priced_fireworks_names(kind: str) -> frozenset[str]:

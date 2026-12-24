@@ -3,7 +3,7 @@ import base64
 import json
 from datetime import datetime
 from pathlib import Path
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from queue import SimpleQueue
 from typing import Final, Literal, TypedDict
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -230,6 +230,43 @@ async def test_image_generation_returns_success_without_forwarding_retry_control
     assert requests.qsize() == 1
 
 
+@pytest.mark.asyncio
+async def test_routed_image_generation_on_a_caller_made_logging_object_bills_the_deployment_price() -> None:
+    price_per_image: Final = 0.25
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="aimage_generation",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime(2026, 1, 1),
+        is_async_call=True,
+        model="scripted-image-group",
+        prompt="a red circle",
+        litellm_call_id="caller-made-call",
+    )
+    async with AsyncOpenAI(
+        api_key="synthetic-image-key",
+        base_url="https://image.test/v1",
+        http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json={"created": 1700000000, "data": [{"b64_json": "aW1n"}]})
+            )
+        ),
+    ) as client:
+        response: Final = await litellm.Router(
+            model_list=[
+                {
+                    "model_name": "scripted-image-group",
+                    "litellm_params": {
+                        "model": "openai/dall-e-3",
+                        "api_key": "synthetic-image-key",
+                        "api_base": "https://image.test/v1",
+                        "output_cost_per_image": price_per_image,
+                    },
+                }
+            ]
+        ).aimage_generation(**request, client=client, litellm_logging_obj=logging_obj)
+    assert response._hidden_params["response_cost"] == pytest.approx(price_per_image)
+
+
 def test_image_generation_keeps_an_internal_prefixed_kwarg_out_of_the_provider_request(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -250,6 +287,54 @@ def test_image_generation_keeps_an_internal_prefixed_kwarg_out_of_the_provider_r
     sent: Final = json.loads(respx_mock.calls[0].request.content)
     assert "_litellm_undeclared_sentinel" not in sent, sent
     assert sent["prompt"] == "a red circle"
+
+
+@pytest.mark.parametrize(
+    ("model", "answer"),
+    [
+        ("bedrock/stability.sd3-5-large-v1:0", {"images": ["aW1n"], "seeds": [1], "finish_reasons": [None]}),
+        ("bedrock/amazon.titan-image-generator-v1", {"images": ["aW1n"]}),
+    ],
+)
+def test_image_generation_keeps_deployment_prompt_management_params_out_of_the_bedrock_body(
+    respx_mock: respx.MockRouter, model: str, answer: dict[str, JsonValue]
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://bedrock-test\.invalid/.*").mock(
+        return_value=httpx.Response(200, json=answer)
+    )
+
+    litellm.image_generation(
+        model=model,
+        prompt="a red circle",
+        api_key="test-bearer",
+        aws_region_name="us-west-2",
+        aws_bedrock_runtime_endpoint="https://bedrock-test.invalid",
+        cache_control_injection_points=[{"location": "message", "role": "user"}],
+    )
+
+    sent: Final = route.calls.last.request.content.decode()
+    assert "cache_control_injection_points" not in sent, sent
+    assert "a red circle" in sent, sent
+
+
+def test_image_edit_keeps_deployment_prompt_management_params_out_of_the_provider_body(
+    respx_mock: respx.MockRouter,
+) -> None:
+    edits_route: Final = respx_mock.post("https://api.openai.com/v1/images/edits").mock(
+        return_value=httpx.Response(status_code=200, json={"created": 1792551838, "data": [{"b64_json": "aW1n"}]})
+    )
+
+    litellm.image_edit(
+        model="openai/gpt-image-2.5-sunburst",
+        image=b"\x89PNG\r\n\x1a\nfakepng",
+        prompt="make the circle blue",
+        api_key="sk-test",
+        cache_control_injection_points=[{"location": "message", "role": "user"}],
+    )
+
+    sent: Final = edits_route.calls.last.request.content
+    assert b"cache_control_injection_points" not in sent, sent
+    assert b"make the circle blue" in sent, sent
 
 
 @pytest.mark.asyncio
@@ -424,9 +509,7 @@ class TestAimlImageGeneration:
                 custom_logger = TestCustomLogger()
                 litellm.logging_callback_manager._reset_all_callbacks()
                 litellm.callbacks = [custom_logger]
-                base_image_generation_call_args = (
-                    self.get_base_image_generation_call_args()
-                )
+                base_image_generation_call_args = self.get_base_image_generation_call_args()
                 litellm.set_verbose = True
                 # Pass dummy api_key so validate_environment passes; HTTP is mocked
                 response = await litellm.aimage_generation(
@@ -443,9 +526,7 @@ class TestAimlImageGeneration:
                 # print("response_cost", response._hidden_params["response_cost"])
 
                 logged_standard_logging_payload = custom_logger.standard_logging_payload
-                print(
-                    "logged_standard_logging_payload", logged_standard_logging_payload
-                )
+                print("logged_standard_logging_payload", logged_standard_logging_payload)
                 assert logged_standard_logging_payload is not None
                 assert logged_standard_logging_payload["response_cost"] is not None
                 assert logged_standard_logging_payload["response_cost"] > 0
@@ -460,9 +541,7 @@ class TestAimlImageGeneration:
                     response_dict["usage"] = dict(response_dict["usage"])
                 print("response usage=", response_dict.get("usage"))
 
-                assert (
-                    response.data is not None
-                )  # type guard for iteration (base fails here if None)
+                assert response.data is not None  # type guard for iteration (base fails here if None)
                 for d in response.data:
                     assert isinstance(d, Image)
                     print("data in response.data", d)
@@ -793,16 +872,68 @@ async def test_custom_handler_receives_the_callers_openai_image_edit_params(
     }
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_handler_image_edit_is_logged_with_its_routed_deployment(
+    custom_image_params: SimpleQueue[dict[str, object]], is_async: bool
+) -> None:
+    logging_obj: Final = Logging(
+        model="client-alias",
+        messages=[],
+        stream=False,
+        call_type=CallTypes.aimage_edit.value if is_async else CallTypes.image_edit.value,
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="created-before-routing",
+        function_id="custom-image-edit",
+    )
+    request: Final = {
+        "model": "studio/flare-1",
+        "prompt": "draw",
+        "image": b"input-image",
+        "size": "1024x1536",
+        "quality": "high",
+        "additional_drop_params": ["quality"],
+        "model_info": {"id": "flare-1@studio"},
+        "metadata": {"model_group": "client-alias"},
+        "litellm_logging_obj": logging_obj,
+    }
+
+    _ = await litellm.aimage_edit(**request) if is_async else litellm.image_edit(**request)
+
+    logged: Final = logging_obj.model_call_details
+    assert {
+        "model": logged["model"],
+        "custom_llm_provider": logged["custom_llm_provider"],
+        "model_id": logged["litellm_params"]["model_info"]["id"],
+        "model_group": logged["litellm_params"]["metadata"]["model_group"],
+        "optional_params": logged["optional_params"],
+    } == {
+        "model": "flare-1",
+        "custom_llm_provider": "studio",
+        "model_id": "flare-1@studio",
+        "model_group": "client-alias",
+        "optional_params": {"size": "1024x1536"},
+    }
+
+
 @pytest.mark.parametrize("operation", ["generation", "edit"])
+@pytest.mark.parametrize(
+    "additional_drop_params",
+    [
+        pytest.param(["response_format", "user", "studio_preset"], id="list"),
+        pytest.param(("response_format", "user", "studio_preset"), id="tuple"),
+        pytest.param(["response_format", "user", "studio_preset", None, 1], id="list-with-non-string-entries"),
+    ],
+)
 def test_custom_image_handler_is_not_handed_additional_drop_params(
-    custom_image_params: SimpleQueue[dict[str, object]], operation: str
+    custom_image_params: SimpleQueue[dict[str, object]], operation: str, additional_drop_params: Sequence[object]
 ) -> None:
     request: Final = {
         "model": "studio/flare-1",
         "prompt": "draw",
         **_OPENAI_IMAGE_PARAMS,
         "studio_preset": "matte",
-        "additional_drop_params": ["response_format", "user", "studio_preset"],
+        "additional_drop_params": additional_drop_params,
     }
 
     if operation == "edit":
@@ -811,3 +942,235 @@ def test_custom_image_handler_is_not_handed_additional_drop_params(
         litellm.image_generation(**request)
 
     assert _caller_params(custom_image_params.get_nowait()) == {"n": 2, "size": "1024x1536", "quality": "low"}
+
+
+@pytest.mark.parametrize("wrong_typed", ["organization", "base_model"])
+def test_image_generation_ignores_a_non_string_organization_or_base_model(
+    wrong_typed: str, respx_mock: respx.MockRouter
+) -> None:
+    api_base: Final = "http://localhost:12350/v1"
+    mock_route: Final = respx_mock.post(url__regex=rf"{api_base}/images/generations.*").mock(
+        return_value=httpx.Response(status_code=200, json={"created": 1712697600, "data": [{"b64_json": "aW1n"}]})
+    )
+
+    response: Final = litellm.image_generation(
+        model="openai/gpt-image-1",
+        prompt="a red circle",
+        api_base=api_base,
+        api_key="fake_openai_api_key",
+        **{wrong_typed: 123},
+    )
+
+    assert mock_route.called
+    request: Final = respx_mock.calls[0].request
+    assert json.loads(request.content)["model"] == "gpt-image-1"
+    assert "openai-organization" not in request.headers, request.headers
+    assert response.data[0].b64_json == "aW1n"
+
+
+def test_image_edit_logs_no_call_id_when_the_caller_passes_one_that_is_not_a_string(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post("https://api.openai.com/v1/images/edits").mock(
+        return_value=httpx.Response(status_code=200, json={"created": 1792551838, "data": [{"b64_json": "aW1n"}]})
+    )
+    logging_obj: Final = Logging(
+        model="openai/gpt-image-2.5-sunburst",
+        messages=[],
+        stream=False,
+        call_type=CallTypes.image_edit.value,
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="caller-made-logging-object",
+        function_id="image-edit-call-id",
+    )
+
+    litellm.image_edit(
+        model="openai/gpt-image-2.5-sunburst",
+        image=b"\x89PNG\r\n\x1a\nfakepng",
+        prompt="make the circle blue",
+        api_key="sk-test",
+        litellm_call_id=123,
+        litellm_logging_obj=logging_obj,
+    )
+
+    assert logging_obj.model_call_details["litellm_params"]["litellm_call_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_azure_image_generation_sends_the_request_when_the_token_provider_is_not_callable() -> None:
+    expected_body: Final = json.loads(
+        (Path(__file__).parent / "request_payloads" / "azure_gpt_image_1.json").read_text()
+    )
+
+    with patch(
+        "litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post",
+        new_callable=AsyncMock,
+        side_effect=Exception("stop at the provider request"),
+    ) as provider_post:
+        with pytest.raises(litellm.APIConnectionError, match="stop at the provider request"):
+            await litellm.aimage_generation(
+                model="azure/gpt-image-1",
+                prompt="test prompt",
+                api_base="https://example.azure.com",
+                api_key="test-key",
+                api_version="2025-04-01-preview",
+                azure_ad_token_provider="not-callable",
+            )
+
+    assert provider_post.call_args.kwargs["json"] == expected_body
+
+
+_PNG_B64: Final = base64.b64encode(b"\x89PNG\r\n\x1a\nfakepng").decode()
+_GEMINI_IMAGE_ANSWER: Final[dict[str, JsonValue]] = {
+    "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": _PNG_B64}}]}}]
+}
+_OPENAI_IMAGE_ANSWER: Final[dict[str, JsonValue]] = {"created": 1700000000, "data": [{"b64_json": _PNG_B64}]}
+
+
+def _image_request_timeout(
+    respx_mock: respx.MockRouter, operation: Literal["generation", "edit"], model: str, **timeout: str
+) -> dict[str, float | None]:
+    answer: Final = _GEMINI_IMAGE_ANSWER if model.startswith("gemini/") else _OPENAI_IMAGE_ANSWER
+    route: Final = respx_mock.post(url__regex=r"https://.*").mock(return_value=httpx.Response(200, json=answer))
+    response: Final = (
+        litellm.image_generation(model=model, prompt="a red dot", api_key="synthetic-image-key", **timeout)
+        if operation == "generation"
+        else litellm.image_edit(
+            model=model,
+            image=b"\x89PNG\r\n\x1a\nfakepng",
+            prompt="make the dot blue",
+            api_key="synthetic-image-key",
+            **timeout,
+        )
+    )
+    assert response.data[0].b64_json == _PNG_B64
+    return route.calls.last.request.extensions["timeout"]
+
+
+@pytest.mark.parametrize("operation", ("generation", "edit"))
+@pytest.mark.parametrize("model", ("gemini/gemini-3.1-flash-image", "openai/gpt-image-2"))
+def test_image_request_with_a_numeric_string_timeout_is_sent_with_that_many_seconds(
+    respx_mock: respx.MockRouter, operation: Literal["generation", "edit"], model: str
+) -> None:
+    sent: Final = _image_request_timeout(respx_mock, operation, model, timeout="300")
+
+    assert sent == {"connect": 300.0, "read": 300.0, "write": 300.0, "pool": 300.0}
+
+
+@pytest.mark.parametrize("operation", ("generation", "edit"))
+@pytest.mark.parametrize("model", ("gemini/gemini-3.1-flash-image", "openai/gpt-image-2"))
+@pytest.mark.parametrize("not_a_duration", ("", "   ", "abc", "-5", "nan", "inf"))
+def test_image_request_with_a_text_timeout_that_is_no_duration_is_sent_like_one_with_no_timeout(
+    respx_mock: respx.MockRouter, operation: Literal["generation", "edit"], model: str, not_a_duration: str
+) -> None:
+    unset: Final = _image_request_timeout(respx_mock, operation, model)
+
+    assert _image_request_timeout(respx_mock, operation, model, timeout=not_a_duration) == unset
+
+
+def _only_the_openai_key_is_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in tuple(os.environ):
+        if any(marker in name for marker in ("KEY", "TOKEN", "SECRET")):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "openai_key", None)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+
+
+_IMAGE_BODY: Final = {"created": 1, "data": [{"url": "https://provider.internal/image.png"}]}
+
+
+@pytest.mark.parametrize(
+    "provider",
+    [
+        "cerebras",
+        "deepseek",
+        "fireworks_ai",
+        "groq",
+        "nebius",
+        "nvidia_nim",
+        "sambanova",
+        "together_ai",
+        "wandb",
+        "xai",
+    ],
+)
+def test_image_generation_never_sends_the_openai_key_to_a_provider_without_its_own_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    _only_the_openai_key_is_configured(monkeypatch)
+    route: Final = respx_mock.route().mock(return_value=httpx.Response(200, json=_IMAGE_BODY))
+
+    with pytest.raises(litellm.AuthenticationError) as raised:
+        litellm.image_generation(model=f"{provider}/a.b.c", prompt="ping", api_base="https://provider.internal/v1")
+
+    assert provider in str(raised.value)
+    assert route.call_count == 0
+
+
+@pytest.mark.parametrize("provider", ["openai", "litellm_proxy"])
+def test_image_generation_keeps_the_openai_key_on_openai_routes(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    _only_the_openai_key_is_configured(monkeypatch)
+    route: Final = respx_mock.route(host="provider.internal").mock(return_value=httpx.Response(200, json=_IMAGE_BODY))
+
+    litellm.image_generation(model=f"{provider}/some-model", prompt="ping", api_base="https://provider.internal/v1")
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer openai-only-value"]]
+
+
+@pytest.mark.parametrize(
+    ("xinference_key", "sent_authorization"),
+    [(None, "Bearer stub-xinference-key"), ("xinference-only-value", "Bearer xinference-only-value")],
+)
+def test_image_generation_sends_the_xinference_key_or_stub_only_to_the_xinference_base(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, xinference_key: str | None, sent_authorization: str
+) -> None:
+    _only_the_openai_key_is_configured(monkeypatch)
+    monkeypatch.setenv("XINFERENCE_API_BASE", "https://xinference.internal/v1")
+    if xinference_key is not None:
+        monkeypatch.setenv("XINFERENCE_API_KEY", xinference_key)
+    route: Final = respx_mock.route().mock(return_value=httpx.Response(200, json=_IMAGE_BODY))
+
+    litellm.image_generation(model="xinference/some-model", prompt="ping")
+
+    assert [(call.request.url.host, call.request.headers.get_list("authorization")) for call in route.calls] == [
+        ("xinference.internal", [sent_authorization])
+    ]
+
+
+def test_image_generation_keeps_sending_the_provider_key_next_to_a_lowercase_caller_authorization_header(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _only_the_openai_key_is_configured(monkeypatch)
+    monkeypatch.setenv("GROQ_API_KEY", "groq-only-value")
+    route: Final = respx_mock.route(host="provider.internal").mock(return_value=httpx.Response(200, json=_IMAGE_BODY))
+
+    litellm.image_generation(
+        model="groq/some-model",
+        prompt="ping",
+        api_base="https://provider.internal/v1",
+        headers={"authorization": "Bearer caller-value"},
+    )
+
+    assert [sorted(call.request.headers.get_list("authorization")) for call in route.calls] == [
+        ["Bearer caller-value", "Bearer groq-only-value"]
+    ]
+
+
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization"])
+def test_image_generation_sends_only_the_caller_authorization_header_to_another_provider(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, header_name: str
+) -> None:
+    _only_the_openai_key_is_configured(monkeypatch)
+    route: Final = respx_mock.route(host="provider.internal").mock(return_value=httpx.Response(200, json=_IMAGE_BODY))
+
+    litellm.image_generation(
+        model="cerebras/some-model",
+        prompt="ping",
+        api_base="https://provider.internal/v1",
+        headers={header_name: "Bearer caller-value"},
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]

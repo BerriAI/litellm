@@ -4,10 +4,12 @@ Test to ensure all providers in LlmProviders enum are documented in README.md
 
 import os
 import re
+from typing import Final
 from litellm.types.utils import LlmProviders
 
 # Define paths
 readme_path = "./README.md"
+PROVIDER_ROW_NAME_PATTERN: Final = re.compile(r"\s*\|\s*(?:\[([^\]]+)\]\(|([^|\[\s][^|\[]*?)\s*\|)")
 
 # Providers that shouldn't be required in README
 # (specialized tools, observability, database providers that aren't LLM providers)
@@ -94,18 +96,11 @@ def get_readme_provider_names():
             # Extract provider names from table rows that start with |
             # Split by lines and process each line
             for line in table_content.split("\n"):
-                # Only process lines that are table rows (start with |)
-                if line.strip().startswith("|") and "[" in line:
-                    # Extract provider name from: | [Provider Name (...)](...) |
-                    match = re.search(r"\|\s*\[([^\]]+)\]\(", line)
-                    if match:
-                        provider_name = match.group(1)
-                        # Skip header row and separator row
-                        if (
-                            provider_name != "Provider"
-                            and not provider_name.startswith("-")
-                        ):
-                            provider_names.append(provider_name)
+                match: Final = PROVIDER_ROW_NAME_PATTERN.match(line)
+                if match:
+                    provider_name: Final = match.group(1) or match.group(2)
+                    if provider_name != "Provider" and not provider_name.startswith("-"):
+                        provider_names.append(provider_name)
         else:
             raise Exception("Could not find 'Supported Providers' section in README.md")
 

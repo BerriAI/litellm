@@ -28,6 +28,12 @@ impl Object {
     }
 }
 
+impl FromIterator<(String, Value)> for Object {
+    fn from_iter<I: IntoIterator<Item = (String, Value)>>(fields: I) -> Self {
+        Self(fields.into_iter().collect())
+    }
+}
+
 impl Deref for Object {
     type Target = BTreeMap<String, Value>;
 
@@ -43,6 +49,12 @@ impl fmt::Debug for Object {
             .field("keys", &self.0.keys())
             .finish()
     }
+}
+
+pub(crate) fn when_present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 /// Python's callback shorthand: one entry or a list of them, kept as the values written.

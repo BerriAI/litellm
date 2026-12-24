@@ -1,7 +1,7 @@
 """
 Characterization of the generic endpoints (Responses API and its get/delete/cancel/compact/input
 items, Google GenAI, OCR, search, decisions, video, containers, skills, interactions, managed
-agents, realtime, fine-tuning, files, image edit, LLM pass-through, vector stores, assistants,
+agents, realtime, fine-tuning, files, image edit, LLM pass-through, vector stores,
 guardrails): which host op each reaches, the kwargs the core builds, and how an id in the request
 pins the deployment.
 
@@ -10,6 +10,7 @@ The Python core binds litellm's own functions for some of these endpoints instea
 ``endpoints_helpers.py``), so every call shows up in ``host.calls``.
 """
 
+import asyncio
 import re
 import inspect
 import uuid
@@ -17,16 +18,29 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Final
 
+import httpx
 import pytest
+from fastapi import HTTPException
 
 import litellm
-from litellm.constants import REALTIME_SESSION_ENDED_ABNORMALLY_KEY, REALTIME_SESSION_SUCCESS_LOGGED_KEY
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.constants import (
+    REALTIME_SESSION_ENDED_ABNORMALLY_KEY,
+    REALTIME_SESSION_FAILURE_LOGGED_KEY,
+    REALTIME_SESSION_REFUSAL_KEY,
+    REALTIME_SESSION_SUCCESS_LOGGED_KEY,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
+from litellm.redis.stores.connection import RedisStores
+from litellm.redis.stores.router_usage import RouterUsage, RouterUsageStore, UsageCounter
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_core import RouterCore
+from litellm.router_utils import cooldown_handlers
 from litellm.types.videos.utils import encode_video_id_with_provider
 from tests.unit.test_router.core.endpoints_helpers import EndpointHost, patch_direct_endpoints
-from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment
+from tests.unit.test_router.core.retries_health_helpers import cooled_down, fresh, provider_status_error
+from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rust_core
 
 MESSAGES: Final = [{"role": "user", "content": "hi"}]
 MakeCore = Callable[..., RouterCore]
@@ -213,6 +227,377 @@ async def test_async_generic_endpoint_is_retried_with_the_router_num_retries(mak
     assert len(host.calls) == 3
 
 
+def _fails(host: EndpointHost, deployment_id: str) -> None:
+    host.answer(
+        f"openai/{deployment_id}",
+        litellm.InternalServerError(message="boom", llm_provider="openai", model=deployment_id),
+    )
+
+
+def _ocr_model_list() -> list[dict[str, object]]:  # mutable-ok: the Router takes a list
+    return [
+        deployment("document-ocr", "ocr", model_info={"mode": "ocr"}),
+        deployment("chat-fallback", "chat", model_info={"mode": "chat"}),
+        deployment("unset-fallback", "unset"),
+        deployment("ocr-fallback", "ocr2", model_info={"mode": "ocr"}),
+    ]
+
+
+async def test_an_ocr_fallback_skips_a_group_configured_for_another_mode(make_core: MakeCore, host: EndpointHost):
+    _fails(host, "ocr")
+    _fails(host, "unset")
+    core: Final = make_core(
+        model_list=_ocr_model_list(),
+        fallbacks=[{"document-ocr": ["chat-fallback", "unset-fallback", "ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "unset", "ocr2"]
+
+
+@pytest.mark.parametrize(
+    ("chat_fallbacks", "called"),
+    [
+        (({"chat-fallback": ["ocr-fallback"]},), ["ocr", "chat", "ocr2"]),
+        (
+            ({"chat-fallback": ["chat-fallback-2"]}, {"chat-fallback-2": ["ocr-fallback"]}),
+            ["ocr", "chat", "chat2", "ocr2"],
+        ),
+    ],
+    ids=["own-fallback", "through-another-chat-group"],
+)
+async def test_an_ocr_fallback_tries_a_chat_group_whose_own_fallbacks_reach_an_ocr_group(
+    make_core: MakeCore,
+    host: EndpointHost,
+    chat_fallbacks: tuple[Mapping[str, list[str]], ...],  # mutable-ok: the fallbacks config shape
+    called: list[str],  # mutable-ok: deployments_called returns a list
+):
+    _fails(host, "ocr")
+    _fails(host, "chat")
+    _fails(host, "chat2")
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("chat-fallback-2", "chat2", model_info={"mode": "chat"})],
+        fallbacks=[{"document-ocr": ["chat-fallback"]}, *chat_fallbacks],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == called
+
+
+@pytest.mark.parametrize(
+    "chat_fallback", ["chat-fallback-2", "ocr-fallback"], ids=["chat-only", "already-in-the-primary-chain"]
+)
+async def test_an_ocr_fallback_skips_a_chat_group_whose_own_fallbacks_reach_no_new_ocr_group(
+    make_core: MakeCore, host: EndpointHost, chat_fallback: str
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("chat-fallback-2", "chat2", model_info={"mode": "chat"})],
+        fallbacks=[{"document-ocr": ["chat-fallback", "ocr-fallback"]}, {"chat-fallback": [chat_fallback]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "ocr2"]
+
+
+async def test_an_ocr_fallback_still_tries_a_group_listing_a_chat_deployment_before_an_ocr_one(
+    make_core: MakeCore, host: EndpointHost
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            deployment("document-ocr", "ocr", model_info={"mode": "ocr"}),
+            deployment("mixed-fallback", "mixed-chat", model_info={"mode": "chat"}),
+            deployment("mixed-fallback", "mixed-ocr", model_info={"mode": "ocr"}),
+        ],
+        fallbacks=[{"document-ocr": ["mixed-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() in (["ocr", "mixed-chat"], ["ocr", "mixed-ocr"])
+
+
+def _cost_map_chat_model() -> str:
+    return next(
+        name
+        for name in sorted(litellm.open_ai_chat_completion_models)
+        if litellm.model_cost.get(name, {}).get("mode") == "chat"
+    )
+
+
+async def test_an_ocr_fallback_skips_a_group_with_no_mode_whose_model_the_cost_map_lists_for_chat(
+    make_core: MakeCore, host: EndpointHost
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            *_ocr_model_list(),
+            deployment("priced-chat-fallback", "priced-chat", model=f"openai/{_cost_map_chat_model()}"),
+        ],
+        fallbacks=[{"document-ocr": ["priced-chat-fallback", "ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "ocr2"]
+
+
+async def test_an_ocr_fallback_still_tries_a_group_whose_mode_is_blank(make_core: MakeCore, host: EndpointHost):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("blank-fallback", "blank", model_info={"mode": " "})],
+        fallbacks=[{"document-ocr": ["blank-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "blank"]
+
+
+@pytest.mark.parametrize("mode", ["OCR", " ocr", "ocr "])
+async def test_an_ocr_fallback_tries_a_group_whose_mode_says_ocr_in_any_case_or_spacing(
+    make_core: MakeCore, host: EndpointHost, mode: str
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("spelled-ocr-fallback", "spelled-ocr", model_info={"mode": mode})],
+        fallbacks=[{"document-ocr": ["spelled-ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "spelled-ocr"]
+
+
+@pytest.mark.parametrize("base_model_under", ["model_info", "litellm_params"])
+async def test_an_ocr_fallback_skips_a_group_with_no_mode_whose_base_model_the_cost_map_lists_for_chat(
+    make_core: MakeCore, host: EndpointHost, base_model_under: str
+):
+    _fails(host, "ocr")
+    base_model: Final = f"openai/{_cost_map_chat_model()}"
+    based_chat: Final = (
+        deployment("based-chat-fallback", "based-chat", model_info={"base_model": base_model})
+        if base_model_under == "model_info"
+        else deployment("based-chat-fallback", "based-chat", base_model=base_model)
+    )
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), based_chat],
+        fallbacks=[{"document-ocr": ["based-chat-fallback", "ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "ocr2"]
+
+
+def _cost_map_ocr_model() -> str:
+    return next(
+        name
+        for name, row in sorted(litellm.model_cost.items())
+        if row.get("mode") == "ocr" and name.startswith(f"{row.get('litellm_provider')}/")
+    )
+
+
+@pytest.mark.parametrize("base_model_under", ["model_info", "litellm_params"])
+async def test_an_ocr_fallback_tries_a_group_whose_model_the_cost_map_lists_for_ocr_despite_a_chat_base_model(
+    make_core: MakeCore, host: EndpointHost, base_model_under: str
+):
+    _fails(host, "ocr")
+    ocr_model: Final = _cost_map_ocr_model()
+    chat_base_model: Final = f"openai/{_cost_map_chat_model()}"
+    chat_based_ocr: Final = (
+        deployment(
+            "chat-based-ocr-fallback", "chat-based-ocr", model=ocr_model, model_info={"base_model": chat_base_model}
+        )
+        if base_model_under == "model_info"
+        else deployment("chat-based-ocr-fallback", "chat-based-ocr", model=ocr_model, base_model=chat_base_model)
+    )
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), chat_based_ocr],
+        fallbacks=[{"document-ocr": ["chat-based-ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "chat-based-ocr"]
+
+
+@pytest.mark.parametrize("priced", [False, True], ids=["unpriced-model", "priced-ocr-model"])
+async def test_an_ocr_fallback_tries_a_group_with_no_mode_when_another_group_labels_the_same_model_for_embeddings(
+    make_core: MakeCore, host: EndpointHost, priced: bool
+):
+    shared_model: Final = _cost_map_ocr_model() if priced else f"openai/shared-{uuid.uuid4().hex}"
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            *_ocr_model_list(),
+            deployment("shared-ocr-fallback", "shared-ocr", model=shared_model),
+            deployment("shared-embedding", "shared-embedding", model=shared_model, model_info={"mode": "embedding"}),
+        ],
+        fallbacks=[{"document-ocr": ["shared-ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "shared-ocr"]
+
+
+async def test_an_ocr_fallback_tries_the_callers_team_model_that_shares_a_chat_groups_name(
+    make_core: MakeCore, host: EndpointHost
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            *_ocr_model_list(),
+            deployment(
+                "team-t1-ocr",
+                "team-ocr",
+                model_info={"team_id": "T1", "team_public_model_name": "chat-fallback", "mode": "ocr"},
+            ),
+        ],
+        fallbacks=[{"document-ocr": ["chat-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={}, metadata={"user_api_key_team_id": "T1"})
+
+    assert host.deployments_called() == ["ocr", "team-ocr"]
+
+
+@pytest.mark.parametrize(
+    "routing",
+    [
+        {"model_group_alias": {"via-chat": "chat-fallback"}},
+        {
+            "routing_groups": [
+                {"group_name": "via-chat", "models": ["chat-fallback"], "routing_strategy": "simple-shuffle"}
+            ]
+        },
+    ],
+    ids=["alias", "routing-group"],
+)
+async def test_an_ocr_fallback_through_a_name_routing_to_a_chat_group_tries_the_callers_team_model_under_it(
+    make_core: MakeCore, host: EndpointHost, routing: dict[str, object]
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            *_ocr_model_list(),
+            deployment(
+                "team-t1-ocr",
+                "team-ocr",
+                model_info={"team_id": "T1", "team_public_model_name": "chat-fallback", "mode": "ocr"},
+            ),
+        ],
+        fallbacks=[{"document-ocr": ["via-chat"]}],
+        num_retries=0,
+        **routing,
+    )
+
+    await core.aocr(model="document-ocr", document={}, metadata={"user_api_key_team_id": "T1"})
+
+    assert host.deployments_called() == ["ocr", "team-ocr"]
+
+
+async def test_an_ocr_fallback_skips_an_alias_of_a_chat_group(make_core: MakeCore, host: EndpointHost):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=_ocr_model_list(),
+        model_group_alias={"chat-alias": "chat-fallback"},
+        fallbacks=[{"document-ocr": ["chat-alias", "ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "ocr2"]
+
+
+async def test_an_ocr_fallback_through_a_wildcard_route_is_checked_by_the_requested_model(
+    make_core: MakeCore, host: EndpointHost
+):
+    chat_model: Final = f"openai/{_cost_map_chat_model()}"
+    _fails(host, "ocr")
+    host.answer(chat_model, litellm.InternalServerError(message="boom", llm_provider="openai", model=chat_model))
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("openai/*", "wildcard", model="openai/*")],
+        fallbacks=[{"document-ocr": [chat_model, "openai/unknown-ocr"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "wildcard"]
+
+
+async def test_an_ocr_call_with_no_ocr_capable_fallback_says_why_the_fallback_was_skipped(
+    make_core: MakeCore, host: EndpointHost
+):
+    host.set_dynamic(expose_router_debug_in_errors=True)
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=_ocr_model_list(),
+        fallbacks=[{"document-ocr": ["chat-fallback"]}],
+        num_retries=0,
+    )
+
+    with pytest.raises(litellm.InternalServerError) as raised:
+        await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr"]
+    assert str(raised.value).endswith(
+        "LiteLLM: model group 'document-ocr' failed with the error above. "
+        "Fallback to chat-fallback was skipped because it cannot serve this call type."
+    )
+
+
+async def test_an_ocr_fallback_to_a_name_with_no_deployments_is_not_reported_as_skipped(
+    make_core: MakeCore, host: EndpointHost
+):
+    host.set_dynamic(expose_router_debug_in_errors=True)
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=_ocr_model_list(),
+        fallbacks=[{"document-ocr": ["no-such-group"]}],
+        num_retries=0,
+    )
+
+    with pytest.raises(litellm.InternalServerError) as raised:
+        await core.aocr(model="document-ocr", document={})
+
+    assert "Fallback to no-such-group also failed" in str(raised.value)
+
+
+async def test_a_chat_call_still_falls_back_to_a_group_configured_for_chat(make_core: MakeCore, host: EndpointHost):
+    _fails(host, "a")
+    core: Final = make_core(
+        model_list=[
+            deployment("a", "a", model_info={"mode": "chat"}),
+            deployment("b", "b", model_info={"mode": "chat"}),
+        ],
+        fallbacks=[{"a": ["b"]}],
+        num_retries=0,
+    )
+
+    await core.acompletion(model="a", messages=MESSAGES)
+
+    assert host.deployments_called() == ["a", "b"]
+
+
 @pytest.mark.parametrize(
     "endpoint",
     [
@@ -383,6 +768,83 @@ async def test_a_realtime_session_counts_a_deployment_success_only_when_it_ended
     assert core.health().store.get_cache("d1:successes", local_only=True) == counted
 
 
+async def test_a_realtime_session_refused_for_a_rejected_key_cools_its_deployment_down(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=[deployment("g", "d1"), deployment("g", "d2")], num_retries=0)
+    rejected_key: Final = litellm.AuthenticationError(
+        message="Incorrect API key provided", llm_provider="openai", model="gpt-realtime-2.1"
+    )
+    await core._arealtime(
+        model="g",
+        litellm_logging_obj=_realtime_session_logging(
+            {REALTIME_SESSION_FAILURE_LOGGED_KEY: True, REALTIME_SESSION_REFUSAL_KEY: rejected_key}
+        ),
+    )
+    for _ in range(20):
+        await core._arealtime(
+            model="g", litellm_logging_obj=_realtime_session_logging({REALTIME_SESSION_SUCCESS_LOGGED_KEY: True})
+        )
+    refused_deployment: Final = host.calls[0].deployment_id
+    assert refused_deployment in {"d1", "d2"}
+    assert refused_deployment not in {call.deployment_id for call in host.calls[1:]}
+
+
+async def test_a_realtime_session_refused_for_a_rejected_key_fires_the_cooldown_event(
+    make_core: MakeCore, host: EndpointHost, monkeypatch: pytest.MonkeyPatch
+):
+    fired: Final[list[tuple[str, object, object]]] = []  # mutable-ok: appended as the events fire
+
+    async def record(ctx: object, deployment_id: str, exception_status: object, cooldown_time: object) -> None:
+        fired.append((deployment_id, exception_status, cooldown_time))
+
+    monkeypatch.setattr(cooldown_handlers, "router_cooldown_event_callback", record)
+    core: Final = make_core(model_list=[deployment("g", "d1"), deployment("g", "d2")], num_retries=0, cooldown_time=7)
+    rejected_key: Final = litellm.AuthenticationError(
+        message="Incorrect API key provided", llm_provider="openai", model="gpt-realtime-2.1"
+    )
+    await core._arealtime(
+        model="g",
+        litellm_logging_obj=_realtime_session_logging(
+            {REALTIME_SESSION_FAILURE_LOGGED_KEY: True, REALTIME_SESSION_REFUSAL_KEY: rejected_key}
+        ),
+    )
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+    assert fired == [(host.calls[0].deployment_id, 401, 7)]
+
+
+class _RefusingUsage(RouterUsageStore):
+    async def increment(self, counter: UsageCounter, value: float, ttl: int) -> float | None:
+        raise ConnectionError("the usage store is down")
+
+
+class _RefusingUsageHost(EndpointHost):
+    __slots__ = ()
+
+    def router_usage(self, redis: RedisStores) -> RouterUsage:
+        return _RefusingUsage(redis.router_usage())
+
+
+async def test_a_refused_realtime_session_whose_failure_cannot_be_recorded_still_ends_normally(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    refusing_host: Final = _RefusingUsageHost()
+    patch_direct_endpoints(monkeypatch, refusing_host)
+    core: Final = rust_core(refusing_host, model_list=[deployment("g", "d1", rpm=5)], num_retries=0)
+    rejected_key: Final = litellm.AuthenticationError(
+        message="Incorrect API key provided", llm_provider="openai", model="gpt-realtime-2.1"
+    )
+    await core._arealtime(
+        model="g",
+        litellm_logging_obj=_realtime_session_logging(
+            {REALTIME_SESSION_FAILURE_LOGGED_KEY: True, REALTIME_SESSION_REFUSAL_KEY: rejected_key}
+        ),
+    )
+    assert refusing_host.deployments_called() == ["d1"]
+
+
 async def test_generic_endpoint_with_an_unknown_group_raises_without_calling_the_host(
     make_core: MakeCore, host: EndpointHost
 ):
@@ -431,6 +893,92 @@ async def test_a_plain_response_id_without_a_model_fails_with_type_error(make_co
     assert host.calls == []
 
 
+@pytest.mark.parametrize("endpoint", ["aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"])
+@pytest.mark.parametrize("response_id", ["resp_00000000000000000000000000000000", "invalid-response-id-xyz"])
+async def test_a_response_id_that_names_no_deployment_is_not_found(
+    make_core: MakeCore, host: EndpointHost, endpoint: str, response_id: str
+):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    with pytest.raises(litellm.NotFoundError) as raised:
+        await _call(core, endpoint, {"response_id": response_id, "model": None})
+    assert raised.value.status_code == 404
+    assert response_id in raised.value.message
+    assert "cannot tell which deployment holds this response id" in raised.value.message
+    assert host.calls == []
+
+
+class _RecordingLoggingObject:
+    def __init__(self) -> None:
+        self.dispatched: list[dict[str, object]] = []  # mutable-ok: the dispatches, in order
+
+    async def dispatch_failure_handlers(self, **kwargs: object) -> None:  # kwargs-ok: the dispatch arguments
+        self.dispatched.append(kwargs)
+
+
+@pytest.mark.parametrize("endpoint", ["aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"])
+async def test_failure_callbacks_get_the_not_found_error_the_caller_gets_for_a_response_id_that_names_no_deployment(
+    make_core: MakeCore, endpoint: str
+):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    logging_obj: Final = _RecordingLoggingObject()
+    request: Final = {"response_id": "resp_plain", "model": None, "litellm_logging_obj": logging_obj}
+    with pytest.raises(litellm.NotFoundError) as raised:
+        await _call(core, endpoint, request)
+    for _ in range(3):
+        await asyncio.sleep(0)
+    logged: Final = [dispatched["exception"] for dispatched in logging_obj.dispatched]
+    assert logged == [raised.value], f"callbacks saw {logged!r}, the caller got {raised.value!r}"
+
+
+@pytest.mark.parametrize("endpoint", ["aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"])
+async def test_a_response_id_that_encodes_a_removed_deployment_stays_a_bad_request(
+    make_core: MakeCore, host: EndpointHost, endpoint: str
+):
+    core: Final = make_core(model_list=[deployment("g", "d1")])
+    with pytest.raises(litellm.BadRequestError, match="model=d2"):
+        await _call(core, endpoint, {"response_id": ENCODED_RESPONSE_ID, "model": None})
+    assert host.calls == []
+
+
+async def test_a_plain_response_id_still_reaches_the_default_fallback(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS, default_fallbacks=["g"])
+    await core.aget_responses(response_id="resp_plain", model=None)
+    assert len(host.deployments_called()) == 1, host.calls
+
+
+async def test_a_default_fallback_that_names_no_deployment_stays_a_bad_request(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS, default_fallbacks=["missing"])
+    with pytest.raises(litellm.BadRequestError, match="model=missing"):
+        await core.aget_responses(response_id="resp_plain", model=None)
+    assert host.calls == []
+
+
+async def test_compacting_without_a_model_or_response_id_stays_a_bad_request(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    with pytest.raises(litellm.BadRequestError, match="model=None"):
+        await core.acompact_responses(input="hi", model=None)
+    assert host.calls == []
+
+
+async def test_compacting_without_a_model_but_with_a_stray_response_id_stays_a_bad_request(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    with pytest.raises(litellm.BadRequestError, match="model=None"):
+        await core.acompact_responses(input="hi", model=None, response_id="resp_plain")
+    assert host.calls == []
+
+
+async def test_a_bad_request_from_the_provider_behind_a_default_fallback_stays_a_bad_request(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS, default_fallbacks=["g"], num_retries=0)
+    host.answer("openai/d1", litellm.BadRequestError(message="bad include", llm_provider="openai", model="d1"))
+    host.answer("openai/d2", litellm.BadRequestError(message="bad include", llm_provider="openai", model="d2"))
+    with pytest.raises(litellm.BadRequestError, match="bad include"):
+        await core.aget_responses(response_id="resp_plain", model=None)
+
+
 @pytest.mark.parametrize("retrieval_query_param", ["retrievalQuery", "retrieval_query"])
 @pytest.mark.parametrize("endpoint", ["avector_store_search", "vector_store_search"])
 async def test_a_deployments_raw_retrieval_query_never_reaches_a_routed_vector_store_search(
@@ -442,7 +990,10 @@ async def test_a_deployments_raw_retrieval_query_never_reaches_a_routed_vector_s
             deployment(
                 "g",
                 "d1",
-                **{retrieval_query_param: from_deployment, "extra_body": {retrieval_query_param: from_deployment, "kept": 1}},
+                **{
+                    retrieval_query_param: from_deployment,
+                    "extra_body": {retrieval_query_param: from_deployment, "kept": 1},
+                },
             )
         ]
     )
@@ -560,6 +1111,57 @@ async def test_llm_passthrough_with_an_unknown_model_calls_the_handler_with_that
     )
 
 
+class _RefusesEveryDeployment(CustomLogger):
+    async def async_filter_deployments(
+        self,
+        model: str,
+        healthy_deployments: list[dict[str, object]],
+        messages: object,
+        request_kwargs: object = None,
+        parent_otel_span: object = None,
+    ) -> list[dict[str, object]]:
+        raise HTTPException(429, "capacity_limit", headers={"Retry-After": "7"})
+
+
+async def test_llm_passthrough_raises_a_deployment_filter_refusal_without_calling_the_handler(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
+    host.lists["callbacks"].append(_RefusesEveryDeployment())
+    core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=0)
+
+    with pytest.raises(HTTPException) as raised:
+        await core.allm_passthrough_route(model="g", method="POST", endpoint="/v1/chat/completions")  # pyright: ignore[reportAttributeAccessIssue]  # every core serves the pass-through
+
+    assert (raised.value.status_code, raised.value.detail, raised.value.headers, host.calls) == (
+        429,
+        "capacity_limit",
+        {"Retry-After": "7"},
+        [],
+    )
+
+
+async def test_llm_passthrough_with_an_unknown_model_still_calls_the_handler_when_a_filter_refuses_known_groups(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
+    host.lists["callbacks"].append(_RefusesEveryDeployment())
+    core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=0, fallbacks=[{"g": ["not-a-group"]}])
+
+    await core.allm_passthrough_route(model="g", method="POST", endpoint="/v1/chat/completions")  # pyright: ignore[reportAttributeAccessIssue]  # every core serves the pass-through
+
+    assert [(call.model, call.deployment_id) for call in host.calls] == [("not-a-group", None)]
+
+
+async def test_a_container_call_naming_a_group_still_calls_the_handler_when_a_filter_refuses_the_group(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
+    host.lists["callbacks"].append(_RefusesEveryDeployment())
+    core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=0)
+
+    await core.alist_containers(model="g")
+
+    assert [(call.op, call.model, call.deployment_id) for call in host.calls] == [("alist_containers", "g", None)]
+
+
 async def test_llm_passthrough_rewrites_the_group_name_in_the_endpoint_to_the_provider_model(
     make_core: MakeCore, host: EndpointHost
 ):
@@ -571,6 +1173,108 @@ async def test_llm_passthrough_rewrites_the_group_name_in_the_endpoint_to_the_pr
         "/model/us.anthropic.claude/invoke",
         "bedrock",
     )
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 408, 422, 500, 503])
+async def test_a_pass_through_error_that_is_no_rate_limit_is_retried_and_cools_no_deployment(
+    make_core: MakeCore, host: EndpointHost, status: int
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a"), deployment("g", "b")], num_retries=1, allowed_fails=0)
+    host.answer("*", fresh(provider_status_error(status)), None)
+
+    await core.allm_passthrough_route(model="g", method="POST", endpoint="/v1/chat/completions")  # pyright: ignore[reportAttributeAccessIssue]  # every core serves the pass-through
+
+    assert (len(host.deployments_called()), list(cooled_down(core, ["a", "b"]))) == (2, [])
+
+
+async def test_a_pass_through_rate_limit_cools_the_deployment_that_answered_it(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a"), deployment("g", "b")], num_retries=0, allowed_fails=0)
+    host.answer("*", fresh(provider_status_error(429)))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await core.allm_passthrough_route(model="g", method="POST", endpoint="/v1/chat/completions")  # pyright: ignore[reportAttributeAccessIssue]  # every core serves the pass-through
+
+    assert list(cooled_down(core, ["a", "b"])) == host.deployments_called()
+
+
+@pytest.mark.parametrize(
+    "model, endpoint, expected",
+    [
+        (
+            "bedrock/invoke/us.anthropic.claude-sonnet-5-5",
+            "/model/g/invoke-with-response-stream",
+            "/model/us.anthropic.claude-sonnet-5-5/invoke-with-response-stream",
+        ),
+        (
+            "bedrock/converse/us.anthropic.claude-sonnet-5-5",
+            "/model/g/converse-stream",
+            "/model/us.anthropic.claude-sonnet-5-5/converse-stream",
+        ),
+        ("hosted_vllm/openai/gpt-oss-20b", "/v1/models/g", "/v1/models/openai/gpt-oss-20b"),
+    ],
+)
+async def test_llm_passthrough_sends_the_provider_model_id_without_a_bedrock_route_marker(
+    make_core: MakeCore, host: EndpointHost, model: str, endpoint: str, expected: str
+):
+    core: Final = make_core(model_list=[deployment("g", "d1", model=model)])
+    await core.allm_passthrough_route(model="g", method="POST", endpoint=endpoint)
+    assert host.calls[0].kwargs["endpoint"] == expected
+
+
+@pytest.mark.parametrize("route", ["bedrock/", "bedrock/invoke/", "bedrock/converse/"])
+async def test_llm_passthrough_drops_the_region_path_from_a_bedrock_model(
+    make_core: MakeCore, host: EndpointHost, route: str
+):
+    core: Final = make_core(
+        model_list=[deployment("g", "d1", model=f"{route}us-west-2/us.anthropic.claude-sonnet-5-5")]
+    )
+    await core.allm_passthrough_route(model="g", method="POST", endpoint="/model/g/invoke")
+    assert host.calls[0].kwargs["endpoint"] == "/model/us.anthropic.claude-sonnet-5-5/invoke"
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        (
+            "bedrock/llama/arn:aws:bedrock:us-east-1:123456789012:imported-model/abc123def456",
+            "/model/arn:aws:bedrock:us-east-1:123456789012:imported-model%2Fabc123def456/invoke",
+        ),
+        (
+            "bedrock/invoke/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment/abc123def456",
+            "/model/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment%2Fabc123def456/invoke",
+        ),
+        (
+            "bedrock/us-west-2/arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abc123",
+            "/model/arn:aws:bedrock:us-west-2:123456789012:application-inference-profile%2Fabc123/invoke",
+        ),
+    ],
+)
+async def test_llm_passthrough_sends_a_bedrock_arn_model_as_one_path_segment_without_its_spec_marker(
+    make_core: MakeCore, host: EndpointHost, model: str, expected: str
+):
+    core: Final = make_core(model_list=[deployment("g", "d1", model=model)])
+    await core.allm_passthrough_route(model="g", method="POST", endpoint="/model/g/invoke")
+    assert host.calls[0].kwargs["endpoint"] == expected
+
+
+@pytest.mark.parametrize("route", ["bedrock/", "bedrock/invoke/", "bedrock/converse/"])
+async def test_llm_passthrough_sends_the_cost_map_target_of_a_bedrock_latest_alias(
+    make_core: MakeCore, host: EndpointHost, route: str
+):
+    target: Final = get_model_latest_aliases()["bedrock"]["claude-haiku-latest"]
+    core: Final = make_core(model_list=[deployment("g", "d1", model=f"{route}claude-haiku-latest")])
+    await core.allm_passthrough_route(model="g", method="POST", endpoint="/model/g/invoke")
+    assert host.calls[0].kwargs["endpoint"] == f"/model/{target}/invoke"
+
+
+async def test_llm_passthrough_sends_a_callback_routed_model_with_no_provider_as_written(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=[deployment("g", "d1", model="arize/my-prompt")])
+    await core.allm_passthrough_route(model="g", method="POST", endpoint="/model/g/invoke")
+    assert host.calls[0].kwargs["endpoint"] == "/model/arize/my-prompt/invoke"
 
 
 async def test_llm_passthrough_forwards_the_request_client(make_core: MakeCore, host: EndpointHost):
@@ -640,67 +1344,6 @@ async def test_managed_agent_endpoints_keep_the_given_provider(make_core: MakeCo
     core: Final = make_core(model_list=[deployment("g", "d1")])
     await _call(core, endpoint, {"name": "a", "custom_llm_provider": "vertex_ai"})
     assert host.calls[0].kwargs["custom_llm_provider"] == "vertex_ai"
-
-
-# --- assistants ----------------------------------------------------------------------------
-
-ASSISTANT_ENDPOINTS: Final = (
-    "acreate_assistants",
-    "adelete_assistant",
-    "aget_assistants",
-    "acreate_thread",
-    "aget_thread",
-    "a_add_message",
-    "aget_messages",
-    "arun_thread",
-)
-
-
-@pytest.mark.parametrize("endpoint", ASSISTANT_ENDPOINTS)
-async def test_assistants_endpoints_without_a_provider_or_config_raise(
-    make_core: MakeCore, host: EndpointHost, endpoint: str
-):
-    core: Final = make_core(model_list=[deployment("g", "d1")])
-    with pytest.raises(Exception, match=re.escape("'custom_llm_provider' must be set. Either via:")):
-        await getattr(core, endpoint)()
-    assert host.calls == []
-
-
-@pytest.mark.parametrize("endpoint", ASSISTANT_ENDPOINTS)
-async def test_assistants_endpoints_use_the_assistants_config(make_core: MakeCore, host: EndpointHost, endpoint: str):
-    core: Final = make_core(
-        model_list=[deployment("g", "d1")],
-        assistants_config={
-            "custom_llm_provider": "azure",
-            "litellm_params": {"api_key": "k", "api_base": "https://az"},
-        },
-    )
-    await getattr(core, endpoint)(thread_id="t")
-    call: Final = host.calls[0]
-    assert (call.op, call.kwargs["custom_llm_provider"], call.kwargs["api_key"], call.kwargs["api_base"]) == (
-        endpoint,
-        "azure",
-        "k",
-        "https://az",
-    )
-    assert (call.kwargs["client"], call.kwargs["thread_id"]) == (None, "t")
-
-
-async def test_assistants_endpoint_with_an_explicit_provider_ignores_the_config(
-    make_core: MakeCore, host: EndpointHost
-):
-    client: Final = object()
-    core: Final = make_core(
-        model_list=[deployment("g", "d1")],
-        assistants_config={"custom_llm_provider": "azure", "litellm_params": {"api_key": "k"}},
-    )
-    await core.arun_thread(custom_llm_provider="openai", client=client, thread_id="t")
-    call: Final = host.calls[0]
-    assert (call.kwargs["custom_llm_provider"], call.kwargs["client"], "api_key" in call.kwargs) == (
-        "openai",
-        client,
-        False,
-    )
 
 
 # --- vector stores ---------------------------------------------------------------------------

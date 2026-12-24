@@ -17,7 +17,7 @@ import { extractProxyErrorMessage } from "@/lib/http/client";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
 import { revokeSessionAndClearClientState } from "@/app/(dashboard)/hooks/useLogout";
-import { getLoginUrl } from "@/utils/returnUrlUtils";
+import { buildLoginUrlWithReturn, getLoginUrl, getReturnUrlFromParams, isValidReturnUrl } from "@/utils/returnUrlUtils";
 import i18n from "@/i18n/i18n";
 
 const changePasswordSchema = z
@@ -32,6 +32,12 @@ const changePasswordSchema = z
   });
 
 type ChangePasswordValues = z.infer<typeof changePasswordSchema>;
+
+function signInAgainUrl(): string {
+  const loginUrl = getLoginUrl(getProxyBaseUrl());
+  const returnUrl = getReturnUrlFromParams();
+  return returnUrl && isValidReturnUrl(returnUrl) ? buildLoginUrlWithReturn(loginUrl, returnUrl) : loginUrl;
+}
 
 export function ChangePasswordForm() {
   const { t } = useTranslation();
@@ -48,22 +54,25 @@ export function ChangePasswordForm() {
     setIsPending(true);
     try {
       await changePasswordCall(accessToken, values.currentPassword, values.newPassword);
-      if (passwordResetRequired) {
-        // The session key was minted restricted; only a fresh login lifts it.
-        // Revoke it server-side too (best-effort) so it doesn't sit valid
-        // until the expiry reaper gets to it.
-        toast.success(t("changePassword.form.toasts.updatedSignIn"));
-        await revokeSessionAndClearClientState(accessToken);
-        window.location.replace(getUiPageUrl(getLoginUrl(getProxyBaseUrl())));
-        return;
-      }
-      toast.success(t("changePassword.form.toasts.updated"));
-      form.reset();
     } catch (error) {
       setSubmitError(extractProxyErrorMessage(error));
-    } finally {
       setIsPending(false);
+      return;
     }
+    if (passwordResetRequired) {
+      // The session key was minted restricted; only a fresh login lifts it.
+      // Revoke it server-side too (best-effort) so it doesn't sit valid
+      // until the expiry reaper gets to it. No state update may follow: a
+      // re-render without the token cookie makes the sign-in guard redirect
+      // first, with this page as the return.
+      toast.success(t("changePassword.form.toasts.updatedSignIn"));
+      await revokeSessionAndClearClientState(accessToken);
+      window.location.replace(getUiPageUrl(signInAgainUrl()));
+      return;
+    }
+    toast.success(t("changePassword.form.toasts.updated"));
+    form.reset();
+    setIsPending(false);
   };
 
   return (
