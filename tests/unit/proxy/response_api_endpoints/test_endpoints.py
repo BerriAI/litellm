@@ -880,11 +880,12 @@ def _nested(depth: int) -> object:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("requested", "stored"),
+    ("requested", "echoed", "stored"),
     [
-        pytest.param({"background_options": {"completion_window": "8h"}}, {"completion_window": "8h"}, id="8h"),
+        pytest.param({"background_options": {"completion_window": "8h"}}, None, {"completion_window": "8h"}, id="8h"),
         pytest.param(
             {"extra_body": {"background_options": {"completion_window": "2h"}}},
+            None,
             {"completion_window": "2h"},
             id="extra_body",
         ),
@@ -893,31 +894,65 @@ def _nested(depth: int) -> object:
                 "background_options": {"completion_window": "8h"},
                 "extra_body": {"background_options": {"completion_window": "2h"}},
             },
+            None,
             {"completion_window": "2h"},
             id="extra_body_wins_over_top_level",
         ),
-        pytest.param({}, None, id="no_options"),
+        pytest.param({}, None, None, id="no_options"),
         pytest.param(
             {"background_options": {"completion_window": "2h", "extra": _nested(300)}},
+            None,
             {"completion_window": "2h"},
-            id="only_the_window_is_kept",
+            id="nested_value_is_dropped",
         ),
-        pytest.param({"background_options": {"completion_window": _nested(300)}}, None, id="window_not_a_string"),
+        pytest.param({"background_options": {"completion_window": _nested(300)}}, None, {}, id="nested_window"),
+        pytest.param(
+            {"background_options": {"continuation_id": "cont_1"}},
+            None,
+            {"continuation_id": "cont_1"},
+            id="continuation_id_without_a_window",
+        ),
+        pytest.param(
+            {"background_options": {"completion_window": None}}, None, {"completion_window": None}, id="null_window"
+        ),
+        pytest.param(
+            {"background_options": {"completion_window": 8}}, None, {"completion_window": 8}, id="numeric_window"
+        ),
+        pytest.param(
+            {"background_options": {"continuation_id": "cont_1"}},
+            {"completion_window": "2h"},
+            {"continuation_id": "cont_1"},
+            id="request_without_a_window_replaces_an_echoed_window",
+        ),
+        pytest.param(
+            {"background_options": {"completion_window": "8h"}},
+            {"completion_window": "2h"},
+            {"completion_window": "8h"},
+            id="requested_window_replaces_an_echoed_window",
+        ),
+        pytest.param({}, {"completion_window": "2h"}, {"completion_window": "2h"}, id="echoed_window_without_request"),
     ],
 )
 async def test_responses_api_background_create_stores_the_completion_window_the_provider_does_not_echo(
-    requested: Mapping[str, object], stored: Mapping[str, object] | None
+    requested: Mapping[str, object], echoed: Mapping[str, object] | None, stored: Mapping[str, object] | None
 ):
     """OpenAI bills a background response by the `completion_window` of its create request and reports
     `background_options: null` on the response, so the stored row the charge is priced from must keep the request's
-    options while the client still gets the provider's response untouched."""
+    options while the client still gets the provider's response untouched. A request that sent options replaces
+    whatever the provider echoed, so an echoed window never discounts a request that asked for none."""
     from fastapi import Response as FastAPIResponse
 
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.response_api_endpoints.endpoints import responses_api
 
     queued: Final = ResponsesAPIResponse(
-        id="resp_background", object="response", status="queued", created_at=1, output=[], usage=None
+        id="resp_background",
+        object="response",
+        status="queued",
+        created_at=1,
+        output=[],
+        usage=None,
+        background_options=echoed,
     )
     queued._hidden_params = {"model_id": "deployment-1"}
     body: Final = {"model": "gpt-4o", "input": "hello", "background": True, **requested}
@@ -953,7 +988,7 @@ async def test_responses_api_background_create_stores_the_completion_window_the_
         )
 
     assert result is queued
-    assert result.model_dump().get("background_options") is None
+    assert result.model_dump().get("background_options") == echoed
     stored_response: Final = managed_files.store_unified_object_id.await_args.kwargs["file_object"]
     assert stored_response.model_dump().get("background_options") == stored
     assert json.loads(stored_response.model_dump_json()).get("background_options") == stored
