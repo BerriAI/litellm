@@ -1403,3 +1403,39 @@ async def test_agent_request_keeps_a_trace_context_the_agent_headers_already_car
         "traceparent": forwarded.get("traceparent"),
         "tracestate": forwarded["tracestate"],
     }
+
+
+@pytest.mark.parametrize(
+    "forwarded",
+    [
+        {"traceparent": "00-0123456789abcdef0123456789abcdef-1111222233334444-01", "tracestate": "vendor=abc"},
+        {"tracestate": "vendor=abc"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_agent_request_carries_the_proxys_trace_context_when_ignoring_propagation(
+    forwarded: Mapping[str, str], isolated_client_cache: LLMClientCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from opentelemetry.sdk.trace import TracerProvider
+
+    from litellm.a2a_protocol import main as a2a_main
+
+    monkeypatch.setattr("litellm.integrations.otel.plumbing.named_trace.ignores_context_propagation", lambda: True)
+    monkeypatch.setattr("litellm.integrations.otel.plumbing.context.ignores_context_propagation", lambda: True)
+    recorder: Final = await _seed_shared_a2a_client()
+    server_span: Final = TracerProvider().get_tracer(__name__).start_span("Received Proxy Server Request")
+    span_context: Final = server_span.get_span_context()
+
+    await a2a_main.asend_message(
+        request=_send_request("reply"),
+        api_base="http://127.0.0.1:9",
+        agent_extra_headers=forwarded,
+        metadata={"litellm_parent_otel_span": server_span},
+    )
+    server_span.end()
+
+    sent: Final = recorder.rpc_requests[0]
+    assert {name: sent.get(name) for name in ("traceparent", "tracestate")} == {
+        "traceparent": f"00-{span_context.trace_id:032x}-{span_context.span_id:016x}-{span_context.trace_flags:02x}",
+        "tracestate": None,
+    }
