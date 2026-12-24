@@ -1735,6 +1735,7 @@ fn step_dict(py: Python<'_>, step: Step) -> PyResult<Bound<'_, PyDict>> {
     let dict = PyDict::new(py);
     let kind = match &step {
         Step::HostCall(call) => call.kind(),
+        Step::Done(Finish::StreamRetryFailed { .. }) => StepKind::Failed,
         Step::Done(_) => StepKind::Done,
         Step::Failed(_) => StepKind::Failed,
     };
@@ -1742,18 +1743,20 @@ fn step_dict(py: Python<'_>, step: Step) -> PyResult<Bound<'_, PyDict>> {
     match step {
         Step::HostCall(call) => host_call_items(py, &dict, call)?,
         Step::Done(finish) => done_items(&dict, finish)?,
-        Step::Failed(error) => {
-            let attempt = error.attempt();
-            error_items(&dict, &error)?;
-            dict.set_item("attempt_failed", attempt.is_some())?;
-            dict.set_item("status", attempt.and_then(|failure| failure.status))?;
-            dict.set_item(
-                "failure_kind",
-                attempt.map(|failure| <&'static str>::from(failure.kind)),
-            )?;
-        }
+        Step::Failed(error) => failed_items(&dict, &error)?,
     }
     Ok(dict)
+}
+
+fn failed_items(dict: &Bound<'_, PyDict>, error: &Error) -> PyResult<()> {
+    let attempt = error.attempt();
+    error_items(dict, error)?;
+    dict.set_item("attempt_failed", attempt.is_some())?;
+    dict.set_item("status", attempt.and_then(|failure| failure.status))?;
+    dict.set_item(
+        "failure_kind",
+        attempt.map(|failure| <&'static str>::from(failure.kind)),
+    )
 }
 
 /// router-core's decisions for the fallback-hop parts of an attempt's kwargs, as Python reads them.
@@ -1971,6 +1974,16 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
 
 fn done_items(dict: &Bound<'_, PyDict>, finish: Finish) -> PyResult<()> {
     match finish {
+        Finish::StreamRetryFailed {
+            error,
+            failover_excluded,
+        } => {
+            failed_items(dict, &error)?;
+            dict.set_item(
+                "failover_excluded",
+                PyList::new(dict.py(), failover_excluded.iter())?,
+            )
+        }
         Finish::Call(response) => {
             dict.set_item("deployment_id", response.deployment_id)?;
             dict.set_item("model_group", response.model_group)?;

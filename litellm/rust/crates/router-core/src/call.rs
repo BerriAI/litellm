@@ -4,7 +4,7 @@
 //! `should_retry_this_error` and `_time_to_sleep_before_retry` in `litellm/router.py`, and
 //! `run_async_fallback` in `router_utils/fallback_event_handlers.py`.
 
-use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc};
+use std::{borrow::Cow, collections::BTreeSet, future::Future, pin::Pin, sync::Arc};
 
 use serde_json::{Map, Value};
 
@@ -377,6 +377,26 @@ fn listed_members(
     members
 }
 
+/// The deployments weighted failover leaves out. In a group with several order levels that takes
+/// in every deployment the level failed on. A group without them only leaves out the last one.
+fn failed_in_order_levels(level: &Level<'_>, routed: Option<&str>) -> Arc<[String]> {
+    let target = &level.target;
+    let known = &target.failover_excluded;
+    if level.failures.ids.is_empty() {
+        return known.clone();
+    }
+    let group = routed.unwrap_or(target.group.as_str());
+    let orders: BTreeSet<i64> = listed_members(level.snapshot, level.request, group)
+        .iter()
+        .filter_map(|d| d.order())
+        .collect();
+    if orders.len() < 2 {
+        return known.clone();
+    }
+    let new = level.failures.ids.iter().filter(|id| !known.contains(id));
+    known.iter().chain(new).cloned().collect()
+}
+
 /// What `_maybe_run_weighted_failover` catches and defers to the regular fallbacks:
 /// `openai.APIError` (every litellm provider error, a failure the host reported no classes for
 /// among them), `RouterRateLimitError` and `RouterRateLimitErrorBasic`. Anything else propagates.
@@ -649,10 +669,9 @@ impl<H: RouterHost> Call<'_, H> {
         }
         level.target.routed = routed;
         // `_maybe_run_weighted_failover`: its own `run_async_fallback`, before the regular one.
+        level.target.failover_excluded =
+            failed_in_order_levels(&level, level.target.routed.as_deref());
         let failover = if order_path {
-            let mut failed = level.target.failover_excluded.to_vec();
-            failed.append(&mut level.failures.ids);
-            level.target.failover_excluded = failed.into();
             None
         } else {
             match self
@@ -1121,6 +1140,7 @@ impl<H: RouterHost> Call<'_, H> {
         let excluded: Arc<[String]> = target
             .excluded
             .iter()
+            .chain(target.failover_excluded.iter())
             .chain(&level.failures.ids)
             .cloned()
             .collect();
@@ -1766,7 +1786,10 @@ impl<H: RouterHost> Call<'_, H> {
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: inputs.refused_ids.clone(),
             provider_refused_window: level.chain.provider_refused_window,
-            failover_excluded: target.failover_excluded.clone(),
+            failover_excluded: failed_in_order_levels(
+                level,
+                routed_name(target, &candidates).as_deref(),
+            ),
             attempted_targets: level.chain.attempted_targets(),
         };
         // Every attempt runs through the host; the core records its outcome itself, as far as the

@@ -472,6 +472,11 @@ impl HostCallResponse {
 pub(crate) enum Finish {
     /// `start`: the call's response.
     Call(RouterResponse<()>),
+    /// `retry_stream`: a retry that served nothing, which Python reads as a failed step.
+    StreamRetryFailed {
+        error: Error,
+        failover_excluded: Arc<[String]>,
+    },
     /// `select`: the deployment picked and the model group it serves.
     Selected {
         deployment_id: String,

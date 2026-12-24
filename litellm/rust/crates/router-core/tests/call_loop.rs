@@ -433,7 +433,7 @@ impl Hosted {
         self.router
             .retry_stream(&*self.host, op, request, origin, failure)
             .await
-            .map_err(|ended| ended.error)
+            .map_err(|ended| ended.error.error)
     }
 
     /// `None` for a stream no attempt may answer in place of, else how its take-over went.
@@ -833,7 +833,7 @@ async fn stream_retries_that_all_fail_hand_back_the_host_error_of_the_last_one(
         (
             selected.len(),
             selected[0] == selected[1],
-            ended.raised.map(|raised| raised.failure)
+            ended.error.raised.map(|raised| raised.failure)
         ),
         (2, false, Some(Raised(selected[1].clone())))
     );
@@ -7114,5 +7114,57 @@ async fn a_failed_stream_is_never_recovered_on_a_deployment_that_already_failed(
     assert_eq!(
         sends_after_a_failed_stream(config, cooling, num_retries, failed_on).await,
         sends
+    );
+}
+
+/// Whether the walk ever went back to a deployment that failed during the first level's
+/// retries. The picks within the retry budget are random, so every order of them is allowed.
+fn returns_to_a_retried_failure(sends: &[String], attempts: usize) -> bool {
+    let (retried, walked) = sends.split_at(attempts);
+    walked.iter().any(|id| retried.contains(id))
+}
+
+#[rstest]
+#[case::peers_standing_in_for_a_cooling_tier(&[("p1", 1), ("p2", 2), ("p3", 2)], &["p1"])]
+#[case::peers_in_the_first_tier(&[("p1", 1), ("p2", 1), ("p3", 2)], &[])]
+#[tokio::test]
+async fn weighted_failover_never_returns_to_a_peer_the_retries_failed_on(
+    #[case] tiers: &[(&str, i64)],
+    #[case] cooling: &[&str],
+    #[values(0, 4, 7, 24)] failures_before_a_stream: usize,
+) {
+    const RETRIES: usize = 7;
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![server_error(); failures_before_a_stream],
+    ));
+    let router = router(
+        tiered_pool(true, tiers),
+        json!({"num_retries": RETRIES, "allowed_fails": 100}),
+        host.clone(),
+    );
+    for id in cooling {
+        router
+            .health()
+            .add_cooldown(id, &server_error(), Duration::from_secs(60))
+            .await
+            .unwrap();
+    }
+    let mut origin = router
+        .call(Op::from("acompletion"), request())
+        .await
+        .ok()
+        .map(|response| response.origin);
+    while let Some(failed) = origin {
+        assert!(host.selected().len() < 24, "{:?}", host.selected());
+        origin = match router.take_over(request(), failed, server_error()).await {
+            Some(Ok(response)) => Some(response.origin),
+            _ => None,
+        };
+    }
+    let sends = host.selected();
+    assert!(
+        !returns_to_a_retried_failure(&sends, RETRIES + 1),
+        "{sends:?}"
     );
 }

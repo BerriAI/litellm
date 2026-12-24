@@ -300,9 +300,13 @@ class StreamAttempt:
     async def retry(self, trigger: BaseException) -> "tuple[object, int, int] | BaseException":
         """A same-group retry: the retried response with the retry count and budget, or the newest failure."""
         await self.release_stream_resources()
-        return await self.core.retry_stream(
+        retried: Final = await self.core.retry_stream(
             self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
         )
+        if len(retried) == 3:
+            return retried
+        failure, self.failover_excluded = retried
+        return failure
 
     # -- the stream's outcome, reported once when it ends --------------------------------------
 

@@ -11,11 +11,13 @@ from collections import Counter
 from typing import Final, Optional
 
 import httpx
+import openai
 import pytest
 import respx
 
 import litellm
 from litellm import Router
+from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 from litellm.utils import get_excluded_filtered_deployments
 
@@ -735,3 +737,57 @@ async def test_a_stream_failing_on_every_order_level_reaches_each_deployment_onc
         [chunk async for chunk in stream]
 
     assert [call.request.url.host for call in route.calls] == ["first.local", "second.local"]
+
+
+@pytest.mark.asyncio
+async def test_a_messages_stream_never_fails_over_to_a_peer_its_retries_failed_on(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "anthropic_messages", python_messages.anthropic_messages)
+    failing_stream: Final = (
+        b'event: message_start\ndata: {"type": "message_start", "message": {"id": "m", "type": "message",'
+        b' "role": "assistant", "model": "m", "content": [], "stop_reason": null, "stop_sequence": null,'
+        b' "usage": {"input_tokens": 1, "output_tokens": 1}}}\n\n'
+        b'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "down"}}\n\n'
+    )
+    down: Final = {"type": "error", "error": {"type": "api_error", "message": "down"}}
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "backup.local":
+            return httpx.Response(404, json=down)
+        if len(route.calls) == 0:
+            return httpx.Response(200, content=failing_stream, headers={"content-type": "text/event-stream"})
+        return httpx.Response(500, json=down)
+
+    route: Final = respx_mock.post(url__regex=r"https://(first|peer|backup)\.local/v1/messages")
+    route.mock(side_effect=answer)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "anthropic/claude-haiku-4-5",
+                    "api_key": "k",
+                    "api_base": f"https://{name}.local",
+                    "order": order,
+                },
+                "model_info": {"id": name},
+            }
+            for name, order in (("first", 1), ("peer", 1), ("backup", 2))
+        ],
+        routing_strategy="simple-shuffle",
+        num_retries=6,
+        disable_cooldowns=True,
+        enable_weighted_failover=True,
+    )
+
+    stream: Final = await router.aanthropic_messages(
+        model="test-model", messages=[{"role": "user", "content": "hi"}], max_tokens=5, stream=True
+    )
+    with pytest.raises(openai.APIError):
+        [chunk async for chunk in stream]
+
+    hosts: Final = [call.request.url.host for call in route.calls]
+    failed_over_from: Final = hosts.index("backup.local")
+    assert set(hosts[:failed_over_from]).isdisjoint(hosts[failed_over_from:]), hosts
