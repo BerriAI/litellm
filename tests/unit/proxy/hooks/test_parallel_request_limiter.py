@@ -1120,3 +1120,30 @@ async def test_a_team_refusal_does_not_use_up_the_refused_keys_own_parallel_limi
 
     await _fail_on_the_shared_slot_team(handler, holder)
     await _admit_on_the_shared_slot_team(handler, waiter, key_max_parallel_requests=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_cap", [0, -1])
+async def test_a_team_saved_with_a_parallel_limit_of_zero_or_below_is_not_capped(saved_cap: int):
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+
+    async def admit(api_key: str) -> None:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key=hash_token(api_key), team_id=SHARED_SLOT_TEAM, team_max_parallel_requests=saved_cap
+            ),
+            cache=DualCache(),
+            data={"model": "gpt-5.6"},
+            call_type=CallTypes.acompletion.value,
+        )
+        await asyncio.sleep(0)
+
+    await admit("first-team-key")
+    await admit("second-team-key")
+
+    team_minute: Final = await handler.internal_usage_cache.async_get_cache(
+        key=_minute_bucket(SHARED_SLOT_TEAM), litellm_parent_otel_span=None
+    )
+    assert team_minute["current_requests"] == 2

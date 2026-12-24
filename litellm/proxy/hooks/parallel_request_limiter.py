@@ -146,6 +146,10 @@ def _limit_or_unlimited(limit: int | None) -> int:
     return sys.maxsize if limit is None else limit
 
 
+def _positive_cap_or_unlimited(cap: int | None) -> int:
+    return cap if cap is not None and cap > 0 else sys.maxsize
+
+
 def _limit_reached(current: Mapping[str, int] | None, counter: _Counter, limit: int) -> bool:
     return limit == 0 if current is None else int(current[counter]) >= limit
 
@@ -463,7 +467,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 rate_limit_type="team",
                 counter_key=team_counter,
                 current=cache_objects["request_count_team_id"],
-                max_parallel_requests=_limit_or_unlimited(user_api_key_dict.team_max_parallel_requests),
+                max_parallel_requests=_positive_cap_or_unlimited(user_api_key_dict.team_max_parallel_requests),
                 tpm_limit=_limit_or_unlimited(user_api_key_dict.team_tpm_limit),
                 rpm_limit=_limit_or_unlimited(user_api_key_dict.team_rpm_limit),
             )
