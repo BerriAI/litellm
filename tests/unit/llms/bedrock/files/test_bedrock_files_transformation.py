@@ -1116,6 +1116,118 @@ class TestBedrockFilesTransformation:
         assert "model" not in record["modelInput"]
 
 
+
+class TestBedrockBatchApplicationInferenceProfileRecords:
+    """An application inference profile ARN names no model, so the record shape comes from the model behind it."""
+
+    REGION = "us-west-2"
+    PROFILE_ARN = f"arn:aws:bedrock:{REGION}:123456789012:application-inference-profile/3oxno3nvbke8"
+    PROFILE_URL = (
+        f"https://bedrock.{REGION}.amazonaws.com/inference-profiles/"
+        f"{PROFILE_ARN.replace(':', '%3A').replace('/', '%2F')}"
+    )
+    AWS_KEYS = MappingProxyType(
+        {"aws_access_key_id": "test-key-id", "aws_secret_access_key": "test-secret", "aws_region_name": REGION}
+    )
+
+    @staticmethod
+    def _profile(model_id: str) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "inferenceProfileArn": TestBedrockBatchApplicationInferenceProfileRecords.PROFILE_ARN,
+                "models": [
+                    {"modelArn": f"arn:aws:bedrock:{region}::foundation-model/{model_id}"}
+                    for region in ("us-east-1", "us-east-2", "us-west-2")
+                ],
+                "type": "APPLICATION",
+                "status": "ACTIVE",
+            },
+        )
+
+    def _uploaded_record(self, deployment: Mapping[str, object]) -> Mapping[str, object]:
+        row: Final = {
+            "custom_id": "req-001",
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {
+                "model": "opus-batch-profile",
+                "messages": [{"role": "user", "content": "Reply with only the number 1."}],
+                "max_tokens": 16,
+            },
+        }
+        request: Final = BedrockFilesConfig().transform_create_file_request(
+            model="",
+            create_file_data={
+                "file": ("batch.jsonl", json.dumps(row).encode(), "application/jsonl"),
+                "purpose": "batch",
+            },
+            optional_params={},
+            litellm_params={**self.AWS_KEYS, "s3_bucket_name": "litellm-batch-bucket", **deployment},
+        )
+        assert isinstance(request, dict)
+        return json.loads(request["data"])
+
+    @pytest.mark.parametrize("route", ["bedrock/", "bedrock/converse/", "bedrock/invoke/"])
+    def test_profile_with_no_base_model_uploads_the_claude_record_shape_its_lookup_finds(self, route: str):
+        with respx.mock(assert_all_called=False) as aws:
+            lookup: Final = aws.get(self.PROFILE_URL).mock(return_value=self._profile("anthropic.claude-opus-5"))
+            record: Final = self._uploaded_record({"model": f"{route}{self.PROFILE_ARN}"})
+
+        assert lookup.call_count == 1
+        assert record["modelInput"] == {
+            "anthropic_version": "bedrock-2023-05-31",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Reply with only the number 1."}]}],
+            "max_tokens": 16,
+        }
+
+    @pytest.mark.parametrize(
+        "deployment",
+        [
+            {"model_info": {"base_model": "us.anthropic.claude-opus-5"}},
+            {"model_info": {"base_model": "bedrock/converse/us.anthropic.claude-opus-5"}},
+            {"litellm_metadata": {"model_info": {"base_model": "anthropic.claude-opus-5"}}},
+            {"base_model": "bedrock/us.anthropic.claude-opus-5"},
+        ],
+        ids=["model_info", "route-prefixed", "litellm_metadata", "sdk-kwarg"],
+    )
+    def test_profile_with_a_base_model_uploads_its_record_shape_without_a_lookup(
+        self, deployment: Mapping[str, object]
+    ):
+        with respx.mock(assert_all_called=False) as aws:
+            lookup: Final = aws.get(self.PROFILE_URL).mock(return_value=self._profile("amazon.nova-pro-v1:0"))
+            record: Final = self._uploaded_record({"model": f"bedrock/{self.PROFILE_ARN}", **deployment})
+
+        assert lookup.call_count == 0
+        assert record["modelInput"]["anthropic_version"] == "bedrock-2023-05-31"
+
+    def test_profile_fronting_nova_uploads_the_converse_record_shape(self):
+        with respx.mock(assert_all_called=False) as aws:
+            aws.get(self.PROFILE_URL).mock(return_value=self._profile("amazon.nova-pro-v1:0"))
+            record: Final = self._uploaded_record({"model": f"bedrock/{self.PROFILE_ARN}"})
+
+        assert record["modelInput"]["messages"] == [
+            {"role": "user", "content": [{"text": "Reply with only the number 1."}]}
+        ]
+        assert record["modelInput"]["inferenceConfig"] == {"maxTokens": 16}
+        assert "anthropic_version" not in record["modelInput"]
+
+    def test_profile_lookup_that_is_denied_still_uploads_the_file_in_the_openai_record_shape(self):
+        with respx.mock(assert_all_called=False) as aws:
+            aws.get(self.PROFILE_URL).mock(
+                return_value=httpx.Response(
+                    403,
+                    headers={"x-amzn-errortype": "AccessDeniedException:"},
+                    json={"message": "not authorized to perform: bedrock:GetInferenceProfile"},
+                )
+            )
+            record: Final = self._uploaded_record({"model": f"bedrock/{self.PROFILE_ARN}"})
+
+        assert record["modelInput"] == {
+            "messages": [{"role": "user", "content": "Reply with only the number 1."}],
+            "max_tokens": 16,
+        }
+
 class TestBedrockFilesEmbeddingTransformation:
     """
     Tests for routing OpenAI /v1/embeddings batch JSONL records through the

@@ -29,6 +29,7 @@ from litellm.llms.bedrock.application_inference_profile import (
     aclaude_model_behind_profile,
     claude_model_behind_profile,
     found_claude_profile_model,
+    model_behind_profile,
 )
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
@@ -498,6 +499,24 @@ def test_profile_fronting_a_model_other_than_claude_gives_none_and_is_never_look
 
     assert (first, later, worker.control_plane.call_count) == (None, None, 1)
 
+
+
+@pytest.mark.parametrize("model_id", (*NON_CLAUDE_MODELS, HAIKU_5_5))
+def test_model_behind_profile_names_any_model_the_profile_fronts_from_one_lookup(model_id: str) -> None:
+    worker: Final = _worker(_control_plane())
+
+    def look_up() -> str | None:
+        return model_behind_profile(
+            _profile_arn_of(model_id),
+            STATIC_KEYS,
+            client=worker.client,
+            lookups=worker.lookups,
+            found_models=worker.found_models,
+            lookup_pool=worker.lookup_pool,
+            clock=worker.clock,
+        )
+
+    assert (look_up(), look_up(), worker.control_plane.call_count) == (model_id, model_id, 1)
 
 def _control_plane_with_a_gateway_naming(model_id: str) -> Callable[[httpx.Request], httpx.Response]:
     aws: Final = _control_plane()

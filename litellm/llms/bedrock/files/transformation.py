@@ -80,13 +80,16 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import ExtractedFileData, LlmProviders, SpecialEnums, is_litellm_owned_kwarg
 from litellm.utils import get_llm_provider, get_optional_params
 
+from ..application_inference_profile import model_behind_profile, profile_lookup_params
 from ..base_aws_llm import BaseAWSLLM
 from ..common_utils import (
     BedrockError,
     bedrock_batch_record_takes_native_output,
     deployment_model_info,
+    is_bedrock_application_inference_profile_arn,
     merge_bedrock_aws_request_params,
     resolve_s3_encryption_key_id,
+    strip_bedrock_routing_prefix,
 )
 
 S3_SIGNED_REQUEST_HEADERS_PARAM: Final = "_s3_signed_request_headers"
@@ -198,6 +201,33 @@ def _upload_deployment_model_info(litellm_params: object) -> Mapping[str, object
     upload_params: Final = _upload_params(litellm_params)
     return deployment_model_info(upload_params) or deployment_model_info(
         _upload_params(upload_params.get("litellm_metadata"))
+    )
+
+
+def _model_behind_target(target_model: str, litellm_params: Mapping[str, object]) -> str:
+    if not is_bedrock_application_inference_profile_arn(target_model):
+        return target_model
+    behind: Final = _configured_base_model(litellm_params) or model_behind_profile(
+        target_model, _profile_lookup_params(litellm_params)
+    )
+    return target_model if behind is None else f"bedrock/{behind}"
+
+
+def _configured_base_model(litellm_params: Mapping[str, object]) -> str | None:
+    base_model: Final = litellm_params.get("base_model") or _upload_deployment_model_info(litellm_params).get(
+        "base_model"
+    )
+    return strip_bedrock_routing_prefix(base_model) if isinstance(base_model, str) and base_model else None
+
+
+def _profile_lookup_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    api_key: Final = litellm_params.get("api_key")
+    api_base: Final = litellm_params.get("api_base")
+    return profile_lookup_params(
+        litellm_params,
+        {},
+        api_key=api_key if isinstance(api_key, str) else None,
+        api_base=api_base if isinstance(api_base, str) else None,
     )
 
 
@@ -1429,7 +1459,7 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
             target_model: Final = model or (litellm_params_model if isinstance(litellm_params_model, str) else "")
             bedrock_jsonl_content: Final = self.transform_batch_input_lines(
                 batch_input_lines,
-                target_model=target_model,
+                target_model=_model_behind_target(target_model, litellm_params),
                 model_info=_upload_deployment_model_info(litellm_params),
                 deployment_drop_params=litellm_params.get("drop_params"),
             )
