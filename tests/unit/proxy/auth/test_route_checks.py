@@ -1,5 +1,6 @@
 import os
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -3305,6 +3306,53 @@ def test_route_in_additional_public_routes_logs_nothing_for_an_unset_or_valid_va
         route_in_additonal_public_routes("/api/users")
 
     assert not [record for record in caplog.records if "public_routes" in record.getMessage()]
+
+
+def _yield_models_route() -> Iterator[str]:
+    yield "/models*"
+
+
+PUBLIC_ROUTES_SHAPES: Final[tuple[tuple[str, Callable[[], object], bool], ...]] = (
+    ("list", lambda: ["/models*"], True),
+    ("tuple", lambda: ("/models*",), True),
+    ("set", lambda: {"/models*"}, True),
+    ("deque", lambda: deque(["/models*"]), True),
+    ("list_of_bytes", lambda: [b"/models*"], True),
+    ("string", lambda: "/models*", False),
+    ("bytes", lambda: b"/models*", False),
+    ("mapping", lambda: {"/models*": True}, False),
+    ("dict_keys", lambda: {"/models*": True}.keys(), False),
+    ("dict_values", lambda: {"key": "/models*"}.values(), False),
+    ("generator", _yield_models_route, False),
+    ("iterator", lambda: iter(["/models*"]), False),
+    ("list_of_bytearray", lambda: [bytearray(b"/models*")], False),
+    ("list_with_number", lambda: ["/models*", 5], False),
+    ("list_with_none", lambda: ["/models*", None], False),
+    ("nested_list", lambda: [["/models*"]], False),
+)
+
+
+@pytest.mark.parametrize(
+    ("make_public_routes", "public"),
+    [(make, public) for _, make, public in PUBLIC_ROUTES_SHAPES],
+    ids=[name for name, _, _ in PUBLIC_ROUTES_SHAPES],
+)
+def test_route_in_additional_public_routes_reads_each_shape_like_the_rust_plan(
+    make_public_routes: Callable[[], object], public: bool
+) -> None:
+    from litellm.proxy.auth import core
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+    from litellm.rust_bridge._rust import RustAuth, RustAuthSettings
+
+    settings: Final = RustAuthSettings(
+        {"public_routes": make_public_routes()}, None, core.HostFacts(master_key=None, premium=True, has_db=True)
+    )
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"public_routes": make_public_routes()}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+    ):
+        assert route_in_additonal_public_routes("/models") is public
+    assert RustAuth.is_public_route("/models", settings) is public
 
 
 def test_internal_user_can_access_key_reset_spend_route():

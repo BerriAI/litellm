@@ -12,6 +12,7 @@ from itertools import accumulate, chain, repeat
 from logging import Logger
 from types import MappingProxyType
 from typing import (
+    Annotated,
     Any,
     Final,
     Literal,
@@ -22,7 +23,7 @@ from typing import (
 )
 
 from fastapi import HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, PositiveInt, TypeAdapter, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, PositiveInt, TypeAdapter, ValidationError
 
 import litellm
 from litellm import Router, constants, provider_list
@@ -1533,7 +1534,11 @@ def require_proxy_allowed_route(route: str) -> None:
         )
 
 
-_PUBLIC_ROUTES: Final = TypeAdapter(tuple[str, ...])
+def _bytearray_to_none(entry: object) -> object:
+    return None if isinstance(entry, bytearray) else entry
+
+
+_PUBLIC_ROUTES: Final = TypeAdapter(tuple[Annotated[str, BeforeValidator(_bytearray_to_none)], ...])
 
 
 @cache
@@ -1544,12 +1549,27 @@ def _warn_public_routes_ignored(configured: str) -> None:
     )
 
 
-def _configured_public_routes(configured: object) -> tuple[str, ...]:
+def _is_route_collection(configured: object) -> bool:
+    return isinstance(configured, (Sequence, set, frozenset)) and not isinstance(configured, (str, bytes, bytearray))
+
+
+def _public_route_list(configured: object) -> tuple[str, ...] | None:
+    if not _is_route_collection(configured):
+        return None
     try:
-        return _PUBLIC_ROUTES.validate_python(configured or ())
+        return _PUBLIC_ROUTES.validate_python(configured)
     except ValidationError:
+        return None
+
+
+def _configured_public_routes(configured: object) -> tuple[str, ...]:
+    if not configured:
+        return ()
+    routes: Final = _public_route_list(configured)
+    if routes is None:
         _warn_public_routes_ignored(repr(configured))
         return ()
+    return routes
 
 
 def route_in_additonal_public_routes(current_route: str):
