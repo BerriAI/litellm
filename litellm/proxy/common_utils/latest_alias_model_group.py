@@ -59,7 +59,7 @@ def _router_mapped_names(model: str, registry: RouterRegistry) -> tuple[str, ...
 
 
 def _served_by_team(model: str, registry: RouterRegistry, team_id: str | None) -> bool:
-    return team_id is not None and registry.resolve(model, kind="team_model", team_id=team_id) is not None
+    return team_id is not None and model in registry.names(kind="team_public", team_id=team_id)
 
 
 def _named_by(model: str, registry: RouterRegistry, team_id: str | None) -> bool:

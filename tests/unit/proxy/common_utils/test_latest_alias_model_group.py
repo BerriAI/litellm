@@ -1391,6 +1391,22 @@ def test_a_latest_name_is_counted_again_after_its_deployment_is_edited_in_place(
     assert latest_alias_counted_models(ALIAS, router, None) == (ALIAS, VERSIONED)
 
 
+@pytest.mark.parametrize("wildcard", ["*", "anthropic/*", "anthropic/claude-*"])
+def test_a_team_wildcard_that_matches_a_latest_name_leaves_it_on_the_cost_map_model(wildcard: str) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": VERSIONED, "litellm_params": {"model": VERSIONED, "api_key": "k"}},
+            {
+                "model_name": wildcard,
+                "litellm_params": {"model": wildcard, "api_key": "team-key"},
+                "model_info": {"team_id": "team-1", "team_public_model_name": wildcard},
+            },
+        ]
+    )
+    assert latest_alias_versioned_models(ALIAS, router, "team-1") == (VERSIONED,)
+    assert latest_alias_counted_models(ALIAS, router, "team-1") == (ALIAS, VERSIONED)
+
+
 @pytest.mark.parametrize(("caller_team", "served_as"), [("team-1", ()), ("team-2", (VERSIONED,))])
 def test_a_team_model_on_its_own_latest_name_is_served_by_that_team_model_and_not_the_shared_one(
     caller_team: str, served_as: tuple[str, ...]
