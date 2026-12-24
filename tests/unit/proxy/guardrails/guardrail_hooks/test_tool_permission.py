@@ -3297,7 +3297,7 @@ class TestToolPermissionGuardrailAnthropicMessages:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("shape", ["chat", "chat_function", "messages", "responses", "responses_namespace"])
-    @pytest.mark.parametrize("caller", ["code_execution_20250825", "code_execution_20260120"])
+    @pytest.mark.parametrize("caller", ["code_execution_20250522", "code_execution_20250825", "code_execution_20260120"])
     @pytest.mark.parametrize("tool_name", [r"^code_execution$", r"^bash_code_execution$"], ids=["declared", "call"])
     async def test_pre_call_rewrite_drops_a_tool_only_code_execution_may_call(
         self, shape: str, caller: str, tool_name: str
