@@ -182,7 +182,7 @@ async def test_a_late_reply_does_not_hide_a_newer_sample(
 
     monkeypatch.setattr(redis_cache, "async_register_script", held_back)
     first: Final = asyncio.create_task(_succeed(worker, "both", 1.0))
-    await first_merged.wait()
+    await asyncio.wait_for(first_merged.wait(), 5)
     await _succeed(worker, "both", 2.0)
     second_adopted.set()
     await first
