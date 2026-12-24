@@ -539,11 +539,11 @@ def _use_host_sap_credentials(source: str, monkeypatch: pytest.MonkeyPatch, tmp_
 @pytest.mark.parametrize("source", _HOST_SAP_SOURCES)
 @pytest.mark.parametrize(
     "call_service_key",
-    ["not-a-service-key", json.dumps({"unrelated": "field"}), json.dumps(["clientid"])],
-    ids=["not-json", "no-known-fields", "json-array"],
+    [json.dumps({"unrelated": "field"}), "{}", {"unrelated": "field"}],
+    ids=["no-known-fields", "empty-object", "mapping-without-credentials"],
 )
-def test_a_call_service_key_without_credentials_is_refused_instead_of_using_the_hosts(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, call_service_key: str
+def test_a_call_service_key_object_without_credentials_is_refused_instead_of_using_the_hosts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, call_service_key: str | Mapping[str, object]
 ) -> None:
     _use_host_sap_credentials(source, monkeypatch, tmp_path)
 
@@ -552,8 +552,12 @@ def test_a_call_service_key_without_credentials_is_refused_instead_of_using_the_
 
 
 @pytest.mark.parametrize("source", _HOST_SAP_SOURCES)
-@pytest.mark.parametrize("call_service_key", [None, "", "   "], ids=["none", "empty", "blank"])
-def test_a_call_without_a_service_key_uses_the_hosts_credentials(
+@pytest.mark.parametrize(
+    "call_service_key",
+    [None, "", "   ", "placeholder-api-key", "1234", json.dumps(["clientid"])],
+    ids=["none", "empty", "blank", "placeholder", "json-number", "json-array"],
+)
+def test_a_call_without_a_service_key_object_uses_the_hosts_credentials(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, call_service_key: str | None
 ) -> None:
     _use_host_sap_credentials(source, monkeypatch, tmp_path)
@@ -644,7 +648,7 @@ _SAP_CALLS: Final = {
 
 
 @pytest.mark.parametrize(("call", "path", "body"), _SAP_CALLS.values(), ids=_SAP_CALLS.keys())
-@pytest.mark.parametrize("call_sends", ["own_key", "no_key", "blank_key"])
+@pytest.mark.parametrize("call_sends", ["own_key", "no_key", "blank_key", "placeholder_key"])
 def test_sap_calls_authenticate_with_the_calls_service_key_over_the_hosts(
     respx_mock: respx.MockRouter,
     aicore: MockAICore,
@@ -658,7 +662,12 @@ def test_sap_calls_authenticate_with_the_calls_service_key_over_the_hosts(
     caller.token.respond(json={"access_token": "caller-token", "expires_in": 43200})
     host_route: Final = respx_mock.post(f"{aicore.deployment_url}/{path}").respond(json=dict(body))
     caller_route: Final = respx_mock.post(f"{caller.deployment_url}/{path}").respond(json=dict(body))
-    api_key: Final = {"own_key": caller_service_key, "no_key": None, "blank_key": ""}[call_sends]
+    api_key: Final = {
+        "own_key": caller_service_key,
+        "no_key": None,
+        "blank_key": "",
+        "placeholder_key": "placeholder-api-key",
+    }[call_sends]
 
     call(api_key)
 
@@ -671,7 +680,20 @@ def test_sap_calls_authenticate_with_the_calls_service_key_over_the_hosts(
 
 @pytest.mark.parametrize(("call", "path", "body"), _SAP_CALLS.values(), ids=_SAP_CALLS.keys())
 @pytest.mark.parametrize(
-    "call_service_key", ["not-a-service-key", json.dumps({"unrelated": "field"})], ids=["not-json", "no-known-fields"]
+    "call_service_key",
+    [
+        json.dumps({"unrelated": "field"}),
+        json.dumps(
+            {
+                "clientid": "caller-client-id",
+                "url": "https://caller.mock-sap.com/auth",
+                "serviceurls": {"AI_API_URL": "https://caller.mock-sap.com/api"},
+                "cert_file_path": "/server/cert.pem",
+                "key_file_path": "/server/key.pem",
+            }
+        ),
+    ],
+    ids=["no-known-fields", "server-file-paths"],
 )
 def test_sap_call_with_an_unusable_service_key_is_a_bad_request_and_never_uses_the_hosts_credentials(
     respx_mock: respx.MockRouter,

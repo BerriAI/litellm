@@ -18,7 +18,13 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object, iter_items, require_get
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    decoded_json_object,
+    iter_items,
+    loads_json_object,
+    require_get,
+)
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.custom_httpx.http_handler import HTTPHandler, get_httpx_client
 
@@ -262,21 +268,15 @@ def _resolve_credential_from_service_key(service_key: object, cv: CredentialsVal
 _HOST_FILE_CREDENTIALS: Final = frozenset({"cert_file_path", "key_file_path"})
 
 
-def _non_blank_service_key(
-    service_key: str | Mapping[str, object] | None,
-) -> str | Mapping[str, object] | None:
+def _call_service_key(service_key: str | Mapping[str, object] | None) -> Mapping[str, object] | None:
     if isinstance(service_key, str):
-        return service_key if service_key.strip() else None
-    return service_key or None
+        return loads_json_object(service_key)
+    return as_str_mapping(service_key)
 
 
-def _reject_unusable_call_service_key(
-    parsed_service_key: object, kwargs_source: Source, service_key_source: Source
-) -> None:
+def _reject_unusable_call_service_key(kwargs_source: Source, service_key_source: Source) -> None:
     if extract_credentials(kwargs_source):
         return
-    if parsed_service_key is None:
-        raise ValueError("The SAP service key passed as api_key is not valid JSON.")
     from_service_key: Final = extract_credentials(service_key_source)
     if not from_service_key:
         raise ValueError(
@@ -309,7 +309,8 @@ def fetch_credentials(
     Important:
       - Credentials are extracted from the FIRST source that provides any credential value.
       - Values are NOT merged per key across sources. Except resource_group, which is merged.
-      - A non-blank service_key argument is the call's own key: credentials then come only from kwargs and that key.
+      - A service_key argument that is a JSON object is the call's own key: credentials then come only from kwargs
+        and that key. Any other service_key argument is ignored, like no key at all.
 
     Warning:
       - This function does NOT validate the returned credentials just parsed it from the sources.
@@ -317,9 +318,11 @@ def fetch_credentials(
     """
     config: Final = init_conf(profile)
 
-    call_service_key: Final = _non_blank_service_key(service_key)
-    parsed_service_key: Final = _parse_service_key_once(
-        call_service_key or litellm.sap_service_key or os.environ.get(SERVICE_KEY_ENV_VAR)
+    call_service_key: Final = _call_service_key(service_key)
+    parsed_service_key: Final = (
+        call_service_key
+        if call_service_key is not None
+        else _parse_service_key_once(litellm.sap_service_key or os.environ.get(SERVICE_KEY_ENV_VAR))
     )
     vcap_service: Final = _get_vcap_service(VCAP_AICORE_SERVICE_NAME)
 
@@ -352,7 +355,7 @@ def fetch_credentials(
     ]
 
     if call_service_key is not None:
-        _reject_unusable_call_service_key(parsed_service_key, kwargs_source, service_key_source)
+        _reject_unusable_call_service_key(kwargs_source, service_key_source)
     credential_sources: Final = sources if call_service_key is None else [kwargs_source, service_key_source]
     credentials: Final = resolve_credentials(credential_sources)
 
