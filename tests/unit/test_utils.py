@@ -1355,6 +1355,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_bedrock_tool_cache_point": {"type": "boolean"},
             "supports_openai_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_thinking_cache_preservation": {"type": "boolean"},
+            "supports_thinking_block_binding": {"type": "boolean"},
             "supports_prompt_caching": {"type": "boolean"},
             "supports_response_schema": {"type": "boolean"},
             "supports_system_messages": {"type": "boolean"},
@@ -1534,6 +1535,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_native_structured_output": {"type": "boolean"},
             "supports_bedrock_native_structured_output": {"type": "boolean"},
             "supports_bedrock_native_structured_output_by_default": {"type": "boolean"},
+            "bedrock_supports_native_structured_output_by_default_v2": {"type": "boolean"},
             "use_openai_responses_path": {"type": "boolean"},
             "off_peak_pricing": {
                 "type": "object",
@@ -7189,6 +7191,11 @@ def test_addressed_response_id_never_reaches_the_provider():
     )
 
 
+CONFIGURED_BEDROCK_BATCH_VALUES: Final[Mapping[str, object]] = MappingProxyType(
+    {"bedrock_tags": [{"key": "team", "value": "configured-value"}], "aws_bedrock_control_plane_regional_fallback": False}
+)
+
+
 def test_bedrock_batch_params_never_reach_the_provider():
     """A Bedrock managed-batch deployment carries aws_batch_role_arn / s3_* /
     bedrock_tags in its litellm_params, and the same deployment also serves chat.
@@ -7203,8 +7210,7 @@ def test_bedrock_batch_params_never_reach_the_provider():
     transformations that read them.
     """
     configured = {
-        field: ([{"key": "team", "value": "configured-value"}] if field == "bedrock_tags" else "configured-value")
-        for field in bedrock_batch_litellm_params
+        field: CONFIGURED_BEDROCK_BATCH_VALUES.get(field, "configured-value") for field in bedrock_batch_litellm_params
     }
     kwargs = {"a_real_provider_specific_param": 1, **configured}
 

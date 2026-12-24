@@ -4,7 +4,8 @@ import shutil
 import signal
 import subprocess
 import sys
-from contextlib import ExitStack, suppress
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Final
 
@@ -24,6 +25,7 @@ from litellm.proxy.granian_respawn import (
 )
 from tests._master_key import MASTER_KEY
 from tests._wait_helpers import wait_until
+from tests.integration._support.budget import readiness_seconds
 from tests.integration._support.database import scratch_database
 from tests.integration._support.ports import allocate_port
 from tests.integration._support.process import (
@@ -35,6 +37,13 @@ from tests.integration._support.process import (
 )
 
 WORKERS: Final = 2
+CRASH_HANDLER_SECONDS: Final = 180
+GRANIAN_EVENTS: Final = (
+    "Respawning worker-",
+    "Unexpected exit from worker-",
+    "panicked at",
+    "LiteLLM Proxy: a Granian worker",
+)
 MASTER_KEY_CONFIG: Final = "general_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n"
 CALLBACK_TYPO_CONFIG: Final = "litellm_settings:\n  callbacks: custom_callbacks_typo.proxy_handler_instance\n"
 STARTUP_SWITCH_CONFIG: Final = "litellm_settings:\n  callbacks: startup_switch.proxy_handler_instance\n"
@@ -185,6 +194,24 @@ def _console(log: Path) -> str:
 
 def _started_workers(log: Path) -> int:
     return _console(log).count("Started worker-")
+
+
+def _granian_events(log: Path) -> str:
+    return "\n".join(line for line in _console(log).splitlines() if any(event in line for event in GRANIAN_EVENTS))
+
+
+@contextmanager
+def _granian_events_on_failure(log: Path) -> Generator[None, None, None]:
+    try:
+        yield
+    except BaseException as failure:
+        console: Final = _console(log)
+        failure.add_note(
+            f"{console.count('Respawning worker-')} respawns, "
+            f"crash-loop warning printed: {CRASH_LOOP_WARNING in console}\n"
+            f"Granian worker events in {log}:\n{_granian_events(log)}\n{console[-4000:]}"
+        )
+        raise
 
 
 def _serves(port: int, scheme: str = "http") -> bool:
@@ -472,28 +499,22 @@ def test_granian_stops_once_replacements_exit_right_after_their_startup(tmp_path
     log: Final = tmp_path / "proxy.log"
     tls: Final = ("--ssl_certfile_path", str(certs / "tls.crt"), "--ssl_keyfile_path", str(certs / "tls.key"))
     proxy: Final = _start_proxy(tmp_path, port, log, database_url=None, config=STARTUP_SWITCH_CONFIG, extra_args=tls)
-    try:
-        _wait_until_replacing_workers(log, port, scheme="https")
-        _rotate_tls_secret(certs)
-        kill_stray_process(min(_worker_pids(psutil.Process(proxy.pid))))
+    with _granian_events_on_failure(log):
         try:
+            _wait_until_replacing_workers(log, port, scheme="https")
+            _rotate_tls_secret(certs)
+            kill_stray_process(min(_worker_pids(psutil.Process(proxy.pid))))
             wait_until(
                 lambda: proxy.poll() is not None,
                 message="the proxy exiting once replacements kept exiting right after their startup",
-                timeout_s=180,
+                timeout_s=readiness_seconds(1) + CRASH_HANDLER_SECONDS,
                 interval_s=0.5,
             )
-        except AssertionError as still_running:
-            console: Final = _console(log)
-            raise AssertionError(
-                f"{still_running}\n{console.count('Respawning worker-')} respawns, "
-                f"crash-loop warning printed: {CRASH_LOOP_WARNING in console}\n{console[-4000:]}"
-            ) from None
-    finally:
-        stop_process_group(proxy, 10)
-    assert proxy.returncode == 1
-    assert CRASH_LOOP_WARNING in _console(log)
-    assert _console(log).count("Respawning worker-") <= 2
+        finally:
+            stop_process_group(proxy, 10)
+        assert proxy.returncode == 1
+        assert CRASH_LOOP_WARNING in _console(log)
+        assert _console(log).count("Respawning worker-") <= 2
 
 
 def test_granian_replaces_a_worker_that_dies_while_another_is_still_starting(tmp_path: Path) -> None:
