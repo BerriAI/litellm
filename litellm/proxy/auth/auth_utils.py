@@ -37,6 +37,7 @@ from litellm.constants import (
     MODEL_LIMIT_MAX_BORROW_MULTIPLE_METADATA_KEY,
     STANDARD_CUSTOMER_ID_HEADERS,
 )
+from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list of deployment credential fields
     clientside_credential_keys,
@@ -82,6 +83,7 @@ from litellm.types.router import (
 from litellm.types.router import reject_server_owned_wif_params as _reject_server_owned_wif_params
 from litellm.types.utils import (
     OIDC_SECRET_REFERENCE_PREFIX,
+    CallTypes,
     CustomPricingLiteLLMParams,
     LlmProviders,
     oauth_token_exchange_litellm_params,
@@ -1323,7 +1325,7 @@ def is_request_body_safe(
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
         _reject_user_config_secret_references(user_config_params)
-    _reject_user_config_deployments_on_proxy_credentials(request_body)
+    _reject_user_config_deployments_on_proxy_credentials(request_body, route)
     return True
 
 
@@ -1370,13 +1372,45 @@ def _user_config_litellm_params(request_body: Mapping[str, object]) -> tuple[Map
     return nested if defaults is None else (*nested, defaults)
 
 
-_CALLER_API_KEY: Final = ("api_key",)
-_CALLER_AWS_KEYS: Final = (("aws_access_key_id", "aws_secret_access_key", "aws_region_name"),)
-_CALLER_AZURE_CREDENTIALS: Final = (_CALLER_API_KEY, ("azure_ad_token",), ("tenant_id", "client_id", "client_secret"))
-_CALLER_VERTEX_CREDENTIALS: Final = (("vertex_credentials",),)
-_CALLER_CREDENTIALS_BY_PROVIDER: Final[Mapping[str, tuple[tuple[str, ...], ...]]] = MappingProxyType(
+@dataclass(frozen=True, slots=True)
+class _CallerCredential:
+    fields: tuple[str, ...]
+    call_types: frozenset[str] | None = None
+    document_types: frozenset[str] | None = None
+
+
+_CALLER_API_KEY: Final = _CallerCredential(("api_key",))
+_CALLER_AWS_KEYS: Final = (
+    _CallerCredential(("aws_access_key_id", "aws_secret_access_key", "aws_region_name")),
+    _CallerCredential(("aws_access_key_id", "aws_secret_access_key", "aws_session_token")),
+)
+_BEDROCK_BEARER: Final = _CallerCredential(
+    ("api_key",),
+    call_types=frozenset(
+        call_type.value
+        for call_type in (
+            CallTypes.completion,
+            CallTypes.acompletion,
+            CallTypes.embedding,
+            CallTypes.aembedding,
+            CallTypes.anthropic_messages,
+            CallTypes.responses,
+            CallTypes.aresponses,
+        )
+    ),
+)
+_CALLER_AZURE_CREDENTIALS: Final = (
+    _CALLER_API_KEY,
+    _CallerCredential(("azure_ad_token",)),
+    _CallerCredential(("tenant_id", "client_id", "client_secret")),
+    _CallerCredential(("azure_username", "azure_password", "client_id")),
+)
+_CALLER_VERTEX_CREDENTIALS: Final = (
+    _CallerCredential(("vertex_credentials",), document_types=frozenset({"service_account", "authorized_user"})),
+)
+_CALLER_CREDENTIALS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerCredential, ...]]] = MappingProxyType(
     {
-        LlmProviders.BEDROCK.value: _CALLER_AWS_KEYS,
+        LlmProviders.BEDROCK.value: (_BEDROCK_BEARER, *_CALLER_AWS_KEYS),
         LlmProviders.SAGEMAKER.value: _CALLER_AWS_KEYS,
         LlmProviders.SAGEMAKER_CHAT.value: _CALLER_AWS_KEYS,
         LlmProviders.SAGEMAKER_NOVA.value: _CALLER_AWS_KEYS,
@@ -1385,26 +1419,40 @@ _CALLER_CREDENTIALS_BY_PROVIDER: Final[Mapping[str, tuple[tuple[str, ...], ...]]
         LlmProviders.VERTEX_AI_BETA.value: _CALLER_VERTEX_CREDENTIALS,
         LlmProviders.AZURE.value: _CALLER_AZURE_CREDENTIALS,
         LlmProviders.AZURE_TEXT.value: _CALLER_AZURE_CREDENTIALS,
-        LlmProviders.OCI.value: (("oci_user", "oci_fingerprint", "oci_tenancy", "oci_key"),),
+        LlmProviders.OCI.value: (_CallerCredential(("oci_user", "oci_fingerprint", "oci_tenancy", "oci_key")),),
         LlmProviders.GITHUB_COPILOT.value: (),
     }
 )
+_KEYLESS_PROVIDER_ENV_KEYS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        LlmProviders.OLLAMA.value: ("OLLAMA_API_KEY",),
+        LlmProviders.OLLAMA_CHAT.value: ("OLLAMA_API_KEY",),
+        LlmProviders.HOSTED_VLLM.value: ("HOSTED_VLLM_API_KEY",),
+        LlmProviders.VLLM.value: ("VLLM_API_KEY", "HOSTED_VLLM_API_KEY"),
+        LlmProviders.LM_STUDIO.value: ("LM_STUDIO_API_KEY",),
+        LlmProviders.LLAMAFILE.value: ("LLAMAFILE_API_KEY",),
+    }
+)
 _PROXY_HOST_CREDENTIAL_PARAMS: Final = ("aws_profile_name", "oci_key_file")
+_ROUTING_DIVERTING_PARAMS: Final = frozenset({"api_key", "api_base"})
 
 
 @dataclass(frozen=True, slots=True)
 class _UserConfigDeployment:
     name: object
     provider: str | None
-    call_params: Mapping[str, object]
+    layers: tuple[Mapping[str, object], ...]
 
 
-def _reject_user_config_deployments_on_proxy_credentials(request_body: Mapping[str, object]) -> None:
+def _reject_user_config_deployments_on_proxy_credentials(request_body: Mapping[str, object], route: str | None) -> None:
+    call_types: Final = frozenset(
+        call_type.value for call_type in (get_call_types_for_route(route) if route else None) or ()
+    )
     refused: Final = next(
         (
             (deployment.name, refusal)
             for deployment in _user_config_deployments(request_body)
-            if (refusal := _proxy_credential_refusal(deployment)) is not None
+            if (refusal := _proxy_credential_refusal(deployment, call_types)) is not None
         ),
         None,
     )
@@ -1412,9 +1460,14 @@ def _reject_user_config_deployments_on_proxy_credentials(request_body: Mapping[s
         raise ValueError(f"Rejected Request: user_config deployment {refused[0]!r} {refused[1]}")
 
 
-def _proxy_credential_refusal(deployment: _UserConfigDeployment) -> str | None:
+def _proxy_credential_refusal(deployment: _UserConfigDeployment, call_types: frozenset[str]) -> str | None:
     host_param: Final = next(
-        (param for param in _PROXY_HOST_CREDENTIAL_PARAMS if deployment.call_params.get(param) is not None), None
+        (
+            param
+            for param in _PROXY_HOST_CREDENTIAL_PARAMS
+            if any(layer.get(param) is not None for layer in deployment.layers)
+        ),
+        None,
     )
     if host_param is not None:
         return f"sets {host_param}, which names a credential on the proxy host. Send your own credential instead."
@@ -1422,11 +1475,22 @@ def _proxy_credential_refusal(deployment: _UserConfigDeployment) -> str | None:
     accepted: Final = _CALLER_CREDENTIALS_BY_PROVIDER.get(deployment.provider or "", (_CALLER_API_KEY,))
     if not accepted:
         return f"uses {provider}, which only runs on credentials the proxy holds."
-    if any(_carries(deployment.call_params, fields) for fields in accepted):
+    if any(_carries(deployment.layers, credential, call_types) for credential in accepted):
+        return None
+    if _runs_keyless_without_proxy_key(deployment.provider):
         return None
     return (
         f"carries no {provider} credential of its own, so it would run on the proxy's. "
-        f"Set {', or '.join(' and '.join(fields) for fields in accepted)} in its litellm_params."
+        f"Set {', or '.join(' and '.join(credential.fields) for credential in accepted)} in its litellm_params."
+    )
+
+
+def _runs_keyless_without_proxy_key(provider: str | None) -> bool:
+    env_keys: Final = _KEYLESS_PROVIDER_ENV_KEYS.get(provider or "")
+    return (
+        env_keys is not None
+        and not litellm.api_key
+        and not any(get_secret_str_with_env_fallback(env_key) for env_key in env_keys)
     )
 
 
@@ -1434,40 +1498,66 @@ def _user_config_deployments(request_body: Mapping[str, object]) -> tuple[_UserC
     user_config: Final = _coerce_metadata_to_dict(request_body.get("user_config"))
     if user_config is None:
         return ()
-    defaults: Final = _coerce_metadata_to_dict(user_config.get("default_litellm_params")) or {}
-    named_entries: Final = (
-        *((entry.get("model_name"), entry) for entry in _mappings_in(user_config.get("model_list"))),
-        *((entry.get("search_tool_name"), entry) for entry in _mappings_in(user_config.get("search_tools"))),
+    request_params: Final = {key: value for key, value in request_body.items() if key not in _ROUTING_DIVERTING_PARAMS}
+    defaults: Final = {
+        key: value
+        for key, value in (_coerce_metadata_to_dict(user_config.get("default_litellm_params")) or {}).items()
+        if value is not None
+    }
+    model_deployments: Final = tuple(
+        _model_deployment(entry.get("model_name"), (request_params, defaults, _litellm_params(entry)))
+        for entry in _mappings_in(user_config.get("model_list"))
     )
-    return tuple(
-        _user_config_deployment(
-            name, _coerce_metadata_to_dict(entry.get("litellm_params")) or {}, defaults, request_body
+    search_tools: Final = tuple(
+        _UserConfigDeployment(
+            entry.get("search_tool_name"), _search_provider(_litellm_params(entry)), (_litellm_params(entry),)
         )
-        for name, entry in named_entries
+        for entry in _mappings_in(user_config.get("search_tools"))
     )
+    return (*model_deployments, *search_tools)
 
 
-def _user_config_deployment(
-    name: object, params: Mapping[str, object], defaults: Mapping[str, object], request_body: Mapping[str, object]
-) -> _UserConfigDeployment:
-    call_params: Final = {**params, **defaults, **request_body, "model": params.get("model")}
-    return _UserConfigDeployment(name, _user_config_provider(call_params), call_params)
+def _litellm_params(entry: Mapping[str, object]) -> Mapping[str, object]:
+    return _coerce_metadata_to_dict(entry.get("litellm_params")) or {}
 
 
-def _user_config_provider(call_params: Mapping[str, object]) -> str | None:
-    match call_params:
-        case {"custom_llm_provider": str(declared)} | {"search_provider": str(declared)} if declared:
-            return declared
-        case {"model": str(model)}:
-            return inferred_provider(model)
-        case _:
-            return None
+def _model_deployment(name: object, layers: tuple[Mapping[str, object], ...]) -> _UserConfigDeployment:
+    declared: Final = next((layer["custom_llm_provider"] for layer in layers if "custom_llm_provider" in layer), None)
+    model: Final = layers[-1].get("model")
+    provider: Final = (
+        declared
+        if isinstance(declared, str) and declared
+        else inferred_provider(model)
+        if isinstance(model, str)
+        else None
+    )
+    return _UserConfigDeployment(name, provider, layers)
 
 
-def _carries(call_params: Mapping[str, object], fields: tuple[str, ...]) -> bool:
-    if fields == ("vertex_credentials",):
-        return _is_credential_document(call_params.get("vertex_credentials"))
-    return all(_is_non_blank_string(call_params.get(field)) for field in fields)
+def _search_provider(params: Mapping[str, object]) -> str | None:
+    provider: Final = params.get("search_provider")
+    return provider if isinstance(provider, str) and provider else None
+
+
+def _carries(
+    layers: tuple[Mapping[str, object], ...], credential: _CallerCredential, call_types: frozenset[str]
+) -> bool:
+    if credential.call_types is not None and not (call_types and call_types <= credential.call_types):
+        return False
+    return all(_field_carried(layers, field, credential.document_types) for field in credential.fields)
+
+
+def _field_carried(layers: tuple[Mapping[str, object], ...], field: str, document_types: frozenset[str] | None) -> bool:
+    values: Final = tuple(layer[field] for layer in layers if field in layer)
+    is_caller_value: Final = (
+        _is_non_blank_string if document_types is None else partial(_is_caller_document, document_types)
+    )
+    return bool(values) and all(map(is_caller_value, values))
+
+
+def _is_caller_document(document_types: frozenset[str], value: object) -> bool:
+    document: Final = _coerce_metadata_to_dict(value)
+    return document is not None and document.get("type") in document_types
 
 
 def _is_non_blank_string(value: object) -> bool:
