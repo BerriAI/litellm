@@ -100,7 +100,7 @@ async def test_openai_non_ascii_api_key_maps_to_authentication_error(
         )
 
     assert error.value.status_code == 401
-    assert "api_key contains a non-ASCII character at position 17" in str(error.value)
+    assert "api_key contains a non-ASCII character at position 17 (counting from 0)" in str(error.value)
     assert api_key not in str(error.value)
     assert not route.called
 
@@ -170,6 +170,6 @@ async def test_openai_embedding_with_a_non_ascii_api_key_maps_to_authentication_
         await _embed(sync_mode, request)
 
     assert error.value.status_code == 401
-    assert "api_key contains a non-ASCII character at position 17" in str(error.value)
+    assert "api_key contains a non-ASCII character at position 17 (counting from 0)" in str(error.value)
     assert api_key not in str(error.value)
     assert not route.called

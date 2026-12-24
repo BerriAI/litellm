@@ -460,15 +460,15 @@ _NO_EXTRA_HEADERS: Final[Mapping[str, str | Omit]] = types.MappingProxyType({})
 _SDK_OPTION_KEYS: Final = frozenset(("extra_headers", "extra_query", "extra_body"))
 
 
-def _non_ascii_api_key_error(error: UnicodeEncodeError, api_key: str | None) -> OpenAIError | None:
+def non_ascii_api_key_error(error: UnicodeEncodeError, api_key: str | None) -> OpenAIError | None:
     if not api_key or api_key.isascii() or api_key not in error.object:
         return None
     position: Final = next(index for index, char in enumerate(api_key) if not char.isascii())
     return OpenAIError(
         status_code=401,
         message=(
-            f"api_key contains a non-ASCII character at position {position}, so it cannot be sent in the "
-            "Authorization header. Check the configured key for text that is not part of it."
+            f"api_key contains a non-ASCII character at position {position} (counting from 0), so it cannot be sent "
+            "in the Authorization header. Check the configured key for text that is not part of it."
         ),
     )
 
@@ -750,7 +750,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 base_model=get_base_model_from_metadata(logging_obj.model_call_details),
             )
         except UnicodeEncodeError as e:
-            api_key_error: Final = _non_ascii_api_key_error(e, openai_aclient.api_key)
+            api_key_error: Final = non_ascii_api_key_error(e, openai_aclient.api_key)
             if api_key_error is None:
                 raise
             raise api_key_error from e
@@ -807,7 +807,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 base_model=get_base_model_from_metadata(logging_obj.model_call_details),
             )
         except UnicodeEncodeError as e:
-            api_key_error: Final = _non_ascii_api_key_error(e, openai_client.api_key)
+            api_key_error: Final = non_ascii_api_key_error(e, openai_client.api_key)
             if api_key_error is None:
                 raise
             raise api_key_error from e
@@ -1613,7 +1613,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 return bypass_response
             return await openai_aclient.embeddings.with_raw_response.create(**data, timeout=timeout)
         except UnicodeEncodeError as e:
-            api_key_error: Final = _non_ascii_api_key_error(e, openai_aclient.api_key)
+            api_key_error: Final = non_ascii_api_key_error(e, openai_aclient.api_key)
             if api_key_error is None:
                 raise
             raise api_key_error from e
@@ -1637,7 +1637,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 return bypass_response
             return openai_client.embeddings.with_raw_response.create(**data, timeout=timeout)
         except UnicodeEncodeError as e:
-            api_key_error: Final = _non_ascii_api_key_error(e, openai_client.api_key)
+            api_key_error: Final = non_ascii_api_key_error(e, openai_client.api_key)
             if api_key_error is None:
                 raise
             raise api_key_error from e

@@ -20,7 +20,7 @@ from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     get_async_httpx_client,
 )
-from litellm.llms.openai.openai import OpenAIChatCompletion
+from litellm.llms.openai.openai import OpenAIChatCompletion, non_ascii_api_key_error
 from litellm.types.llms.azure_ai import ImageEmbeddingRequest
 from litellm.types.utils import EmbeddingResponse, Usage
 from litellm.utils import convert_to_model_response_object
@@ -216,11 +216,17 @@ class AzureAIEmbedding(OpenAIChatCompletion):
 
         url: Final = join_api_base(api_base, "images/embeddings")
 
-        response: Final = await client.post(
-            url=url,
-            json=data,
-            headers={"Authorization": f"Bearer {api_key}"},
-        )
+        try:
+            response: Final = await client.post(
+                url=url,
+                json=data,
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+        except UnicodeEncodeError as e:
+            api_key_error: Final = non_ascii_api_key_error(e, api_key)
+            if api_key_error is None:
+                raise
+            raise api_key_error from e
 
         _raise_if_image_route_unimplemented(response, model)
         embedding_response: Final = decoded_json(response)
@@ -260,11 +266,17 @@ class AzureAIEmbedding(OpenAIChatCompletion):
 
         url: Final = join_api_base(api_base, "images/embeddings")
 
-        response: Final = client.post(
-            url=url,
-            json=data,
-            headers={"Authorization": f"Bearer {api_key}"},
-        )
+        try:
+            response: Final = client.post(
+                url=url,
+                json=data,
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+        except UnicodeEncodeError as e:
+            api_key_error: Final = non_ascii_api_key_error(e, api_key)
+            if api_key_error is None:
+                raise
+            raise api_key_error from e
 
         _raise_if_image_route_unimplemented(response, model)
         embedding_response: Final = decoded_json(response)
