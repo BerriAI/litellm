@@ -1132,7 +1132,7 @@ def _proxy_router_with_two_model_groups() -> litellm.Router:
                             "model_name": "gpt-3.5-turbo",
                             "litellm_params": {
                                 "model": "openai/gpt-3.5-turbo",
-                                "api_key": "sk-user-config",
+                                "api_key": "<API_KEY>",
                                 "api_base": "https://user-config.example/v1",
                             },
                         }
@@ -1292,7 +1292,7 @@ async def test_route_request_user_config_router_settings_beat_key_settings(
                     "model_name": "gpt-3.5-turbo",
                     "litellm_params": {
                         "model": "openai/gpt-3.5-turbo",
-                        "api_key": "sk-user-config",
+                        "api_key": "<API_KEY>",
                         "api_base": user_config_base,
                     },
                 }
@@ -1322,7 +1322,7 @@ def _user_config_deployment(**litellm_params: object) -> dict[str, object]:
         "model_name": "gpt-3.5-turbo",
         "litellm_params": {
             "model": "openai/gpt-3.5-turbo",
-            "api_key": "sk-user-config",
+            "api_key": "<API_KEY>",
             "api_base": _USER_CONFIG_BASE,
             **litellm_params,
         },
@@ -1364,6 +1364,16 @@ _CUSTOM_API_DEPLOYMENT: Final = {
             "params",
             id="fallback-target-naming-a-custom-api-group",
         ),
+        pytest.param(
+            {
+                "model_list": [
+                    _user_config_deployment(extra_body=_PINEAPPLE_BODY, additional_drop_params=["stream_options"])
+                ],
+                "default_litellm_params": {"additional_drop_params": ["extra_body.messages"]},
+            },
+            "messages",
+            id="deployment-drop-list-over-the-default-one",
+        ),
     ],
 )
 @pytest.mark.asyncio
@@ -1383,6 +1393,58 @@ async def test_route_request_refuses_user_config_extra_body_messages(
     assert refused.value.status_code == 400
     assert f"extra_body can't set {refused_field}" in refused.value.message
     assert upstream.call_count == 0
+
+
+@pytest.mark.parametrize("default_drops", [["extra_body.messages"], ["extra_body"]])
+@pytest.mark.asyncio
+async def test_route_request_sends_the_requests_messages_when_user_config_defaults_drop_extra_body_messages(
+    monkeypatch: pytest.MonkeyPatch, default_drops: list[str]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    data: Final = {
+        "model": "gpt-3.5-turbo",
+        "messages": list(_HELLO_MESSAGES),
+        "user_config": {
+            "model_list": [_user_config_deployment(extra_body=_PINEAPPLE_BODY)],
+            "default_litellm_params": {"additional_drop_params": default_drops},
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_USER_CONFIG_BASE}/chat/completions").mock(
+            return_value=_chat_completion_response("gpt-3.5-turbo")
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert json.loads(upstream.calls.last.request.content)["messages"] == list(_HELLO_MESSAGES)
+
+
+@pytest.mark.asyncio
+async def test_route_request_leaves_an_extra_body_inside_a_user_config_tool_schema_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    example: Final = {"extra_body": {"model": "example"}}
+    tool: Final = {
+        "type": "function",
+        "function": {"name": "configure", "parameters": {"type": "object", "examples": [example]}},
+    }
+    data: Final = {
+        "model": "gpt-3.5-turbo",
+        "messages": list(_HELLO_MESSAGES),
+        "tools": [tool],
+        "user_config": {"model_list": [_user_config_deployment(tools=[tool])]},
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_USER_CONFIG_BASE}/chat/completions").mock(
+            return_value=_chat_completion_response("gpt-3.5-turbo")
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert json.loads(upstream.calls.last.request.content)["tools"][0]["function"]["parameters"]["examples"] == [
+        example
+    ]
 
 
 @pytest.mark.asyncio
@@ -1422,7 +1484,7 @@ async def test_route_request_leaves_user_config_extra_body_model_alone_on_embedd
                     "model_name": "embedder",
                     "litellm_params": {
                         "model": "openai/text-embedding-3-small",
-                        "api_key": "sk-user-config",
+                        "api_key": "<API_KEY>",
                         "api_base": _USER_CONFIG_BASE,
                         "extra_body": {"model": "text-embedding-3-large"},
                     },

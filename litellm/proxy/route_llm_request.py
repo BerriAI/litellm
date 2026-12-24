@@ -163,8 +163,18 @@ _CHAT_PARAM_ROUTE_TYPES: Final = frozenset(
         "anthropic_messages",
     }
 )
+_REQUEST_PAYLOAD_KEYS: Final = frozenset(
+    {"extra_body", "messages", "tools", "functions", "tool_choice", "response_format", "metadata", "mock_response"}
+)
 _ConfigPath: TypeAlias = tuple[str | int, ...]
 _ConfigNode: TypeAlias = tuple[_ConfigPath, object]
+
+
+@dataclass(frozen=True, slots=True)
+class _UserConfigScope:
+    custom_groups: frozenset[str]
+    request_drops: tuple[str, ...] | None
+    default_drops: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,13 +190,19 @@ def _user_config_extra_body_checked(
 ) -> Mapping[str, object]:
     """``config`` without the request fields its extra_bodies set when drop_params applies, else a 400 naming them,
     since the caller wrote every extra_body in a user_config the same as a request's own."""
-    custom_groups: Final = _custom_api_groups(config)
+    defaults: Final = as_str_mapping(config.get("default_litellm_params")) or {}
+    scope: Final = _UserConfigScope(
+        custom_groups=_custom_api_groups(config),
+        request_drops=None
+        if request.get("additional_drop_params") is None
+        else _strings(request["additional_drop_params"]),
+        default_drops=_strings(defaults.get("additional_drop_params")),
+    )
     found: Final = tuple(
-        each for node in _config_nodes(config) if (each := _caller_extra_body(node, request, custom_groups)) is not None
+        each for node in _config_nodes(config) if (each := _caller_extra_body(node, scope)) is not None
     )
     if not found:
         return config
-    defaults: Final = as_str_mapping(config.get("default_litellm_params")) or {}
     drops_everywhere: Final = (
         drops_unsupported_params(request.get("drop_params"))
         or normalize_drop_params(defaults.get("drop_params")) is True
@@ -206,21 +222,27 @@ def _user_config_extra_body_checked(
     return functools.reduce(_without_caller_fields, found, config)
 
 
-def _caller_extra_body(
-    node: _ConfigNode, request: Mapping[str, object], custom_groups: frozenset[str]
-) -> _CallerExtraBody | None:
+def _caller_extra_body(node: _ConfigNode, scope: _UserConfigScope) -> _CallerExtraBody | None:
     path, value = node
     params: Final = as_str_mapping(value)
-    if params is None or "extra_body" not in params:
+    if params is None or "extra_body" not in params or not _holds_call_settings(path, params):
         return None
     model: Final = params.get("model")
     fields: Final = extra_body_request_fields(
-        params["extra_body"],
-        _reaches_custom_api(params, custom_groups),
-        (*_strings(params.get("additional_drop_params")), *_strings(request.get("additional_drop_params"))),
+        params["extra_body"], _reaches_custom_api(params, scope.custom_groups), _dropped_by(params, scope)
     )
     drops: Final = normalize_drop_params(params.get("drop_params")) is True
     return _CallerExtraBody(path, model, fields, drops) if fields else None
+
+
+def _holds_call_settings(path: _ConfigPath, params: Mapping[str, object]) -> bool:
+    return "model" in params or (bool(path) and path[-1] in ("litellm_params", "default_litellm_params"))
+
+
+def _dropped_by(params: Mapping[str, object], scope: _UserConfigScope) -> tuple[str, ...]:
+    if "additional_drop_params" not in params and scope.request_drops is None:
+        return scope.default_drops
+    return (*_strings(params.get("additional_drop_params")), *(scope.request_drops or ()))
 
 
 def _custom_api_groups(config: Mapping[str, object]) -> frozenset[str]:
@@ -260,7 +282,7 @@ def _config_children(node: _ConfigNode) -> tuple[_ConfigNode, ...]:
     path, value = node
     mapping: Final = as_str_mapping(value)
     if mapping is not None:
-        return tuple(((*path, key), child) for key, child in mapping.items() if key != "extra_body")
+        return tuple(((*path, key), child) for key, child in mapping.items() if key not in _REQUEST_PAYLOAD_KEYS)
     return tuple(((*path, index), child) for index, child in enumerate(as_object_list(value) or ()))
 
 

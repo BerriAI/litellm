@@ -10466,12 +10466,12 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
             model_list=[
                 {
                     "model_name": "embed-only",
-                    "litellm_params": {"model": "openai/text-embedding-3-small", "api_key": "sk-synthetic"},
+                    "litellm_params": {"model": "openai/text-embedding-3-small", "api_key": "<API_KEY>"},
                     "model_info": {"enforce_supported_endpoints": True, "supported_endpoints": ["/v1/embeddings"]},
                 },
                 {
                     "model_name": "chat-model",
-                    "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "sk-synthetic"},
+                    "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "<API_KEY>"},
                 },
             ],
             fallbacks=[{"rate-limited": ["embed-alias", "chat-model"]}],
@@ -10528,7 +10528,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
             model_list=[
                 {
                     "model_name": "served",
-                    "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "sk-synthetic"},
+                    "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "<API_KEY>"},
                 }
             ],
             fallbacks=_RATE_LIMIT_FALLBACKS,
