@@ -183,6 +183,18 @@ def test_config_yaml_cache_params_wins_over_database_row_at_startup(gateway: Gat
             },
         )
         with owned_proxy(gateway, tmp_path / "file-proxy", environment, config=file_config, workers=2) as proxy:
+            cache_settings: Final = proxy.get("/cache/settings")
+            current_values: Final = object_value(cache_settings["current_values"])
+            assert current_values["host"] == file_redis.host, current_values
+            assert str(current_values["port"]) == str(file_redis.port), current_values
+
+            rejected_cache: Final = proxy.request(
+                "POST",
+                "/cache/settings",
+                {"cache_settings": {"type": "redis", "host": db_redis.host, "port": str(db_redis.port)}},
+            )
+            assert rejected_cache.status_code == 400, rejected_cache.text
+
             peer.drain()
             prompt: Final = f"cache-wins-{uuid.uuid4().hex}"
             payload: Final[dict[str, JsonValue]] = {

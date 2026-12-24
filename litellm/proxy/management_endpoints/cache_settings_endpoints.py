@@ -43,6 +43,7 @@ from litellm.types.management_endpoints import (
 )
 
 if TYPE_CHECKING:
+    from litellm.proxy.proxy_server import ProxyConfig
     from litellm.proxy.utils import PrismaClient
 
 router: Final = APIRouter()
@@ -353,8 +354,8 @@ class CacheSettingsManager:
 
     @staticmethod
     def cache_settings_owned_by_config(litellm_settings: SettingsStore) -> bool:
-        return litellm_settings.owned_by_config("cache_params") or (
-            litellm_settings.owned_by_config("cache") and litellm_settings.config_value("cache") is False
+        return litellm_settings.owned_by_config("cache_params") is True or (
+            litellm_settings.owned_by_config("cache") is True and litellm_settings.config_value("cache") is False
         )
 
     @staticmethod
@@ -470,6 +471,20 @@ class CacheSettingsUpdateRequest(LiteLLMBaseModel):
     cache_settings: dict[str, object] = Field(description="Cache settings to save")
 
 
+async def _read_effective_cache_settings(
+    *, prisma_client: "PrismaClient | None", proxy_config: "ProxyConfig"
+) -> Mapping[str, object]:
+    if CacheSettingsManager.cache_settings_owned_by_config(proxy_config.litellm_settings):
+        config_cache_params: Final = proxy_config.litellm_settings.config_value("cache_params")
+        return dict(config_cache_params) if isinstance(config_cache_params, Mapping) else {}
+    if prisma_client is None:
+        return {}
+    cache_config: Final = await _cache_config_table(prisma_client).find_unique(where={"id": "cache_config"})
+    if cache_config is None or not cache_config.cache_settings:
+        return {}
+    return proxy_config.decrypt_db_variables(variables_dict=_parse_stored_settings(cache_config.cache_settings))
+
+
 @router.get(
     "/cache/settings",
     tags=["Cache Settings"],
@@ -492,14 +507,9 @@ async def get_cache_settings(
         # Get cache settings fields from types file
         cache_fields: Final = [field.model_copy(deep=True) for field in CACHE_SETTINGS_FIELDS]
 
-        # Read the stored settings (decrypted); an env-only cache has none.
-        stored: dict[str, object] = {}
-        if prisma_client is not None:
-            cache_config = await _cache_config_table(prisma_client).find_unique(where={"id": "cache_config"})
-            if cache_config is not None and cache_config.cache_settings:
-                stored = proxy_config.decrypt_db_variables(  # rebind-ok: pre-existing rebinding on a rename-only line
-                    variables_dict=_parse_stored_settings(cache_config.cache_settings)
-                )
+        # Read the effective cache settings: config.yaml when it owns cache_params
+        # (or disables cache), otherwise the decrypted database row.
+        stored: Final = await _read_effective_cache_settings(prisma_client=prisma_client, proxy_config=proxy_config)
 
         # Fill connection fields from the REDIS_* environment the cache resolves
         # from when the stored config leaves them unset, then apply url precedence
@@ -639,6 +649,16 @@ async def update_cache_settings(
             status_code=500,
             detail={"error": "Set `'STORE_MODEL_IN_DB='True'` in your env to enable this feature."},
         )
+
+    if proxy_config.litellm_settings.owned_by_config("cache_params") is True:
+        proxy_config.reject_config_owned_deletes(
+            section_name="litellm_settings",
+            keys=("cache_params",),
+        )
+    proxy_config.reject_config_owned_writes(
+        section_name="litellm_settings",
+        changed_keys={"cache": True},
+    )
 
     try:
         # Read the stored row first: its decrypted values back any credential the
