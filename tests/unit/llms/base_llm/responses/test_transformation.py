@@ -2810,31 +2810,34 @@ def _pre_text_cut_then_streamed_answer(request: httpx.Request) -> httpx.Response
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("groups", [_OPENAI_FALLBACK, _BRIDGED_FALLBACK], ids=["responses", "chat_bridge"])
 @pytest.mark.parametrize("shares_logging", [False, True], ids=["sdk_logging", "proxy_logging"])
 async def test_a_cut_answered_from_the_cache_logs_cost_breakdowns_that_add_up_to_their_bills(
-    shares_logging: bool, priced_cut_and_fallback: None, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    groups: Mapping[str, str],
+    shares_logging: bool,
+    priced_cut_and_fallback: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _charge_fixed_margins({"openai": _FIXED_MARGIN}, monkeypatch)
+    litellm.register_model(
+        {"deepseek/deepseek-chat": {
+            "litellm_provider": "deepseek",
+            "mode": "chat",
+            "input_cost_per_token": _FALLBACK_PRICES[0],
+            "output_cost_per_token": _FALLBACK_PRICES[1],
+        }},
+        persist_across_reloads=False,
+    )
+    litellm.get_model_info.cache_clear()
+    _charge_fixed_margins({"openai": _FIXED_MARGIN, "deepseek": _FIXED_MARGIN}, monkeypatch)
     monkeypatch.setattr(litellm, "cache", Cache(type="local"))
     _ = await _cut_then_fall_back(
-        _pre_text_cut_then_streamed_answer,
-        _OPENAI_FALLBACK,
-        0,
-        shares_logging,
-        respx_mock,
-        monkeypatch,
-        cache_responses=True,
+        _pre_text_cut_then_streamed_answer, groups, 0, shares_logging, respx_mock, monkeypatch, cache_responses=True
     )
     calls_before_replay: Final = respx_mock.calls.call_count
 
     replay: Final = await _cut_then_fall_back(
-        _pre_text_cut_then_streamed_answer,
-        _OPENAI_FALLBACK,
-        0,
-        shares_logging,
-        respx_mock,
-        monkeypatch,
-        cache_responses=True,
+        _pre_text_cut_then_streamed_answer, groups, 0, shares_logging, respx_mock, monkeypatch, cache_responses=True
     )
 
     logged: Final = (replay.billed, *replay.exports.payloads)

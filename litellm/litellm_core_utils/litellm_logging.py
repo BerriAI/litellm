@@ -4469,7 +4469,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def fixed_margin_repeated_after_cuts(self, cost: float) -> float:
         """The fixed margin is a per-request fee, so an attempt after cut streams that paid one drops its own, as a
-        failed MCP round does after its request's earlier rounds."""
+        failed MCP round does after its request's earlier rounds. A cache hit charges no fee, so it has none to drop."""
+        if self.caching_details is not None and self.caching_details.get("cache_hit") is True:
+            return 0.0
         return _repeated_fixed_margin(self._fixed_margin_paid_by_cuts, self.cost_breakdown, cost)
 
     def _less_fixed_margin_paid_by_cuts(self, cost: float) -> float:
