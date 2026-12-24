@@ -123,6 +123,12 @@ def test_a_price_is_read_from_the_flat_field_and_never_from_the_config_object() 
         ),
         pytest.param(
             "bedrock_provider_config",
+            "supports_converse_unsigned_reasoning_replay",
+            True,
+            "bedrock_supports_converse_unsigned_reasoning_replay",
+        ),
+        pytest.param(
+            "bedrock_provider_config",
             "supports_converse_cache_point_after_non_pdf_document",
             True,
             "bedrock_supports_converse_cache_point_after_non_pdf_document",
