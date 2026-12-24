@@ -262,3 +262,29 @@ async def test_entries_the_router_never_sends_are_left_alone(fields: dict[str, o
     request: Final = _request(**copy.deepcopy(fields))
     assert await scan_request_fallback_entries(request, scanner, MAX_CONTENT_ENTRIES) is request
     assert scanner.inputs == []
+
+
+def _target_entry() -> dict[str, object]:  # mutable-ok: request payload shape
+    return {"model": "target-entry", "messages": list(BLOCKED_MESSAGES)}
+
+
+@pytest.mark.parametrize(
+    "fallbacks",
+    (
+        [_target_entry()],
+        [_target_entry(), {"model": ["listed"]}],
+        ["plain-backup", _target_entry()],
+        [{"messages": list(BLOCKED_MESSAGES), "temperature": 0.1}, _target_entry()],
+        [{"primary": ["plain-backup"]}, _target_entry()],
+        [{"model": ["listed"]}, {"primary": ["plain-backup"], "other": [_target_entry()]}],
+    ),
+    ids=("one-entry", "entry-beside-a-listed-model", "mixed", "entry-without-model", "group-map-beside", "maps-only"),
+)
+@pytest.mark.asyncio
+async def test_a_fallbacks_list_is_read_as_targets_exactly_when_the_router_reads_it_so(fallbacks: list[object]) -> None:
+    from litellm.router_utils.fallback_event_handlers import check_non_standard_fallback_format
+
+    scanner: Final = _RecordingScanner()
+    await scan_request_fallback_entries(_request(fallbacks=copy.deepcopy(fallbacks)), scanner, 10)
+    scanned_the_entry: Final = any(scan_input.get("model") == "target-entry" for scan_input in scanner.inputs)
+    assert scanned_the_entry is check_non_standard_fallback_format(fallbacks)

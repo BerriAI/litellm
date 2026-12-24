@@ -10,12 +10,13 @@ from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, independent_snapshot
 from litellm.proxy.auth.auth_utils import REQUEST_FALLBACK_FIELDS, ROUTER_SETTINGS_OVERRIDE_FIELD
 from litellm.proxy.litellm_pre_call_utils import UNTRUSTED_ROOT_CONTROL_FIELDS
-from litellm.router_utils.fallback_event_handlers import check_non_standard_fallback_format
+from litellm.types.router import LiteLLMParamsTypedDict
 
 EntryScanner: TypeAlias = Callable[[dict[str, object]], Awaitable[Mapping[str, object] | None]]
 EntryMapper: TypeAlias = Callable[[Mapping[str, object]], Mapping[str, object]]
 
 _TARGET_LIST_FIELD: Final = "fallbacks"
+_ROUTER_PARAM_KEYS: Final = frozenset(LiteLLMParamsTypedDict.__annotations__)
 _GUARDRAIL_SELECTION_FIELDS: Final = frozenset(
     {
         "metadata",
@@ -50,8 +51,19 @@ def _entry_after_scan(entry: Mapping[str, object], scanned: Mapping[str, object]
     }
 
 
+def _sets_a_param(entry: Mapping[str, object] | None) -> bool:
+    return entry is not None and any(
+        key in _ROUTER_PARAM_KEYS and not isinstance(value, list) for key, value in entry.items()
+    )
+
+
 def _is_target_list(field: str, entries: Sequence[object]) -> bool:
-    return field == _TARGET_LIST_FIELD and check_non_standard_fallback_format(list(entries))
+    if field != _TARGET_LIST_FIELD or not entries:
+        return False
+    entry_maps: Final = tuple(as_str_mapping(entry) for entry in entries)
+    return all(isinstance(entry, str) for entry in entries) or (
+        None not in entry_maps and any(_sets_a_param(entry) for entry in entry_maps)
+    )
 
 
 def _group_chain(entry: object) -> Sequence[object] | None:
