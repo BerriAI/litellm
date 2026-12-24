@@ -88,7 +88,9 @@ _INPUT_SIZE_FIELDS: Final = (
 )
 
 _DECISIONS_TEXT_FIELDS: Final = ("input", "state", "questions")
+_OTHER_ROUTE_INPUT_FIELDS: Final = ("messages", "prompt", "query", "contents")
 _DECISIONS_UNSIZED_MEDIA_FIELDS: Final = ("images", "assets", "audio", "videos", "documents")
+_DECISIONS_UNSIZED_PART_TYPES: Final = frozenset({"input_image", "input_file"})
 
 
 def _approximate_input_size(request_body: Mapping[str, object]) -> int:
@@ -114,7 +116,7 @@ async def count_input_tokens(
     )
     groups: Final[tuple[RustTokenizer | None, ...]] = tuple(dict.fromkeys(tokenizer for _, tokenizer in tokenizers))
     counted_raw_body: Final = (
-        None if holds_compaction_summary(request_body.get("input")) or "questions" in request_body else raw_body
+        None if holds_compaction_summary(request_body.get("input")) or _is_decisions_body(request_body) else raw_body
     )
     group_counts: Final = [
         await _count_group(
@@ -285,6 +287,10 @@ def _as_object(value: object) -> object:
 
 def count_input_tokens_for_model(request_body: dict, model: str, served_models: Sequence[str] = ()) -> int | None:
     try:
+        if "questions" in request_body and _is_decisions_body(
+            body := REQUEST_BODY_FIELDS.validate_python(request_body)
+        ):
+            return _count_decisions_tokens(body, model)
         if "messages" in request_body:
             messages: Final = _as_object(request_body.get("messages"))
             try:
@@ -302,8 +308,6 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
             return counted
         if "prompt" in request_body:
             return _count_text_tokens(model=model, text=request_body.get("prompt"))
-        if "questions" in request_body:
-            return _count_decisions_tokens(REQUEST_BODY_FIELDS.validate_python(request_body), model)
         if "input" in request_body:
             return _count_text_tokens(
                 model=model, text=billable_input_since_newest_compaction(request_body.get("input"))
@@ -373,12 +377,26 @@ def _sized_by_chat_counter(part: Mapping[str, object]) -> bool:
     return part.get("type") == "text" or _is_inline_pdf_file(part)
 
 
+def _is_decisions_body(request_body: Mapping[str, object]) -> bool:
+    return "questions" in request_body and not any(field in request_body for field in _OTHER_ROUTE_INPUT_FIELDS)
+
+
 def _count_decisions_tokens(request_body: Mapping[str, object], model: str) -> int | None:
     """Tokens of the text a Decisions or SystemOne body is judged on and of its questions. ``None`` when the body
     carries media, which has no size here."""
-    if any(map(request_body.get, _DECISIONS_UNSIZED_MEDIA_FIELDS)):
+    if any(map(request_body.get, _DECISIONS_UNSIZED_MEDIA_FIELDS)) or _holds_unsized_part(request_body.get("input")):
         return None
     return sum(_count_text_tokens(model=model, text=request_body.get(field)) for field in _DECISIONS_TEXT_FIELDS)
+
+
+_JSON_ARRAY: Final = TypeAdapter(Sequence[object])
+
+
+def _holds_unsized_part(value: object) -> bool:
+    if isinstance(value, Mapping):
+        node: Final = REQUEST_BODY_FIELDS.validate_python(value)
+        return node.get("type") in _DECISIONS_UNSIZED_PART_TYPES or any(map(_holds_unsized_part, node.values()))
+    return isinstance(value, list | tuple) and any(map(_holds_unsized_part, _JSON_ARRAY.validate_python(value)))
 
 
 def _count_text_tokens(model: str, text: object) -> int:

@@ -790,3 +790,36 @@ def test_a_decisions_body_with_media_this_counter_cannot_size_is_left_uncounted(
     with_media: Final = {**body, media_field: [{"content_type": "application/octet-stream", "base64": "AAAA"}]}
 
     assert count_input_tokens_for_model(request_body=with_media, model=CL100K_MODEL) is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"messages": [{"role": "user", "content": "customer asked for a refund"}]},
+        {"prompt": "customer asked for a refund"},
+        {"query": "refund", "documents": ["customer asked for a refund"]},
+        {"contents": [{"role": "user", "parts": [{"text": "customer asked for a refund"}]}]},
+    ],
+)
+def test_a_questions_field_on_another_routes_body_leaves_its_count_unchanged(body: dict[str, object]) -> None:
+    with_questions: Final = {**body, "questions": [{"type": "predicate", "name": "q1"}]}
+
+    assert count_input_tokens_for_model(request_body=with_questions, model=CL100K_MODEL) == (
+        count_input_tokens_for_model(request_body=body, model=CL100K_MODEL)
+    )
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"type": "input_image", "image_url": "https://example.com/receipt.png"},
+        {"type": "input_file", "file_url": "https://example.com/receipt.pdf"},
+    ],
+)
+def test_a_decisions_input_holding_an_image_or_file_part_is_left_uncounted(part: dict[str, object]) -> None:
+    body: Final = {
+        **DECISIONS_BODY,
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "is this a refund?"}, part]}],
+    }
+
+    assert count_input_tokens_for_model(request_body=body, model=CL100K_MODEL) is None

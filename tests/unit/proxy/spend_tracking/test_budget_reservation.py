@@ -3251,11 +3251,28 @@ def test_expired_customer_daily_window_follows_local_midnight(duration: str, now
     assert counter.reset_at == datetime.fromisoformat(end)
 
 
-DECISIONS_PRICED_MODEL: Final = "gpt-6-luna"
+DECISIONS_PRICED_MODEL: Final = "seeded-decider"
+DECISIONS_PRICED_ROW: Final = {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "max_input_tokens": 1_000_000,
+    "input_cost_per_token": 4e-6,
+    "output_cost_per_token": 8e-6,
+    "input_cost_per_token_decisions": 1e-6,
+    "output_cost_per_token_decisions": 2e-6,
+    "input_cost_per_token_above_272k_tokens_decisions": 3e-6,
+    "output_cost_per_token_above_272k_tokens_decisions": 5e-6,
+}
 DECISIONS_ROUTE_BODIES: Final = (
     ("/v1/systemone", {"state": "customer asked for a refund", "questions": {"q1": {"type": "noul"}}}),
     ("/v1/decisions", {"input": "customer asked for a refund", "questions": [{"type": "predicate", "name": "q1"}]}),
 )
+
+
+@pytest.fixture
+def decisions_priced_model(monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setitem(litellm.model_cost, DECISIONS_PRICED_MODEL, DECISIONS_PRICED_ROW)
+    return DECISIONS_PRICED_MODEL
 
 
 def _decisions_router() -> Router:
@@ -3271,31 +3288,36 @@ def _decisions_router() -> Router:
 
 @pytest.mark.parametrize(("route", "body"), DECISIONS_ROUTE_BODIES)
 @pytest.mark.parametrize("through_router", [True, False])
+@pytest.mark.parametrize(
+    ("input_tokens", "input_rate", "output_rate"),
+    [
+        pytest.param(1000, 1e-6, 2e-6, id="short input"),
+        pytest.param(300_000, 3e-6, 5e-6, id="input above 272k tokens"),
+    ],
+)
 def test_a_decisions_route_reserves_at_the_decisions_rates_the_call_is_billed_at(
-    route: str, body: dict[str, object], through_router: bool
+    decisions_priced_model: str,
+    route: str,
+    body: dict[str, object],
+    through_router: bool,
+    input_tokens: int,
+    input_rate: float,
+    output_rate: float,
 ) -> None:
-    row: Final = litellm.model_cost[DECISIONS_PRICED_MODEL]
-    input_tokens: Final = 1000
-
     hold: Final = estimate_request_max_cost(
-        request_body={"model": "decider" if through_router else DECISIONS_PRICED_MODEL, **body},
+        request_body={"model": "decider" if through_router else decisions_priced_model, **body},
         route=route,
         llm_router=_decisions_router() if through_router else None,
-        input_token_counts={"decider": input_tokens, DECISIONS_PRICED_MODEL: input_tokens},
+        input_token_counts={"decider": input_tokens, decisions_priced_model: input_tokens},
     )
 
-    assert row["output_cost_per_token_decisions"] != row["output_cost_per_token"], (
-        "the row no longer tells the two apart"
-    )
-    assert hold == pytest.approx(
-        input_tokens * row["input_cost_per_token_decisions"]
-        + DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK * row["output_cost_per_token_decisions"]
-    )
+    assert hold == pytest.approx(input_tokens * input_rate + DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK * output_rate)
 
 
-def test_a_chat_route_on_a_decisions_priced_model_still_reserves_at_the_plain_rates() -> None:
-    row: Final = litellm.model_cost[DECISIONS_PRICED_MODEL]
-    input_tokens: Final = 1000
+def test_a_chat_route_on_a_decisions_priced_model_still_reserves_at_the_plain_rates(
+    decisions_priced_model: str,
+) -> None:
+    input_tokens: Final = 300_000
 
     hold: Final = estimate_request_max_cost(
         request_body={"model": "decider", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 10},
@@ -3304,4 +3326,43 @@ def test_a_chat_route_on_a_decisions_priced_model_still_reserves_at_the_plain_ra
         input_token_counts={"decider": input_tokens},
     )
 
-    assert hold == pytest.approx(input_tokens * row["input_cost_per_token"] + 10 * row["output_cost_per_token"])
+    assert hold == pytest.approx(input_tokens * 4e-6 + 10 * 8e-6)
+
+
+@pytest.mark.parametrize(("route", "body"), DECISIONS_ROUTE_BODIES)
+@pytest.mark.parametrize("own_decisions_input_rate", [None, 3e-5])
+def test_a_decisions_route_reserves_at_the_prices_a_deployment_sets_itself(
+    decisions_priced_model: str, route: str, body: dict[str, object], own_decisions_input_rate: float | None
+) -> None:
+    own_input_rate: Final = 1e-5
+    own_output_rate: Final = 2e-5
+    input_tokens: Final = 1000
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "decider",
+                "litellm_params": {"model": f"openai/{decisions_priced_model}", "api_key": "fake"},
+                "model_info": {
+                    "input_cost_per_token": own_input_rate,
+                    "output_cost_per_token": own_output_rate,
+                    **(
+                        {"input_cost_per_token_decisions": own_decisions_input_rate}
+                        if own_decisions_input_rate is not None
+                        else {}
+                    ),
+                },
+            }
+        ]
+    )
+
+    hold: Final = estimate_request_max_cost(
+        request_body={"model": "decider", **body},
+        route=route,
+        llm_router=router,
+        input_token_counts={"decider": input_tokens},
+    )
+
+    assert hold == pytest.approx(
+        input_tokens * (own_decisions_input_rate or own_input_rate)
+        + DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK * own_output_rate
+    )
