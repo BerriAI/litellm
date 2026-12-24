@@ -1,19 +1,21 @@
 import json
 import queue
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Final, Literal
 
 import httpx
 import pytest
+import respx
 
 import litellm
 import litellm.llms.sap.credentials as sap_credentials
 from litellm.llms.sap.chat.transformation import GenAIHubOrchestrationConfig
 from litellm.llms.sap.embed.transformation import GenAIHubEmbeddingConfig
-from tests.unit.llms.sap.conftest import MockAICore
+from tests.unit.llms.sap.conftest import MockAICore, mock_aicore_tenant
 
 _T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
@@ -493,3 +495,196 @@ def test_requests_waiting_on_a_failing_refresh_reuse_the_unexpired_cached_token(
 
     assert results == ("Bearer first",) * concurrent_requests
     assert fetches.qsize() == 2
+
+
+_HOST_SERVICE_KEY: Final = {
+    "clientid": "host-client-id",
+    "clientsecret": "host-client-secret",
+    "url": "https://host.mock-sap.com/auth",
+    "serviceurls": {"AI_API_URL": "https://host.mock-sap.com/api"},
+}
+_HOST_AICORE_VALUES: Final = {
+    "AICORE_CLIENT_ID": "host-client-id",
+    "AICORE_CLIENT_SECRET": "host-client-secret",
+    "AICORE_AUTH_URL": "https://host.mock-sap.com/auth",
+    "AICORE_BASE_URL": "https://host.mock-sap.com/api",
+}
+_HOST_SAP_SOURCES: Final = ("service_key_env", "sap_service_key_setting", "aicore_env", "config_file", "vcap_services")
+
+
+def _use_host_sap_credentials(source: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _prep_env(monkeypatch)
+    monkeypatch.delenv("AICORE_CONFIG", raising=False)
+    monkeypatch.delenv("AICORE_PROFILE", raising=False)
+    match source:
+        case "service_key_env":
+            monkeypatch.setenv("AICORE_SERVICE_KEY", json.dumps(_HOST_SERVICE_KEY))
+        case "sap_service_key_setting":
+            monkeypatch.setattr(litellm, "sap_service_key", json.dumps(_HOST_SERVICE_KEY))
+        case "aicore_env":
+            for name, value in _HOST_AICORE_VALUES.items():
+                monkeypatch.setenv(name, value)
+        case "config_file":
+            config_path: Final = tmp_path / "config.json"
+            config_path.write_text(json.dumps(_HOST_AICORE_VALUES))
+            monkeypatch.setenv("AICORE_CONFIG", str(config_path))
+        case "vcap_services":
+            monkeypatch.setenv(
+                "VCAP_SERVICES", json.dumps({"aicore": [{"label": "aicore", "credentials": _HOST_SERVICE_KEY}]})
+            )
+        case _:
+            raise AssertionError(source)
+
+
+@pytest.mark.parametrize("source", _HOST_SAP_SOURCES)
+@pytest.mark.parametrize(
+    "call_service_key",
+    ["not-a-service-key", json.dumps({"unrelated": "field"}), json.dumps(["clientid"])],
+    ids=["not-json", "no-known-fields", "json-array"],
+)
+def test_a_call_service_key_without_credentials_is_refused_instead_of_using_the_hosts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, call_service_key: str
+) -> None:
+    _use_host_sap_credentials(source, monkeypatch, tmp_path)
+
+    with pytest.raises(ValueError, match="passed as api_key"):
+        sap_credentials.fetch_credentials(service_key=call_service_key)
+
+
+@pytest.mark.parametrize("source", _HOST_SAP_SOURCES)
+@pytest.mark.parametrize("call_service_key", [None, "", "   "], ids=["none", "empty", "blank"])
+def test_a_call_without_a_service_key_uses_the_hosts_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, call_service_key: str | None
+) -> None:
+    _use_host_sap_credentials(source, monkeypatch, tmp_path)
+
+    creds: Final = sap_credentials.fetch_credentials(service_key=call_service_key)
+
+    assert (creds["client_id"], creds["client_secret"]) == ("host-client-id", "host-client-secret")
+
+
+@pytest.mark.parametrize("file_fields", [("cert_file_path",), ("key_file_path",), ("cert_file_path", "key_file_path")])
+def test_a_call_service_key_cannot_name_files_on_the_server(
+    monkeypatch: pytest.MonkeyPatch, file_fields: tuple[str, ...]
+) -> None:
+    _prep_env(monkeypatch)
+    call_service_key: Final = {
+        "clientid": "caller-client-id",
+        "url": "https://caller.mock-sap.com/auth",
+        "serviceurls": {"AI_API_URL": "https://caller.mock-sap.com/api"},
+        **{field: "/server/path.pem" for field in file_fields},
+    }
+
+    with pytest.raises(ValueError, match="cannot name certificate or key files"):
+        sap_credentials.fetch_credentials(service_key=json.dumps(call_service_key))
+
+
+def test_a_call_service_key_may_carry_inline_certificate_and_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    _prep_env(monkeypatch)
+    call_service_key: Final = {
+        "clientid": "caller-client-id",
+        "certurl": "https://caller.mock-sap.com/cert",
+        "serviceurls": {"AI_API_URL": "https://caller.mock-sap.com/api"},
+        "certificate": "caller-certificate-pem",
+        "key": "caller-key-pem",
+    }
+
+    creds: Final = sap_credentials.fetch_credentials(service_key=json.dumps(call_service_key))
+
+    assert (creds["cert_str"], creds["key_str"]) == ("caller-certificate-pem", "caller-key-pem")
+
+
+def test_host_certificate_files_from_the_environment_still_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    _prep_env(monkeypatch)
+    for name, value in _HOST_AICORE_VALUES.items():
+        if name != "AICORE_CLIENT_SECRET":
+            monkeypatch.setenv(name, value)
+    monkeypatch.setenv("AICORE_CERT_FILE_PATH", "/server/cert.pem")
+    monkeypatch.setenv("AICORE_KEY_FILE_PATH", "/server/key.pem")
+
+    creds: Final = sap_credentials.fetch_credentials()
+
+    assert (creds["cert_file_path"], creds["key_file_path"]) == ("/server/cert.pem", "/server/key.pem")
+
+
+_ORCHESTRATION_BODY: Final = {
+    "request_id": "request-1",
+    "final_result": {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gpt-4o",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        "usage": {"completion_tokens": 1, "prompt_tokens": 1, "total_tokens": 2},
+    },
+}
+_EMBEDDINGS_BODY: Final = {
+    "request_id": "request-1",
+    "final_result": {
+        "object": "list",
+        "data": [{"object": "embedding", "embedding": [0.1], "index": 0}],
+        "model": "text-embedding-3-small",
+        "usage": {"prompt_tokens": 1, "total_tokens": 1},
+    },
+}
+
+
+def _sap_chat(api_key: str | None) -> object:
+    return litellm.completion(model="sap/gpt-4o", messages=[{"role": "user", "content": "hi"}], api_key=api_key)
+
+
+def _sap_embedding(api_key: str | None) -> object:
+    return litellm.embedding(model="sap/text-embedding-3-small", input="hi", api_key=api_key)
+
+
+_SAP_CALLS: Final = {
+    "chat": (_sap_chat, "v2/completion", _ORCHESTRATION_BODY),
+    "embedding": (_sap_embedding, "v2/embeddings", _EMBEDDINGS_BODY),
+}
+
+
+@pytest.mark.parametrize(("call", "path", "body"), _SAP_CALLS.values(), ids=_SAP_CALLS.keys())
+@pytest.mark.parametrize("call_sends", ["own_key", "no_key", "blank_key"])
+def test_sap_calls_authenticate_with_the_calls_service_key_over_the_hosts(
+    respx_mock: respx.MockRouter,
+    aicore: MockAICore,
+    call: Callable[[str | None], object],
+    path: str,
+    body: Mapping[str, object],
+    call_sends: str,
+) -> None:
+    caller, caller_service_key = mock_aicore_tenant(respx_mock)
+    aicore.token.respond(json={"access_token": "host-token", "expires_in": 43200})
+    caller.token.respond(json={"access_token": "caller-token", "expires_in": 43200})
+    host_route: Final = respx_mock.post(f"{aicore.deployment_url}/{path}").respond(json=dict(body))
+    caller_route: Final = respx_mock.post(f"{caller.deployment_url}/{path}").respond(json=dict(body))
+    api_key: Final = {"own_key": caller_service_key, "no_key": None, "blank_key": ""}[call_sends]
+
+    call(api_key)
+
+    used_route, expected_authorization = (
+        (caller_route, "Bearer caller-token") if call_sends == "own_key" else (host_route, "Bearer host-token")
+    )
+    assert used_route.calls.last.request.headers["Authorization"] == expected_authorization
+    assert (host_route.call_count + caller_route.call_count) == 1
+
+
+@pytest.mark.parametrize(("call", "path", "body"), _SAP_CALLS.values(), ids=_SAP_CALLS.keys())
+@pytest.mark.parametrize(
+    "call_service_key", ["not-a-service-key", json.dumps({"unrelated": "field"})], ids=["not-json", "no-known-fields"]
+)
+def test_sap_call_with_an_unusable_service_key_is_a_bad_request_and_never_uses_the_hosts_credentials(
+    respx_mock: respx.MockRouter,
+    aicore: MockAICore,
+    call: Callable[[str | None], object],
+    path: str,
+    body: Mapping[str, object],
+    call_service_key: str,
+) -> None:
+    aicore.token.respond(json={"access_token": "host-token", "expires_in": 43200})
+    host_route: Final = respx_mock.post(f"{aicore.deployment_url}/{path}").respond(json=dict(body))
+
+    with pytest.raises(litellm.BadRequestError, match="passed as api_key"):
+        call(call_service_key)
+
+    assert (aicore.token.call_count, host_route.call_count) == (0, 0)

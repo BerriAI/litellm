@@ -259,6 +259,37 @@ def _resolve_credential_from_service_key(service_key: object, cv: CredentialsVal
     return val
 
 
+_HOST_FILE_CREDENTIALS: Final = frozenset({"cert_file_path", "key_file_path"})
+
+
+def _non_blank_service_key(
+    service_key: str | Mapping[str, object] | None,
+) -> str | Mapping[str, object] | None:
+    if isinstance(service_key, str):
+        return service_key if service_key.strip() else None
+    return service_key or None
+
+
+def _reject_unusable_call_service_key(
+    parsed_service_key: object, kwargs_source: Source, service_key_source: Source
+) -> None:
+    if extract_credentials(kwargs_source):
+        return
+    if parsed_service_key is None:
+        raise ValueError("The SAP service key passed as api_key is not valid JSON.")
+    from_service_key: Final = extract_credentials(service_key_source)
+    if not from_service_key:
+        raise ValueError(
+            "The SAP service key passed as api_key has no SAP AI Core credentials "
+            "(clientid, clientsecret, url, serviceurls.AI_API_URL)."
+        )
+    if from_service_key.keys() & _HOST_FILE_CREDENTIALS:
+        raise ValueError(
+            "A SAP service key passed as api_key cannot name certificate or key files on the server. "
+            "Put the PEM inline in the service key's certificate and key fields instead."
+        )
+
+
 def fetch_credentials(
     service_key: str | Mapping[str, object] | None = None,
     profile: str | None = None,
@@ -278,6 +309,7 @@ def fetch_credentials(
     Important:
       - Credentials are extracted from the FIRST source that provides any credential value.
       - Values are NOT merged per key across sources. Except resource_group, which is merged.
+      - A non-blank service_key argument is the call's own key: credentials then come only from kwargs and that key.
 
     Warning:
       - This function does NOT validate the returned credentials just parsed it from the sources.
@@ -285,17 +317,20 @@ def fetch_credentials(
     """
     config: Final = init_conf(profile)
 
+    call_service_key: Final = _non_blank_service_key(service_key)
     parsed_service_key: Final = _parse_service_key_once(
-        service_key or litellm.sap_service_key or os.environ.get(SERVICE_KEY_ENV_VAR)
+        call_service_key or litellm.sap_service_key or os.environ.get(SERVICE_KEY_ENV_VAR)
     )
     vcap_service: Final = _get_vcap_service(VCAP_AICORE_SERVICE_NAME)
 
+    kwargs_source: Final = Source("kwargs", lambda cv: _str_or_none(kwargs.get(cv.name)))
+    service_key_source: Final = Source(
+        "service key",
+        lambda cv: _resolve_credential_from_service_key(parsed_service_key, cv),
+    )
     sources: Final = [
-        Source("kwargs", lambda cv: _str_or_none(kwargs.get(cv.name))),
-        Source(
-            "service key",
-            lambda cv: _resolve_credential_from_service_key(parsed_service_key, cv),
-        ),
+        kwargs_source,
+        service_key_source,
         Source(
             "environment variables",
             lambda cv: _str_or_none(os.environ.get(f"AICORE_{cv.name.upper()}")),
@@ -316,7 +351,10 @@ def fetch_credentials(
         ),
     ]
 
-    credentials: Final = resolve_credentials(sources)
+    if call_service_key is not None:
+        _reject_unusable_call_service_key(parsed_service_key, kwargs_source, service_key_source)
+    credential_sources: Final = sources if call_service_key is None else [kwargs_source, service_key_source]
+    credentials: Final = resolve_credentials(credential_sources)
 
     resource_group: Final = resolve_resource_group(sources)
     if resource_group is not None:
