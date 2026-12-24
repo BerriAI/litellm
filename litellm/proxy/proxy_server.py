@@ -364,7 +364,7 @@ def generate_feedback_box():
 
 
 import contextlib
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from functools import cached_property, lru_cache, partial
 
@@ -6201,6 +6201,15 @@ def _config_model_id(model: object) -> str | None:
     return deployment_id(model_group=model_name, litellm_params=litellm_params)
 
 
+def _ids_of(model_ids: Iterable[str | None]) -> frozenset[str]:
+    return frozenset(model_id for model_id in model_ids if model_id is not None)
+
+
+def _ids_loaded_twice(loaded_ids: Sequence[str | None]) -> frozenset[str]:
+    seen: Final = Counter(model_id for model_id in loaded_ids if model_id is not None)
+    return frozenset(model_id for model_id, count in seen.items() if count > 1)
+
+
 def _config_model_key(model: object) -> str | None:
     entry: Final = _str_keyed(model)
     if entry is None or _explicit_config_model_id(entry) is not None:
@@ -8830,9 +8839,14 @@ class ProxyConfig:
                     )
                 ]
             )
+            still_served_ids: Final = _ids_of(_config_model_id(entry) for entry in entries) | _ids_loaded_twice(
+                loaded_ids
+            )
             served_ids: Final = tuple(
                 [
-                    None if loaded_id is None else await self._served_config_model_id(entry, raw_entry, loaded_id)
+                    None
+                    if loaded_id is None
+                    else await self._served_config_model_id(entry, raw_entry, loaded_id, still_served_ids)
                     for entry, raw_entry, loaded_id in zip(entries, raw_entries, loaded_ids)
                 ]
             )
@@ -8873,29 +8887,40 @@ class ProxyConfig:
     ) -> str:
         if fingerprint == loaded_fingerprint or self._config_entry_edited(raw_entry, model_id):
             return loaded_fingerprint
-        rebuilt: Final = await self._rebuild_config_model(entry, raw_entry, served_id=model_id, model_id=model_id)
+        rebuilt: Final = self._rebuild_config_model(entry, raw_entry, served_id=model_id, model_id=model_id)
+        await asyncio.sleep(0)
         return fingerprint if rebuilt is not None and any(rebuilt.upserted) else loaded_fingerprint
 
     def _config_entry_edited(self, raw_entry: object, model_id: str) -> bool:
         return _raw_fingerprint(raw_entry) != self._loaded_raw_config_model_fingerprints.get(model_id)
 
-    async def _served_config_model_id(self, entry: object, raw_entry: object, loaded_id: str) -> str:
+    async def _served_config_model_id(
+        self, entry: object, raw_entry: object, loaded_id: str, still_served_ids: frozenset[str]
+    ) -> str:
         current_id: Final = _config_model_id(entry)
         if current_id is None or current_id == loaded_id or llm_router is None:
             return loaded_id
-        rebuilt: Final = await self._rebuild_config_model(entry, raw_entry, served_id=loaded_id, model_id=current_id)
-        if rebuilt is None or llm_router.registry().deployment(current_id) is None:
+        served_id: Final = self._swapped_config_model_id(
+            entry,
+            raw_entry,
+            loaded_id=loaded_id,
+            current_id=current_id,
+            retire_loaded_id=loaded_id not in still_served_ids,
+        )
+        await asyncio.sleep(0)
+        return served_id
+
+    def _swapped_config_model_id(
+        self, entry: object, raw_entry: object, *, loaded_id: str, current_id: str, retire_loaded_id: bool
+    ) -> str:
+        rebuilt: Final = self._rebuild_config_model(entry, raw_entry, served_id=loaded_id, model_id=current_id)
+        if rebuilt is None or llm_router is None or llm_router.registry().deployment(current_id) is None:
             return loaded_id
+        if retire_loaded_id:
+            llm_router.apply(ChangeSet(delete=[loaded_id]))
         return current_id
 
-    async def _rebuild_config_model(
-        self, entry: object, raw_entry: object, *, served_id: str, model_id: str
-    ) -> ApplyResult | None:
-        rebuilt: Final = self._apply_config_model_rebuild(entry, raw_entry, served_id=served_id, model_id=model_id)
-        await asyncio.sleep(0)
-        return rebuilt
-
-    def _apply_config_model_rebuild(
+    def _rebuild_config_model(
         self, entry: object, raw_entry: object, *, served_id: str, model_id: str
     ) -> ApplyResult | None:
         str_keyed_entry: Final = _str_keyed(entry)

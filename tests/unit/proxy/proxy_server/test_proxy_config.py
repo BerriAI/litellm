@@ -343,16 +343,20 @@ def _served_with_api_version(registry: RouterRegistry, api_version: str) -> int:
     return sum(1 for deployment in deployments if deployment and deployment.litellm_params.api_version == api_version)
 
 
-async def _rebuilt_counts_until_done(
+def _widest_model_group(registry: RouterRegistry) -> int:
+    return max((len(registry.names(model_name, kind="ids")) for model_name in registry.names()), default=0)
+
+
+async def _snapshots_until_done(
     sync: asyncio.Task[frozenset[str] | None], registry: RouterRegistry, api_version: str
-) -> AsyncIterator[int]:
+) -> AsyncIterator[tuple[int, int]]:
     while not sync.done():
-        yield _served_with_api_version(registry, api_version)
+        yield _served_with_api_version(registry, api_version), _widest_model_group(registry)
         await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
-async def test_the_db_sync_lets_other_requests_run_between_config_model_rebuilds(
+async def test_the_db_sync_lets_requests_run_between_rebuilds_without_serving_old_and_new_values_together(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     models: Final = 8
@@ -375,12 +379,44 @@ async def test_the_db_sync_lets_other_requests_run_between_config_model_rebuilds
 
     monkeypatch.setenv("AZURE_API_VERSION", "2025-02-01-preview")
     sync: Final = asyncio.create_task(proxy_config._delete_deployment(db_models=[]))
-    counts: Final = [count async for count in _rebuilt_counts_until_done(sync, registry, "2025-02-01-preview")]
+    snapshots: Final = [snapshot async for snapshot in _snapshots_until_done(sync, registry, "2025-02-01-preview")]
     await sync
 
-    assert any(0 < count < models for count in counts)
+    assert any(0 < rebuilt < models for rebuilt, _ in snapshots)
+    assert {widest for _, widest in snapshots} == {1}
     assert len(registry.names(kind="ids")) == models
     assert _served_with_api_version(registry, "2025-02-01-preview") == models
+
+
+@pytest.mark.asyncio
+async def test_a_rebuild_keeps_the_deployment_another_config_entry_still_serves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        + "".join(
+            "  - model_name: azure-chat\n"
+            "    litellm_params:\n"
+            "      model: azure/gpt-chat\n"
+            "      api_base: https://azure.invalid\n"
+            f"      api_version: os.environ/{variable}\n"
+            for variable in ("QA_CHANGED_VERSION", "QA_KEPT_VERSION")
+        )
+    )
+    monkeypatch.setenv("QA_CHANGED_VERSION", "2025-04-01-preview")
+    monkeypatch.setenv("QA_KEPT_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+
+    monkeypatch.setenv("QA_CHANGED_VERSION", "2025-02-01-preview")
+    await proxy_config._delete_deployment(db_models=[])
+
+    served: Final = (registry.deployment(model_id) for model_id in registry.names("azure-chat", kind="ids"))
+    assert {deployment.litellm_params.api_version for deployment in served if deployment} == {
+        "2025-02-01-preview",
+        "2025-04-01-preview",
+    }
 
 
 @pytest.mark.asyncio
