@@ -916,3 +916,18 @@ def test_a_socket_fork_of_an_edited_away_deployment_names_the_one_that_serves_it
     opened: Final = _usable_session(started["session"]["litellm_session_id"], _OWNER, retained=True)
     assert opened is not None
     assert opened.session.deployment_id == "deployment-edited"
+
+
+def test_a_proxy_admin_cannot_transfer_or_join_another_keys_call(
+    client_for: _ClientFor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connector: Final = _relay_through(monkeypatch, (), speaks_first=True)
+    token: Final = _session_token(_SESSION, _OWNER)
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.route(host="api.openai.com").mock(return_value=httpx.Response(200))
+        refer: Final = client_for(_ADMIN).post(f"/v1/live/sessions/{token}/refer", json={"target_uri": "tel:+15550100"})
+
+    assert refer.status_code == 404, refer.text
+    assert not upstream.called
+    assert _close_code(client_for(_ADMIN), f"/v1/live/sessions/{token}/attach") == 1008
+    assert connector.urls == []

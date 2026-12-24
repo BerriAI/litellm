@@ -150,9 +150,14 @@ def _pinned_router_deployment(session: _LiveSession, caller: UserAPIKeyAuth) -> 
 
 
 async def _owned_target(
-    session_id: str, caller: UserAPIKeyAuth, *, retained: bool, needs_model_access: bool = True
+    session_id: str,
+    caller: UserAPIKeyAuth,
+    *,
+    retained: bool,
+    needs_model_access: bool = True,
+    any_owner: bool = False,
 ) -> _ControlTarget | None:
-    owned: Final = _usable_session(session_id, caller, retained=retained)
+    owned: Final = _usable_session(session_id, caller, retained=retained, any_owner=any_owner)
     if owned is None:
         return None
     if needs_model_access:
@@ -201,7 +206,14 @@ async def _inbound_target(session_id: str, model: str | None, caller: UserAPIKey
 
 
 async def _call_target(session_id: str, caller: UserAPIKeyAuth, action: str) -> _ControlTarget:
-    owned: Final = await _owned_target(session_id, caller, retained=False, needs_model_access=action != "hangup")
+    hangup: Final = action == "hangup"
+    owned: Final = await _owned_target(
+        session_id,
+        caller,
+        retained=False,
+        needs_model_access=not hangup,
+        any_owner=hangup and caller.user_role == LitellmUserRoles.PROXY_ADMIN,
+    )
     if owned is None:
         raise _unknown_session()
     return owned

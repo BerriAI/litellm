@@ -260,8 +260,8 @@ def test_create_answers_a_form_labelled_body_auth_already_read_with_a_415_naming
 
 @pytest.mark.parametrize(
     "transport",
-    [None, "sip", 7, {"type": "websocket"}, {"sdp": "v=0 offer"}],
-    ids=["missing", "string", "number", "unknown-type", "untyped"],
+    [None, "sip", 7, {"type": "websocket"}, {"sdp": "v=0 offer"}, {"type": ["webrtc"]}],
+    ids=["missing", "string", "number", "unknown-type", "untyped", "list-type"],
 )
 def test_create_refuses_a_transport_other_than_webrtc_or_sip_without_calling_the_provider(
     live_client: TestClient, started_sidebands: list[_LiveSession], transport: object

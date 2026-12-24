@@ -20,7 +20,7 @@ from litellm.llms.custom_httpx.http_handler import (
     header_value,
 )
 from litellm.llms.openai.live.handler import LiveAttach, LiveUpstream
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
@@ -90,7 +90,9 @@ def _session_token(session: _LiveSession, user_api_key_dict: UserAPIKeyAuth, *, 
     )
 
 
-def _owned_session(session_token: str, user_api_key_dict: UserAPIKeyAuth) -> _OwnedSession | None:
+def _owned_session(
+    session_token: str, user_api_key_dict: UserAPIKeyAuth, *, any_owner: bool = False
+) -> _OwnedSession | None:
     decrypted: Final = decrypt_value_helper(value=session_token, key="live_session_id", exception_type="debug")
     if decrypted is None:
         return None
@@ -112,8 +114,7 @@ def _owned_session(session_token: str, user_api_key_dict: UserAPIKeyAuth) -> _Ow
     if retained_until is not None and not isinstance(retained_until, int):
         return None
     token_key: Final = payload.get("key")
-    proxy_admin: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
-    if not token_key or (token_key != user_api_key_dict.token and not proxy_admin):
+    if not token_key or (token_key != user_api_key_dict.token and not any_owner):
         return None
     return _OwnedSession(
         session=_LiveSession(session_id=session_id, model=model, deployment_id=deployment_id),
@@ -122,8 +123,10 @@ def _owned_session(session_token: str, user_api_key_dict: UserAPIKeyAuth) -> _Ow
     )
 
 
-def _usable_session(session_token: str, user_api_key_dict: UserAPIKeyAuth, *, retained: bool) -> _OwnedSession | None:
-    owned: Final = _owned_session(session_token, user_api_key_dict)
+def _usable_session(
+    session_token: str, user_api_key_dict: UserAPIKeyAuth, *, retained: bool, any_owner: bool = False
+) -> _OwnedSession | None:
+    owned: Final = _owned_session(session_token, user_api_key_dict, any_owner=any_owner)
     if owned is None:
         return None
     usable_until: Final = max(owned.expires_at, owned.retained_until or 0) if retained else owned.expires_at
@@ -433,7 +436,8 @@ async def create_live_session(
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail="session.model is required")
     body, session, model = requested
     transport: Final = as_str_mapping(body.get("transport"))
-    if transport is None or transport.get("type") not in _CREATE_TRANSPORTS:
+    transport_type: Final = None if transport is None else transport.get("type")
+    if transport is None or not isinstance(transport_type, str) or transport_type not in _CREATE_TRANSPORTS:
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail="transport.type must be webrtc or sip")
     admitted: Final = await _admit_session(request, user_api_key_dict, session, model)
     deployment: Final = admitted.deployment
