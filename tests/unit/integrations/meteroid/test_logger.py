@@ -849,6 +849,33 @@ async def test_a_customer_with_credit_goes_through_after_one_wallet_check():
     ]
 
 
+@pytest.mark.parametrize(("exhausted", "admitted"), [(False, 60), (True, 0)])
+async def test_a_burst_of_a_customers_calls_shares_one_wallet_check(exhausted: bool, admitted: int):
+    wallet: Final = Wallet(delay=0.05)
+    wallet.exhausted = exhausted
+    logger: Final = _gated(wallet)
+    cache: Final = DualCache()
+
+    outcomes: Final = await asyncio.gather(*(_call_for(logger, cache=cache) for _ in range(60)), return_exceptions=True)
+
+    assert len(wallet.requests) == 1
+    assert sum(1 for outcome in outcomes if isinstance(outcome, dict)) == admitted
+
+
+async def test_a_caller_that_goes_away_does_not_cancel_the_check_others_wait_on():
+    wallet: Final = Wallet(delay=0.05)
+    logger: Final = _gated(wallet)
+    cache: Final = DualCache()
+    leaving: Final = asyncio.ensure_future(_call_for(logger, cache=cache))
+    staying: Final = asyncio.ensure_future(_call_for(logger, cache=cache))
+    await asyncio.sleep(0)
+
+    leaving.cancel()
+
+    assert await staying is not None
+    assert len(wallet.requests) == 1
+
+
 async def test_the_wallet_check_names_the_customer_by_its_alias_as_sent():
     wallet: Final = Wallet()
 

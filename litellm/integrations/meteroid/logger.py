@@ -148,6 +148,9 @@ class MeteroidLogger(CustomBatchLogger):
         self._in_flight: int = 0
         self._flushing: bool = False
         self._batch_flush_task: asyncio.Task[None] | None = None
+        # One check per customer at a time: a burst of a customer's calls before its verdict is cached would
+        # otherwise each ask Meteroid.
+        self._access_checks: Final[dict[str, asyncio.Task[AccessVerdict]]] = {}  # mutable-ok: checks running now
         self._periodic_flush_task: asyncio.Task[None] | None = (
             self._start_periodic_flush_task() if start_periodic_flush else None
         )
@@ -319,6 +322,27 @@ class MeteroidLogger(CustomBatchLogger):
         cached: Final = await cache.async_get_cache(key, local_only=True)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # DualCache leaves its reads untyped
         if isinstance(cached, AccessVerdict):
             return cached
+        # Shielded: a caller that goes away must not cancel the check the others wait on.
+        return await asyncio.shield(self._access_check(key, customer, check, cache))
+
+    def _access_check(
+        self, key: str, customer: str, check: BalanceCheck | FeatureCheck, cache: "DualCache"
+    ) -> "asyncio.Task[AccessVerdict]":
+        running: Final = self._access_checks.get(key)
+        if running is not None and running.get_loop() is asyncio.get_running_loop():
+            return running
+        started: Final = asyncio.get_running_loop().create_task(self._checked_verdict(key, customer, check, cache))
+        self._access_checks[key] = started
+        started.add_done_callback(lambda done: self._forget_access_check(key, done))
+        return started
+
+    def _forget_access_check(self, key: str, done: "asyncio.Task[AccessVerdict]") -> None:
+        if self._access_checks.get(key) is done:
+            del self._access_checks[key]
+
+    async def _checked_verdict(
+        self, key: str, customer: str, check: BalanceCheck | FeatureCheck, cache: "DualCache"
+    ) -> AccessVerdict:
         verdict: Final = await self.client.check_access(customer, check)
         if verdict.outcome == "unknown":
             verbose_logger.warning("Meteroid: Meteroid does not know %s (%s), its calls are refused", customer, check)
