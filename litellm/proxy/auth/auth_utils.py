@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import cache, lru_cache, partial
+from functools import cache, lru_cache, partial, reduce
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 from itertools import accumulate, chain, repeat
 from logging import Logger
@@ -1462,11 +1462,28 @@ _BEDROCK_BEARER: Final = _CallerCredential(
     ),
 )
 _AZURE_ENV_ENTRA_CREDENTIALS: Final = ("AZURE_USERNAME", "AZURE_CLIENT_SECRET")
+_AZURE_CALLER_TOKEN_CALL_TYPES: Final = frozenset(
+    call_type.value
+    for call_type in (
+        CallTypes.completion,
+        CallTypes.acompletion,
+        CallTypes.text_completion,
+        CallTypes.atext_completion,
+        CallTypes.embedding,
+        CallTypes.aembedding,
+        CallTypes.image_generation,
+        CallTypes.aimage_generation,
+    )
+)
 _CALLER_AZURE_CREDENTIALS: Final = (
     _CallerCredential(("api_key",), outranked_by_env=("AZURE_OPENAI_AD_TOKEN", "AZURE_USERNAME")),
+    _CallerCredential(("azure_ad_token",), call_types=_AZURE_CALLER_TOKEN_CALL_TYPES),
     _CallerCredential(("azure_ad_token",), outranked_by_env=_AZURE_ENV_ENTRA_CREDENTIALS),
     _CallerCredential(("tenant_id", "client_id", "client_secret")),
-    _CallerCredential(("azure_username", "azure_password", "client_id")),
+    _CallerCredential(
+        ("azure_username", "azure_password", "client_id"),
+        outranked_by_env=("AZURE_OPENAI_API_KEY", "AZURE_API_KEY"),
+    ),
 )
 _CALLER_VERTEX_CREDENTIALS: Final = (
     _CallerCredential(
@@ -1531,6 +1548,8 @@ _KEYLESS_PROVIDERS: Final[Mapping[str, _KeylessProvider]] = MappingProxyType(
 )
 _PROXY_HOST_CREDENTIAL_PARAMS: Final = ("aws_profile_name", "oci_key_file")
 _ROUTING_DIVERTING_PARAMS: Final = frozenset({"api_key", "api_base"})
+_CANONICAL_ROUTE_SUFFIXES: Final = ("/chat/completions", "/completions", "/embeddings", "/images/generations")
+_USER_CONFIG_FALLBACK_FIELDS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 _AGENT_WRAPPER_PREFIX: Final = re.compile(rf"^(?:{re.escape(LlmProviders.LITELLM_AGENT.value)}/)+")
 
 
@@ -1572,9 +1591,12 @@ def _route_call_types(route: str | None) -> frozenset[str]:
     mapped: Final = get_call_types_for_route(route)
     if mapped is not None:
         return frozenset(call_type.value for call_type in mapped)
-    if route.rstrip("/").endswith("/messages/count_tokens"):
+    trimmed: Final = route.rstrip("/")
+    if trimmed.endswith("/messages/count_tokens"):
         return frozenset({CallTypes.anthropic_messages.value})
-    return frozenset()
+    canonical: Final = next((suffix for suffix in _CANONICAL_ROUTE_SUFFIXES if trimmed.endswith(suffix)), None)
+    mapped_by_suffix: Final = get_call_types_for_route(canonical) if canonical is not None else None
+    return frozenset(call_type.value for call_type in mapped_by_suffix or ())
 
 
 @lru_cache(maxsize=512)
@@ -1665,9 +1687,11 @@ def _user_config_deployments(request_body: Mapping[str, object]) -> tuple[_UserC
         for key, value in (_coerce_metadata_to_dict(user_config.get("default_litellm_params")) or {}).items()
         if value is not None
     }
+    reachable: Final = _reachable_model_groups(request_body, user_config)
     model_deployments: Final = tuple(
-        _model_deployment(entry.get("model_name"), (request_params, defaults, _litellm_params(entry)))
+        _model_deployment(entry.get("model_name"), (request_params, defaults, _litellm_params(entry)), reachable)
         for entry in _mappings_in(user_config.get("model_list"))
+        if reachable is None or _serves_any(entry.get("model_name"), reachable)
     )
     search_tools: Final = tuple(
         _UserConfigDeployment(
@@ -1682,9 +1706,80 @@ def _litellm_params(entry: Mapping[str, object]) -> Mapping[str, object]:
     return _coerce_metadata_to_dict(entry.get("litellm_params")) or {}
 
 
-def _model_deployment(name: object, layers: tuple[Mapping[str, object], ...]) -> _UserConfigDeployment:
+def _reachable_model_groups(
+    request_body: Mapping[str, object], user_config: Mapping[str, object]
+) -> frozenset[str] | None:
+    """The model groups a ``user_config`` request can reach: the requested one, its aliases, and every fallback the
+    request or the config names, or None when the request names no model, so every deployment is checked."""
+    requested: Final = request_body.get("model")
+    if not isinstance(requested, str) or not requested:
+        return None
+    edges: Final = _fallback_edges(user_config)
+    defaults: Final = tuple(
+        name for name in _list_entries(user_config.get("default_fallbacks")) if isinstance(name, str)
+    )
+    seeds: Final = frozenset((requested, *request_fallback_model_names(request_body), *defaults, *edges.get("*", ())))
+    aliases: Final = _alias_targets(user_config)
+    names_bound: Final = len(seeds) + len(aliases) + sum(len(targets) for targets in edges.values()) + 1
+    return reduce(lambda reached, _: _with_next_hop(reached, edges, aliases), range(names_bound), seeds)
+
+
+def _with_next_hop(
+    reached: frozenset[str], edges: Mapping[str, tuple[str, ...]], aliases: Mapping[str, str]
+) -> frozenset[str]:
+    targets: Final = frozenset(chain.from_iterable(edges.get(group, ()) for group in reached))
+    aliased: Final = frozenset(aliases[group] for group in reached if group in aliases)
+    return reached | targets | aliased
+
+
+def _fallback_edges(user_config: Mapping[str, object]) -> Mapping[str, tuple[str, ...]]:
+    entries: Final = tuple(
+        chain.from_iterable(_mappings_in(user_config.get(field)) for field in _USER_CONFIG_FALLBACK_FIELDS)
+    )
+    pairs: Final = tuple(chain.from_iterable(entry.items() for entry in entries))
+    return MappingProxyType({group: _fallback_targets_of(group, pairs) for group, _ in pairs})
+
+
+def _fallback_targets_of(group: str, pairs: tuple[tuple[str, object], ...]) -> tuple[str, ...]:
+    targets: Final = chain.from_iterable(_list_entries(value) for pair_group, value in pairs if pair_group == group)
+    return tuple(target for target in targets if isinstance(target, str))
+
+
+def _alias_targets(user_config: Mapping[str, object]) -> Mapping[str, str]:
+    aliases: Final = _coerce_metadata_to_dict(user_config.get("model_group_alias")) or {}
+    return MappingProxyType(
+        {alias: target for alias, value in aliases.items() if isinstance(target := _alias_target(value), str)}
+    )
+
+
+def _alias_target(value: object) -> object:
+    document: Final = None if isinstance(value, str) else _coerce_metadata_to_dict(value)
+    return document.get("model") if document is not None else value
+
+
+def _list_entries(value: object) -> tuple[object, ...]:
+    return _LIST_ENTRIES.validate_python(value) if isinstance(value, list) else ()
+
+
+def _serves_any(model_name: object, groups: frozenset[str]) -> bool:
+    return isinstance(model_name, str) and any(_serves(model_name, group) for group in groups)
+
+
+def _serves(model_name: str, group: str) -> bool:
+    return model_name == group or ("*" in model_name and _wildcard_pattern(model_name).fullmatch(group) is not None)
+
+
+@lru_cache(maxsize=256)
+def _wildcard_pattern(model_name: str) -> re.Pattern[str]:
+    return re.compile(".*".join(map(re.escape, model_name.split("*"))))
+
+
+def _model_deployment(
+    name: object, layers: tuple[Mapping[str, object], ...], reachable: frozenset[str] | None
+) -> _UserConfigDeployment:
     model: Final = layers[-1].get("model")
-    if isinstance(model, str) and _wildcards_the_provider(model):
+    served_models: Final = _served_models(model, name, reachable)
+    if served_models is None:
         return _UserConfigDeployment(
             name,
             (),
@@ -1697,8 +1792,7 @@ def _model_deployment(name: object, layers: tuple[Mapping[str, object], ...]) ->
         )
     )
     resolved: Final = tuple(
-        _resolve_provider(model, provider, layers) if isinstance(model, str) else (provider, None)
-        for provider in declared or (None,)
+        chain.from_iterable(_resolved_providers(served, declared, layers) for served in served_models)
     )
     replaced: Final = next((swapped for _, swapped in resolved if swapped is not None), None)
     if replaced is not None:
@@ -1709,7 +1803,25 @@ def _model_deployment(name: object, layers: tuple[Mapping[str, object], ...]) ->
             f"names an endpoint for which the proxy's own {replaced} key replaces the one it carries. "
             f"Name the provider in its model, such as '{replaced}/<model>', instead.",
         )
-    return _UserConfigDeployment(name, tuple(provider for provider, _ in resolved), layers)
+    return _UserConfigDeployment(name, tuple(provider for provider, _ in resolved) or declared or (None,), layers)
+
+
+def _resolved_providers(
+    served: str, declared: tuple[str, ...], layers: tuple[Mapping[str, object], ...]
+) -> tuple[tuple[str | None, str | None], ...]:
+    return tuple(_resolve_provider(served, provider, layers) for provider in declared or (None,))
+
+
+def _served_models(model: object, name: object, reachable: frozenset[str] | None) -> tuple[str, ...] | None:
+    """The model strings the deployment's calls resolve their provider from: its own model, or for a ``*`` model the
+    groups it serves, which the router substitutes for it. None when that set is open."""
+    if not isinstance(model, str):
+        return ()
+    if not _wildcards_the_provider(model):
+        return (model,)
+    if model != "*" or reachable is None or not isinstance(name, str):
+        return None
+    return tuple(group for group in sorted(reachable) if _serves(name, group))
 
 
 def _wildcards_the_provider(model: str) -> bool:

@@ -4,6 +4,7 @@ Unit tests for auth_utils functions related to rate limiting and customer ID ext
 
 import base64
 import json
+from functools import partial
 import os
 import traceback
 import logging
@@ -632,7 +633,6 @@ def proxy_holds_no_self_hosted_keys(monkeypatch: pytest.MonkeyPatch) -> None:
             id="a_role_the_proxy_already_runs_as_signs_with_its_identity",
         ),
         pytest.param({"model": "sap/gpt-5.4-mini", "api_key": "caller-key"}, id="sap_key_that_is_no_service_key"),
-        pytest.param({"model": "*", "api_key": "caller-key"}, id="wildcard_model_lets_the_request_pick_the_provider"),
         pytest.param({"model": "*-mini", "api_key": "caller-key"}, id="unprefixed_pattern_lets_the_request_pick_the_provider"),
         pytest.param(
             {"model": "litellm_agent/vertex_ai/gemini-3.8-flash", "api_key": "caller-key"},
@@ -8393,6 +8393,12 @@ def test_a_search_tool_that_takes_no_key_is_allowed_without_one(proxy_holds_no_s
             id="aws_env_role_outranks_keys",
         ),
         pytest.param(
+            _one_deployment({"model": "azure/gpt-5.4-mini", "azure_username": "u", "azure_password": "p", "client_id": "c"}),
+            "AZURE_API_KEY",
+            "/v1/responses",
+            id="azure_env_key_outranks_caller_user_credentials",
+        ),
+        pytest.param(
             {"user_config": {"search_tools": [{"search_tool_name": "caller-search", "litellm_params": {"search_provider": "duckduckgo"}}]}},
             "DUCKDUCKGO_API_BASE",
             "/v1/search",
@@ -8469,6 +8475,12 @@ def test_a_dataforseo_search_tool_counts_only_a_login_and_password_key(
             "/v1/chat/completions",
             id="sagemaker_keys_beside_a_bedrock_bearer_it_never_reads",
         ),
+        pytest.param(
+            _one_deployment({"model": "azure/gpt-5.4-mini", "azure_ad_token": "caller"}),
+            {"AZURE_TENANT_ID": "t", "AZURE_CLIENT_ID": "c", "AZURE_CLIENT_SECRET": "s"},
+            "/v1/chat/completions",
+            id="azure_token_on_chat_beside_the_proxys_entra_client",
+        ),
     ),
 )
 def test_a_proxy_credential_the_provider_does_not_read_does_not_block_the_callers(
@@ -8506,9 +8518,83 @@ def test_the_default_env_reader_sees_a_proxy_credential_that_outranks_the_caller
 
 @pytest.mark.parametrize(
     "route",
-    ("/v1beta/models/caller-model:generateContent", "/v1/messages/count_tokens"),
+    (
+        "/v1beta/models/caller-model:generateContent",
+        "/v1/messages/count_tokens",
+        "/openai/deployments/caller/deployment/chat/completions",
+    ),
 )
 def test_a_bedrock_bearer_counts_on_calls_that_send_it(route: str, proxy_holds_no_self_hosted_keys: None) -> None:
     request_body: Final = _one_deployment({"model": _BEDROCK_MODEL, "api_key": "caller-bearer"})
 
     assert _check_user_config(request_body, route=route) is True
+
+
+def _two_groups(**user_config: object) -> Mapping[str, object]:
+    keyed: Final = {"model_name": "caller-model", "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "own"}}
+    keyless: Final = {"model_name": "spare-model", "litellm_params": {"model": "openai/gpt-5.4-mini"}}
+    return {"user_config": {"model_list": [keyed, keyless], **user_config}}
+
+
+def test_a_keyless_deployment_the_request_cannot_reach_does_not_refuse_it(proxy_holds_no_self_hosted_keys: None) -> None:
+    assert _check_user_config(_two_groups()) is True
+
+
+@pytest.mark.parametrize(
+    "request_body",
+    (
+        pytest.param(_two_groups(fallbacks=[{"caller-model": ["spare-model"]}]), id="config_fallback"),
+        pytest.param(_two_groups(context_window_fallbacks=[{"caller-model": ["spare-model"]}]), id="context_window_fallback"),
+        pytest.param(_two_groups(default_fallbacks=["spare-model"]), id="default_fallback"),
+        pytest.param(_two_groups(fallbacks=[{"*": ["spare-model"]}]), id="catch_all_fallback"),
+        pytest.param({**_two_groups(), "fallbacks": ["spare-model"]}, id="request_fallback"),
+    ),
+)
+def test_a_keyless_deployment_a_fallback_reaches_refuses_the_request(
+    request_body: Mapping[str, object], proxy_holds_no_self_hosted_keys: None
+) -> None:
+    with pytest.raises(ValueError, match="'spare-model' carries no openai credential of its own"):
+        _check_user_config(request_body)
+
+
+def test_a_keyless_deployment_an_alias_reaches_refuses_the_request(proxy_holds_no_self_hosted_keys: None) -> None:
+    request_body: Final = {**_two_groups(model_group_alias={"alias-model": "spare-model"}), "model": "alias-model"}
+
+    with pytest.raises(ValueError, match="'spare-model' carries no openai credential of its own"):
+        reject_user_config_deployments_on_proxy_credentials(
+            request_body, "/v1/chat/completions", proxy_holds=_reads_the_proxy_env_now
+        )
+
+
+@pytest.mark.parametrize(
+    ("requested_model", "allowed"),
+    (
+        pytest.param("gpt-5.4-mini", True, id="a_provider_that_takes_the_key"),
+        pytest.param("vertex_ai/gemini-3.8-flash", False, id="a_provider_that_ignores_the_key"),
+    ),
+)
+def test_a_catch_all_deployment_is_checked_as_the_provider_of_the_model_it_serves(
+    requested_model: str, allowed: bool, proxy_holds_no_self_hosted_keys: None
+) -> None:
+    request_body: Final = {
+        "model": requested_model,
+        "user_config": {"model_list": [{"model_name": "*", "litellm_params": {"model": "*", "api_key": "caller-key"}}]},
+    }
+    check: Final = partial(
+        reject_user_config_deployments_on_proxy_credentials,
+        request_body,
+        "/v1/chat/completions",
+        proxy_holds=_reads_the_proxy_env_now,
+    )
+    if allowed:
+        check()
+    else:
+        with pytest.raises(ValueError, match="carries no vertex_ai credential of its own"):
+            check()
+
+
+def test_a_request_naming_no_model_checks_every_deployment(proxy_holds_no_self_hosted_keys: None) -> None:
+    with pytest.raises(ValueError, match="'spare-model' carries no openai credential of its own"):
+        reject_user_config_deployments_on_proxy_credentials(
+            _two_groups(), "/v1/chat/completions", proxy_holds=_reads_the_proxy_env_now
+        )
