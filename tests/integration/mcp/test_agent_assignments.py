@@ -15,6 +15,7 @@ from integration._support.auth_accounts import (
     delete_row,
     grants_of,
     joined_pod,
+    key_hash,
     key_holder,
     permission_id,
     permission_of,
@@ -27,11 +28,19 @@ from integration._support.auth_accounts import (
     while_row_is_locked,
     write_grants,
 )
+from integration._support.auth_profiles import local_pod
 from integration._support.client import Gateway, Scenario, list_value, object_value, string_value
 from integration._support.database import read_rows, write_rows
 from integration._support.database_relay import database_relay, held_statement_relay, plaintext_database_url
 from psycopg import sql
 from pydantic import JsonValue
+
+from litellm.proxy import proxy_server
+from litellm.proxy._types import LitellmUserRoles, ProxyException, RegenerateKeyRequest, UserAPIKeyAuth
+from litellm.proxy.auth.litellm_license import LicenseCheck
+from litellm.proxy.management_endpoints.key_management_endpoints import regenerate_key_fn
+from litellm.proxy.management_helpers.bulk_user_creation import bulk_create_users
+from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkNewUserItem
 
 _AGENTS: Final = "LiteLLM_AgentsTable"
 _PERMISSIONS: Final = "LiteLLM_ObjectPermissionTable"
@@ -401,7 +410,60 @@ def test_an_org_admin_cannot_put_a_new_users_key_on_an_agent_with_an_account(
 
     one: Final = pod.request("POST", "/user/new", {**user, "user_email": f"{uuid.uuid4().hex}@berri.ai"}, key=admin)
     assert one.status_code == 403 and _ADMINS_ONLY in one.text, one.text
+    bulk: Final = pod.request(
+        "POST", "/management/v1/users/bulk", {"users": [{**user, "auto_create_key": True}]}, key=admin
+    )
+    assert bulk.status_code in (401, 403), bulk.text
+    edit: Final = pod.request("POST", "/key/bulk_update", {"keys": [{"key": admin, "agent_id": agent}]}, key=admin)
+    assert edit.status_code in (401, 403), edit.text
     assert _keys_on(agent) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_non_admin_bulk_row_and_regenerate_refuse_the_agent_account(
+    pod: Gateway, scenario: Scenario, tickets: Tickets, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No non-admin request reaches the bulk route, and regenerate needs a license, so both are called directly."""
+    server: Final = tickets.server
+    agent: Final = _agent(scenario, {"mcp_servers": [server], "mcp_auth_profiles": {server: "build"}})
+    plain: Final = _agent(scenario, {"mcp_servers": [server]})
+    user: Final = scenario.user(user_role="internal_user")
+    own: Final = scenario.key(user_id=user)
+    caller: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id=user, api_key=key_hash(own))
+    refused_user: Final = f"integration-{uuid.uuid4().hex}"
+    created_user: Final = f"integration-{uuid.uuid4().hex}"
+    before: Final = row_of(key_holder(own))
+
+    async with local_pod(monkeypatch) as worker:
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        answer: Final = await bulk_create_users(
+            users=[
+                BulkNewUserItem(user_id=refused_user, agent_id=agent, auto_create_key=True),
+                BulkNewUserItem(user_id=created_user, agent_id=plain, auto_create_key=True),
+            ],
+            user_api_key_dict=caller,
+            prisma_client=worker.client,
+            license_check=LicenseCheck(),
+            litellm_proxy_admin_name="default_user_id",
+            user_api_key_cache=worker.cache,
+        )
+        scenario.cleanups.callback(scenario.delete_user, created_user)
+        with pytest.raises(ProxyException) as refused:
+            await regenerate_key_fn(
+                key=None,
+                data=RegenerateKeyRequest(key=own, agent_id=agent),
+                user_api_key_dict=caller,
+                litellm_changed_by=None,
+            )
+
+    (first, second) = answer.data
+    assert not first.success and _ADMINS_ONLY in str(first.error), first
+    assert second.success and second.key is not None, second
+    assert read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (refused_user,)) == []
+    assert refused.value.code == "403" and _ADMINS_ONLY in refused.value.message
+    assert row_of(key_holder(own)) == before
+    assert _keys_on(agent) == 0
+    assert _keys_on(plain) == 1
 
 
 def test_an_unreadable_agent_permission_refuses_the_key(pod: Gateway, scenario: Scenario, tickets: Tickets) -> None:
