@@ -294,6 +294,7 @@ from litellm.types.utils import (
     EmbeddingResponse,
     FailureLoggedCost,
     GuardrailStatus,
+    ImageObject,
     ImageResponse,
     LiteLLMBatch,
     LiteLLMLoggingBaseClass,
@@ -908,6 +909,22 @@ class BilledRoundsDispatch:
 
 def _fixed_margin(cost_breakdown: CostBreakdown | None) -> float:
     return 0.0 if cost_breakdown is None else cost_breakdown.get("margin_fixed_amount", 0.0)
+
+
+def _without_image_edit_state(result: object) -> object:
+    """An image response for loggers, its images without the opaque edit state the caller sends back on the next edit."""
+    if not isinstance(result, ImageResponse) or not any(
+        isinstance(image, ImageObject) and image.encrypted_edit_state is not None for image in result.data or ()
+    ):
+        return result
+    return result.model_copy(
+        update={
+            "data": [
+                image.model_copy(update={"encrypted_edit_state": None}) if isinstance(image, ImageObject) else image
+                for image in result.data or ()
+            ]
+        }
+    )
 
 
 def _timestamp_seconds(moment: object) -> float | None:
@@ -5476,7 +5493,7 @@ class Logging(LiteLLMLoggingBaseClass):
         try:
             with post_response_phase(), outside_mirrored_call(), self._parent_otel_span_anchored():
                 return self._success_handler_body(
-                    result=result,
+                    result=_without_image_edit_state(result),
                     start_time=start_time,
                     end_time=end_time,
                     cache_hit=cache_hit,
@@ -6117,7 +6134,7 @@ class Logging(LiteLLMLoggingBaseClass):
         try:
             with post_response_phase(), outside_mirrored_call(), self._parent_otel_span_anchored():
                 return await self._async_success_handler_body(
-                    result=self._batch_apart_from_the_response_sent_to_the_client(result),
+                    result=_without_image_edit_state(self._batch_apart_from_the_response_sent_to_the_client(result)),
                     start_time=start_time,
                     end_time=end_time,
                     cache_hit=cache_hit,
