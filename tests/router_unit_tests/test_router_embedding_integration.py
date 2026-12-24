@@ -386,15 +386,6 @@ class TestRouterEmbeddingIntegration:
             mock_aembedding.assert_called_once()
 
     def test_sync_embedding_respects_model_access_group_scoping(self, monkeypatch):
-        """
-        Regression test for #31260: sync Router._embedding must forward the
-        caller's request_kwargs to deployment selection. Without the forward,
-        _filter_deployments_by_model_access_groups short-circuits
-        (request_kwargs is None) and every deployment in the model group is
-        treated as globally accessible. random.choice is forced to the last
-        candidate so an unfiltered deployment list fails this test
-        deterministically instead of on 50% of runs.
-        """
         model_list = [
             {
                 "model_name": "grouped-embed",
@@ -430,8 +421,6 @@ class TestRouterEmbeddingIntegration:
             metadata={"user_api_key_auth": engineering_auth},
         )
 
-        # The finance deployment must have been filtered out; only the
-        # engineering deployment can be selected.
         assert mock_embedding.call_args[1]["api_key"] == "eng-key"
 
     def test_embedding_with_timeout_from_router(self):

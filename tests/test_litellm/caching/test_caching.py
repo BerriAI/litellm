@@ -256,14 +256,6 @@ def test_exact_cache_key_includes_anthropic_messages_params(anthropic_param):
 
 
 def test_sync_get_cache_forwards_metadata_subset_to_backend():
-    """
-    Regression test for #31260: the sync cache read path used to flatten
-    metadata to {}, so semantic-cache backends never saw the caller's auth
-    context (team id / user_api_key_auth) on a get, while the write path and
-    the async read path forwarded full metadata. The metadata subset must be
-    preserved so sync semantic-cache lookups can scope and authenticate the
-    same way async ones do.
-    """
     cache = Cache(type=LiteLLMCacheType.LOCAL)
     backend = MagicMock()
     backend.get_cache.return_value = None
