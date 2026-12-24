@@ -1,5 +1,5 @@
 """
-Nebius Chat Completions API - Transformation
+Nebius Token Factory Chat Completions API - Transformation
 
 This is OpenAI compatible - no translation needed / occurs
 """
@@ -63,7 +63,7 @@ def _reasoning_effort_param(
 
 
 class NebiusConfig(OpenAIGPTConfig):
-    API_BASE_URL: Final = "https://api.studio.nebius.ai/v1"
+    API_BASE_URL: Final = "https://api.tokenfactory.nebius.com/v1"
 
     @staticmethod
     def get_api_key(api_key: str | None = None) -> str | None:

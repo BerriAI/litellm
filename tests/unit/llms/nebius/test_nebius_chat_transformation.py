@@ -45,7 +45,7 @@ class TestNebiusConfig:
         assert result["Authorization"] == f"Bearer {api_key}"
         assert result["Content-Type"] == "application/json"
 
-        assert NebiusConfig.get_api_base() == "https://api.studio.nebius.ai/v1"
+        assert NebiusConfig.get_api_base() == "https://api.tokenfactory.nebius.com/v1"
 
     @pytest.mark.respx()
     def test_nebius_completion_mock(self, respx_mock):
@@ -109,7 +109,7 @@ class TestNebiusConfig:
         assert "Hey from LiteLLM" in response.choices[0].message.content
 
 
-DEFAULT_CHAT_URL: Final = "https://api.studio.nebius.ai/v1/chat/completions"
+TOKEN_FACTORY_CHAT_URL: Final = "https://api.tokenfactory.nebius.com/v1/chat/completions"
 
 
 def _chat_response(model: str) -> dict[str, object]:
@@ -125,7 +125,7 @@ def _chat_response(model: str) -> dict[str, object]:
 
 def _sent_body(model: str, **params: object) -> Mapping[str, object]:
     with respx.mock() as upstream:
-        route: Final = upstream.post(DEFAULT_CHAT_URL).respond(200, json=_chat_response(model))
+        route: Final = upstream.post(TOKEN_FACTORY_CHAT_URL).respond(200, json=_chat_response(model))
         litellm.completion(
             model=f"nebius/{model}",
             messages=[{"role": "user", "content": "What is 2+2?"}],
@@ -158,35 +158,15 @@ def _first_model(*, reasoning: bool, declares_none: bool | None = None) -> str:
     )
 
 
-def test_nebius_chat_keeps_the_default_host_with_bearer_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nebius_chat_goes_to_token_factory_with_bearer_auth(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("NEBIUS_API_BASE", raising=False)
     monkeypatch.setenv("NEBIUS_API_KEY", "nebius-env-key")
     with respx.mock() as upstream:
-        route: Final = upstream.post(DEFAULT_CHAT_URL).respond(200, json=_chat_response("moonshotai/Kimi-K3"))
+        route: Final = upstream.post(TOKEN_FACTORY_CHAT_URL).respond(200, json=_chat_response("moonshotai/Kimi-K3"))
         litellm.completion(model="nebius/moonshotai/Kimi-K3", messages=[{"role": "user", "content": "Hi"}])
 
     assert route.calls.last.request.headers["Authorization"] == "Bearer nebius-env-key"
     assert json.loads(route.calls.last.request.content)["model"] == "moonshotai/Kimi-K3"
-
-
-@pytest.mark.parametrize("configured_by", ["api_base", "NEBIUS_API_BASE"])
-def test_nebius_chat_goes_to_token_factory_when_configured(monkeypatch: pytest.MonkeyPatch, configured_by: str) -> None:
-    token_factory: Final = "https://api.tokenfactory.nebius.com/v1"
-    monkeypatch.delenv("NEBIUS_API_BASE", raising=False)
-    if configured_by == "NEBIUS_API_BASE":
-        monkeypatch.setenv("NEBIUS_API_BASE", token_factory)
-    with respx.mock() as upstream:
-        route: Final = upstream.post(f"{token_factory}/chat/completions").respond(
-            200, json=_chat_response("moonshotai/Kimi-K3")
-        )
-        litellm.completion(
-            model="nebius/moonshotai/Kimi-K3",
-            messages=[{"role": "user", "content": "Hi"}],
-            api_key="nebius-test-key",
-            api_base=token_factory if configured_by == "api_base" else None,
-        )
-
-    assert route.called
 
 
 def test_nebius_api_base_env_overrides_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -202,10 +182,10 @@ def test_nebius_api_base_env_overrides_the_default(monkeypatch: pytest.MonkeyPat
     assert route.called
 
 
-def test_nebius_embedding_keeps_the_default_host(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nebius_embedding_goes_to_token_factory(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("NEBIUS_API_BASE", raising=False)
     with respx.mock() as upstream:
-        route: Final = upstream.post("https://api.studio.nebius.ai/v1/embeddings").respond(
+        route: Final = upstream.post("https://api.tokenfactory.nebius.com/v1/embeddings").respond(
             200,
             json={
                 "object": "list",
@@ -343,7 +323,7 @@ def test_nebius_rounds_reasoning_effort_the_way_each_deployment_configured() -> 
         ]
     )
     with respx.mock() as upstream:
-        route: Final = upstream.post(DEFAULT_CHAT_URL).respond(200, json=_chat_response(model))
+        route: Final = upstream.post(TOKEN_FACTORY_CHAT_URL).respond(200, json=_chat_response(model))
         for model_name in ("rounds-down", "rounds-by-default"):
             router.completion(model=model_name, messages=[{"role": "user", "content": "Hi"}], reasoning_effort="xhigh")
 
@@ -422,7 +402,7 @@ def test_a_sibling_deployments_declared_levels_leave_the_nebius_request_alone() 
         ]
     )
     with respx.mock() as upstream:
-        route: Final = upstream.post(DEFAULT_CHAT_URL).respond(200, json=_chat_response(model))
+        route: Final = upstream.post(TOKEN_FACTORY_CHAT_URL).respond(200, json=_chat_response(model))
         router.completion(model="sibling", messages=[{"role": "user", "content": "Hi"}], reasoning_effort="medium")
 
     assert json.loads(route.calls.last.request.content)["reasoning_effort"] == "medium"
@@ -439,7 +419,7 @@ def test_a_sibling_deployment_marked_non_reasoning_leaves_the_nebius_request_alo
         ]
     )
     with respx.mock() as upstream:
-        route: Final = upstream.post(DEFAULT_CHAT_URL).respond(200, json=_chat_response(model))
+        route: Final = upstream.post(TOKEN_FACTORY_CHAT_URL).respond(200, json=_chat_response(model))
         router.completion(model="sibling", messages=[{"role": "user", "content": "Hi"}], reasoning_effort="high")
 
     assert json.loads(route.calls.last.request.content)["reasoning_effort"] == "high"
@@ -451,7 +431,7 @@ def test_nebius_responses_reasoning_effort_reaches_the_chat_bridge_rounded() -> 
         m for m in _models_declaring_reasoning_levels() if "xhigh" not in _catalog_rows()[m]["reasoning_effort_levels"]
     )
     with respx.mock() as upstream:
-        route: Final = upstream.post(DEFAULT_CHAT_URL).respond(200, json=_chat_response(model))
+        route: Final = upstream.post(TOKEN_FACTORY_CHAT_URL).respond(200, json=_chat_response(model))
         litellm.responses(
             model=f"nebius/{model}", input="What is 2+2?", reasoning={"effort": "xhigh"}, api_key="nebius-test-key"
         )
@@ -477,10 +457,10 @@ def test_nebius_hides_catalog_models_past_their_deprecation_date() -> None:
     assert retired.isdisjoint(litellm.get_valid_models(custom_llm_provider="nebius"))
 
 
-def test_nebius_lists_models_from_the_provider_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nebius_lists_models_from_the_token_factory_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("NEBIUS_API_BASE", raising=False)
     with respx.mock() as upstream:
-        route: Final = upstream.get("https://api.studio.nebius.ai/v1/models").mock(
+        route: Final = upstream.get("https://api.tokenfactory.nebius.com/v1/models").mock(
             return_value=httpx.Response(
                 200, json={"object": "list", "data": [{"id": "moonshotai/Kimi-K3"}, {"id": "acme/new-model"}]}
             )
