@@ -7,10 +7,12 @@ from litellm.cost.shared.rust_routes import (
     rust_azure_assistant_tools_cost,
     rust_guardrail_cost_by_unit,
     rust_image_cost,
+    rust_image_tool_token_cost,
     rust_returned_image_cost,
     rust_vector_store_search_cost,
     rust_rerank_cost,
     rust_search_cost,
+    rust_session_meter_cost,
     rust_speech_cost,
     rust_token_kind_cost,
     rust_transcription_cost,
@@ -147,3 +149,31 @@ def test_runwayml_bills_each_returned_image_at_its_resolution_tier(ratio: str, t
     cost: Final = rust_image_cost("gen4_image", "runwayml", {"returned_images": 2, "ratio": ratio})
 
     assert cost == 2 * tier_prices[f"output_cost_per_image_{tier}"]
+
+
+def test_session_voice_seconds_bill_at_the_first_named_row_that_lists_a_second_price() -> None:
+    second_price: Final = litellm.model_cost["xai/grok-voice-3.0"]["input_cost_per_second"]
+
+    cost: Final = rust_session_meter_cost(
+        (None, "a-voice-model-no-row-names", "xai/grok-voice-3.0"), "xai", {"voice": {"secs": 2, "nanos": 500_000_000}}
+    )
+
+    assert cost == pytest.approx(2.5 * second_price)
+
+
+def test_session_on_a_model_no_row_names_is_left_to_python() -> None:
+    assert rust_session_meter_cost(("a-voice-model-no-row-names",), "xai", {"voice": {"secs": 2, "nanos": 0}}) is None
+
+
+def test_image_tool_tokens_bill_each_type_at_its_own_price_on_the_tool_models_row() -> None:
+    row: Final = litellm.model_cost["gpt-image-1"]
+
+    assert rust_image_tool_token_cost("gpt-image-1", "openai", 10, 20, 0, 30) == pytest.approx(
+        10 * row["input_cost_per_token"]
+        + 20 * row["input_cost_per_image_token"]
+        + 30 * row["output_cost_per_image_token"]
+    )
+
+
+def test_image_tool_that_reports_no_tokens_is_left_to_python() -> None:
+    assert rust_image_tool_token_cost("gpt-image-1", "openai", 0, 0, 0, 0) is None

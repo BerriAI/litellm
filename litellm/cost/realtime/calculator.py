@@ -22,7 +22,7 @@ from litellm.cost.shared.model_resolution import cost_map_entry_prices_anything
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.response_usage import attribute_value as _attribute_value
 from litellm.cost.shared.response_usage import get_usage_object
-from litellm.cost.shared.rust_routes import rust_session_meter_cost
+from litellm.cost.shared.rust_routes import rust_session_meter_cost, rust_token_kind_cost
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.transcription.calculator import ADDON_PRICING_MODELS as _ADDON_PRICING_MODELS
 from litellm.cost.transcription.pricing import first_declared_transcription_rate as _first_declared_transcription_rate
@@ -527,6 +527,11 @@ def _candidate_realtime_token_costs(
     data_residency: str | None,
 ) -> tuple[float, float] | None:
     try:
+        rust_costs: Final = rust_token_kind_cost(
+            "tokens", model_name, custom_llm_provider, combined_usage_object, data_residency=data_residency
+        )
+        if rust_costs is not None:
+            return rust_costs
         return generic_cost_per_token(
             model=model_name,
             usage=combined_usage_object,
