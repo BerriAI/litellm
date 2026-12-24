@@ -361,6 +361,16 @@ def test_a_same_named_alias_to_the_same_group_keeps_the_anthropic_listing(target
     assert claude_code_requested_group(view[SONNET_EU], router, None) == "claude-sonnet-5-6-eu"
 
 
+def test_a_visible_alias_of_another_name_neither_takes_the_anthropic_name_nor_stops_its_listing():
+    router = Router(
+        model_list=[_deployment(SONNET_EU, "claude-sonnet-5-6-eu")], model_group_alias={"sonnet-eu": SONNET_EU}
+    )
+    entries = ((SONNET_EU, SONNET_EU), ("sonnet-eu", SONNET_EU))
+
+    assert dict(ClaudeCodeRoutingNames(router).listed_anthropic_names(entries)) == {SONNET_EU: "claude-sonnet-5-6-eu"}
+    assert claude_code_requested_group("claude-sonnet-5-6-eu", router, None) == SONNET_EU
+
+
 def test_two_groups_sharing_an_anthropic_name_resolve_to_the_first_deployment_at_list_and_request():
     router = Router(model_list=[_deployment("first", "claude-shared"), _deployment("second", "claude-shared")])
     entries = (("second", "second"), ("first", "first"))

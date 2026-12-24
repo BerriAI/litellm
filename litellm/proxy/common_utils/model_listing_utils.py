@@ -169,11 +169,13 @@ def _anthropic_name(deployment: Mapping[str, object]) -> str | None:
 @lru_cache(maxsize=1)
 def _anthropic_names(llm_router: Router, registry_version: int) -> Mapping[str, tuple[_AnthropicNamed, ...]]:
     public_ids: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, _NO_SETTINGS)
+    registry: Final = llm_router.registry()
+    aliases: Final = registry.aliases()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # registry().aliases() is the untyped model_group_alias dict
     named: Final = sorted(
         (
             (name, _AnthropicNamed(deployment, public_ids.get(deployment["model_name"], deployment["model_name"])))
-            for deployment in llm_router.registry().deployments() or ()
-            if (name := _anthropic_name(deployment)) is not None
+            for deployment in registry.deployments() or ()
+            if deployment["model_name"] not in aliases and (name := _anthropic_name(deployment)) is not None
         ),
         key=lambda pair: pair[0],
     )
