@@ -6531,6 +6531,30 @@ class TestHostedWebSearchReplay:
 
         assert error.value.status_code == 400
 
+    @pytest.mark.parametrize(
+        ("search", "param"),
+        (
+            ({"status": "completed", "note": object()}, "input[1].note"),
+            ({"action": {"type": "search", "query": "litellm release", "note": object()}}, "input[1].action.note"),
+        ),
+        ids=("item-key", "action-key"),
+    )
+    def test_names_the_extra_key_of_a_partial_search_holding_a_value_nothing_can_serialize(
+        self, search: Mapping[str, object], param: str
+    ) -> None:
+        with pytest.raises(
+            litellm.BadRequestError, match=re.escape(f"{param}: input was not a valid JSON value")
+        ) as error:
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[
+                    {"role": "user", "content": "Search for the latest release"},
+                    {"type": "web_search_call", **search},
+                ],
+                responses_api_request={},
+            )
+
+        assert error.value.param == param
+
     def test_replays_a_partial_search_whose_action_is_an_sdk_object(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=[
