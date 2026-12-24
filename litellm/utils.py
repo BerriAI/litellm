@@ -102,6 +102,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     parse_allowed_tools_tool_choice_or_refuse,
 )
 from litellm.litellm_core_utils.attempt_settlement import mark_attempt_answered
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
     apply_best_effort_alias,
@@ -903,7 +904,7 @@ def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, obje
             )
         return None
     mode: Final = credential.credential_values.get("anthropic_auth_type")
-    if mode == "claude_code_per_user":
+    if credential.credential_values == {"anthropic_auth_type": "claude_code_per_user"}:
         raise BadRequestError(
             message="This personal connection requires the local Claude Code client. Use lite claude --user-connection.",
             model=None,
@@ -925,7 +926,11 @@ def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, obje
         else values
     )
     return MappingProxyType(
-        {key: value for key, value in resolved.items() if key not in kwargs and key != "github_copilot_app_private_key"}
+        {
+            key: value
+            for key, value in resolved.items()
+            if is_blank_credential(kwargs.get(key)) and key != "github_copilot_app_private_key"
+        }
     )
 
 
@@ -1083,7 +1088,8 @@ def load_credentials_from_list(kwargs: dict[str, object], call_type: str | None 
 
 
 def resolved_api_key_update(kwargs: Mapping[str, object], call_type: str | None = None) -> Mapping[str, object]:
-    return _api_key_update(_secret_for_api_key(kwargs, _stored_credential_values(kwargs) or {}, call_type=call_type))
+    credential_values: Final = _stored_credential_values(kwargs) or {}
+    return _api_key_update(_secret_for_api_key(kwargs, credential_values, call_type=call_type), credential_values)
 
 
 async def aresolved_api_key_update(kwargs: Mapping[str, object], call_type: str | None = None) -> Mapping[str, object]:
@@ -1092,11 +1098,16 @@ async def aresolved_api_key_update(kwargs: Mapping[str, object], call_type: str 
         partial(_secret_for_api_key, kwargs, credential_values, call_type=call_type),
         _api_key_after_credentials(kwargs, credential_values),
     )
-    return _api_key_update(secret)
+    return _api_key_update(secret, credential_values)
 
 
-def _api_key_update(secret: str | None) -> Mapping[str, object]:
-    return MappingProxyType({} if secret is None else {"api_key": secret})
+def _api_key_update(secret: str | None, credential_values: Mapping[str, object]) -> Mapping[str, object]:
+    if secret is None:
+        return MappingProxyType({})
+    checked_upstream: Final = {
+        key: credential_values[key] for key in API_KEY_UPSTREAM_PARAMS if key in credential_values
+    }
+    return MappingProxyType({**checked_upstream, "api_key": secret})
 
 
 async def acredential_updates(kwargs: Mapping[str, object], call_type: str | None = None) -> Mapping[str, object]:
@@ -1108,7 +1119,7 @@ async def acredential_updates(kwargs: Mapping[str, object], call_type: str | Non
 
 
 def _api_key_after_credentials(kwargs: Mapping[str, object], credential_values: Mapping[str, object]) -> object:
-    return kwargs.get("api_key", credential_values.get("api_key"))
+    return credential_values["api_key"] if "api_key" in credential_values else kwargs.get("api_key")
 
 
 def _credential_updates(
@@ -1139,7 +1150,10 @@ def _secret_for_api_key(
         upstream=MappingProxyType(
             {
                 "model": kwargs.get("model"),
-                **{key: kwargs.get(key, credential_values.get(key)) for key in API_KEY_UPSTREAM_PARAMS},
+                **{
+                    key: credential_values[key] if key in credential_values else kwargs.get(key)
+                    for key in API_KEY_UPSTREAM_PARAMS
+                },
             }
         ),
     )
@@ -5017,7 +5031,15 @@ def _sets_video_price_per_second(value: Mapping[str, object]) -> bool:
     return any(value.get(name) is not None for name in ("output_cost_per_second", "output_cost_per_video_per_second"))
 
 
-def base_fields_replaced_by(value: Mapping[str, object]) -> frozenset[str]:
+def _has_search_tiers(value: Mapping[str, object]) -> bool:
+    tiers: Final = as_object_list(value.get("tiered_pricing"))
+    first_tier: Final = as_str_mapping(tiers[0]) if tiers else None
+    return first_tier is not None and "max_results_range" in first_tier
+
+
+def base_fields_replaced_by(
+    value: Mapping[str, object], previous: Mapping[str, object] | None = None
+) -> frozenset[str]:
     """Base-row fields a registration supersedes without naming them."""
     explicit_cache_read: Final[frozenset[str]] = (
         frozenset({"explicit_cache_read_input_token_cost"})
@@ -5030,7 +5052,20 @@ def base_fields_replaced_by(value: Mapping[str, object]) -> frozenset[str]:
         if value.get("output_cost_per_video") is None and _sets_video_price_per_second(value)
         else frozenset()
     )
-    return explicit_cache_read | flat_video_price
+    search_tiers: Final[frozenset[str]] = (
+        frozenset({"input_cost_per_query"})
+        if value.get("input_cost_per_query") is None and _has_search_tiers(value)
+        else frozenset()
+    )
+    search_price: Final[frozenset[str]] = (
+        frozenset({"tiered_pricing"})
+        if value.get("input_cost_per_query") is not None
+        and value.get("tiered_pricing") is None
+        and previous is not None
+        and _has_search_tiers(previous)
+        else frozenset()
+    )
+    return explicit_cache_read | flat_video_price | search_price | search_tiers
 
 
 def model_cost_registration_write(
@@ -5045,17 +5080,17 @@ def model_cost_registration_write(
     existing_model: Final = {
         name: field_value for name, field_value in base.items() if name != "litellm_provider" or field_value is not None
     }
+    replaced: Final = base_fields_replaced_by(registration, current or base)
     entry: Final = {
         **update_dictionary(existing_model, registration),
-        **dict.fromkeys(base_fields_replaced_by(registration)),
+        **dict.fromkeys(replaced),
     }
     names: Final = current.names if isinstance(current, AliasedCostEntry) else ()
     previous_fields: Final[frozenset[str]] = (
         current.registered_fields if isinstance(current, AliasedCostEntry) else frozenset()
     )
-    registered_fields: Final = previous_fields | frozenset(
-        name for name, value in registration.items() if value is not None
-    )
+    supplied: Final = frozenset(name for name, value in registration.items() if value is not None)
+    registered_fields: Final = (previous_fields - (replaced & {"tiered_pricing", "input_cost_per_query"})) | supplied
     return AliasedCostEntry({**(current or {}), **entry}, names, registered_fields)
 
 
@@ -7667,8 +7702,9 @@ class _ResponsesTextCarrier(Protocol):
 
 
 def get_response_string(response_obj: ModelResponse | ModelResponseStream) -> str:
+    has_event_type: Final = _has_event_type(response_obj)
     # Handle Responses API streaming events
-    if hasattr(response_obj, "type") and hasattr(response_obj, "response"):
+    if has_event_type and hasattr(response_obj, "response"):
         # This is a Responses API streaming event (e.g., ResponseCreatedEvent, ResponseCompletedEvent)
         # Extract text from the response object's output if available
         responses_api_response: Final[object] = getattr(response_obj, "response", None)
@@ -7690,7 +7726,7 @@ def get_response_string(response_obj: ModelResponse | ModelResponseStream) -> st
             return "".join(response_output_parts)
 
     # Handle Responses API text delta events
-    if hasattr(response_obj, "type") and hasattr(response_obj, "delta"):
+    if has_event_type and hasattr(response_obj, "delta"):
         event_type: Final = getattr(response_obj, "type", "")
         if "text.delta" in event_type or "output_text.delta" in event_type:
             delta: Final = getattr(response_obj, "delta", "")
@@ -7710,9 +7746,18 @@ def get_response_string(response_obj: ModelResponse | ModelResponseStream) -> st
     return "".join(response_parts)
 
 
+def _has_event_type(response_obj: object) -> bool:
+    # Pydantic takes microseconds to report a missing attribute, and this runs on every streamed chunk
+    if type(response_obj) is ModelResponseStream:
+        return "type" in (response_obj.model_extra or {})
+    return hasattr(response_obj, "type")
+
+
 def _answer_texts(payload: Message | Delta) -> tuple[str, ...]:
     content: Final = () if payload.content is None else (str(payload.content),)
-    refusal: Final = attribute_or_none(payload, "refusal")
+    refusal: Final[object] = (
+        (payload.model_extra or {}).get("refusal") if type(payload) is Delta else attribute_or_none(payload, "refusal")
+    )
     return (*content, refusal) if isinstance(refusal, str) else content
 
 
@@ -8761,6 +8806,7 @@ def _look_up_model_info(
                 thinking_on_by_default=_model_info.get("thinking_on_by_default", None),
                 supports_tool_search=_model_info.get("supports_tool_search", None),
                 supports_per_turn_control=_model_info.get("supports_per_turn_control", None),
+                supports_thinking_token_count=_model_info.get("supports_thinking_token_count", None),
                 supports_per_turn_effort=_model_info.get("supports_per_turn_effort", None),
                 supports_logprobs=_model_info.get("supports_logprobs", None),
                 supports_server_side_fallback=_model_info.get("supports_server_side_fallback", None),

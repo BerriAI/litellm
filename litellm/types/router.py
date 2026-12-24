@@ -44,7 +44,7 @@ from pydantic import (
 )
 from typing_extensions import Protocol, ReadOnly, Required, TypedDict, runtime_checkable
 
-from litellm._logging import verbose_logger
+from litellm._logging import verbose_logger, verbose_router_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias, normalize_drop_params
@@ -302,6 +302,44 @@ def _whole_float_as_int(value: object) -> object:
     return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
+_WHOLE_NUMBER: Final = re.compile(r"[+-]?\d{1,19}")
+_ROUTER_INT_RANGE: Final = range(-(2**63), 2**63)
+
+
+def _whole_number(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and _WHOLE_NUMBER.fullmatch(value.strip()):
+        return int(value.strip())
+    return None
+
+
+def codex_priority_value(value: object) -> int | None:
+    number: Final = _whole_number(value)
+    return number if number is not None and number in _ROUTER_INT_RANGE else None
+
+
+@functools.lru_cache(maxsize=256)
+def _warn_ignored_codex_priority(shown: str) -> None:
+    verbose_router_logger.warning(
+        "model_info.codex_priority %s is not a whole number the router can hold, so it is ignored", shown
+    )
+
+
+def _codex_priority_or_none(value: object) -> int | None:
+    priority: Final = codex_priority_value(value)
+    if priority is None and value is not None:
+        _warn_ignored_codex_priority(repr(value)[:80])
+    return priority
+
+
+CodexPriority: TypeAlias = Annotated[int | None, BeforeValidator(_codex_priority_or_none)]
+
+
 def _reject_bool_keepalive_timeout(value: object) -> object:
     if isinstance(value, bool):
         raise ValueError(  # noqa: TRY004  # Pydantic BeforeValidator only converts ValueError to ValidationError
@@ -337,6 +375,7 @@ class ModelInfo(MirroredPricingParams):
     # admin-toggled pause flag; mirrors LiteLLM_ProxyModelTable.blocked
     blocked: bool | None = None
     discoverable: bool | None = None
+    codex_priority: CodexPriority = None
 
     access_windows: tuple[ModelAccessWindow, ...] | None = None
 

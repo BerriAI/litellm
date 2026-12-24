@@ -3717,9 +3717,15 @@ def _metadata_logged_on(logged_on: LiteLLMLoggingObj) -> Mapping[str, object]:
     )
 
 
+def _declares_content(chunk: BaseModel) -> bool:
+    return "content" in type(chunk).model_fields or "content" in (chunk.model_extra or {})
+
+
 def _stream_chunk_text(proxy_logging_obj: ProxyLogging, chunk: object) -> str:
     if isinstance(chunk, (ModelResponse, ModelResponseStream)):
         return litellm.get_response_string(response_obj=chunk)
+    if isinstance(chunk, BaseModel) and not _declares_content(chunk):
+        return ""
     if has_attributes(chunk, _DumpsStreamChunk, "model_dump"):
         try:
             dumped: Final = chunk.model_dump(mode="json", exclude_none=True)

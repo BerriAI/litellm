@@ -9,7 +9,7 @@ from enum import Enum
 from functools import lru_cache, partial
 from itertools import accumulate, chain, starmap, takewhile
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeAlias, TypeVar, cast, get_type_hints
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeAlias, TypeVar, cast, get_args, get_type_hints
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -74,7 +74,7 @@ GEMINI_FILES_API_URI_PREFIXES: Final = (
 
 def _is_served_under_an_alias(row: Mapping[str, object], name: str, key: str) -> bool:
     return (
-        key.startswith("gemini_")
+        key in get_args(GeminiRowFlag)
         and isinstance(row, AliasedCostEntry)
         and bool(row.names)
         and name != row.names[0]
@@ -82,25 +82,34 @@ def _is_served_under_an_alias(row: Mapping[str, object], name: str, key: str) ->
     )
 
 
-def _gemini_catalog_flag(model: str, key: str, custom_llm_provider: str | None) -> bool | None:
+def _gemini_catalog_rows(model: str, custom_llm_provider: str | None) -> tuple[tuple[str, Mapping[str, object]], ...]:
     name: Final = model.rsplit("/", 1)[-1]
-    qualified_name: Final = f"gemini/{name}"
     catalog: Final = cast(  # cast-ok: the published catalog contains model rows
         Mapping[str, Mapping[str, object]], model_cost_table.published()
     )
     candidates: Final = (
-        (model, qualified_name, f"vertex_ai/{name}", name)
+        (model, f"gemini/{name}", f"vertex_ai/{name}", name)
         if custom_llm_provider is None
         else (f"{custom_llm_provider}/{name}", name)
     )
-    for candidate in candidates:
-        row = catalog.get(candidate)
-        if row is None or _is_served_under_an_alias(row, candidate, key):
-            continue
-        flag = row.get(key)
-        if isinstance(flag, bool):
-            return flag
-    defaults: Final = match_fill_missing_generalizations(qualified_name, custom_llm_provider or "gemini")
+    return tuple((candidate, catalog[candidate]) for candidate in candidates if candidate in catalog)
+
+
+def _gemini_catalog_flag(model: str, key: str, custom_llm_provider: str | None) -> bool | None:
+    flags: Final = tuple(
+        flag
+        for flag in (
+            row.get(key)
+            for candidate, row in _gemini_catalog_rows(model, custom_llm_provider)
+            if not _is_served_under_an_alias(row, candidate, key)
+        )
+        if isinstance(flag, bool)
+    )
+    if flags:
+        return flags[0]
+    defaults: Final = match_fill_missing_generalizations(
+        f"gemini/{model.rsplit('/', 1)[-1]}", custom_llm_provider or "gemini"
+    )
     default_flag: Final = defaults.get(key) if defaults is not None else None
     return default_flag if isinstance(default_flag, bool) else None
 
@@ -119,6 +128,39 @@ def gemini_media_capability(
 
     # Older cost maps lack these flags, including for models no longer listed in the catalog.
     return VertexGeminiConfig.is_gemini_3_or_newer(model)
+
+
+def gemini_takes_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    return _gemini_catalog_flag(model, "gemini_supports_media_resolution", custom_llm_provider) is not False
+
+
+def gemini_sizes_original_images(model: str, custom_llm_provider: str | None) -> bool:
+    flag: Final = _gemini_catalog_flag(model, "gemini_supports_media_resolution", custom_llm_provider)
+    if flag is not None:
+        return flag
+    rows: Final = _gemini_catalog_rows(model, custom_llm_provider)
+    return not rows or rows[0][1].get("mode") != "image_generation"
+
+
+def gemini_supports_global_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    if not gemini_takes_media_resolution(model, custom_llm_provider):
+        return False
+    flag: Final = _gemini_catalog_flag(model, "gemini_supports_global_media_resolution", custom_llm_provider)
+    return "gemini-2" in model if flag is None else flag
+
+
+def gemini_supports_part_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    return gemini_takes_media_resolution(model, custom_llm_provider) and gemini_media_capability(
+        model, "supports_part_media_resolution", custom_llm_provider=custom_llm_provider
+    )
+
+
+def gemini_rejects_part_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    if not gemini_takes_media_resolution(model, custom_llm_provider):
+        return True
+    return _gemini_catalog_flag(
+        model, "supports_part_media_resolution", custom_llm_provider
+    ) is False and not gemini_supports_global_media_resolution(model, custom_llm_provider)
 
 
 GeminiRowFlag: TypeAlias = Literal[

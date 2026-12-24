@@ -1784,6 +1784,7 @@ def _gemini_tool_media_part(
     from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_URI_PREFIXES, gemini_fetches_url_itself
     from litellm.llms.vertex_ai.gemini.transformation import (
         encode_gemini_media_source,
+        size_gemini_image_part,
         vertex_supported_media_source,
     )
 
@@ -1840,8 +1841,13 @@ def _gemini_tool_media_part(
             or (inline_only and kept_source.url.startswith(("http://", "https://")))
             else kept_source
         )
-        part: Final = encode_gemini_media_source(
-            encoded_source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
+        part: Final = size_gemini_image_part(
+            encode_gemini_media_source(
+                encoded_source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
+            ),
+            checked_source.detail,
+            model,
+            custom_llm_provider,
         )
         if vertex_nested and "file_data" in part and not part["file_data"].get("mime_type"):
             raise litellm.BadRequestError(
@@ -2426,11 +2432,56 @@ def _block_id(block: Mapping[str, object]) -> object:
     return block.get("id")
 
 
+def _tool_calls_written_before(server_tool_call: object, tool_calls: Sequence[object]) -> int | None:
+    """How many of the reply's tool calls Claude wrote before this server call. A streamed reply
+    records the count on the server call, and an unstreamed one gives every call its ``index``."""
+    streamed_count: Final = message_field(server_tool_call, "tool_calls_before")
+    if isinstance(streamed_count, int):
+        return streamed_count
+    written_at: Final = message_field(server_tool_call, "index")
+    indexes: Final = tuple(message_field(tool_call, "index") for tool_call in tool_calls)
+    if not isinstance(written_at, int) or not all(isinstance(index, int) for index in indexes):
+        return None
+    return sum(1 for index in indexes if isinstance(index, int) and index < written_at)
+
+
+def _tool_calls_written_before_by_server_tool_call_id(
+    server_tool_calls: Sequence[object], tool_calls: Sequence[object]
+) -> Mapping[object, int | None]:
+    server_tool_call_ids: Final = frozenset(message_field(call, "id") for call in server_tool_calls)
+    regular_tool_calls: Final = tuple(
+        call for call in tool_calls if message_field(call, "id") not in server_tool_call_ids
+    )
+    return {
+        message_field(call, "id"): _tool_calls_written_before(call, regular_tool_calls) for call in server_tool_calls
+    }
+
+
 def _unrun_server_tool_uses_around_tool_uses(
-    unrun_server_tool_uses: Sequence[_AnthropicToolInvokeItem], tool_uses: Sequence[_AnthropicToolInvokeItem]
+    unrun_server_tool_uses: Sequence[_AnthropicToolInvokeItem],
+    tool_uses: Sequence[_AnthropicToolInvokeItem],
+    tool_calls_before_by_id: Mapping[object, int | None],
 ) -> tuple[_AnthropicToolInvokeItem, ...]:
-    """Claude writes an unrun server call after the tool calls of its reply, except a code run
-    that made one of them. Signed thinking in later turns is bound to that order."""
+    """Signed thinking in later turns is bound to the order Claude wrote these calls in. When the
+    reply did not record it, Claude usually writes an unrun server call after the tool calls of
+    its reply, except a code run that made one of them."""
+    written_before: Final = tuple(
+        tool_calls_before_by_id.get(message_field(use, "id")) for use in unrun_server_tool_uses
+    )
+    if unrun_server_tool_uses and all(count is not None for count in written_before):
+        return tuple(
+            itertools.chain.from_iterable(
+                (
+                    *(
+                        use
+                        for use, count in zip(unrun_server_tool_uses, written_before)
+                        if count == position or (position == len(tool_uses) and (count or 0) > position)
+                    ),
+                    *tool_uses[position : position + 1],
+                )
+                for position in range(len(tool_uses) + 1)
+            )
+        )
     calling_ids: Final = frozenset(
         message_field(message_field(tool_use, "caller"), "tool_id") for tool_use in tool_uses
     )
@@ -4341,7 +4392,13 @@ def anthropic_messages_pt(
                 if text_element is not None:
                     assistant_content.append(text_element)
 
-                for item in _unrun_server_tool_uses_around_tool_uses(pending_server_tool_uses, regular_tool_uses):
+                for item in _unrun_server_tool_uses_around_tool_uses(
+                    pending_server_tool_uses,
+                    regular_tool_uses,
+                    _tool_calls_written_before_by_server_tool_call_id(
+                        parts_of(_provider_specific_fields.get("server_tool_calls")), assistant_tool_calls or ()
+                    ),
+                ):
                     item_id = item.get("id") if isinstance(item, dict) else getattr(item, "id", None)
                     if item_id and item_id in unique_tool_ids:
                         continue

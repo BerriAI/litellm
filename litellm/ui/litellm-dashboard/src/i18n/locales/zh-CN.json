@@ -13876,6 +13876,10 @@
     },
     "connectionStatus": {
       "title": "连接状态",
+      "signInAfterSave": {
+        "title": "保存服务器之前无法加载工具",
+        "description": "请先保存，并请代理管理员授予您访问此服务器的权限，然后打开该服务器，在“MCP 工具”标签页中点击“授权”。"
+      },
       "incomplete": {
         "title": "填写必填字段以测试连接",
         "description": "填写 URL、传输方式和认证信息，以测试 MCP 服务器连接"
@@ -13977,6 +13981,7 @@
         "oauthAuthorized": "OAuth 授权成功！请点击“创建 MCP 服务器”以保存配置。",
         "created": "MCP 服务器已创建",
         "submittedForReview": "MCP 服务器已提交管理员审核",
+        "askProxyAdmin": "请换一个名称，或请代理管理员添加此服务器。",
         "submittedForReviewDescription": "管理员批准后，该服务器将显示在您的 MCP 服务器列表中。",
         "createFailed": "创建 MCP 服务器出错：{{reason}}",
         "submitFailed": "提交 MCP 服务器出错：{{reason}}"
@@ -22178,7 +22183,8 @@
       },
       "tabs": {
         "users": "用户",
-        "defaultSettings": "默认用户设置"
+        "defaultSettings": "默认用户设置",
+        "roles": "角色"
       },
       "defaultSettingsLoading": "正在加载默认用户设置",
       "deleteModal": {
@@ -22414,7 +22420,62 @@
     },
     "roles": {
       "gone": "此角色已不存在。",
-      "loading": "正在加载角色"
+      "intro": "可在用户页面分配的权限组合。仅在用户处于登录状态时生效，绝不通过 API 密钥生效。",
+      "trusted": "高信任",
+      "trustedHint": "高信任权限可实际控制网关，请谨慎授予。",
+      "loading": "正在加载角色",
+      "builtIn": "内置",
+      "delete": "删除",
+      "columns": {
+        "role": "角色",
+        "type": "类型",
+        "permissions": "权限",
+        "actions": "操作"
+      },
+      "deleteModal": {
+        "title": "删除角色",
+        "message": "仍有用户持有的角色无法删除。",
+        "information": "角色信息"
+      },
+      "toasts": {
+        "notDeleted": "角色未删除",
+        "deleted": "已删除 {{name}}",
+        "saved": "已保存 {{name}}"
+      },
+      "create": "创建角色",
+      "edit": "编辑",
+      "licenseNeeded": "创建角色需要企业许可证。",
+      "editor": {
+        "createTitle": "创建角色",
+        "editTitle": "编辑角色",
+        "name": "名称",
+        "description": "描述",
+        "permissions": "权限",
+        "nameRequired": "请输入名称",
+        "changed": "编辑期间此角色已被他人修改。重新加载会用已保存的版本替换您输入的内容。",
+        "permissionsRequired": "请至少选择一项权限",
+        "reload": "重新加载角色",
+        "cancel": "取消",
+        "save": "保存",
+        "selected": "已选 {{selected}} / {{total}}"
+      },
+      "title": "角色",
+      "custom": "自定义",
+      "actions": "打开 {{name}} 的操作菜单",
+      "view": "查看",
+      "newer": "由更新版本的 LiteLLM 添加",
+      "areas": {
+        "servers": "MCP 服务器",
+        "toolsets": "工具集",
+        "submissions": "提交",
+        "history": "日志与历史",
+        "guardrails": "护栏",
+        "other": "其他"
+      },
+      "empty": {
+        "title": "暂无角色",
+        "body": "可分配给用户的角色会显示在这里。"
+      }
     }
   },
   "deploymentPricing": {
