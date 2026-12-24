@@ -1454,6 +1454,10 @@ _BEDROCK_BEARER: Final = _CallerCredential(
             CallTypes.aimage_generation,
             CallTypes.image_edit,
             CallTypes.aimage_edit,
+            CallTypes.generate_content,
+            CallTypes.agenerate_content,
+            CallTypes.generate_content_stream,
+            CallTypes.agenerate_content_stream,
         )
     ),
 )
@@ -1548,9 +1552,7 @@ def reject_user_config_deployments_on_proxy_credentials(
     deployments: Final = _user_config_deployments(request_body)
     if not deployments:
         return
-    call_types: Final = frozenset(
-        call_type.value for call_type in (get_call_types_for_route(route) if route else None) or ()
-    )
+    call_types: Final = _route_call_types(route)
     holds: Final = proxy_holds or partial(_proxy_env_holds, minute=int(time.time() // 60))
     refused: Final = next(
         (
@@ -1562,6 +1564,17 @@ def reject_user_config_deployments_on_proxy_credentials(
     )
     if refused is not None:
         raise ValueError(f"Rejected Request: user_config deployment {refused[0]!r} {refused[1]}")
+
+
+def _route_call_types(route: str | None) -> frozenset[str]:
+    if not route:
+        return frozenset()
+    mapped: Final = get_call_types_for_route(route)
+    if mapped is not None:
+        return frozenset(call_type.value for call_type in mapped)
+    if route.rstrip("/").endswith("/messages/count_tokens"):
+        return frozenset({CallTypes.anthropic_messages.value})
+    return frozenset()
 
 
 @lru_cache(maxsize=512)
@@ -1671,7 +1684,7 @@ def _litellm_params(entry: Mapping[str, object]) -> Mapping[str, object]:
 
 def _model_deployment(name: object, layers: tuple[Mapping[str, object], ...]) -> _UserConfigDeployment:
     model: Final = layers[-1].get("model")
-    if isinstance(model, str) and "*" in model:
+    if isinstance(model, str) and _wildcards_the_provider(model):
         return _UserConfigDeployment(
             name,
             (),
@@ -1697,6 +1710,11 @@ def _model_deployment(name: object, layers: tuple[Mapping[str, object], ...]) ->
             f"Name the provider in its model, such as '{replaced}/<model>', instead.",
         )
     return _UserConfigDeployment(name, tuple(provider for provider, _ in resolved), layers)
+
+
+def _wildcards_the_provider(model: str) -> bool:
+    prefix, slash, _ = model.partition("/")
+    return "*" in model and not (slash and "*" not in prefix and prefix in provider_list)
 
 
 def _resolve_provider(

@@ -633,6 +633,7 @@ def proxy_holds_no_self_hosted_keys(monkeypatch: pytest.MonkeyPatch) -> None:
         ),
         pytest.param({"model": "sap/gpt-5.4-mini", "api_key": "caller-key"}, id="sap_key_that_is_no_service_key"),
         pytest.param({"model": "*", "api_key": "caller-key"}, id="wildcard_model_lets_the_request_pick_the_provider"),
+        pytest.param({"model": "*-mini", "api_key": "caller-key"}, id="unprefixed_pattern_lets_the_request_pick_the_provider"),
         pytest.param(
             {"model": "litellm_agent/vertex_ai/gemini-3.8-flash", "api_key": "caller-key"},
             id="agent_wrapper_over_vertex",
@@ -781,6 +782,7 @@ def test_a_credential_the_call_would_not_use_does_not_count(request_body: Mappin
             _one_deployment({"model": "databricks/databricks-claude-haiku-5-5", "api_key": "caller"}),
             id="databricks_api_key",
         ),
+        pytest.param(_one_deployment({"model": "openai/*", "api_key": "caller"}), id="wildcard_under_a_named_provider"),
         pytest.param(
             _one_deployment({"model": "sap/gpt-5.4-mini", "api_key": {"clientid": "caller", "clientsecret": "caller"}}),
             id="sap_service_key",
@@ -8500,3 +8502,13 @@ def test_the_default_env_reader_sees_a_proxy_credential_that_outranks_the_caller
 
     with pytest.raises(ValueError, match="carries no gigachat credential of its own"):
         reject_user_config_deployments_on_proxy_credentials(body, "/v1/chat/completions")
+
+
+@pytest.mark.parametrize(
+    "route",
+    ("/v1beta/models/caller-model:generateContent", "/v1/messages/count_tokens"),
+)
+def test_a_bedrock_bearer_counts_on_calls_that_send_it(route: str, proxy_holds_no_self_hosted_keys: None) -> None:
+    request_body: Final = _one_deployment({"model": _BEDROCK_MODEL, "api_key": "caller-bearer"})
+
+    assert _check_user_config(request_body, route=route) is True
