@@ -58,8 +58,15 @@ test("The automatic skill refresh runs at the interval an admin picks until they
       page,
       "/skill-hub/refresh-schedule",
     );
+  const reset = await request.delete("/skill-hub/refresh-schedule", {
+    headers: auth,
+  });
+  expect(reset.ok(), `reset returned ${reset.status()}`).toBe(true);
   try {
     await page.goto("/ui/skills/");
+    await expect(
+      page.getByText("Automatic refresh is off", { exact: true }),
+    ).toBeVisible();
     await page.getByLabel("Refresh every (hours)", { exact: true }).fill("12");
     await page.getByRole("button", { name: "Schedule", exact: true }).click();
     await expect
