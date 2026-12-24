@@ -13195,16 +13195,21 @@ def _with_a_mapped_user_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
         pytest.param(
             UserAPIKeyAuth(api_key=None, user_id="a" * 512, jwt_claims={"sub": "a"}),
             f"jwt-session-{'a' * 512}",
-            id="keyless_jwt_with_the_longest_user_id_that_gets_a_session_key",
+            id="keyless_jwt_with_the_longest_unhashed_user_id",
         ),
         pytest.param(
             UserAPIKeyAuth(api_key=None, user_id="a" * 513, jwt_claims={"sub": "a"}),
-            None,
+            "jwt-session-sha256:02425c0f5b0dabf3d2b9115f3f7723a02ad8bcfb1534a0d231614fd42b8188f6",
             id="keyless_jwt_with_a_user_id_too_long_for_the_rollup_index",
         ),
         pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="sha256:alice", jwt_claims={"sub": "sha256:alice"}),
+            "jwt-session-sha256:20fab5f88774f62dccc48ad9e4e2b42e19d9aa6fb236ffab3f315489d6654829",
+            id="keyless_jwt_with_a_user_id_spelled_like_a_hashed_one",
+        ),
+        pytest.param(
             _by_custom_auth(UserAPIKeyAuth(user_id="é" * 257, team_id="team-1")),
-            None,
+            "jwt-session-sha256:db33c4ce9e8a72562c8f24aa67b7abbabdb848426e8ddfff4ee08f6ae04d1b17",
             id="custom_auth_user_id_measured_in_bytes",
         ),
         pytest.param(

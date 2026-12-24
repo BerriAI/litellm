@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import secrets
@@ -623,7 +624,7 @@ def test_a_very_long_user_id_does_not_drop_the_daily_rows_flushed_with_it(keyles
 
         rows: Final = eventually(
             lambda: proxy.rows(
-                """SELECT user_id, sum(api_requests)::int AS requests FROM "LiteLLM_DailyUserSpend"
+                """SELECT user_id, min(api_key) AS api_key, sum(api_requests)::int AS requests FROM "LiteLLM_DailyUserSpend"
                 WHERE user_id IN (%s, %s) GROUP BY user_id""",
                 (long_user, key_user),
             ),
@@ -632,3 +633,6 @@ def test_a_very_long_user_id_does_not_drop_the_daily_rows_flushed_with_it(keyles
         )
 
         assert {row["user_id"]: row["requests"] for row in rows} == {long_user: 3, key_user: 3}
+        assert next(row["api_key"] for row in rows if row["user_id"] == long_user) == (
+            f"jwt-session-sha256:{hashlib.sha256(long_user.encode()).hexdigest()}"
+        )
