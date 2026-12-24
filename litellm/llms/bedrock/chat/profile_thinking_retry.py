@@ -201,7 +201,7 @@ def _is_block_binding(value: object) -> bool:
     binding: Final = as_str_mapping(value)
     return (
         binding is not None
-        and binding.keys() == {"prefix_mismatch_behavior"}
+        and set(binding) == {"prefix_mismatch_behavior"}
         and binding["prefix_mismatch_behavior"] in ("error", "drop_block")
     )
 
