@@ -95,6 +95,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (  # noqa: F401  #
     sanitize_error_information_for_spend_logs,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     should_store_prompts_for_call,
 )
+from litellm.proxy.spend_tracking.tag_spend_start import tags_counting_spend
 from litellm.proxy.utils import (
     FAILURE_ROW_ALREADY_WRITTEN,
     FAILURE_ROW_ALREADY_WRITTEN_KEY,
@@ -1095,7 +1096,7 @@ class _ProxyDBLogger(CustomLogger):
                     start_time=start_time,
                     end_time=datetime.now(timezone.utc),
                     budget_reservation=user_api_key_dict.budget_reservation,
-                    request_tags=request_tags,
+                    request_tags=await tags_counting_spend(request_tags, datetime.now(timezone.utc)),
                     model_access_groups=debitable_model_access_groups(
                         attributed=get_request_model_access_groups(row_kwargs),
                         served_model_id=model_id
@@ -1218,7 +1219,10 @@ class _ProxyDBLogger(CustomLogger):
                 response_cost=row_cost,
                 org_id=user_api_key_dict.org_id,
                 end_user_id=end_user_id,
-                tags=_get_request_tags_for_cost_tracking(sl_object=sl_object, metadata=dict(metadata)),
+                tags=await tags_counting_spend(
+                    _get_request_tags_for_cost_tracking(sl_object=sl_object, metadata=dict(metadata)),
+                    datetime.now(timezone.utc),
+                ),
                 request_started_at=start_time,
                 model_access_groups=debitable_model_access_groups(
                     attributed=get_request_model_access_groups(row_kwargs),
@@ -1317,6 +1321,7 @@ class _ProxyDBLogger(CustomLogger):
                 sl_object=sl_object,
                 metadata=metadata,
             )
+            counted_tags: Final = await tags_counting_spend(tags, end_time)
             model_access_groups: Final = debitable_model_access_groups(
                 attributed=get_request_model_access_groups(kwargs),
                 served_model_id=sl_object.get("model_id") if sl_object is not None else None,
@@ -1358,7 +1363,7 @@ class _ProxyDBLogger(CustomLogger):
                             completion_response=completion_response,
                             start_time=start_time,
                             end_time=end_time,
-                            request_tags=tags,
+                            request_tags=counted_tags,
                             model_access_groups=model_access_groups,
                             project_id=project_id,
                         ),
@@ -1379,7 +1384,7 @@ class _ProxyDBLogger(CustomLogger):
                             response_cost=charged_cost,
                             team_id=team_id,
                             parent_otel_span=parent_otel_span,
-                            tags=tags,
+                            tags=counted_tags,
                         )
                     )
 

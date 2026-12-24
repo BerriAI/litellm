@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.redact_messages import perform_redaction
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.llms.gemini.empty_image_response import UnservedImageError
+from litellm.models.tag import LiteLLM_TagTable
 from litellm.proxy._types import (
     ConfigGeneralSettings,
     ProxyErrorTypes,
@@ -4242,6 +4243,47 @@ def _model_access_group_kwargs(granted, served_model_id=None):
         "stream": False,
         "standard_logging_object": {"response_cost": 0.25, "request_tags": None, "model_id": served_model_id},
     }
+
+
+@pytest.mark.asyncio
+async def test_track_cost_callback_counts_no_spend_for_a_tag_created_after_the_request_finished(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    finished: Final = datetime.now(timezone.utc)
+
+    async def rows(*_: object) -> Mapping[str, LiteLLM_TagTable]:
+        return {
+            "earlier": LiteLLM_TagTable(tag_name="earlier", created_at=finished - timedelta(seconds=1)),
+            "later": LiteLLM_TagTable(tag_name="later", created_at=finished + timedelta(seconds=1)),
+        }
+
+    counted: Final = AsyncMock()
+    cached: Final = AsyncMock()
+    proxy_logging: Final = MagicMock()
+    proxy_logging.db_spend_update_writer.update_database = AsyncMock(return_value=True)
+    proxy_logging.slack_alerting_instance.customer_spend_alert = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.auth.auth_checks.read_tag_objects_batch", rows)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr("litellm.proxy.proxy_server.increment_spend_counters", counted)
+    monkeypatch.setattr("litellm.proxy.proxy_server.update_cache", cached)
+
+    await ProxyDBLogger()._PROXY_track_cost_callback(
+        kwargs={
+            "call_type": "acompletion",
+            "model": "gpt-4o",
+            "litellm_params": {"metadata": {"user_api_key": "hashed-key"}},
+            "stream": False,
+            "standard_logging_object": {"response_cost": 0.25, "request_tags": ["earlier", "later"]},
+        },
+        completion_response=None,
+        start_time=finished,
+        end_time=finished,
+    )
+    await asyncio.sleep(0)
+
+    assert counted.await_args.kwargs["tags"] == ["earlier"]
+    assert cached.await_args.kwargs["tags"] == ["earlier"]
 
 
 async def _groups_charged_by_the_callback(kwargs, deployments=None):
