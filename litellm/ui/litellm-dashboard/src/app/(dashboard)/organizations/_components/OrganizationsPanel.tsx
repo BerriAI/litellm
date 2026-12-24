@@ -22,6 +22,7 @@ import { organizationIdFilter, useOrganizationsTableState } from "./useOrganizat
 
 interface OrganizationsPanelProps {
   userRole: string;
+  isViewOnly: boolean;
   accessToken: string | null;
   premiumUser: boolean;
 }
@@ -32,7 +33,7 @@ const ORGANIZATION_DETAIL_STATE = {
 };
 const ORGANIZATION_DETAIL_URL_KEYS = { tab: ORGANIZATION_TAB_URL_KEY };
 
-const OrganizationsPanel: React.FC<OrganizationsPanelProps> = ({ userRole, accessToken, premiumUser }) => {
+const OrganizationsPanel: React.FC<OrganizationsPanelProps> = ({ userRole, isViewOnly, accessToken, premiumUser }) => {
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
   const [{ org: selectedOrgId }, setOrganizationDetail] = useQueryStates(ORGANIZATION_DETAIL_STATE, {
@@ -151,7 +152,7 @@ const OrganizationsPanel: React.FC<OrganizationsPanelProps> = ({ userRole, acces
             onClose={() => void setOrganizationDetail(null)}
             accessToken={accessToken}
             is_org_admin={!controlPlane || controlPlane.canWrite}
-            is_proxy_admin={userRole === "Admin"}
+            is_proxy_admin={userRole === "Admin" && !isViewOnly}
             userModels={userModels}
           />
         ) : (

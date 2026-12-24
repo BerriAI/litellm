@@ -29,6 +29,7 @@ import {
 } from "../networking";
 import ObjectPermissionsView from "../object_permissions_view";
 import MemberModal from "../team/EditMembership";
+import { OrgS3LoggingSection } from "./org-settings/OrgS3LoggingSection";
 import { OrgSettingsForm } from "./org-settings/OrgSettingsForm";
 import { ORGANIZATION_TAB_URL_KEY, ORGANIZATION_TABS, type OrganizationTab } from "./organizationTabs";
 import { BudgetPeriodTooltip } from "@/components/shared/BudgetPeriodTooltip";
@@ -60,6 +61,7 @@ const OrganizationInfoView: React.FC<OrganizationInfoProps> = ({
   const [memberToDelete, setMemberToDelete] = useState<Member | null>(null);
   const [isDeletingMember, setIsDeletingMember] = useState(false);
   const canEditOrg = is_org_admin || is_proxy_admin;
+  const canEditS3Logging = is_proxy_admin;
   const { data: teams } = useTeams();
   const [tab, setTab] = useUrlTab(ORGANIZATION_TABS, "overview", ORGANIZATION_TAB_URL_KEY);
   const { onTabChange, hasVisited } = useVisitedTabs(tab);
@@ -323,7 +325,7 @@ const OrganizationInfoView: React.FC<OrganizationInfoProps> = ({
           </div>
         </TabsContent>
 
-        <TabsContent keepMounted={hasVisited("settings")} value="settings" className="pt-4">
+        <TabsContent keepMounted={hasVisited("settings")} value="settings" className="space-y-4 pt-4">
           <Card className="max-h-[65vh] overflow-y-auto">
             <CardContent>
               <div className="mb-4 flex items-center justify-between">
@@ -335,7 +337,6 @@ const OrganizationInfoView: React.FC<OrganizationInfoProps> = ({
 
               {isEditing ? (
                 <OrgSettingsForm
-                  organizationId={organizationId}
                   org={orgData}
                   accessToken={accessToken || ""}
                   onCancel={() => setIsEditing(false)}
@@ -400,6 +401,7 @@ const OrganizationInfoView: React.FC<OrganizationInfoProps> = ({
               )}
             </CardContent>
           </Card>
+          <OrgS3LoggingSection key={orgData.organization_id} org={orgData} canEdit={canEditS3Logging} />
         </TabsContent>
       </Tabs>
 

@@ -78,6 +78,15 @@ export const codeSamples = {
     memberEmails: "example1@test.com, example2@test.com",
     callbackEnvVar: (paramName: string) => `os.environ/${paramName.toUpperCase()}`,
   },
+  organizations: {
+    s3Logging: {
+      s3_bucket_name: "my-org-logs",
+      s3_region_name: "us-east-1",
+      s3_path: "litellm-logs",
+      s3_aws_role_name: "arn:aws:iam::123456789012:role/litellm-logs",
+      s3_aws_session_name: "litellm-org-logs",
+    },
+  },
   passThrough: {
     headersJson: '{"Authorization": "Bearer your-token", "Content-Type": "application/json"}',
     targetPrefix: "bria",

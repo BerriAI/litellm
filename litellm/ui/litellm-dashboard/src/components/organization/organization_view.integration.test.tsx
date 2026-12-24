@@ -517,12 +517,55 @@ test("renders a tpm/rpm limit of 0 as 0 in the overview and settings tabs, never
   expect(screen.queryByText("RPM: Unlimited")).not.toBeInTheDocument();
 });
 
-const renderOrgView = (props: { is_proxy_admin?: boolean } = {}) => (
+describe("S3 logging on the settings tab", () => {
+  const s3Entry = { callback_name: "s3_v2", callback_type: "success", callback_vars: { s3_bucket_name: "org-logs" } };
+
+  beforeEach(() => {
+    mockUseOrganization.mockReturnValue({
+      data: { ...mockOrg, metadata: { logging: [s3Entry] } },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useOrganization>);
+  });
+
+  test("a proxy admin can edit it", () => {
+    renderWithProviders(renderOrgView({ is_proxy_admin: true }), { searchParams: "?org=org_123&org_tab=settings" });
+
+    expect(screen.getByText("org-logs")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit S3 Logging" })).toBeInTheDocument();
+  });
+
+  test("an open S3 editor does not carry over to another organization", async () => {
+    const { rerender } = renderWithProviders(renderOrgView({ is_proxy_admin: true }), {
+      searchParams: "?org=org_123&org_tab=settings",
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Edit S3 Logging" }));
+    expect(screen.getByLabelText("Bucket")).toHaveValue("org-logs");
+
+    const otherEntry = { ...s3Entry, callback_vars: { s3_bucket_name: "other-org-logs" } };
+    mockUseOrganization.mockReturnValue({
+      data: { ...mockOrg, organization_id: "org_456", metadata: { logging: [otherEntry] } },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useOrganization>);
+    rerender(renderOrgView({ is_proxy_admin: true }));
+
+    expect(screen.getByText("other-org-logs")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Bucket")).not.toBeInTheDocument();
+  });
+
+  test.each([{ is_org_admin: true }, { is_org_admin: false }])("everyone else sees it read only (%o)", (props) => {
+    renderWithProviders(renderOrgView(props), { searchParams: "?org=org_123&org_tab=settings" });
+
+    expect(screen.getByText("org-logs")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit S3 Logging" })).not.toBeInTheDocument();
+  });
+});
+
+const renderOrgView = (props: { is_org_admin?: boolean; is_proxy_admin?: boolean } = {}) => (
   <OrganizationInfoView
     organizationId="org_123"
     onClose={() => {}}
     accessToken="test-token"
-    is_org_admin={false}
+    is_org_admin={props.is_org_admin ?? false}
     is_proxy_admin={props.is_proxy_admin ?? false}
     userModels={[]}
   />
