@@ -669,6 +669,11 @@ def is_malformed_billing_header(text: str) -> bool:
     return is_billing_header(text) and not is_claude_code_billing_header(text.partition("\n")[0])
 
 
+def is_claude_code_attribution_block(text: str) -> bool:
+    """A system block that is Claude Code's own billing header, whose `cch` differs per conversation."""
+    return is_billing_header(text) and not is_malformed_billing_header(text)
+
+
 def claude_code_billing_header_text(system: object, *, only_claude_code_fields: bool = False) -> str | None:
     if isinstance(system, str):
         first_line: Final = system.partition("\n")[0]
