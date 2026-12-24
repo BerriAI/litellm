@@ -27,6 +27,7 @@ import litellm
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, on
+from litellm.integrations.custom_logger_v2.enforcement import DeclaredView
 from litellm.integrations.lens.exporter import LensExporter
 from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -885,20 +886,34 @@ class _McpCallRecorder(CustomLogger):
         super().__init__(turn_off_message_logging=turn_off_message_logging, message_logging=message_logging)
         self.seen: dict[str, Mapping[str, object]] = {}
 
-    def log_post_api_call(self, kwargs, response_obj, start_time, end_time) -> None:
+    def log_post_api_call(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
         self.seen["post_api_call"] = {**kwargs}
 
-    async def async_post_mcp_tool_call_hook(self, kwargs, response_obj, start_time, end_time) -> None:
+    async def async_post_mcp_tool_call_hook(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: MCPPostCallResponseObject,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
         self.seen["guardrail"] = {**kwargs}
 
-    async def async_logging_hook(self, kwargs, result, call_type):
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
         self.seen["logging_guardrail"] = {**kwargs}
         return kwargs, result
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
         self.seen["logged"] = {**kwargs}
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
         self.seen["logged"] = {**kwargs}
 
     def tool_call(self, hook: str) -> Mapping[str, object]:
@@ -924,7 +939,9 @@ class _SyncFailureRecorder(CustomLogger):
         super().__init__(turn_off_message_logging=turn_off_message_logging, message_logging=message_logging)
         self.failures: tuple[Mapping[str, object], ...] = ()
 
-    def log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    def log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
         self.failures = (*self.failures, {**kwargs})
 
 
@@ -933,7 +950,7 @@ class _McpCallReader(CustomLoggerV2):
         self.tool_calls: Final = SimpleQueue[Mapping[str, object]]()
 
     @on(Hook.provider_response_received, reads={Field.deprecated_kwargs})
-    def provider_response_received(self, view, ctx: CallContext[object]) -> None:
+    def provider_response_received(self, view: DeclaredView, ctx: CallContext[object]) -> None:
         self.tool_calls.put({**view.deprecated_kwargs["mcp_tool_call_metadata"]})
 
 
@@ -988,7 +1005,9 @@ async def test_mcp_call_with_message_logging_off_logs_no_tool_content_but_guardr
     logger: Final = _McpCallRecorder()
     function_events: Final[list[Mapping[str, object]]] = []
 
-    async def function_callback(kwargs, response_obj, start_time, end_time) -> None:
+    async def function_callback(
+        kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
         function_events.append({**kwargs})
 
     returned, _ = await _log_mcp_call(
@@ -1105,7 +1124,11 @@ class _FailedRequests(CustomLogger):
         self.seen: tuple[Mapping[str, object], ...] = ()
 
     async def async_post_call_failure_hook(
-        self, request_data, original_exception, user_api_key_dict, traceback_str=None
+        self,
+        request_data: Mapping[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
     ) -> None:
         self.seen = (*self.seen, {**request_data})
 

@@ -69,7 +69,7 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.responses.main import OutputFunctionToolCall
 from litellm.types.llms.base import HiddenParams
 from litellm.types.mcp import MCPPostCallResponseObject
-from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, ModelResponse
+from litellm.types.utils import CallTypes, CallTypesLiteral, GenericGuardrailAPIInputs, ModelResponse
 from litellm.utils import Rules, function_setup
 
 if TYPE_CHECKING:
@@ -1576,7 +1576,13 @@ class _BlocksEveryTool(CustomGuardrail):
     def __init__(self) -> None:
         super().__init__(guardrail_name="blocks-tools", event_hook=GuardrailEventHooks.pre_mcp_call, default_on=True)
 
-    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],
+        call_type: CallTypesLiteral,
+    ) -> None:
         raise GuardrailRaisedException(self.guardrail_name, "blocked")
 
 
