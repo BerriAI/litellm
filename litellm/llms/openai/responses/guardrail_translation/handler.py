@@ -142,9 +142,12 @@ from litellm.types.llms.openai import (
     ResponseAPIUsage,
     ResponseCompactionItem,
     ResponseCompletedEvent,
+    ResponseFailedEvent,
+    ResponseIncompleteEvent,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
     ResponsesAPIStreamingResponse,
+    ResponsesTerminalEvent,
 )
 from litellm.types.responses.main import (
     GenericResponseOutputItem,
@@ -2051,11 +2054,28 @@ class OpenAIResponsesHandler(BaseTranslation):
 
     async def process_output_response(
         self,
-        response: Union["ResponsesAPIResponse", ResponseOutputEnvelope],
+        response: Union["ResponsesAPIResponse", ResponseOutputEnvelope, ResponsesTerminalEvent],
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
         user_api_key_dict: "UserAPIKeyAuth | None" = None,
         request_data: dict[str, object] | None = None,
+    ) -> Union["ResponsesAPIResponse", ResponseOutputEnvelope, ResponsesTerminalEvent]:
+        if not isinstance(response, ResponseCompletedEvent | ResponseIncompleteEvent | ResponseFailedEvent):
+            return await self._process_output_envelope(
+                response, guardrail_to_apply, litellm_logging_obj, user_api_key_dict, request_data
+            )
+        await self._process_output_envelope(
+            response.response, guardrail_to_apply, litellm_logging_obj, user_api_key_dict, request_data
+        )
+        return response
+
+    async def _process_output_envelope(
+        self,
+        response: Union["ResponsesAPIResponse", ResponseOutputEnvelope],
+        guardrail_to_apply: "CustomGuardrail",
+        litellm_logging_obj: "LiteLLMLoggingObj | None",
+        user_api_key_dict: "UserAPIKeyAuth | None",
+        request_data: dict[str, object] | None,  # mutable-ok: same contract as process_output_response
     ) -> Union["ResponsesAPIResponse", ResponseOutputEnvelope]:
         """
         Process output response by applying guardrails to text content and tool calls.

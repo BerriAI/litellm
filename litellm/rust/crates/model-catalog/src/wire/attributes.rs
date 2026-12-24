@@ -66,6 +66,8 @@ attributes! {
     bedrock_provider_config: BedrockProviderCostMapConfig,
     /// Whether Bedrock Converse serves the ultrafast service tier for this model.
     bedrock_supports_converse_ultrafast_service_tier: bool,
+    /// Native structured output by default when the row has no `supports_bedrock_native_structured_output_by_default`.
+    bedrock_supports_native_structured_output_by_default_v2: bool,
     /// Whether Bedrock takes a ttl on prompt cache_control for this model. Without it, a 1h cache write price means it does.
     bedrock_supports_prompt_cache_ttl: bool,
     bedrock_supports_tool_call_streaming: bool,
@@ -671,6 +673,8 @@ mod tests {
     #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
     #[case::invoke_chat_body("bedrock_invoke_takes_openai_chat_body", json!(true), true)]
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
+    #[case::bedrock_native_output_default_v2("bedrock_supports_native_structured_output_by_default_v2", json!(true), true)]
+    #[case::bedrock_native_output_default_v2_not_a_flag("bedrock_supports_native_structured_output_by_default_v2", json!("false"), false)]
     #[case::prompt_cache_ttl("bedrock_supports_prompt_cache_ttl", json!(false), true)]
     #[case::prompt_cache_ttl_not_a_flag("bedrock_supports_prompt_cache_ttl", json!("yes"), false)]
     #[case::gemini_thinking_level("gemini_uses_thinking_level", json!(false), true)]

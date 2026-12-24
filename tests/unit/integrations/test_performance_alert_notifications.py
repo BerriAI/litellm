@@ -86,6 +86,16 @@ async def test_connected_channels_do_not_subscribe_to_performance_summaries(monk
     client.writer_db.tx.assert_not_called()
 
 
+def test_performance_summaries_use_the_default_webhook_when_the_saved_one_is_masked() -> None:
+    slack: Final = SlackAlerting(
+        alerting=["slack"],
+        alert_types=[AlertType.performance_alerts],
+        alert_to_webhook_url={AlertType.performance_alerts: "http***********************hall"},
+        default_webhook_url=WEBHOOK,
+    )
+    assert slack.alert_summary_webhooks() == (("all", WEBHOOK),)
+
+
 @pytest.mark.asyncio
 async def test_slack_summary_reuses_the_configured_connection_and_reports_delivery() -> None:
     posted: Final = MagicMock(return_value=httpx.Response(200, text="ok"))

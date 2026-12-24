@@ -5374,11 +5374,15 @@
         "unattributed": "Per-router records differ from recorded savings by {{amount}}, for example history from before per-router tracking, so the baseline comparison is unavailable",
         "actualSpend": {
           "label": "Actual auto-router spend",
-          "tooltip": "Auto-routed spend in the range, including classification costs, for complexity and Switchyard routers. Adaptive and quality routers are excluded. Baseline is this spend plus recorded savings."
+          "tooltip": "Auto-routed spend in the range, including classification costs, for complexity and Switchyard routers. Adaptive and quality routers are excluded. Baseline is the spend on compared requests plus recorded savings."
         },
         "llmSpend": "LLM spend",
         "classificationCost": "Classification cost",
         "breakdownUnavailable": "Breakdown unavailable because some usage predates classification-cost tracking.",
+        "comparedSpend": {
+          "label": "Spend on compared requests",
+          "tooltip": "Requests with no savings estimate count toward actual spend but not toward the comparison. Baseline is this spend plus recorded savings."
+        },
         "baselineSpend": "Estimated baseline spend"
       },
       "caching": {
@@ -5404,7 +5408,7 @@
         "loading": "Loading auto-router usage...",
         "forbidden": "Auto-router usage is visible to proxy admin roles only",
         "unavailable": "Auto-router usage is unavailable right now",
-        "savingsNote": "Savings and spend count requests on the selected UTC days. Actual spend covers every request on complexity and Switchyard routers, including LLM classification cost. Baseline is actual spend plus recorded savings, so savings can be zero or negative.",
+        "savingsNote": "Savings and spend count requests on the selected UTC days. Actual spend covers every request on complexity and Switchyard routers, including LLM classification cost. Baseline is the spend on compared requests plus recorded savings, so savings can be zero or negative.",
         "sessionNote": "Session metrics cover every session that overlaps the range, including its turns outside the range."
       },
       "metrics": {

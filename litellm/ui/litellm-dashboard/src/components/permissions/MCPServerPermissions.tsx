@@ -124,7 +124,8 @@ export function MCPServerPermissions({
   const getToolPermissionsFor = (serverIdentifier: string): readonly string[] | undefined => {
     const [serverDetail] = mcpServersForIdentifier(mcpServerDetails, serverIdentifier);
     if (!serverDetail) {
-      return mcpToolPermissions[serverIdentifier];
+      const stored: readonly string[] | null | undefined = mcpToolPermissions[serverIdentifier];
+      return stored === null ? [] : stored;
     }
     return mcpAllowedToolsFor(serverDetail, mcpToolPermissions, mcpServerDetails);
   };

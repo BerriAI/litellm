@@ -128,6 +128,35 @@ def test_live_catalog_uses_the_route_credentials_and_preserves_the_publisher(
     assert route.calls.last.request.headers["authorization"].split() == ["Bearer", provider.value]
 
 
+@pytest.mark.parametrize("provider", [LlmProviders.COREWEAVE, LlmProviders.WANDB])
+@pytest.mark.parametrize(
+    ("unset_api_base", "token_env"), [({}, "QA_TOKEN_NO_API_BASE"), ({"api_base": ""}, "QA_TOKEN_EMPTY_API_BASE")]
+)
+def test_live_catalog_sends_an_admin_oidc_key_to_the_default_endpoint(
+    provider: LlmProviders,
+    unset_api_base: dict[str, str],
+    token_env: str,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
+    from litellm.types.router import LiteLLM_Params
+    from litellm.types.utils import admin_api_key_secret_reference
+
+    monkeypatch.setenv(token_env, "from-oidc-env")
+    monkeypatch.delenv("COREWEAVE_API_BASE", raising=False)
+    monkeypatch.delenv("WANDB_API_BASE", raising=False)
+    wildcard: Final = f"{provider.value}/*"
+    params: Final = LiteLLM_Params(
+        **admin_api_key_secret_reference({"model": wildcard, "api_key": f"oidc/env/{token_env}", **unset_api_base}),
+        check_provider_endpoint=True,
+    )
+    route: Final = respx_mock.get(f"{_BASE}/models").respond(json={"data": [{"id": "publisher/new"}]})
+
+    assert get_known_models_from_wildcard(wildcard, params) == [f"{provider.value}/publisher/new"]
+    assert route.calls.last.request.headers["authorization"].split() == ["Bearer", "from-oidc-env"]
+
+
 def test_coreweave_wildcard_discovers_only_models_at_the_configured_endpoint(respx_mock: respx.MockRouter) -> None:
     from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
     from litellm.types.router import LiteLLM_Params
@@ -192,12 +221,13 @@ def test_wandb_uses_its_own_output_limit_or_none_when_unspecified() -> None:
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
-def test_shared_models_have_the_same_prices_and_context_windows_under_either_prefix() -> None:
+def test_shared_models_have_the_same_prices_context_windows_and_retirement_dates_under_either_prefix() -> None:
     fields: Final = (
         "input_cost_per_token",
         "cache_read_input_token_cost",
         "output_cost_per_token",
         "max_input_tokens",
+        "deprecation_date",
     )
     for route in litellm.coreweave_models:
         wandb: Final = route.replace("coreweave/", "wandb/", 1)
