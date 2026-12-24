@@ -785,6 +785,13 @@ impl<H: RouterHost> Call<'_, H> {
             healthy.retain(|d| d.id == pinned);
         }
 
+        // Excluded deployments never pick, so they do not pin the order level either: a
+        // weighted failover hop that excluded every deployment at the lowest level still
+        // reaches the untried deployments at later levels.
+        healthy.retain(|d| {
+            !request.excluded_ids.contains(&d.id) && !inputs.excluded_ids.contains(&d.id)
+        });
+
         let order = inputs
             .target_order
             .or(request_order)
@@ -793,11 +800,7 @@ impl<H: RouterHost> Call<'_, H> {
             healthy.retain(|d| d.order() == Some(order));
         }
 
-        healthy.retain(|d| {
-            !request.excluded_ids.contains(&d.id)
-                && !inputs.excluded_ids.contains(&d.id)
-                && !inputs.refused_ids.contains(&d.id)
-        });
+        healthy.retain(|d| !inputs.refused_ids.contains(&d.id));
 
         if !inputs.skipped_ids.is_empty() || !request.retry_skipped_ids.is_empty() {
             let kept: Vec<Arc<Deployment>> = healthy

@@ -5869,6 +5869,42 @@ async fn a_regular_fallback_dict_target_pins_its_order_level_only_from_the_route
     assert_eq!(host.selected(), ["p1", served_by]);
 }
 
+#[rstest]
+#[case::without_fallbacks(json!({"num_retries": 0}))]
+#[case::before_configured_fallbacks(
+    json!({"num_retries": 0, "fallbacks": [{"g": ["backup"]}]})
+)]
+#[tokio::test]
+async fn weighted_failover_tries_untried_deployments_after_the_last_order_level(
+    #[case] dynamic: serde_json::Value,
+) {
+    let host = Arc::new(ScriptedHost::failing(
+        "g",
+        vec![server_error(), server_error()],
+    ));
+    let mut config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "g", "litellm_params": {"model": "openai/p1", "order": 1, "weight": 1}, "model_info": {"id": "p1"}},
+            {"model_name": "g", "litellm_params": {"model": "openai/p2", "order": 2, "weight": 1}, "model_info": {"id": "p2"}},
+            {"model_name": "g", "litellm_params": {"model": "openai/p3", "order": 2, "weight": 0}, "model_info": {"id": "p3"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/b1"}, "model_info": {"id": "b1"}},
+        ],
+        "enable_weighted_failover": true,
+    }))
+    .unwrap();
+    config.disable_cooldowns = true;
+    let request = RouterRequest {
+        model: "g".to_owned(),
+        ..RouterRequest::default()
+    };
+    let response = router(config, dynamic, host.clone())
+        .call(Op::from("acompletion"), request)
+        .await
+        .unwrap();
+    assert_eq!(response.deployment_id, "p3");
+    assert_eq!(host.selected(), ["p1", "p2", "p3"]);
+}
+
 fn weighted_failover() -> RouterConfig {
     serde_json::from_value(json!({
         "model_list": [

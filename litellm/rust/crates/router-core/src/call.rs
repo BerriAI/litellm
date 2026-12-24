@@ -102,6 +102,9 @@ struct FallbackHop {
 #[derive(Debug, Default)]
 struct FallbackChain {
     attempted: Vec<Tried>,
+    /// Deployments an attempt of the chain already failed on, across order levels: weighted
+    /// failover never picks one again while an untried deployment remains.
+    failed_ids: Vec<String>,
     scopes: u32,
     provider_refused_window: bool,
     reached_a_deployment: bool,
@@ -598,8 +601,18 @@ impl<H: RouterHost> Call<'_, H> {
             });
         }
         level.target.routed = routed;
+        if let Some(failed_id) = &failed_id
+            && !level.chain.failed_ids.contains(failed_id)
+        {
+            level.chain.failed_ids.push(failed_id.clone());
+        }
         // `_maybe_run_weighted_failover`: its own `run_async_fallback`, before the regular one.
-        let failover = if order_path {
+        // An order chain defers it until no later order level is left, so the group's untried
+        // deployments are tried by weight before any configured fallback group.
+        let order_levels_left = targets
+            .as_ref()
+            .is_some_and(|targets| targets.iter().any(|next| matches!(next, Next::Order(..))));
+        let failover = if order_levels_left {
             None
         } else {
             match self
@@ -978,6 +991,7 @@ impl<H: RouterHost> Call<'_, H> {
             snapshot,
             request,
             target,
+            chain,
             ..
         } = level;
         if !snapshot.settings.enable_weighted_failover {
@@ -1013,8 +1027,15 @@ impl<H: RouterHost> Call<'_, H> {
             return Ok(None);
         };
         let mut excluded: Vec<String> = target.failover_excluded.to_vec();
-        if !excluded.iter().any(|id| id == failed_id) {
-            excluded.push(failed_id.to_owned());
+        for id in chain
+            .failed_ids
+            .iter()
+            .map(String::as_str)
+            .chain([failed_id])
+        {
+            if !excluded.iter().any(|excluded_id| excluded_id == id) {
+                excluded.push(id.to_owned());
+            }
         }
         let listing_team = request.listing_team_id.as_deref();
         let members: Vec<_> = group_members(snapshot, &target.group, listing_team)
