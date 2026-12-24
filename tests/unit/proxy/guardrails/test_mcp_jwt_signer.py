@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
 import litellm
+from litellm._logging import redact_secrets
 from litellm.types.guardrails import Guardrail
 
 # ---------------------------------------------------------------------------
@@ -2700,10 +2701,11 @@ def test_config_signer_with_an_unusable_signing_key_stops_startup_when_invalid_g
     monkeypatch.setenv("MCP_JWT_SIGNING_KEY", _unusable_signing_key(key, tmp_path))
     with (
         patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", InMemoryGuardrailHandler()),
-        pytest.raises(GuardrailInitializationError, match="MCP_JWT_SIGNING_KEY"),
+        pytest.raises(GuardrailInitializationError) as exc,
     ):
         init_guardrails_v2([_stored_signer_row()], fail_on_invalid_guardrail=True)
 
+    assert "MCP_JWT_SIGNING_KEY" in redact_secrets(str(exc.value))
     assert _signer_mod.get_active_mcp_jwt_signers() == ()
 
 
@@ -2828,6 +2830,28 @@ async def test_admin_patch_that_does_not_only_switch_off_a_stored_signer_with_an
         pytest.raises(HTTPException) as exc,
     ):
         await _stored_bad_row_patch(option, value, resends_stored=resends_stored, **changes)
+
+    assert exc.value.status_code == 422
+    assert option in str(exc.value.detail)
+    assert registry.update_guardrail_in_db.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize("option", ["ttl_seconds", "max_act_chain_depth"])
+async def test_admin_patch_that_turns_a_stored_number_into_a_boolean_is_rejected(option: str) -> None:
+    from fastapi import HTTPException
+
+    registry: Final = MagicMock(
+        get_guardrail_by_id_from_db=AsyncMock(return_value=_stored_signer_row(**{option: 1})),
+        update_guardrail_in_db=AsyncMock(),
+    )
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", registry),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await _admin_write("patch", _stored_signer_row(), option, True)
 
     assert exc.value.status_code == 422
     assert option in str(exc.value.detail)

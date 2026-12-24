@@ -376,10 +376,10 @@ def _load_private_key_from_env(env_var: str) -> _SigningPrivateKey:
         loaded: Final = serialization.load_pem_private_key(_read_key_bytes_from_material(key_material), password=None)
     except OSError as exc:
         raise ValueError(
-            f"MCPJWTSigner: could not read the key file named in '{env_var}': {exc.strerror or type(exc).__name__}"
+            f"MCPJWTSigner: could not read the key file that {env_var} names: {exc.strerror or type(exc).__name__}"
         ) from exc
     except (TypeError, ValueError, UnsupportedAlgorithm) as exc:
-        raise ValueError(f"MCPJWTSigner: could not load the private key in '{env_var}': {exc}") from exc
+        raise ValueError(f"MCPJWTSigner: could not load the private key that {env_var} holds: {exc}") from exc
     if isinstance(loaded, (RSAPrivateKey, Ed25519PrivateKey)):
         return loaded
     raise ValueError(

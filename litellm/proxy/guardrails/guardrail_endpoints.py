@@ -634,6 +634,10 @@ def _signer_options_error(guardrail: Guardrail) -> str | None:
     return invalid_options_reason(litellm_params, guardrail)
 
 
+def _same_json(sent: object, stored: object) -> bool:
+    return json.dumps(sent, sort_keys=True, default=str) == json.dumps(stored, sort_keys=True, default=str)
+
+
 def _reject_invalid_signer_update(
     guardrail: Guardrail, caller: UserAPIKeyAuth, *, changed_params: Iterable[str] | None = None
 ) -> None:
@@ -1805,7 +1809,9 @@ async def patch_guardrail(
             guardrail,
             user_api_key_dict,
             changed_params=(
-                key for key, value in requested_litellm_params.items() if value != existing_litellm_params.get(key)
+                key
+                for key, value in requested_litellm_params.items()
+                if not _same_json(value, existing_litellm_params.get(key))
             ),
         )
         result: Final = _as_str_object_mapping(
