@@ -301,9 +301,12 @@ def rust_returned_image_cost(
     return None if receipt is None else receipt.total
 
 
-def rust_image_cost(model: str, custom_llm_provider: str, facts: Mapping[str, object]) -> float | None:
-    """The cost of an image call from the facts its provider's rule reads off the request and the response."""
-    receipt: Final = price_query("image", _header(model, custom_llm_provider), facts)
+def rust_image_cost(
+    model: str, custom_llm_provider: str, facts: Mapping[str, object], row: Mapping[str, object] | None = None
+) -> float | None:
+    """The cost of an image call from the facts its provider's rule reads off the request and the response, on
+    ``row`` where the deployment sets its own prices."""
+    receipt: Final = price_query("image", _header(model, custom_llm_provider), facts, row)
     return None if receipt is None else receipt.total
 
 

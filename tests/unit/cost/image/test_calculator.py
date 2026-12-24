@@ -48,3 +48,40 @@ def test_qwen_image_edit_bills_every_returned_image_and_each_billed_input_image(
     cost: Final = ProviderImageGenerationCostCalculator().calculate(request)
 
     assert cost.total_cost == pytest.approx(3 * 0.07 + 2 * 0.02)
+
+
+@pytest.mark.parametrize("rust_enabled", [True, False])
+def test_token_billed_image_on_a_deployments_own_prices_bills_the_same_from_rust_and_python(
+    monkeypatch: pytest.MonkeyPatch, rust_enabled: bool
+) -> None:
+    from litellm.cost.image import dispatch
+
+    rust_rows: Final[list[object]] = []
+    rust_image_cost: Final = dispatch.rust_image_cost
+
+    def priced_by_rust(model: str, provider: str, facts: object, row: object = None) -> float | None:
+        cost: Final = rust_image_cost(model, provider, facts, row) if rust_enabled else None
+        rust_rows.extend([row] if cost is not None else [])
+        return cost
+
+    monkeypatch.setattr(dispatch, "rust_image_cost", priced_by_rust)
+    request: Final = ImageGenerationCostRequest(
+        model="gpt-image-1",
+        custom_llm_provider="openai",
+        completion_response=ImageResponse(
+            data=[ImageObject(url="https://example.com/image")],
+            usage={
+                "input_tokens": 10,
+                "output_tokens": 30,
+                "total_tokens": 40,
+                "input_tokens_details": {"text_tokens": 10, "image_tokens": 0},
+                "output_tokens_details": {"text_tokens": 0, "image_tokens": 30},
+            },
+        ),
+        model_info={"input_cost_per_token": 0.001, "output_cost_per_image_token": 0.002},
+        n=1,
+    )
+
+    cost: Final = ProviderImageGenerationCostCalculator().calculate(request)
+
+    assert (cost.total_cost, len(rust_rows)) == (pytest.approx(10 * 0.001 + 30 * 0.002), 1 if rust_enabled else 0)

@@ -11,11 +11,11 @@
 //! caller's candidate order
 
 use crate::metered::{self, Billed, Charge};
-use crate::price::{ImageSize, InputUnit, Meter, OutputUnit, Resolution};
+use crate::price::{ImageSize, InputUnit, Meter, OutputUnit, Resolution, TokenKind};
 use crate::priced::Quantity;
 use crate::query::{Header, Kind, PriceSource, Provider, TokenUsage, TokensQuery};
 use crate::receipt::{PriceOutcome, Unpriced};
-use crate::row::RowSource;
+use crate::row::{LoweredRow, RowSource};
 use crate::tokens;
 
 const INPUT_IMAGE: Meter = Meter::Input(InputUnit::Image);
@@ -281,10 +281,12 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
             Rule::TokensOnly => query.svg_authoring,
             _ => false,
         };
-        if query.header.source != PriceSource::Catalog || stays_in_python {
+        if stays_in_python {
             return Unpriced::NotPorted(Kind::Image).into();
         }
-        if let Some(billed) = token_usage(query) {
+        if let Some(billed) =
+            token_usage(query).filter(|_| lists_a_token_rate(source, &query.header))
+        {
             return tokens::price_generic_usage(
                 source,
                 &TokensQuery {
@@ -328,7 +330,13 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
         let lists_output = quote.rate(&OUTPUT_IMAGE).is_some();
         match rule {
             Rule::FirstListedUnit => {}
-            Rule::TokensOnly => return Billed::Charges(Vec::new()),
+            // a deployment's own row may list a flat price per returned image, which the cost map rows never bill
+            Rule::TokensOnly if query.header.source == PriceSource::Catalog => {
+                return Billed::Charges(Vec::new());
+            }
+            Rule::TokensOnly => {
+                return Billed::Charges(lists_output.then_some(returned).into_iter().collect());
+            }
             Rule::TokensOrRequestedImages => {
                 let images = query.images.unwrap_or(query.returned_images);
                 return match (lists_output, quote.rate(&INPUT_PIXEL).is_some()) {
@@ -337,6 +345,10 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
                         Quantity::Count(images),
                     )]),
                     (false, true) => Billed::NotPorted,
+                    // a deployment's row may carry the pixel price under a key the row handed over does not hold
+                    (false, false) if query.header.source != PriceSource::Catalog => {
+                        Billed::NotPorted
+                    }
                     (false, false) => Billed::Charges(Vec::new()),
                 };
             }
@@ -444,6 +456,28 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
         };
         Billed::Charges(vec![charge])
     })
+}
+
+/// The token rates an image row may list. A deployment's own row that lists none bills per returned image even
+/// when the response reports tokens, as `calculate_image_response_cost_from_usage` does
+const TOKEN_METERS: [Meter; 4] = [
+    Meter::TEXT_INPUT,
+    Meter::TEXT_OUTPUT,
+    Meter::Input(InputUnit::Token(TokenKind::Image)),
+    Meter::Output(OutputUnit::Token(TokenKind::Image)),
+];
+
+fn lists_a_token_rate<S: RowSource>(source: &S, header: &Header) -> bool {
+    match &header.source {
+        PriceSource::Row { row: at, .. } => source.row(at).is_some_and(|row| {
+            let quote = row
+                .prices()
+                .flat()
+                .quote(&metered::call_of(&header.basis), 0);
+            TOKEN_METERS.iter().any(|meter| quote.rate(meter).is_some())
+        }),
+        _ => true,
+    }
 }
 
 /// The usage to bill by token. A catalog row always reads as pricing tokens, since `get_model_info` fills the
@@ -705,6 +739,51 @@ mod tests {
         let model = &*query.header.candidates[0].model;
         let source = TestSource::with_row(model, unit_row(&rates));
         let total = match price(&source, &query) {
+            crate::receipt::PriceOutcome::Priced(receipt) => Some(receipt.total),
+            crate::receipt::PriceOutcome::Unpriced(_) => None,
+        };
+        assert_eq!(total, expected);
+    }
+
+    fn on_its_own_row(query: ImageQuery) -> ImageQuery {
+        let row = crate::testing::row_ref(&query.header.candidates[0].model);
+        let mut query = query;
+        query.header.source = crate::query::PriceSource::Row {
+            row,
+            breakdown_by_name: false,
+        };
+        query
+    }
+
+    #[rstest]
+    #[case::usage_bills_by_token_where_the_row_lists_a_token_price(
+        &[(Meter::TEXT_INPUT, 1.0), (Meter::TEXT_OUTPUT, 2.0), (OUTPUT_IMAGE, 0.5)],
+        with_usage(other("openai"), "gpt-image-9", usage(10, 20)),
+        Some(50.0)
+    )]
+    #[case::usage_bills_returned_images_where_the_row_lists_no_token_price(
+        &[(OUTPUT_IMAGE, 0.5)],
+        with_usage(other("openai"), "gpt-image-9", usage(10, 20)),
+        Some(1.0)
+    )]
+    #[case::openai_gpt_image_without_usage_bills_returned_images(
+        &[(Meter::TEXT_INPUT, 1.0), (OUTPUT_IMAGE, 0.5)],
+        with_usage(other("openai"), "gpt-image-9", usage(0, 0)),
+        Some(1.0)
+    )]
+    #[case::azure_ai_without_usage_or_an_image_price_stays_in_python(
+        &[(Meter::TEXT_INPUT, 1.0)],
+        with_usage(Provider::AzureAi, "flux", usage(0, 0)),
+        None
+    )]
+    fn a_deployment_row_prices_a_token_billed_image_provider(
+        #[case] rates: &[(Meter, f64)],
+        #[case] query: ImageQuery,
+        #[case] expected: Option<f64>,
+    ) {
+        let model = &*query.header.candidates[0].model;
+        let source = TestSource::with_row(model, unit_row(rates));
+        let total = match price(&source, &on_its_own_row(query)) {
             crate::receipt::PriceOutcome::Priced(receipt) => Some(receipt.total),
             crate::receipt::PriceOutcome::Unpriced(_) => None,
         };

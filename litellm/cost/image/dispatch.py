@@ -207,6 +207,11 @@ def _rust_returned_image_cost(
     )
 
 
+def _deployment_row(model: str, custom_llm_provider: str, pricing: ModelInfo | None) -> Mapping[str, object] | None:
+    """The row Rust prices a deployment's call on: its own prices laid over the cost map row. None without them."""
+    return None if pricing is None else dict(resolve_image_model_info(model, custom_llm_provider, pricing))
+
+
 def _rust_volcengine_image_cost(model: str, image_response: ImageResponse, pricing: ModelInfo | None) -> float | None:
     """The Rust cost core's price for a Volcengine call: each returned image at its own size tier, plus the input
     images beyond the free ones. None when the deployment sets its own prices, which Python lays over the row."""
@@ -416,6 +421,7 @@ def _rust_token_image_cost(
     *,
     infer_full_cache_split: bool = False,
     images: int | None = None,
+    row: Mapping[str, object] | None = None,
 ) -> float | None:
     """The Rust cost core's price for a call billed on the tokens its response reports, else on each returned image,
     or on the ``images`` the request asked for where the provider bills those.
@@ -431,6 +437,7 @@ def _rust_token_image_cost(
             **({} if usage is None else {"tokens": {"usage": billed_usage(usage), "itemized": True}}),
             **({} if images is None else {"images": images}),
         },
+        row,
     )
 
 
@@ -448,12 +455,17 @@ def _rust_first_token_image_cost(
     """The Rust cost core's price for a token-billed image call. None for a deployment's own prices, a call that
     stores its cost by token type, and a ``regional`` call that names a Vertex AI location or a service tier, which
     the provider's Python calculator handles."""
-    if pricing is not None or report_token_cost is not None or regional:
+    if report_token_cost is not None or regional:
         return None
     if images is not None and images < 0:
         return None
     return _rust_token_image_cost(
-        model, custom_llm_provider, image_response, infer_full_cache_split=infer_full_cache_split, images=images
+        model,
+        custom_llm_provider,
+        image_response,
+        infer_full_cache_split=infer_full_cache_split,
+        images=images,
+        row=_deployment_row(model, custom_llm_provider, pricing),
     )
 
 

@@ -69,24 +69,39 @@ pub(crate) fn price_generic_usage<S: RowSource>(
     kind: Kind,
 ) -> PriceOutcome {
     let header = &query.header;
-    if header.reported.is_some() || header.source != PriceSource::Catalog {
+    if header.reported.is_some() {
         return Unpriced::NotPorted(kind).into();
     }
-    header
-        .candidates
-        .iter()
-        .find_map(|candidate| {
+    let generic = Some(Rule::Generic);
+    let priced = match &header.source {
+        PriceSource::Catalog => header.candidates.iter().find_map(|candidate| {
             let at = source.resolve(candidate)?;
             let row = source.row(&at)?;
-            let generic = Some(Rule::Generic);
             attempt(source, query, candidate, &at, row, Lookup::Catalog, generic)
-        })
-        .unwrap_or_else(|| {
-            Unpriced::NoRow {
-                tried: header.candidates.clone(),
-            }
-            .into()
-        })
+        }),
+        // the row a deployment laid over the catalog row, which Python hands to the same generic pricing
+        PriceSource::Row {
+            row: at,
+            breakdown_by_name,
+        } => source.row(at).and_then(|row| {
+            let lookup = Lookup::Given {
+                breakdown_by_name: *breakdown_by_name,
+            };
+            header
+                .candidates
+                .iter()
+                .find_map(|candidate| attempt(source, query, candidate, at, row, lookup, generic))
+        }),
+        PriceSource::FlatPerToken(_) | PriceSource::PerSecond { .. } => {
+            return Unpriced::NotPorted(kind).into();
+        }
+    };
+    priced.unwrap_or_else(|| {
+        Unpriced::NoRow {
+            tried: header.candidates.clone(),
+        }
+        .into()
+    })
 }
 
 /// Prices the call under one candidate's row. `None` where Python's pricing raises, so the next candidate is tried
