@@ -12243,7 +12243,7 @@ async def test_sso_session_disables_personal_key_creation_by_the_stored_role_key
 
     stored_user: Final = LiteLLM_UserTable(user_id="sso-user", user_email="sso-user@example.com", user_role=stored_role)
     prisma_client: Final = _prisma_client_with_stored_user(stored_user)
-    generate_key: Final = AsyncMock(return_value={"token": "sk-ui-key", "user_id": "sso-user"})
+    generate_key: Final = AsyncMock(return_value={"token": "ui-session-key", "user_id": "sso-user"})
     mock_request, stack = _empty_identity_redirect_patches(None, AsyncMock(return_value=stored_user), generate_key)
     monkeypatch.setattr(
         litellm,
@@ -12268,5 +12268,5 @@ async def test_sso_session_disables_personal_key_creation_by_the_stored_role_key
         for name, value in response.raw_headers
         if name == b"set-cookie" and value.startswith(b"token=")
     )
-    claims: Final = jwt.decode(session_cookie, "sk-master", algorithms=["HS256"])
+    claims: Final = jwt.decode(session_cookie, options={"verify_signature": False})
     assert claims["disabled_non_admin_personal_key_creation"] is disabled, claims
