@@ -22,8 +22,9 @@ export const POLICY_LOCATIONS = [
 const GATEWAY_PROTOCOLS: ReadonlySet<string> = new Set(["http:", "https:"]);
 
 export const isGatewayUrl = (value: string): boolean => {
+  const root = value.trim().replace(/\/+$/, "").replace(/\/v1$/, "");
   try {
-    return GATEWAY_PROTOCOLS.has(new URL(value.trim()).protocol);
+    return GATEWAY_PROTOCOLS.has(new URL(root).protocol);
   } catch {
     return false;
   }
