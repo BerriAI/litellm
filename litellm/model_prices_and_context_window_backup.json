@@ -157327,5 +157327,188 @@
         "supported_output_modalities": [
             "video"
         ]
+    },
+    "ainestra/claude-fable-5": {
+        "input_cost_per_token": 1.944444e-06,
+        "output_cost_per_token": 9.722222e-06,
+        "litellm_provider": "ainestra",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "cache_read_input_token_cost": 1.94444e-07,
+        "cache_creation_input_token_cost": 2.430556e-06
+    },
+    "ainestra/claude-opus-4-8": {
+        "input_cost_per_token": 2.77778e-07,
+        "output_cost_per_token": 1.388889e-06,
+        "litellm_provider": "ainestra",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "cache_read_input_token_cost": 2.7778e-08,
+        "cache_creation_input_token_cost": 3.47222e-07
+    },
+    "ainestra/deepseek-v4-pro": {
+        "input_cost_per_token": 3.6667e-08,
+        "output_cost_per_token": 1.1e-07,
+        "litellm_provider": "ainestra",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "cache_read_input_token_cost": 1.222e-09
+    },
+    "ainestra/glm-5.2": {
+        "input_cost_per_token": 3.8111e-08,
+        "output_cost_per_token": 1.19778e-07,
+        "litellm_provider": "ainestra",
+        "max_input_tokens": 200000,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "high",
+            "max"
+        ],
+        "cache_read_input_token_cost": 7.078e-09
+    },
+    "ainestra/gpt-5.6-luna": {
+        "input_cost_per_token": 5.556e-09,
+        "output_cost_per_token": 3.3333e-08,
+        "litellm_provider": "ainestra",
+        "max_input_tokens": 1050000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+        ],
+        "cache_read_input_token_cost": 5.56e-10,
+        "cache_creation_input_token_cost": 6.944e-09
+    },
+    "ainestra/gpt-5.6-sol": {
+        "input_cost_per_token": 6.9444e-08,
+        "output_cost_per_token": 4.16667e-07,
+        "litellm_provider": "ainestra",
+        "max_input_tokens": 1050000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+        ],
+        "cache_read_input_token_cost": 6.944e-09,
+        "cache_creation_input_token_cost": 8.6806e-08
+    },
+    "ainestra/gpt-5.6-terra": {
+        "input_cost_per_token": 2.7778e-08,
+        "output_cost_per_token": 1.66667e-07,
+        "litellm_provider": "ainestra",
+        "max_input_tokens": 1050000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+        ],
+        "cache_read_input_token_cost": 2.778e-09,
+        "cache_creation_input_token_cost": 3.4722e-08
+    },
+    "ainestra/kimi-k3": {
+        "input_cost_per_token": 7.5e-08,
+        "output_cost_per_token": 3.75e-07,
+        "litellm_provider": "ainestra",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 262144,
+        "mode": "chat",
+        "source": "https://api.ainestracloud.com/api/v1/pricing/public",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "cache_read_input_token_cost": 7.5e-09,
+        "cache_creation_input_token_cost": 7.5e-08
     }
 }
