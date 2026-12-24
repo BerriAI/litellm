@@ -49,12 +49,26 @@ _NO_LOG: Final[Mapping[str, JsonValue]] = MappingProxyType({"no-log": True})
 _NOTHING: Final[Mapping[str, JsonValue]] = MappingProxyType({})
 _ROWS: Final = (
     "SELECT s.spend AS spend, coalesce(s.litellm_call_id, s.metadata::jsonb ->> 'litellm_call_id') AS call_id, "
-    "row_to_json(s)::text AS stored, s.proxy_server_request::jsonb = '{}'::jsonb AS stored_no_request "
+    "s.prompt_tokens AS prompt_tokens, "
+    "row_to_json(s)::text AS stored, "
+    "coalesce(s.proxy_server_request::jsonb = '{}'::jsonb AND s.messages::jsonb = '{}'::jsonb "
+    "AND s.response::jsonb = '{}'::jsonb, false) AS content_free "
     'FROM "LiteLLM_SpendLogs" s JOIN "LiteLLM_VerificationToken" k ON k.token = s.api_key WHERE k.key_alias=%s'
 )
 _V2_OTEL: Final = MappingProxyType(
     {"LITELLM_OTEL_V2": "true", "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "span_only"}
 )
+_PRICED: Final[Mapping[str, JsonValue]] = MappingProxyType(
+    {"input_cost_per_token": _INPUT_COST, "output_cost_per_token": _OUTPUT_COST}
+)
+_LOGGING_ONLY_PII: Final = "audit-logging-only-pii"
+_EMAIL: Final = re.compile(r"[a-z0-9.-]+@example\.com")
+_MASKED_EMAIL: Final = "<EMAIL_ADDRESS>"
+_PROMPT_QUOTING_ROUTING_FIELDS: Final = ("signals", "matched_keyword", "escalation_keyword")
+_TIERS: Final = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
+_DISABLE_CALLBACKS: Final = "x-litellm-disable-callbacks"
+_TENANT_HEADER: Final = "x-tenant-id"
+_TENANT_GUARD: Final = "audit-tenant-guard"
 
 
 def _scripted_error(status: int) -> Reply:
@@ -116,6 +130,23 @@ def _upstream(request: Request) -> Reply:
     return chat_reply("chatcmpl-" + identity, "gpt-4o-mini", answer, stream=False)
 
 
+def _presidio_analyze(request: Request) -> Reply:
+    text: Final = str(json.loads(request.body).get("text") or "")
+    return Reply(
+        body=json.dumps(
+            [
+                {"entity_type": "EMAIL_ADDRESS", "start": found.start(), "end": found.end(), "score": 1.0}
+                for found in _EMAIL.finditer(text)
+            ]
+        ).encode()
+    )
+
+
+def _presidio_anonymize(request: Request) -> Reply:
+    text: Final = str(json.loads(request.body)["text"])
+    return Reply(body=json.dumps({"text": _EMAIL.sub(_MASKED_EMAIL, text), "items": []}).encode())
+
+
 def _chat(model: str, prompt: str, extra: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
     return {"model": model, "messages": [{"role": "user", "content": prompt}], **extra}
 
@@ -159,25 +190,35 @@ class _Rig:
     embedder: str
     broken: str
     hanging: str
+    guardrail_service: Wire
     database_url: str | None
     batches: list[Request]  # mutable-ok: drain() consumes the sink queue, later polls must keep earlier batches
     exported: list[Request]  # mutable-ok: drain() consumes the collector queue, later polls must keep earlier spans
     uploads: list[Request]  # mutable-ok: drain() consumes the bucket queue, later polls must keep earlier objects
     received: list[Request]  # mutable-ok: drain() consumes the provider queue, later polls must keep earlier calls
+    checked: list[Request]  # mutable-ok: drain() consumes the guardrail queue, later polls must keep earlier checks
 
-    def new_key(self) -> tuple[str, str]:
+    def new_key(self, **fields: JsonValue) -> tuple[str, str]:
         alias: Final = f"integration-no-log-audit-{uuid.uuid4().hex}"
-        return alias, self.scenario.key(key_alias=alias)
+        return alias, self.scenario.key(key_alias=alias, **fields)
 
     def origin(self) -> str:
         return str(self.proxy.client.base_url).rstrip("/")
 
-    def send(self, key: str, path: str, body: Mapping[str, JsonValue], *, stream: bool = False) -> _Call:
+    def send(
+        self,
+        key: str,
+        path: str,
+        body: Mapping[str, JsonValue],
+        *,
+        stream: bool = False,
+        headers: Mapping[str, str] = MappingProxyType({}),
+    ) -> _Call:
         if not stream:
-            response: Final = self.proxy.request("POST", path, body, key=key)
+            response: Final = self.proxy.request("POST", path, body, key=key, headers=headers)
             return _Call("", "", response.status_code, response.text, response.headers.get("x-litellm-call-id"))
         with self.proxy.client.stream(
-            "POST", path, json=dict(body), headers={"Authorization": f"Bearer {key}"}
+            "POST", path, json=dict(body), headers={**headers, "Authorization": f"Bearer {key}"}
         ) as streamed:
             pieces: Final = []  # mutable-ok: a stream the provider cuts raises after the pieces already read
             try:
@@ -197,11 +238,12 @@ class _Rig:
         prefix: str = "",
         stream: bool = False,
         key: tuple[str, str] | None = None,
+        headers: Mapping[str, str] = MappingProxyType({}),
     ) -> _Call:
         alias, token = key if key is not None else self.new_key()
         chosen: Final = marker if marker is not None else _new_marker(prefix)
         body: Final = _BODIES[path](model or self.model, chosen, {**extra, **({"stream": True} if stream else {})})
-        sent: Final = self.send(token, path, body, stream=stream)
+        sent: Final = self.send(token, path, body, stream=stream, headers=headers)
         return _Call(alias, chosen, sent.status, sent.text, sent.call_id)
 
     def events(self, alias: str) -> tuple[Mapping[str, object], ...]:
@@ -234,6 +276,10 @@ class _Rig:
         self.received.extend(self.provider.drain())
         return sum(1 for request in self.received if marker.encode() in request.body)
 
+    def guardrail_checks(self, marker: str) -> tuple[Mapping[str, JsonValue], ...]:
+        self.checked.extend(self.guardrail_service.drain())
+        return tuple(json.loads(request.body) for request in self.checked if marker.encode() in request.body)
+
     def only_event(self, alias: str) -> Mapping[str, object]:
         return eventually(lambda: self.events(alias), lambda found: len(found) == 1, seconds=30)[0]
 
@@ -254,7 +300,7 @@ class _Rig:
         row: Final = self.only_row(call.alias)
         assert float(str(row["spend"])) == pytest.approx(cost), row
         assert call.marker not in str(row["stored"]), row
-        assert row["stored_no_request"] is True, "a no-log request keeps the content-free spend row skip mode writes"
+        assert row["content_free"] is True, "a no-log request keeps the content-free spend row skip mode writes"
 
 
 def _content_filter() -> Mapping[str, JsonValue]:
@@ -265,6 +311,35 @@ def _content_filter() -> Mapping[str, JsonValue]:
             "mode": "pre_call",
             "default_on": True,
             "blocked_words": [{"keyword": _BLOCKED_PHRASE, "action": "BLOCK"}],
+        },
+    }
+
+
+def _tenant_guard(service: Wire) -> Mapping[str, JsonValue]:
+    return {
+        "guardrail_name": _TENANT_GUARD,
+        "litellm_params": {
+            "guardrail": "generic_guardrail_api",
+            "mode": "post_call",
+            "default_on": False,
+            "api_base": service.url,
+            "api_key": "synthetic-guardrail-key",
+            "extra_headers": [_TENANT_HEADER],
+        },
+    }
+
+
+def _logging_only_pii(analyzer: Wire, anonymizer: Wire) -> Mapping[str, JsonValue]:
+    return {
+        "guardrail_name": _LOGGING_ONLY_PII,
+        "litellm_params": {
+            "guardrail": "presidio",
+            "mode": "logging_only",
+            "default_on": False,
+            "presidio_analyzer_api_base": analyzer.url,
+            "presidio_anonymizer_api_base": anonymizer.url,
+            "presidio_filter_scope": "input",
+            "pii_entities_config": {"EMAIL_ADDRESS": "MASK"},
         },
     }
 
@@ -286,6 +361,9 @@ def _rig(
         wire_server(lambda _: Reply()) as sink,
         wire_server(lambda _: Reply()) as collector,
         wire_server(lambda _: Reply()) as bucket,
+        wire_server(_presidio_analyze) as analyzer,
+        wire_server(_presidio_anonymize) as anonymizer,
+        wire_server(lambda _: Reply(body=json.dumps({"action": "NONE"}).encode())) as guardrail_service,
         gateway_from_environment() as gateway,
     ):
         config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
@@ -305,7 +383,11 @@ def _rig(
             }
         )
         config["general_settings"].update({"store_prompts_in_spend_logs": True, **general_settings})
-        config["guardrails"] = [_content_filter()]
+        config["guardrails"] = [
+            _content_filter(),
+            _logging_only_pii(analyzer, anonymizer),
+            _tenant_guard(guardrail_service),
+        ]
         path: Final = directory / "no-log-mode-audit.yaml"
         path.write_text(yaml.safe_dump(config))
         environment: Final = {
@@ -320,7 +402,7 @@ def _rig(
             owned_proxy(gateway, directory, environment, config=path, workers=workers) as proxy,
             proxy.scenario() as scenario,
         ):
-            priced: Final = {"input_cost_per_token": _INPUT_COST, "output_cost_per_token": _OUTPUT_COST}
+            priced: Final = dict(_PRICED)
             yield _Rig(
                 proxy=proxy,
                 scenario=scenario,
@@ -338,11 +420,13 @@ def _rig(
                 embedder=scenario.model(model="openai/text-embedding-3-small", api_base=provider.url + "/v1", **priced),
                 broken=scenario.model(api_base=provider.url + "/broken/v1", **priced),
                 hanging=scenario.model(api_base=provider.url + "/v1", timeout=1, **priced),
+                guardrail_service=guardrail_service,
                 database_url=database_url,
                 batches=[],
                 exported=[],
                 uploads=[],
                 received=[],
+                checked=[],
             )
 
 
@@ -591,7 +675,7 @@ def test_redact_mode_redacts_a_cache_hit_served_to_a_no_log_request(redact_rig: 
     rows: Final = eventually(lambda: rig.rows(key[0]), lambda found: len(found) == 2, seconds=70)
     hit_row: Final = next(row for row in rows if row["call_id"] == cached.call_id)
     assert marker not in str(hit_row["stored"]), hit_row
-    assert hit_row["stored_no_request"] is True, hit_row
+    assert hit_row["content_free"] is True, hit_row
 
 
 @pytest.mark.timeout(300)
@@ -631,22 +715,32 @@ def test_redact_mode_redacts_a_no_log_request_a_guardrail_blocks(redact_rig: _Ri
     assert no_log_marker not in str(rows[0]["stored"]), rows
 
 
+def _billed(rows: list[dict[str, JsonValue]]) -> list[tuple[int, float]]:
+    return sorted((int(str(row["prompt_tokens"])), float(str(row["spend"]))) for row in rows)
+
+
 @pytest.mark.timeout(300)
 def test_redact_mode_redacts_every_attempt_row_of_a_no_log_request_whose_retries_time_out(redact_rig: _Rig) -> None:
     rig: Final = redact_rig
-    plain: Final = rig.call(extra={"num_retries": 1}, model=rig.hanging, prefix="hang-")
-    no_log: Final = rig.call(extra={**_NO_LOG, "num_retries": 1}, model=rig.hanging, prefix="hang-")
+    prompt: Final = f"{_new_marker('hang-')} " + " ".join(f"word{index}" for index in range(60))
+    plain: Final = rig.call(extra={"num_retries": 1}, model=rig.hanging, marker=prompt)
+    no_log: Final = rig.call(extra={**_NO_LOG, "num_retries": 1}, model=rig.hanging, marker=prompt)
     assert plain.status >= 400 and no_log.status == plain.status, (plain.text, no_log.text)
 
     plain_rows: Final = eventually(lambda: rig.rows(plain.alias), bool, seconds=70)
     no_log_rows: Final = eventually(
         lambda: rig.rows(no_log.alias), lambda found: len(found) == len(plain_rows), seconds=70
     )
-    assert any(plain.marker in str(row["stored"]) for row in plain_rows), plain_rows
-    assert no_log.marker not in json.dumps(no_log_rows), no_log_rows
+    assert any(prompt in str(row["stored"]) for row in plain_rows), plain_rows
+    assert prompt.split(" ", 1)[0] not in json.dumps(no_log_rows), no_log_rows
+    assert [row["content_free"] for row in no_log_rows] == [True] * len(no_log_rows), no_log_rows
+    assert all(tokens > 60 and spend > 0 for tokens, spend in _billed(plain_rows)), plain_rows
+    assert _billed(no_log_rows) == _billed(plain_rows), (
+        "a timed-out no-log request must be billed for the prompt it sent, not for the redaction placeholder"
+    )
     events: Final = eventually(lambda: rig.events(no_log.alias), bool, seconds=30)
     assert {event["status"] for event in events} == {"failure"}, events
-    assert no_log.marker not in json.dumps(events), events
+    assert prompt.split(" ", 1)[0] not in json.dumps(events), events
 
 
 @pytest.mark.timeout(300)
@@ -797,3 +891,143 @@ def test_redact_mode_counts_and_redacts_every_no_log_request_of_a_burst_through_
         uploaded: Final = eventually(rig.uploaded, lambda text: str(control.call_id) in text, seconds=60)
         assert not [call.marker for call in burst if call.marker in spans], "no prompt may reach OTel"
         assert not [call.call_id for call in burst if str(call.call_id) in uploaded], "S3 must keep dropping no-log"
+
+
+def _silent_pair(rig: _Rig) -> tuple[str, str]:
+    shadow: Final = rig.scenario.model(api_base=rig.provider.url + "/v1", **_PRICED)
+    return rig.scenario.model(api_base=rig.provider.url + "/v1", silent_model=shadow, **_PRICED), shadow
+
+
+def _model_groups(events: tuple[Mapping[str, object], ...]) -> list[str]:
+    return sorted(str(event.get("model_group")) for event in events)
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("path", ["/v1/responses", "/v1/messages", "/v1/chat/completions"])
+def test_redact_mode_logs_the_silent_model_shadow_of_a_no_log_request_without_its_prompt(
+    redact_rig: _Rig, path: str
+) -> None:
+    rig: Final = redact_rig
+    primary, shadow = _silent_pair(rig)
+    plain: Final = rig.call(extra=_NOTHING, path=path, model=primary)
+    no_log: Final = rig.call(extra=_NO_LOG, path=path, model=primary)
+    assert (plain.status, no_log.status) == (200, 200), (plain.text, no_log.text)
+    assert no_log.marker in no_log.text, "the caller must still receive the primary's answer"
+
+    plain_events: Final = eventually(lambda: rig.events(plain.alias), lambda found: len(found) == 2, seconds=60)
+    assert _model_groups(plain_events) == sorted((primary, shadow)), plain_events
+    assert all(plain.marker in json.dumps(event) for event in plain_events), "an ordinary shadow keeps its prompt"
+    plain_rows: Final = eventually(lambda: rig.rows(plain.alias), lambda found: len(found) == 2, seconds=70)
+    assert [row["content_free"] for row in plain_rows] == [False, False], "an ordinary shadow stores its content"
+    events: Final = eventually(lambda: rig.events(no_log.alias), lambda found: len(found) == 2, seconds=60)
+    assert _model_groups(events) == sorted((primary, shadow)), events
+    assert {event["status"] for event in events} == {"success"}, events
+    assert no_log.marker not in json.dumps(events), events
+    rows: Final = eventually(lambda: rig.rows(no_log.alias), lambda found: len(found) == 2, seconds=70)
+    assert no_log.marker not in json.dumps(rows), rows
+    assert [row["content_free"] for row in rows] == [True, True], "the shadow keeps the content-free row too"
+    assert eventually(lambda: rig.counted(no_log.alias), lambda count: count == 2, seconds=30) == 2
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize(
+    ("path", "header", "key_fields"),
+    [
+        pytest.param("/v1/responses", "prometheus", {}, id="header"),
+        pytest.param(
+            "/v1/responses",
+            "s3_v2",
+            {"metadata": {"litellm_disabled_callbacks": ["prometheus", 123, None]}},
+            id="header-and-mixed-key-list",
+        ),
+        pytest.param("/v1/chat/completions", "prometheus", {}, id="chat-header"),
+    ],
+)
+def test_redact_mode_keeps_the_callbacks_a_no_log_request_turns_off_away_from_its_silent_model_shadow(
+    redact_rig: _Rig, path: str, header: str, key_fields: Mapping[str, JsonValue]
+) -> None:
+    rig: Final = redact_rig
+    primary, shadow = _silent_pair(rig)
+    key: Final = rig.new_key(**key_fields)
+    no_log: Final = rig.call(extra=_NO_LOG, path=path, model=primary, key=key, headers={_DISABLE_CALLBACKS: header})
+    assert no_log.status == 200 and no_log.marker in no_log.text, no_log.text
+
+    events: Final = eventually(lambda: rig.events(key[0]), lambda found: len(found) == 2, seconds=60)
+    assert _model_groups(events) == sorted((primary, shadow)), events
+    assert no_log.marker not in json.dumps(events), events
+    assert rig.counted(key[0]) == 0, "Prometheus is turned off for this request, its shadow included"
+
+
+@pytest.mark.timeout(300)
+def test_redact_mode_keeps_the_routing_decision_of_a_no_log_request_from_quoting_its_prompt(redact_rig: _Rig) -> None:
+    rig: Final = redact_rig
+    keyword: Final = f"route-by-{uuid.uuid4().hex}"
+    router: Final = rig.scenario.model(
+        model="auto_router/complexity_router",
+        complexity_router_config={
+            "tiers": dict.fromkeys(_TIERS, rig.model),
+            "session_affinity": False,
+            "keyword_tier_rules": [{"keywords": [keyword], "tier": "REASONING"}],
+        },
+    )
+    plain: Final = rig.call(extra=_NOTHING, model=router, marker=f"{_new_marker()} please {keyword}")
+    no_log: Final = rig.call(extra=_NO_LOG, model=router, marker=f"{_new_marker()} please {keyword}")
+    assert (plain.status, no_log.status) == (200, 200), (plain.text, no_log.text)
+
+    plain_decision: Final = rig.only_event(plain.alias)["metadata"]["routing_decision"]
+    assert (plain_decision["tier"], plain_decision["matched_keyword"]) == ("REASONING", keyword), plain_decision
+    event: Final = rig.only_event(no_log.alias)
+    decision: Final = event["metadata"]["routing_decision"]
+    assert decision["tier"] == "REASONING", decision
+    assert not [field for field in _PROMPT_QUOTING_ROUTING_FIELDS if field in decision], decision
+    assert keyword not in json.dumps(event), event
+    row: Final = rig.only_row(no_log.alias)
+    assert keyword not in str(row["stored"]) and row["content_free"] is True, row
+
+
+@pytest.mark.timeout(300)
+def test_redact_mode_keeps_a_no_log_prompt_out_of_the_logs_a_logging_only_guardrail_masks(redact_rig: _Rig) -> None:
+    rig: Final = redact_rig
+    masked: Final = {"guardrails": [_LOGGING_ONLY_PII]}
+    email: Final = f"audit-{uuid.uuid4().hex[:12]}@example.com"
+    plain_marker: Final = _new_marker()
+    no_log_marker: Final = _new_marker()
+    plain: Final = rig.call(extra=masked, marker=f"{plain_marker} my email is {email}")
+    no_log: Final = rig.call(extra={**_NO_LOG, **masked}, marker=f"{no_log_marker} my email is {email}")
+    assert (plain.status, no_log.status) == (200, 200), (plain.text, no_log.text)
+
+    plain_event: Final = json.dumps(rig.only_event(plain.alias))
+    assert plain_marker in plain_event and _MASKED_EMAIL in plain_event and email not in plain_event, (
+        "the logging_only guardrail must mask the ordinary request's email and keep the rest of its prompt"
+    )
+    event: Final = rig.only_event(no_log.alias)
+    assert event["status"] == "success", event
+    assert no_log_marker not in json.dumps(event) and email not in json.dumps(event), event
+    row: Final = rig.only_row(no_log.alias)
+    assert no_log_marker not in str(row["stored"]) and row["content_free"] is True, row
+    assert eventually(lambda: rig.counted(no_log.alias), lambda count: count == 1, seconds=30) == 1
+
+
+@pytest.mark.timeout(300)
+def test_redact_mode_hands_the_guardrail_on_a_no_log_requests_silent_model_shadow_the_clients_headers(
+    redact_rig: _Rig,
+) -> None:
+    rig: Final = redact_rig
+    shadow: Final = rig.scenario.model(api_base=rig.provider.url + "/v1", guardrails=[_TENANT_GUARD], **_PRICED)
+    primary: Final = rig.scenario.model(
+        api_base=rig.provider.url + "/v1", silent_model=shadow, guardrails=[_TENANT_GUARD], **_PRICED
+    )
+    tenant: Final = f"tenant-{uuid.uuid4().hex}"
+    no_log: Final = rig.call(
+        extra=_NO_LOG,
+        path="/v1/responses",
+        model=primary,
+        headers={_TENANT_HEADER: tenant, _DISABLE_CALLBACKS: "prometheus"},
+    )
+    assert no_log.status == 200 and no_log.marker in no_log.text, no_log.text
+
+    checks: Final = eventually(lambda: rig.guardrail_checks(no_log.marker), lambda found: len(found) == 2, seconds=60)
+    assert [dict(check.get("request_headers") or {}).get(_TENANT_HEADER) for check in checks] == [tenant, tenant], (
+        "the guardrail on the primary and on its shadow must both get the client's own headers",
+        checks,
+    )

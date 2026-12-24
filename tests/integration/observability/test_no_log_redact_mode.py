@@ -34,7 +34,9 @@ _REJECTED_PREFIX: Final = "rejected-"
 _MARKER: Final = re.compile(r"(?:rejected-)?prompt-marker-[0-9a-f]{32}")
 _OPT_OUT_HEADER: Final = {"litellm-disable-message-redaction": "true"}
 _STORED: Final = (
-    "SELECT s.spend AS spend, row_to_json(s)::text AS stored, s.proxy_server_request::jsonb = '{}'::jsonb AS stored_no_request "
+    "SELECT s.spend AS spend, row_to_json(s)::text AS stored, "
+    "coalesce(s.proxy_server_request::jsonb = '{}'::jsonb AND s.messages::jsonb = '{}'::jsonb "
+    "AND s.response::jsonb = '{}'::jsonb, false) AS content_free "
     'FROM "LiteLLM_SpendLogs" s '
     'JOIN "LiteLLM_VerificationToken" k ON k.token = s.api_key WHERE k.key_alias=%s'
 )
@@ -42,6 +44,7 @@ _V2_OTEL: Final = MappingProxyType(
     {"LITELLM_OTEL_V2": "true", "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "span_only"}
 )
 _LEGACY_OTEL: Final = MappingProxyType({"LITELLM_OTEL_V2": "false"})
+_KEPT_HIDDEN_PARAMS: Final = ("custom_llm_provider", "model_id", "api_base", "provider_response_model", "response_cost")
 _RAW_CAPTURE_MODULE: Final = """
 import json
 from pathlib import Path
@@ -348,7 +351,7 @@ class _Rig:
         row: Final = self.spend_row(call)
         assert float(str(row["spend"])) == pytest.approx(_COST), row
         assert call.marker not in str(row["stored"]), row
-        assert row["stored_no_request"] is True, "a no-log request keeps the content-free spend row skip mode writes"
+        assert row["content_free"] is True, "a no-log request keeps the content-free spend row skip mode writes"
 
     def assert_logged_with_content(self, call: _Call) -> None:
         assert call.marker in json.dumps(self.only_event(call)), "an ordinary request must keep its content"
@@ -548,6 +551,20 @@ def test_redact_mode_keeps_the_raw_prompt_and_answer_of_a_no_log_request_out_of_
         "an ordinary request must reach it with its raw request and answer"
     )
     assert no_log.marker not in no_log_record, no_log_record
+    plain_fields: Final = json.loads(plain_record)
+    no_log_fields: Final = json.loads(no_log_record)
+    assert (plain_fields["request_body"].get("no-log"), no_log_fields["request_body"].get("no-log")) == (None, True), (
+        "a callback must still see which request the client sent with no-log"
+    )
+    assert f"answer to {plain.marker}" in json.dumps(plain_fields["served_output"]), plain_fields["served_output"]
+    assert no_log_fields["served_output"] is None, no_log_fields["served_output"]
+    plain_hidden: Final = plain_fields["hidden_params"]
+    no_log_hidden: Final = no_log_fields["hidden_params"]
+    assert sorted(no_log_hidden) == sorted(plain_hidden), "redaction must keep every hidden_params field"
+    kept: Final = {field: no_log_hidden[field] for field in _KEPT_HIDDEN_PARAMS}
+    assert kept == {field: plain_hidden[field] for field in _KEPT_HIDDEN_PARAMS}, kept
+    call_id: Final = no_log.response.headers["x-litellm-call-id"]
+    assert no_log_hidden.get("litellm_call_id", call_id) == call_id, no_log_hidden
 
 
 @pytest.mark.timeout(300)
