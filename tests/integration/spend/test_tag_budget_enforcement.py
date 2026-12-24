@@ -151,7 +151,12 @@ def test_tag_new_counts_spend_from_creation_not_before(gateway: Gateway) -> None
         gateway.post("/tag/new", {"name": tag, "max_budget": 0.0001})
         scenario.cleanups.callback(delete_tag)
         admitted: Final = tagged("first request under the new budget")
-        assert admitted.status_code == 200, admitted.text
+        with Redis(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"])) as cache:
+            counter_after: Final = cache.get(f"spend:tag:{tag}")
+        row_after: Final = read_rows('SELECT spend FROM "LiteLLM_TagTable" WHERE tag_name=%s', (tag,))
+        assert admitted.status_code == 200, (
+            f"{admitted.text} with the Redis counter at {counter_after!r} and the tag row at {row_after!r}"
+        )
         blocked: Final = eventually(
             lambda: tagged("budget probe"), lambda response: response.status_code != 200, seconds=70
         )
