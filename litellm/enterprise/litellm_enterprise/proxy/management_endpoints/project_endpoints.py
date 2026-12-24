@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Final, Protocol, cast
 from fastapi import APIRouter, Depends, HTTPException, Request
 from litellm_enterprise.proxy.management_endpoints.project_model_quota import (
     describe_missing_quota,
+    malformed_limit_fields,
     missing_project_model_quota,
     models_short_of_a_limit,
 )
@@ -396,6 +397,16 @@ def _project_model_quota_policy(general_settings: Mapping[str, object]) -> Model
         ) from e
 
 
+def _raise_on_malformed_limits(metadata: Mapping[str, object]) -> None:
+    malformed: Final = malformed_limit_fields(metadata)
+    if not malformed:
+        return
+    raise HTTPException(
+        status_code=400,
+        detail={"error": f"{' and '.join(malformed)} must map each model name to its limit."},
+    )
+
+
 def _raise_on_missing_project_model_quota(
     data: NewProjectRequest | UpdateProjectRequest,
     access_group_names: frozenset[str] = frozenset(),
@@ -408,6 +419,7 @@ def _raise_on_missing_project_model_quota(
     model's `set_model_info` validator, so they are read from there.
     """
     _raise_on_project_models_expanding_at_request_time(data.models, access_group_names)
+    _raise_on_malformed_limits(data.metadata or {})
     missing: Final = missing_project_model_quota(data.models or (), data.metadata or {}, policy, route_of)
     if not missing:
         return
@@ -436,6 +448,7 @@ def _raise_on_missing_project_model_quota_on_update(
     resulting_models = _models_after_update(data, existing_project)
     resulting_metadata = _metadata_after_update(data, existing_project)
     _raise_on_project_models_expanding_at_request_time(resulting_models, access_group_names)
+    _raise_on_malformed_limits(resulting_metadata)
     missing: Final = missing_project_model_quota(resulting_models, resulting_metadata, policy, route_of)
     if not missing:
         return

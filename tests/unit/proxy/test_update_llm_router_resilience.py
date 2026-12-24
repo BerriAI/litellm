@@ -853,6 +853,8 @@ def _prisma_client(
 
     prisma_client: Final = MagicMock()
     prisma_client.writer_db.litellm_config.find_first = read_router_settings or AsyncMock(return_value=None)
+    prisma_client.writer_db.litellm_config.find_unique = AsyncMock(return_value=None)
+    prisma_client.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
     prisma_client.db.litellm_config.find_first = AsyncMock(return_value=None)
     prisma_client.db.query_raw = AsyncMock(
         return_value=[{"model_id": row.model_id, "updated_at": _stored_version(row)} for row in stored]
@@ -877,7 +879,7 @@ async def _reload_with_db_credential(
     monkeypatch: pytest.MonkeyPatch, credential_values: Mapping[str, str]
 ) -> ModelRoutesReload:
     proxy_config: Final = ProxyConfig()
-    prisma_client: Final = _prisma_client()
+    prisma_client: Final = _prisma_client(db_models=[_db_row("db-clip", _NEW_ROUTE)])
     prisma_client.db.litellm_credentialstable.find_many = AsyncMock(
         return_value=[
             {"credential_name": "media-cred", "credential_values": dict(credential_values), "credential_info": {}}
@@ -925,7 +927,7 @@ async def test_quota_reload_installs_the_other_db_credentials_when_one_row_does_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     proxy_config: Final = ProxyConfig()
-    prisma_client: Final = _prisma_client()
+    prisma_client: Final = _prisma_client(db_models=[_db_row("db-clip", _NEW_ROUTE)])
     prisma_client.db.litellm_credentialstable.find_many = AsyncMock(
         return_value=[
             _stored_credential("broken-cred", {"vertex_project": "broken-project"}, credential_info=None),
@@ -953,6 +955,87 @@ async def test_quota_reload_installs_a_db_credential_with_its_environment_refere
     await _reload_with_db_credential(monkeypatch, {"vertex_project": "os.environ/MEDIA_VERTEX_PROJECT"})
 
     assert CredentialAccessor.get_credential_values("media-cred") == {"vertex_project": "media-project"}
+
+
+def _quota_reload_proxy(monkeypatch: pytest.MonkeyPatch, router: litellm.Router) -> ProxyConfig:
+    monkeypatch.setattr("litellm.proxy.proxy_server.DB_RECONCILE_LOCK", asyncio.Lock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", MASTER_KEY)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_model_list", [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    monkeypatch.setattr(litellm, "credential_list", [])
+    return ProxyConfig()
+
+
+async def _quota_reload(proxy_config: ProxyConfig, prisma_client: MagicMock) -> ModelRoutesReload:
+    return await proxy_config.reconcile_db_models(
+        prisma_client=prisma_client, proxy_logging_obj=MagicMock(), requested_at=time.monotonic()
+    )
+
+
+@pytest.mark.asyncio
+async def test_quota_reload_reads_the_database_environment_variable_a_changed_model_now_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("QA_MOVED_MODEL_KEY", "removed-below")
+    monkeypatch.delenv("QA_MOVED_MODEL_KEY")
+    router: Final = _router_with(("db-kept", "openai/gpt-x", True))
+    proxy_config: Final = _quota_reload_proxy(monkeypatch, router)
+    prisma_client: Final = _prisma_client(
+        db_models=[_db_row("db-kept", "openai/gpt-x", api_key="os.environ/QA_MOVED_MODEL_KEY")]
+    )
+    prisma_client.writer_db.litellm_config.find_unique = AsyncMock(
+        return_value=SimpleNamespace(
+            param_name="environment_variables",
+            param_value={"QA_MOVED_MODEL_KEY": "key-saved-in-the-database"},
+            reload_revision=None,
+        )
+    )
+
+    outcome: Final = await _quota_reload(proxy_config, prisma_client)
+
+    served: Final = router.registry().deployment("db-kept")
+    assert outcome == ModelRoutesReload(routes_current=True)
+    assert served is not None and served.litellm_params.api_key == "key-saved-in-the-database"
+
+
+@pytest.mark.asyncio
+async def test_quota_reload_reads_no_credentials_when_no_model_row_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+    router: Final = _router_with(("db-kept", _OLD_ROUTE, True))
+    proxy_config: Final = _quota_reload_proxy(monkeypatch, router)
+    await _quota_reload(proxy_config, _prisma_client(db_models=[_db_row("db-kept", _OLD_ROUTE)]))
+    unchanged: Final = _prisma_client(db_models=[_db_row("db-kept", _OLD_ROUTE)])
+
+    await _quota_reload(proxy_config, unchanged)
+
+    assert unchanged.db.litellm_credentialstable.find_many.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_quota_reload_reads_the_secret_of_a_stored_credential_only_after_its_row_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("QA_MEDIA_PROJECT", "media-project-one")
+    router: Final = _router_with(("db-kept", _OLD_ROUTE, True))
+    proxy_config: Final = _quota_reload_proxy(monkeypatch, router)
+    stored: Final = _stored_credential(
+        "media-cred", {"vertex_project": "os.environ/QA_MEDIA_PROJECT"}, credential_info={}
+    )
+
+    async def reload_after_a_model_move(route: str, credential: LiteLLM_CredentialsTable) -> None:
+        prisma_client: Final = _prisma_client(db_models=[_db_row("db-kept", route)])
+        prisma_client.db.litellm_credentialstable.find_many = AsyncMock(return_value=[credential])
+        await _quota_reload(proxy_config, prisma_client)
+
+    await reload_after_a_model_move(_NEW_ROUTE, stored)
+    monkeypatch.setenv("QA_MEDIA_PROJECT", "media-project-two")
+    await reload_after_a_model_move(_OLD_ROUTE, stored)
+    unchanged_row_value: Final = CredentialAccessor.get_credential_values("media-cred")
+    edited: Final = stored.model_copy(update={"updated_at": stored.updated_at + timedelta(seconds=1)})
+    await reload_after_a_model_move(_NEW_ROUTE, edited)
+
+    assert unchanged_row_value == {"vertex_project": "media-project-one"}
+    assert CredentialAccessor.get_credential_values("media-cred") == {"vertex_project": "media-project-two"}
 
 
 @pytest.mark.asyncio

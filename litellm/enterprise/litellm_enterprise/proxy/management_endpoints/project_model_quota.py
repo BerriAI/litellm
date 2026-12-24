@@ -47,6 +47,14 @@ def missing_project_model_quota(
     return tuple(gap for gap in gaps if gap.limits)
 
 
+def malformed_limit_fields(metadata: Mapping[str, object]) -> tuple[str, ...]:
+    return tuple(
+        field
+        for field in ("model_rpm_limit", "model_tpm_limit")
+        if metadata.get(field) is not None and not is_str_keyed_mapping(metadata.get(field))
+    )
+
+
 def models_short_of_a_limit(models: Sequence[str], metadata: Mapping[str, object]) -> tuple[str, ...]:
     rpm_set: Final = _limits_in(metadata.get("model_rpm_limit"))
     tpm_set: Final = _limits_in(metadata.get("model_tpm_limit"))

@@ -9419,6 +9419,8 @@ async def test_team_model_rename_reads_the_models_from_the_db_once_for_both_name
         return_value=[{"model_id": "team-row", "updated_at": datetime(2026, 1, 1, tzinfo=timezone.utc)}]
     )
     prisma.db.query_raw = read_model_versions
+    prisma.writer_db.litellm_config.find_unique = AsyncMock(return_value=None)
+    prisma.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
     prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[_team_model_row("jev-latest", _TEAM_RUNWAY)])
     monkeypatch.setattr(proxy_server, "store_model_in_db", True)
     monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", asyncio.Lock())

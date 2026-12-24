@@ -663,6 +663,28 @@ def test_enforce_project_model_quota_negative_rejected():
         _raise_on_missing_project_model_quota(data)
 
 
+@pytest.mark.parametrize("malformed", ["120", ["clip-studio"], 120], ids=["string", "list", "number"])
+def test_project_quota_check_rejects_a_per_model_limit_that_is_not_an_object(malformed: object) -> None:
+    from litellm.proxy.management_helpers.model_quota_policy import parse_model_quota_setting, router_model_routes
+    from litellm_enterprise.proxy.management_endpoints.project_endpoints import (
+        _raise_on_missing_project_model_quota,
+    )
+
+    data: Final = NewProjectRequest(
+        team_id="test-team", models=["clip-studio"], metadata={"model_rpm_limit": malformed}
+    )
+
+    with pytest.raises(HTTPException) as error:
+        _raise_on_missing_project_model_quota(
+            data,
+            policy=parse_model_quota_setting(_CUSTOMER_QUOTA_POLICY),
+            route_of=router_model_routes(_clip_studio_router("runwayml/gen4_turbo"), "test-team"),
+        )
+
+    assert error.value.status_code == 400
+    assert "model_rpm_limit must map each model name to its limit" in str(error.value.detail)
+
+
 def test_update_quota_adds_model_without_quota_rejected():
     """Adding a model via /project/update without quota is rejected (the bypass)."""
     import types

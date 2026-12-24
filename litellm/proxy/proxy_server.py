@@ -2964,6 +2964,14 @@ class _DbModelsRead:
     changed: Sequence[_ProxyModelRow]
 
 
+def _db_credential_version(credential: object) -> tuple[str, str] | None:
+    name: Final = getattr(credential, "credential_name", None)
+    updated_at: Final = getattr(credential, "updated_at", None)
+    if not isinstance(name, str) or not isinstance(updated_at, datetime):
+        return None
+    return name, updated_at.isoformat()
+
+
 def _is_db_deployment(deployment: Deployment | None) -> bool:
     return deployment is not None and deployment.model_info.db_model
 
@@ -6663,6 +6671,7 @@ class ProxyConfig:
         self._jwt_auth_turned_off: bool = False
         self._jwt_settings_at_start: Mapping[str, object] = MappingProxyType({})
         self._db_rows_loaded: _LoadedDbRows | None = None
+        self._db_credential_versions: Mapping[str, str] = MappingProxyType({})
         self._bucket_config_unresolved: frozenset[str] = frozenset()
         self._litellm_setting_defaults: Final = MappingProxyType(
             {key: _litellm_attribute(key) for key in _LIVE_LITELLM_DB_OVERRIDES}
@@ -10449,7 +10458,7 @@ class ProxyConfig:
         read: Final = await self._read_db_models_changed_since(prisma_client, loaded)
         if read is None:
             return ModelRoutesReload(routes_current=False)
-        if not await self._upsert_db_credentials(prisma_client):
+        if read.changed and not await self._reload_db_environment_and_credentials(prisma_client):
             return ModelRoutesReload(routes_current=False)
         if not await self._reload_db_router_settings(router, prisma_client):
             return ModelRoutesReload(routes_current=False)
@@ -10477,7 +10486,7 @@ class ProxyConfig:
         rows: Final = await self.get_models_from_db(prisma_client=prisma_client)
         if rows is None:
             return ModelRoutesReload(routes_current=False)
-        if not await self._upsert_db_credentials(prisma_client):
+        if not await self._reload_db_environment_and_credentials(prisma_client):
             return ModelRoutesReload(routes_current=False)
         await self._update_llm_router(new_models=rows, proxy_logging_obj=proxy_logging_obj)
         built: Final = llm_router
@@ -10511,6 +10520,27 @@ class ProxyConfig:
             return None
         return _DbModelsRead(versions=versions, changed=changed)
 
+    async def _reload_db_environment_and_credentials(self, prisma_client: PrismaClient) -> bool:
+        return await self._apply_db_environment_variables_from_writer(
+            prisma_client
+        ) and await self._upsert_db_credentials(prisma_client)
+
+    async def _apply_db_environment_variables_from_writer(self, prisma_client: PrismaClient) -> bool:
+        from prisma.errors import PrismaError
+
+        try:
+            row: Final = await ConfigRepository(prisma_client, use_writer=True).table.find_unique(
+                where={"param_name": "environment_variables"}
+            )
+            if row is not None:
+                await self._apply_db_environment_variables_row(
+                    prisma_client, row, self._captured_environment_before_db(), next(self._environment_read_numbers)
+                )
+        except (PrismaError, httpx.HTTPError, asyncio.TimeoutError, ValueError) as e:
+            verbose_proxy_logger.warning("Could not read the environment variables from the database: %s", e)
+            return False
+        return True
+
     async def _upsert_db_credentials(self, prisma_client: PrismaClient) -> bool:
         from prisma.errors import PrismaError
 
@@ -10519,10 +10549,17 @@ class ProxyConfig:
         except (PrismaError, httpx.HTTPError, asyncio.TimeoutError, ValueError) as e:
             verbose_proxy_logger.warning("Could not read the credentials from the database: %s", e)
             return False
-        decrypted: Final = (self._loadable_db_credential(credential) for credential in stored)
+        changed: Final = (credential for credential in stored if not self._holds_db_credential(credential))
+        decrypted: Final = (self._loadable_db_credential(credential) for credential in changed)
         credentials: Final = tuple(credential for credential in decrypted if credential is not None)
         CredentialAccessor.upsert_credentials(list(await asyncio.to_thread(resolved_credentials, credentials)))
+        versions: Final = tuple(version for version in map(_db_credential_version, stored) if version is not None)
+        self._db_credential_versions = MappingProxyType(dict(versions))
         return True
+
+    def _holds_db_credential(self, credential: "prisma_models.LiteLLM_CredentialsTable") -> bool:
+        version: Final = _db_credential_version(credential)
+        return version is not None and self._db_credential_versions.get(version[0]) == version[1]
 
     def _loadable_db_credential(self, credential: "prisma_models.LiteLLM_CredentialsTable") -> CredentialItem | None:
         try:
