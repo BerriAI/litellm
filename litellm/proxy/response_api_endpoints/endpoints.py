@@ -2363,11 +2363,14 @@ def _responses_ws_skips_common_checks() -> bool:
     )
 
 
-def _frame_user_refusal(frame_fields: Mapping[str, object]) -> ProxyException | None:
-    if route_in_additonal_public_routes(current_route=_RESPONSES_WS_ROUTE) or _responses_ws_skips_common_checks():
+def _frame_user_refusal(route: str, frame_fields: Mapping[str, object]) -> ProxyException | None:
+    if route_in_additonal_public_routes(current_route=route) or _responses_ws_skips_common_checks():
         return None
     missing_user: Final = missing_user_param_error(_proxy_general_settings(), frame_fields)
     return None if missing_user is None else _as_proxy_exception(missing_user)
+
+
+_versioned_route_user_refusal: Final = partial(_frame_user_refusal, _RESPONSES_WS_ROUTE)
 
 
 async def _enforce_responses_ws_first_frame_model_auth(
@@ -2504,7 +2507,7 @@ def _responses_ws_frame_guard(
     refuse_vector_stores: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
         _refuse_vector_stores_the_key_may_not_use
     ),
-    user_refusal: Callable[[Mapping[str, object]], Exception | None] = _frame_user_refusal,
+    user_refusal: Callable[[Mapping[str, object]], Exception | None] = _versioned_route_user_refusal,
 ) -> ResponsesWsFrameGuard:
     """Socket admission skips guardrails (the first frame's ``input`` is not part of the admitted request), so every
     ``response.create`` frame gets the pre_call and during_call guardrail walks the HTTP ``/v1/responses`` path runs on
@@ -3043,6 +3046,8 @@ async def _responses_websocket_session(
         return
 
     proxy_logging_obj.leave_responses_websocket_reservation_to_close()
+    socket_path: Final = websocket.scope.get("path")
+    socket_route: Final = socket_path if isinstance(socket_path, str) and socket_path else _RESPONSES_WS_ROUTE
     refused_turns: Final = _RefusedTurns()
     unfinished_turn: Final = asyncio.Event()
     relay_crashed: Final = asyncio.Event()
@@ -3051,7 +3056,11 @@ async def _responses_websocket_session(
         **_socket_trace_id(data),
         user_api_key_dict=user_api_key_dict,
         responses_ws_frame_guard=_responses_ws_frame_guard(
-            data, user_api_key_dict, proxy_logging_obj, refused_turns.add
+            data,
+            user_api_key_dict,
+            proxy_logging_obj,
+            refused_turns.add,
+            user_refusal=partial(_frame_user_refusal, socket_route),
         ),
         responses_ws_on_unfinished_turn=unfinished_turn.set,
         **_routing_hints_from_first_ws_frame(first_message),
