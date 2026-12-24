@@ -222,27 +222,33 @@ async fn rename_displaced<'a, 'b>(
     transaction: &mut impl Connections,
     taken: &[&'a ChargedWrite<'b>],
 ) -> Result<Vec<&'a ChargedWrite<'b>>, Error> {
-    let logs: Vec<&SpendLogRecord> = taken.iter().filter_map(|write| write.log).collect();
-    if logs.is_empty() {
+    let logged: Vec<(&'a ChargedWrite<'b>, &SpendLogRecord)> = taken
+        .iter()
+        .filter_map(|write| Some((*write, write.log?)))
+        .collect();
+    if logged.is_empty() {
         return Ok(Vec::new());
     }
-    let own: BTreeSet<String> = transaction
+    let logs: Vec<&SpendLogRecord> = logged.iter().map(|(_, log)| *log).collect();
+    let own: BTreeSet<usize> = transaction
         .with(Side::Writer, async |db| {
             queries::stored_spend_logs(db, json_text(&logs)?).await
         })
         .await?
         .into_iter()
+        .filter_map(|position| usize::try_from(position).ok())
         .collect();
-    let displaced: Vec<(&'a ChargedWrite<'b>, SpendLogRecord)> = taken
+    let displaced: Vec<(&'a ChargedWrite<'b>, SpendLogRecord)> = logged
         .iter()
-        .filter_map(|write| {
-            let log = write.log.filter(|log| !own.contains(&log.request_id))?;
+        .enumerate()
+        .filter(|(index, _)| !own.contains(&(index + 1)))
+        .filter_map(|(_, (write, log))| {
             let request_id = write.charge_id?.to_owned();
             Some((
                 *write,
                 SpendLogRecord {
                     request_id,
-                    ..log.clone()
+                    ..(*log).clone()
                 },
             ))
         })
@@ -1021,6 +1027,50 @@ mod tests {
             0
         );
         assert_eq!(stored_number(&mut *tx, stored).await?, expected);
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    /// A replayed request and a different request under its id, in one statement: the stored row
+    /// is the first one's, so only the second is charged.
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_request_sharing_the_id_of_a_replayed_one_is_still_charged(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_charged_owners(&mut tx).await?;
+        let log = row("charged");
+        let replayed = [ChargedWrite {
+            log: Some(&log),
+            charge_id: Some("first-charge-id"),
+            charge: charge("charged"),
+        }];
+        write_charges(&mut OneTransaction(&mut tx), &replayed, LOCK_TIMEOUT).await?;
+        let another = SpendLogRecord {
+            start_time: log.start_time - chrono::Duration::seconds(1),
+            ..log.clone()
+        };
+        let writes = [
+            ChargedWrite {
+                log: Some(&log),
+                charge_id: Some("first-charge-id"),
+                charge: charge("charged"),
+            },
+            ChargedWrite {
+                log: Some(&another),
+                charge_id: Some("charge-id"),
+                charge: charge("charged"),
+            },
+        ];
+        assert_eq!(
+            write_charges(&mut OneTransaction(&mut tx), &writes, LOCK_TIMEOUT).await?,
+            1
+        );
+        assert_eq!(stored_number(&mut *tx, KEY_SPEND).await?, Some(1.0));
+        assert_eq!(stored_number(&mut *tx, RENAMED_LOG).await?, Some(0.5));
         tx.rollback().await?;
         Ok(())
     }

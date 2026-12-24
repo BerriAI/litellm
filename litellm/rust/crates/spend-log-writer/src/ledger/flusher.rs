@@ -84,17 +84,25 @@ fn request_id(write: &SpendLogWrite) -> &str {
 pub struct SpendLogFlusher<S> {
     store: S,
     settings: WriterSettings,
-    /// The delivery ids of the charges written with no log by a pass that then failed. No stored
-    /// row tells a replay such a charge was written, so the replay skips these.
-    unlogged: Mutex<BTreeSet<String>>,
+    /// The delivery ids of the charges a pass committed before it failed. A replay that carries
+    /// one with no log, because none is kept or the queue dropped it for room, has no stored row
+    /// to tell it the charge was written, so it skips these.
+    committed: Mutex<BTreeSet<String>>,
 }
 
 /// The delivery id of a charge written with no log.
 fn unlogged_id(write: &SpendLogWrite) -> Option<&str> {
-    match (&write.log, &write.delivery) {
-        (None, Some(delivery)) => Some(&delivery.delivery_id),
-        _ => None,
+    match write.log {
+        None => charge_id(write),
+        Some(_) => None,
     }
+}
+
+fn charge_id(write: &SpendLogWrite) -> Option<&str> {
+    write
+        .delivery
+        .as_ref()
+        .map(|delivery| delivery.delivery_id.as_str())
 }
 
 type Isolation<'a> = Pin<Box<dyn Future<Output = Result<usize, Error>> + Send + 'a>>;
@@ -104,7 +112,7 @@ impl<S: LedgerStore> SpendLogFlusher<S> {
         Self {
             store,
             settings,
-            unlogged: Mutex::default(),
+            committed: Mutex::default(),
         }
     }
 
@@ -163,10 +171,13 @@ impl<S: LedgerStore> SpendLogFlusher<S> {
     /// already committed.
     async fn insert(&self, writes: &[SpendLogWrite]) -> Result<usize, Error> {
         let pending: Vec<SpendLogWrite> = {
-            let unlogged = self.unlogged.lock().unwrap_or_else(PoisonError::into_inner);
+            let committed = self
+                .committed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             writes
                 .iter()
-                .filter(|write| unlogged_id(write).is_none_or(|id| !unlogged.contains(id)))
+                .filter(|write| unlogged_id(write).is_none_or(|id| !committed.contains(id)))
                 .cloned()
                 .collect()
         };
@@ -174,21 +185,22 @@ impl<S: LedgerStore> SpendLogFlusher<S> {
             return Ok(0);
         }
         let written = self.store.insert(&pending).await?;
-        self.unlogged
+        self.committed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .extend(pending.iter().filter_map(unlogged_id).map(str::to_owned));
+            .extend(pending.iter().filter_map(charge_id).map(str::to_owned));
         Ok(written)
     }
 
-    /// Drops the remembered charges of `rows`, which a finished pass will not replay.
-    fn forget(&self, rows: &[QueuedSpendLog]) {
-        let mut unlogged = self.unlogged.lock().unwrap_or_else(PoisonError::into_inner);
-        if unlogged.is_empty() {
-            return;
-        }
+    /// Drops the remembered charges of `rows`, which this flusher will not replay: their pass
+    /// finished, or its caller took them to write elsewhere.
+    pub(crate) fn forget(&self, rows: &[QueuedSpendLog]) {
+        let mut committed = self
+            .committed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for delivery in rows.iter().filter_map(delivery) {
-            unlogged.remove(&delivery.delivery_id);
+            committed.remove(&delivery.delivery_id);
         }
     }
 
@@ -473,7 +485,39 @@ mod tests {
         assert_eq!(calls.charges_kept, ["rejected"]);
         assert_eq!(calls.written, ["good"]);
         drop(calls);
-        assert!(flusher.unlogged.lock().expect("unlogged lock").is_empty());
+        assert!(flusher.committed.lock().expect("committed lock").is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_committed_row_the_queue_cut_to_its_charge_is_not_charged_on_the_replay() {
+        let flusher = SpendLogFlusher::new(
+            FakeStore::new(Box::new(|_, call| (call == 2).then(full_pool))),
+            WriterSettings {
+                write_batch_max_rows: 1,
+                ..WriterSettings::default()
+            },
+        );
+        let pass = [charged("committed"), charged("failed")];
+        flusher
+            .write(&pass, None)
+            .await
+            .expect_err("the second statement fails");
+        let replay = [
+            pass[0].accounting_only().expect("charged"),
+            charged("failed"),
+        ];
+
+        flusher
+            .write(&replay, None)
+            .await
+            .expect("the replay writes");
+
+        let calls = flusher.store.calls();
+        assert_eq!(calls.written, ["committed", "failed"]);
+        assert!(calls.charges_kept.is_empty());
+        drop(calls);
+        assert!(flusher.committed.lock().expect("committed lock").is_empty());
     }
 
     #[rstest]

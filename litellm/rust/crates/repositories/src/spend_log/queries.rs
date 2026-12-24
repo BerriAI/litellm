@@ -56,12 +56,13 @@ pub(super) async fn insert_spend_log_rows(
     .await?)
 }
 
-/// Which of `records` (a JSON array of `LiteLLM_SpendLogs` rows) are the row already stored
-/// under their `request_id`: the same key, times, spend, and tokens, compared as stored.
+/// The one-based positions in `records` (a JSON array of `LiteLLM_SpendLogs` rows) of the rows
+/// already stored under their `request_id`: the same key, times, spend, and tokens, compared as
+/// stored.
 pub(super) async fn stored_spend_logs(
     executor: impl PgExecutor<'_>,
     records: Json<Box<RawValue>>,
-) -> Result<Vec<String>, Error> {
+) -> Result<Vec<i64>, Error> {
     Ok(sqlx::query_file_scalar!(
         "src/spend_log/queries/select_stored_spend_logs.sql",
         records as _

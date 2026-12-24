@@ -1,5 +1,9 @@
-SELECT stored."request_id" AS "request_id!"
-FROM jsonb_populate_recordset(NULL::"LiteLLM_SpendLogs", $1::jsonb) AS written
+SELECT written.position AS "position!"
+FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS record(log, position)
+CROSS JOIN LATERAL (
+    SELECT row.*, record.position
+    FROM jsonb_populate_record(NULL::"LiteLLM_SpendLogs", record.log) AS row
+) AS written
 JOIN "LiteLLM_SpendLogs" AS stored ON stored."request_id" = written."request_id"
 WHERE stored."api_key" = written."api_key"
     AND stored."startTime" = written."startTime"

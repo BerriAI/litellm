@@ -221,12 +221,16 @@ impl<S: LedgerStore> SpendLogWriter<S> {
     /// Takes up to `limit` rows off the head without writing them, for a caller that parks them
     /// elsewhere.
     pub fn take(&self, limit: usize) -> Vec<QueuedSpendLog> {
-        self.queue.dequeue(limit)
+        let rows = self.queue.dequeue(limit);
+        self.flusher.forget(&rows);
+        rows
     }
 
     /// Takes only rows still queued from the failed pass, even if other rows were prepended.
     pub fn take_failed_pass(&self, pass: u64) -> Vec<QueuedSpendLog> {
-        self.queue.dequeue_failed_pass(pass)
+        let rows = self.queue.dequeue_failed_pass(pass);
+        self.flusher.forget(&rows);
+        rows
     }
 
     pub fn len(&self) -> usize {

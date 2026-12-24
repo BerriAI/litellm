@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT written.position AS \"position!\"\nFROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS record(log, position)\nCROSS JOIN LATERAL (\n    SELECT row.*, record.position\n    FROM jsonb_populate_record(NULL::\"LiteLLM_SpendLogs\", record.log) AS row\n) AS written\nJOIN \"LiteLLM_SpendLogs\" AS stored ON stored.\"request_id\" = written.\"request_id\"\nWHERE stored.\"api_key\" = written.\"api_key\"\n    AND stored.\"startTime\" = written.\"startTime\"\n    AND stored.\"endTime\" = written.\"endTime\"\n    AND stored.\"spend\" = written.\"spend\"\n    AND stored.\"total_tokens\" = written.\"total_tokens\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "position!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "95dce4b7bab74b5a39600900c765903aaedfa6a8c9cf08fdb19cd2fbae78b596"
+}
