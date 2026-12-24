@@ -17082,7 +17082,7 @@ def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion
         return "with_provider_config"
     if custom_llm_provider == "groq":
         return "with_provider_config"
-    if custom_llm_provider == "opencode_go":
+    if custom_llm_provider in ("opencode", "opencode_go"):
         return "with_provider_config"
     if custom_llm_provider == "bedrock_mantle":
         return "bedrock_mantle"

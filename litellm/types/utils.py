@@ -4921,6 +4921,7 @@ class LlmProviders(str, Enum):
     V0 = "v0"
     VISPARK = "vispark"
     MORPH = "morph"
+    OPENCODE = "opencode"
     OPENCODE_GO = "opencode_go"
     LAMBDA_AI = "lambda_ai"
     INCEPTION = "inception"
