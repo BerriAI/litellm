@@ -1292,10 +1292,6 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             self._unplaced_code_steps = (step_id,)
             self._unplaced_code_steps_follow_text = True
             return
-        if not self.sent_content_part_added_event and (
-            self.sent_message_item_added_event or self._reasoning_done_emitted
-        ):
-            return
         self._unplaced_code_steps = (*self._unplaced_code_steps, step_id)
 
     def _record_streamed_code_steps(self, step_ids: Sequence[str]) -> None:
