@@ -1786,3 +1786,35 @@ def test_ollama_chat_stream_raises_the_error_ollama_sent_in_a_chunk(respx_mock: 
     assert raised.value.status_code == 500
     assert ollama_error in str(raised.value)
     assert "KeyError" not in str(raised.value)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_ollama_chat_prices_cached_prompt_tokens_at_the_cached_rate(respx_mock: respx.MockRouter, stream: bool) -> None:
+    done: Final = {
+        "model": "glm-5.4",
+        "message": {"role": "assistant", "content": "Driving nails."},
+        "done": True,
+        "prompt_eval_count": 6349,
+        "prompt_eval_cached_count": 6336,
+        "eval_count": 25,
+    }
+    respx_mock.post("http://ollama.test:11434/api/chat").respond(
+        content=json.dumps(done) + "\n", headers={"Content-Type": "application/x-ndjson"}
+    )
+    response: Final = litellm.completion(
+        model="ollama_chat/glm-5.4",
+        messages=[{"role": "user", "content": "What is a hammer for?"}],
+        api_base="http://ollama.test:11434",
+        stream=stream,
+    )
+    completed: Final = litellm.stream_chunk_builder(list(response)) if stream else response
+    rates: Final = litellm.model_cost["ollama_chat/glm-5.4"]
+
+    assert completed.usage.prompt_tokens == 6349
+    assert completed.usage.prompt_tokens_details.cached_tokens == 6336
+    assert rates["cache_read_input_token_cost"] < rates["input_cost_per_token"]
+    assert litellm.completion_cost(completion_response=completed) == pytest.approx(
+        13 * rates["input_cost_per_token"]
+        + 6336 * rates["cache_read_input_token_cost"]
+        + 25 * rates["output_cost_per_token"]
+    )

@@ -28,7 +28,8 @@ from litellm.litellm_core_utils.model_cost_table import (
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.types.utils import ModelResponse, ModelResponseStream
+from litellm.types.llms.openai import ChatCompletionUsageBlock
+from litellm.types.utils import ModelResponse, ModelResponseStream, PromptTokensDetailsWrapper
 
 _PROVIDER_FIELDS: Final = TypeAdapter(dict[str, object])
 _THINK_ON_EFFORTS: Final = frozenset({"low", "medium", "high"})
@@ -37,6 +38,26 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _MODEL_INFO_LOOKUP_TIMEOUT: Final = httpx.Timeout(
     RUNTIME_MODEL_INFO_LATE_ANSWER_TIMEOUT_SECONDS, connect=RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS
 )
+
+
+def cached_prompt_tokens_details(cached_tokens: object) -> PromptTokensDetailsWrapper | None:
+    if not isinstance(cached_tokens, int) or cached_tokens <= 0:
+        return None
+    return PromptTokensDetailsWrapper(cached_tokens=cached_tokens)
+
+
+def done_chunk_usage(
+    chunk: Mapping[str, object], prompt_tokens: int, completion_tokens: int
+) -> ChatCompletionUsageBlock:
+    usage: Final = ChatCompletionUsageBlock(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+    )
+    details: Final = cached_prompt_tokens_details(chunk.get("prompt_eval_cached_count"))
+    if details is not None:
+        usage["prompt_tokens_details"] = {"cached_tokens": details.cached_tokens}
+    return usage
 
 
 def _unknown_model_info(model: str) -> Mapping[str, object]:
