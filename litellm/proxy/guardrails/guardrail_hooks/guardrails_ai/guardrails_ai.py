@@ -7,17 +7,8 @@
 
 import json
 import os
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    List,
-    Literal,
-    Optional,
-    Tuple,
-    Type,
-    TypedDict,
-    Union,
-)
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Final, Literal, TypedDict, cast  # noqa: TID251  # messages isinstance-checked first
 
 from fastapi import HTTPException
 
@@ -34,7 +25,9 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks
 
 if TYPE_CHECKING:
-    from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
+    from litellm.types.llms.openai import AllMessageValues
+    from litellm.types.proxy.guardrails.guardrail_hooks.guardrails_ai import GuardrailsAIGuardrailConfigModel
+    from litellm.types.utils import LLMResponseTypes
 
 
 class GuardrailsAIResponse(TypedDict):
@@ -46,22 +39,22 @@ class GuardrailsAIResponse(TypedDict):
 
 class InferenceData(TypedDict):
     name: str
-    shape: List[int]
-    data: List
+    shape: Sequence[int]
+    data: list
     datatype: str
 
 
 class GuardrailsAIResponsePreCall(TypedDict):
     modelname: str
     modelversion: str
-    outputs: List[InferenceData]
+    outputs: list[InferenceData]
 
 
 class GuardrailsAI(CustomGuardrail):
     def __init__(
         self,
         guard_name: str,
-        api_base: Optional[str] = None,
+        api_base: str | None = None,
         guardrails_ai_api_input_format: Literal["inputs", "llmOutput"] = "llmOutput",
         **kwargs,
     ):
@@ -76,23 +69,27 @@ class GuardrailsAI(CustomGuardrail):
         self.guardrails_ai_api_input_format = guardrails_ai_api_input_format
         super().__init__(supported_event_hooks=list(self.get_supported_event_hooks()), **kwargs)
 
-    async def make_guardrails_ai_api_request(self, llm_output: str, request_data: dict) -> GuardrailsAIResponse:
+    async def make_guardrails_ai_api_request(
+        self, llm_output: str, request_data: dict[str, object]
+    ) -> GuardrailsAIResponse:
         from httpx import URL
 
-        data = {
+        data: Final = {
             "llmOutput": llm_output,
             **self.get_guardrail_dynamic_request_body_params(request_data=request_data),
         }
-        _json_data = json.dumps(data)
-        response = await litellm.module_level_aclient.post(
+        _json_data: Final = json.dumps(data)
+        response: Final = await litellm.module_level_aclient.post(
             url=str(URL(self.guardrails_ai_api_base).join(f"guards/{self.guardrails_ai_guard_name}/validate")),
             data=_json_data,
             headers={
                 "Content-Type": "application/json",
             },
+            timeout=self.timeout,
         )
         verbose_proxy_logger.debug("guardrails_ai response: %s", response)
-        _json_response = GuardrailsAIResponse(**response.json())  # type: ignore
+        decoded_response: Final[GuardrailsAIResponse] = response.json()
+        _json_response: Final = GuardrailsAIResponse(**decoded_response)
         if _json_response.get("validationPassed") is False:
             raise HTTPException(
                 status_code=400,
@@ -103,14 +100,16 @@ class GuardrailsAI(CustomGuardrail):
             )
         return _json_response
 
-    async def make_guardrails_ai_api_request_pre_call_request(self, text_input: str, request_data: dict) -> str:
+    async def make_guardrails_ai_api_request_pre_call_request(
+        self, text_input: str, request_data: dict[str, object]
+    ) -> str:
         from httpx import URL
 
         # This branch of code does not work with current version of GuardrailsAI API (as of July 2025), and it is unclear if it ever worked.
         # Use guardrails_ai_api_input_format: "llmOutput" config line for all guardrails (which is the default anyway)
         # We can still use the "pre_call" mode to validate the inputs even if the API input format is technicallt "llmOutput"
 
-        data = {
+        data: Final = {
             "inputs": [
                 {
                     "name": "text",
@@ -120,13 +119,14 @@ class GuardrailsAI(CustomGuardrail):
                 }
             ]
         }
-        _json_data = json.dumps(data)
+        _json_data: Final = json.dumps(data)
         response = await litellm.module_level_aclient.post(
             url=str(URL(self.guardrails_ai_api_base).join(f"guards/{self.guardrails_ai_guard_name}/validate")),
             data=_json_data,
             headers={
                 "Content-Type": "application/json",
             },
+            timeout=self.timeout,
         )
         verbose_proxy_logger.debug("guardrails_ai response: %s", response)
         if response.status_code == 400:
@@ -138,11 +138,12 @@ class GuardrailsAI(CustomGuardrail):
                 },
             )
 
-        _json_response = GuardrailsAIResponsePreCall(**response.json())  # type: ignore
+        decoded_response: Final[GuardrailsAIResponsePreCall] = response.json()
+        _json_response: Final = GuardrailsAIResponsePreCall(**decoded_response)
         response = _json_response.get("outputs", [])[0].get("data", [])[0]
         return response
 
-    async def process_input(self, data: dict, call_type: str) -> dict:
+    async def process_input(self, data: dict, call_type: str) -> dict[str, object]:
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
             get_last_user_message,
             set_last_user_message,
@@ -155,26 +156,27 @@ class GuardrailsAI(CustomGuardrail):
         if "messages" not in data:  # invalid request
             return data
 
-        text = get_last_user_message(data["messages"])
+        text: Final = get_last_user_message(data["messages"])
         if text is None:
             return data
-        if self.guardrails_ai_api_input_format == "inputs":
-            updated_text = await self.make_guardrails_ai_api_request_pre_call_request(
-                text_input=text, request_data=data
-            )
-        else:
-            _result = await self.make_guardrails_ai_api_request(llm_output=text, request_data=data)
-            updated_text = _result.get("validatedOutput") or _result.get("rawLlmOutput") or text
-        data["messages"] = set_last_user_message(data["messages"], updated_text)
+        data["messages"] = set_last_user_message(data["messages"], await self._validated_text(text, data))
 
         return data
+
+    async def _validated_text(self, text: str, request_data: dict[str, object]) -> str:
+        if self.guardrails_ai_api_input_format == "inputs":
+            return await self.make_guardrails_ai_api_request_pre_call_request(
+                text_input=text, request_data=request_data
+            )
+        result: Final = await self.make_guardrails_ai_api_request(llm_output=text, request_data=request_data)
+        return result.get("validatedOutput") or result.get("rawLlmOutput") or text
 
     @log_guardrail_information
     async def async_pre_call_hook(
         self,
         user_api_key_dict: UserAPIKeyAuth,
         cache: litellm.DualCache,
-        data: dict,
+        data: dict[str, object],
         call_type: Literal[
             "completion",
             "text_completion",
@@ -186,23 +188,37 @@ class GuardrailsAI(CustomGuardrail):
             "rerank",
             "mcp_call",
         ],
-    ) -> Optional[
-        Union[Exception, str, dict]
-    ]:  # raise exception if invalid, return a str for the user to receive - if rejected, or return a modified dictionary for passing into litellm
+    ) -> (
+        Exception | str | dict[str, object] | None
+    ):  # raise exception if invalid, return a str for the user to receive - if rejected, or return a modified dictionary for passing into litellm
         return await self.process_input(data=data, call_type=call_type)
 
-    async def async_logging_hook(self, kwargs: dict, result: Any, call_type: str) -> Tuple[dict, Any]:
-        if call_type == "acompletion" or call_type == "completion":
-            kwargs = await self.process_input(data=kwargs, call_type=call_type)
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        from litellm.litellm_core_utils.prompt_templates.common_utils import (
+            get_last_user_message,
+            set_last_user_message,
+        )
 
-        return kwargs, result
+        messages: Final = kwargs.get("messages")
+        if call_type not in ("acompletion", "completion") or not isinstance(messages, list):
+            return kwargs, result
+        chat_messages: Final = cast("list[AllMessageValues]", messages)  # cast-ok: isinstance(list) checked above
+        text: Final = get_last_user_message(chat_messages)
+        if text is None:
+            return kwargs, result
+        validated: Final = await self._validated_text(text, kwargs)
+        if validated == text:
+            return kwargs, result
+        return {**kwargs, "messages": set_last_user_message(chat_messages, validated)}, result
 
     @log_guardrail_information
     async def async_post_call_success_hook(
         self,
-        data: dict,
+        data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
-        response,
+        response: "LLMResponseTypes",
     ):
         """
         Runs on response from LLM API call
@@ -213,14 +229,14 @@ class GuardrailsAI(CustomGuardrail):
             add_guardrail_to_applied_guardrails_header,
         )
 
-        event_type: GuardrailEventHooks = GuardrailEventHooks.post_call
+        event_type: Final[GuardrailEventHooks] = GuardrailEventHooks.post_call
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return
 
         if not isinstance(response, litellm.ModelResponse):
             return
 
-        response_str: str = get_content_from_model_response(response)
+        response_str: Final[str] = get_content_from_model_response(response)
         if response_str is not None and len(response_str) > 0:
             await self.make_guardrails_ai_api_request(llm_output=response_str, request_data=data)
 
@@ -229,7 +245,7 @@ class GuardrailsAI(CustomGuardrail):
         return
 
     @staticmethod
-    def get_config_model() -> Optional[Type["GuardrailConfigModel"]]:
+    def get_config_model() -> "type[GuardrailsAIGuardrailConfigModel]":
         from litellm.types.proxy.guardrails.guardrail_hooks.guardrails_ai import (
             GuardrailsAIGuardrailConfigModel,
         )
@@ -237,7 +253,7 @@ class GuardrailsAI(CustomGuardrail):
         return GuardrailsAIGuardrailConfigModel
 
     @classmethod
-    def get_supported_event_hooks(cls) -> List[GuardrailEventHooks]:
+    def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:
         return [
             GuardrailEventHooks.post_call,
             GuardrailEventHooks.pre_call,
