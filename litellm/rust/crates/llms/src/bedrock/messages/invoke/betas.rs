@@ -370,7 +370,7 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
         &outgoing_tools,
         &messages,
     ));
-    if injected_thinking && !capabilities.bedrock.supports_adaptive_thinking {
+    if injected_thinking && settings.adds_interleaved_beta_for_injected_thinking {
         betas.insert("interleaved-thinking-2025-05-14".into());
     }
     if eager_input_streaming_used(&outgoing_tools)? {

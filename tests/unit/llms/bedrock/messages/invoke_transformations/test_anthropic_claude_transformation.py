@@ -1647,20 +1647,19 @@ def test_bedrock_clear_thinking_keeps_enabled_for_non_adaptive_models():
     assert "output_config" not in request
 
 
-def test_bedrock_invoke_transform_forwards_client_interleaved_thinking_beta(local_beta_headers_config):
+def test_bedrock_invoke_transform_forwards_client_interleaved_thinking_beta(local_beta_headers_config: None) -> None:
+    """On 2026-12-23 Bedrock Invoke answered 400 "`max_tokens` must be greater than `thinking.budget_tokens`" to a
+    Haiku 4.5 request with a 3000 budget and max_tokens 2000, and 200 once the client's interleaved beta reached it."""
     from litellm.types.router import GenericLiteLLMParams
 
-    cfg = AmazonAnthropicClaudeMessagesConfig()
-    optional_params = {
-        "max_tokens": 2000,
-        "stream": False,
-        "thinking": {"type": "enabled", "budget_tokens": 3000},
-    }
-
-    result = cfg.transform_anthropic_messages_request(
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
         model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
         messages=[{"role": "user", "content": "hi"}],
-        anthropic_messages_optional_request_params=copy.deepcopy(optional_params),
+        anthropic_messages_optional_request_params={
+            "max_tokens": 2000,
+            "stream": False,
+            "thinking": {"type": "enabled", "budget_tokens": 3000},
+        },
         litellm_params=GenericLiteLLMParams(),
         headers={"anthropic-beta": "interleaved-thinking-2025-05-14"},
     )
@@ -1668,28 +1667,50 @@ def test_bedrock_invoke_transform_forwards_client_interleaved_thinking_beta(loca
     assert "interleaved-thinking-2025-05-14" in result["anthropic_beta"]
 
 
-def test_bedrock_invoke_transform_adds_interleaved_beta_for_clear_thinking_on_non_adaptive_model(
-    local_beta_headers_config,
-):
+CLEAR_THINKING_WITHOUT_THINKING: Final = {
+    "max_tokens": 32000,
+    "stream": False,
+    "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+}
+
+
+@pytest.mark.parametrize("model", ["anthropic.claude-opus-4-5-v1:0", "us.anthropic.claude-opus-4-8"])
+def test_bedrock_invoke_adds_no_interleaved_beta_to_the_thinking_clear_thinking_turns_on(
+    local_beta_headers_config: None, model: str
+) -> None:
+    """The client sent no interleaved beta, so the thinking LiteLLM turns on for a clear_thinking edit must not make
+    Claude think between tool calls on Bedrock Invoke."""
     from litellm.types.router import GenericLiteLLMParams
 
-    cfg = AmazonAnthropicClaudeMessagesConfig()
-    optional_params = {
-        "max_tokens": 32000,
-        "stream": False,
-        "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
-    }
-
-    result = cfg.transform_anthropic_messages_request(
-        model="anthropic.claude-opus-4-5-v1:0",
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
         messages=[{"role": "user", "content": "hi"}],
-        anthropic_messages_optional_request_params=copy.deepcopy(optional_params),
+        anthropic_messages_optional_request_params=copy.deepcopy(CLEAR_THINKING_WITHOUT_THINKING),
         litellm_params=GenericLiteLLMParams(),
         headers={},
     )
 
-    assert result["thinking"]["type"] == "enabled"
-    assert "interleaved-thinking-2025-05-14" in result["anthropic_beta"]
+    assert result["thinking"]["type"] in ("enabled", "adaptive")
+    assert "interleaved-thinking-2025-05-14" not in (result.get("anthropic_beta") or [])
+
+
+@pytest.mark.parametrize("model", ["anthropic.claude-opus-4-5", "anthropic.claude-opus-4-8"])
+def test_bedrock_mantle_still_adds_the_interleaved_beta_to_the_thinking_clear_thinking_turns_on(
+    local_beta_headers_config: None, model: str
+) -> None:
+    from litellm.llms.bedrock.messages.mantle_transformation import AmazonMantleMessagesConfig
+    from litellm.types.router import GenericLiteLLMParams
+
+    sent_headers: Final[dict[str, str]] = {}  # mutable-ok: Mantle moves the betas into the headers it is handed
+    AmazonMantleMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params=copy.deepcopy(CLEAR_THINKING_WITHOUT_THINKING),
+        litellm_params=GenericLiteLLMParams(),
+        headers=sent_headers,
+    )
+
+    assert "interleaved-thinking-2025-05-14" in sent_headers["anthropic-beta"].split(",")
 
 
 def test_bedrock_invoke_transform_emits_adaptive_thinking_for_opus_4_8():

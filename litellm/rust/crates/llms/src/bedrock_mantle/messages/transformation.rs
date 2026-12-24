@@ -101,6 +101,7 @@ const BEDROCK_ROUTE_REQUEST_SETTINGS: InvokeRequestSettings = InvokeRequestSetti
     beta_headers_provider: BetaProvider::BedrockMantle,
     filters_caller_betas: false,
     drops_dangerous_tool_use_beta_without_safeguards: false,
+    adds_interleaved_beta_for_injected_thinking: true,
     extra_allowed_top_level_fields: &MANTLE_ALLOWED_TOP_LEVEL_FIELDS,
     ..BEDROCK_INVOKE_REQUEST_SETTINGS
 };
@@ -1477,6 +1478,38 @@ mod tests {
             } else {
                 vec![]
             }
+        );
+    }
+
+    #[rstest]
+    #[case::enabled_thinking(false)]
+    #[case::adaptive_thinking(true)]
+    fn mantle_adds_the_interleaved_beta_to_the_thinking_clear_thinking_turns_on(
+        #[case] adaptive: bool,
+    ) {
+        let request: MessagesRequest = serde_json::from_value(request(
+            "anthropic.claude-opus-4-5",
+            json!({"max_tokens": 32000, "context_management": {"edits": [{"type": "clear_thinking_20251015"}]}}),
+        ))
+        .unwrap();
+        let capabilities = MessagesModelCapabilities {
+            supports_adaptive_thinking: adaptive,
+            bedrock: crate::base_llm::messages::context::BedrockCapabilities {
+                supports_adaptive_thinking: adaptive,
+                ..Default::default()
+            },
+            ..MessagesModelCapabilities::default()
+        };
+        let (_, headers) = BEDROCK_MANTLE_MESSAGES_CONFIG
+            .finalize_request(
+                request,
+                vec![],
+                &MessagesTransformContext::new(capabilities, false),
+            )
+            .unwrap();
+        assert_eq!(
+            header(&headers, "anthropic-beta"),
+            vec!["context-management-2025-06-27,interleaved-thinking-2025-05-14"]
         );
     }
 
