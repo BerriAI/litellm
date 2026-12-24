@@ -390,6 +390,14 @@ fn request_field_redactions(params: &Value, call_type: &Value) -> Vec<(&'static 
         .filter(|field| is_set(params, field))
         .map(|field| (field, redaction_marker()))
         .collect();
+    if let resumption @ Value::Dict(_) = get_or_none(params, "resumption") {
+        if is_set(resumption, "token") {
+            redactions.push((
+                "resumption",
+                edit_dict(resumption, |_, copy| copy.set("token", redaction_marker())),
+            ));
+        }
+    }
     for field in NESTED_REQUEST_FIELDS {
         if let nested @ Value::Dict(_) = get_or_none(params, field) {
             redactions.push((field, with_redacted_request_fields(nested, call_type)));
@@ -843,6 +851,19 @@ mod tests {
         assert_eq!(
             json::dumps_compact(&redacted_request_body(&body, &Value::None)).unwrap(),
             r#"{"model":"m","images":"redacted-by-litellm","standard_logging_object":{"messages":[{"role":"user","content":"redacted-by-litellm"}],"guardrail_information":[{"guardrail_name":"g","guardrail_request":"redacted-by-litellm","guardrail_response":{"tokens_before":10,"tokens_after":4},"match_details":null,"classification":"redacted-by-litellm"},{"guardrail_response":"redacted-by-litellm"},"raw"],"model_parameters":{"images":"redacted-by-litellm","temperature":1}},"messages":[{"role":"user","content":"redacted-by-litellm"}],"prompt":"","input":""}"#
+        );
+    }
+
+    #[test]
+    fn a_resume_request_keeps_its_resumption_type_and_loses_its_token() {
+        let body = parsed(
+            r#"{"model":"m","resumption":{"type":"enabled","token":"opaque-state"},"standard_logging_object":{"messages":[],"model_parameters":{"resumption":{"type":"enabled","token":"opaque-state"},"extra_body":{"resumption":{"type":"enabled","token":"opaque-state"}},"max_tokens":8}}}"#,
+        );
+        let redacted = json::dumps_compact(&redacted_request_body(&body, &Value::None)).unwrap();
+        assert!(!redacted.contains("opaque-state"), "{redacted}");
+        assert!(
+            redacted.contains(r#""model_parameters":{"resumption":{"type":"enabled","token":"redacted-by-litellm"}"#),
+            "{redacted}"
         );
     }
 

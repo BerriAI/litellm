@@ -1182,10 +1182,18 @@ def _call_type_request_fields(call_type: object) -> tuple[str, ...]:
     return ()
 
 
+def _resumption_token_redaction(params: Mapping[str, object]) -> Mapping[str, object]:
+    resumption: Final = _as_mapping(params.get("resumption"))
+    if resumption is None or resumption.get("token") is None:
+        return {}
+    return {"resumption": {**resumption, "token": REDACTED_BY_LITELLM}}
+
+
 def _request_field_redactions(params: Mapping[str, object], call_type: object = None) -> Mapping[str, object]:
     fields: Final = (*_REDACTED_REQUEST_FIELDS, *_call_type_request_fields(call_type))
     return {
         **{field: REDACTED_BY_LITELLM for field in fields if params.get(field) is not None},
+        **_resumption_token_redaction(params),
         **{
             field: _with_redacted_request_fields(nested, call_type)
             for field in _NESTED_REQUEST_FIELDS

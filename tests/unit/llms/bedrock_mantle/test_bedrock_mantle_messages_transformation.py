@@ -276,8 +276,18 @@ class TestRequestBody:
         ({"AWS_REGION_NAME": "us-gov-east-1"}, {}, False),
         ({"AWS_REGION": "us-gov-west-1"}, {}, False),
         ({}, {"aws_region_name": "us-east-1"}, True),
+        ({}, {"model_path_region": "us-gov-west-1"}, False),
+        ({}, {"model_path_region": "us-east-1"}, True),
     ),
-    ids=("govcloud_region_param", "govcloud_api_base", "aws_region_name_env", "aws_region_env", "commercial_region"),
+    ids=(
+        "govcloud_region_param",
+        "govcloud_api_base",
+        "aws_region_name_env",
+        "aws_region_env",
+        "commercial_region",
+        "govcloud_model_path",
+        "commercial_model_path",
+    ),
 )
 def test_mantle_messages_forward_resumption_only_outside_govcloud(
     local_beta_headers_config: None,
@@ -296,15 +306,17 @@ def test_mantle_messages_forward_resumption_only_outside_govcloud(
         monkeypatch.setenv(name, value)
     headers: Final = {"anthropic-beta": "resumption-2026-10-08"}
 
+    path_region: Final = deployment.get("model_path_region")
+    routed_model: Final = model if path_region is None else model.replace("anthropic.", f"{path_region}/anthropic.", 1)
     body: Final = config.transform_anthropic_messages_request(
-        model=model,
+        model=routed_model,
         messages=[{"role": "user", "content": "keep going"}],
         anthropic_messages_optional_request_params={
             "max_tokens": 64,
             "resumption": {"type": "enabled"},
             "server_timeout_minutes": 30,
         },
-        litellm_params=GenericLiteLLMParams(**deployment),
+        litellm_params=GenericLiteLLMParams(**{key: value for key, value in deployment.items() if key != "model_path_region"}),
         headers=headers,
     )
 

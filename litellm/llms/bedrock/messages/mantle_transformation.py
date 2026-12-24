@@ -12,7 +12,7 @@ from typing import Final
 from pydantic import TypeAdapter
 
 from litellm.anthropic_beta_headers_manager import is_beta_header_forwarded
-from litellm.llms.bedrock.common_utils import build_mantle_messages_url
+from litellm.llms.bedrock.common_utils import build_mantle_messages_url, split_bedrock_region_path
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
@@ -66,7 +66,8 @@ class AmazonMantleMessagesConfig(AmazonAnthropicClaudeMessagesConfig):
     def _targets_govcloud(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
         params: Final = {key: getattr(litellm_params, key, None) for key in _MANTLE_REGION_PARAMS}
         api_base: Final = params["api_base"]
-        return mantle_targets_govcloud(
+        path_region: Final = split_bedrock_region_path(model.removeprefix("mantle/"))[0]
+        return (path_region or "").startswith("us-gov") or mantle_targets_govcloud(
             self.get_complete_url(  # pyright: ignore[reportUnknownMemberType]  # declared with a bare dict
                 api_base=api_base if isinstance(api_base, str) else None,
                 api_key=None,

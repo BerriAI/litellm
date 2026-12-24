@@ -5243,6 +5243,26 @@ def test_redaction_hides_a_paused_answers_resumption_token_and_keeps_its_stop_de
     assert "'type': 'server_timeout'" in logged, logged
 
 
+def test_redaction_hides_a_resume_requests_resumption_token_and_keeps_its_type() -> None:
+    resumption: Final = {"type": "enabled", "token": _RESUMPTION_TOKEN}
+    details: Final[dict[str, object]] = {
+        "optional_params": {"resumption": dict(resumption), "extra_body": {"resumption": dict(resumption)}},
+        "standard_logging_object": {
+            "model_parameters": {"resumption": dict(resumption), "max_tokens": 8},
+            "messages": [],
+            "response": {},
+        },
+    }
+
+    perform_redaction(details, result=None)
+
+    assert _RESUMPTION_TOKEN not in json.dumps(details, default=str)
+    assert details["standard_logging_object"]["model_parameters"] == {
+        "resumption": {"type": "enabled", "token": REDACTED_BY_LITELLM},
+        "max_tokens": 8,
+    }
+
+
 @pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_a_logged_messages_api_pause_reaches_callbacks_without_its_resumption_token(
