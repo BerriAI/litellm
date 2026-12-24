@@ -515,77 +515,91 @@
     "discovery": {
       "title": "已发现",
       "registered": "已注册",
-      "source": "来源",
-      "all": "所有来源",
-      "status": "状态",
-      "listed": "已列出",
-      "missing": "不再列出",
-      "refresh": "刷新",
+      "search": "搜索智能体或账户",
+      "views": {
+        "all": "全部",
+        "unmatched": "未匹配",
+        "removed": "已移除"
+      },
+      "accounts": "账户",
+      "accountsFailed_one": "账户，{{count}} 个失败",
+      "accountsFailed_other": "账户，{{count}} 个失败",
       "sync": "同步",
+      "syncAccount": "同步 {{name}}",
       "pause": "暂停",
       "resume": "恢复",
-      "stopScanning": "停止扫描",
-      "resumeScanning": "恢复扫描",
-      "next": "下一页",
-      "agent": "智能体",
-      "registration": "LiteLLM 注册",
-      "revoked": "无法访问",
-      "loading": "正在加载清单",
-      "empty": "此视图中没有智能体",
-      "scanning": "正在扫描",
-      "queued": "可用时间 {{time}}",
-      "lastSuccess": "上次成功时间 {{time}}",
-      "retry": "提供商允许重试的时间为 {{time}}",
-      "noFreshResults": "暂无最新扫描结果。",
-      "unknown": "未知。请刷新清单以查看注册状态。",
-      "staleInventory": "没有任何来源有最新结果。正在显示上次获取的清单。",
-      "previous": "正在显示{{source}}（{{state}}）的上次查询结果。",
-      "missingCoverage_one": "最新结果中有 {{count}} 个智能体不再列出（{{total}} 个来源中的 {{covered}} 个）",
-      "missingCoverage_other": "最新结果中有 {{count}} 个智能体不再列出（{{total}} 个来源中的 {{covered}} 个）",
-      "coverage_one": "最新结果中有 {{count}} 个智能体（{{total}} 个来源中的 {{covered}} 个）",
-      "coverage_other": "最新结果中有 {{count}} 个智能体（{{total}} 个来源中的 {{covered}} 个）",
-      "seen": "观察时间 {{start}} 至 {{end}}",
-      "since": "自 {{time}} 起缺失",
-      "retiredSource": "{{name}}（已停用）",
-      "registeredAs": "已注册为 {{names}}",
+      "scanning": "扫描",
+      "off": "扫描已关闭",
+      "turnOn": "开启",
+      "columns": {
+        "agent": "智能体",
+        "account": "账户",
+        "litellmAgent": "LiteLLM 智能体",
+        "lastSeen": "上次发现",
+        "actions": "操作"
+      },
+      "noneFound": "未找到",
+      "possible": "可能",
+      "unchecked": "无法检查",
       "versioned": "{{name}}（版本 {{version}}）",
       "listSeparator": "、",
-      "notRegistered": "没有匹配的注册",
-      "reason": {
-        "lookup_unavailable": "未知。无法查询注册信息",
-        "unresolved_registration": "未知。无法排除以下注册：{{names}}",
-        "stale_source": "未知。来源数据不是最新的"
+      "add": "添加",
+      "addAgent": "添加 {{name}}",
+      "actionsFor": "{{name}} 的操作",
+      "copyId": "复制 ID",
+      "copied": "ID 已复制",
+      "openAgent": "打开智能体",
+      "ago": {
+        "now": "刚刚",
+        "minutes": "{{count}} 分钟前",
+        "hours": "{{count}} 小时前",
+        "days": "{{count}} 天前"
       },
-      "stale": {
-        "stopped": "已停止",
+      "status": {
+        "synced": "{{ago}}已同步",
+        "syncing": "正在同步",
         "paused": "已暂停",
-        "retired": "已停用",
-        "never_scanned": "等待首次扫描",
-        "failed": "上次扫描失败",
-        "cancelled": "上次扫描已取消",
-        "overdue": "扫描已逾期",
-        "awaiting_resume": "等待恢复后的扫描"
+        "neverSynced": "尚未同步",
+        "cancelled": "同步已取消",
+        "throttled": "请求受限，{{time}} 重试",
+        "autoPaused": {
+          "limit": "已暂停：智能体过多",
+          "crash": "已暂停：同步反复崩溃"
+        }
       },
       "failure": {
-        "denied": "云提供商拒绝访问",
-        "throttled": "云提供商限制了请求频率",
-        "timeout": "扫描超时",
-        "invalid": "云提供商返回了无效响应",
-        "scope": "找不到配置的账号或项目，或两者不匹配",
-        "limit": "扫描超出大小限制",
-        "crash": "扫描意外中止",
-        "internal": "代理无法完成扫描",
-        "transient": "云服务暂时不可用"
+        "denied": "访问被拒绝",
+        "throttled": "请求受限",
+        "timeout": "同步超时",
+        "invalid": "无法读取云端响应",
+        "scope": "未找到账户或项目",
+        "limit": "智能体过多",
+        "crash": "同步崩溃",
+        "internal": "网关错误",
+        "transient": "云服务不可用"
       },
+      "queued": "将于 {{time}} 同步",
       "errors": {
-        "invalid_input": "请求无效。请刷新后重新开始。",
-        "scanning_stopped": "扫描已停止。",
-        "source_inactive": "此来源未启用。",
-        "source_changed": "此来源已发生变化，请先查看其状态再继续。",
-        "credential": "已保存的凭证缺失或无法使用。",
-        "unknown_source": "未知来源。请刷新以查看所有来源。",
-        "inventory_changed": "清单已更改，请刷新。",
-        "unavailable": "发现服务不可用，请刷新重试。"
+        "invalid_input": "网关拒绝了请求",
+        "scanning_stopped": "扫描已关闭",
+        "source_inactive": "此账户已暂停",
+        "source_changed": "账户已变更，请重试。",
+        "credential": "已保存的凭据不可用",
+        "unknown_source": "此账户已不存在",
+        "inventory_changed": "列表已变更，请重试。",
+        "unavailable": "无法连接网关"
+      },
+      "revoked": "你已没有访问权限",
+      "empty": {
+        "noAccounts": "还没有云账户",
+        "noAccountsHint": "通过 API 连接一个账户。",
+        "docs": "查看文档",
+        "noAgents": "未发现智能体",
+        "allMatched": "所有智能体均已匹配",
+        "noRemoved": "没有已移除的智能体",
+        "noMatch": "没有匹配的智能体",
+        "scanning": "正在扫描你的账户",
+        "scanFailed": "无法扫描你的账户"
       }
     },
     "killSwitchConfig": {
@@ -990,7 +1004,8 @@
       "toasts": {
         "loadFailed": "加载智能体信息失败",
         "updated": "智能体已更新",
-        "updateFailed": "更新智能体失败"
+        "updateFailed": "更新智能体失败",
+        "updateFailedWithError": "更新智能体失败：{{error}}"
       },
       "notFound": "未找到智能体",
       "backToList": "返回智能体列表",
@@ -5076,11 +5091,15 @@
         "unattributed": "各路由器记录与已记录的节省额相差 {{amount}}（例如启用按路由器跟踪之前的历史数据），因此无法进行基线比较",
         "actualSpend": {
           "label": "自动路由实际费用",
-          "tooltip": "所选时间范围内复杂度路由和 Switchyard 路由的自动路由费用（包含分类费用），不含自适应和质量路由。基准费用为此费用加上记录的节省金额。"
+          "tooltip": "所选时间范围内复杂度路由和 Switchyard 路由的自动路由费用（包含分类费用），不含自适应和质量路由。基准费用为参与比较的请求费用加上记录的节省金额。"
         },
         "llmSpend": "LLM 费用",
         "classificationCost": "分类成本",
         "breakdownUnavailable": "部分用量产生于启用分类成本跟踪之前，暂无成本明细。",
+        "comparedSpend": {
+          "label": "参与比较的请求费用",
+          "tooltip": "没有节省估算的请求计入实际费用，但不参与比较。基准费用为此费用加上记录的节省金额。"
+        },
         "baselineSpend": "预计基准费用"
       },
       "caching": {
@@ -5106,7 +5125,7 @@
         "loading": "正在加载自动路由用量…",
         "forbidden": "仅代理管理员可查看自动路由用量",
         "unavailable": "暂时无法获取自动路由用量",
-        "savingsNote": "节省费用与实际费用按所选 UTC 日期统计。实际费用包含复杂度路由和 Switchyard 路由的每次请求及 LLM 分类费用。基准费用为实际费用加上已记录的节省费用，因此节省费用可能为零或负数。",
+        "savingsNote": "节省费用与实际费用按所选 UTC 日期统计。实际费用包含复杂度路由和 Switchyard 路由的每次请求及 LLM 分类费用。基准费用为参与比较的请求费用加上已记录的节省费用，因此节省费用可能为零或负数。",
         "sessionNote": "会话指标包含与所选范围重叠的全部会话，也包含这些会话在范围之外的轮次。"
       },
       "metrics": {
@@ -13857,6 +13876,10 @@
     },
     "connectionStatus": {
       "title": "连接状态",
+      "signInAfterSave": {
+        "title": "保存服务器之前无法加载工具",
+        "description": "请先保存，并请代理管理员授予您访问此服务器的权限，然后打开该服务器，在“MCP 工具”标签页中点击“授权”。"
+      },
       "incomplete": {
         "title": "填写必填字段以测试连接",
         "description": "填写 URL、传输方式和认证信息，以测试 MCP 服务器连接"
@@ -13958,6 +13981,7 @@
         "oauthAuthorized": "OAuth 授权成功！请点击“创建 MCP 服务器”以保存配置。",
         "created": "MCP 服务器已创建",
         "submittedForReview": "MCP 服务器已提交管理员审核",
+        "askProxyAdmin": "请换一个名称，或请代理管理员添加此服务器。",
         "submittedForReviewDescription": "管理员批准后，该服务器将显示在您的 MCP 服务器列表中。",
         "createFailed": "创建 MCP 服务器出错：{{reason}}",
         "submitFailed": "提交 MCP 服务器出错：{{reason}}"
@@ -14021,9 +14045,9 @@
       }
     },
     "serverEdit": {
+      "roleNotice": "你的角色允许修改其中部分设置，其他设置为只读。",
       "toasts": {
         "conflict": "你编辑的设置已被其他人更改。请重新打开服务器，查看最新设置后再保存。",
-        "hiddenValue": "{{names}} 的值已隐藏，此次编辑无法保留该值。请重新输入后再保存。",
         "noChanges": "没有需要保存的更改",
         "browserTokenHeld": "令牌仅保留在当前浏览器会话中，现可加载和配置工具，不会保存到 LiteLLM。",
         "oauthAuthorized": "OAuth 授权成功！请点击“更新 MCP 服务器”以保存凭据。",
@@ -14576,6 +14600,8 @@
       "card": {
         "transport": "传输方式：",
         "submittedBy": "提交者：",
+        "addressHidden": "地址已隐藏",
+        "addressMayBeCut": "地址的部分内容可能已隐藏。此时只有代理管理员可以批准。",
         "rejectionReason": "拒绝原因：{{reason}}"
       },
       "errors": {
@@ -14585,6 +14611,7 @@
         "rulesSaved": "提交规则已保存",
         "rulesSaveFailed": "保存提交规则失败",
         "approved": "MCP 服务器“{{serverName}}”已批准",
+        "proxyAdminApproves": "此项需要代理管理员批准。它的名称可能已被使用，或者它使用了您的角色无法批准的设置或地址。",
         "approveFailed": "批准 MCP 服务器失败",
         "rejected": "MCP 服务器“{{serverName}}”已拒绝",
         "rejectFailed": "拒绝 MCP 服务器失败"
@@ -22156,7 +22183,8 @@
       },
       "tabs": {
         "users": "用户",
-        "defaultSettings": "默认用户设置"
+        "defaultSettings": "默认用户设置",
+        "roles": "角色"
       },
       "defaultSettingsLoading": "正在加载默认用户设置",
       "deleteModal": {
@@ -22335,6 +22363,16 @@
         "memberRole": "成员角色",
         "submit": "添加到团队",
         "submitting": "正在添加..."
+      },
+      "roles": {
+        "title": "角色",
+        "none": "未分配角色",
+        "add": "添加角色",
+        "remove": "移除 {{name}}",
+        "unknown": "不可用",
+        "licenseNeeded": "添加角色需要企业许可证。",
+        "unsupportedId": "无法为此用户 ID 管理角色。",
+        "name": "角色名称"
       }
     },
     "editView": {
@@ -22378,6 +22416,65 @@
       "actions": {
         "cancel": "取消",
         "save": "保存更改"
+      }
+    },
+    "roles": {
+      "gone": "此角色已不存在。",
+      "intro": "可在用户页面分配的权限组合。仅在用户处于登录状态时生效，绝不通过 API 密钥生效。",
+      "trusted": "高信任",
+      "trustedHint": "高信任权限可实际控制网关，请谨慎授予。",
+      "loading": "正在加载角色",
+      "builtIn": "内置",
+      "delete": "删除",
+      "columns": {
+        "role": "角色",
+        "type": "类型",
+        "permissions": "权限",
+        "actions": "操作"
+      },
+      "deleteModal": {
+        "title": "删除角色",
+        "message": "仍有用户持有的角色无法删除。",
+        "information": "角色信息"
+      },
+      "toasts": {
+        "notDeleted": "角色未删除",
+        "deleted": "已删除 {{name}}",
+        "saved": "已保存 {{name}}"
+      },
+      "create": "创建角色",
+      "edit": "编辑",
+      "licenseNeeded": "创建角色需要企业许可证。",
+      "editor": {
+        "createTitle": "创建角色",
+        "editTitle": "编辑角色",
+        "name": "名称",
+        "description": "描述",
+        "permissions": "权限",
+        "nameRequired": "请输入名称",
+        "changed": "编辑期间此角色已被他人修改。重新加载会用已保存的版本替换您输入的内容。",
+        "permissionsRequired": "请至少选择一项权限",
+        "reload": "重新加载角色",
+        "cancel": "取消",
+        "save": "保存",
+        "selected": "已选 {{selected}} / {{total}}"
+      },
+      "title": "角色",
+      "custom": "自定义",
+      "actions": "打开 {{name}} 的操作菜单",
+      "view": "查看",
+      "newer": "由更新版本的 LiteLLM 添加",
+      "areas": {
+        "servers": "MCP 服务器",
+        "toolsets": "工具集",
+        "submissions": "提交",
+        "history": "日志与历史",
+        "guardrails": "护栏",
+        "other": "其他"
+      },
+      "empty": {
+        "title": "暂无角色",
+        "body": "可分配给用户的角色会显示在这里。"
       }
     }
   },

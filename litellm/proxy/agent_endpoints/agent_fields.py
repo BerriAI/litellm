@@ -70,7 +70,7 @@ _PORT: Final = re.compile(r":\d*$")
 _ADDRESS: Final = re.compile(r"(?::[\t\r\n]*[/\\]|[/\\][\t\r\n]*[/\\])(?:[\t\r\n]*[/\\])*[\t\r\n]*")
 # The forms ``public_url`` can read.
 _PLAIN_ADDRESS: Final = re.compile(r":///*|//(?!\s)")
-_PLAIN_VALUE: Final = re.compile(r"true|false|-?\d+(\.\d+)?(e-?\d+)?", re.IGNORECASE)
+_PLAIN_VALUE: Final = re.compile(r"true|false|[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?", re.IGNORECASE)
 Path: TypeAlias = tuple[str, ...]
 
 

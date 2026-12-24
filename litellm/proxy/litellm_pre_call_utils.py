@@ -44,7 +44,6 @@ from litellm.constants import (
     EXACT_CACHE_PARTITION_METADATA_KEY,
     GOOGLE_DECISIONS_REQUEST_KWARG,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
-    JWT_SESSION_KEY_PREFIX,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     LITELLM_TRACE_CONTROL_METADATA_FIELDS,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
@@ -56,6 +55,7 @@ from litellm.constants import (
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
     SEMANTIC_CACHE_POLICY_KEY,
+    SENT_SESSION_ID_PARAM_KEY,
     SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
@@ -74,6 +74,11 @@ from litellm.integrations.custom_logger_v2.dispatcher import RequestScope
 from litellm.integrations.custom_logger_v2.host import enter_request_scope
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
+from litellm.litellm_core_utils.clientside_credential_handler import (
+    is_blank_configurable_credential,
+    is_blank_credential,
+    is_whitespace_only,
+)
 from litellm.litellm_core_utils.core_helpers import (
     apply_best_effort_alias,
     as_object_list,
@@ -158,6 +163,7 @@ from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_met
 from litellm.types.caching import ExactCacheScope
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
 from litellm.types.proxy.auth.customer_hierarchy import customer_budget_scopes_metadata
+from litellm.types.proxy.auth.user_api_key_auth import jwt_session_key
 from litellm.types.semantic_cache import (
     CachePolicyScope,
     SemanticCacheParams,
@@ -2388,10 +2394,10 @@ def _caller_credential_fields(data: Mapping[str, object]) -> tuple[str, ...]:
     ``add_user_information_to_llm_headers`` and the ``anthropic-version`` and ``anthropic-beta`` headers.
     """
     carried: Final = {
-        "api_key": "api_key" in data,
+        "api_key": not is_blank_credential(data.get("api_key")),
         "extra_headers": _carries_a_caller_header(data.get("extra_headers")),
         "headers": _carries_a_caller_header(data.get("headers")),
-        "organization": "organization" in data,
+        "organization": not is_blank_credential(data.get("organization")),
         "provider_specific_header": any(
             _carries_a_caller_header(_request_fields(entry).get("extra_headers"))
             for entry in _request_entries(data.get("provider_specific_header"))
@@ -2925,8 +2931,8 @@ class LiteLLMProxyRequestSetup:
     @staticmethod
     def get_logged_api_key(user_api_key_dict: UserAPIKeyAuth) -> str | None:
         own_api_key: Final = LiteLLMProxyRequestSetup.get_own_api_key(user_api_key_dict)
-        if own_api_key is None and user_api_key_dict.user_id and _signed_in_without_a_key(user_api_key_dict):
-            return f"{JWT_SESSION_KEY_PREFIX}-{user_api_key_dict.user_id}"
+        if own_api_key is None and _signed_in_without_a_key(user_api_key_dict):
+            return jwt_session_key(user_api_key_dict.user_id)
         return own_api_key
 
     @staticmethod
@@ -3658,6 +3664,7 @@ def refresh_proxy_server_request_body_snapshot(
                 STREAM_USAGE_INJECTED_FIELD,
                 "_litellm_strip_stream_usage",
                 "_headroom_request_context",
+                SENT_SESSION_ID_PARAM_KEY,
             }
         )
         | _TRANSPORT_ONLY_CREDENTIAL_KEYS
@@ -3667,6 +3674,11 @@ def refresh_proxy_server_request_body_snapshot(
         k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude
     }
     proxy_server_request["body"] = body
+    blank_fields: Final = frozenset(key for key, value in body.items() if is_blank_configurable_credential(key, value))
+    if blank_fields:
+        proxy_server_request["body_fields"] = tuple(sorted(frozenset(body) - blank_fields))
+    else:
+        proxy_server_request.pop("body_fields", None)
     if guardrails_applied and isinstance(logging_obj, Logging):
         metadata: Final = data.get(get_metadata_variable_name_from_kwargs(data))
         logging_obj.shadow_eval_request_snapshot = GuardrailRequestSnapshot.capture(
@@ -3847,12 +3859,19 @@ async def add_litellm_data_to_request(
     # attacker-forged user_api_key_* fields.
     _litellm_received_at: Final[datetime | None] = getattr(request.state, "litellm_received_at", None)
     arrival_time: Final = _litellm_received_at.timestamp() if _litellm_received_at is not None else time.time()
+    sent_fields: Final = _REQUEST_FIELDS.validate_python(data)
     data["proxy_server_request"] = {
         "url": str(request.url),
         "method": request.method,
         "headers": _logging_safe_headers,
         "body": None,  # filled in post-strip; see below
-        "credential_fields": tuple(sorted(name for name in _TRANSPORT_ONLY_CREDENTIAL_KEYS if name in data)),
+        "credential_fields": tuple(
+            sorted(
+                name
+                for name in _TRANSPORT_ONLY_CREDENTIAL_KEYS
+                if name in sent_fields and not is_blank_configurable_credential(name, sent_fields[name])
+            )
+        ),
         "arrival_time": arrival_time,  # Track when request arrived at proxy
     }
 
@@ -5042,7 +5061,11 @@ def _apply_credential_overrides_from_model_config(
         return
 
     # Respect clientside credentials — highest precedence
-    if data.get("api_base") is not None or data.get("api_key") is not None:
+    fields: Final = _REQUEST_FIELDS.validate_python(data)
+    caller_api_key: Final = fields.get("api_key")
+    if not is_blank_credential(fields.get("api_base")):
+        return
+    if not is_blank_credential(caller_api_key) and not is_whitespace_only(caller_api_key):
         return
 
     model_name: Final = data.get("model")
@@ -5092,9 +5115,21 @@ def _apply_credential_overrides_from_model_config(
         )
         return
 
+    if is_whitespace_only(caller_api_key):
+        if "api_key" not in credential_values:
+            return
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_request",
+                "param": "api_key",
+                "message": "api_key is only whitespace. Send a real key, or leave api_key out to use the model's own.",
+            },
+        )
+
     # Apply credential overrides only for keys not already in the request
     for key in ("api_base", "api_key", "api_version"):
-        if key in credential_values and key not in data:
+        if key in credential_values and is_blank_credential(fields.get(key)):
             data[key] = credential_values[key]
 
     _safe_model: Final = str(model_name).replace("\n", "").replace("\r", "")

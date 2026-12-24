@@ -2701,13 +2701,19 @@ _CHATGPT_DEPLOYMENT_NAMING_A_MISSING_CREDENTIAL: Final = {
     "model": "chatgpt/gpt-5.5",
     "litellm_credential_name": "deleted-login",
 }
-_CREDENTIAL_NAME_OVERRIDES: Final = ("", None, "team-b-chatgpt", "plain-key", "unknown-credential")
+_CREDENTIAL_NAME_OVERRIDES: Final = ("team-b-chatgpt", "plain-key", "unknown-credential")
 
 
 def _team_a_caller() -> dict[str, object]:
     from litellm.types.proxy.litellm_pre_call_utils import RedactedDict
 
     return {"chatgpt_subscription_owner": RedactedDict({"chatgpt_owner_team_id": "team-a"})}
+
+
+def _team_b_caller() -> dict[str, object]:
+    from litellm.types.proxy.litellm_pre_call_utils import RedactedDict
+
+    return {"chatgpt_subscription_owner": RedactedDict({"chatgpt_owner_team_id": "team-b"})}
 
 
 @pytest.mark.asyncio
@@ -2740,6 +2746,61 @@ async def test_a_request_cannot_swap_the_credential_a_chatgpt_deployment_names(
             litellm_credential_name=override,
             num_retries=0,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("chatgpt_logins")
+@pytest.mark.parametrize(
+    ("deployment", "blank"),
+    [
+        pytest.param(deployment, blank, id=f"{name}-{blank!r}")
+        for (name, deployment), blank in itertools.product(
+            {
+                **_LOCKED_CHATGPT_DEPLOYMENTS,
+                "chatgpt_naming_a_missing_credential": _CHATGPT_DEPLOYMENT_NAMING_A_MISSING_CREDENTIAL,
+            }.items(),
+            ("", None),
+        )
+    ],
+)
+async def test_a_blank_credential_name_in_the_request_keeps_the_login_the_chatgpt_deployment_names(
+    deployment: dict[str, str], blank: str | None
+) -> None:
+    router: Final = Router(model_list=[{"model_name": "team-a-gpt", "litellm_params": deployment}])
+
+    with pytest.raises(
+        litellm.AuthenticationError,
+        match=f"'{deployment['litellm_credential_name']}' does not exist or is not available",
+    ):
+        await router.acompletion(
+            model="team-a-gpt",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response="ran",
+            secret_fields=_team_b_caller(),
+            litellm_credential_name=blank,
+            num_retries=0,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("chatgpt_logins")
+@pytest.mark.parametrize("deployment", _LOCKED_CHATGPT_DEPLOYMENTS.values(), ids=_LOCKED_CHATGPT_DEPLOYMENTS.keys())
+@pytest.mark.parametrize("blank", ["", None])
+async def test_the_owner_runs_a_chatgpt_deployment_when_the_request_sends_a_blank_credential_name(
+    deployment: dict[str, str], blank: str | None
+) -> None:
+    router: Final = Router(model_list=[{"model_name": "team-a-gpt", "litellm_params": deployment}])
+
+    response: Final = await router.acompletion(
+        model="team-a-gpt",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="ran",
+        secret_fields=_team_a_caller(),
+        litellm_credential_name=blank,
+        num_retries=0,
+    )
+
+    assert response.choices[0].message.content == "ran"
 
 
 @pytest.mark.asyncio

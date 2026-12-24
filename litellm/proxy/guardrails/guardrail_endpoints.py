@@ -44,6 +44,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import get_masked_values, is_masked_value
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.litellm_core_utils.untyped import as_fields
 from litellm.litellm_core_utils.url_utils import SSRFError, async_validate_outbound_url
 from litellm.proxy._types import AUDIT_ACTIONS, LitellmTableNames, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -74,6 +75,7 @@ from litellm.proxy.guardrails.guardrail_registry import (
     guardrail_from_db_row,
     mounted_guardrail_class,
     parse_tolerant_litellm_params,
+    team_guardrails_apply_to_all_teams,
 )
 from litellm.proxy.guardrails.response_handlers import (
     GUARDRAIL_RESPONSE_HANDLERS,
@@ -91,7 +93,6 @@ from litellm.proxy.guardrails.role_rules import (
 from litellm.proxy.guardrails.usage_endpoints import router as guardrails_usage_router
 from litellm.proxy.management.roles.authorize import may, opened_by_role, require, role_route
 from litellm.proxy.management.roles.permissions import Permission
-from litellm.proxy.management.roles.untyped import as_fields
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     user_api_key_has_admin_view,
@@ -323,6 +324,7 @@ async def _decide_submission(
             # A submission comes in on a team key, whose user need not be whoever held the key.
             in_team=row.team_id in await _get_user_team_ids(caller, fresh=True),
             approving=decision == "active",
+            every_team=team_guardrails_apply_to_all_teams(),
         ),
     )
     changed: Final = HTTPException(
@@ -456,6 +458,11 @@ async def _let_in_by_role(request: Request) -> bool:
 _LetInByRole: TypeAlias = Annotated[bool, Depends(_let_in_by_role)]
 
 
+async def _asks_usable_only(request: Request) -> bool:
+    """Read from the request, as a declared parameter would change the public API schema."""
+    return request.query_params.get("usable_only") == "true"
+
+
 def _listed_for_role(guardrail: Guardrail, location: Literal["db", "config"]) -> GuardrailInfoResponse:
     seen: Final = guardrail_for_role(_as_str_object_mapping(guardrail))
     return GuardrailInfoResponse(**seen, guardrail_definition_location=location)
@@ -470,6 +477,7 @@ def _listed_for_role(guardrail: Guardrail, location: Literal["db", "config"]) ->
 async def list_guardrails_v2(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     let_in_by_role: _LetInByRole = False,
+    usable_only: Annotated[bool, Depends(_asks_usable_only)] = False,
 ):
     """
     List the guardrails that are available in the database using GuardrailRegistry
@@ -507,7 +515,8 @@ async def list_guardrails_v2(
     from litellm.proxy.proxy_server import prisma_client
 
     is_admin: Final = user_api_key_has_admin_view(user_api_key_dict)
-    reads_all: Final = not is_admin and may(user_api_key_dict, Permission.GUARDRAIL_READ)
+    # A picker asks for "true": what a role adds can be read, but does not run for the caller.
+    reads_all: Final = not is_admin and may(user_api_key_dict, Permission.GUARDRAIL_READ) and not usable_only
 
     try:
         other_teams: Final[list[GuardrailInfoResponse]] = []  # mutable-ok: filled beside main's two lists
