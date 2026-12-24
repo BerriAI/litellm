@@ -54,7 +54,7 @@ from litellm.litellm_core_utils.core_helpers import (
     drops_unsupported_params,
     qualify_provider_stripped_model,
 )
-from litellm.litellm_core_utils.fallback_utils import uses_fallbacks
+from litellm.litellm_core_utils.fallback_utils import hands_request_to_another_model
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
@@ -506,15 +506,10 @@ def _web_search_options_pass_the_param_check(
     return "web_search_options" in supported
 
 
-def _hands_the_request_to_another_model(kwargs: Mapping[str, object]) -> bool:
-    context_window_fallbacks: Final = str_keyed_mapping(kwargs.get("context_window_fallback_dict")) or {}
-    return uses_fallbacks(kwargs) or kwargs.get("model") in context_window_fallbacks
-
-
 def _searches_through_web_search_options_on_the_responses_api(
     kwargs: Mapping[str, object], tools: Sequence[Mapping[str, object]], custom_llm_provider: str
 ) -> bool:
-    if _hands_the_request_to_another_model(kwargs):
+    if hands_request_to_another_model(kwargs, kwargs.get("model")):
         return False
     model: Final = _optional_str(kwargs.get("model"))
     if (

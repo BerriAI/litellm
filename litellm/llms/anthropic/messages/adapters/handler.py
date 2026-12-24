@@ -20,7 +20,7 @@ from litellm.caching.caching import with_caller_message_count
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
-from litellm.litellm_core_utils.fallback_utils import uses_fallbacks
+from litellm.litellm_core_utils.fallback_utils import hands_request_to_another_model
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
@@ -1017,7 +1017,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             drop_params=drop_params,
             translate_bare_output_effort=extra_kwargs.get("reasoning_effort") is None,
             default_effort=deployment_effort,
-            tool_errors="text" if uses_fallbacks(extra_kwargs) else "for_target",
+            tool_errors="text" if hands_request_to_another_model(extra_kwargs, model) else "for_target",
         )
 
         if openai_request is None:

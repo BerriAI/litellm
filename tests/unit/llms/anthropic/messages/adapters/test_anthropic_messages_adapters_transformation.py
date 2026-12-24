@@ -8148,6 +8148,45 @@ async def test_a_failed_tool_result_reaches_a_fallback_without_a_failure_field_m
     ]
 
 
+_CONVERSE_CLAUDE: Final = "us.anthropic.claude-haiku-5-5"
+_CONVERSE_KIMI: Final = "us.moonshotai.kimi-k3.1"
+
+
+def _sent_tool_results(route: respx.Route) -> list[object]:
+    turns: Final = json.loads(route.calls.last.request.read())["messages"]
+    return [block["toolResult"] for turn in turns for block in turn["content"] if "toolResult" in block]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_tool_result_reaches_a_context_window_fallback_marked_in_its_text(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fake")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fake")
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    claude: Final = respx_mock.post(url__regex=rf".*bedrock-runtime.*/model/{re.escape(_CONVERSE_CLAUDE)}/converse$").mock(
+        return_value=httpx.Response(400, json={"message": "Input is too long for requested model."})
+    )
+    kimi: Final = respx_mock.post(url__regex=rf".*bedrock-runtime.*/model/{re.escape(_CONVERSE_KIMI)}/converse$").mock(
+        return_value=httpx.Response(200, json=_CONVERSE_REPLY)
+    )
+
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_CONVERSE_CLAUDE}",
+        max_tokens=64,
+        messages=_deploy_turns({"content": _FAILED_DEPLOY, "is_error": True}),
+        tools=[{"name": "deploy", "input_schema": {"type": "object", "properties": {}}}],
+        context_window_fallback_dict={f"bedrock/converse/{_CONVERSE_CLAUDE}": f"bedrock/converse/{_CONVERSE_KIMI}"},
+    )
+
+    assert claude.called
+    assert _sent_tool_results(kimi) == [
+        {"toolUseId": "toolu_deploy", "content": [{"text": f"[tool error] {_FAILED_DEPLOY}"}]}
+    ]
+
+
 @pytest.mark.parametrize(
     ("request_fields", "tool_message"),
     [
@@ -8165,6 +8204,14 @@ async def test_a_failed_tool_result_reaches_a_fallback_without_a_failure_field_m
             {"model": "gemini/gemini-3.8-flash", "fallbacks": ["groq/openai/gpt-oss-120b"]},
             {"role": "tool", "tool_call_id": "toolu_deploy", "content": f"[tool error] {_FAILED_DEPLOY}"},
             id="with_fallbacks",
+        ),
+        pytest.param(
+            {
+                "model": "gemini/gemini-3.8-flash",
+                "context_window_fallback_dict": {"gemini/gemini-3.8-flash": "groq/openai/gpt-oss-120b"},
+            },
+            {"role": "tool", "tool_call_id": "toolu_deploy", "content": f"[tool error] {_FAILED_DEPLOY}"},
+            id="with_context_window_fallbacks",
         ),
         pytest.param(
             {"model": "groq/openai/gpt-oss-120b"},

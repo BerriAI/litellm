@@ -17,7 +17,7 @@ from litellm.litellm_core_utils.core_helpers import (
     normalize_drop_params,
     require_attributes,
 )
-from litellm.litellm_core_utils.fallback_utils import uses_fallbacks
+from litellm.litellm_core_utils.fallback_utils import hands_request_to_another_model
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
 from litellm.litellm_core_utils.model_latest_aliases import resolve_model_latest_alias
@@ -538,7 +538,7 @@ def _completion_caller_tool_errors(route_params: Mapping[str, object]) -> ToolEr
     model: Final = route_params.get("model")
     named_provider: Final = route_params.get("custom_llm_provider")
     api_base: Final = route_params.get("api_base")
-    if uses_fallbacks(route_params) or not isinstance(model, str):
+    if hands_request_to_another_model(route_params, model) or not isinstance(model, str):
         return "text"
     provider: Final = named_provider if isinstance(named_provider, str) else _inferred_provider(model)
     return (
