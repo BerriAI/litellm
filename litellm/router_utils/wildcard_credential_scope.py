@@ -59,11 +59,11 @@ def _refusal_message(name: str, target: str | None, model: str, provider: str) -
         return (
             f"The '{name}' deployment has its own credentials and a model starting with '*', which does not say "
             f"which provider they belong to, so they are not sent to {provider} for '{model}'. Set "
-            "custom_llm_provider on the deployment, or start its model_name with the provider, like 'openai/*'."
+            "custom_llm_provider on the deployment to the provider they belong to."
         )
     return (
         f"The '{name}' deployment sends its own credentials only to {target}, and '{model}' resolves to "
-        f"{provider}. Request one of its {target} models, or set custom_llm_provider on the deployment."
+        f"{provider}. Set custom_llm_provider: {target} on the deployment to send every name to {target}."
     )
 
 

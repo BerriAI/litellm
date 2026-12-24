@@ -37,8 +37,18 @@ def _answer_unauthorized() -> None:
         ("openai/*", {"extra_headers": {"Authorization": f"Bearer {_OWN_KEY}"}}, "openai/claude-haiku-5-5", "anthropic"),
         ("team-gateway/*", {"api_key": _OWN_KEY}, "team-gateway/gpt-5.4-mini", "openai"),
         ("*", {"api_key": _OWN_KEY}, "claude-haiku-5-5", "anthropic"),
+        ("github_copilot/*", {"api_key": _OWN_KEY}, "github_copilot/gpt-5.4-mini", "openai"),
+        ("ragflow/*", {"api_key": _OWN_KEY}, "ragflow/gpt-5.4-mini", "openai"),
     ],
-    ids=["nested-provider", "inferred-provider", "auth-header", "name-names-no-provider", "bare-catch-all"],
+    ids=[
+        "nested-provider",
+        "inferred-provider",
+        "auth-header",
+        "name-names-no-provider",
+        "bare-catch-all",
+        "named-provider-that-signs-in",
+        "named-provider-that-cannot-take-the-name",
+    ],
 )
 def test_bare_catch_all_refuses_to_send_its_own_credentials_to_a_provider_it_does_not_target(
     name: str, litellm_params: Mapping[str, object], requested: str, resolved_provider: str
@@ -83,6 +93,19 @@ def test_bare_catch_all_sends_its_own_credentials_to_the_provider_it_targets(
         _router(name, litellm_params).completion(model=requested, messages=_MESSAGES, num_retries=0)
 
     assert _hosts_sent(_OWN_KEY) == frozenset({host})
+
+
+@respx.mock
+def test_bare_catch_all_leaves_a_name_no_provider_claims_to_the_usual_missing_provider_error() -> None:
+    _answer_unauthorized()
+
+    with pytest.raises(litellm.BadRequestError) as refused:
+        _router("openai/*", {"api_key": _OWN_KEY}).completion(
+            model="openai/no-provider-claims-this-name", messages=_MESSAGES, num_retries=0
+        )
+
+    assert _hosts_sent(_OWN_KEY) == frozenset()
+    assert "LLM Provider NOT provided" in str(refused.value)
 
 
 @respx.mock
