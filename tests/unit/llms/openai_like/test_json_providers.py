@@ -764,32 +764,21 @@ def test_sparkmaas_sends_tools_to_a_spark_model_the_cost_map_does_not_list(monke
     assert payload["reasoning_effort"] == "low"
 
 
-@pytest.mark.parametrize(
-    ("param", "fixed", "other"),
-    (("temperature", 1, 0), ("top_p", 0.95, 0.1), ("presence_penalty", 0, 1.5), ("frequency_penalty", 0, 1.5)),
-)
-def test_sparkmaas_keeps_only_the_sampling_values_spark_honors(
-    monkeypatch: pytest.MonkeyPatch, param: str, fixed: float, other: float
-):
+@pytest.mark.parametrize("model", ("spark-x2.6", "xopglm54"))
+def test_sparkmaas_forwards_sampling_values_for_every_model_on_the_host(monkeypatch: pytest.MonkeyPatch, model: str):
     import respx
 
     import litellm
 
     monkeypatch.setenv("SPARKMAAS_API_KEY", uuid.uuid4().hex)
     monkeypatch.delenv("SPARKMAAS_API_BASE", raising=False)
-    messages: Final = [{"role": "user", "content": "hi"}]
+    sampling: Final = {"temperature": 0.2, "top_p": 0.5, "presence_penalty": 0.5, "frequency_penalty": 0.5}
 
     with respx.mock() as upstream:
         route: Final = upstream.post("https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions").respond(
-            200, json={**_CHAT_COMPLETION, "model": "spark-x2.6"}
+            200, json={**_CHAT_COMPLETION, "model": model}
         )
-        litellm.completion(model="sparkmaas/spark-x2.6", messages=messages, drop_params=True, **{param: other})
-        dropped: Final = json.loads(route.calls.last.request.content)
-        litellm.completion(model="sparkmaas/spark-x2.6", messages=messages, **{param: fixed})
-        kept: Final = json.loads(route.calls.last.request.content)
-        with pytest.raises(litellm.UnsupportedParamsError):
-            litellm.completion(model="sparkmaas/spark-x2.6", messages=messages, **{param: other})
+        litellm.completion(model=f"sparkmaas/{model}", messages=[{"role": "user", "content": "hi"}], **sampling)
 
-    assert param not in dropped
-    assert kept[param] == fixed
-    assert route.call_count == 2
+    payload: Final = json.loads(route.calls.last.request.content)
+    assert {param: payload[param] for param in sampling} == sampling

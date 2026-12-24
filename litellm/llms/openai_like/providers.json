@@ -465,7 +465,7 @@
     "api_key_env": "SPARKMAAS_API_KEY",
     "api_base_env": "SPARKMAAS_API_BASE",
     "extra_supported_params": ["thinking"],
-    "accepted_values": {"n": [1], "temperature": [1], "top_p": [0.95], "presence_penalty": [0], "frequency_penalty": [0]},
+    "accepted_values": {"n": [1]},
     "special_handling": {
       "round_reasoning_effort_to_declared_levels": true
     },
