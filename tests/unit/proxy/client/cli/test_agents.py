@@ -1543,6 +1543,20 @@ class TestCodexModelSync:
 
         assert self._written_order(tmp_path) == (("plain", 0), ("cut", 1), ("paused-pri", 2))
 
+    def test_a_served_name_the_listing_lacks_does_not_reorder_the_catalog_when_no_priority_is_set(
+        self, tmp_path: Path
+    ) -> None:
+        self._sync(
+            self._listing(self._row("plain"), self._row("cut"), self._row("named")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("plain"), self._deployment("cut"), self._deployment("named", display_name="Named")
+            ),
+            served=self._served_in_order("all-proxy-models", "plain", "named"),
+        )
+
+        assert self._written_order(tmp_path) == (("plain", 0), ("cut", 1), ("named", 2))
+
     def test_a_teams_copy_with_a_priority_orders_the_catalog_the_proxy_serves_that_team(self, tmp_path: Path) -> None:
         self._sync(
             self._listing(self._row("plain"), self._row("coder")),
