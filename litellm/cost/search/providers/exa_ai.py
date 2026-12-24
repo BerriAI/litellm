@@ -5,6 +5,7 @@ from typing import Final
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm.cost.shared.rust_routes import rust_resolved_search_cost
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.base_llm.search.transformation import SearchResponse
 
@@ -94,8 +95,16 @@ def exa_ai_list_price(
     additional_results: Final = max(results - EXA_AI_INCLUDED_RESULTS, 0)
     summarized_pages: Final = results if _requests_summaries(optional_params) else 0
     surcharges: Final = _SURCHARGES.validate_python(rates)
-    return (
-        base_price
-        + additional_results * surcharges["cost_per_additional_result"]
-        + summarized_pages * surcharges["output_cost_per_billable_unit"]
+    priced: Final = rust_resolved_search_cost(
+        "exa_ai/search",
+        "exa_ai",
+        1,
+        base_price,
+        surcharges=(
+            (additional_results, surcharges["cost_per_additional_result"]),
+            (summarized_pages, surcharges["output_cost_per_billable_unit"]),
+        ),
     )
+    if priced is None:
+        raise ValueError("the Exa search prices could not be read")
+    return priced[0]

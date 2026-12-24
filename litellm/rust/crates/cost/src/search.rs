@@ -67,6 +67,16 @@ pub struct ResolvedQueryPrices {
     pub tiers: Vec<ResultTier>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub requested_results: f64,
+    /// What the request bills on top of its queries, as Exa's results past the included ones and summarized pages
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub surcharges: Vec<Surcharge>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+pub struct Surcharge {
+    pub units: u64,
+    pub cost_per_unit: f64,
 }
 
 impl ResolvedQueryPrices {
@@ -81,7 +91,13 @@ impl ResolvedQueryPrices {
             })
             .or(self.tiers.last())
             .map_or(self.cost_per_query, |tier| tier.input_cost_per_query);
-        Usd::new(queries as f64 * rate).unwrap_or(Usd::ZERO)
+        let total = self
+            .surcharges
+            .iter()
+            .fold(queries as f64 * rate, |total, surcharge| {
+                total + surcharge.units as f64 * surcharge.cost_per_unit
+            });
+        Usd::new(total).unwrap_or(Usd::ZERO)
     }
 }
 
@@ -230,7 +246,9 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::{ADDITIONAL_RESULT, QUERY, ResolvedQueryPrices, ResultTier, SearchQuery, price};
+    use super::{
+        ADDITIONAL_RESULT, QUERY, ResolvedQueryPrices, ResultTier, SearchQuery, Surcharge, price,
+    };
     use crate::money::UnitPrice;
     use crate::price::{InputUnit, Meter};
     use crate::query::{AdjustmentPolicy, Header, Provider};
@@ -293,6 +311,7 @@ mod tests {
                 cost_per_query,
                 tiers: tiers.to_vec(),
                 requested_results,
+                surcharges: Vec::new(),
             }),
             ..query(3, None, 0)
         };
@@ -335,6 +354,30 @@ mod tests {
             total_of(price(&source, &query(1, max_results, 0))),
             expected
         );
+    }
+
+    #[rstest]
+    fn a_resolved_row_adds_its_surcharges_to_the_queries() {
+        let source = TestSource::with_row("exa_ai/search", unit_row(&[(QUERY, 9.0)]));
+        let resolved = SearchQuery {
+            resolved: Some(ResolvedQueryPrices {
+                cost_per_query: 0.5,
+                tiers: Vec::new(),
+                requested_results: 0.0,
+                surcharges: vec![
+                    Surcharge {
+                        units: 4,
+                        cost_per_unit: 0.25,
+                    },
+                    Surcharge {
+                        units: 2,
+                        cost_per_unit: 0.125,
+                    },
+                ],
+            }),
+            ..query(1, None, 0)
+        };
+        assert_eq!(total_of(price(&source, &resolved)), 1.75);
     }
 
     #[rstest]

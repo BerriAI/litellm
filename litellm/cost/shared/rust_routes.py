@@ -201,10 +201,12 @@ def rust_resolved_search_cost(
     cost_per_query: object,
     tiers: Sequence[Mapping[str, object]] = (),
     requested_results: float = 0.0,
+    surcharges: Sequence[tuple[int, float]] = (),
 ) -> tuple[float, float] | None:
     """A search billed at the query prices of the row the caller resolved: ``tiers`` is the row's
     ``tiered_pricing`` as written, read at ``requested_results``, and ``cost_per_query`` the flat price of a row
-    with no tiers. A deployment's own ``input_cost_per_query`` is such a flat price."""
+    with no tiers. A deployment's own ``input_cost_per_query`` is such a flat price. ``surcharges`` are the unit
+    counts the request bills on top of its queries, each with its price."""
     return _split(
         price_query(
             "search",
@@ -215,6 +217,7 @@ def rust_resolved_search_cost(
                     "cost_per_query": cost_per_query or 0.0,
                     "tiers": list(tiers),
                     "requested_results": float(requested_results),
+                    "surcharges": [{"units": units, "cost_per_unit": price} for units, price in surcharges],
                 },
             },
         )
