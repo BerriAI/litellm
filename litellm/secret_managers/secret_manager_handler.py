@@ -72,6 +72,10 @@ class _SyncSecretReader(Protocol):
     def sync_read_secret(self, secret_name: str) -> str | None: ...
 
 
+class _PrimarySecretReader(Protocol):
+    def sync_read_secret(self, secret_name: str, primary_secret_name: str | None = None) -> str | None: ...
+
+
 class _AsyncOptionalParamsSecretReader(Protocol):
     async def async_read_secret(
         self, secret_name: str, optional_params: Mapping[str, object] | None = None
@@ -210,9 +214,18 @@ def get_secret_from_manager(
 
     elif manager_type == KeyManagementSystem.HASHICORP_VAULT.value:
         try:
-            hashicorp_client: Final = require_attributes(client, _SyncSecretReader, "sync_read_secret")
+            hashicorp_client: Final = require_attributes(client, _PrimarySecretReader, "sync_read_secret")
+            vault_primary_secret_name: Final = (
+                key_management_settings.primary_secret_name if key_management_settings is not None else None
+            )
             with _SYNC_SECRET_MANAGER_LOCK:
-                secret = hashicorp_client.sync_read_secret(secret_name=secret_name)
+                secret = (
+                    hashicorp_client.sync_read_secret(
+                        secret_name=secret_name, primary_secret_name=vault_primary_secret_name
+                    )
+                    if vault_primary_secret_name
+                    else hashicorp_client.sync_read_secret(secret_name=secret_name)
+                )
             if secret is None:
                 raise ValueError(f"No secret found in Hashicorp Secret Manager for {secret_name}")
         except Exception as e:

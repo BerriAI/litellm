@@ -58,6 +58,10 @@ def is_collection_route(url_route: str, collection_suffix: str) -> bool:
     return url_route.split("?")[0].rstrip("/").endswith(collection_suffix)
 
 
+def end_user_id_from_metadata(request_metadata: Mapping[str, object]) -> str | None:
+    return optional_str(request_metadata.get("user_api_key_end_user_id"))
+
+
 def request_tags_from_metadata(request_metadata: Mapping[str, object]) -> tuple[str, ...] | None:
     """Tags for the batch-cost spend row: the request's own tags when it sent any,
     otherwise the key's tags, which auth exposes as user_api_key_auth_metadata
@@ -143,6 +147,7 @@ def register_passthrough_batch(
         user_id=optional_str(request_metadata.get("user_api_key_user_id")),
         api_key=optional_str(request_metadata.get("user_api_key")),
         team_id=optional_str(request_metadata.get("user_api_key_team_id")),
+        end_user_id=end_user_id_from_metadata(request_metadata),
         user_role=LitellmUserRoles.CUSTOMER,
         spend=0.0,
         models=[],

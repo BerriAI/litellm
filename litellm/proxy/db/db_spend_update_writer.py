@@ -35,6 +35,7 @@ from litellm.constants import (
     DB_DAILY_TAG_SPEND_UPDATE_JOB_NAME,
     DB_SPEND_UPDATE_JOB_NAME,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    JWT_SESSION_KEY_PREFIX,
 )
 from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX
@@ -60,6 +61,7 @@ from litellm.proxy._types import (
     ToolDiscoveryQueueItem,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
+from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.db.daily_spend_bulk_upsert import (
     DAILY_SPEND_TABLES,
     build_bulk_upsert,
@@ -990,27 +992,31 @@ class DBSpendUpdateWriter:
             )
 
             llm_router: Final = get_llm_router()
-            payload: Final = await get_logging_payload_async(
+            raw_payload: Final = await get_logging_payload_async(
                 kwargs=_SPEND_METADATA_ADAPTER.validate_python(kwargs) if kwargs is not None else None,
                 response_obj=completion_response,
                 start_time=start_time,
                 end_time=end_time,
                 llm_router=llm_router,
             )
-            billable_cost: Final = _billable_cost(response_cost, payload)
+            billable_cost: Final = _billable_cost(response_cost, raw_payload)
             reuses_creation_row_id: Final = (
                 proxy_settings.get("disable_responses_id_security") is True
-                and payload["call_type"] in {"aget_responses", "acancel_responses"}
-                and payload["status"] == "success"
+                and raw_payload["call_type"] in {"aget_responses", "acancel_responses"}
+                and raw_payload["status"] == "success"
                 and not billable_cost
             )
-            payload["spend"] = billable_cost or 0.0
-            payload["startTime"] = _iso_timestamp(payload["startTime"])
-            payload["endTime"] = _iso_timestamp(payload["endTime"])
+            raw_payload["spend"] = billable_cost or 0.0
+            raw_payload["startTime"] = _iso_timestamp(raw_payload["startTime"])
+            raw_payload["endTime"] = _iso_timestamp(raw_payload["endTime"])
             if org_id:
-                payload["organization_id"] = org_id
+                raw_payload["organization_id"] = org_id
             if team_id:
-                payload["team_id"] = team_id
+                raw_payload["team_id"] = team_id
+
+            payload: Final = cast(  # cast-ok: the conformed copy has the payload's keys
+                SpendLogsPayload, conform_spend_log_columns(raw_payload, containers_only=True)
+            )
 
             if use_ledger:
                 from litellm.proxy.spend_tracking.rust_spend_log_rows import LedgerRowInput, ledger_columns
@@ -1224,7 +1230,8 @@ class DBSpendUpdateWriter:
         )
 
         row: Final = spend_log_row_with_retained_metadata(
-            _cost_row_to_write(payload, disable_spend_logs), configured_spend_logs_metadata_fields()
+            conform_spend_log_columns(_cost_row_to_write(payload, disable_spend_logs)),
+            configured_spend_logs_metadata_fields(),
         )
         repository: Final = SpendLogsRepository(prisma_client)
         try:
@@ -1745,7 +1752,7 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient | None,
     ):
         try:
-            if hashed_token is None or prisma_client is None:
+            if hashed_token is None or prisma_client is None or hashed_token.startswith(f"{JWT_SESSION_KEY_PREFIX}-"):
                 return
 
             await self.spend_update_queue.add_update(
@@ -1944,9 +1951,9 @@ class DBSpendUpdateWriter:
         response_cost: float | None,
         agent_id: str | None,
         prisma_client: PrismaClient | None,
-    ):
+    ) -> None:
         try:
-            if agent_id is None or prisma_client is None:
+            if not isinstance(agent_id, str) or prisma_client is None:
                 return
 
             await self.spend_update_queue.add_update(
@@ -3800,9 +3807,8 @@ class DBSpendUpdateWriter:
         if base_daily_transaction is None:
             return
 
-        endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
-        daily_transaction_key = f"{org_id}_{base_daily_transaction['date']}_{payload_with_org['api_key']}_{payload_with_org['model']}_{payload_with_org['custom_llm_provider']}_{endpoint_str}"
         daily_transaction: Final = DailyOrganizationSpendTransaction(organization_id=org_id, **base_daily_transaction)
+        daily_transaction_key: Final = json.dumps(conflict_key(DAILY_SPEND_TABLES["org"], daily_transaction))
         await self.daily_org_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
     async def add_spend_log_transaction_to_daily_end_user_transaction(
@@ -3833,9 +3839,8 @@ class DBSpendUpdateWriter:
         if base_daily_transaction is None:
             return
 
-        endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
-        daily_transaction_key = f"{end_user_id}_{base_daily_transaction['date']}_{payload_with_end_user_id['api_key']}_{payload_with_end_user_id['model']}_{payload_with_end_user_id['custom_llm_provider']}_{endpoint_str}"
         daily_transaction: Final = DailyEndUserSpendTransaction(end_user_id=end_user_id, **base_daily_transaction)
+        daily_transaction_key: Final = json.dumps(conflict_key(DAILY_SPEND_TABLES["end_user"], daily_transaction))
         await self.daily_end_user_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
     async def add_spend_log_transaction_to_daily_customer_member_transaction(
@@ -3896,9 +3901,8 @@ class DBSpendUpdateWriter:
         )
         if base_daily_transaction is None:
             return
-        endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
-        daily_transaction_key = f"{payload['agent_id']}_{base_daily_transaction['date']}_{payload_with_agent_id['api_key']}_{payload_with_agent_id['model']}_{payload_with_agent_id['custom_llm_provider']}_{endpoint_str}"
         daily_transaction: Final = DailyAgentSpendTransaction(agent_id=payload["agent_id"], **base_daily_transaction)
+        daily_transaction_key: Final = json.dumps(conflict_key(DAILY_SPEND_TABLES["agent"], daily_transaction))
         await self.daily_agent_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
     async def add_spend_log_transaction_to_daily_tag_transaction(
@@ -3923,10 +3927,9 @@ class DBSpendUpdateWriter:
         for tag in request_tags:
             if tag is None:
                 continue
-            endpoint_str = base_daily_transaction.get("endpoint") or ""
-            daily_transaction_key = f"{tag}_{base_daily_transaction['date']}_{payload['api_key']}_{payload['model']}_{payload['custom_llm_provider']}_{endpoint_str}"
             daily_transaction = DailyTagSpendTransaction(
                 tag=tag, **base_daily_transaction, request_id=payload["request_id"]
             )
+            daily_transaction_key = json.dumps(conflict_key(DAILY_SPEND_TABLES["tag"], daily_transaction))
 
             await self.daily_tag_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})

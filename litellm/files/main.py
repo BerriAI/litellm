@@ -44,6 +44,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.azure.common_utils import get_azure_credentials
 from litellm.llms.azure.files.handler import AzureOpenAIFilesAPI
+from litellm.llms.base_llm.files.transformation import BaseFilesConfig
 from litellm.llms.bedrock.files.handler import BedrockFilesHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
@@ -120,6 +121,14 @@ def _openai_client_or_none(value: object) -> OpenAI | AsyncOpenAI | None:
 
 def _sdk_client_of(value: object) -> OpenAI | AsyncOpenAI | HTTPHandler | AsyncHTTPHandler | None:
     return value if isinstance(value, (HTTPHandler, AsyncHTTPHandler)) else _openai_client_of(value)
+
+
+def _provider_files_config(custom_llm_provider: str | None) -> BaseFilesConfig | None:
+    try:
+        provider: Final = LlmProviders(custom_llm_provider)
+    except ValueError:
+        return None
+    return ProviderConfigManager.get_provider_files_config(model="", provider=provider)
 
 
 def _file_content_logging_obj(kwargs: dict[str, object], _is_async: bool) -> LiteLLMLoggingObj:
@@ -264,10 +273,7 @@ def create_file(
                 extra_body=extra_body,
             )
 
-        provider_config: Final = ProviderConfigManager.get_provider_files_config(
-            model="",
-            provider=LlmProviders(custom_llm_provider),
-        )
+        provider_config: Final = _provider_files_config(custom_llm_provider)
         if provider_config is not None:
             response = base_llm_http_handler.create_file(
                 provider_config=provider_config,
@@ -286,6 +292,7 @@ def create_file(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 organization=optional_params.organization,
+                custom_llm_provider=custom_llm_provider,
             )
             response = openai_files_instance.create_file(
                 _is_async=_is_async,
@@ -426,6 +433,7 @@ def file_retrieve(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 organization=optional_params.organization,
+                custom_llm_provider=custom_llm_provider,
             )
             response = openai_files_instance.retrieve_file(
                 file_id=file_id,
@@ -457,10 +465,7 @@ def file_retrieve(
             )
         else:
             # Try using provider config pattern (for Manus, Bedrock, etc.)
-            provider_config: Final = ProviderConfigManager.get_provider_files_config(
-                model="",
-                provider=LlmProviders(custom_llm_provider),
-            )
+            provider_config: Final = _provider_files_config(custom_llm_provider)
             if provider_config is not None:
                 litellm_params_dict["api_key"] = optional_params.api_key
                 litellm_params_dict["api_base"] = optional_params.api_base
@@ -603,6 +608,7 @@ def file_delete(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 organization=optional_params.organization,
+                custom_llm_provider=custom_llm_provider,
             )
             response = openai_files_instance.delete_file(
                 file_id=file_id,
@@ -634,10 +640,7 @@ def file_delete(
             )
         else:
             # Try using provider config pattern (for Manus, Bedrock, etc.)
-            provider_config: Final = ProviderConfigManager.get_provider_files_config(
-                model="",
-                provider=LlmProviders(custom_llm_provider),
-            )
+            provider_config: Final = _provider_files_config(custom_llm_provider)
             if provider_config is not None:
                 litellm_params_dict["api_key"] = optional_params.api_key
                 litellm_params_dict["api_base"] = optional_params.api_base
@@ -767,10 +770,7 @@ def file_list(
         litellm_params_dict: Final = _LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs))
 
         # Check if provider has a custom files config (e.g., Manus, Bedrock, Vertex AI)
-        provider_config: Final = ProviderConfigManager.get_provider_files_config(
-            model="",
-            provider=LlmProviders(custom_llm_provider),
-        )
+        provider_config: Final = _provider_files_config(custom_llm_provider)
         if provider_config is not None:
             litellm_params_dict["api_key"] = optional_params.api_key
             litellm_params_dict["api_base"] = optional_params.api_base
@@ -809,6 +809,7 @@ def file_list(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 organization=optional_params.organization,
+                custom_llm_provider=custom_llm_provider,
             )
             response = openai_files_instance.list_files(
                 purpose=purpose,
@@ -984,10 +985,7 @@ def file_content(
             )
 
         # Check if provider has a custom files config (e.g., Anthropic, Manus)
-        provider_config: Final = ProviderConfigManager.get_provider_files_config(
-            model="",
-            provider=LlmProviders(custom_llm_provider),
-        )
+        provider_config: Final = _provider_files_config(custom_llm_provider)
         if provider_config is not None:
             response = base_llm_http_handler.retrieve_file_content(
                 file_content_request=_file_content_request,
@@ -1006,6 +1004,7 @@ def file_content(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 organization=optional_params.organization,
+                custom_llm_provider=custom_llm_provider,
             )
             response = openai_files_instance.file_content(
                 _is_async=_is_async,
@@ -1106,6 +1105,7 @@ def file_content_streaming(
             api_base=optional_params.api_base,
             api_key=optional_params.api_key,
             organization=optional_params.organization,
+            custom_llm_provider=custom_llm_provider,
         )
         response = openai_files_instance.file_content_streaming(
             _is_async=_is_async,

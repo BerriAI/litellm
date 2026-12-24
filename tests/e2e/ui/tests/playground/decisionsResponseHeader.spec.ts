@@ -28,7 +28,7 @@ const isListedAsDecisionsModel = async (
   const body: { data?: { model_group?: string; mode?: string }[] } =
     await listed.json();
   return (body.data ?? []).some(
-    (group) => group.model_group === name && group.mode === "evaluation",
+    (group) => group.model_group === name && group.mode === "decisions",
   );
 };
 
@@ -65,6 +65,7 @@ const test = base.extend<{ decisionsModel: string }>({
           api_base: MOCK_LLM_BASE,
           api_key: "fake-key",
         },
+        model_info: { mode: "decisions" },
       },
     });
     expect(

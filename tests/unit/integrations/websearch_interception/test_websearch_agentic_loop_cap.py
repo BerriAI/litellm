@@ -1246,6 +1246,30 @@ class TestACappedTurnEndsWithTheModelAnswer:
         assert perplexity_search.call_count == 2
 
     @pytest.mark.asyncio
+    async def test_a_claude_on_google_cloud_turn_also_ends_with_the_model_answer(
+        self, monkeypatch, respx_mock, anthropic_messages_upstream, perplexity_search
+    ):
+        monkeypatch.setattr(
+            litellm,
+            "callbacks",
+            [WebSearchInterceptionLogger(enabled_providers=["anthropic_google_cloud"], max_agentic_loops=2)],
+        )
+        respx_mock.route(url__startswith=anthropic_messages_upstream.api_base).pass_through()
+
+        response = await litellm.anthropic_interface.messages.acreate(
+            model="anthropic_google_cloud/claude-sonnet-5-5",
+            api_base=anthropic_messages_upstream.api_base,
+            api_key="<GOOGLE_ACCESS_TOKEN>",
+            messages=[{"role": "user", "content": "What's the latest AI news?"}],
+            max_tokens=1024,
+            tools=[get_litellm_web_search_tool(), WEATHER_TOOL],
+        )
+
+        assert [block.get("text") for block in response["content"] if block["type"] == "text"] == [FINAL_ANSWER]
+        assert response["stop_reason"] == "end_turn"
+        assert offered_tool_names(anthropic_messages_upstream.bodies[-1]) == ["get_weather"]
+
+    @pytest.mark.asyncio
     async def test_the_refused_search_gets_the_limit_result_and_one_last_call_without_search(
         self, anthropic_messages_upstream, perplexity_search
     ):

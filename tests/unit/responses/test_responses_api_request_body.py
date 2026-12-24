@@ -257,6 +257,333 @@ async def test_aresponses_forwards_non_enum_reasoning_effort(
     assert response.output[0].content[0].text == "Done."
 
 
+_PERSISTENT_REASONING: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("drop_params", "persistent_fields", "expected_tool_types", "expected_reasoning"),
+    [
+        (True, {"reasoning": _PERSISTENT_REASONING}, ["function"], None),
+        (True, {"extra_body": {"reasoning": _PERSISTENT_REASONING}}, ["function"], None),
+        (False, {"reasoning": _PERSISTENT_REASONING}, ["clock", "function"], _PERSISTENT_REASONING),
+    ],
+)
+async def test_aresponses_drops_the_clock_tool_with_persistent_reasoning_a_model_lacks(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    drop_params: bool,
+    persistent_fields: dict[str, object],
+    expected_tool_types: list[str],
+    expected_reasoning: dict[str, object] | None,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-api-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-6.3-transient",
+        {"litellm_provider": "openai", "mode": "responses", "supports_reasoning": True},
+    )
+    monkeypatch.setattr(
+        litellm, "open_ai_chat_completion_models", {*litellm.open_ai_chat_completion_models, "gpt-6.3-transient"}
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_clock", "gpt-6.3-transient"))
+    )
+
+    await litellm.aresponses(
+        model="openai/gpt-6.3-transient",
+        input="hi",
+        tools=[{"type": "clock"}, {"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+        drop_params=drop_params,
+        **persistent_fields,
+    )
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert [tool["type"] for tool in request_body["tools"]] == expected_tool_types
+    assert request_body.get("reasoning") == expected_reasoning
+
+
+@pytest.mark.asyncio
+async def test_aresponses_forwards_persistent_reasoning_to_a_backend_that_ignores_unknown_reasoning_fields(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("XAI_API_KEY", "fake-api-key")
+    monkeypatch.delenv("XAI_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.x.ai/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_xai", "grok-4.7-latest"))
+    )
+
+    await litellm.aresponses(model="xai/grok-4.7-latest", input="hi", reasoning=_PERSISTENT_REASONING)
+
+    assert json.loads(upstream.calls[0].request.read())["reasoning"] == _PERSISTENT_REASONING
+
+
+_LOOKUP_TOOL: Final = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+_WEB_SEARCH_TOOL: Final = {"type": "web_search"}
+_DOCS_MCP_TOOL: Final = {"type": "mcp", "server_label": "docs", "server_url": "https://mcp.example.com/sse"}
+_TOOL_SEARCH_TOOL: Final = {"type": "tool_search"}
+_DEFERRED_LOOKUP_TOOL: Final = {**_LOOKUP_TOOL, "defer_loading": True}
+_CRM_NAMESPACE_TOOL: Final = {"type": "namespace", "name": "crm", "description": "CRM tools", "tools": [_LOOKUP_TOOL]}
+
+
+def _persistent_reasoning_router(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, deployment_params: Mapping[str, object]
+) -> tuple[litellm.Router, respx.Route]:
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-api-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-6.3-persistent",
+        {
+            "litellm_provider": "openai",
+            "mode": "responses",
+            "supports_reasoning": True,
+            "supports_persistent_reasoning": True,
+        },
+    )
+    monkeypatch.setattr(
+        litellm, "open_ai_chat_completion_models", {*litellm.open_ai_chat_completion_models, "gpt-6.3-persistent"}
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_clock", "gpt-6.3-persistent"))
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "astra",
+                "litellm_params": {"model": "openai/gpt-6.3-persistent", **deployment_params},
+            }
+        ]
+    )
+    return router, upstream
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_params", "request_params", "expected_tools", "expected_tool_choice"),
+    [
+        (
+            {"reasoning_effort": _PERSISTENT_REASONING},
+            {"tools": [_LOOKUP_TOOL], "tool_choice": "required"},
+            [_LOOKUP_TOOL, {"type": "clock"}],
+            {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "lookup"}]},
+        ),
+        (
+            {"reasoning_effort": _PERSISTENT_REASONING},
+            {"tools": [_LOOKUP_TOOL, _WEB_SEARCH_TOOL, _DOCS_MCP_TOOL], "tool_choice": "required"},
+            [_LOOKUP_TOOL, _WEB_SEARCH_TOOL, _DOCS_MCP_TOOL, {"type": "clock"}],
+            {
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [
+                    {"type": "function", "name": "lookup"},
+                    {"type": "web_search"},
+                    {"type": "mcp", "server_label": "docs"},
+                ],
+            },
+        ),
+        ({"reasoning_effort": _PERSISTENT_REASONING}, {}, [{"type": "clock"}], None),
+        ({"reasoning_effort": _PERSISTENT_REASONING}, {"reasoning": {"effort": "low"}}, [{"type": "clock"}], None),
+        ({}, {"reasoning": _PERSISTENT_REASONING, "tools": [_LOOKUP_TOOL]}, [_LOOKUP_TOOL], None),
+        (
+            {"reasoning_effort": _PERSISTENT_REASONING},
+            {"extra_body": {"tools": [_LOOKUP_TOOL]}},
+            [_LOOKUP_TOOL, {"type": "clock"}],
+            None,
+        ),
+        (
+            {"reasoning_effort": _PERSISTENT_REASONING},
+            {"extra_body": {"tools": [_LOOKUP_TOOL]}, "tool_choice": "required"},
+            [_LOOKUP_TOOL, {"type": "clock"}],
+            {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "lookup"}]},
+        ),
+        (
+            {"reasoning_effort": _PERSISTENT_REASONING},
+            {"tools": [_LOOKUP_TOOL], "extra_body": {"tool_choice": "required"}},
+            [_LOOKUP_TOOL, {"type": "clock"}],
+            {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "lookup"}]},
+        ),
+        (
+            {"reasoning_effort": _PERSISTENT_REASONING},
+            {
+                "tools": [{**_LOOKUP_TOOL, "parameters": json.dumps(_LOOKUP_TOOL["parameters"])}],
+                "extra_body": {"tool_choice": "required"},
+            },
+            [_LOOKUP_TOOL, {"type": "clock"}],
+            {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "lookup"}]},
+        ),
+        (
+            {"reasoning_effort": _PERSISTENT_REASONING},
+            {"tools": [_TOOL_SEARCH_TOOL, _DEFERRED_LOOKUP_TOOL], "tool_choice": "required"},
+            [_TOOL_SEARCH_TOOL, _DEFERRED_LOOKUP_TOOL, {"type": "clock"}],
+            "required",
+        ),
+        (
+            {"reasoning_effort": _PERSISTENT_REASONING},
+            {"tools": [_CRM_NAMESPACE_TOOL], "tool_choice": "required"},
+            [_CRM_NAMESPACE_TOOL, {"type": "clock"}],
+            "required",
+        ),
+    ],
+    ids=[
+        "deployment-with-tool-choice",
+        "deployment-with-hosted-tools",
+        "deployment-without-tools",
+        "deployment-over-client-effort",
+        "client-reasoning-as-sent",
+        "deployment-with-tools-in-extra-body",
+        "deployment-with-tools-in-extra-body-and-tool-choice",
+        "deployment-with-tool-choice-in-extra-body",
+        "deployment-with-tool-choice-in-extra-body-and-json-string-parameters",
+        "deployment-with-tool-search-and-a-deferred-tool",
+        "deployment-with-a-namespace",
+    ],
+)
+async def test_aresponses_adds_the_clock_only_for_persistent_reasoning_litellm_translated(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_params: dict[str, object],
+    request_params: dict[str, object],
+    expected_tools: list[dict[str, object]],
+    expected_tool_choice: object,
+) -> None:
+    router, upstream = _persistent_reasoning_router(monkeypatch, respx_mock, deployment_params)
+
+    await router.aresponses(model="astra", input="hi", **request_params)
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert request_body["reasoning"] == _PERSISTENT_REASONING
+    assert request_body["tools"] == expected_tools
+    assert request_body.get("tool_choice") == expected_tool_choice
+
+
+@pytest.mark.asyncio
+async def test_aresponses_keeps_the_client_effort_when_a_model_lacks_the_deployments_persistent_reasoning(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-api-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-6.3-transient",
+        {"litellm_provider": "openai", "mode": "responses", "supports_reasoning": True},
+    )
+    monkeypatch.setattr(
+        litellm, "open_ai_chat_completion_models", {*litellm.open_ai_chat_completion_models, "gpt-6.3-transient"}
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_effort", "gpt-6.3-transient"))
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "transient",
+                "litellm_params": {
+                    "model": "openai/gpt-6.3-transient",
+                    "reasoning_effort": _PERSISTENT_REASONING,
+                    "drop_params": True,
+                },
+            }
+        ]
+    )
+
+    await router.aresponses(model="transient", input="hi", reasoning={"effort": "low"})
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert request_body["reasoning"] == {"effort": "low"}
+    assert request_body.get("tools") in (None, [])
+
+
+_TOOL_TURN_HISTORY: Final = (
+    {"role": "user", "content": "Run date -u +%F"},
+    {"type": "function_call", "call_id": "call_date", "name": "shell", "arguments": "{}"},
+    {"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_params", "expected_reasoning"),
+    [({}, _PERSISTENT_REASONING), ({"reasoning": {"effort": "low"}}, {"effort": "low"})],
+    ids=["without-client-reasoning", "client-effort"],
+)
+async def test_aresponses_adds_no_clock_or_deadline_for_a_persistent_deployment_on_a_backend_that_ignores_it(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    request_params: dict[str, object],
+    expected_reasoning: dict[str, object],
+) -> None:
+    monkeypatch.setenv("XAI_API_KEY", "fake-api-key")
+    monkeypatch.delenv("XAI_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.x.ai/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_xai", "grok-4.7-latest"))
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "grok",
+                "litellm_params": {"model": "xai/grok-4.7-latest", "reasoning_effort": _PERSISTENT_REASONING},
+            }
+        ]
+    )
+
+    await router.aresponses(model="grok", input=list(copy.deepcopy(_TOOL_TURN_HISTORY)), **request_params)
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert request_body["reasoning"] == expected_reasoning
+    assert request_body.get("tools") in (None, [])
+    assert [item.get("type", "message") for item in request_body["input"]] == [
+        "message",
+        "function_call",
+        "function_call_output",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_params", "request_params", "expected_minted"),
+    [
+        ({"reasoning_effort": _PERSISTENT_REASONING}, {"reasoning": {"effort": "low", "summary": "auto"}}, True),
+        ({}, {"reasoning": _PERSISTENT_REASONING}, False),
+        (
+            {"reasoning_effort": _PERSISTENT_REASONING},
+            {"reasoning": {"effort": "low"}, "previous_response_id": "resp_stored"},
+            False,
+        ),
+        ({"reasoning_effort": _PERSISTENT_REASONING}, {"extra_body": {"reasoning": {"effort": "low"}}}, False),
+    ],
+    ids=["deployment-over-client-effort", "client-reasoning-as-sent", "stored-continuation", "client-extra-body"],
+)
+async def test_aresponses_adds_a_deadline_to_history_sent_back_without_one_only_for_deployment_persistence(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_params: dict[str, object],
+    request_params: dict[str, object],
+    expected_minted: bool,
+) -> None:
+    router, upstream = _persistent_reasoning_router(monkeypatch, respx_mock, deployment_params)
+
+    await router.aresponses(model="astra", input=list(copy.deepcopy(_TOOL_TURN_HISTORY)), **request_params)
+
+    sent_input: Final = json.loads(upstream.calls[0].request.read())["input"]
+    sent_types: Final = [item.get("type", "message") for item in sent_input]
+    assert sent_types == (
+        ["message", "reasoning_deadline", "current_time_reminder", "function_call", "function_call_output"]
+        if expected_minted
+        else ["message", "function_call", "function_call_output"]
+    )
+    minted: Final = [item for item in sent_input if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
+    assert all(item["id"].startswith(("rd_litellm_", "ctr_litellm_")) for item in minted)
+
+
 @pytest.mark.asyncio
 async def test_aresponses_forwards_moderation(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "fake-api-key")
@@ -1035,6 +1362,38 @@ async def test_aresponses_injection_point_sends_nothing_extra_below_gpt_5_6():
         assert body["input"] == _INJECTION_POINT_INPUT
         assert "prompt_cache_options" not in body
         assert "cache_control" not in json.dumps(body)
+
+
+@pytest.mark.asyncio
+async def test_aresponses_ignores_a_client_sent_base_model_stamp_on_an_injection_point(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    api_base: Final = "https://example.databricks.test/serving-endpoints"
+    upstream: Final = respx_mock.post(f"{api_base}/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_forged", "databricks-gpt-oss-20b"))
+    )
+
+    for point in (_SYSTEM_POINT, {**_SYSTEM_POINT, "_litellm_base_model": "databricks/databricks-claude-sonnet-4-5"}):
+        await litellm.aresponses(
+            model="databricks/databricks-gpt-oss-20b",
+            api_base=api_base,
+            api_key="fake-databricks-api-key",
+            input=[
+                {"role": "system", "content": [{"type": "input_text", "text": "You are terse."}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Hello", "prompt_cache_breakpoint": {"mode": "explicit"}}
+                    ],
+                },
+            ],
+            cache_control_injection_points=[point],
+        )
+
+    plain_request, stamped_request = (json.loads(call.request.read())["input"] for call in upstream.calls)
+    assert stamped_request == plain_request
 
 
 @pytest.fixture
@@ -1865,6 +2224,278 @@ async def test_router_responses_deployment_pricing_keeps_inherited_cache_rates(
         uncached_input * rates["input_cost_per_token"] + response.usage.output_tokens * rates["output_cost_per_token"]
     )
     assert floor < _response_cost(response) < full_price
+
+
+@pytest.mark.asyncio
+async def test_router_responses_call_bills_the_rates_its_request_sent_over_the_deployments(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    model_cost: Final[dict[str, object]] = getattr(litellm, "model_cost")
+    monkeypatch.setattr(litellm, "model_cost", dict(model_cost))
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "nano",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-nano",
+                    "api_key": "fake-api-key",
+                    "input_cost_per_token": 1e-5,
+                    "output_cost_per_token": 2e-5,
+                },
+                "model_info": {"id": "nano-request-rates"},
+            }
+        ]
+    )
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_request_rates", "gpt-5.4-nano"))
+    )
+    request_rates: Final = {"input_cost_per_token": 3e-5, "output_cost_per_token": 4e-5}
+
+    response: Final = await router.aresponses(model="nano", input="hi", **request_rates)
+
+    assert isinstance(response, ResponsesAPIResponse)
+    assert response.usage is not None
+    assert math.isclose(
+        _response_cost(response),
+        response.usage.input_tokens * request_rates["input_cost_per_token"]
+        + response.usage.output_tokens * request_rates["output_cost_per_token"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_router_responses_call_with_client_credentials_and_no_rates_bills_the_providers_total(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openrouter-mini",
+                "litellm_params": {
+                    "model": "openrouter/openai/gpt-4o-mini",
+                    "api_key": "fake-api-key",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                    "configurable_clientside_auth_params": ["api_base"],
+                },
+                "model_info": {"id": "openrouter-client-credentials"},
+            }
+        ]
+    )
+    provider_total: Final = 0.00000315
+    payload: Final = _minimal_responses_api_payload("resp_client_credentials", "openai/gpt-4o-mini")
+    respx_mock.post("https://client-gateway.example/api/v1/responses").mock(
+        return_value=httpx.Response(200, json={**payload, "usage": {**payload["usage"], "cost": provider_total}})
+    )
+
+    response: Final = await router.aresponses(
+        model="openrouter-mini", input="hi", api_base="https://client-gateway.example/api/v1"
+    )
+
+    assert math.isclose(_response_cost(response), provider_total)
+
+
+@pytest.mark.parametrize(
+    "deployment_rates",
+    [
+        pytest.param({}, id="unpriced_deployment"),
+        pytest.param({"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}, id="priced_deployment"),
+    ],
+)
+@pytest.mark.parametrize(
+    "not_a_rate",
+    [
+        pytest.param({"output_vector_size": 3}, id="output_vector_size"),
+        pytest.param({"regional_endpoint_uplift_multiplier": 1.1}, id="regional_endpoint_uplift"),
+        pytest.param({"regional_processing_uplift_multiplier_eu": 1.1}, id="regional_processing_uplift_eu"),
+        pytest.param({"regional_processing_uplift_multiplier_us": 1.1}, id="regional_processing_uplift_us"),
+        pytest.param({"fedramp_uplift_multiplier": 1.1}, id="fedramp_uplift"),
+        pytest.param({"background_completion_window_discount_multiplier_2h": 0.7}, id="completion_window_discount"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_router_responses_call_sending_no_rate_bills_the_providers_total(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_rates: dict[str, float],
+    not_a_rate: dict[str, float],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openrouter-llama",
+                "litellm_params": {
+                    "model": "openrouter/meta-llama/llama-3.1-8b-instruct",
+                    "api_key": "fake-api-key",
+                    **deployment_rates,
+                },
+                "model_info": {"id": "openrouter-no-rate-sent"},
+            }
+        ]
+    )
+    provider_total: Final = 0.0000027
+    payload: Final = _minimal_responses_api_payload("resp_no_rate_sent", "meta-llama/llama-3.1-8b-instruct")
+    respx_mock.post("https://openrouter.ai/api/v1/responses").mock(
+        return_value=httpx.Response(200, json={**payload, "usage": {**payload["usage"], "cost": provider_total}})
+    )
+
+    response: Final = await router.aresponses(model="openrouter-llama", input="hi", **not_a_rate)
+
+    assert math.isclose(_response_cost(response), provider_total)
+
+
+@pytest.mark.parametrize(
+    "sent_with_request",
+    [
+        pytest.param({}, id="nothing_sent"),
+        pytest.param({"api_key": "callers-own-key"}, id="callers_own_key"),
+        pytest.param({"regional_processing_uplift_multiplier_eu": 1.1}, id="uplift_only"),
+        pytest.param(
+            {"api_key": "callers-own-key", "regional_processing_uplift_multiplier_eu": 1.1},
+            id="callers_own_key_and_uplift",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("model", "stated_cost", "provider_total"),
+    [
+        pytest.param("xai/grok-4-fast", {"cost_in_usd_ticks": 7116000}, 0.0007116, id="xai"),
+        pytest.param(
+            "perplexity/sonar", {"cost": {"total_cost": 0.00002, "currency": "USD"}}, 0.00002, id="perplexity"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_custom_priced_router_responses_call_sending_no_rate_bills_the_cost_xai_or_perplexity_stated(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    model: str,
+    stated_cost: dict[str, object],
+    provider_total: float,
+    sent_with_request: dict[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "custom-priced",
+                "litellm_params": {
+                    "model": model,
+                    "api_key": "fake-api-key",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                    "configurable_clientside_auth_params": ["api_key"],
+                },
+                "model_info": {"id": "custom-priced-stated-cost"},
+            }
+        ]
+    )
+    payload: Final = _minimal_responses_api_payload("resp_stated_cost", model.split("/", 1)[1])
+    respx_mock.post(url__regex=r".*/responses").mock(
+        return_value=httpx.Response(200, json={**payload, "usage": {**payload["usage"], **stated_cost}})
+    )
+
+    response: Final = await router.aresponses(model="custom-priced", input="hi", **sent_with_request)
+
+    assert math.isclose(_response_cost(response), provider_total)
+
+
+@pytest.mark.asyncio
+async def test_custom_priced_router_responses_call_bills_its_deployments_rates_when_perplexity_states_a_negative_cost(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "custom-priced",
+                "litellm_params": {
+                    "model": "perplexity/sonar",
+                    "api_key": "fake-api-key",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                    "configurable_clientside_auth_params": ["api_key"],
+                },
+                "model_info": {"id": "custom-priced-negative-stated-cost"},
+            }
+        ]
+    )
+    payload: Final = _minimal_responses_api_payload("resp_negative_stated_cost", "sonar")
+    usage: Final = payload["usage"]
+    respx_mock.post(url__regex=r".*/responses").mock(
+        return_value=httpx.Response(
+            200, json={**payload, "usage": {**usage, "cost": {"total_cost": -1000, "currency": "USD"}}}
+        )
+    )
+
+    response: Final = await router.aresponses(model="custom-priced", input="hi", api_key="callers-own-key")
+
+    assert math.isclose(_response_cost(response), usage["input_tokens"] * 0.001 + usage["output_tokens"] * 0.002)
+
+
+@pytest.mark.asyncio
+async def test_responses_call_no_router_served_bills_the_providers_total_when_its_model_info_has_the_price_mark(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    provider_total: Final = 0.0000027
+    payload: Final = _minimal_responses_api_payload("resp_no_router", "meta-llama/llama-3.1-8b-instruct")
+    respx_mock.post("https://openrouter.ai/api/v1/responses").mock(
+        return_value=httpx.Response(200, json={**payload, "usage": {**payload["usage"], "cost": provider_total}})
+    )
+
+    response: Final = await litellm.aresponses(
+        model="openrouter/meta-llama/llama-3.1-8b-instruct",
+        input="hi",
+        api_key="fake-api-key",
+        model_info={"id": "abc123", "_request_set_prices": True},
+    )
+
+    assert math.isclose(_response_cost(response), provider_total)
+
+
+@pytest.mark.parametrize("region", ["eu", "us"])
+@pytest.mark.asyncio
+async def test_router_responses_call_bills_the_regional_uplift_its_request_sent(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, region: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "regional-gpt",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"https://{region}.api.openai.com/v1",
+                    "api_key": "fake-api-key",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+                "model_info": {"id": f"regional-uplift-sent-{region}"},
+            }
+        ]
+    )
+    respx_mock.post(f"https://{region}.api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_uplift_sent", "gpt-4o-mini"))
+    )
+    uplift: Final = 2.0
+
+    without_uplift: Final = await router.aresponses(model="regional-gpt", input="hi")
+    with_uplift: Final = await router.aresponses(
+        model="regional-gpt", input="hi", **{f"regional_processing_uplift_multiplier_{region}": uplift}
+    )
+
+    assert _response_cost(without_uplift) > 0
+    assert math.isclose(_response_cost(with_uplift), uplift * _response_cost(without_uplift))
 
 
 def test_responses_with_a_call_id_that_is_not_a_string_still_sends_the_request(respx_mock: respx.MockRouter) -> None:
