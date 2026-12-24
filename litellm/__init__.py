@@ -734,6 +734,7 @@ llamagate_models: Set = set()
 coralbricks_models: Set[str] = set()
 perplexity_orchestrator_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 reducto_models: Set = set()
+thegrid_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 bedrock_mantle_models: Set = set()
 
 
@@ -1053,6 +1054,8 @@ def _populate_provider_model_sets(model_cost_map: Mapping[str, Mapping[str, obje
             perplexity_orchestrator_models.add(key)
         elif value.get("litellm_provider") == "reducto":
             reducto_models.add(key)
+        elif value.get("litellm_provider") == "thegrid":
+            thegrid_models.add(key)
         elif value.get("litellm_provider") == "bedrock_mantle":
             bedrock_mantle_models.add(key)
 
@@ -1188,6 +1191,7 @@ model_list = list(
     | lemonade_models
     | docker_model_runner_models
     | reducto_models
+    | thegrid_models
     | bedrock_mantle_models
     | coralbricks_models
     | perplexity_orchestrator_models
@@ -1317,6 +1321,7 @@ def _build_models_by_provider() -> dict:
         "coralbricks": coralbricks_models,
         "perplexity_orchestrator": perplexity_orchestrator_models,
         "reducto": reducto_models,
+        "thegrid": thegrid_models,
         "bedrock_mantle": bedrock_mantle_models,
     }
 

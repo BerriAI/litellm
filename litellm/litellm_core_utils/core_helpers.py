@@ -891,6 +891,7 @@ def redact_nested_match_and_regex_keys(
 
 
 RESPONSE_COST_HEADER: Final = "llm_provider-x-litellm-response-cost"
+PROVIDERS_WITH_UNRELIABLE_USAGE_COST: Final = frozenset({"thegrid"})
 _NO_HEADERS: Final[Mapping[str, object]] = MappingProxyType({})
 
 

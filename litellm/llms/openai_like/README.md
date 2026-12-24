@@ -68,6 +68,18 @@ That's it! The provider will be automatically loaded and available.
 }
 ```
 
+When the provider serves the Anthropic Messages API from a different host than its chat completions, set `messages_base_url`. Native `/v1/messages` requests go there, while a deployment's `api_base` and the provider's `api_base_env` still take precedence:
+
+```json
+{
+  "your_provider": {
+    "base_url": "https://api.example.com/v1",
+    "messages_base_url": "https://messages.api.example.com/v1",
+    "supported_endpoints": ["/v1/chat/completions", "/v1/messages"]
+  }
+}
+```
+
 ## Example: PublicAI
 
 The first JSON-configured provider:
