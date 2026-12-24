@@ -195,6 +195,25 @@ def test_get_team_models_drops_group_name_that_is_not_a_deployed_model():
     assert result == ["member-a"]
 
 
+@pytest.mark.parametrize(
+    ("proxy_model_list", "resolved"),
+    [(["beta-models", "member-a", "unrelated"], ["beta-models", "member-a"]), (["member-a", "unrelated"], ["member-a"])],
+    ids=["group-name-is-also-deployed", "group-name-is-not-deployed"],
+)
+def test_get_team_models_resolves_the_same_names_from_a_prebuilt_deployed_name_set(
+    proxy_model_list: list[str], resolved: list[str]
+) -> None:
+    from litellm.proxy.auth.model_checks import get_team_models
+
+    result = get_team_models(
+        team_models=["beta-models"],
+        proxy_model_list=proxy_model_list,
+        model_access_groups={"beta-models": ["member-a"]},
+        deployed_model_names=frozenset(proxy_model_list),
+    )
+    assert result == resolved
+
+
 def test_get_key_models_does_not_mutate_input():
     """
     get_key_models must not mutate user_api_key_dict.models in-place.

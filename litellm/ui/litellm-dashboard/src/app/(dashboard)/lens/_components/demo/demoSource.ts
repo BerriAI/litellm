@@ -265,7 +265,7 @@ export const createDemoSource = (filters: FacetFilters, requested: Period | null
       costPerMillionTokens: measure(costPerMillion(company), null),
       cache: cacheUse(company),
     },
-    teams: teams.filter(isActive).sort(bySpend),
+    teams: teams.filter(({ spend }) => spend > 0).sort(bySpend),
   };
   const activity = ({ teamId, personId }: RowSelection): ActivityDay[] => {
     const byDay = groupBy(

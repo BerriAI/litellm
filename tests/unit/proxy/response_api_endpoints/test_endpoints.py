@@ -880,11 +880,12 @@ def _nested(depth: int) -> object:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("requested", "stored"),
+    ("requested", "echoed", "stored"),
     [
-        pytest.param({"background_options": {"completion_window": "8h"}}, {"completion_window": "8h"}, id="8h"),
+        pytest.param({"background_options": {"completion_window": "8h"}}, None, {"completion_window": "8h"}, id="8h"),
         pytest.param(
             {"extra_body": {"background_options": {"completion_window": "2h"}}},
+            None,
             {"completion_window": "2h"},
             id="extra_body",
         ),
@@ -893,31 +894,71 @@ def _nested(depth: int) -> object:
                 "background_options": {"completion_window": "8h"},
                 "extra_body": {"background_options": {"completion_window": "2h"}},
             },
+            None,
             {"completion_window": "2h"},
             id="extra_body_wins_over_top_level",
         ),
-        pytest.param({}, None, id="no_options"),
+        pytest.param({}, None, None, id="no_options"),
         pytest.param(
             {"background_options": {"completion_window": "2h", "extra": _nested(300)}},
+            None,
             {"completion_window": "2h"},
-            id="only_the_window_is_kept",
+            id="nested_value_is_dropped",
         ),
-        pytest.param({"background_options": {"completion_window": _nested(300)}}, None, id="window_not_a_string"),
+        pytest.param({"background_options": {"completion_window": _nested(300)}}, None, {}, id="nested_window"),
+        pytest.param(
+            {"background_options": {"continuation_id": "cont_1"}},
+            None,
+            {"continuation_id": "cont_1"},
+            id="continuation_id_without_a_window",
+        ),
+        pytest.param(
+            {"background_options": {"completion_window": None}}, None, {"completion_window": None}, id="null_window"
+        ),
+        pytest.param(
+            {"background_options": {"completion_window": 8}}, None, {"completion_window": 8}, id="numeric_window"
+        ),
+        pytest.param(
+            {"background_options": {"continuation_id": "cont_1"}},
+            {"completion_window": "2h"},
+            {"continuation_id": "cont_1"},
+            id="request_without_a_window_replaces_an_echoed_window",
+        ),
+        pytest.param(
+            {"background_options": {"completion_window": "8h"}},
+            {"completion_window": "2h"},
+            {"completion_window": "8h"},
+            id="requested_window_replaces_an_echoed_window",
+        ),
+        pytest.param({}, {"completion_window": "2h"}, {"completion_window": "2h"}, id="echoed_window_without_request"),
+        pytest.param(
+            {"background_options": {"completion_window": "soonest", "completion_window\x00": "8h", "other": "x"}},
+            None,
+            {"completion_window": "soonest"},
+            id="only_the_defined_options_are_kept",
+        ),
     ],
 )
 async def test_responses_api_background_create_stores_the_completion_window_the_provider_does_not_echo(
-    requested: Mapping[str, object], stored: Mapping[str, object] | None
+    requested: Mapping[str, object], echoed: Mapping[str, object] | None, stored: Mapping[str, object] | None
 ):
     """OpenAI bills a background response by the `completion_window` of its create request and reports
     `background_options: null` on the response, so the stored row the charge is priced from must keep the request's
-    options while the client still gets the provider's response untouched."""
+    options while the client still gets the provider's response untouched. A request that sent options replaces
+    whatever the provider echoed, so an echoed window never discounts a request that asked for none."""
     from fastapi import Response as FastAPIResponse
 
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.response_api_endpoints.endpoints import responses_api
 
     queued: Final = ResponsesAPIResponse(
-        id="resp_background", object="response", status="queued", created_at=1, output=[], usage=None
+        id="resp_background",
+        object="response",
+        status="queued",
+        created_at=1,
+        output=[],
+        usage=None,
+        background_options=echoed,
     )
     queued._hidden_params = {"model_id": "deployment-1"}
     body: Final = {"model": "gpt-4o", "input": "hello", "background": True, **requested}
@@ -953,7 +994,7 @@ async def test_responses_api_background_create_stores_the_completion_window_the_
         )
 
     assert result is queued
-    assert result.model_dump().get("background_options") is None
+    assert result.model_dump().get("background_options") == echoed
     stored_response: Final = managed_files.store_unified_object_id.await_args.kwargs["file_object"]
     assert stored_response.model_dump().get("background_options") == stored
     assert json.loads(stored_response.model_dump_json()).get("background_options") == stored
@@ -6267,6 +6308,122 @@ def test_cursor_chat_completions_input_body_answers_with_the_upstream_usage_cost
     assert response.status_code == 200, response.text
     assert response.json()["usage"].get("cost") == upstream_cost, response.text
     assert billed.usage.cost == 0.25
+
+
+_CURSOR_UPSTREAM: Final = "https://openrouter.example/api/v1"
+
+
+class _ProviderStreamThatGeneratesUntilClosed(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.closed: Final = asyncio.Event()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        created: Final = {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": {
+                "id": "gen-cursor-cut",
+                "object": "response",
+                "created_at": 1700000000,
+                "model": "deepseek/deepseek-r1-0528",
+                "status": "in_progress",
+                "output": [],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+            },
+        }
+        delta: Final = {
+            "type": "response.output_text.delta",
+            "sequence_number": 1,
+            "item_id": "msg_cursor_cut",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "Once upon a time",
+        }
+        for event in (created, delta):
+            yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+        await self.closed.wait()
+
+    async def aclose(self) -> None:
+        self.closed.set()
+
+
+async def _hang_up_after_the_first_chunk(path: str, body: Mapping[str, object]) -> None:
+    hung_up: Final = asyncio.Event()
+    request_messages: Final = iter([{"type": "http.request", "body": json.dumps(body).encode(), "more_body": False}])
+
+    async def receive() -> Mapping[str, object]:
+        next_message: Final = next(request_messages, None)
+        if next_message is not None:
+            return next_message
+        await hung_up.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Mapping[str, object]) -> None:
+        if message["type"] == "http.response.body" and b"data:" in cast(bytes, message.get("body", b"")):
+            hung_up.set()
+
+    await app(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"content-type", b"application/json"), (b"authorization", b"Bearer <API_KEY>")],
+            "client": ("127.0.0.1", 50000),
+            "server": ("testserver", 80),
+        },
+        receive,
+        send,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_cursor_stream_the_client_hangs_up_on_closes_the_provider_stream_at_the_hang_up(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    monkeypatch.setattr(
+        ps,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "r1-0528-openrouter",
+                    "litellm_params": {
+                        "model": "openrouter/deepseek/deepseek-r1-0528",
+                        "api_base": _CURSOR_UPSTREAM,
+                        "api_key": "fixture-key",
+                    },
+                }
+            ],
+            num_retries=0,
+        ),
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _auth_override)
+    provider_stream: Final = _ProviderStreamThatGeneratesUntilClosed()
+    with respx.mock(assert_all_called=True) as transport:
+        transport.post(_CURSOR_UPSTREAM + "/responses").mock(
+            return_value=httpx.Response(200, stream=provider_stream, headers={"content-type": "text/event-stream"})
+        )
+        await _hang_up_after_the_first_chunk(
+            "/cursor/chat/completions",
+            {"model": "r1-0528-openrouter", "input": [{"role": "user", "content": "tell me a story"}], "stream": True},
+        )
+
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(provider_stream.closed.wait(), timeout=5)
+
+    assert provider_stream.closed.is_set(), "the provider keeps generating while its stream stays open"
 
 
 def test_cursor_models_route_delegates_to_model_list():

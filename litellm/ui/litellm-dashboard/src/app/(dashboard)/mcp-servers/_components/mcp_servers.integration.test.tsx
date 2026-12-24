@@ -658,3 +658,61 @@ describe("MCPServers with roles", () => {
     expect((await cardMenuItems()).includes("Delete")).toBe(true);
   });
 });
+
+describe("MCPServers activity tab", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    window.sessionStorage.clear();
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
+    vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
+    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.mocked(networking.getUiSettings).mockResolvedValue({});
+  });
+
+  const logRequests = () =>
+    vi
+      .mocked(globalThis.fetch)
+      .mock.calls.filter(([input]) => (input instanceof Request ? input.url : String(input)).includes("/v1/mcp/logs"));
+
+  it.each([
+    { userRole: "Admin", isViewOnly: false, permissions: [] },
+    { userRole: "Admin", isViewOnly: true, permissions: [] },
+    { userRole: "Internal User", isViewOnly: false, permissions: ["mcp.logs.read"] },
+  ])(
+    "offers the tool calls to $userRole (view only: $isViewOnly) holding $permissions, and reads them only when opened",
+    async ({ userRole, isViewOnly, permissions }) => {
+      stubPermissions(() => jsonResponse({ permissions }));
+
+      renderPage("", { userRole, isViewOnly });
+      const tab = await screen.findByRole("tab", { name: "Activity" });
+      expect(logRequests()).toEqual([]);
+
+      await userEvent.click(tab);
+
+      await waitFor(() => expect(logRequests()).toHaveLength(1));
+    },
+  );
+
+  it("opens the tool calls from a link once the permissions have loaded", async () => {
+    stubPermissions(() => jsonResponse({ permissions: ["mcp.logs.read"] }));
+
+    renderPage("?tab=activity", { userRole: "Internal User" });
+
+    expect(await screen.findByRole("heading", { name: "Tool calls" })).toBeInTheDocument();
+  });
+
+  it.each(["org_admin", "Internal User"])("offers no tool calls to %s without the permission", async (userRole) => {
+    stubPermissions(() => jsonResponse({ permissions: ["mcp.server.read"] }));
+
+    renderPage("?tab=activity", { userRole });
+    await screen.findByText("Alpha");
+
+    await waitFor(() => expect(permissionRequests()).toHaveLength(1));
+    expect(screen.queryByRole("tab", { name: "Activity" })).not.toBeInTheDocument();
+    expect(logRequests()).toEqual([]);
+  });
+});

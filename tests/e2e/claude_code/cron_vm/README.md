@@ -101,7 +101,7 @@ GPT columns need `COMPAT_OPENAI_GPT_CELLS=1` and `COMPAT_MANTLE_CELLS=1`.
 ```bash
 # No docs PR: the matrix is printed and saved to ~/compatibility-matrix.json.
 # PYTEST_K narrows the run to one cell, CLAUDE_CODE_VERSION pins the CLI.
-SKIP_PUBLISH=1 PYTEST_K='basic_messaging_non_streaming and anthropic' \
+SKIP_PUBLISH=1 PYTEST_K='basic_messaging_streaming and anthropic' \
   LITELLM_REPO="$PWD" tests/e2e/claude_code/cron_vm/run_daily.sh
 ```
 

@@ -1800,6 +1800,9 @@ DEVIATIONS_FROM_THE_OPENAI_SHAPE = {
         422: (litellm.APIError, 422),
         500: (litellm.APIError, 500),
     },
+    "cysuo": {
+        422: (litellm.BadRequestError, 400),
+    },
     "inferenceapis": {
         422: (litellm.BadRequestError, 400),
     },
@@ -1839,6 +1842,7 @@ PROVIDERS_WITH_A_HANDLER = (
     "bedrock",
     "cloudflare",
     "cohere",
+    "cysuo",
     "databricks",
     "deepseek",
     "fireworks_ai",
@@ -2155,6 +2159,7 @@ PROVIDERS_THAT_RECOGNISE_A_FULL_CONTEXT_WINDOW = (
     "anthropic",
     "azure",
     "azure_ai",
+    "cysuo",
     "databricks",
     "deepseek",
     "fireworks_ai",

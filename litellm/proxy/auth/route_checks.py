@@ -113,6 +113,7 @@ because everything else that reads that table, the JWT route lists included, mat
 # name like "user_connections" without also opening the admin CRUD handlers.
 _SELF_SCOPED_CREDENTIAL_ROUTES: Final = (
     ("GET", "/credentials/user_connections"),
+    ("POST", "/credentials/{credential_name:path}/user_connection/claude_code"),
     ("POST", "/credentials/{credential_name:path}/user_connection/start"),
     ("POST", "/credentials/{credential_name:path}/user_connection/poll"),
     ("DELETE", "/credentials/{credential_name:path}/user_connection"),

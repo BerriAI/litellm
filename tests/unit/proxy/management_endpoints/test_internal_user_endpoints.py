@@ -1184,6 +1184,45 @@ async def test_new_user_license_gate_counts_only_billable_users(mocker):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("billable_users", "key_generations"), [(0, 1), (1, 0)])
+async def test_new_user_with_a_negative_license_limit_still_allows_the_first_user(
+    mocker: MockerFixture, billable_users: int, key_generations: int
+) -> None:
+    from litellm.proxy.auth.litellm_license import LicenseCheck
+
+    for duplicate_check in ("_check_duplicate_user_email", "_check_duplicate_user_id"):
+        mocker.patch(
+            f"litellm.proxy.management_endpoints.internal_user_endpoints.{duplicate_check}",
+            new=AsyncMock(return_value=None),
+        )
+    license_check: Final = LicenseCheck()
+    license_check.airgapped_license_data = {"max_users": -1}
+    mocker.patch("litellm.proxy.proxy_server._license_check", license_check)
+    key_gen: Final = mocker.patch(
+        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        new=AsyncMock(side_effect=RuntimeError("reached key generation")),
+    )
+
+    async def _count(*_args: object, where: object = None, **_kwargs: object) -> int:
+        return 0 if where is not None else billable_users
+
+    prisma: Final = MagicMock()
+    prisma.db.litellm_usertable.count = _count
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", prisma)
+
+    with pytest.raises(ProxyException) as stopped:
+        await new_user(
+            data=NewUserRequest(user_role="internal_user"),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+    assert ("License is over limit" in str(stopped.value.message), key_gen.call_count) == (
+        key_generations == 0,
+        key_generations,
+    ), stopped.value.message
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("license_data", [None, {}, {"max_teams": 1}])
 async def test_new_user_does_not_count_users_when_the_license_sets_no_user_limit(
     mocker: MockerFixture, license_data: dict[str, int] | None

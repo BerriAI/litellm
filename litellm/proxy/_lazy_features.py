@@ -384,7 +384,15 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         name="decisions",
         route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.decisions_endpoints.endpoints",
-        path_prefixes=("/v1/decisions", "/decisions", "/v1/systemone", "/systemone", "/v1/extraction", "/extraction"),
+        path_prefixes=(
+            "/v1/decisions",
+            "/decisions",
+            "/v1/systemone",
+            "/systemone",
+            "/v1beta/decisions",
+            "/v1/extraction",
+            "/extraction",
+        ),
     ),
     LazyFeature(
         name="skill_hub",
