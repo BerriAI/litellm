@@ -3967,6 +3967,89 @@ class TestStreamingScanDedup:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("note", "citations_sent"),
+        [("Checking the forecast.", True), ("Checking the BLOCKME forecast.", False)],
+        ids=["unchanged-note", "masked-note"],
+    )
+    @pytest.mark.parametrize("cited_with_the_note", [False, True], ids=["cited-at-the-end", "cited-with-the-note"])
+    @pytest.mark.parametrize("sampling_rate", [1, 2, 5])
+    @pytest.mark.parametrize("finish_reason", ["tool_calls", None], ids=["finished", "cut-off"])
+    @pytest.mark.parametrize(
+        ("buffer_until_moderated", "release_on_scan"),
+        [(False, False), (True, True)],
+        ids=["sampled", "block-only"],
+    )
+    async def test_chat_note_held_behind_a_tool_call_reaches_the_client_as_the_guardrail_left_it(
+        self,
+        note: str,
+        citations_sent: bool,
+        cited_with_the_note: bool,
+        sampling_rate: int,
+        finish_reason: str | None,
+        buffer_until_moderated: bool,
+        release_on_scan: bool,
+    ):
+        from litellm.types.utils import ChatCompletionDeltaToolCall, Function
+
+        citation: Final = {
+            "type": "url_citation",
+            "start_index": 13,
+            "end_index": 21,
+            "url": "https://example.com/forecast",
+            "title": "Forecast",
+        }
+        citation_fields: Final = {"commentary_annotations": [citation]}
+
+        def tool_chunk(
+            arguments: str,
+            fields: dict[str, object] | None = None,
+            content: str | None = None,
+            finish_reason: str | None = None,
+        ) -> ModelResponseStream:
+            tool_call = ChatCompletionDeltaToolCall(
+                id="call_1", index=0, type="function", function=Function(name="get_weather", arguments=arguments)
+            )
+            return ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        finish_reason=finish_reason,
+                        delta=Delta(content=content, tool_calls=[tool_call], provider_specific_fields=fields),
+                    )
+                ]
+            )
+
+        chunks: Final = [
+            tool_chunk(
+                '{"ci',
+                {"commentary": note, **(citation_fields if cited_with_the_note else {})},
+                content="Looking it up.",
+            ),
+            tool_chunk('ty":'),
+            tool_chunk(' "Paris"}'),
+            tool_chunk("", None if cited_with_the_note else citation_fields, finish_reason=finish_reason),
+        ]
+        guardrail: Final = _NewestMarkerMaskingGuardrail(
+            sampling_rate=sampling_rate, buffer_until_moderated=buffer_until_moderated
+        )
+        guardrail.streaming_buffer_release_on_scan = release_on_scan
+
+        out: Final = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks, as_sent=True)
+
+        sent_fields: Final = [item.choices[0].delta.provider_specific_fields or {} for item in out]
+        assert [fields["commentary"] for fields in sent_fields if "commentary" in fields] == [
+            note.replace("BLOCKME", "[masked]")
+        ]
+        assert [fields["commentary_annotations"] for fields in sent_fields if "commentary_annotations" in fields] == (
+            [[citation]] if citations_sent else []
+        )
+        assert "".join(_delta_text(item) for item in out) == "Looking it up."
+        assert "".join(
+            tool_call.function.arguments for item in out for tool_call in item.choices[0].delta.tool_calls or ()
+        ) == '{"city": "Paris"}'
+
+    @pytest.mark.asyncio
     async def test_chat_tool_turn_chunk_releasing_a_note_as_content_is_scanned_before_the_client_gets_it(self):
         from litellm.types.utils import ChatCompletionDeltaToolCall, Function
 

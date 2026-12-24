@@ -568,6 +568,7 @@ def _release_scanned_notes(
     rewritten: Final = released.rewritten | frozenset(
         index for index, note in held_notes.items() if unsent_notes[index] != note
     )
+    _drop_citations_of_rewritten_notes(held, rewritten)
     return _ReleasedNotes(scanned_notes, rewritten)
 
 
@@ -1951,9 +1952,10 @@ class UnifiedLLMGuardrails(CustomLogger):
                     await asyncio.wait((pending_scan,))
                 background_scan_failed: Final = pending_scan is not None and pending_scan.exception() is not None
 
+                buffers_copies: Final = buffer_until_moderated and release_on_scan and not end_of_stream_only
                 buffered_items: Final = (
                     tuple(copy.deepcopy(withheld_items))
-                    if buffer_until_moderated and release_on_scan and not end_of_stream_only
+                    if buffers_copies
                     else tuple(withheld_items)
                     if buffer_until_moderated
                     else None
@@ -1985,6 +1987,8 @@ class UnifiedLLMGuardrails(CustomLogger):
                         "Skipping end-of-stream scan for guardrail %s: the last sampled round already scanned it all",
                         guardrail_to_apply.guardrail_name,
                     )
+                    if buffers_copies:
+                        _release_scanned_notes(buffered_items or (), noted_responses, released_notes)
                     for buffered_item in buffered_items or ():
                         yield buffered_item
                     for pending_item in pending_end_of_stream_items:
@@ -2004,6 +2008,8 @@ class UnifiedLLMGuardrails(CustomLogger):
                             request_data=request_data,
                         )
                     # Moderation passed: release the withheld original chunks.
+                    if buffers_copies:
+                        _release_scanned_notes(buffered_items or (), noted_responses, released_notes)
                     if buffered_items is not None:
                         for buffered_item in buffered_items:
                             yield buffered_item
