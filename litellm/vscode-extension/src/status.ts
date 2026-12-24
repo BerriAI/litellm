@@ -1,12 +1,37 @@
 import * as vscode from "vscode";
 import { bindingBudget, fetchAccount, statusBarText, tooltipLines, type AccountSnapshot, type LastRequest } from "./account";
-import { createCopilotApi, seatReady } from "./copilot";
+import type { ApiResult } from "./api";
+import { createCopilotApi, seatReady, type CopilotConnection } from "./copilot";
 import { Commands, ContextKeys, type Logger } from "./ids";
 import type { EffectiveSettings } from "./policy";
 import type { AccountContext, RequestSummary } from "./provider";
 import type { SessionAccess, StoredSession } from "./session";
 
-export const REFRESH_DEBOUNCE_MS = 1500;
+export const BUDGET_REFRESH_INTERVAL_MS = 60_000;
+
+export interface Cancel {
+  cancel(): void;
+}
+
+export type Freshness = "reuse" | "now";
+
+export interface RefreshOptions {
+  readonly budget: Freshness;
+  readonly seat: Freshness;
+}
+
+export const ON_CHANGE: RefreshOptions = { budget: "reuse", seat: "reuse" };
+
+interface BudgetRead {
+  readonly identity: string;
+  readonly at: number;
+  readonly result: Promise<ApiResult<AccountSnapshot>>;
+}
+
+interface SeatRead {
+  readonly identity: string;
+  readonly result: Promise<ApiResult<readonly CopilotConnection[]>>;
+}
 
 export interface StatusSessions extends SessionAccess {
   session(root: string): Promise<StoredSession | undefined>;
@@ -18,6 +43,8 @@ export interface StatusDeps {
   readonly sessions: StatusSessions;
   readonly log: Logger;
   readonly onSignedIn: () => void;
+  readonly now: () => number;
+  readonly schedule: (run: () => void, delayMs: number) => Cancel;
 }
 
 const sessionIdentity = (root: string, session: StoredSession | undefined): string | undefined => {
@@ -39,11 +66,12 @@ export const policyOrganization = (settings: EffectiveSettings): string | undefi
 export class StatusController implements vscode.Disposable {
   private readonly item = vscode.window.createStatusBarItem("litellm.status", vscode.StatusBarAlignment.Right, 100);
   private account: AccountSnapshot | undefined;
-  private accountRoot: string | undefined;
   private lastRequest: LastRequest | undefined;
   private signedIn: boolean | undefined;
   private identity: string | undefined;
-  private pendingRefresh: ReturnType<typeof setTimeout> | undefined;
+  private budgetRead: BudgetRead | undefined;
+  private seatRead: SeatRead | undefined;
+  private pendingBudget: Cancel | undefined;
 
   constructor(private readonly deps: StatusDeps) {
     this.item.name = "LiteLLM";
@@ -60,53 +88,89 @@ export class StatusController implements vscode.Disposable {
     return { teamName: this.account?.teamName, budgetResetsAt: binding?.resetsAt };
   }
 
+  async seatConnections(): Promise<readonly CopilotConnection[] | undefined> {
+    const read = this.seatRead === undefined ? undefined : await this.seatRead.result;
+    return read?.kind === "ok" ? read.value : undefined;
+  }
+
   recordRequest(summary: RequestSummary): void {
     if (summary.answered) {
       this.lastRequest = { model: summary.model, answeredBy: summary.answeredBy, cost: summary.cost };
     }
-    this.scheduleRefresh();
+    this.scheduleBudgetRefresh();
   }
 
-  scheduleRefresh(): void {
-    clearTimeout(this.pendingRefresh);
-    this.pendingRefresh = setTimeout(() => void this.refresh(), REFRESH_DEBOUNCE_MS);
-  }
-
-  async refresh(): Promise<void> {
+  async refresh(options: RefreshOptions = ON_CHANGE): Promise<void> {
     const settings = this.deps.settings.current();
+    if (settings.blocked !== undefined) {
+      await this.updateSignedIn(false);
+      await setContext(ContextKeys.copilotSeatReady, false);
+      this.renderBlocked(settings.blocked);
+      return;
+    }
     const root = settings.gatewayRoot;
     const session = root === undefined ? undefined : await this.deps.sessions.session(root);
-    this.trackSession(root === undefined ? undefined : sessionIdentity(root, session));
+    const identity = root === undefined ? undefined : sessionIdentity(root, session);
+    this.trackSession(identity);
     await this.updateSignedIn(session !== undefined);
-    if (root === undefined || session === undefined) {
+    if (root === undefined || session === undefined || identity === undefined) {
       this.account = undefined;
+      this.budgetRead = undefined;
+      this.seatRead = undefined;
       this.renderSignedOut();
       await setContext(ContextKeys.copilotSeatReady, false);
       return;
     }
     const [account, connections] = await Promise.all([
-      fetchAccount(this.deps.fetch, this.deps.sessions, root, session),
-      createCopilotApi(this.deps.fetch, this.deps.sessions, root).listConnections(),
+      this.budgetFor(identity, root, session, options.budget).result,
+      this.seatFor(identity, root, options.seat).result,
     ]);
     if (account.kind === "ok") {
       this.account = account.value;
     } else {
       this.deps.log.warn(`Could not read your LiteLLM budget from ${root}: ${JSON.stringify(account.failure)}`);
-      this.account = this.accountRoot === root ? this.account : undefined;
     }
-    this.accountRoot = root;
     await setContext(ContextKeys.copilotSeatReady, connections.kind === "ok" ? seatReady(connections.value) : connections.status === 404);
     this.renderSignedIn(settings, root);
   }
 
   dispose(): void {
-    clearTimeout(this.pendingRefresh);
+    this.pendingBudget?.cancel();
     this.item.dispose();
+  }
+
+  private scheduleBudgetRefresh(): void {
+    if (this.pendingBudget !== undefined) {
+      return;
+    }
+    const lastRead = this.budgetRead?.at ?? Number.NEGATIVE_INFINITY;
+    const delay = Math.max(0, lastRead + BUDGET_REFRESH_INTERVAL_MS - this.deps.now());
+    this.pendingBudget = this.deps.schedule(() => {
+      this.pendingBudget = undefined;
+      void this.refresh({ budget: "now", seat: "reuse" });
+    }, delay);
+  }
+
+  private budgetFor(identity: string, root: string, session: StoredSession, freshness: Freshness): BudgetRead {
+    if (freshness === "reuse" && this.budgetRead?.identity === identity) {
+      return this.budgetRead;
+    }
+    this.budgetRead = { identity, at: this.deps.now(), result: fetchAccount(this.deps.fetch, this.deps.sessions, root, session) };
+    return this.budgetRead;
+  }
+
+  private seatFor(identity: string, root: string, freshness: Freshness): SeatRead {
+    if (freshness === "reuse" && this.seatRead?.identity === identity) {
+      return this.seatRead;
+    }
+    this.seatRead = { identity, result: createCopilotApi(this.deps.fetch, this.deps.sessions, root).listConnections() };
+    return this.seatRead;
   }
 
   private trackSession(identity: string | undefined): void {
     if (identity !== this.identity) {
       this.lastRequest = undefined;
+      this.account = undefined;
     }
     this.identity = identity;
   }
@@ -118,6 +182,12 @@ export class StatusController implements vscode.Disposable {
     if (signedInNow) {
       this.deps.onSignedIn();
     }
+  }
+
+  private renderBlocked(message: string): void {
+    this.item.text = "LiteLLM: Policy error";
+    this.item.tooltip = message;
+    this.item.command = Commands.showLog;
   }
 
   private renderSignedOut(): void {

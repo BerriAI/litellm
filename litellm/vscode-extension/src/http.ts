@@ -90,8 +90,8 @@ const receive = async (fetchImpl: typeof fetch, request: HttpRequest, signal: Ab
   return json.parsed ? { kind: "ok", status: response.status, body: json.value } : { kind: "invalid_json", status: response.status };
 };
 
-export const sendRequest = async (fetchImpl: typeof fetch, request: HttpRequest): Promise<HttpResult> => {
-  const timeout = AbortSignal.timeout(HTTP_TIMEOUT_MS);
+export const sendRequest = async (fetchImpl: typeof fetch, request: HttpRequest, timeoutMs: number = HTTP_TIMEOUT_MS): Promise<HttpResult> => {
+  const timeout = AbortSignal.timeout(timeoutMs);
   const signal = request.signal === undefined ? timeout : AbortSignal.any([request.signal, timeout]);
   try {
     return await receive(fetchImpl, request, signal);
@@ -99,6 +99,6 @@ export const sendRequest = async (fetchImpl: typeof fetch, request: HttpRequest)
     if (request.signal?.aborted === true) {
       throw error;
     }
-    return { kind: "unreachable", reason: timeout.aborted ? `no answer within ${HTTP_TIMEOUT_MS / 1000} seconds` : describeNetworkError(error) };
+    return { kind: "unreachable", reason: timeout.aborted ? `no answer within ${timeoutMs / 1000} seconds` : describeNetworkError(error) };
   }
 };

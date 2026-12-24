@@ -1,6 +1,6 @@
 import OpenAI from "openai";
 import type { ChatCompletionChunk, ChatCompletionCreateParamsStreaming } from "openai/resources/chat/completions";
-import { USER_AGENT, isRecord, sendRequest } from "./http";
+import { HTTP_TIMEOUT_MS, USER_AGENT, isRecord, sendRequest } from "./http";
 import { parseModelGroups, type ConfigurationValues, type ModelGroupInfo } from "./models";
 
 export { USER_AGENT } from "./http";
@@ -30,6 +30,7 @@ export interface ChatStream {
 
 export interface GatewayClient {
   listModelGroups(config: GatewayConfig, signal: AbortSignal): Promise<ModelGroupsResult>;
+  listModelGroupsAsBefore(config: GatewayConfig, signal: AbortSignal): Promise<ModelGroupsResult>;
   streamChatCompletion(config: GatewayConfig, params: ChatCompletionCreateParamsStreaming, signal: AbortSignal): Promise<ChatStream>;
 }
 
@@ -109,9 +110,24 @@ export const summarizeErrorBody = (body: string): string => {
   return message.length > ERROR_SUMMARY_LIMIT ? `${message.slice(0, ERROR_SUMMARY_LIMIT)}...` : message;
 };
 
-export const createGatewayClient = (fetchImpl: typeof fetch = fetch): GatewayClient => ({
+export const createGatewayClient = (fetchImpl: typeof fetch = fetch, sessionTimeoutMs: number = HTTP_TIMEOUT_MS): GatewayClient => ({
+  async listModelGroupsAsBefore(config, signal) {
+    const response = await fetchImpl(modelGroupInfoUrl(config.baseUrl), {
+      headers: { Authorization: `Bearer ${config.apiKey}`, "User-Agent": USER_AGENT },
+      signal,
+    });
+    if (!response.ok) {
+      return { kind: "http_error", status: response.status, body: await response.text() };
+    }
+    const parsed = parseModelGroups(await response.json());
+    return parsed.kind === "ok" ? parsed : { kind: "invalid_response", reason: parsed.reason };
+  },
   async listModelGroups(config, signal) {
-    const result = await sendRequest(fetchImpl, { method: "GET", url: modelGroupInfoUrl(config.baseUrl), bearer: config.apiKey, signal });
+    const result = await sendRequest(
+      fetchImpl,
+      { method: "GET", url: modelGroupInfoUrl(config.baseUrl), bearer: config.apiKey, signal },
+      sessionTimeoutMs,
+    );
     switch (result.kind) {
       case "ok": {
         const parsed = parseModelGroups(result.body);

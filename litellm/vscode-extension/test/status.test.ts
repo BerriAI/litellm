@@ -38,22 +38,56 @@ afterEach(() => {
   executedCommands.splice(0);
 });
 
-const statusFor = (sessions: SwitchableSessions): { readonly controller: StatusController; readonly item: MockStatusBarItem; readonly signIns: number[] } => {
+interface Scheduled {
+  readonly run: () => void;
+  readonly delayMs: number;
+  cancelled: boolean;
+}
+
+interface Harness {
+  readonly controller: StatusController;
+  readonly item: MockStatusBarItem;
+  readonly signIns: number[];
+  readonly reads: string[];
+  readonly scheduled: Scheduled[];
+  readonly clock: { now: number };
+}
+
+const statusFor = (sessions: SwitchableSessions, blocked: string | undefined = undefined): Harness => {
   const signIns: number[] = [];
+  const reads: string[] = [];
+  const scheduled: Scheduled[] = [];
+  const clock = { now: 1_000_000 };
+  const settings = effectiveSettings({ kind: "absent" }, { gatewayUrl: ROOT, signIn: "key", connectCopilotSeat: true }, "/etc/litellm/vscode-policy.json");
   const controller = new StatusController({
-    fetch: async () => new Response('{"detail":"Not Found"}', { status: 404 }),
-    settings: { current: () => effectiveSettings({ kind: "absent" }, { gatewayUrl: ROOT, signIn: "key", connectCopilotSeat: true }) },
+    fetch: async (input) => {
+      reads.push(new URL(String(input)).pathname);
+      return new Response('{"detail":"Not Found"}', { status: 404 });
+    },
+    settings: { current: () => ({ ...settings, blocked }) },
     sessions,
     log: { info: () => undefined, warn: () => undefined, error: () => undefined },
     onSignedIn: () => signIns.push(1),
+    now: () => clock.now,
+    schedule: (run, delayMs) => {
+      const task: Scheduled = { run, delayMs, cancelled: false };
+      scheduled.push(task);
+      return {
+        cancel: () => {
+          task.cancelled = true;
+        },
+      };
+    },
   });
   controllers.push(controller);
   const item = createdStatusBarItems.at(-1);
   if (item === undefined) {
     throw new Error("no status bar item");
   }
-  return { controller, item, signIns };
+  return { controller, item, signIns, reads, scheduled, clock };
 };
+
+const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
 const answered = { model: "claude-sonnet-5-6", answeredBy: undefined, answered: true, cost: 0.5 } as const;
 
@@ -98,5 +132,57 @@ describe("StatusController", () => {
     expect(signIns).toEqual([1]);
     const signedInValues = executedCommands.filter((args) => args[0] === "setContext" && args[1] === ContextKeys.signedIn).map((args) => args[2]);
     expect(signedInValues).toEqual([true, false, true]);
+  });
+});
+
+describe("StatusController gateway reads", () => {
+  it("reads the budget and the Copilot connections once per sign-in, not on every change event", async () => {
+    const sessions = new SwitchableSessions({ kind: "key", apiKey: "sk-first" });
+    const { controller, reads } = statusFor(sessions);
+    await controller.refresh();
+    await controller.refresh();
+    await controller.refresh();
+    expect(reads.sort()).toEqual(["/credentials/user_connections", "/key/info", "/user/info"]);
+    sessions.current = { kind: "key", apiKey: "sk-second" };
+    await controller.refresh();
+    expect(reads.filter((path) => path === "/credentials/user_connections")).toHaveLength(2);
+  });
+
+  it("refreshes the budget after answers at most once a minute and never rereads the Copilot connections for it", async () => {
+    const { controller, reads, scheduled, clock } = statusFor(new SwitchableSessions({ kind: "key", apiKey: "sk-first" }));
+    await controller.refresh();
+    reads.splice(0);
+    controller.recordRequest(answered);
+    controller.recordRequest(answered);
+    controller.recordRequest(answered);
+    expect(scheduled.map((task) => task.delayMs)).toEqual([60_000]);
+    expect(reads).toEqual([]);
+    clock.now += 60_000;
+    scheduled[0]?.run();
+    await settle();
+    expect(reads.sort()).toEqual(["/key/info", "/user/info"]);
+    clock.now += 61_000;
+    controller.recordRequest(answered);
+    expect(scheduled.at(-1)?.delayMs).toBe(0);
+  });
+
+  it("reads the budget at once for View budget details and the connections at once after Connect Copilot seat", async () => {
+    const { controller, reads } = statusFor(new SwitchableSessions({ kind: "key", apiKey: "sk-first" }));
+    await controller.refresh();
+    reads.splice(0);
+    await controller.refresh({ budget: "now", seat: "reuse" });
+    expect(reads.sort()).toEqual(["/key/info", "/user/info"]);
+    reads.splice(0);
+    await controller.refresh({ budget: "reuse", seat: "now" });
+    expect(reads).toEqual(["/credentials/user_connections"]);
+  });
+
+  it("sends nothing and says so while the managed policy cannot be read", async () => {
+    const message = "Your organization's LiteLLM policy at /etc/litellm/vscode-policy.json could not be read (it is not valid JSON). Ask your admin to fix it";
+    const { controller, item, reads } = statusFor(new SwitchableSessions({ kind: "key", apiKey: "sk-first" }), message);
+    await controller.refresh();
+    expect(reads).toEqual([]);
+    expect(item.text).toBe("LiteLLM: Policy error");
+    expect(item.tooltip).toBe(message);
   });
 });

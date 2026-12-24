@@ -56,7 +56,7 @@ describe("readRegistryPolicy", () => {
     };
     const read = await readRegistryPolicy(run, "C:\\Windows\\System32\\reg.exe");
     expect(calls).toEqual([["C:\\Windows\\System32\\reg.exe", "query", "HKLM\\SOFTWARE\\Policies\\LiteLLM\\VSCode", "/v", "Policy", "/reg:64"]]);
-    expect(effectiveSettings(loadPolicy(read), noUserSettings)).toMatchObject({
+    expect(effectiveSettings(loadPolicy(read), noUserSettings, "/etc/litellm/vscode-policy.json")).toMatchObject({
       gatewayRoot: "https://litellm.corp.example.com",
       lockedGateway: "https://litellm.corp.example.com",
       organization: "Platform Engineering",
@@ -71,7 +71,7 @@ describe("readRegistryPolicy", () => {
     });
   });
 
-  it("treats a missing key as no policy and anything else unexpected as an ignored policy", () => {
+  it("treats a missing key as no policy and anything else unexpected as a broken policy", () => {
     expect(parseRegQuery({ exitCode: 1, stdout: "", stderr: "ERROR: The system was unable to find the specified registry key or value." })).toEqual({
       kind: "missing",
     });
@@ -84,8 +84,12 @@ describe("readRegistryPolicy", () => {
       reason: "reg.exe exited with -1: spawn reg.exe ENOENT",
     });
     expect(loadPolicy(parseRegQuery({ exitCode: 0, stdout: regOutput("REG_SZ", "{ not json"), stderr: "" }))).toEqual({
-      kind: "ignored",
-      reason: "the policy file is not a JSON object",
+      kind: "broken",
+      reason: "it is not valid JSON",
+    });
+    expect(loadPolicy(parseRegQuery({ exitCode: 5, stdout: "", stderr: "ERROR: Access is denied." }))).toEqual({
+      kind: "broken",
+      reason: "reg.exe exited with 5: ERROR: Access is denied.",
     });
   });
 });
@@ -106,9 +110,15 @@ describe("parsePolicy", () => {
     });
   });
 
-  it("ignores a malformed file as a whole", () => {
-    expect(parsePolicy("{ not json")).toEqual({ kind: "ignored", reason: "the policy file is not a JSON object" });
-    expect(parsePolicy('["litellm.gatewayUrl"]')).toEqual({ kind: "ignored", reason: "the policy file is not a JSON object" });
+  it("marks a file that is not valid JSON or not a JSON object as broken", () => {
+    expect(parsePolicy("{ not json")).toEqual({ kind: "broken", reason: "it is not valid JSON" });
+    expect(parsePolicy('{"litellm.gatewayUrl": "https://litellm.corp.example.com",}')).toEqual({ kind: "broken", reason: "it is not valid JSON" });
+    expect(parsePolicy('["litellm.gatewayUrl"]')).toEqual({ kind: "broken", reason: "it is not a JSON object" });
+    expect(parsePolicy("42")).toEqual({ kind: "broken", reason: "it is not a JSON object" });
+  });
+
+  it("reads a file saved with a UTF-8 byte order mark", () => {
+    expect(parsePolicy(`\uFEFF${rolloutPolicy}`)).toMatchObject({ kind: "loaded", policy: { gatewayUrl: "https://litellm.corp.example.com", lockConnection: true } });
   });
 
   it("drops a wrong-typed value with a warning and keeps the rest", () => {
@@ -135,10 +145,10 @@ describe("parsePolicy", () => {
 });
 
 describe("loadPolicy", () => {
-  it("treats a missing file as no policy and an unreadable one as ignored", () => {
+  it("treats a missing file as no policy and an unreadable one as broken", () => {
     expect(loadPolicy({ kind: "missing" })).toEqual({ kind: "absent" });
     expect(loadPolicy({ kind: "unreadable", reason: "EACCES: permission denied" })).toEqual({
-      kind: "ignored",
+      kind: "broken",
       reason: "EACCES: permission denied",
     });
   });
@@ -148,7 +158,7 @@ describe("effectiveSettings", () => {
   const user: UserSettings = { gatewayUrl: "https://mine.example.com/v1", signIn: "key", connectCopilotSeat: true };
 
   it("lets the policy override the user's own settings", () => {
-    expect(effectiveSettings(parsePolicy(rolloutPolicy), user)).toEqual({
+    expect(effectiveSettings(parsePolicy(rolloutPolicy), user, "/etc/litellm/vscode-policy.json")).toEqual({
       gatewayRoot: "https://litellm.corp.example.com",
       gatewaySource: "policy",
       signIn: "sso",
@@ -161,7 +171,7 @@ describe("effectiveSettings", () => {
 
   it("uses the user's settings for keys the policy leaves out", () => {
     const partial = parsePolicy(JSON.stringify({ "litellm.signIn": "sso" }));
-    expect(effectiveSettings(partial, user)).toMatchObject({
+    expect(effectiveSettings(partial, user, "/etc/litellm/vscode-policy.json")).toMatchObject({
       gatewayRoot: "https://mine.example.com",
       gatewaySource: "user",
       signIn: "sso",
@@ -170,14 +180,25 @@ describe("effectiveSettings", () => {
     });
   });
 
-  it("falls back to the user's settings when the policy file is malformed or unreadable", () => {
-    const ignored: readonly PolicyLoad[] = [parsePolicy("{"), loadPolicy({ kind: "unreadable", reason: "EACCES" })];
-    ignored.forEach((load) => expect(effectiveSettings(load, user)).toEqual(effectiveSettings({ kind: "absent" }, user)));
-    expect(effectiveSettings({ kind: "absent" }, user)).toMatchObject({ gatewayRoot: "https://mine.example.com", signIn: "key" });
+  it("blocks everything instead of falling back to the user's own gateway when the policy is present but unreadable", () => {
+    const broken: readonly (readonly [PolicyLoad, string])[] = [
+      [parsePolicy("{"), "it is not valid JSON"],
+      [loadPolicy({ kind: "unreadable", reason: "EACCES: permission denied" }), "EACCES: permission denied"],
+    ];
+    broken.forEach(([load, reason]) =>
+      expect(effectiveSettings(load, user, "/etc/litellm/vscode-policy.json").blocked).toBe(
+        `Your organization's LiteLLM policy at /etc/litellm/vscode-policy.json could not be read (${reason}). Ask your admin to fix it`,
+      ),
+    );
+    expect(effectiveSettings({ kind: "absent" }, user, "/etc/litellm/vscode-policy.json")).toMatchObject({
+      blocked: undefined,
+      gatewayRoot: "https://mine.example.com",
+      signIn: "key",
+    });
   });
 
   it("defaults to SSO, offering the Copilot seat, and no gateway", () => {
-    expect(effectiveSettings({ kind: "absent" }, noUserSettings)).toEqual({
+    expect(effectiveSettings({ kind: "absent" }, noUserSettings, "/etc/litellm/vscode-policy.json")).toEqual({
       gatewayRoot: undefined,
       gatewaySource: undefined,
       signIn: "sso",
@@ -190,7 +211,7 @@ describe("effectiveSettings", () => {
 
   it("does not lock anything when the policy locks the connection without naming a gateway", () => {
     const load = parsePolicy(JSON.stringify({ "litellm.lockConnection": true }));
-    expect(effectiveSettings(load, user).lockedGateway).toBeUndefined();
+    expect(effectiveSettings(load, user, "/etc/litellm/vscode-policy.json").lockedGateway).toBeUndefined();
     expect(load.kind === "loaded" && policyLogLines("/etc/litellm/vscode-policy.json", load)).toContain(
       "Managed policy: litellm.lockConnection needs litellm.gatewayUrl, so the connection is not locked",
     );
@@ -240,12 +261,15 @@ describe("policyLogLines", () => {
     expect(HIDE_MODELS_NOTE).toMatch(/GitHub Copilot or VS Code policy/);
   });
 
-  it("logs each ignored value and an ignored file", () => {
+  it("logs each ignored value and a broken file", () => {
     expect(policyLogLines("/p", parsePolicy('{"litellm.signIn": 1}'))).toEqual([
       "Loaded the managed policy at /p",
       'Managed policy: litellm.signIn must be "sso" or "key", ignoring it',
     ]);
-    expect(policyLogLines("/p", parsePolicy("nope"))).toEqual(["Ignoring the managed policy at /p: the policy file is not a JSON object"]);
+    expect(policyLogLines("/p", parsePolicy("nope"))).toEqual([
+      "Your organization's LiteLLM policy at /p could not be read (it is not valid JSON). Ask your admin to fix it",
+      "LiteLLM sends nothing to any gateway until the policy can be read",
+    ]);
   });
 });
 

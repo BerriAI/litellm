@@ -21,7 +21,7 @@ export type PolicyFileRead =
 export type PolicyLoad =
   | { readonly kind: "absent" }
   | { readonly kind: "loaded"; readonly policy: Policy; readonly warnings: readonly string[] }
-  | { readonly kind: "ignored"; readonly reason: string };
+  | { readonly kind: "broken"; readonly reason: string };
 
 export interface UserSettings {
   readonly gatewayUrl: unknown;
@@ -32,6 +32,7 @@ export interface UserSettings {
 export type GatewaySource = "policy" | "user";
 
 export interface EffectiveSettings {
+  readonly blocked: string | undefined;
   readonly gatewayRoot: string | undefined;
   readonly gatewaySource: GatewaySource | undefined;
   readonly signIn: SignInMode;
@@ -127,10 +128,15 @@ const isBoolean = (value: unknown): value is boolean => typeof value === "boolea
 const isNonEmptyString = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
 const isGatewayUrl = (value: unknown): value is string => typeof value === "string" && gatewayRoot(value) !== undefined;
 
+const UTF8_BOM = "\uFEFF";
+
 export const parsePolicy = (text: string): PolicyLoad => {
-  const document = parseJson(text);
+  const document = parseJson(text.startsWith(UTF8_BOM) ? text.slice(UTF8_BOM.length) : text);
+  if (document === undefined) {
+    return { kind: "broken", reason: "it is not valid JSON" };
+  }
   if (!isRecord(document) || Array.isArray(document)) {
-    return { kind: "ignored", reason: "the policy file is not a JSON object" };
+    return { kind: "broken", reason: "it is not a JSON object" };
   }
   const gatewayUrl = field(document, POLICY_KEYS.gatewayUrl, isGatewayUrl, "an http or https URL");
   const signIn = field(document, POLICY_KEYS.signIn, isSignInMode, '"sso" or "key"');
@@ -163,7 +169,7 @@ export const loadPolicy = (read: PolicyFileRead): PolicyLoad => {
     case "missing":
       return { kind: "absent" };
     case "unreadable":
-      return { kind: "ignored", reason: read.reason };
+      return { kind: "broken", reason: read.reason };
     case "read":
       return parsePolicy(read.text);
   }
@@ -173,12 +179,16 @@ const policyOf = (load: PolicyLoad): Policy | undefined => (load.kind === "loade
 
 const userGateway = (value: unknown): string | undefined => (typeof value === "string" ? gatewayRoot(value) : undefined);
 
-export const effectiveSettings = (load: PolicyLoad, user: UserSettings): EffectiveSettings => {
+export const policyBlockedMessage = (location: string, reason: string): string =>
+  `Your organization's LiteLLM policy at ${location} could not be read (${reason}). Ask your admin to fix it`;
+
+export const effectiveSettings = (load: PolicyLoad, user: UserSettings, location: string): EffectiveSettings => {
   const policy = policyOf(load);
   const policyGateway = policy?.gatewayUrl;
   const ownGateway = userGateway(user.gatewayUrl);
   const gateway = policyGateway ?? ownGateway;
   return {
+    blocked: load.kind === "broken" ? policyBlockedMessage(location, load.reason) : undefined,
     gatewayRoot: gateway,
     gatewaySource: policyGateway !== undefined ? "policy" : ownGateway !== undefined ? "user" : undefined,
     signIn: policy?.signIn ?? (isSignInMode(user.signIn) ? user.signIn : "sso"),
@@ -220,8 +230,8 @@ export const policyLogLines = (path: string, load: PolicyLoad): readonly string[
   switch (load.kind) {
     case "absent":
       return [`No managed policy at ${path}`];
-    case "ignored":
-      return [`Ignoring the managed policy at ${path}: ${load.reason}`];
+    case "broken":
+      return [policyBlockedMessage(path, load.reason), "LiteLLM sends nothing to any gateway until the policy can be read"];
     case "loaded":
       return [
         `Loaded the managed policy at ${path}`,

@@ -22,6 +22,7 @@ export interface TokenClient {
 
 export type CredentialLookup =
   | { readonly kind: "ok"; readonly apiKey: string; readonly mode: StoredSession["kind"] }
+  | { readonly kind: "renewal_unavailable"; readonly reason: string }
   | { readonly kind: "signed_out" };
 
 export interface SessionAccess {
@@ -49,6 +50,11 @@ export const SESSION_KEY_PREFIX = "litellm.session:";
 export const sessionKey = (root: string): string => `${SESSION_KEY_PREFIX}${root}`;
 
 const SIGNED_OUT: CredentialLookup = { kind: "signed_out" };
+
+type Renewal = { readonly kind: "settled"; readonly lookup: CredentialLookup } | { readonly kind: "failed"; readonly reason: string };
+
+const lookupAfter = (renewal: Renewal): CredentialLookup =>
+  renewal.kind === "settled" ? renewal.lookup : { kind: "renewal_unavailable", reason: renewal.reason };
 
 const usable = (session: StoredSession): CredentialLookup =>
   session.kind === "key" ? { kind: "ok", apiKey: session.apiKey, mode: "key" } : { kind: "ok", apiKey: session.accessToken, mode: "sso" };
@@ -101,7 +107,7 @@ export const parseStoredSession = (text: string | undefined): StoredSession | un
 };
 
 export class SessionManager implements SessionAccess {
-  private readonly renewals = new Map<string, Promise<CredentialLookup>>();
+  private readonly renewals = new Map<string, Promise<Renewal>>();
 
   constructor(private readonly deps: SessionDeps) {}
 
@@ -117,7 +123,8 @@ export class SessionManager implements SessionAccess {
     if (session.kind === "key" || session.expiresAt - this.deps.now() > RENEW_BEFORE_EXPIRY_MS) {
       return usable(session);
     }
-    return this.renewOnce(root);
+    const renewal = await this.renewOnce(root);
+    return renewal.kind === "failed" && session.expiresAt > this.deps.now() ? usable(session) : lookupAfter(renewal);
   }
 
   async renewAfterRejection(root: string, rejectedApiKey: string): Promise<CredentialLookup> {
@@ -125,7 +132,7 @@ export class SessionManager implements SessionAccess {
     if (session?.kind !== "sso") {
       return SIGNED_OUT;
     }
-    return session.accessToken === rejectedApiKey ? this.renewOnce(root) : usable(session);
+    return session.accessToken === rejectedApiKey ? lookupAfter(await this.renewOnce(root)) : usable(session);
   }
 
   async endSession(root: string, rejectedApiKey: string): Promise<void> {
@@ -157,7 +164,7 @@ export class SessionManager implements SessionAccess {
     this.deps.onDidChange("signed_out");
   }
 
-  private renewOnce(root: string): Promise<CredentialLookup> {
+  private renewOnce(root: string): Promise<Renewal> {
     const pending = this.renewals.get(root);
     if (pending !== undefined) {
       return pending;
@@ -167,24 +174,24 @@ export class SessionManager implements SessionAccess {
     return renewal;
   }
 
-  private async renew(root: string): Promise<CredentialLookup> {
+  private async renew(root: string): Promise<Renewal> {
     const session = await this.session(root);
     if (session === undefined) {
-      return SIGNED_OUT;
+      return { kind: "settled", lookup: SIGNED_OUT };
     }
     if (session.kind === "key") {
-      return usable(session);
+      return { kind: "settled", lookup: usable(session) };
     }
     const result = await this.deps.tokens.refresh(session);
     switch (result.kind) {
       case "ok":
         await this.deps.secrets.store(sessionKey(root), JSON.stringify(result.session));
-        return usable(result.session);
+        return { kind: "settled", lookup: usable(result.session) };
       case "invalid_grant":
-        return this.afterInvalidGrant(root, session);
+        return { kind: "settled", lookup: await this.afterInvalidGrant(root, session) };
       case "failed":
-        this.deps.log.warn(`Could not renew the LiteLLM sign-in for ${root}: ${result.reason}`);
-        return usable(session);
+        this.deps.log.warn(`Could not renew the LiteLLM sign-in for ${root}, keeping it: ${result.reason}`);
+        return { kind: "failed", reason: result.reason };
     }
   }
 
@@ -217,6 +224,7 @@ export class SessionManager implements SessionAccess {
 
 export type SessionCall<T> =
   | { readonly kind: "signed_out"; readonly renewalFailed: boolean }
+  | { readonly kind: "renewal_unavailable"; readonly reason: string }
   | { readonly kind: "done"; readonly value: T; readonly apiKey: string };
 
 
@@ -227,6 +235,9 @@ export const callWithSession = async <T>(
   rejectedAsExpired: (value: T) => boolean,
 ): Promise<SessionCall<T>> => {
   const first = await sessions.credential(root);
+  if (first.kind === "renewal_unavailable") {
+    return first;
+  }
   if (first.kind !== "ok") {
     return { kind: "signed_out", renewalFailed: false };
   }
@@ -235,7 +246,12 @@ export const callWithSession = async <T>(
     return { kind: "done", value, apiKey: first.apiKey };
   }
   const renewed = await sessions.renewAfterRejection(root, first.apiKey);
-  return renewed.kind === "ok"
-    ? { kind: "done", value: await call(renewed.apiKey, renewed.mode), apiKey: renewed.apiKey }
-    : { kind: "signed_out", renewalFailed: true };
+  switch (renewed.kind) {
+    case "ok":
+      return { kind: "done", value: await call(renewed.apiKey, renewed.mode), apiKey: renewed.apiKey };
+    case "renewal_unavailable":
+      return renewed;
+    case "signed_out":
+      return { kind: "signed_out", renewalFailed: true };
+  }
 };

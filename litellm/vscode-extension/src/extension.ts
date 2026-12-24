@@ -43,6 +43,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     sessions,
     log,
     onSignedIn: () => provider.refresh(),
+    now: Date.now,
+    schedule: (run, delayMs) => {
+      const timer = setTimeout(run, delayMs);
+      return { cancel: () => clearTimeout(timer) };
+    },
   });
   const provider: LiteLLMChatProvider = new LiteLLMChatProvider({
     gateway: createGatewayClient(),

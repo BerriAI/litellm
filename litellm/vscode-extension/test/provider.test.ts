@@ -89,6 +89,10 @@ const fakeGateway = (listResult: ModelGroupsResult = modelGroups, stream: Stream
       listCalls.push(config);
       return listResult;
     },
+    async listModelGroupsAsBefore(config) {
+      listCalls.push(config);
+      return listResult;
+    },
     async streamChatCompletion(config, params, signal) {
       streamRequests.push({ config, params });
       const outcome = stream(config, signal);
@@ -190,7 +194,7 @@ const harness = (overrides: Partial<ProviderDeps> & { readonly connection?: () =
   const provider = new LiteLLMChatProvider({
     gateway: fakeGateway(),
     sessions: new FakeSessions(undefined),
-    connection: () => ({ gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
+    connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
     notifier: { error: (notice) => errors.push(notice), warning: (notice) => warnings.push(notice) },
     account: () => ({ teamName: "Payments Platform", budgetResetsAt: "2027-01-01T00:00:00Z" }),
     onRequestFinished: (summary) => finished.push(summary),
@@ -301,7 +305,7 @@ describe("provideLanguageModelChatInformation for a manually configured provider
     const client = fakeGateway();
     const locked = harness({
       gateway: client,
-      connection: () => ({ gatewayRoot: SESSION_ROOT, lockedGateway: SESSION_ROOT, organization: "Platform Engineering" }),
+      connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: SESSION_ROOT, organization: "Platform Engineering" }),
     });
     await expect(
       locked.provider.provideLanguageModelChatInformation(prepare({ baseUrl: "https://other.example.com", apiKey: "sk" }), token()),
@@ -324,7 +328,7 @@ describe("provideLanguageModelChatInformation for the default group", () => {
     const { provider } = harness({
       gateway: client,
       sessions: new FakeSessions("sso-token"),
-      connection: () => ({ gatewayRoot: undefined, lockedGateway: undefined, organization: undefined }),
+      connection: () => ({ blocked: undefined, gatewayRoot: undefined, lockedGateway: undefined, organization: undefined }),
     });
     expect(await provider.provideLanguageModelChatInformation(prepare(undefined), token())).toEqual([]);
     expect(client.listCalls).toEqual([]);
@@ -349,6 +353,7 @@ describe("provideLanguageModelChatInformation for the default group", () => {
         listCalls.push(config);
         return config.apiKey === "old" ? { kind: "http_error", status: 401, body: expired } : modelGroups;
       },
+      listModelGroupsAsBefore: async () => modelGroups,
       streamChatCompletion: async () => emptyStream(),
     };
     const sessions = new FakeSessions("old", "new");
@@ -525,7 +530,7 @@ describe("provideLanguageModelChatResponse", () => {
     const client = fakeGateway();
     const { provider } = harness({
       gateway: client,
-      connection: () => ({ gatewayRoot: SESSION_ROOT, lockedGateway: SESSION_ROOT, organization: undefined }),
+      connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: SESSION_ROOT, organization: undefined }),
     });
     await expect(collect(provider).run).rejects.toThrow(`Your organization only allows the LiteLLM gateway at ${SESSION_ROOT}`);
     expect(client.streamRequests).toEqual([]);
@@ -768,6 +773,7 @@ describe("a session the gateway no longer accepts", () => {
         listCalls.push(config.apiKey);
         return config.apiKey === "old" ? { kind: "http_error", status: 401, body } : modelGroups;
       },
+      listModelGroupsAsBefore: async () => modelGroups,
       streamChatCompletion: async () => emptyStream(),
     };
     const sessions = new FakeSessions("old", "renewed");
@@ -841,6 +847,7 @@ describe("model list refresh on sign-in changes", () => {
       async listModelGroups(config) {
         return config.apiKey === "fresh" ? modelGroups : { kind: "http_error", status: 500, body: expired };
       },
+      listModelGroupsAsBefore: async () => modelGroups,
       streamChatCompletion: async () => emptyStream(),
     };
     const sessions = new FakeSessions("stale");
@@ -906,7 +913,7 @@ describe("a mid-chat rejection with the real session store", () => {
     const provider = new LiteLLMChatProvider({
       gateway: client,
       sessions,
-      connection: () => ({ gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
+      connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
       notifier: { error: (notice) => errors.push(notice), warning: () => undefined },
       account: () => ({ teamName: undefined, budgetResetsAt: undefined }),
       onRequestFinished: () => undefined,
@@ -939,7 +946,7 @@ describe("a session model after the gateway setting or policy changed", () => {
     const { provider } = harness({
       gateway: client,
       sessions,
-      connection: () => ({ gatewayRoot: "https://new.example.com", lockedGateway: undefined, organization: undefined }),
+      connection: () => ({ blocked: undefined, gatewayRoot: "https://new.example.com", lockedGateway: undefined, organization: undefined }),
     });
     await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(
       `This model comes from ${SESSION_ROOT}, but LiteLLM is now set to https://new.example.com. Pick a model again`,
@@ -953,7 +960,7 @@ describe("a session model after the gateway setting or policy changed", () => {
     const { provider } = harness({
       gateway: client,
       sessions: new FakeSessions("sso"),
-      connection: () => ({ gatewayRoot: "https://locked.example.com", lockedGateway: "https://locked.example.com", organization: "Platform Engineering" }),
+      connection: () => ({ blocked: undefined, gatewayRoot: "https://locked.example.com", lockedGateway: "https://locked.example.com", organization: "Platform Engineering" }),
     });
     await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(
       "Platform Engineering only allows the LiteLLM gateway at https://locked.example.com",
@@ -966,7 +973,7 @@ describe("a session model after the gateway setting or policy changed", () => {
     const { provider } = harness({
       gateway: client,
       sessions: new FakeSessions("sso"),
-      connection: () => ({ gatewayRoot: `${SESSION_ROOT}/v1/`, lockedGateway: `${SESSION_ROOT}/`, organization: undefined }),
+      connection: () => ({ blocked: undefined, gatewayRoot: `${SESSION_ROOT}/v1/`, lockedGateway: `${SESSION_ROOT}/`, organization: undefined }),
     });
     await collect(provider, model({ route: sessionRoute })).run;
     expect(client.streamRequests).toHaveLength(1);
@@ -1002,5 +1009,81 @@ describe("a manually added provider group behaves as it did in 0.1.0", () => {
     expect(warnings).toEqual([]);
     expect(copilot.listedFor).toEqual([]);
     expect(finished).toEqual([]);
+  });
+});
+
+describe("a provider key failing on the gateway", () => {
+  const anthropicError = (): APIError =>
+    gatewayError(
+      401,
+      "authentication_error",
+      'litellm.AuthenticationError: AnthropicException - {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}',
+    );
+
+  it.each(["sso", "key"] as const)("keeps the %s session, does not renew, and shows the gateway's message", async (mode) => {
+    const client = fakeGateway(modelGroups, () => anthropicError());
+    const sessions = new FakeSessions("token", "renewed", mode);
+    const { provider, errors } = harness({ gateway: client, sessions });
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(/invalid x-api-key/);
+    expect(client.streamRequests).toHaveLength(1);
+    expect(sessions.renewals).toEqual([]);
+    expect(sessions.ended).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+});
+
+class OutageSessions extends FakeSessions {
+  override async renewAfterRejection(root: string, rejected: string): Promise<CredentialLookup> {
+    await super.renewAfterRejection(root, rejected);
+    return { kind: "renewal_unavailable", reason: "token refresh failed with 503: upstream down" };
+  }
+}
+
+describe("a token endpoint outage", () => {
+  it("keeps the session, does not retry, and offers Try again for the renewal", async () => {
+    const client = fakeGateway(modelGroups, () => gatewayError(401, "expired_key", "Authentication Error - Expired Key"));
+    const sessions = new OutageSessions("old", "unused");
+    const { provider, errors } = harness({ gateway: client, sessions });
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(
+      `Could not renew your LiteLLM sign-in with ${SESSION_ROOT} right now. You are still signed in, so check your VPN and try again`,
+    );
+    expect(client.streamRequests).toHaveLength(1);
+    expect(sessions.ended).toEqual([]);
+    expect(errors.map((notice) => notice.action)).toEqual([{ label: "Try again", command: Commands.retryGateway, args: [SESSION_ROOT] }]);
+  });
+});
+
+describe("a managed policy that cannot be read", () => {
+  const blocked = "Your organization's LiteLLM policy at /etc/litellm/vscode-policy.json could not be read (EACCES: permission denied). Ask your admin to fix it";
+  const blockedConnection = (): ConnectionSettings => ({ blocked, gatewayRoot: "https://mine.example.com", lockedGateway: undefined, organization: undefined });
+
+  it("lists nothing from any group and sends no request, saying why", async () => {
+    const client = fakeGateway();
+    const { provider } = harness({ gateway: client, sessions: new FakeSessions("sso"), connection: blockedConnection });
+    await expect(provider.provideLanguageModelChatInformation(prepare(undefined), token())).rejects.toThrow(blocked);
+    await expect(provider.provideLanguageModelChatInformation(prepare({ baseUrl: "https://mine.example.com", apiKey: "sk" }), token())).rejects.toThrow(blocked);
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(blocked);
+    await expect(collect(provider).run).rejects.toThrow(blocked);
+    expect(client.listCalls).toEqual([]);
+    expect(client.streamRequests).toEqual([]);
+  });
+});
+
+describe("listing a hand-added group as 0.1.0 did", () => {
+  it("uses the untimed listing and passes its network error through unchanged", async () => {
+    const networkError = new TypeError("fetch failed");
+    const sessionLists: GatewayConfig[] = [];
+    const client: GatewayClient = {
+      async listModelGroups(config) {
+        sessionLists.push(config);
+        return modelGroups;
+      },
+      listModelGroupsAsBefore: () => Promise.reject(networkError),
+      streamChatCompletion: async () => emptyStream(),
+    };
+    await expect(
+      harness({ gateway: client }).provider.provideLanguageModelChatInformation(prepare({ baseUrl: "http://127.0.0.1:4000", apiKey: "sk" }), token()),
+    ).rejects.toBe(networkError);
+    expect(sessionLists).toEqual([]);
   });
 });

@@ -4,6 +4,7 @@ import { GITHUB_COPILOT_PROVIDER, hasUnconnectedCopilotSeat, type CopilotApi } f
 import {
   SIGNED_OUT_NOTICE,
   classifyHttpFailure,
+  renewalUnavailableNotice,
   classifyThrown,
   copilotFallbackIn,
   describeFailure,
@@ -66,7 +67,7 @@ export interface Subscription {
 
 export type InputChange = SessionChange | "settings";
 
-export type ConnectionSettings = Pick<EffectiveSettings, "gatewayRoot" | "lockedGateway" | "organization">;
+export type ConnectionSettings = Pick<EffectiveSettings, "blocked" | "gatewayRoot" | "lockedGateway" | "organization">;
 
 export interface ProviderDeps {
   readonly gateway: GatewayClient;
@@ -85,6 +86,7 @@ type OpenedStream =
   | { readonly kind: "opened"; readonly stream: ChatStream; readonly sessionKey: string | undefined }
   | { readonly kind: "rejected"; readonly error: unknown; readonly sessionKey: string | undefined }
   | { readonly kind: "signed_out" }
+  | { readonly kind: "renewal_unavailable"; readonly reason: string }
   | { readonly kind: "refused"; readonly message: string };
 
 type Relayed = { readonly kind: "done"; readonly facts: StreamFacts } | { readonly kind: "failed"; readonly facts: StreamFacts; readonly error: unknown };
@@ -212,6 +214,10 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     options: vscode.PrepareLanguageModelChatModelOptions,
     token: vscode.CancellationToken,
   ): Promise<LiteLLMModel[]> {
+    const blocked = this.deps.connection().blocked;
+    if (blocked !== undefined) {
+      throw new Error(blocked);
+    }
     if (options.configuration === undefined) {
       return this.sessionModels(token);
     }
@@ -226,7 +232,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     if (refusal !== undefined) {
       throw new Error(refusal);
     }
-    const result = await withAbortSignal(token, (signal) => this.deps.gateway.listModelGroups(configured.config, signal));
+    const result = await withAbortSignal(token, (signal) => this.deps.gateway.listModelGroupsAsBefore(configured.config, signal));
     return modelsFrom(result, { kind: "manual", gateway: configured.config });
   }
 
@@ -270,6 +276,9 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       (apiKey) => withAbortSignal(token, (signal) => this.deps.gateway.listModelGroups({ baseUrl: root, apiKey }, signal)),
       isSessionRejection,
     );
+    if (called.kind === "renewal_unavailable") {
+      throw new Error(renewalUnavailableNotice(root).message);
+    }
     if (called.kind === "signed_out") {
       if (called.renewalFailed) {
         this.deps.notifier.error(SIGNED_OUT_NOTICE);
@@ -327,7 +336,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       (apiKey, mode) => this.openWith({ baseUrl: route.gatewayRoot, apiKey }, mode === "sso" ? sessionParams : params, signal),
       (opening) => opening.kind === "rejected" && classifyThrown(opening.error)?.kind === "signed_out",
     );
-    if (called.kind === "signed_out") {
+    if (called.kind !== "done") {
       return called;
     }
     return { ...called.value, sessionKey: called.apiKey };
@@ -339,6 +348,10 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     progress: vscode.Progress<vscode.LanguageModelResponsePart>,
     signal: AbortSignal,
   ): Promise<void> {
+    const blocked = this.deps.connection().blocked;
+    if (blocked !== undefined) {
+      throw new Error(blocked);
+    }
     if (model.route.kind === "manual") {
       return this.respondAsBefore(model.route.gateway, params, progress, signal);
     }
@@ -385,6 +398,8 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
         return new Error(opened.message);
       case "signed_out":
         return this.surface(model, { kind: "signed_out", expired: false });
+      case "renewal_unavailable":
+        return this.surface(model, { kind: "renewal_unavailable", reason: opened.reason });
       case "rejected":
         return this.thrownError(model, route, opened.error, opened.sessionKey);
     }

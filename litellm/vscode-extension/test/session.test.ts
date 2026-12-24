@@ -166,6 +166,16 @@ describe("SessionManager.credential", () => {
     expect(warnings).toEqual([expect.stringContaining("ECONNREFUSED")]);
   });
 
+  it("keeps an expired session through a token endpoint outage and says renewal is unavailable", async () => {
+    const { manager, secrets, changes } = harness(async () => ({ kind: "failed", reason: "token refresh failed with 503: upstream down" }));
+    await manager.save(ROOT, ssoSession({ expiresAt: NOW - 1 }));
+    const before = changes.count;
+    expect(await manager.credential(ROOT)).toEqual({ kind: "renewal_unavailable", reason: "token refresh failed with 503: upstream down" });
+    expect(await manager.renewAfterRejection(ROOT, "access-1")).toEqual({ kind: "renewal_unavailable", reason: "token refresh failed with 503: upstream down" });
+    expect(stored(secrets)).toMatchObject({ refreshToken: "refresh-1" });
+    expect(changes.count).toBe(before);
+  });
+
   it("never refreshes a virtual key and reports signed out with nothing stored", async () => {
     const { manager, refreshed } = harness(async (session) => rotated(session));
     expect(await manager.credential(ROOT)).toEqual({ kind: "signed_out" });

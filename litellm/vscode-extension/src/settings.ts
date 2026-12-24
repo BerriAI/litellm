@@ -84,7 +84,7 @@ export class SettingsState implements vscode.Disposable {
   }
 
   current(): EffectiveSettings {
-    return effectiveSettings(this.policy, readUserSettings());
+    return effectiveSettings(this.policy, readUserSettings(), describePolicySource(this.source));
   }
 
   async reloadPolicy(): Promise<void> {

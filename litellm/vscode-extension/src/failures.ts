@@ -17,6 +17,7 @@ export type GatewayFailure =
   | { readonly kind: "budget_exceeded"; readonly spend: number | undefined; readonly maxBudget: number | undefined }
   | { readonly kind: "model_not_allowed"; readonly scope: AccessScope }
   | { readonly kind: "unreachable"; readonly reason: string }
+  | { readonly kind: "renewal_unavailable"; readonly reason: string }
   | { readonly kind: "other"; readonly message: string };
 
 export interface FixAction {
@@ -46,6 +47,8 @@ const COPILOT_MESSAGES: readonly RegExp[] = [
   /has not connected GitHub Copilot for '([^']*)'/,
   /GitHub rejected the GitHub Copilot connection for credential '([^']*)'/,
 ];
+
+const GATEWAY_AUTH_TYPES: ReadonlySet<string> = new Set(["expired_key", "auth_error", "token_not_found_in_db"]);
 
 const BUDGET_NUMBERS = /Current cost:\s*([-+0-9.eE]+),\s*Max budget:\s*([-+0-9.eE]+)/;
 
@@ -86,7 +89,7 @@ export const classifyFailure = (status: number | undefined, envelope: ErrorEnvel
   if (type === "expired_key") {
     return { kind: "signed_out", expired: true };
   }
-  if (status === 401) {
+  if (status === 401 && (type === undefined || GATEWAY_AUTH_TYPES.has(type))) {
     return { kind: "signed_out", expired: false };
   }
   return { kind: "other", message: summary };
@@ -165,6 +168,11 @@ export const unreachableNotice = (gateway: string): FailureNotice => ({
   action: { label: "Try again", command: Commands.retryGateway, args: [gateway] },
 });
 
+export const renewalUnavailableNotice = (gateway: string): FailureNotice => ({
+  message: `Could not renew your LiteLLM sign-in with ${gateway} right now. You are still signed in, so check your VPN and try again`,
+  action: { label: "Try again", command: Commands.retryGateway, args: [gateway] },
+});
+
 export const describeFailure = (failure: GatewayFailure, context: FailureContext): FailureNotice => {
   switch (failure.kind) {
     case "signed_out":
@@ -186,6 +194,8 @@ export const describeFailure = (failure: GatewayFailure, context: FailureContext
       };
     case "unreachable":
       return unreachableNotice(context.gateway);
+    case "renewal_unavailable":
+      return renewalUnavailableNotice(context.gateway);
     case "other":
       return { message: failure.message, action: undefined };
   }

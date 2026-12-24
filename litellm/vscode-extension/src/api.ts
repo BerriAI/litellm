@@ -36,7 +36,14 @@ export const gatewayCall = async (
   request: (apiKey: string) => HttpRequest,
 ): Promise<ApiResult<unknown>> => {
   const called = await callWithSession(sessions, root, (apiKey) => sendRequest(fetchImpl, request(apiKey)), isExpiredKeyResponse);
-  return called.kind === "signed_out" ? SIGNED_OUT_FAILURE : toApiResult(called.value);
+  switch (called.kind) {
+    case "signed_out":
+      return SIGNED_OUT_FAILURE;
+    case "renewal_unavailable":
+      return { kind: "failed", failure: { kind: "renewal_unavailable", reason: called.reason }, status: undefined };
+    case "done":
+      return toApiResult(called.value);
+  }
 };
 
 export const mapApi = <T, U>(result: ApiResult<T>, parse: (value: T) => U | undefined, what: string): ApiResult<U> => {

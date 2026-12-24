@@ -140,3 +140,27 @@ describe("copilotFallbackIn", () => {
     expect(copilotFallbackIn(JSON.stringify({ message: NOT_CONNECTED }))).toBe(false);
   });
 });
+
+describe("a provider key the gateway itself holds", () => {
+  const anthropicBody = envelope(
+    'litellm.AuthenticationError: AnthropicException - {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}',
+    "authentication_error",
+    401,
+  );
+
+  it("is the gateway's own message, not the developer's sign-in failing", () => {
+    expect(classifyHttpFailure(401, anthropicBody)).toEqual({
+      kind: "other",
+      message: expect.stringContaining("invalid x-api-key"),
+    });
+    const thrown = APIError.generate(401, JSON.parse(anthropicBody), undefined, new Headers());
+    expect(classifyThrown(thrown)).toMatchObject({ kind: "other" });
+  });
+
+  it("still counts the gateway's own auth types and a body with only detail as signed out", () => {
+    ["expired_key", "auth_error", "token_not_found_in_db"].forEach((type) =>
+      expect(classifyHttpFailure(401, envelope("Authentication Error", type, 401)).kind).toBe("signed_out"),
+    );
+    expect(classifyHttpFailure(401, '{"detail":"Not authenticated"}').kind).toBe("signed_out");
+  });
+});

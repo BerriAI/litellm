@@ -76,12 +76,12 @@ const runSso = (deps: CommandDeps, root: string): Thenable<SignInResult> =>
     return runSsoSignIn({ fetch: deps.fetch, openBrowser: openExternal, now: Date.now, timeoutMs: SIGN_IN_TIMEOUT_MS }, root, signal);
   });
 
-const offerCopilotSeat = async (deps: CommandDeps, root: string): Promise<void> => {
+const offerCopilotSeat = async (deps: CommandDeps): Promise<void> => {
   if (!deps.settings.current().connectCopilotSeat) {
     return;
   }
-  const listed = await createCopilotApi(deps.fetch, deps.sessions, root).listConnections();
-  const unconnected = listed.kind === "ok" ? copilotConnections(listed.value).filter((connection) => !connection.connected) : [];
+  const connections = (await deps.status.seatConnections()) ?? [];
+  const unconnected = copilotConnections(connections).filter((connection) => !connection.connected);
   if (unconnected.length === 0) {
     return;
   }
@@ -130,7 +130,18 @@ const signInWithKey = async (deps: CommandDeps, root: string): Promise<boolean> 
   return true;
 };
 
+const policyBlocked = (deps: CommandDeps): boolean => {
+  const blocked = deps.settings.current().blocked;
+  if (blocked !== undefined) {
+    void vscode.window.showErrorMessage(blocked);
+  }
+  return blocked !== undefined;
+};
+
 export const signIn = async (deps: CommandDeps): Promise<void> => {
+  if (policyBlocked(deps)) {
+    return;
+  }
   const settings = deps.settings.current();
   const root = settings.gatewayRoot ?? (await promptGatewayUrl(deps));
   if (root === undefined) {
@@ -139,7 +150,7 @@ export const signIn = async (deps: CommandDeps): Promise<void> => {
   const signedIn = settings.signIn === "sso" ? await signInWithSso(deps, root) : await signInWithKey(deps, root);
   if (signedIn) {
     await deps.status.refresh();
-    await offerCopilotSeat(deps, root);
+    await offerCopilotSeat(deps);
   }
 };
 
@@ -199,6 +210,9 @@ const reportSeat = async (deps: CommandDeps, result: SeatResult, root: string): 
 };
 
 export const connectCopilotSeat = async (deps: CommandDeps): Promise<void> => {
+  if (policyBlocked(deps)) {
+    return;
+  }
   const root = deps.settings.current().gatewayRoot;
   if (root === undefined || (await deps.sessions.session(root)) === undefined) {
     const picked = await vscode.window.showWarningMessage("Sign in to LiteLLM before you connect your GitHub Copilot seat", "Sign in");
@@ -222,12 +236,15 @@ export const connectCopilotSeat = async (deps: CommandDeps): Promise<void> => {
     void vscode.window.showInformationMessage("Your GitHub Copilot seat is already being connected. Finish the step on GitHub's device page");
     return;
   }
-  await deps.status.refresh();
+  await deps.status.refresh({ budget: "reuse", seat: "now" });
   await reportSeat(deps, guarded.value, root);
 };
 
 export const showBudget = async (deps: CommandDeps): Promise<void> => {
-  await deps.status.refresh();
+  if (policyBlocked(deps)) {
+    return;
+  }
+  await deps.status.refresh({ budget: "now", seat: "reuse" });
   const account = deps.status.snapshot;
   const lines =
     account === undefined
@@ -274,7 +291,7 @@ export const registerCommands = (deps: CommandDeps): readonly vscode.Disposable[
   vscode.commands.registerCommand(Commands.refreshModels, async () => {
     await deps.settings.reloadPolicy();
     deps.provider.refresh();
-    await deps.status.refresh();
+    await deps.status.refresh({ budget: "now", seat: "reuse" });
   }),
   vscode.commands.registerCommand(Commands.pickModel, () => pickModel(recoveryDeps(deps))),
   vscode.commands.registerCommand(Commands.retryGateway, async (root: unknown) => {

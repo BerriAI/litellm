@@ -42,7 +42,7 @@ A complete example
 
 `litellm.gatewayUrl` is the gateway every developer signs in to, so nobody types a URL. `litellm.signIn` is `sso` for browser sign-in or `key` for a pasted virtual key. `litellm.lockConnection` makes the extension talk only to that gateway, and a provider group someone adds by hand for any other address is refused with a message that names your organization and the allowed URL. `litellm.connectCopilotSeat` turns the offer to connect a GitHub Copilot seat after sign-in on or off. `litellm.organization` is the name shown as "set by ..." next to the gateway in the status bar tooltip
 
-Policy values win over the user's own settings. On macOS and Linux the extension picks up a changed file right away. On Windows it reads the registry value when VS Code starts and on `LiteLLM: Refresh Models`, and a reload of the VS Code window always picks up a change. A policy that is not valid JSON, or a value of the wrong type, is ignored and the reason is written to the LiteLLM output channel (`LiteLLM: Show Log`), so a bad push never breaks the extension
+Policy values win over the user's own settings. On macOS and Linux the extension picks up a changed file right away. On Windows it reads the registry value when VS Code starts and on `LiteLLM: Refresh Models`, and a reload of the VS Code window always picks up a change. A value of the wrong type is ignored and the reason is written to the LiteLLM output channel (`LiteLLM: Show Log`). A policy that is there but cannot be read, is not valid JSON (a trailing comma counts), or is not a JSON object stops the extension from sending anything to any gateway, and every model list and request says so, until an admin fixes it. That way a broken push never quietly unlocks the connection. A file saved with a UTF-8 byte order mark reads fine
 
 `litellm.hideModelsOutsideGateway` is accepted, but an extension cannot hide the models VS Code and GitHub ship with. Hide them through your GitHub Copilot organization policy or VS Code's own enterprise policies, which your MDM tool can push too. VS Code does not let third-party extensions add entries to its enterprise policy list, which is why this extension reads its own file
 
@@ -73,6 +73,7 @@ The chat keeps your conversation and shows what happened in plain words, and a n
 | Budget reached | You have used $X of $Y. Resets on the reset date | View my usage |
 | Model not allowed | Your team or key cannot use the model on this gateway | Pick a model |
 | Gateway unreachable | Could not reach the gateway. Check your VPN. The request was not sent anywhere else | Try again |
+| Sign-in renewal unavailable | Could not renew your LiteLLM sign-in right now. You are still signed in | Try again |
 
 When the gateway rejects the extension's own sign-in, the extension forgets it and the status bar goes back to `LiteLLM: Sign in`. A provider group added by hand keeps showing the gateway's raw message, since its key lives in the Language Models editor. Pick a model lists the models again before it opens the picker. Try again first checks that the gateway answers at `/health/liveliness`, and only then lists the models again, so the LiteLLM models stay put while the gateway is still down. Anything else shows the gateway's own error message
 

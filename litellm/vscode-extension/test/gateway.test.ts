@@ -147,6 +147,32 @@ describe("listModelGroups", () => {
     expect(result).toEqual({ kind: "unreachable", reason: "ECONNREFUSED" });
   });
 
+  it("times out a slow model list on the signed-in session but waits for a hand-added group, as 0.1.0 did", async () => {
+    const gateway = await startGateway((_request, response) => {
+      setTimeout(() => {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ data: [{ model_group: "gpt-5.6", mode: "chat" }] }));
+      }, 150);
+    });
+    const client = createGatewayClient(fetch, 30);
+    expect(await client.listModelGroups({ baseUrl: gateway.url, apiKey: "sk" }, new AbortController().signal)).toEqual({
+      kind: "unreachable",
+      reason: "no answer within 0.03 seconds",
+    });
+    expect(await client.listModelGroupsAsBefore({ baseUrl: gateway.url, apiKey: "sk" }, new AbortController().signal)).toEqual({
+      kind: "ok",
+      groups: [expect.objectContaining({ modelGroup: "gpt-5.6" })],
+    });
+  });
+
+  it("lets a hand-added group's unreachable gateway surface the raw network error", async () => {
+    const gateway = await startGateway(() => undefined);
+    servers.splice(0).forEach((server) => server.close());
+    await expect(createGatewayClient().listModelGroupsAsBefore({ baseUrl: gateway.url, apiKey: "sk" }, new AbortController().signal)).rejects.toThrow(
+      "fetch failed",
+    );
+  });
+
   it("reports a payload that is not a model group listing", async () => {
     const gateway = await startGateway((_request, response) => {
       response.writeHead(200, { "content-type": "application/json" });
