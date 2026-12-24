@@ -335,23 +335,23 @@ def router_with_model_descriptions(monkeypatch: pytest.MonkeyPatch) -> Router:
         model_list=[
             {
                 "model_name": "described",
-                "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-test"},
+                "litellm_params": {"model": "openai/gpt-4", "api_key": "<API_KEY>"},
                 "model_info": {"description": "A configured model description"},
             },
-            {"model_name": "undescribed", "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-test"}},
+            {"model_name": "undescribed", "litellm_params": {"model": "openai/gpt-4", "api_key": "<API_KEY>"}},
             {
                 "model_name": "shared",
-                "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-test"},
+                "litellm_params": {"model": "openai/gpt-4", "api_key": "<API_KEY>"},
                 "model_info": {"team_id": "team-2", "description": "Another team's description"},
             },
             {
                 "model_name": "shared",
-                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"},
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "<API_KEY>"},
                 "model_info": {"description": "A shared description"},
             },
             {
                 "model_name": "model_name_team-1_sonnet",
-                "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-test"},
+                "litellm_params": {"model": "openai/gpt-4", "api_key": "<API_KEY>"},
                 "model_info": {
                     "team_id": "team-1",
                     "team_public_model_name": "team-sonnet",
@@ -360,7 +360,7 @@ def router_with_model_descriptions(monkeypatch: pytest.MonkeyPatch) -> Router:
             },
             {
                 "model_name": "model_name_team-3_coder",
-                "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-test"},
+                "litellm_params": {"model": "openai/gpt-4", "api_key": "<API_KEY>"},
                 "model_info": {
                     "team_id": "team-3",
                     "team_public_model_name": "team-coder",
@@ -369,13 +369,13 @@ def router_with_model_descriptions(monkeypatch: pytest.MonkeyPatch) -> Router:
             },
             {
                 "model_name": "model_name_team-4_shared",
-                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"},
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "<API_KEY>"},
                 "model_info": {"team_id": "team-4", "team_public_model_name": "shared", "description": "Team 4's copy"},
             },
-            {"model_name": "balanced", "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-test"}},
+            {"model_name": "balanced", "litellm_params": {"model": "openai/gpt-4", "api_key": "<API_KEY>"}},
             {
                 "model_name": "balanced",
-                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"},
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "<API_KEY>"},
                 "model_info": {"description": "Set on the second deployment"},
             },
         ]
