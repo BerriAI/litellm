@@ -1575,7 +1575,7 @@ def bedrock_converse_supports_cache_point_after_non_pdf_document(
         ),
         None,
     )
-    return declared if declared is not None else not _is_claude(model)
+    return declared if declared is not None else not _is_claude_behind_any_region_prefix(model)
 
 
 _BEDROCK_INVOKE_BODY_FLAGS: Final = frozenset({"supports_bedrock_invoke_messages", "supports_bedrock_invoke_prompt"})

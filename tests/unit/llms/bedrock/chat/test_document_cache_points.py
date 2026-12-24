@@ -281,3 +281,27 @@ def test_a_nova_row_from_a_cost_map_older_than_the_flag_keeps_its_cache_point(
     body: Final = _completion_body(respx_mock, [{"role": "user", "content": [_QUESTION, _file("text/plain")]}], _NOVA)
 
     assert _block_kinds(body) == [["text", "document", "cachePoint"]]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("bedrock/converse/us-east-1/us.anthropic.claude-sonnet-4-6", id="region_path_converse"),
+        pytest.param("bedrock/us-east-1/global.anthropic.claude-sonnet-4-6", id="region_path_global"),
+    ],
+)
+def test_a_claude_deployment_named_with_a_region_path_moves_a_refused_cache_point(
+    model: str, respx_mock: respx.MockRouter, local_model_cost_map: None
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/.+/converse").mock(
+        return_value=httpx.Response(200, json=_REPLY)
+    )
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": [_QUESTION, _file("text/plain")]}],
+        client=HTTPHandler(),
+        **_CREDENTIALS,
+    )
+
+    assert _block_kinds(_REQUEST.validate_json(route.calls[0].request.content)) == [["text", "document"]]
