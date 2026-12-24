@@ -5399,9 +5399,12 @@ class TestCopiesTheGuardrailReturnedNothingFor:
                 None,
                 None,
                 "one two three four five six then 415 555",
-                {"text": "One two three four five six, then [NUMBER].", "words": [""] * 9},
+                {
+                    "text": "One two three four five six, then [NUMBER].",
+                    "words": ["[NUMBER]", "", "", "", "", "", "then", "[NUMBER]", ""],
+                },
                 2,
-                id="copy_whose_scan_and_carried_masks_each_hide_what_the_other_shows_is_blanked",
+                id="copy_whose_scan_and_carried_masks_each_hide_what_the_other_shows_hides_both",
             ),
         ],
     )
@@ -5431,7 +5434,7 @@ class TestCopiesTheGuardrailReturnedNothingFor:
         assert len(guardrail.scans) == scans
 
     async def test_quotes_a_guardrail_wraps_its_reply_in_do_not_count_as_a_mask(self):
-        """The word list is blanked: the quoted word is no mask, and the quoted label is not surely one"""
+        """The quoted word is no mask, so the word list shows what its own scan put in its place"""
         class _Quoted(_PatternMask):
             async def apply_guardrail(
                 self,
@@ -5449,7 +5452,65 @@ class TestCopiesTheGuardrailReturnedNothingFor:
         )
 
         assert result.text == '"Card."'
-        assert [word["word"] for word in result.get("words") or ()] == [""]
+        assert [word["word"] for word in result.get("words") or ()] == ['"[CARD]"']
+
+    async def test_a_copy_whose_own_scan_fails_is_emptied_and_the_scanned_transcript_is_still_returned(self):
+        class _FailsAfterFirstScan(_PatternMask):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                if self.scans:
+                    self.scans = (*self.scans, tuple(inputs["texts"]))
+                    raise RuntimeError("guardrail upstream 503")
+                return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+        guardrail: Final = _FailsAfterFirstScan("first")
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            self._response(
+                "this is Dana my code is one two three four five six thanks",
+                "This is Dana. My code is 123-456. Thanks.",
+                "This is Dana, my code is 123-456, thanks",
+                None,
+            ),
+            guardrail,
+        )
+
+        assert result.text == "this is [PERSON] my code is [NUMBER] thanks"
+        assert result.get("polished_text") == ""
+        assert [segment["text"] for segment in result.get("segments") or ()] == [""]
+        assert len(guardrail.scans) == 3
+
+    async def test_a_note_beside_the_reply_to_a_scan_of_one_copy_does_not_empty_that_copy(self):
+        class _AddsNote(_PatternMask):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                replied: Final = await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+                return {"texts": [*(replied.get("texts") or ()), "scan summary: 1 entity"]}
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            self._response(
+                "this is Dana my code is 123-456 thanks",
+                "This is Dana. My code is 123-456. Thanks.",
+                "This is Dana, my code is 123-456, thanks",
+                None,
+            ),
+            _AddsNote("first"),
+        )
+
+        assert result.text == "this is [PERSON] my code is [NUMBER] thanks"
+        assert [segment["text"] for segment in result.get("segments") or ()] == [
+            "This is [PERSON], my code is [NUMBER], thanks"
+        ]
 
 
 class TestContentModerationScenario:

@@ -1656,6 +1656,17 @@ def _hides_all(sent: str, shown: str, other: str) -> bool:
     )
 
 
+def _hidden_by_either(sent: str, carried: str, own: str) -> str:
+    """The sent copy with each word as the carried text shows it when that hides the word, else as its own scan does"""
+    originals: Final = _tokens(sent)
+    kept: Final = _aligned_texts(originals, _tokens(carried), keep_added=False)
+    scanned: Final = _aligned_texts(originals, _tokens(own), keep_added=False)
+    shown: Final = (
+        change if _changed(word, change) else mask for word, change, mask in zip(originals, kept, scanned)
+    )
+    return _with_tokens(sent, shown)
+
+
 def _carried_texts(
     response: "TranscriptionResponse", sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]
 ) -> tuple[tuple[str, ...], frozenset[int], frozenset[int]]:
@@ -1793,18 +1804,31 @@ class OpenAIAudioTranscriptionHandler(BaseTranslation):
             async def hides_all(index: int, shown: str, other: str) -> bool:
                 return await asyncio.to_thread(_hides_all, sent_texts[index], shown, other)
 
+            async def scanned_alone(text: str) -> str | None:
+                """What the guardrail shows for one copy, or None when that scan fails after the first one passed"""
+                try:
+                    replies: Final = await scan((text,))
+                except Exception as error:  # noqa: BLE001 the first scan passed, so the transcript is still returned
+                    verbose_proxy_logger.warning(
+                        "OpenAI Audio Transcription: guardrail failed on a transcript copy, returning it empty: %s",
+                        error,
+                    )
+                    return None
+                return _applied_texts((text,), replies, 0, None)[0]
+
             async def rescanned(text: str) -> str:
-                replies: Final = await scan((text,)) or (text,)
-                return replies[0] if len(replies) == 1 else ""
+                return await scanned_alone(text) or ""
 
             async def confirmed(index: int, carried_text: str) -> str:
                 """A copy in another form keeps what it carried unless its own scan hides more"""
-                own: Final = await scan((sent_texts[index],))
-                if len(own) != 1:
-                    return "" if own else carried_text
-                if await hides_all(index, carried_text, own[0]):
+                own: Final = await scanned_alone(sent_texts[index])
+                if own is None:
+                    return ""
+                if await hides_all(index, carried_text, own):
                     return carried_text
-                return own[0] if await hides_all(index, own[0], carried_text) else ""
+                if await hides_all(index, own, carried_text):
+                    return own
+                return await asyncio.to_thread(_hidden_by_either, sent_texts[index], carried_text, own)
 
             returned_texts: Final = await scan(sent_texts)
             carried, unscanned, reformed = await asyncio.to_thread(_carried_texts, response, sent_texts, returned_texts)
