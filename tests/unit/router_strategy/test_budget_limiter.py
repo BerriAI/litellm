@@ -7,7 +7,7 @@ the callback raise before any spend was recorded, so those budgets never moved.
 """
 
 import json
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType
@@ -1022,8 +1022,10 @@ def _continued_answer(request: httpx.Request) -> httpx.Response:
     ids=("cut-on-the-first-attempt", "cut-on-the-retry-after-a-failure"),
 )
 async def test_a_continuation_charges_the_cut_partial_to_the_deployment_that_served_it(
-    disable_budget_sync, monkeypatch, primary_answers
-):
+    disable_budget_sync: None,
+    monkeypatch: pytest.MonkeyPatch,
+    primary_answers: tuple[Callable[[], httpx.Response], ...],
+) -> None:
     monkeypatch.setattr(litellm, "callbacks", [])
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     router: Final = Router(
