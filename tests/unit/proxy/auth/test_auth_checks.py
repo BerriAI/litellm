@@ -6,11 +6,13 @@ import hashlib
 import json
 import uuid
 
+import traceback
 from dotenv import load_dotenv
 
 load_dotenv()
 
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections import UserDict
+from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from functools import reduce
 from types import SimpleNamespace
@@ -21,13 +23,18 @@ import pytest
 from fastapi import HTTPException, Request, status
 
 import litellm
-import litellm.proxy.common_utils.auth_cache_invalidation_pubsub as pubsub_module
+from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
+from tests.unit.redis.stores.cache_invalidation_double import FakeChannel
+from litellm.redis.stores.cache_invalidation import CacheInvalidation
+import httpx
+from prisma import Prisma
 from litellm._service_logger import ServiceTypes
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from litellm.caching.caching import DualCache
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, team_membership_reservation_cache_key
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy._types import (
     LiteLLM_BudgetTable,
@@ -39,9 +46,11 @@ from litellm.proxy._types import (
     LiteLLM_TeamTable,
     LiteLLM_UserTable,
     LitellmUserRoles,
+    ProxyErrorTypes,
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.utils import PrismaClient
 from litellm.proxy.auth.auth_checks import (
     _team_soft_budget_check,
     can_team_access_model,
@@ -56,7 +65,6 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.utils import CallInfo, InternalUsageCache, ProxyLogging
 from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
-from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 
 
 @pytest.mark.parametrize("container", ["mapping", "list"])
@@ -109,7 +117,7 @@ async def test_cursor_opaque_admission_rejects_inherited_model_scopes(
         litellm_budget_table=LiteLLM_BudgetTable(budget_id="opaque-budget", allowed_models=["scoped-model"]),
     )
     await cache.async_set_cache(
-        key=team_membership_reservation_cache_key(user_id="opaque-user", team_id="opaque-team"),
+        key=AuthObject.team_membership_reservation(user_id="opaque-user", team_id="opaque-team"),
         value=membership,
         model_type=LiteLLM_TeamMembership,
     )
@@ -203,7 +211,7 @@ async def test_opaque_member_budget_lookup_fails_closed_when_budget_checks_are_s
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     await cache.async_set_cache(
-        key=team_membership_reservation_cache_key(user_id="member", team_id="team"),
+        key=AuthObject.team_membership_reservation(user_id="member", team_id="team"),
         value=LiteLLM_TeamMembership(user_id="member", team_id="team"),
         model_type=LiteLLM_TeamMembership,
     )
@@ -638,6 +646,50 @@ async def test_team_require_trace_id_skips_non_dict_team_metadata() -> None:
     assert await _run_team_trace_id_check(route="/v1/chat/completions", team_object=team) is True
 
 
+@pytest.mark.parametrize(
+    ("route", "registered_pass_through_endpoint"),
+    [("/anthropic/v1/messages", False), ("/configured-passthrough/infer", True)],
+    ids=["provider-pass-through", "registered-pass-through"],
+)
+@pytest.mark.parametrize("with_header", [False, True])
+@pytest.mark.asyncio
+async def test_team_required_customer_headers_apply_to_pass_through_routes(
+    route: str, registered_pass_through_endpoint: bool, with_header: bool
+) -> None:
+    run: Final = _run_team_trace_id_check(
+        route=route,
+        request_body={},
+        headers={"X-Tenant-ID": "tenant"} if with_header else {},
+        team_metadata={"required_customer_headers": ["X-Tenant-ID"]},
+        registered_pass_through_endpoint=registered_pass_through_endpoint,
+    )
+    if with_header:
+        assert await run is True
+        return
+    exc_info: Final[pytest.ExceptionInfo[ProxyException]]
+    with pytest.raises(ProxyException) as exc_info:
+        await run
+    assert (exc_info.value.code, exc_info.value.param) == (str(status.HTTP_403_FORBIDDEN), "X-Tenant-ID")
+
+
+class _ReadCountingHeaders(UserDict[str, str]):
+    reads = 0
+
+    def __getitem__(self, key: str) -> str:
+        self.reads += 1
+        return super().__getitem__(key)
+
+
+def test_duplicate_required_customer_headers_do_not_multiply_header_reads_or_admit_a_blank_header() -> None:
+    from litellm.proxy.auth.auth_checks import _missing_customer_header
+
+    headers: Final = _ReadCountingHeaders(
+        {**{f"x-extra-{index}": "value" for index in range(100)}, "hOsT": "gateway", "X-Tenant-ID": " \t "}
+    )
+    assert _missing_customer_header(headers, (*("Host" for _ in range(1000)), "X-Tenant-ID")) == "X-Tenant-ID"
+    assert headers.reads <= len(headers)
+
+
 @pytest.mark.parametrize("route", ("/lens/datasets", "/lens/tracing/keys"))
 def test_lens_management_does_not_require_an_inference_user_parameter(route: str) -> None:
     from starlette.requests import Request
@@ -674,7 +726,7 @@ async def test_get_end_user_object(customer_spend, customer_budget):
     _cache = UserApiKeyCache()
     _key = f"end_user_id:{end_user_id}"
     await _cache.async_set_cache(
-        key=_key,
+        key=AuthObject.end_user(end_user_id),
         value=end_user_obj,
         model_type=LiteLLM_EndUserTable,
     )
@@ -933,6 +985,7 @@ def shipped_routing_rules() -> Iterator[None]:
     [
         (["typesafe/*"], "jev-latest", True),
         (["typesafe/*"], "jev-1.14.0", True),
+        (["typesafe/*"], "jev-1.16.0", True),
         (["jev-latest"], "jev-latest", True),
         (["openai/*"], "jev-latest", False),
         (["typesafe/*"], "foo/jev-latest", False),
@@ -1521,6 +1574,321 @@ async def test_can_key_call_model_with_aliases(model, alias_map, expect_to_work)
             )
 
 
+_TEAM_ALIAS: Final = "team-alias"
+_TEAM_ALIAS_TARGET: Final = "openai/model-a"
+_TEAM_MODELS: Final = ("model-x", _TEAM_ALIAS_TARGET)
+
+
+def _deployment(model_name: str, model_info: Mapping[str, object] | None = None) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "test-api-key"},
+        "model_info": dict(model_info or {}),
+    }
+
+
+def _team_alias_router(
+    extra_deployments: Sequence[dict[str, object]] = (), model_group_alias: Mapping[str, str] | None = None
+) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            _deployment("model-x"),
+            _deployment(_TEAM_ALIAS_TARGET, {"access_groups": ["group-a"]}),
+            *extra_deployments,
+        ],
+        model_group_alias=dict(model_group_alias or {}),
+    )
+
+
+def _team_key(
+    models: Sequence[str],
+    team_models: Sequence[str] = _TEAM_MODELS,
+    team_alias_target: str = _TEAM_ALIAS_TARGET,
+    access_group_ids: Sequence[str] = (),
+) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        token="test-token",
+        team_id="team-1",
+        models=list(models),
+        team_models=list(team_models),
+        team_model_aliases={_TEAM_ALIAS: team_alias_target},
+        access_group_ids=list(access_group_ids),
+    )
+
+
+async def _key_denial(model: str | list[str], key: UserAPIKeyAuth, router: litellm.Router) -> tuple[object, object]:
+    from litellm.proxy.auth.auth_checks import can_key_call_model
+
+    with pytest.raises(ProxyException) as exc_info:
+        await can_key_call_model(model=model, llm_model_list=None, valid_token=key, llm_router=router)
+    return exc_info.value.type, exc_info.value.code
+
+
+@pytest.mark.asyncio
+async def test_can_key_call_model_denies_a_team_alias_like_its_target_when_the_key_models_exclude_both():
+    from litellm.proxy._types import ProxyErrorTypes
+
+    router: Final = _team_alias_router()
+    key: Final = _team_key(models=["model-x"])
+
+    alias_denial: Final = await _key_denial(_TEAM_ALIAS, key, router)
+
+    assert alias_denial == await _key_denial(_TEAM_ALIAS_TARGET, key, router)
+    assert alias_denial[0] == ProxyErrorTypes.key_model_access_denied
+
+
+@pytest.mark.asyncio
+async def test_can_key_call_model_denies_a_model_list_naming_a_team_alias_outside_the_key_models():
+    from litellm.proxy._types import ProxyErrorTypes
+
+    denial: Final = await _key_denial(["model-x", _TEAM_ALIAS], _team_key(models=["model-x"]), _team_alias_router())
+
+    assert denial[0] == ProxyErrorTypes.key_model_access_denied
+
+
+@pytest.mark.parametrize(
+    ("key_models", "team_models"),
+    [
+        ([_TEAM_ALIAS_TARGET], _TEAM_MODELS),
+        ([_TEAM_ALIAS], _TEAM_MODELS),
+        ([], _TEAM_MODELS),
+        (["all-team-models"], ("model-x",)),
+        (["openai/*"], _TEAM_MODELS),
+        (["group-a"], _TEAM_MODELS),
+        (["all-proxy-models"], _TEAM_MODELS),
+    ],
+    ids=["target", "alias-name", "empty", "all-team-models", "wildcard", "access-group", "all-proxy-models"],
+)
+@pytest.mark.asyncio
+async def test_can_key_call_model_allows_a_team_alias_the_key_models_cover(
+    key_models: list[str], team_models: tuple[str, ...]
+):
+    from litellm.proxy.auth.auth_checks import can_key_call_model
+
+    assert (
+        await can_key_call_model(
+            model=_TEAM_ALIAS,
+            llm_model_list=None,
+            valid_token=_team_key(models=key_models, team_models=team_models),
+            llm_router=_team_alias_router(),
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("extra_deployments", "model_group_alias", "team_alias_target", "allowed_key_models"),
+    [
+        (
+            [_deployment("model_name_team-1_abc", {"team_id": "team-1", "team_public_model_name": "team-model"})],
+            {},
+            "model_name_team-1_abc",
+            ["team-model"],
+        ),
+        ([], {"group-alias": _TEAM_ALIAS_TARGET}, "group-alias", [_TEAM_ALIAS_TARGET]),
+        ([], {}, "model_name_team-1_deleted", [_TEAM_ALIAS]),
+    ],
+    ids=["team-deployment-target", "router-alias-target", "deleted-team-deployment-target"],
+)
+@pytest.mark.asyncio
+async def test_can_key_call_model_checks_the_team_alias_where_it_dispatches(
+    extra_deployments: list[dict[str, object]],
+    model_group_alias: dict[str, str],
+    team_alias_target: str,
+    allowed_key_models: list[str],
+):
+    from litellm.proxy.auth.auth_checks import can_key_call_model
+
+    router: Final = _team_alias_router(extra_deployments, model_group_alias)
+    allowed_key: Final = _team_key(models=allowed_key_models, team_alias_target=team_alias_target)
+    denied_key: Final = _team_key(models=["model-x"], team_alias_target=team_alias_target)
+
+    assert (
+        await can_key_call_model(model=_TEAM_ALIAS, llm_model_list=None, valid_token=allowed_key, llm_router=router)
+        is True
+    )
+    with pytest.raises(ProxyException):
+        await can_key_call_model(model=_TEAM_ALIAS, llm_model_list=None, valid_token=denied_key, llm_router=router)
+
+
+def _sibling_alias_key(models: Sequence[str]) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        token="test-token",
+        team_id="team-1",
+        models=list(models),
+        team_models=list(_TEAM_MODELS),
+        team_model_aliases={"alias-1": "model_name_team-1_abc", "alias-2": "model_name_team-1_abc"},
+    )
+
+
+def _sibling_alias_router() -> litellm.Router:
+    return _team_alias_router(
+        [_deployment("model_name_team-1_abc", {"team_id": "team-1", "team_public_model_name": "team-model"})]
+    )
+
+
+@pytest.mark.parametrize("key_models", [["alias-1"], ["team-model"], ["model_name_team-1_abc"]])
+@pytest.mark.asyncio
+async def test_can_key_call_model_allows_a_team_alias_by_its_own_name_or_its_target(key_models: list[str]):
+    from litellm.proxy.auth.auth_checks import can_key_call_model
+
+    assert (
+        await can_key_call_model(
+            model="alias-1",
+            llm_model_list=None,
+            valid_token=_sibling_alias_key(key_models),
+            llm_router=_sibling_alias_router(),
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_can_key_call_model_does_not_accept_a_sibling_team_alias_for_the_requested_one():
+    from litellm.proxy._types import ProxyErrorTypes
+
+    denial: Final = await _key_denial("alias-1", _sibling_alias_key(["alias-2"]), _sibling_alias_router())
+
+    assert denial[0] == ProxyErrorTypes.key_model_access_denied
+
+
+@pytest.mark.parametrize(
+    ("model_group_alias", "model_alias_map"),
+    [({_TEAM_ALIAS: "model-x"}, {}), ({}, {_TEAM_ALIAS: "model-x"})],
+    ids=["router-alias", "global-alias"],
+)
+@pytest.mark.asyncio
+async def test_can_key_call_model_ignores_a_proxy_wide_alias_the_team_alias_overrides(
+    monkeypatch: pytest.MonkeyPatch, model_group_alias: dict[str, str], model_alias_map: dict[str, str]
+):
+    from litellm.proxy._types import ProxyErrorTypes
+
+    monkeypatch.setattr(litellm, "model_alias_map", model_alias_map)
+
+    denial: Final = await _key_denial(
+        _TEAM_ALIAS, _team_key(models=["model-x"]), _team_alias_router(model_group_alias=model_group_alias)
+    )
+
+    assert denial[0] == ProxyErrorTypes.key_model_access_denied
+
+
+@pytest.mark.parametrize(
+    ("model_group_alias", "model_alias_map"),
+    [({_TEAM_ALIAS: _TEAM_ALIAS_TARGET}, {}), ({}, {_TEAM_ALIAS: _TEAM_ALIAS_TARGET})],
+    ids=["router-alias", "global-alias"],
+)
+@pytest.mark.asyncio
+async def test_can_key_call_model_checks_the_proxy_wide_alias_a_deleted_team_alias_falls_back_to(
+    monkeypatch: pytest.MonkeyPatch, model_group_alias: dict[str, str], model_alias_map: dict[str, str]
+):
+    from litellm.proxy.auth.auth_checks import can_key_call_model
+
+    monkeypatch.setattr(litellm, "model_alias_map", model_alias_map)
+    router: Final = _team_alias_router(model_group_alias=model_group_alias)
+
+    assert (
+        await can_key_call_model(
+            model=_TEAM_ALIAS,
+            llm_model_list=None,
+            valid_token=_team_key(models=[_TEAM_ALIAS_TARGET], team_alias_target="model_name_team-1_deleted"),
+            llm_router=router,
+        )
+        is True
+    )
+    with pytest.raises(ProxyException):
+        await can_key_call_model(
+            model=_TEAM_ALIAS,
+            llm_model_list=None,
+            valid_token=_team_key(models=["model-x"], team_alias_target="model_name_team-1_deleted"),
+            llm_router=router,
+        )
+
+
+@pytest.mark.parametrize(("group_models", "allowed"), [([_TEAM_ALIAS_TARGET], True), (["model-y"], False)])
+@pytest.mark.asyncio
+async def test_can_key_call_model_access_group_fallback_bounds_a_team_alias(group_models: list[str], allowed: bool):
+    from litellm.proxy._types import LiteLLM_AccessGroupTable
+    from litellm.proxy.auth.auth_checks import cache_access_object, can_key_call_model, delete_cache_access_object
+    from litellm.proxy.proxy_server import user_api_key_cache
+
+    group_id: Final = f"ag-{uuid.uuid4()}"
+    await cache_access_object(
+        access_group_id=group_id,
+        access_group_table=LiteLLM_AccessGroupTable(
+            access_group_id=group_id, access_group_name=group_id, access_model_names=group_models
+        ),
+        user_api_key_cache=user_api_key_cache,
+    )
+    key: Final = _team_key(models=["model-x"], access_group_ids=[group_id])
+    try:
+        if allowed:
+            assert (
+                await can_key_call_model(
+                    model=_TEAM_ALIAS,
+                    llm_model_list=None,
+                    valid_token=key,
+                    llm_router=_team_alias_router(),
+                    prisma_client=MagicMock(spec=PrismaClient),
+                )
+                is True
+            )
+        else:
+            with pytest.raises(ProxyException):
+                await can_key_call_model(
+                    model=_TEAM_ALIAS,
+                    llm_model_list=None,
+                    valid_token=key,
+                    llm_router=_team_alias_router(),
+                    prisma_client=MagicMock(spec=PrismaClient),
+                )
+    finally:
+        await delete_cache_access_object(access_group_id=group_id, user_api_key_cache=user_api_key_cache)
+
+
+@pytest.mark.asyncio
+async def test_can_team_access_model_still_allows_its_own_team_alias():
+    assert (
+        await can_team_access_model(
+            model=_TEAM_ALIAS,
+            team_object=LiteLLM_TeamTable(team_id="team-1", models=["model-x"]),
+            llm_router=_team_alias_router(),
+            team_model_aliases={_TEAM_ALIAS: _TEAM_ALIAS_TARGET},
+        )
+        is True
+    )
+
+
+def _team_config_wildcard(team_id: str, access_group: str) -> dict[str, object]:
+    return {
+        "model_name": "vendor/*",
+        "litellm_params": {"model": "openai/*", "api_key": "test-api-key"},
+        "model_info": {"id": f"vendor-{team_id}", "team_id": team_id, "access_groups": [access_group]},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_team_model_limit_reads_only_the_config_wildcards_the_team_may_use():
+    router: Final = litellm.Router(
+        model_list=[_team_config_wildcard("team-x", "other-tag"), _team_config_wildcard("team-y", "my-tag")]
+    )
+
+    assert (
+        await can_team_access_model(
+            model="vendor/gpt-4o-mini",
+            team_object=LiteLLM_TeamTable(team_id="team-y", models=["my-tag"]),
+            llm_router=router,
+        )
+        is True
+    )
+    with pytest.raises(ProxyException) as exc_info:
+        await can_team_access_model(
+            model="vendor/gpt-4o-mini",
+            team_object=LiteLLM_TeamTable(team_id="team-x", models=["my-tag"]),
+            llm_router=router,
+        )
+    assert exc_info.value.type == ProxyErrorTypes.team_model_access_denied
+
+
 # ---------------------------------------------------------------------------
 # Access group cache helpers (_cache_access_object, _delete_cache_access_object)
 # ---------------------------------------------------------------------------
@@ -1532,7 +1900,7 @@ async def test_cache_access_object():
     from litellm.proxy._types import LiteLLM_AccessGroupTable
     from litellm.proxy.auth.auth_checks import cache_access_object
 
-    cache = DualCache()
+    cache = UserApiKeyCache()
     ag_id = "ag-test-123"
     ag_table = LiteLLM_AccessGroupTable(
         access_group_id=ag_id,
@@ -1544,7 +1912,7 @@ async def test_cache_access_object():
         access_group_table=ag_table,
         user_api_key_cache=cache,
     )
-    cached = await cache.async_get_cache(key=f"access_group_id:{ag_id}")
+    cached = await cache.async_get_cache(key=AuthObject.access_group(ag_id))
     assert cached is not None
     if isinstance(cached, dict):
         assert cached.get("access_group_id") == ag_id
@@ -1560,16 +1928,40 @@ async def test_delete_cache_access_object():
     from litellm.proxy._types import LiteLLM_AccessGroupTable
     from litellm.proxy.auth.auth_checks import delete_cache_access_object
 
-    cache = DualCache()
+    cache = UserApiKeyCache()
     ag_id = "ag-delete-test"
     ag_table = LiteLLM_AccessGroupTable(
         access_group_id=ag_id,
         access_group_name="to-delete",
     )
-    await cache.async_set_cache(key=f"access_group_id:{ag_id}", value=ag_table, ttl=60)
+    await cache.async_set_cache(key=AuthObject.access_group(ag_id), value=ag_table, ttl=60)
     await delete_cache_access_object(access_group_id=ag_id, user_api_key_cache=cache)
-    cached = await cache.async_get_cache(key=f"access_group_id:{ag_id}")
+    cached = await cache.async_get_cache(key=AuthObject.access_group(ag_id))
     assert cached is None
+
+
+@pytest.mark.asyncio
+async def test_delete_cache_access_object_drops_the_group_on_a_peer_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_AccessGroupTable
+    from litellm.proxy.auth.auth_checks import delete_cache_access_object
+    from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
+
+    handling: Final = UserApiKeyCache()
+    peer: Final = UserApiKeyCache()
+    key: Final = AuthObject.access_group("ag-peer")
+    for cache in (handling, peer):
+        await cache.async_set_cache(
+            key=key, value=LiteLLM_AccessGroupTable(access_group_id="ag-peer", access_group_name="peer"), ttl=60
+        )
+    invalidation, fake = channel(Worker(peer))
+    monkeypatch.setattr(proxy_server.proxy_config, "cache_invalidation", invalidation)
+
+    await delete_cache_access_object(access_group_id="ag-peer", user_api_key_cache=handling)
+
+    assert fake.published == [(key.key, None, None)]
+    assert await handling.async_get_cache(key=key) is None
+    assert await peer.async_get_cache(key=key) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1624,13 +2016,13 @@ async def test_get_resources_from_access_groups(resource_field, access_group_dat
             result = await get_models_from_access_groups(
                 access_group_ids=[access_group_data["access_group_id"]],
                 prisma_client=MagicMock(),
-                user_api_key_cache=DualCache(),
+                user_api_key_cache=UserApiKeyCache(),
             )
         else:
             result = await get_agent_ids_from_access_groups(
                 access_group_ids=[access_group_data["access_group_id"]],
                 prisma_client=MagicMock(),
-                user_api_key_cache=DualCache(),
+                user_api_key_cache=UserApiKeyCache(),
             )
         assert sorted(result) == sorted(expected)
 
@@ -1702,6 +2094,79 @@ async def test_can_team_access_model_access_group_ids_denied():
                 llm_router=None,
                 team_model_aliases=None,
             )
+
+
+def _router_with_one_shared_name_per_team_tag() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "dup-name",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake"},
+                "model_info": {"id": f"dup-name-{team_id}", "access_groups": [tag], "team_id": team_id},
+            }
+            for team_id, tag in (("team-x", "other-tag"), ("team-y", "my-tag"))
+        ],
+        model_group_alias={"dup-alias": "dup-name"},
+    )
+
+
+@pytest.mark.parametrize("model", ["dup-name", "dup-alias"])
+@pytest.mark.asyncio
+async def test_can_team_access_model_denies_alias_when_only_another_teams_deployment_has_the_tag(model: str) -> None:
+    team_object: Final = LiteLLM_TeamTable(team_id="team-x", models=["my-tag"])
+
+    with pytest.raises(ProxyException) as denied:
+        await can_team_access_model(
+            model=model,
+            team_object=team_object,
+            llm_router=_router_with_one_shared_name_per_team_tag(),
+        )
+
+    assert denied.value.type == ProxyErrorTypes.team_model_access_denied
+
+
+@pytest.mark.parametrize("model", ["dup-name", "dup-alias"])
+@pytest.mark.asyncio
+async def test_can_team_access_model_allows_alias_when_the_teams_own_deployment_has_the_tag(model: str) -> None:
+    team_object: Final = LiteLLM_TeamTable(team_id="team-y", models=["my-tag"])
+
+    assert (
+        await can_team_access_model(
+            model=model,
+            team_object=team_object,
+            llm_router=_router_with_one_shared_name_per_team_tag(),
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("model", ["another-teams-model", "openai/alias-to-another-teams-model"])
+@pytest.mark.asyncio
+async def test_can_team_access_model_denies_alias_to_another_teams_model_despite_a_wildcard_tag(model: str) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "fake"},
+                "model_info": {"id": "wildcard", "access_groups": ["wildcard-tag"]},
+            },
+            {
+                "model_name": "another-teams-model",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake"},
+                "model_info": {"id": "another-teams", "access_groups": ["other-tag"], "team_id": "team-x"},
+            },
+        ],
+        model_group_alias={"openai/alias-to-another-teams-model": "another-teams-model"},
+    )
+
+    with pytest.raises(ProxyException) as denied:
+        await can_team_access_model(
+            model=model,
+            team_object=LiteLLM_TeamTable(team_id="team-y", models=["wildcard-tag"]),
+            llm_router=router,
+        )
+
+    assert denied.value.type == ProxyErrorTypes.team_model_access_denied
 
 
 # ---------------------------------------------------------------------------
@@ -2079,7 +2544,9 @@ async def _db_service_call_types(hook: AsyncMock) -> tuple[str, ...]:
 async def test_get_user_object_cache_hit_emits_no_postgres_service_event(db_success_hook: AsyncMock) -> None:
     user_id: Final = f"cached-user-{uuid.uuid4()}"
     cache: Final = UserApiKeyCache()
-    await cache.async_set_cache(key=user_id, value=LiteLLM_UserTable(user_id=user_id, user_role="internal_user"))
+    await cache.async_set_cache(
+        key=AuthObject.user(user_id), value=LiteLLM_UserTable(user_id=user_id, user_role="internal_user")
+    )
 
     result: Final = await get_user_object(
         user_id=user_id,
@@ -2098,7 +2565,7 @@ async def test_get_org_object_cache_hit_emits_no_postgres_service_event(db_succe
     org_id: Final = f"cached-org-{uuid.uuid4()}"
     cache: Final = UserApiKeyCache()
     await cache.async_set_cache(
-        key=f"org_id:{org_id}",
+        key=AuthObject.org(org_id),
         value=LiteLLM_OrganizationTable(
             organization_id=org_id, budget_id="b", models=[], created_by="t", updated_by="t"
         ),
@@ -2622,114 +3089,80 @@ async def test_get_skill_names_from_access_groups_reads_cached_group_rows():
     ) == frozenset({"skill-a", "skill-b", "shared"})
 
 
-class _Pipeline:
-    def __init__(self, send: Callable[[Sequence[str]], Awaitable[None]]) -> None:
-        self._send = send
-        self._messages: list[str] = []
+class _GatedChannel(FakeChannel):
+    """Holds every bulk broadcast until ``release`` is set; ``sent`` is set once one went out."""
 
-    def publish(self, channel: str, message: str) -> "_Pipeline":
-        self._messages.append(message)
-        return self
+    release: asyncio.Event
+    sent: asyncio.Event
 
-    async def execute(self) -> None:
-        await self._send(tuple(self._messages))
-
-
-class _SlowPublishRedisClient:
-    def __init__(self) -> None:
-        self.published: list[str] = []
-
-    async def _send(self, messages: Sequence[str]) -> None:
-        await asyncio.sleep(0.001)
-        self.published.extend(messages)
-
-    async def publish(self, channel: str, message: str) -> int:
-        await self._send((message,))
-        return 1
-
-    def pipeline(self, transaction: bool = True) -> _Pipeline:
-        return _Pipeline(self._send)
-
-
-class _WedgedPublishRedisClient:
-    def __init__(self) -> None:
+    def __init__(self, released: bool = False) -> None:
+        super().__init__()
         self.release = asyncio.Event()
+        self.sent = asyncio.Event()
+        if released:
+            self.release.set()
 
-    async def _send(self, messages: Sequence[str]) -> None:
+    async def broadcast_evictions(self, cache_keys: Sequence[str]) -> None:
         await self.release.wait()
-
-    async def publish(self, channel: str, message: str) -> int:
-        await self._send((message,))
-        return 1
-
-    def pipeline(self, transaction: bool = True) -> _Pipeline:
-        return _Pipeline(self._send)
+        await super().broadcast_evictions(cache_keys)
+        self.sent.set()
 
 
-class _PubSubRedisCache:
-    namespace = None
+def _install_channel(monkeypatch: pytest.MonkeyPatch, handle: FakeChannel) -> None:
+    from litellm.proxy import proxy_server
 
-    def __init__(self, client: _SlowPublishRedisClient | _WedgedPublishRedisClient) -> None:
-        self._client = client
-
-    def init_pubsub_client(self) -> _SlowPublishRedisClient | _WedgedPublishRedisClient:
-        return self._client
-
-
-async def _drain_publishes() -> None:
-    await asyncio.gather(*pubsub_module._pending_publishes)  # pyright: ignore[reportPrivateUsage]  # drain module-level tasks
+    monkeypatch.setattr(proxy_server.proxy_config, "cache_invalidation", CacheInvalidation(handle))
 
 
 @pytest.mark.asyncio
-async def test_evicting_more_keys_than_the_publisher_holds_pending_broadcasts_every_one(
+async def test_evicting_more_keys_than_the_publisher_holds_pending_broadcasts_every_one_in_one_batch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(pubsub_module, "_in_flight_publishes", asyncio.Semaphore(16))
-    monkeypatch.setattr(pubsub_module, "_pending_publishes", set())
-    client = _SlowPublishRedisClient()
-    hashed_tokens: Final = tuple(f"token-{index}" for index in range(pubsub_module._MAX_PENDING_PUBLISHES + 476))  # pyright: ignore[reportPrivateUsage]  # the cap under test
+    handle: Final = FakeChannel()
+    _install_channel(monkeypatch, handle)
+    hashed_tokens: Final = tuple(f"token-{index}" for index in range(1500))
 
-    with patch(
-        "litellm.proxy.common_utils.auth_cache_invalidation_pubsub.coordination_redis_cache",
-        return_value=_PubSubRedisCache(client),
-    ):
-        await delete_cache_key_objects(
-            hashed_tokens=hashed_tokens, user_api_key_cache=UserApiKeyCache(), proxy_logging_obj=None
-        )
-        await _drain_publishes()
+    await delete_cache_key_objects(
+        hashed_tokens=hashed_tokens, user_api_key_cache=UserApiKeyCache(), proxy_logging_obj=None
+    )
 
-    assert {json.loads(message)["cache_key"] for message in client.published} == set(hashed_tokens)
+    assert handle.bulk == [
+        (*hashed_tokens, *(AuthObject.customer_app_key_resource(token).key for token in hashed_tokens))
+    ]
 
 
 @pytest.mark.asyncio
-async def test_bulk_eviction_clears_this_worker_before_waiting_on_a_wedged_redis(
+async def test_bulk_eviction_clears_this_worker_before_waiting_on_a_wedged_broadcast(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(pubsub_module, "_in_flight_publishes", asyncio.Semaphore(16))
-    monkeypatch.setattr(pubsub_module, "_pending_publishes", set())
-    monkeypatch.setattr(pubsub_module, "_BULK_EVICTION_WAIT_SECONDS", 0.5)
-    client = _WedgedPublishRedisClient()
-    cache: Final = UserApiKeyCache(key_object_in_memory_cache=InMemoryCache(max_size_in_memory=2_000))
-    hashed_tokens: Final = tuple(hashlib.sha256(f"token-{index}".encode()).hexdigest() for index in range(600))
+    handle: Final = _GatedChannel()
+    _install_channel(monkeypatch, handle)
+    cache: Final = UserApiKeyCache(max_size_in_memory=2_000)
+    hashed_tokens: Final = tuple(
+        hashlib.sha256(f"token-{index}".encode()).hexdigest()
+        for index in range(600)
+    )
     for hashed_token in hashed_tokens:
-        cache.set_local(hashed_token, {"token": hashed_token}, None)
-    seeded: Final = tuple(token for token in hashed_tokens if cache.get_local(token) is not None)
+        cache.set_local(AuthObject.virtual_key(hashed_token), {"token": hashed_token}, None)
+    seeded: Final = tuple(
+        token for token in hashed_tokens if cache.get_local(AuthObject.virtual_key(token)) is not None
+    )
 
-    with patch(
-        "litellm.proxy.common_utils.auth_cache_invalidation_pubsub.coordination_redis_cache",
-        return_value=_PubSubRedisCache(client),
-    ):
-        eviction: Final = asyncio.create_task(
-            delete_cache_key_objects(hashed_tokens=hashed_tokens, user_api_key_cache=cache, proxy_logging_obj=None)
-        )
-        await asyncio.sleep(0.05)
-        still_cached: Final = tuple(token for token in seeded if cache.get_local(token) is not None)
-        client.release.set()
-        await eviction
-        await _drain_publishes()
+    eviction: Final = asyncio.create_task(
+        delete_cache_key_objects(hashed_tokens=hashed_tokens, user_api_key_cache=cache, proxy_logging_obj=None)
+    )
+    await asyncio.sleep(0.05)
+    still_cached: Final = tuple(
+        token for token in seeded if cache.get_local(AuthObject.virtual_key(token)) is not None
+    )
+    handle.release.set()
+    await eviction
 
     assert seeded == hashed_tokens
     assert still_cached == ()
+    assert handle.bulk == [
+        (*hashed_tokens, *(AuthObject.customer_app_key_resource(token).key for token in hashed_tokens))
+    ]
 
 
 class _AuthRedisCache:
@@ -2762,40 +3195,30 @@ class _AuthRedisCache:
 async def test_bulk_eviction_clears_the_redis_copies_before_waiting_on_a_wedged_broadcast(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(pubsub_module, "_in_flight_publishes", asyncio.Semaphore(16))
-    monkeypatch.setattr(pubsub_module, "_pending_publishes", set())
-    monkeypatch.setattr(pubsub_module, "_BULK_EVICTION_WAIT_SECONDS", 0.5)
-    client = _WedgedPublishRedisClient()
-    hashed_tokens: Final = tuple(hashlib.sha256(f"token-{index}".encode()).hexdigest() for index in range(600))
+    handle: Final = _GatedChannel()
+    _install_channel(monkeypatch, handle)
+    hashed_tokens: Final = tuple(
+        hashlib.sha256(f"token-{index}".encode()).hexdigest()
+        for index in range(600)
+    )
     cache, redis = shared_cache(FakeAuthCache(redis={token: {"token": token} for token in hashed_tokens}))
     for hashed_token in hashed_tokens:
-        cache.set_local(hashed_token, {"token": hashed_token}, None)
+        cache.set_local(AuthObject.virtual_key(hashed_token), {"token": hashed_token}, None)
 
-    with patch(
-        "litellm.proxy.common_utils.auth_cache_invalidation_pubsub.coordination_redis_cache",
-        return_value=_PubSubRedisCache(client),
-    ):
-        eviction: Final = asyncio.create_task(
-            delete_cache_key_objects(hashed_tokens=hashed_tokens, user_api_key_cache=cache, proxy_logging_obj=None)
-        )
-        await asyncio.sleep(0.05)
-        refilled: Final = [token for token in hashed_tokens if await cache.async_get_cache(key=token) is not None]
-        client.release.set()
-        await eviction
-        await _drain_publishes()
+    eviction: Final = asyncio.create_task(
+        delete_cache_key_objects(hashed_tokens=hashed_tokens, user_api_key_cache=cache, proxy_logging_obj=None)
+    )
+    await asyncio.sleep(0.05)
+    refilled: Final = [
+        token
+        for token in hashed_tokens
+        if await cache.async_get_cache(key=AuthObject.virtual_key(token)) is not None
+    ]
+    handle.release.set()
+    await eviction
 
     assert refilled == []
     assert redis.redis == {}
-
-
-class _SignallingPublishRedisClient(_SlowPublishRedisClient):
-    def __init__(self) -> None:
-        super().__init__()
-        self.sent = asyncio.Event()
-
-    async def _send(self, messages: Sequence[str]) -> None:
-        await super()._send(messages)
-        self.sent.set()
 
 
 class _DeleteAfterBroadcastRedisCache(_AuthRedisCache):
@@ -2813,27 +3236,23 @@ class _DeleteAfterBroadcastRedisCache(_AuthRedisCache):
 async def test_bulk_eviction_broadcasts_while_the_usage_cache_redis_is_wedged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(pubsub_module, "_in_flight_publishes", asyncio.Semaphore(16))
-    monkeypatch.setattr(pubsub_module, "_pending_publishes", set())
-    client: Final = _SignallingPublishRedisClient()
-    usage_redis: Final = _DeleteAfterBroadcastRedisCache(broadcast_sent=client.sent)
+    handle: Final = _GatedChannel(released=True)
+    _install_channel(monkeypatch, handle)
+    usage_redis: Final = _DeleteAfterBroadcastRedisCache(broadcast_sent=handle.sent)
     proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=None)
     proxy_logging_obj.internal_usage_cache = InternalUsageCache(
         dual_cache=DualCache(redis_cache=usage_redis)  # pyright: ignore[reportArgumentType]  # a dict-backed fake of the Redis layer
     )
     hashed_tokens: Final = ("token-a", "token-b")
 
-    with patch(
-        "litellm.proxy.common_utils.auth_cache_invalidation_pubsub.coordination_redis_cache",
-        return_value=_PubSubRedisCache(client),
-    ):
-        await delete_cache_key_objects(
-            hashed_tokens=hashed_tokens, user_api_key_cache=UserApiKeyCache(), proxy_logging_obj=proxy_logging_obj
-        )
-        await _drain_publishes()
+    await delete_cache_key_objects(
+        hashed_tokens=hashed_tokens, user_api_key_cache=UserApiKeyCache(), proxy_logging_obj=proxy_logging_obj
+    )
 
     assert usage_redis.finished
-    assert {json.loads(message)["cache_key"] for message in client.published} == set(hashed_tokens)
+    assert handle.bulk == [
+        (*hashed_tokens, *(AuthObject.customer_app_key_resource(token).key for token in hashed_tokens))
+    ]
 
 
 @pytest.mark.parametrize("route", ("/v1/chat/completions", "/queue/chat/completions"))

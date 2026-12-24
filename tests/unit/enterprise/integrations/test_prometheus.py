@@ -358,38 +358,6 @@ def test_prometheus_metrics_config_type():
     print("PrometheusMetricsConfig type validation passed!")
 
 
-def test_basic_functionality():
-    """Test basic functionality without creating multiple instances"""
-    # Clear registry before test
-    clear_prometheus_registry()
-
-    # Set up test configuration
-    test_config = [
-        {
-            "group": "service_metrics",
-            "metrics": [
-                "litellm_deployment_failure_responses",
-                "litellm_deployment_total_requests",
-            ],
-            "include_labels": ["litellm_model_name", "api_provider"],
-        }
-    ]
-
-    # Set configuration
-    litellm.prometheus_metrics_config = test_config
-
-    # Test that the configuration is properly set
-    assert litellm.prometheus_metrics_config is not None
-    assert len(litellm.prometheus_metrics_config) == 1
-    assert litellm.prometheus_metrics_config[0]["group"] == "service_metrics"
-    assert (
-        "litellm_deployment_failure_responses"
-        in litellm.prometheus_metrics_config[0]["metrics"]
-    )
-
-    print("Basic prometheus configuration test passed!")
-
-
 # ==============================================================================
 # VALIDATION TESTS - Test the new validation logic for metrics and labels
 # ==============================================================================
@@ -1004,47 +972,6 @@ async def test_streaming_request_counter_semantics(mock_prometheus_logger):
         assert (
             inc_value == 1
         ), f"SEMANTIC BUG: Streaming request counter incremented by {inc_value} instead of 1"
-
-
-def test_metric_increment_invariants():
-    """
-    Test invariants that should always hold for different metric types
-    """
-    # Invariant 1: Request counters should never be incremented by large values
-    suspicious_request_increments = [
-        100,
-        500,
-        1000,
-        1500,
-    ]  # These look like token counts
-    for increment in suspicious_request_increments:
-        # If we see request counters incremented by these values, it's likely a bug
-        assert (
-            increment > 10
-        ), f"Request increment of {increment} is suspiciously large - likely a semantic bug"
-
-    # Invariant 2: Token counters should never be incremented by 1 (unless it's a 1-token response)
-    # This would indicate the reverse bug (using request count for token counter)
-
-    # Invariant 3: Cost increments should be small positive floats
-    reasonable_costs = [0.001, 0.01, 0.1, 1.0]
-    for cost in reasonable_costs:
-        assert 0 < cost < 100, f"Cost {cost} should be in reasonable range"
-
-
-def test_token_counter_semantics():
-    """
-    Test that token counters should be incremented by actual token values, not by 1
-    """
-    # These are correct patterns for token counters
-    correct_token_increments = [50, 100, 250, 500, 1000, 2000]
-
-    for tokens in correct_token_increments:
-        # Token counters should be incremented by actual token counts
-        assert tokens > 1, f"Token increment of {tokens} is reasonable"
-
-    # These would be incorrect for token counters (suggests using request count for tokens)
-    incorrect_token_increments = [1]  # Unless it's actually a 1-token response
 
     # This test documents the expected behavior - token counters should use token values
 

@@ -767,6 +767,44 @@ class TestResponsesAPIHooks:
             assert result is response
 
     @pytest.mark.asyncio
+    async def test_post_call_responses_api_scans_a_compaction_summary(self):
+        """A compaction item's summary is model output too, so it must be DLP-scanned."""
+        from litellm.responses.litellm_completion_transformation.compaction_items import (
+            summary_only_compaction_content,
+        )
+        from litellm.types.llms.openai import ResponsesAPIResponse
+
+        guardrail = _make_guardrail()
+        response = ResponsesAPIResponse(
+            id="resp-compaction",
+            created_at=0,
+            output=[
+                {
+                    "type": "compaction",
+                    "id": "cmp_1",
+                    "encrypted_content": summary_only_compaction_content(
+                        "The user shared card 4111-1111-1111-1111."
+                    ),
+                }
+            ],
+        )
+
+        async def block_card_numbers(**kwargs: object) -> dict[str, object]:
+            if "4111-1111-1111-1111" in str(kwargs["text"]):
+                raise HTTPException(status_code=400, detail="blocked by Purview")
+            return {"policyActions": []}
+
+        with patch.object(guardrail, "_check_content", side_effect=block_card_numbers):
+            with pytest.raises(HTTPException) as exc_info:
+                await guardrail.async_post_call_success_hook(
+                    data={},
+                    user_api_key_dict=UserAPIKeyAuth(api_key="test", user_id="user-123"),
+                    response=response,
+                )
+
+        assert exc_info.value.status_code == 400
+
+    @pytest.mark.asyncio
     async def test_post_call_responses_api_empty_output_skips(self):
         """Post-call hook must not call _check_content when output has no text."""
         from litellm.types.llms.openai import ResponsesAPIResponse
@@ -2180,6 +2218,36 @@ class TestCompletionResponseTextPartsToolCalls:
         parts = guardrail._completion_response_text_parts(response)
         assert any('{"secret": "hunter2"}' in p for p in parts)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", (False, True), ids=("non-streaming", "streaming"))
+    async def test_responses_api_custom_tool_call_input_is_scanned(self, streaming: bool) -> None:
+        from litellm.types.llms.openai import ResponseCompletedEvent, ResponsesAPIResponse
+
+        guardrail: Final = _make_guardrail()
+        key: Final = UserAPIKeyAuth(api_key="test", user_id="user-123")
+        call: Final = {
+            "type": "custom_tool_call",
+            "id": "ctc-1",
+            "call_id": "call-1",
+            "name": "exec",
+            "input": "echo 123-45-6789",
+        }
+        response: Final = ResponsesAPIResponse(id="resp-ctc-1", created_at=0, output=[call])
+
+        async def events():
+            yield ResponseCompletedEvent(type="response.completed", response=response)
+
+        with patch.object(guardrail, "_check_content", new_callable=AsyncMock) as mock_check:
+            if streaming:
+                stream: Final = guardrail.async_post_call_streaming_iterator_hook(
+                    user_api_key_dict=key, response=events(), request_data={}
+                )
+                assert len([event async for event in stream]) == 1
+            else:
+                await guardrail.async_post_call_success_hook(data={}, user_api_key_dict=key, response=response)
+
+        assert [call.kwargs["text"] for call in mock_check.call_args_list] == ["echo 123-45-6789"]
+
     def test_responses_api_claude_hosted_web_fetch_url_included(self):
         from openai.types.responses import ResponseFunctionWebSearch
         from openai.types.responses.response_function_web_search import ActionOpenPage
@@ -2727,6 +2795,62 @@ class TestStreamingIteratorHook:
             assert chunks == [created_event, completed_event]
 
     @pytest.mark.asyncio
+    async def test_streaming_responses_api_scans_a_compaction_summary(self):
+        """A streamed compaction item's summary must be DLP-scanned before any event is released."""
+        from litellm.responses.litellm_completion_transformation.compaction_items import (
+            summary_only_compaction_content,
+        )
+        from litellm.types.llms.openai import (
+            ResponseCompletedEvent,
+            ResponsesAPIResponse,
+            ResponsesAPIStreamEvents,
+        )
+
+        guardrail = _make_guardrail()
+        completed_event = ResponseCompletedEvent(
+            type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
+            response=ResponsesAPIResponse(
+                id="resp-compaction-stream",
+                created_at=0,
+                output=[
+                    {
+                        "type": "compaction",
+                        "id": "cmp_2",
+                        "encrypted_content": summary_only_compaction_content(
+                            "The user shared card 4111-1111-1111-1111."
+                        ),
+                    }
+                ],
+            ),
+        )
+
+        async def fake_response_stream():
+            yield completed_event
+
+        with patch.object(
+            guardrail, "_check_content", new_callable=AsyncMock
+        ) as mock_check:
+            mock_check.return_value = {"policyActions": []}
+
+            chunks = [
+                chunk
+                async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+                    user_api_key_dict=UserAPIKeyAuth(
+                        api_key="test", user_id="user-123"
+                    ),
+                    response=fake_response_stream(),
+                    request_data={},
+                )
+            ]
+
+            mock_check.assert_called_once()
+            assert (
+                mock_check.call_args.kwargs["text"]
+                == "The user shared card 4111-1111-1111-1111."
+            )
+            assert chunks == [completed_event]
+
+    @pytest.mark.asyncio
     async def test_streaming_responses_api_violation_blocks_before_yield(self):
         """Responses API stream with a DLP violation must raise before any chunk is yielded."""
         from litellm.types.llms.openai import (
@@ -2851,3 +2975,30 @@ def test_should_block_rejects_a_policy_action_whose_odata_type_is_not_text(odata
 
     with pytest.raises(TypeError, match=f"argument of type '{type(odata_type).__name__}'"):
         PurviewGuardrailBase._should_block(response)
+
+
+def test_get_prompt_text_for_dlp_includes_reasoning_content_and_thinking_blocks() -> None:
+    guardrail: Final = _make_guardrail()
+    scanned: Final = guardrail.get_prompt_text_for_dlp(
+        [
+            {"role": "user", "content": "Hello"},
+            {
+                "role": "assistant",
+                "content": "Checking.",
+                "reasoning_content": "secret-reasoning-111",
+                "thinking_blocks": [{"type": "thinking", "thinking": "secret-thinking-222"}],
+            },
+            {
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "secret-inline-333"}, {"type": "text", "text": "Done."}],
+            },
+        ]
+    )
+
+    assert scanned is not None
+    assert "secret-reasoning-111" in scanned
+    assert "secret-thinking-222" in scanned
+    assert "secret-inline-333" in scanned
+    assert PurviewGuardrailBase._extract_reasoning_text_from_message(
+        {"role": "assistant", "thinking_blocks": ({"type": "thinking", "thinking": "secret-tuple-444"},)}
+    ) == ("secret-tuple-444",)

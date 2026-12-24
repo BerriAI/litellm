@@ -35,7 +35,7 @@ pub(super) fn project(
     py: Python<'_>,
     arguments: &Bound<'_, PyDict>,
 ) -> PyResult<ResponsesCall> {
-    let mut call = host.project(py, arguments, "input")?;
+    let mut call = host.project_call(py, arguments, "input")?;
     ids::restore_input(&mut call.input);
     let optional_params = call
         .params
@@ -103,6 +103,7 @@ fn id_scope(
 impl PythonBinding for ResponsesPythonHost {
     type Protocol = Responses;
     type Failure = PyErr;
+    type Decoded = ResponsesCall;
 
     fn decode_request(
         &mut self,
@@ -116,7 +117,7 @@ impl PythonBinding for ResponsesPythonHost {
             .get("stream")
             .is_some_and(|value| value == &serde_json::Value::Bool(true))
         {
-            return Err(InvokeError::Native(Error::Declined(Decline::new(
+            return Err(InvokeError::Rust(Error::Declined(Decline::new(
                 "native Python responses streaming",
             ))));
         }

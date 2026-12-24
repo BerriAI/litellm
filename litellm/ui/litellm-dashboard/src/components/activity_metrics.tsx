@@ -17,12 +17,13 @@ import { Panel, Stat } from "@/app/(dashboard)/usage/_components/components/over
 import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
 import { providerForModel } from "@/app/(dashboard)/usage/_components/components/overview/modelProvider";
 import { cn } from "@/lib/cva.config";
-import { Activity, ChevronDown, Coins, Database, KeyRound, Timer } from "lucide-react";
+import { Activity, ChevronDown, Coins, KeyRound, Timer } from "lucide-react";
 import React, { type ReactNode, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import i18n from "@/i18n/i18n";
 import { Team } from "./key_team_helpers/key_list";
 import KeyModelUsageView from "./UsagePage/components/KeyModelUsageView";
+import { CacheHitRateTooltip, PromptCachingPanel } from "./UsagePage/components/PromptCachingPanel";
 import { keyActivityLabel } from "./UsagePage/keyActivityLabel";
 import type { ModelTopKeysResponse } from "./UsagePage/dailyActivityApi";
 import { DailyData, KeyMetricWithMetadata, ModelActivityData, TopModelData } from "./UsagePage/types";
@@ -42,37 +43,44 @@ const BRAND: ChartColor = "#2b3fd6";
 const TOKEN_CATEGORIES = ["metrics.prompt_tokens", "metrics.completion_tokens", "metrics.total_tokens"] as const;
 const TOKEN_COLORS: readonly ChartColor[] = ["blue", "cyan", "indigo"];
 const REQUEST_CATEGORIES = ["metrics.successful_requests", "metrics.failed_requests"] as const;
-const CACHE_CATEGORIES = ["metrics.cache_read_input_tokens", "metrics.cache_creation_input_tokens"] as const;
 const CHART_CLASS = "mt-1 h-56";
+
+export { CacheHitRateTooltip };
 
 const modelAverageResponseTimeMs = (metrics: ModelActivityData): number | null =>
   averageResponseTimeMs(metrics.total_response_time_ms ?? 0, metrics.total_timed_requests ?? 0);
 
 const formatSpend = (value: number) => `$${formatNumberWithCommas(value, 2, true)}`;
 
-export const ResponseTimeTooltip = ({ active, payload, label }: ChartTooltipProps) => (
-  <ValueTooltip
-    active={active}
-    payload={payload?.map((item) => ({ ...item, name: formatCategoryName(String(item.dataKey ?? "")) }))}
-    label={label}
-    valueFormatter={formatResponseTime}
-  />
-);
+export const ResponseTimeTooltip = ({ active, payload, label }: ChartTooltipProps) => {
+  const { t } = useTranslation();
+  return (
+    <ValueTooltip
+      active={active}
+      payload={payload?.map((item) => ({ ...item, name: formatCategoryName(String(item.dataKey ?? ""), t) }))}
+      label={label}
+      valueFormatter={formatResponseTime}
+    />
+  );
+};
 
-const SeriesKey = ({ categories, colors }: { categories: readonly string[]; colors: readonly ChartColor[] }) => (
-  <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
-    {categories.map((category, idx) => (
-      <span key={category} className="flex items-center gap-1.5 text-xs text-muted-foreground">
-        <span
-          aria-hidden="true"
-          className="size-2 shrink-0 rounded-[2px]"
-          style={{ backgroundColor: chartColorValue(colors[idx % colors.length]) }}
-        />
-        {formatCategoryName(category)}
-      </span>
-    ))}
-  </div>
-);
+const SeriesKey = ({ categories, colors }: { categories: readonly string[]; colors: readonly ChartColor[] }) => {
+  const { t } = useTranslation();
+  return (
+    <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
+      {categories.map((category, idx) => (
+        <span key={category} className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <span
+            aria-hidden="true"
+            className="size-2 shrink-0 rounded-[2px]"
+            style={{ backgroundColor: chartColorValue(colors[idx % colors.length]) }}
+          />
+          {formatCategoryName(category, t)}
+        </span>
+      ))}
+    </div>
+  );
+};
 
 /** A stat value kept as a heading so it stays addressable by its accessible name. */
 const StatValue = ({ children }: { children: ReactNode }) => <h4 className="truncate">{children}</h4>;
@@ -322,6 +330,7 @@ export const ModelSection = ({
           data={metrics.daily_data}
           index="date"
           categories={["metrics.spend"]}
+          categoryLabels={{ "metrics.spend": t("activityMetrics.series.spend") }}
           colors={[BRAND]}
           maxBarSize={28}
           valueFormatter={formatSpend}
@@ -378,6 +387,7 @@ export const ModelSection = ({
               colors={[BRAND]}
               valueFormatter={formatResponseTime}
               customTooltip={ResponseTimeTooltip}
+              showDots={metrics.daily_data.filter((day) => day.metrics.avg_response_time_ms != null).length === 1}
               connectNulls={true}
               showLegend={false}
             />
@@ -400,36 +410,7 @@ export const ModelSection = ({
           />
         </Panel>
 
-        {!hidePromptCachingMetrics && (
-          <Panel
-            icon={Database}
-            title={t("activityMetrics.panels.promptCaching")}
-            action={<SeriesKey categories={CACHE_CATEGORIES} colors={["cyan", "purple"]} />}
-          >
-            <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-xs tabular-nums text-muted-foreground">
-              <p>
-                {t("activityMetrics.panels.cacheRead", {
-                  tokens: metrics.total_cache_read_input_tokens?.toLocaleString() || 0,
-                })}
-              </p>
-              <p>
-                {t("activityMetrics.panels.cacheCreation", {
-                  tokens: metrics.total_cache_creation_input_tokens?.toLocaleString() || 0,
-                })}
-              </p>
-            </div>
-            <AreaChart
-              className={cn(CHART_CLASS, "mt-3")}
-              data={metrics.daily_data}
-              index="date"
-              categories={CACHE_CATEGORIES}
-              colors={["cyan", "purple"]}
-              valueFormatter={valueFormatter}
-              customTooltip={CustomTooltip}
-              showLegend={false}
-            />
-          </Panel>
-        )}
+        {!hidePromptCachingMetrics && <PromptCachingPanel metrics={metrics} />}
       </div>
     </div>
   );

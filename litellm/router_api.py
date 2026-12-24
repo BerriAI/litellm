@@ -37,12 +37,13 @@ import hashlib
 import inspect
 import json
 import warnings
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, overload
 
+from litellm.litellm_core_utils.attribute_shapes import require_attributes
 from litellm.router_config import detached
 
 if TYPE_CHECKING:
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
 
     from litellm.caching.caching import DualCache, RedisCache
     from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+    from litellm.litellm_core_utils.model_cost_table import ModelCostVersion
     from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
     from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -178,7 +180,9 @@ GroupField: TypeAlias = Literal[
     "service_tiers",
     "pinned_reasoning_efforts",
     "max_input_tokens",
+    "codex_priority",
     "deployment_model_info",
+    "supported_endpoints",
     "token_limits",
     "listing_info",
 ]
@@ -292,6 +296,7 @@ ROUTER_INIT_ARGS: Final[tuple[str, ...]] = (
     "fallback_rate_limit_check",
     "auto_router_capability_limit",
     "session_affinity_repin_on_failover",
+    "enable_cross_model_group_collision_check",
 )
 
 
@@ -318,6 +323,13 @@ def fallback_chain(
     from litellm.router_utils.fallback_event_handlers import get_fallback_model_group
 
     return get_fallback_model_group(fallbacks=fallbacks, model_group=model_group)
+
+
+def fallback_target_name(target: object) -> str | None:
+    """The model group a fallback target names, whether it is a bare string or a ``{"model": ...}`` entry."""
+    from litellm.router_utils.fallback_event_handlers import fallback_target_name as target_name
+
+    return target_name(target)
 
 
 def request_fallback_chain(
@@ -371,6 +383,9 @@ class _RegistryHost(Protocol):
 
     @property
     def _registry_version(self) -> int: ...
+
+    @property
+    def _deployment_prices_version(self) -> "ModelCostVersion": ...
 
     @property
     def _core_model_list(self) -> "HostedModelList": ...
@@ -441,7 +456,7 @@ class _RegistryHost(Protocol):
         id: str | None = None,
     ) -> "ModelMapInfo": ...
 
-    def _core_get_discovered_model_info(self, model_id: str | None) -> Mapping[str, int]: ...
+    def _core_get_discovered_model_info(self, model_id: str | None, model: str | None = None) -> Mapping[str, int]: ...
 
     def _core_get_model_list(
         self, model_name: str | None = None, team_id: str | None = None
@@ -547,13 +562,23 @@ class _RegistryHost(Protocol):
         self, model_name: str, team_id: str | None = None
     ) -> tuple[int | None, ...]: ...
 
+    def _core_get_configured_codex_priorities(
+        self, model_name: str, team_id: str | None = None
+    ) -> tuple[int | None, ...]: ...
+
     def _core_get_routable_deployment_model_info(
         self, model_name: str, team_id: str | None = None
     ) -> "tuple[ModelMapInfo | None, ...]": ...
 
+    def _core_get_routable_supported_endpoints(
+        self, model_name: str, team_id: str | None = None
+    ) -> tuple[tuple[str, ...] | None, ...]: ...
+
     def _core_get_configured_token_limits(self, model_name: str) -> tuple[int | None, int | None]: ...
 
-    def _core_get_model_listing_info(self, model_name: str) -> "DeploymentModelListingInfo | None": ...
+    def _core_get_model_listing_info(
+        self, model_name: str, team_id: str | None = None
+    ) -> "DeploymentModelListingInfo | None": ...
 
     def get_routing_group(self, model_name: str) -> "RoutingGroup | None": ...
 
@@ -596,6 +621,10 @@ class RouterRegistry:
     @property
     def version(self) -> int:
         return self._router._registry_version
+
+    @property
+    def prices_version(self) -> "ModelCostVersion":
+        return self._router._deployment_prices_version
 
     # -- one deployment -------------------------------------------------------------------------
 
@@ -640,9 +669,12 @@ class RouterRegistry:
             deployment=deployment, received_model_name=received_model_name, id=id
         )
 
-    def discovered_model_info(self, id: str | None) -> Mapping[str, int]:
-        """Limits discovered from the provider for a deployment (was ``get_discovered_model_info``)."""
-        return self._router._core_get_discovered_model_info(id)
+    def discovered_model_info(self, id: str | None, model: str | None = None) -> Mapping[str, int]:
+        """Limits discovered from the provider for a deployment (was ``get_discovered_model_info``).
+
+        ``model`` is the concrete model a wildcard deployment serves, which selects its row in the catalog.
+        """
+        return self._router._core_get_discovered_model_info(id, model)
 
     def zero_cost(self) -> Mapping[str, bool] | None:
         """The per-deployment zero-cost lookup the auth checks read (was ``_zero_cost_cache``)."""
@@ -1196,7 +1228,7 @@ class RouterRegistry:
         self,
         name: str,
         *,
-        field: Literal["max_input_tokens"],
+        field: Literal["max_input_tokens", "codex_priority"],
         include_hidden: bool = False,
         team_id: str | None = None,
     ) -> tuple[int | None, ...]: ...
@@ -1210,6 +1242,16 @@ class RouterRegistry:
         include_hidden: bool = False,
         team_id: str | None = None,
     ) -> "tuple[ModelMapInfo | None, ...]": ...
+
+    @overload
+    def group(
+        self,
+        name: str,
+        *,
+        field: Literal["supported_endpoints"],
+        include_hidden: bool = False,
+        team_id: str | None = None,
+    ) -> tuple[tuple[str, ...] | None, ...]: ...
 
     @overload
     def group(
@@ -1250,7 +1292,11 @@ class RouterRegistry:
         - ``service_tiers``: (was ``get_configured_service_tiers``)
         - ``pinned_reasoning_efforts``: the ``reasoning_effort`` each routable deployment pins
         - ``max_input_tokens``: each routable deployment's own ``model_info.max_input_tokens``
+        - ``codex_priority``: each routable deployment's own ``model_info.codex_priority``, the
+          wildcard routes' for a name only a wildcard serves
         - ``deployment_model_info``: each routable deployment's model info, merged with the pricing map
+        - ``supported_endpoints``: each routable deployment's own ``model_info.supported_endpoints``, else its
+          underlying model's catalog list, never one another deployment of that model declared
         """
         r: Final = self._router
         if field == "info":
@@ -1267,12 +1313,16 @@ class RouterRegistry:
             return r._core_get_pinned_reasoning_efforts(name, team_id=team_id)
         if field == "max_input_tokens":
             return r._core_get_configured_max_input_tokens(name, team_id=team_id)
+        if field == "codex_priority":
+            return r._core_get_configured_codex_priorities(name, team_id=team_id)
         if field == "deployment_model_info":
             return r._core_get_routable_deployment_model_info(name, team_id=team_id)
+        if field == "supported_endpoints":
+            return r._core_get_routable_supported_endpoints(name, team_id=team_id)
         if field == "token_limits":
             return r._core_get_configured_token_limits(name)
         if field == "listing_info":
-            return r._core_get_model_listing_info(name)
+            return r._core_get_model_listing_info(name, team_id=team_id)
         raise ValueError(f"unknown group field {field!r}")
 
     def routing_groups(self) -> "dict[str, RoutingGroup]":  # mutable-ok: the routing_groups attribute, the live dict
@@ -1455,6 +1505,16 @@ _COPIED_SETTING_FIELDS: Final = (
 )
 
 
+class _SettingsHost(Protocol):
+    def _core_get_settings(self) -> Mapping[str, object]: ...
+
+    def _core_get_allowed_fails_from_policy(self, exception: Exception) -> int | None: ...
+
+    def _core_get_available_guardrail(self, name: str) -> "GuardrailTypedDict": ...
+
+    def _core_deployment_call_timeout(self, litellm_params: Mapping[str, object]) -> object: ...
+
+
 @dataclass(frozen=True)
 class RouterSettings:
     """
@@ -1497,7 +1557,7 @@ class RouterSettings:
     search_tools: "list[SearchToolTypedDict]" = None  # pyright: ignore[reportAssignmentType]  # unset only when built directly (see above)  # mutable-ok: the router's live list
     guardrail_list: "list[GuardrailTypedDict]" = None  # pyright: ignore[reportAssignmentType]  # unset only when built directly (see above)  # mutable-ok: the router's live list
     cache_responses: bool | None = None
-    _router: "Router | None" = field(default=None, repr=False, compare=False)
+    _router: _SettingsHost | None = field(default=None, repr=False, compare=False)
     _unset: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -1514,7 +1574,7 @@ class RouterSettings:
         # Each value is the Router's own ``_core_<field>`` attribute, typed as the field (or None when unset).
         return cls(**values, _router=router, _unset=unset)  # pyright: ignore[reportArgumentType]  # see above
 
-    def _owner(self, member: str) -> "Router":
+    def _owner(self, member: str) -> _SettingsHost:
         if self._router is None:
             raise AttributeError(f"'NoneType' object has no attribute {member!r}")
         return self._router
@@ -1594,7 +1654,8 @@ class RouterHealth(Protocol):
         ...
 
     async def fully_unhealthy_model_names(self) -> set[str]:  # mutable-ok: the core's type, a fresh set
-        """Groups whose every deployment failed its health check (was ``async_get_fully_unhealthy_model_names``)."""
+        """Groups whose every unpaused deployment failed its health check, or every deployment when all are
+        paused (was ``async_get_fully_unhealthy_model_names``)."""
         ...
 
     @overload
@@ -1682,7 +1743,23 @@ class RoutingObservers:
     slack_alerting_logger: "SlackAlerting | None" = None
 
 
-def apply_changes(router: "Router", changes: ChangeSet) -> ApplyResult:
+class _ChangeHost(Protocol):
+    @property
+    def _registry_version(self) -> int: ...
+
+    @property
+    def _core_update_settings(self) -> Callable[..., None]: ...
+
+    def _core_upsert_deployment(self, deployment: "Deployment") -> "Deployment | None": ...
+
+    def _core_delete_deployment(self, id: str) -> "Deployment | None": ...
+
+    def _core_update_redis_cache(self, cache: "RedisCache") -> None: ...
+
+    async def _core_arefresh_model_info(self, client: "AsyncHTTPHandler | None") -> None: ...
+
+
+def apply_changes(router: _ChangeHost, changes: ChangeSet) -> ApplyResult:
     if changes.refresh_model_info:
         raise TypeError("ChangeSet(refresh_model_info=True) needs aapply()")
     unknown: Final = sorted(set(changes.assign) - {*SETTING_FIELDS, *PLAIN_SETTING_ATTRIBUTES, *ASSIGNABLE_ALIASES})
@@ -1703,7 +1780,7 @@ def apply_changes(router: "Router", changes: ChangeSet) -> ApplyResult:
     return ApplyResult(version=router._registry_version, upserted=upserted, deleted=deleted)
 
 
-async def aapply_changes(router: "Router", changes: ChangeSet) -> ApplyResult:
+async def aapply_changes(router: _ChangeHost, changes: ChangeSet) -> ApplyResult:
     refresh: Final = changes.refresh_model_info
     result: Final = apply_changes(
         router,
@@ -1754,6 +1831,11 @@ class RegistryReader(Protocol):
     def registry(self) -> "RouterRegistry": ...
 
 
+class _FallbackWalkHost(Protocol):
+    @property
+    def async_function_with_fallbacks(self) -> Callable[..., Awaitable[object]]: ...
+
+
 class RoutingContext:
     """
     What a routing plugin (strategy, pre-call check, sub-router) may use of the router. Plugins get
@@ -1789,7 +1871,7 @@ class RoutingContext:
         return self._router is router or router.__dict__.get("_core") is self._router
 
     @property
-    def explicit_allowed_fails(self) -> int | None:
+    def explicit_allowed_fails(self) -> object:
         """``allowed_fails`` as the caller passed it, ``None`` when it came from the global default."""
         return self._router.explicit_allowed_fails
 
@@ -1799,7 +1881,7 @@ class RoutingContext:
         request_kwargs: dict[str, object] | None = None,  # mutable-ok: the selection cores take a dict
         *,
         kind: SelectKind = "pick",
-        messages: list[dict[str, str]] | None = None,  # mutable-ok: the selection cores take a list
+        messages: Sequence[Mapping[str, object]] | None = None,
         input: str | list[object] | None = None,  # mutable-ok: the selection cores take a list
         specific_deployment: bool | None = False,
         parent_otel_span: "Span | None" = None,
@@ -1822,7 +1904,8 @@ class RoutingContext:
         **kwargs: object,  # kwargs-ok: the router's fallback loop takes the request's own keyword payload
     ) -> object:
         """Run a call through the router's retry and fallback loop (was ``async_function_with_fallbacks``)."""
-        return await self._router.async_function_with_fallbacks(*args, **kwargs)
+        walk_host: Final = require_attributes(self._router, _FallbackWalkHost, "async_function_with_fallbacks")
+        return await walk_host.async_function_with_fallbacks(*args, **kwargs)
 
     async def acompletion(
         self,
@@ -1916,10 +1999,14 @@ class RoutingContext:
     ) -> None:
         return self._router._update_kwargs_before_fallbacks(model, kwargs, metadata_variable_name)
 
-    def arm_cooldown_prefetch(self) -> None:
+    def arm_cooldown_prefetch(self, model: str | None = None) -> None:
+        """Every deployment's cooldowns, or only those a request for ``model`` may route to without a team (auth
+        arms this before it knows the caller's team)."""
         from litellm.router_utils.routing_read_batch import RoutingPrefetch
 
-        RoutingPrefetch.arm_cooldowns(self)
+        RoutingPrefetch.arm_cooldowns(
+            self, None if model is None else self.registry().names(model, kind="route_candidates")
+        )
 
     def arm_read_prefetch(
         self,

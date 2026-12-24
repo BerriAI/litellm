@@ -21,8 +21,10 @@ from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
     UnrestrictedAgentAccess,
     accessible_agents,
 )
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentCaller
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 
 def _key_row(auth: UserAPIKeyAuth) -> dict[str, object]:
@@ -578,6 +580,20 @@ class TestAgentRequestHandler:
             )
         } == {"alpha", "beta"}
 
+    @pytest.mark.parametrize("value", [None, False])
+    async def test_accessible_agents_leaves_the_history_alone_while_change_requests_are_off(
+        self, monkeypatch: pytest.MonkeyPatch, value: bool | None
+    ) -> None:
+        switch_change_requests(monkeypatch, value)
+        registry: Final = _registry_with("alpha", "beta")
+        member: Final = UserAPIKeyAuth(user_id="alice", team_id="team-a", user_role=LitellmUserRoles.INTERNAL_USER)
+
+        async def open_team(_: UserAPIKeyAuth) -> AgentAccess:
+            return UnrestrictedAgentAccess()
+
+        # A plain object has no database to ask, so any query here would raise.
+        assert await accessible_agents(member, registry.get_agent_list(), open_team, _single_context, object()) == ()
+
     async def test_accessible_agents_lists_only_granted_agents(self):
         """A grant for one agent lists that agent and hides the ungranted one."""
         registry: Final = _registry_with("alpha", "beta")
@@ -858,7 +874,7 @@ async def test_delegated_grants_revoke_with_warm_user_team_and_permission_caches
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_AccessGroupTable, LiteLLM_TeamTable, LiteLLM_UserTable
     from litellm.proxy.agent_endpoints.auth.agent_permission_handler import verified_human_agent_grants
-    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, object_permission_cache_key
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
     direct: Final = revoked == "direct-grant"
     grouped: Final = revoked == "access-group"
@@ -880,10 +896,10 @@ async def test_delegated_grants_revoke_with_warm_user_team_and_permission_caches
         access_group_id="group", access_group_name="Group", access_agent_ids=["target"]
     )
     cache: Final = UserApiKeyCache()
-    cache.set_cache("human", human)
-    cache.set_cache("team_id:team", team)
-    cache.set_cache(object_permission_cache_key("grant"), permission)
-    cache.set_cache("access_group_id:group", group)
+    cache.set_cache(AuthObject.user("human"), human)
+    cache.set_cache(AuthObject.team("team"), team)
+    cache.set_cache(AuthObject.object_permission("grant"), permission)
+    cache.set_cache(AuthObject.access_group("group"), group)
     client: Final = MagicMock()
     users.writer = {"human": human.model_dump(mode="json")}
     stores.team.writer = {"team": team}
@@ -1076,7 +1092,7 @@ async def test_managed_target_rechecks_authoritative_key_after_peer_revocation(
     keys.rows["a" * 64] = _key_row(warm)
     stores.object_permission.writer["grant"] = permission
     cache: Final = UserApiKeyCache()
-    cache.set_cache("a" * 64, warm)
+    cache.set_cache(AuthObject.virtual_key("a" * 64), warm)
     monkeypatch.setattr(proxy_server, "prisma_client", client)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     assert await AgentRequestHandler.is_agent_allowed("target", warm) is True
@@ -1198,8 +1214,8 @@ async def test_managed_target_preserves_ordinary_actor_ceilings_after_key_reload
     stores.object_permission.writer["caller-grant"] = team.object_permission
     stores.access_group.writer["actor-group"] = group
     cache: Final = UserApiKeyCache()
-    cache.set_cache("access_group_id:actor-group", group.model_copy(update={"access_agent_ids": ["target"]}))
-    cache.set_cache("team_id:caller-team", team.model_copy(update={"object_permission": permission}))
+    cache.set_cache(AuthObject.access_group("actor-group"), group.model_copy(update={"access_agent_ids": ["target"]}))
+    cache.set_cache(AuthObject.team("caller-team"), team.model_copy(update={"object_permission": permission}))
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     monkeypatch.setattr(agent_registry, "global_agent_registry", registry)
@@ -1442,7 +1458,9 @@ async def test_empty_owner_team_id_does_not_restrict_agent_access(
 
     assert owner_teams.unreadable is False
     assert tuple(team.team_id for team in owner_teams.teams) == ("team-open",)
-    assert await AgentRequestHandler.resolve_key_team_agent_access(personal_key_owner_teams) == UnrestrictedAgentAccess()
+    assert (
+        await AgentRequestHandler.resolve_key_team_agent_access(personal_key_owner_teams) == UnrestrictedAgentAccess()
+    )
     assert all(call.kwargs["team_id"] == "team-open" for call in team_loader.await_args_list)
 
 
@@ -1776,9 +1794,7 @@ async def test_personal_key_agent_billing_uses_fresh_membership_for_strict_polic
             ),
         )
 
-    async def _get_team_membership(
-        user_id: str, team_id: str, **kwargs: object
-    ) -> LiteLLM_TeamMembership:
+    async def _get_team_membership(user_id: str, team_id: str, **kwargs: object) -> LiteLLM_TeamMembership:
         database_value: Final = bool(kwargs.get("check_db_only"))
         return LiteLLM_TeamMembership(
             user_id=user_id,
@@ -2146,9 +2162,7 @@ async def test_strict_personal_key_agent_access_reads_owner_teams_from_the_datab
         return LiteLLM_TeamTable(
             team_id=team_id,
             object_permission_id=f"perm-{team_id}",
-            object_permission=LiteLLM_ObjectPermissionTable(
-                object_permission_id=f"perm-{team_id}", agents=["agent-a"]
-            ),
+            object_permission=LiteLLM_ObjectPermissionTable(object_permission_id=f"perm-{team_id}", agents=["agent-a"]),
         )
 
     monkeypatch.setattr(auth_checks, "get_team_object", _get_team_object)

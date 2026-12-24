@@ -12,6 +12,7 @@ pub(super) struct ModelAccessGroupBudgetRow {
     pub access_group_name: String,
     pub spend: f64,
     pub max_budget: Option<f64>,
+    pub soft_budget: Option<f64>,
     pub budget_limits: Option<RawJson>,
     pub budget_id: Option<String>,
 }
@@ -66,8 +67,8 @@ mod tests {
         )]
         sqlx::query(
             r#"
-            INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, budget_limits, created_by, updated_by)
-            VALUES ('mag-budget', 3.5, '[{"budget_duration": "1d", "max_budget": 1}]', 'db-query-test', 'db-query-test')
+            INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, soft_budget, budget_limits, created_by, updated_by)
+            VALUES ('mag-budget', 3.5, 2.5, '[{"budget_duration": "1d", "max_budget": 1}]', 'db-query-test', 'db-query-test')
             "#,
         )
         .execute(&mut *tx)
@@ -103,6 +104,7 @@ mod tests {
                     row.access_group_name.as_str(),
                     row.spend,
                     row.max_budget,
+                    row.soft_budget,
                     row.budget_limits.as_ref().map(crate::RawJson::get),
                     row.budget_id.as_deref(),
                 ))
@@ -112,10 +114,11 @@ mod tests {
                     "mag-with-budget",
                     1.25,
                     Some(3.5),
+                    Some(2.5),
                     Some(r#"[{"max_budget": 1, "budget_duration": "1d"}]"#),
                     Some("mag-budget"),
                 ),
-                ("mag-without-budget", 0.0, None, None, None),
+                ("mag-without-budget", 0.0, None, None, None, None),
             ]
         );
         assert!(

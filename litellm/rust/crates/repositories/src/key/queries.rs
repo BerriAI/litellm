@@ -13,7 +13,7 @@ use crate::{RawJson, utc_timestamp};
 /// leaves unset, and the team, membership, project and organization values it is checked against.
 #[macro_rules_attribute::apply(crate::db_row)]
 #[derive(Serialize)]
-pub(super) struct KeyView {
+pub struct KeyView {
     pub token: String,
     pub key_name: Option<String>,
     pub key_alias: Option<String>,
@@ -44,6 +44,7 @@ pub(super) struct KeyView {
     pub budget_reset_at: Option<NaiveDateTime>,
     pub allowed_cache_controls: Option<Vec<String>>,
     pub allowed_routes: Option<Vec<String>>,
+    pub allowed_ips: Option<Vec<String>>,
     pub key_type: Option<String>,
     pub access_group_ids: Option<Vec<String>>,
     pub model_spend: RawJson,

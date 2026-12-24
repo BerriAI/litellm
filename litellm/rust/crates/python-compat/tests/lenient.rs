@@ -1,4 +1,6 @@
-use litellm_python_compat::lenient::{IsTrue, LaxBoolOr, Lenient, StrBool, Truthy};
+use litellm_python_compat::lenient::{
+    IsTrue, LaxBool, LaxInt, Lenient, StrBool, Truthy, ValidatedBoolOr,
+};
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -73,7 +75,7 @@ fn items_of_a_malformed_list_are_none(
 
 #[serde_as]
 #[derive(Deserialize)]
-struct Enforced(#[serde_as(as = "LaxBoolOr<true>")] bool);
+struct Enforced(#[serde_as(as = "ValidatedBoolOr<true>")] bool);
 
 /// Expected values from pydantic 2.13.4: `TypeAdapter(bool).validate_python(value)`, or `True` where
 /// it raises, for the JSON value loaded with `json.loads`.
@@ -121,4 +123,64 @@ fn str_bool_is_true_only_for_true(#[case] value: Value, #[case] expected: bool) 
         serde_json::from_value::<TextFlag>(value).unwrap().0,
         expected
     );
+}
+
+#[serde_as]
+#[derive(Deserialize)]
+struct CoreLaxBool(#[serde_as(as = "LaxBool")] Option<bool>);
+
+#[derive(Deserialize)]
+struct FlagFixtures {
+    rows: Vec<FlagRow>,
+}
+
+#[derive(Deserialize)]
+struct FlagRow {
+    input: String,
+    lax_bool: Option<bool>,
+}
+
+/// Expected values from `generated/flags.json`, which `core_helpers.lax_bool` wrote.
+#[test]
+fn lax_bool_matches_core_helpers() {
+    let fixtures: FlagFixtures = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/generated/flags.json"
+    )))
+    .unwrap();
+    let mismatches: Vec<String> = fixtures
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let read = serde_json::from_str::<CoreLaxBool>(&row.input).unwrap().0;
+            (read != row.lax_bool).then(|| format!("{}: {read:?} != {:?}", row.input, row.lax_bool))
+        })
+        .collect();
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[serde_as]
+#[derive(Deserialize)]
+struct Index(#[serde_as(as = "LaxInt")] Option<i64>);
+
+/// Expected values from CPython: the value as is when it is an `int`, `int(text)` for text, and
+/// `None` where `int(text)` raises `ValueError`.
+#[rstest]
+#[case::an_integer(json!(-1), Some(-1))]
+#[case::signed_text(json!(" -1 "), Some(-1))]
+#[case::digits_grouped_as_python_allows(json!("1_0"), Some(10))]
+#[case::a_fraction_as_text(json!("1.5"), None)]
+#[case::a_word(json!("last"), None)]
+#[case::past_i64(json!("9223372036854775808"), None)]
+#[case::null(json!(null), None)]
+fn lax_int_reads_text_as_pythons_int(#[case] value: Value, #[case] expected: Option<i64>) {
+    assert_eq!(serde_json::from_value::<Index>(value).unwrap().0, expected);
+}
+
+#[rstest]
+#[case::a_fraction(json!(1.5))]
+#[case::a_bool(json!(true))]
+#[case::a_list(json!([1]))]
+fn lax_int_refuses_a_value_that_is_no_integer_or_text(#[case] value: Value) {
+    assert!(serde_json::from_value::<Index>(value).is_err());
 }

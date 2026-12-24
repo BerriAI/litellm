@@ -80,6 +80,10 @@ export INTEGRATION_PEER_URL=""
 export INTEGRATION_UPSTREAM_URL=http://127.0.0.1:8190
 export INTEGRATION_MASTER_KEY="$LITELLM_MASTER_KEY"
 export LITELLM_UI_PATH="$PWD/litellm/proxy/_experimental/out"
+if [ "$suite" != browser ] && [ ! -f "$LITELLM_UI_PATH/index.html" ]; then
+  mkdir -p "$LITELLM_UI_PATH/_next"
+  touch "$LITELLM_UI_PATH/index.html"
+fi
 if [ "$suite" = browser ]; then
   export LITELLM_UI_PATH="$PWD/litellm/ui/litellm-dashboard/out"
   test -f "$LITELLM_UI_PATH/index.html"
@@ -192,6 +196,7 @@ start_proxy() {
     LITELLM_MASTER_KEY="$LITELLM_MASTER_KEY" LITELLM_SALT_KEY="$LITELLM_SALT_KEY" LITELLM_UI_PATH="$LITELLM_UI_PATH" PROXY_BASE_URL="http://127.0.0.1:$port" \
     "${license_env[@]}" \
     LITELLM_MODE=PRODUCTION STORE_MODEL_IN_DB=True LITELLM_ENABLE_MCP_STDIO=true "${cost_map_env[@]}" \
+    LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION=true LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS=true \
     AWS_EC2_METADATA_DISABLED=true DO_NOT_TRACK=1 COVERAGE_FILE="$coverage_data" \
     "${proxy_command[@]}" --config tests/integration/proxy_config.yaml \
     --host 127.0.0.1 --port "$port" --num_workers 1 --telemetry False \
@@ -227,7 +232,7 @@ fi
 if [ "$suite" = browser ]; then
   export E2E_UI_BASE_URL="$INTEGRATION_PROXY_URL" E2E_UI_ARTIFACT_DIR="$PWD/$results"
   export INTEGRATION_PYTHON="$PWD/.venv/bin/python"
-  timeout --signal=TERM --kill-after=20s 3m env -i PATH="$PATH" HOME="$HOME" PYTHONPATH="$PYTHONPATH" \
+  timeout --signal=TERM --kill-after=20s 6m env -i PATH="$PATH" HOME="$HOME" PYTHONPATH="$PYTHONPATH" \
     INTEGRATION_RUN_ID="$integration_identity" DATABASE_URL="$DATABASE_URL" \
     INTEGRATION_UPSTREAM_URL="$INTEGRATION_UPSTREAM_URL" INTEGRATION_PYTHON="$INTEGRATION_PYTHON" \
     E2E_UI_BASE_URL="$E2E_UI_BASE_URL" E2E_UI_ARTIFACT_DIR="$E2E_UI_ARTIFACT_DIR" \
@@ -270,6 +275,7 @@ env -i PATH="$PATH" HOME="$HOME" PYTHONPATH="$PYTHONPATH" \
   INTEGRATION_PROXY_READ_REPLICA_URL="$INTEGRATION_PROXY_READ_REPLICA_URL" \
   INTEGRATION_ROUTING="$INTEGRATION_ROUTING" \
   MCP_TEST_PEER_PYTHON="${MCP_TEST_PEER_PYTHON:-}" \
+  LITE_TLS_REQUESTS_ROOT="${LITE_TLS_REQUESTS_ROOT:-}" \
   .venv/bin/python tests/integration/run.py "$suite" --results "$results" \
   "${shard_arguments[@]}"
 

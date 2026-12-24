@@ -9,6 +9,7 @@ import httpx
 import pytest
 from aiohttp import ClientSession
 from openai import AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
+from opentelemetry.trace import Span
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
@@ -72,10 +73,12 @@ CONNECTION_NAMES: Final = (
     "provider_specific_header",
     "client",
     "shared_session",
+    "keepalive_timeout",
     "ssl_verify",
     "request_timeout",
     "force_timeout",
     "stream_timeout",
+    "stream_ttft_timeout",
     "timeout_by_service_tier",
     "stream_timeout_by_service_tier",
     "max_retries",
@@ -91,6 +94,7 @@ CONNECTION_NAMES: Final = (
     "azure_scope",
     "azure_ad_token_provider",
     "litellm_credential_name",
+    "anthropic_auth_type",
     "github_copilot_auth_type",
     "github_copilot_host",
     "github_copilot_app_id",
@@ -103,6 +107,7 @@ CONNECTION_NAMES: Final = (
     "fireworks_forward_user_id",
     "aws_batch_role_arn",
     "aws_bedrock_control_plane_endpoint",
+    "aws_bedrock_control_plane_regional_fallback",
     "s3_bucket_name",
     "s3_region_name",
     "s3_endpoint_url",
@@ -133,6 +138,11 @@ CONNECTION_NAMES: Final = (
     "openai_identity_provider_id",
     "openai_service_account_id",
     "openai_identity_token_file",
+    "oauth_client_credentials",
+    "oauth_token_url",
+    "oauth_client_id",
+    "oauth_client_secret",
+    "oauth_scope",
 )
 
 OPTION_NAMES: Final = (
@@ -142,6 +152,7 @@ OPTION_NAMES: Final = (
     "use_chat_completions_api",
     "use_in_pass_through",
     "kubernetes_pod_discovery",
+    "check_provider_endpoint",
     "allowed_openai_params",
     "fallbacks",
     "context_window_fallback_dict",
@@ -162,6 +173,7 @@ OPTION_NAMES: Final = (
     "rpd",
     "tpd",
     "daily_reset_time",
+    "tpm_counts_cached_tokens",
     "itpm",
     "otpm",
     "default_api_key_rpm_limit",
@@ -188,6 +200,7 @@ OPTION_NAMES: Final = (
     "quality_router_default_model",
     "caching",
     "cache",
+    "allowed_response_cache_overrides",
     "ttl",
     "enable_prompt_caching",
     "caching_groups",
@@ -247,6 +260,7 @@ AGENTIC_LOOP_STATE_NAMES: Final = (
     "_code_interpreter_interception_active",
     "_code_interpreter_interception_sandbox_key",
     "_code_interpreter_interception_session_scoped",
+    "_code_interpreter_interception_session_identity",
     "_code_interpreter_interception_converted_stream",
     "_code_interpreter_interception_stream_options",
     "_websearch_interception_emit_native_blocks",
@@ -265,6 +279,7 @@ INTERNAL_STATE_NAMES: Final = (
     "preset_cache_key",
     "cache_key",
     "stream_response",
+    "parent_otel_span",
     "_context_compaction_state",
     "_litellm_prompt_management_applied",
     *AGENTIC_LOOP_STATE_NAMES,
@@ -285,6 +300,7 @@ INTERNAL_STATE_NAMES: Final = (
     "_litellm_strip_stream_usage",
     "_litellm_stream_usage_injected",
     "client_side_timeout",
+    "client_side_stream_ttft_timeout",
     "model_file_id_mapping",
     "acompletion",
     "aembedding",
@@ -298,6 +314,7 @@ INTERNAL_STATE_NAMES: Final = (
 BEDROCK_BATCH_NAMES: Final = (
     "aws_batch_role_arn",
     "aws_bedrock_control_plane_endpoint",
+    "aws_bedrock_control_plane_regional_fallback",
     "s3_bucket_name",
     "s3_region_name",
     "s3_endpoint_url",
@@ -547,6 +564,7 @@ TYPE_HINT_NAMESPACE: Final[Mapping[str, object]] = {
     "HeadroomRequestContext": HeadroomRequestContext,
     "RouterWeights": RouterWeights,
     "AttemptedFallbackTargets": AttemptedFallbackTargets,
+    "Span": Span,
 }
 
 LEAF_SAMPLES: Final[Mapping[type, Mapping[str, object]]] = {
@@ -695,6 +713,7 @@ NAMES_SHARED_WITH_TYPED_MODELS: Final[Mapping[str, tuple[str, ...]]] = MappingPr
             "github_copilot_app_installation_id",
             "github_copilot_app_private_key_ref",
             "github_copilot_app_private_key",
+            "anthropic_auth_type",
             "anthropic_disable_workload_identity_federation",
             "anthropic_federation_rule_id",
             "anthropic_federation_workspace_id",
@@ -718,6 +737,7 @@ NAMES_SHARED_WITH_TYPED_MODELS: Final[Mapping[str, tuple[str, ...]]] = MappingPr
             "api_version",
             "aws_batch_role_arn",
             "aws_bedrock_control_plane_endpoint",
+            "aws_bedrock_control_plane_regional_fallback",
             "azure_password",
             "azure_scope",
             "azure_username",

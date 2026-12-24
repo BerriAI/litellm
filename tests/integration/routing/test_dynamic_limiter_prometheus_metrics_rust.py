@@ -109,9 +109,16 @@ def test_a_team_over_its_share_shows_up_as_borrowed_tokens_and_a_matching_thrott
         assert IDLE_CALLS * REPLY_TOKENS > TEAM_TPM
         warmup: Final = scenario.team(metadata={"priority": "batch"})
         _settled_calls(owned, model, warmup, scenario.key(team_id=warmup), WARMUP_CALLS)
-        responses: Final = tuple(_call(owned, model, key) for _ in range(IDLE_CALLS + 1))
-        blocked: Final = tuple(response for response in responses if response.status_code == 429)
+        served: Final = tuple(_call(owned, model, key) for _ in range(IDLE_CALLS))
         expected_borrowed: Final = IDLE_CALLS * REPLY_TOKENS - TEAM_TPM
+        borrowed_before_any_refusal: Final = eventually(
+            lambda: tuple(_team_series(scrape(owned), "litellm_dynamic_limiter_borrowed_tokens", team).values()),
+            lambda published: published == (expected_borrowed,),
+            seconds=30,
+            return_last_on_timeout=True,
+        )
+        responses: Final = (*served, _call(owned, model, key))
+        blocked: Final = tuple(response for response in responses if response.status_code == 429)
         samples: Final = eventually(
             lambda: scrape(owned),
             lambda scraped: (
@@ -125,6 +132,7 @@ def test_a_team_over_its_share_shows_up_as_borrowed_tokens_and_a_matching_thrott
         )
 
     assert responses[0].status_code == 200, responses[0].text
+    assert borrowed_before_any_refusal == (expected_borrowed,), borrowed_before_any_refusal
     assert tuple(response.status_code for response in responses) == (200,) * IDLE_CALLS + (429,), [
         r.text for r in responses
     ]

@@ -57,6 +57,9 @@ pub(crate) enum Plan {
     Reply(Value),
     /// Sent together; the reply is the first command's, failing if any failed.
     Commands(Vec<Cmd>),
+    /// Alone in one `MULTI`/`EXEC`, as a redis-py pipeline with `transaction=True`. Pipelined the
+    /// commands share the trip without the transaction, which no caller asks for.
+    Transaction(Vec<Cmd>),
     /// Alone through `invoke_async`, pipelined as `EVALSHA` resent once on `NOSCRIPT`.
     Script(ScriptCall),
     /// Alone the increment reads the `TTL` and sends `EXPIRE` only to a key without one, pipelined it
@@ -87,10 +90,10 @@ pub(crate) struct Op {
 
 impl Plan {
     /// What a pipeline sends for this op.
-    pub(crate) fn pipelined(&self) -> Vec<Cmd> {
+    pub(crate) fn pipeline_commands(&self) -> Vec<Cmd> {
         match self {
             Self::Reply(_) => Vec::new(),
-            Self::Commands(commands) => commands.clone(),
+            Self::Commands(commands) | Self::Transaction(commands) => commands.clone(),
             Self::Script(call) => vec![call.script.evalsha(&call.keys, &call.args)],
             Self::KeepingTtl {
                 increment,
@@ -151,7 +154,7 @@ fn decode<T: FromRedisValue>(value: Value) -> Result<T, Error> {
     T::from_redis_value(value).map_err(|error| Error::Decode(error.into()))
 }
 
-fn owned(keys: &[&str]) -> Vec<String> {
+fn to_owned_keys(keys: &[&str]) -> Vec<String> {
     keys.iter().map(|key| (*key).to_owned()).collect()
 }
 
@@ -264,13 +267,103 @@ pub fn set_nx(key: &str, value: impl ToSingleRedisArg, ttl: Duration) -> Command
 pub fn del(keys: &[&str]) -> Command<usize> {
     Command::new(
         Operation::Command("DEL"),
-        owned(keys),
+        to_owned_keys(keys),
         true,
         |keys| match keys.is_empty() {
             true => Plan::Reply(Value::Int(0)),
             false => Plan::Commands(vec![redis::cmd("DEL").arg(keys).to_owned()]),
         },
         decode,
+    )
+}
+
+fn rpush_cmd(key: &str, values: &[String]) -> Cmd {
+    redis::cmd("RPUSH").arg(key).arg(values).to_owned()
+}
+
+/// `RedisCache.async_rpush`: one `RPUSH` of every value, answered with the list's length.
+pub fn rpush(key: &str, values: &[String]) -> Command<usize> {
+    let values = values.to_vec();
+    Command::new(
+        Operation::Command("RPUSH"),
+        vec![key.to_owned()],
+        false,
+        move |keys| Plan::Commands(vec![rpush_cmd(&single(keys), &values)]),
+        decode,
+    )
+}
+
+/// Append values, optionally trim the oldest entries, and refresh expiry.
+/// The reply is the list length before trimming.
+pub fn rpush_and_trim(
+    key: &str,
+    values: &[String],
+    max_len: usize,
+    ttl: Duration,
+) -> Command<usize> {
+    if max_len == 0 && ttl.as_secs() == 0 {
+        return rpush(key, values);
+    }
+    let values = values.to_vec();
+    let oldest_kept = i64::try_from(max_len).map_or(i64::MIN, |kept| -kept);
+    Command::new(
+        Operation::Command("RPUSH"),
+        vec![key.to_owned()],
+        false,
+        move |keys| {
+            let key = single(keys);
+            let mut commands = vec![rpush_cmd(&key, &values)];
+            if max_len > 0 {
+                commands.push(
+                    redis::cmd("LTRIM")
+                        .arg(&key)
+                        .arg(oldest_kept)
+                        .arg(-1)
+                        .to_owned(),
+                );
+            }
+            if ttl.as_secs() > 0 {
+                commands.push(expire_cmd(&key, ttl));
+            }
+            Plan::Transaction(commands)
+        },
+        decode,
+    )
+}
+
+pub fn llen(key: &str) -> Command<usize> {
+    Command::new(
+        Operation::Command("LLEN"),
+        vec![key.to_owned()],
+        true,
+        |keys| Plan::Commands(vec![redis::cmd("LLEN").arg(single(keys)).to_owned()]),
+        decode,
+    )
+}
+
+/// `LPOP key`: the oldest value, none for an empty list.
+pub fn lpop(key: &str) -> Command<Option<Vec<u8>>> {
+    Command::new(
+        Operation::Command("LPOP"),
+        vec![key.to_owned()],
+        false,
+        |keys| Plan::Commands(vec![redis::cmd("LPOP").arg(single(keys)).to_owned()]),
+        decode,
+    )
+}
+
+/// `LPOP key count`: up to `count` values, oldest first, none for an empty list.
+pub fn lpop_count(key: &str, count: usize) -> Command<Vec<Vec<u8>>> {
+    Command::new(
+        Operation::Command("LPOP"),
+        vec![key.to_owned()],
+        false,
+        move |keys| {
+            Plan::Commands(vec![
+                redis::cmd("LPOP").arg(single(keys)).arg(count).to_owned(),
+            ])
+        },
+        |value| decode::<Option<Vec<Vec<u8>>>>(value).map(Option::unwrap_or_default),
     )
 }
 
@@ -357,7 +450,7 @@ pub fn eval<T: FromRedisValue + 'static>(
     let args = args.to_redis_args();
     Command::new(
         Operation::Script,
-        owned(keys),
+        to_owned_keys(keys),
         false,
         move |keys| Plan::Script(ScriptCall { script, keys, args }),
         decode,
@@ -374,7 +467,7 @@ pub fn eval_source<T: FromRedisValue + 'static>(
     let args = args.to_redis_args();
     Command::new(
         Operation::Script,
-        owned(keys),
+        to_owned_keys(keys),
         false,
         move |keys| {
             Plan::Commands(vec![
@@ -390,18 +483,10 @@ pub fn eval_source<T: FromRedisValue + 'static>(
     )
 }
 
-/// The channel is sent as given, without the namespace, like redis-py's `publish`.
-pub fn publish(channel: &str, payload: &[u8]) -> Command<()> {
-    let command = redis::cmd("PUBLISH").arg(channel).arg(payload).to_owned();
-    Command::new(
-        Operation::Command("PUBLISH"),
-        Vec::new(),
-        false,
-        move |_| Plan::Commands(vec![command]),
-        |_| Ok(()),
-    )
-}
-
 pub(crate) fn ping() -> Cmd {
     redis::cmd("PING")
+}
+
+pub(crate) fn info_server() -> Cmd {
+    redis::cmd("INFO").arg("server").to_owned()
 }

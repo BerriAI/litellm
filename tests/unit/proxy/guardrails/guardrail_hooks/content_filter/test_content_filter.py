@@ -44,6 +44,10 @@ from litellm.types.utils import (
 )
 
 
+def _mask(pattern_name: str) -> ContentFilterPattern:
+    return ContentFilterPattern(pattern_type="prebuilt", pattern_name=pattern_name, action=ContentFilterAction.MASK)
+
+
 class TestContentFilterGuardrail:
     """Test the ContentFilterGuardrail class"""
 
@@ -328,6 +332,188 @@ class TestContentFilterGuardrail:
         )
         entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
         assert entry["masked_entity_count"] == {"custom_regex": 1}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("patterns", "text", "expected_text", "expected_count"),
+        [
+            (
+                (_mask("email"), _mask("url")),
+                "Open https://ops@example.com/inbox now",
+                "Open [URL_REDACTED] now",
+                {"email": 1, "url": 1},
+            ),
+            (
+                (_mask("ipv4"), _mask("url")),
+                "Open http://10.0.0.12/login now",
+                "Open [URL_REDACTED] now",
+                {"ipv4": 1, "url": 1},
+            ),
+            (
+                (_mask("url"), _mask("email")),
+                "Open https://ops@example.com/inbox now",
+                "Open [URL_REDACTED] now",
+                {"url": 1},
+            ),
+            (
+                (_mask("url"), _mask("ipv4")),
+                "Open http://10.0.0.12/login now",
+                "Open [URL_REDACTED] now",
+                {"url": 1},
+            ),
+            (
+                (_mask("us_phone"), _mask("email"), _mask("url")),
+                "Open https://5551234567@example.com/inbox now",
+                "Open [URL_REDACTED] now",
+                {"us_phone": 1, "url": 1},
+            ),
+            (
+                (
+                    _mask("us_phone"),
+                    _mask("email"),
+                    ContentFilterPattern(
+                        pattern_type="regex", name="host", pattern=r"example\.com", action=ContentFilterAction.MASK
+                    ),
+                    _mask("url"),
+                ),
+                "Open https://5551234567@example.com/inbox now",
+                "Open [URL_REDACTED] now",
+                {"us_phone": 1, "host": 1, "url": 1},
+            ),
+            (
+                (_mask("url"), _mask("credit_card")),
+                "Open https://pay.example.com/?card=4111 1111 1111 1111 now",
+                "Open [URL_REDACTED] now",
+                {"url": 1, "credit_card": 1},
+            ),
+            (
+                (_mask("us_phone"), _mask("email")),
+                "Text me at 4155551234@vtext.com",
+                "Text me at [EMAIL_REDACTED]",
+                {"us_phone": 1, "email": 1},
+            ),
+            (
+                (
+                    ContentFilterPattern(
+                        pattern_type="regex", name="host", pattern=r"example\.com", action=ContentFilterAction.MASK
+                    ),
+                    ContentFilterPattern(
+                        pattern_type="regex", name="path", pattern=r"/[a-z]+", action=ContentFilterAction.MASK
+                    ),
+                    _mask("url"),
+                ),
+                "Open https://example.com/?ip=10.0.0.1 now",
+                "Open [URL_REDACTED] now",
+                {"host": 1, "url": 1},
+            ),
+            (
+                (
+                    _mask("us_phone"),
+                    _mask("email"),
+                    ContentFilterPattern(
+                        pattern_type="regex", name="path", pattern=r"vtext\.com/\w+", action=ContentFilterAction.MASK
+                    ),
+                    ContentFilterPattern(
+                        pattern_type="regex",
+                        name="handle",
+                        pattern=r"\d{10}@vtext\.com/a",
+                        action=ContentFilterAction.MASK,
+                    ),
+                ),
+                "Text me at 4155551234@vtext.com/abc",
+                "Text me at [EMAIL_REDACTED]",
+                {"us_phone": 1, "email": 1, "path": 1},
+            ),
+            (
+                (
+                    ContentFilterPattern(pattern_type="regex", name="left", pattern="abcd", action=ContentFilterAction.MASK),
+                    ContentFilterPattern(
+                        pattern_type="regex", name="right", pattern="cdef", action=ContentFilterAction.MASK
+                    ),
+                    ContentFilterPattern(
+                        pattern_type="regex", name="middle", pattern="bcde", action=ContentFilterAction.MASK
+                    ),
+                ),
+                "x abcdef y",
+                "x [LEFT_REDACTED] y",
+                {"left": 1, "right": 1},
+            ),
+            (
+                (
+                    ContentFilterPattern(pattern_type="regex", pattern=r"https?://\S+", action=ContentFilterAction.MASK),
+                    ContentFilterPattern(
+                        pattern_type="regex", pattern=r"\S+@example\.com", action=ContentFilterAction.MASK
+                    ),
+                ),
+                "Open https://ops@example.com/inbox now",
+                "Open [CUSTOM_REGEX_REDACTED] now",
+                {"custom_regex": 1},
+            ),
+            (
+                (
+                    ContentFilterPattern(pattern_type="regex", pattern=r"foo\d+", action=ContentFilterAction.MASK),
+                    _mask("url"),
+                    ContentFilterPattern(
+                        pattern_type="regex", pattern=r"ops@example\.com", action=ContentFilterAction.MASK
+                    ),
+                ),
+                "foo123 Open https://ops@example.com/inbox now",
+                "[CUSTOM_REGEX_REDACTED] Open [URL_REDACTED] now",
+                {"custom_regex": 1, "url": 1},
+            ),
+        ],
+    )
+    async def test_apply_guardrail_counts_each_mask_pattern_the_masked_text_hides(
+        self,
+        patterns: tuple[ContentFilterPattern, ...],
+        text: str,
+        expected_text: str,
+        expected_count: dict[str, int],
+    ):
+        guardrail: Final = ContentFilterGuardrail(guardrail_name="test-overlapping-mask-count", patterns=list(patterns))
+        request_data: Final = {"metadata": {}}
+        guardrailed_inputs: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [text]},
+            request_data=request_data,
+            input_type="request",
+        )
+        entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
+        assert guardrailed_inputs.get("texts") == [expected_text]
+        assert entry["masked_entity_count"] == expected_count
+
+    @pytest.mark.asyncio
+    async def test_apply_guardrail_logs_pattern_detections_in_configured_order(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-detection-order", patterns=[_mask("us_phone"), _mask("email"), _mask("url")]
+        )
+        request_data: Final = {"metadata": {}}
+        await guardrail.apply_guardrail(
+            inputs={"texts": ["Text me at 4155551234@vtext.com and https://x.io/a"]},
+            request_data=request_data,
+            input_type="request",
+        )
+        entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
+        assert [d["pattern_name"] for d in entry["guardrail_response"]] == ["us_phone", "email", "url"]
+
+    @pytest.mark.asyncio
+    async def test_apply_guardrail_logs_earlier_mask_detections_when_a_block_pattern_rejects(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-detections-before-block",
+            patterns=[
+                _mask("email"),
+                ContentFilterPattern(pattern_type="prebuilt", pattern_name="us_ssn", action=ContentFilterAction.BLOCK),
+                _mask("url"),
+            ],
+        )
+        request_data: Final = {"metadata": {}}
+        with pytest.raises(HTTPException):
+            await guardrail.apply_guardrail(
+                inputs={"texts": ["Mail ops@example.com, SSN 123-45-6789, https://x.io/a"]},
+                request_data=request_data,
+                input_type="request",
+            )
+        entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
+        assert [d["pattern_name"] for d in entry["guardrail_response"]] == ["email", "us_ssn"]
 
     @pytest.mark.asyncio
     async def test_apply_guardrail_blocked_word_mask(self):
@@ -615,6 +801,47 @@ class TestContentFilterGuardrail:
         assert "second@example.com" not in content_by_choice[1]
         assert content_by_choice[0] == "Contact [EMAIL_REDACTED] for help"
         assert content_by_choice[1] == "Email [EMAIL_REDACTED] for support"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ends_with_finish_reason", [True, False])
+    async def test_streaming_hook_masks_a_refusal_beside_content_in_its_own_field(self, ends_with_finish_reason: bool):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-streaming-mask-refusal",
+            patterns=[
+                ContentFilterPattern(pattern_type="prebuilt", pattern_name="email", action=ContentFilterAction.MASK)
+            ],
+            event_hook=GuardrailEventHooks.during_call,
+        )
+        deltas: Final = (
+            Delta(content="Mail first@ex"),
+            Delta(refusal="I cannot write to second@ex"),
+            Delta(content="ample.com now", refusal="ample.com"),
+            *((Delta(),) if ends_with_finish_reason else ()),
+        )
+
+        async def refusal_stream() -> AsyncIterator[ModelResponseStream]:
+            for position, delta in enumerate(deltas, start=1):
+                finish_reason: Final = "stop" if ends_with_finish_reason and position == len(deltas) else None
+                yield ModelResponseStream(
+                    id=f"chunk{position}",
+                    choices=[StreamingChoices(delta=delta, index=0, finish_reason=finish_reason)],
+                    model="gpt-4",
+                )
+
+        delivered: Final = [
+            chunk
+            async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=MagicMock(), response=refusal_stream(), request_data={}
+            )
+        ]
+
+        def streamed(field: str) -> str:
+            return "".join(stream_item_field(chunk.choices[0].delta, field) or "" for chunk in delivered)
+
+        assert (streamed("content"), streamed("refusal")) == (
+            "Mail [EMAIL_REDACTED] now",
+            "I cannot write to [EMAIL_REDACTED]",
+        )
 
     @pytest.mark.asyncio
     async def test_streaming_hook_block(self):
@@ -3849,3 +4076,36 @@ async def test_streaming_hook_blocks_a_word_split_across_text_completion_chunks(
 
     assert exc_info.value.status_code == 400
     assert "kumquat" in str(exc_info.value.detail)
+
+
+class _UpstreamStreamError(Exception):
+    pass
+
+
+async def _chat_stream_then_upstream_error() -> AsyncGenerator[ModelResponseStream, None]:
+    for content in (_LONG_TAIL[:30], _LONG_TAIL[30:]):
+        yield ModelResponseStream(
+            id="chatcmpl-stream",
+            model="gpt-4.1-mini",
+            choices=[StreamingChoices(index=0, delta=Delta(content=content))],
+        )
+    raise _UpstreamStreamError("Upstream generation aborted (finish_reason=abort)")
+
+
+@pytest.mark.asyncio
+async def test_streaming_hook_releases_the_held_tail_before_an_upstream_error() -> None:
+    delivered: Final[list[ModelResponseStream | TextCompletionResponse]] = []
+    hook_stream: Final = _fruit_word_filter().async_post_call_streaming_iterator_hook(
+        user_api_key_dict=MagicMock(), response=_chat_stream_then_upstream_error(), request_data={}
+    )
+
+    async def drain() -> None:
+        async for chunk in hook_stream:
+            delivered.append(chunk)
+
+    with pytest.raises(_UpstreamStreamError):
+        await drain()
+
+    assert "".join(_streamed_text(chunk, 0) for chunk in delivered) == _LONG_TAIL.replace(
+        "persimmon", "[KEYWORD_REDACTED]"
+    )
