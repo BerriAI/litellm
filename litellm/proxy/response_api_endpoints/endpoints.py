@@ -1695,6 +1695,7 @@ def _proxy_response_id_security() -> ResponsesIDSecurity | None:
 _response_id_security_dep: Final = Depends(_proxy_response_id_security)
 
 
+@runtime_checkable
 class _ManagedFileAccess(Protocol):
     async def async_pre_call_hook(
         self,
@@ -1708,7 +1709,8 @@ class _ManagedFileAccess(Protocol):
 def _proxy_managed_files_hook() -> _ManagedFileAccess | None:
     from litellm.proxy.proxy_server import proxy_logging_obj
 
-    return proxy_logging_obj.get_proxy_hook("managed_files")
+    managed_files: Final = proxy_logging_obj.get_proxy_hook("managed_files")
+    return managed_files if isinstance(managed_files, _ManagedFileAccess) else None
 
 
 _managed_files_hook_dep: Final = Depends(_proxy_managed_files_hook)
