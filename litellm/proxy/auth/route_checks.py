@@ -86,7 +86,11 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_ROUTES: Final = frozenset(
 # paths directly because the request route carries the resolved key id.
 _PROXY_ADMIN_VIEW_ONLY_BLOCKED_KEY_SUFFIXES: Final = ("/regenerate", "/reset_spend")
 
-_CHANGE_DECISIONS: Final = ("/v1/change_requests/{change_id}/decide", "/v1/change_requests/{change_id}/withdraw")
+_CHANGE_DECISIONS: Final = (
+    "/v1/change_requests/{change_id}/decide",
+    "/v1/change_requests/{change_id}/withdraw",
+    "/v1/agents/{agent_id}/rollback",
+)
 _LLM_API_ROUTE_GROUPS: Final = frozenset(("llm_api_routes", "llm_api_routes_without_mcp"))
 _EU_JEV_DECISION_ROUTE: Final = "/eu_jev/v1/systemone"
 _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS: Final = frozenset(("openai_routes", *_LLM_API_ROUTE_GROUPS))
@@ -108,6 +112,7 @@ because everything else that reads that table, the JWT route lists included, mat
 # name like "user_connections" without also opening the admin CRUD handlers.
 _SELF_SCOPED_CREDENTIAL_ROUTES: Final = (
     ("GET", "/credentials/user_connections"),
+    ("POST", "/credentials/{credential_name:path}/user_connection/claude_code"),
     ("POST", "/credentials/{credential_name:path}/user_connection/start"),
     ("POST", "/credentials/{credential_name:path}/user_connection/poll"),
     ("DELETE", "/credentials/{credential_name:path}/user_connection"),

@@ -58,6 +58,7 @@ from litellm.litellm_core_utils.duration_parser import (
     _extract_from_regex,
     duration_in_seconds,
 )
+from litellm.litellm_core_utils.fallback_generalizations import match_capability_generalizations
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
@@ -350,6 +351,67 @@ def test_potential_model_names_keeps_provider_prefixed_candidate():
 
     bare = get_potential_model_names(model="glm-5.2", custom_llm_provider="perplexity")
     assert bare["provider_prefixed_model_name"] == bare["combined_model_name"] == "perplexity/glm-5.2"
+
+
+@pytest.mark.parametrize("mode", ["chat", "embedding"])
+def test_an_openai_compatible_servers_openai_prefixed_id_reads_the_openai_models_info_and_price(
+    local_model_cost_map: None, mode: str
+) -> None:
+    openai_model: Final = next(
+        key
+        for key, entry in litellm.model_cost.items()
+        if entry.get("litellm_provider") == "openai"
+        and entry.get("mode") == mode
+        and "/" not in key
+        and (entry.get("input_cost_per_token") or 0) > 0
+    )
+
+    served_id_info: Final = litellm.get_model_info(f"openai/openai/{openai_model}")
+    openai_model_info: Final = litellm.get_model_info(f"openai/{openai_model}")
+
+    assert served_id_info["key"] == openai_model_info["key"]
+    assert served_id_info["max_input_tokens"] == openai_model_info["max_input_tokens"]
+    assert litellm.cost_per_token(
+        model=f"openai/openai/{openai_model}", prompt_tokens=1000, completion_tokens=1000
+    ) == litellm.cost_per_token(model=f"openai/{openai_model}", prompt_tokens=1000, completion_tokens=1000)
+
+
+@pytest.mark.parametrize("provider", ["openai", "hosted_vllm"])
+def test_a_served_id_named_like_another_providers_model_keeps_its_rule_based_model_info(
+    local_model_cost_map: None, provider: str
+) -> None:
+    other_providers_model: Final = next(
+        key
+        for key, entry in litellm.model_cost.items()
+        if entry.get("litellm_provider") == "anthropic"
+        and entry.get("mode") == "chat"
+        and "/" not in key
+        and (entry.get("input_cost_per_token") or 0) > 0
+        and match_capability_generalizations(key) is not None
+    )
+
+    served_id_info: Final = litellm.get_model_info(f"{provider}/{provider}/{other_providers_model}")
+
+    assert served_id_info["litellm_provider"] == provider
+    assert served_id_info["input_cost_per_token"] != litellm.model_cost[other_providers_model]["input_cost_per_token"]
+
+
+@pytest.mark.parametrize("provider", ["azure_ai", "github"])
+def test_a_doubled_name_on_a_provider_whose_live_listing_returns_no_server_ids_stays_unmapped(
+    local_model_cost_map: None, provider: str
+) -> None:
+    openai_model: Final = next(
+        key
+        for key, entry in litellm.model_cost.items()
+        if entry.get("litellm_provider") == "openai"
+        and entry.get("mode") == "chat"
+        and "/" not in key
+        and (entry.get("input_cost_per_token") or 0) > 0
+        and match_capability_generalizations(key) is None
+    )
+
+    with pytest.raises(litellm.ModelNotMappedError):
+        litellm.get_model_info(f"{provider}/{provider}/{openai_model}")
 
 
 @pytest.mark.parametrize("capability", [True, False, None])
@@ -1284,6 +1346,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "gemini_requires_thought_signature": {"type": "boolean"},
             "gemini_uses_v1alpha_api": {"type": "boolean"},
             "gemini_supports_response_json_schema": {"type": "boolean"},
+            "elevenlabs_supports_realtime_dialogue": {"type": "boolean"},
             "supports_speech_metadata": {"type": "boolean"},
             "prompt_cache_max_breakpoints": {"type": "integer", "minimum": 1},
             "prompt_cache_min_tokens": {"type": "number"},
@@ -1320,6 +1383,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_bedrock_runtime_chat_completions_response_format": {"type": "boolean"},
             "supports_bedrock_runtime_chat_completions_inline_reasoning": {"type": "boolean"},
             "supports_bedrock_converse_tool_result_images": {"type": "boolean"},
+            "bedrock_supports_converse_ultrafast_service_tier": {"type": "boolean"},
             "supports_bedrock_invoke_messages": {"type": "boolean"},
             "supports_bedrock_invoke_prompt": {"type": "boolean"},
             "supports_url_context": {"type": "boolean"},

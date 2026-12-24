@@ -597,6 +597,7 @@
       "notSet": "Not set",
       "proposedValue": "Proposed",
       "destination": "Destination",
+      "destinationSame": "Not changed: {{value}}",
       "headers": "Header names",
       "protected": "Protected values",
       "unchanged": "No protected values changed.",
@@ -604,7 +605,130 @@
         "added": "Added",
         "removed": "Removed",
         "modified": "Changed"
-      }
+      },
+      "loading": "Loading…",
+      "emptyQueue": "No changes here.",
+      "emptyHistory": "This agent has no saved versions.",
+      "deletedAgent": "Deleted agent",
+      "version": "Version {{version}}",
+      "author": "{{author}}, {{time}}",
+      "more": "Show more",
+      "reload": "Reload",
+      "retry": "Try again",
+      "checked": "I checked, send again",
+      "aSetting": "one of the settings",
+      "state": {
+        "proposed": "Waiting for review",
+        "rejected": "Rejected",
+        "withdrawn": "Withdrawn",
+        "deployed": "Applied",
+        "live": "Live",
+        "wasLive": "Was live"
+      },
+      "done": {
+        "approved": "Approved. The change is live.",
+        "restored": "Restored. The version is live."
+      },
+      "kind": {
+        "baseline": "Starting version",
+        "admin_create": "Created by an admin",
+        "admin_edit": "Edited by an admin",
+        "delete": "Deleted",
+        "rollback": "Restored",
+        "proposal_create": "New agent",
+        "proposal_edit": "Edit"
+      },
+      "refusal": {
+        "invalid_field": "The proxy did not accept {{field}}. Change it and send again.",
+        "forbidden_field": "Only an admin can change {{field}}. Remove it and send again.",
+        "invalid_body": "The proxy could not read this request. Reload the page and try again.",
+        "invalid_note": "Write a reason of 2,000 characters or fewer.",
+        "invalid_page": "This list moved on. Reload it.",
+        "read_only_agent": "This agent is set in the proxy's configuration file. Ask whoever runs the proxy to edit it there.",
+        "membership_required": "Pick an active team you belong to.",
+        "agent_not_allowed": "Your team or key cannot use this agent. Pick another one, or ask an admin for access.",
+        "wrong_actor": "Only the author can withdraw a change, and only another admin can approve or reject it.",
+        "forbidden": "Your account cannot do this. Sign in as yourself, or ask an admin.",
+        "not_found": "This is no longer available. Go back and pick another.",
+        "already_decided": "Someone already decided this change. Reload to see the result.",
+        "invalid_source": "That version cannot be restored. Pick another version.",
+        "name_conflict": "Another agent already has this name. Pick a different name.",
+        "retry_transaction": "Someone else is saving this agent. Wait a moment and try again.",
+        "review_required": "This cannot go live as it is. Reject it and tell the author why.",
+        "stale_version": "The agent changed in the meantime. Reload and check it again.",
+        "team_changed": "The team's access changed. Check the team, then try again.",
+        "unreadable_version": "A saved version cannot be read. Ask whoever runs the proxy to check the encryption key.",
+        "config_too_large": "This is too large. Shorten it to under 256 KiB and send again.",
+        "history_key_unavailable": "The proxy has no encryption key for saved versions. Ask whoever runs it to set one.",
+        "access_unavailable": "Access could not be checked. Try again in a moment.",
+        "membership_unavailable": "Team membership could not be checked. Try again in a moment.",
+        "store_unavailable": "The database did not answer, so this may or may not be saved. Check before trying again.",
+        "unanswered": "No answer came back, so this may or may not be saved. Check before trying again.",
+        "not_loaded": "This could not be loaded. Try again.",
+        "restore_refused": "This version cannot be restored as it is. Pick another version, or edit the agent.",
+        "signed_out": "Your session ended. Sign in again.",
+        "failed": "That did not work. Try again."
+      },
+      "sending": "Sending…",
+      "team": "Team {{team}}",
+      "restored": "Restored version {{version}}",
+      "decisionBy": "Decided by {{actor}}",
+      "you": "You",
+      "decidedByYou": "Decided by you",
+      "decidedByAdmin": "Decided by an admin",
+      "snapshot": "Full configuration",
+      "yours": "What you proposed",
+      "noDiff": "This change cannot be read, so it can only be rejected.",
+      "stale": "The agent changed after this was written, so it can no longer be approved.",
+      "gone": "This agent was deleted after this was written.",
+      "selfReview": "Another admin has to review your own change.",
+      "note": "Note to the author (needed to reject)",
+      "deploy": "Approve",
+      "reject": "Reject",
+      "withdraw": "Withdraw",
+      "queue": "Change requests",
+      "mine": "My changes",
+      "queueHint": "Review what members want to change.",
+      "mineHint": "What you proposed, and what became of it.",
+      "requests": "Requests",
+      "versions": "Versions",
+      "show": "Show",
+      "all": "All",
+      "back": "Back to the list",
+      "historyAgent": "Agent",
+      "pickAgent": "Pick an agent",
+      "restore": "Restore this version",
+      "confirmRestore": "Restore",
+      "cancel": "Cancel",
+      "restoreHint": "The card and model settings of version {{source}} go live as a new version. Keys and headers stay as they are now. Version {{expected}} stays in the history.",
+      "moved": "The agent changed while you were editing. What you typed is kept. Check it, then send.",
+      "nowOnAgent": "Now on the agent: {{value}}",
+      "advanced": "More settings",
+      "advancedHint": "Written as JSON. Hidden values are never shown here; type one only to replace it.",
+      "emptyChange": "Change something to send it.",
+      "invalid": "Check the field: {{field}}.",
+      "fields": {
+        "name": "Name",
+        "description": "Description",
+        "url": "Agent URL",
+        "streaming": "Supports streaming",
+        "model": "Model",
+        "cost": "Cost per request (USD)",
+        "skills": "Skills",
+        "options": "Other model settings",
+        "headers": "Headers to send",
+        "forward": "Headers to forward"
+      },
+      "submit": "Send for review",
+      "propose": "Propose a change",
+      "proposeHint": "An admin reviews it before anything changes.",
+      "revise": "Edit and send again",
+      "teamLabel": "Team",
+      "selectTeam": "Pick a team",
+      "agent": "Agent",
+      "create": "A new agent",
+      "noTeams": "You need to be in a team to propose a change. Ask an admin to add you.",
+      "cannotEdit": "This team cannot edit this agent. Pick another team."
     },
     "discovery": {
       "title": "Discovered",
@@ -616,6 +740,10 @@
       "missing": "No longer listed",
       "refresh": "Refresh",
       "sync": "Sync",
+      "pause": "Pause",
+      "resume": "Resume",
+      "stopScanning": "Stop scanning",
+      "resumeScanning": "Resume scanning",
       "next": "Next",
       "agent": "Agent",
       "registration": "LiteLLM registration",
@@ -661,7 +789,7 @@
         "throttled": "The cloud limited the request rate",
         "timeout": "The scan timed out",
         "invalid": "The cloud returned an invalid response",
-        "scope": "The response did not match the configured account or project",
+        "scope": "The configured account or project was not found or did not match",
         "limit": "The scan exceeded a size limit",
         "crash": "The scan stopped unexpectedly",
         "internal": "The proxy could not complete the scan",
@@ -671,6 +799,8 @@
         "invalid_input": "Invalid request. Refresh to start over.",
         "scanning_stopped": "Scanning is stopped.",
         "source_inactive": "This source is not active.",
+        "source_changed": "This source changed. Check its status before you continue.",
+        "credential": "The saved credential is missing or can't be used.",
         "unknown_source": "Unknown source. Refresh to see all sources.",
         "inventory_changed": "Inventory changed. Refresh to continue.",
         "unavailable": "Discovery unavailable. Refresh to retry."
@@ -1025,7 +1155,9 @@
         "filteredTitle": "No matching agents",
         "title": "No agents yet",
         "filteredDescription": "Adjust the search to see more agents.",
-        "description": "Add an agent to make it available in your organization."
+        "description": "Add an agent to make it available in your organization.",
+        "memberTitle": "No agents listed here",
+        "memberDescription": "To see the agents your teams can change, select Propose a change."
       },
       "loading": "Loading agents…",
       "searchPlaceholder": "Search agents by name, ID, or description...",
@@ -3524,7 +3656,8 @@
         "skills": "Skills",
         "skillsNote": "Granted on this key. Grants from access groups are not listed here.",
         "serverTools_one": "{{name}}, {{count}} tool",
-        "serverTools_other": "{{name}}, {{count}} tools"
+        "serverTools_other": "{{name}}, {{count}} tools",
+        "serverNoTools": "{{name}}, no tools allowed"
       },
       "guardrails": {
         "title": "Guardrails",
@@ -4133,6 +4266,7 @@
       "group": "Group",
       "tools_one": "tool",
       "tools_other": "tools",
+      "noToolsAllowed": "0 tools (all denied)",
       "toolset": "Toolset",
       "empty": "No MCP servers, access groups, or toolsets configured"
     },
@@ -5168,26 +5302,32 @@
     },
     "cacheLeakage": {
       "sortBy": "Sort by {{label}}",
-      "subjects": {
-        "models": "Models",
-        "keys": "Keys"
-      },
       "columns": {
         "model": "Model",
         "key": "Key",
         "uncachedTokens": {
-          "label": "Uncached input tokens",
-          "info": "Input tokens you sent in this range that weren't served from or written to the cache"
+          "label": "Uncached / total input",
+          "info": "Uncached input tokens out of total input tokens and the uncached percentage (total input minus cache reads and cache writes)."
+        },
+        "cacheReads": {
+          "label": "Cache reads",
+          "info": "Input tokens read from the provider cache in this range."
+        },
+        "cacheWrites": {
+          "label": "Cache writes",
+          "info": "Input tokens written to the provider cache in this range."
         },
         "cacheHitRate": {
           "label": "Cache hit rate",
-          "info": "Share of your input tokens that were served from the cache"
+          "info": "Share of total input tokens read from the provider cache (cache reads ÷ total input tokens). Cache writes are shown separately and do not count as hits."
         },
         "potentialSavings": {
-          "label": "Potential savings",
-          "info": "About how much you'd save if this uncached input used prompt caching. Estimated as uncached input tokens times what your cached traffic already nets per cached token (realized cache savings, after write premiums, ÷ cache read and write tokens). Blank when caching is not currently saving anything overall."
+          "label": "Est. potential savings",
+          "info": "Estimated savings if this uncached input used prompt caching: uncached input tokens times what your cached traffic already nets per cached token (realized cache savings, after write premiums, ÷ cache read and write tokens). Shows a dash when caching is not currently saving anything overall."
         }
       },
+      "uncachedOfTotal": "{{uncached}} / {{total}}",
+      "uncachedShare": "({{percent}})",
       "nouns": {
         "model": "model",
         "key": "key",
@@ -5196,7 +5336,10 @@
       "keyLoadFailed": "Could not load key usage for this range.",
       "empty": "No {{noun}} usage in this range.",
       "title": "Cache leakage by {{dimension}}",
-      "description": "{{subject}} sending large volumes of uncached input with a low cache hit rate are likely missing prompt caching. Potential savings is approximate: uncached input priced at what your cached traffic nets per cached token, after cache-write premiums.",
+      "descriptions": {
+        "key": "Up to 10 keys with uncached input from the top 20 candidate keys by non-cache-read input, ranked by estimated potential savings (or uncached input when overall caching is not net positive). Cache hit rate is the share of input tokens read from the provider cache, separate from cache writes; keys with all writes and no uncached input are excluded. Potential savings is an estimate.",
+        "model": "Top 10 models with uncached input, ranked by estimated potential savings (or uncached input when overall caching is not net positive). Cache hit rate is the share of input tokens read from the provider cache, separate from cache writes; models with all writes and no uncached input are excluded. Potential savings is an estimate."
+      },
       "tabs": {
         "byKey": "By Virtual Key",
         "byModel": "By model"
@@ -7929,6 +8072,8 @@
       "enterpriseFeature": "✨ Enterprise Feature",
       "saveChanges": "Save Changes",
       "testAlerts": "Test Alerts",
+      "loadFailed": "Could not load the saved alert settings, so saving is turned off until they load",
+      "retryLoad": "Retry",
       "toasts": {
         "saved": "Alerts updated successfully",
         "testTriggered": "Alert test triggered. Test request to slack made - check logs/alerts on slack to verify"
@@ -9583,7 +9728,8 @@
         "costTracking": "Cost Tracking",
         "uiTheme": "UI Theme",
         "telemetry": "Telemetry",
-        "customers": "$t(customerPortal.entities.organizations)"
+        "customers": "$t(customerPortal.entities.organizations)",
+        "spendInsights": "Spend Insights"
       },
       "homeLink": "LiteLLM home"
     },
@@ -14625,6 +14771,7 @@
       "description": "Anyone who can reach the gateway can call this server without a LiteLLM key. The caller's Authorization header is forwarded to the upstream verbatim, per-key and per-team rate limits and spend tracking do not apply, and the upstream is fully responsible for authenticating callers. Choose OAuth Delegate instead if callers should still authenticate to LiteLLM."
     },
     "servers": {
+      "permissionsUnavailable": "Your permissions could not be loaded. Some actions your role allows may be missing. Reload the page to try again.",
       "sort": {
         "label": "Sort",
         "options": {
@@ -14680,7 +14827,8 @@
         "toolSearch": "Tool Search",
         "networkSettings": "Network Settings",
         "submitted": "Submitted MCPs",
-        "liveConnections": "Live Connections"
+        "liveConnections": "Live Connections",
+        "activity": "Activity"
       },
       "searchPlaceholder": "Search by name, alias, URL, or ID",
       "resultCount": "{{shown}} of {{total}} servers",
@@ -15687,7 +15835,7 @@
     },
     "catalog": {
       "ready": "One-click install",
-      "readyDescription": "Nothing to set up. Most ask people to sign in with their own account the first time they use the server.",
+      "readyDescription": "Uses recommended settings: we fill in the server's address and how people sign in, usually with their own account. To change them first, click a server's name.",
       "needsSetup": "Needs setup first",
       "needsSetupDescription": "Each of these needs something from you first. They start as admins only. Open one to more people in its settings.",
       "add": "Install",
@@ -15708,6 +15856,37 @@
       "changeToEveryone": "Change to everyone",
       "changeToGroups_one": "Change to {{count}} group",
       "changeToGroups_other": "Change to {{count}} groups"
+    },
+    "activityTab": {
+      "title": "Tool calls",
+      "description": "Every MCP tool call made through the gateway. Arguments and results are not shown.",
+      "refresh": "Refresh",
+      "loading": "Loading tool calls...",
+      "empty": "No tool calls to show.",
+      "loadMore": "Load more",
+      "range": {
+        "label": "Time range",
+        "days_one": "Last {{count}} day",
+        "days_other": "Last {{count}} days"
+      },
+      "status": {
+        "all": "All statuses",
+        "success": "Success",
+        "failure": "Failure"
+      },
+      "filters": {
+        "user": "User ID",
+        "server": "Server name or ID",
+        "tool": "Tool name"
+      },
+      "columns": {
+        "time": "Time",
+        "user": "User",
+        "server": "Server",
+        "tool": "Tool",
+        "status": "Status",
+        "error": "Error"
+      }
     }
   },
   "mcpTools": {
@@ -16696,7 +16875,8 @@
       "failedRequests": "Failed Requests",
       "avgResponseTimeMs": "Avg Response Time Ms",
       "cacheReadInputTokens": "Cache Read Input Tokens",
-      "cacheCreationInputTokens": "Cache Creation Input Tokens"
+      "cacheCreationInputTokens": "Cache Creation Input Tokens",
+      "cacheHitRate": "Cache Hit Rate"
     },
     "topKeys": {
       "title": "Top Virtual Keys by Spend",
@@ -16726,6 +16906,16 @@
       "promptCaching": "Prompt Caching Metrics",
       "cacheRead": "Cache Read: {{tokens}} tokens",
       "cacheCreation": "Cache Creation: {{tokens}} tokens",
+      "cacheHitRate": "Cache Hit Rate: {{rate}}",
+      "cacheHitRateFormula": "Cache read tokens / total input tokens × 100 (excludes output tokens)",
+      "cacheHitRateNoData": "No data",
+      "cacheViewLabel": "Prompt caching view",
+      "cacheViewTokens": "Tokens",
+      "cacheViewHitRate": "Hit Rate %",
+      "cacheReadLabel": "Cache Read",
+      "cacheCreationLabel": "Cache Creation",
+      "totalInputLabel": "Total Input",
+      "tokensCount": "{{tokens}} tokens",
       "totalTokensOverTime": "Total Tokens Over Time",
       "totalRequestsOverTime": "Total Requests Over Time"
     },
@@ -20888,10 +21078,12 @@
       "addSubmit": "Add Credential"
     },
     "userConnectionsPanel": {
-      "disconnected": "GitHub Copilot disconnected",
-      "disconnectFailed": "Failed to disconnect GitHub Copilot",
+      "claudeConnected": "Linked to Claude Code",
+      "claudeConnect": "Run lite credentials connect --claude-code with this credential name in your terminal.",
+      "disconnected": "Account disconnected",
+      "disconnectFailed": "Failed to disconnect account",
       "title": "Your connections",
-      "description": "Credentials that use your own account. Connect once, and your requests to models on that credential use your own access.",
+      "description": "Manage connections for your own account. Claude Code keeps its login on your device.",
       "credential": "Credential",
       "provider": "Provider",
       "status": "Status",
@@ -23225,6 +23417,191 @@
       "infrastructure": "One place, your infrastructure",
       "findProblems": "Find what needs fixing",
       "nextRun": "Insights for the next run"
+    }
+  },
+  "lensSpendInsights": {
+    "title": "Lens Spend Insights",
+    "beta": "Spend Insights is new and in beta. The old Lens is one click away.",
+    "views": {
+      "goToOld": "Go back to old mode",
+      "tryInsights": "Try Spend Insights"
+    },
+    "demo": {
+      "badge": "Demo data",
+      "notice": "Real numbers appear once Lens spend labeling is enabled on the proxy."
+    },
+    "loadFailed": "Could not load spend insights",
+    "filters": {
+      "label": "Filters",
+      "facets": {
+        "organization": "Organization",
+        "team": "Team",
+        "project": "Project",
+        "user": "User",
+        "client": "Client",
+        "model": "Model"
+      },
+      "search": "Search {{label}}",
+      "noOptions": "Nothing matches",
+      "count_one": "{{count}} selected",
+      "count_other": "{{count}} selected",
+      "activeLabel": "{{label}}: {{names}}",
+      "otherClient": "Other clients",
+      "outsideGateway": "Runs outside the gateway, so its use is not measured",
+      "unlinkedPrs": "Includes merged PRs with no linked session",
+      "copilotExcluded": "GitHub Copilot runs outside the gateway, so its use is not in these numbers.",
+      "ignored": "Only the date filter works with live data so far. The other filters in this link are not applied.",
+      "clear": "Clear",
+      "share": "Share",
+      "shareHint": "Copy a link to this view. It only opens for people who can sign in and see this data.",
+      "linkCopied": "Link copied. It opens for people who can sign in and see this data."
+    },
+    "noMatches": {
+      "title": "Nothing matches these filters",
+      "detail": "Try a wider date range or remove a filter."
+    },
+    "unavailable": {
+      "title": "Not available",
+      "notConnected": "Not connected yet",
+      "notByClient": "Not tracked by client",
+      "notByModel": "Not tracked by model",
+      "notByPerson": "Not tracked per person",
+      "noData": "No data in this selection",
+      "note": "{{reason}}: {{names}}."
+    },
+    "kpis": {
+      "aiSpend": "AI spend",
+      "aiTokens": "AI tokens",
+      "costPerSession": "Cost per session",
+      "costPerMillionTokens": "Cost per 1M tokens",
+      "mergedPrs": "Merged PRs",
+      "cycleTime": "Median cycle time",
+      "defects": "Post-release defects",
+      "costPerPr": "Cost per PR",
+      "gatewayOnly": "Gateway only",
+      "viaGateway": "{{spend}} via gateway"
+    },
+    "units": {
+      "hours": "{{value}}h",
+      "minutes": "{{value}} min",
+      "perDay": "{{value}} per day"
+    },
+    "outcomes": {
+      "title": "Engineering outcomes",
+      "compared": "{{current}} vs {{previous}}",
+      "sources": {
+        "all": "GitHub, Jira, and billing data",
+        "deliveryAndGateway": "GitHub, Jira, and gateway data",
+        "gateway": "Gateway data"
+      },
+      "chartTitle": "AI usage and delivery",
+      "sameDays": "Days {{from}}–{{to}} of each month",
+      "month": "Month",
+      "spendByTask": "Spend by task",
+      "classified": "{{spend}} classified gateway spend",
+      "classifiedAndSubscriptions": "{{spend}} classified gateway spend · {{subscriptions}} in subscriptions",
+      "unlinkedPrs_one": "Other clients includes {{count}} merged PR with no linked session.",
+      "unlinkedPrs_other": "Other clients includes {{count}} merged PRs with no linked session.",
+      "noDelivery": "Outcomes cover teams with linked GitHub and Jira data. None of them match these filters."
+    },
+    "takeaway": {
+      "selection": "The selected people",
+      "selectionInSentence": "the selected people",
+      "narrowed": "With these filters, {{takeaway}}",
+      "noPrs": "Merged PRs: {{reason}}.",
+      "prs": {
+        "up_one": "{{name}} merged {{count}} more PR.",
+        "up_other": "{{name}} merged {{count}} more PRs.",
+        "down_one": "{{name}} merged {{count}} fewer PR.",
+        "down_other": "{{name}} merged {{count}} fewer PRs."
+      },
+      "cycle": {
+        "up_one": "Median cycle time rose by {{count}} hour.",
+        "up_other": "Median cycle time rose by {{count}} hours.",
+        "down_one": "Median cycle time fell by {{count}} hour.",
+        "down_other": "Median cycle time fell by {{count}} hours."
+      },
+      "cost": {
+        "outpaced": "Spend rose faster than output, adding {{amount}} per PR.",
+        "up": "Cost per PR rose by {{amount}}.",
+        "down": "Cost per PR fell by {{amount}}."
+      },
+      "caveat": "Cost per PR includes subscriptions. These trends do not establish cause.",
+      "caveatGateway": "Cost per PR counts gateway spend only. These trends do not establish cause."
+    },
+    "delivery": {
+      "title": "Delivery health",
+      "deployments": "Deployments",
+      "changeFailureRate": "Change failure rate",
+      "leadTime": "Lead time for changes",
+      "recoveryTime": "Median recovery time"
+    },
+    "cache": {
+      "share": "{{share}} of input tokens came from cache",
+      "improvable_one": "{{count}} session could reuse more input",
+      "improvable_other": "{{count}} sessions could reuse more input",
+      "unavailable": "Cache use"
+    },
+    "teams": {
+      "title": "AI spend by team",
+      "sources": "Gateway and subscriptions",
+      "tableTitle": "AI spend vs merged PRs",
+      "darkerHint": "Darker cells show higher totals",
+      "brighterHint": "Brighter cells show higher totals",
+      "teamOrPerson": "Team / person",
+      "costPerPr": "Cost / PR",
+      "sessions": "Sessions",
+      "noPrData": "No PR data",
+      "footnote": {
+        "live": "Expand a team to see its people. Reviews, support, and research can deliver value without a merge.",
+        "demo": "Expand a team to see its people. Only Engineering has linked GitHub data. Reviews, support, and research can deliver value without a merge.",
+        "byModel": "Expand a team to see its people. Merged PRs are linked to a client, not to a model."
+      },
+      "gatewayByTask": "Gateway spend by task",
+      "spent": "{{spend}} spent",
+      "sessionCount_one": "{{total}} session",
+      "sessionCount_other": "{{total}} sessions",
+      "prCount_one": "{{total}} merged PR",
+      "prCount_other": "{{total}} merged PRs",
+      "viaGateway": "{{gateway}} via LiteLLM",
+      "viaGatewayAndSubscriptions": "{{gateway}} via LiteLLM · {{subscriptions}} in direct subscriptions",
+      "people": {
+        "loading": "Loading people…",
+        "error": "Could not load people",
+        "empty": "No people with labeled spend"
+      }
+    },
+    "activity": {
+      "title": "Gateway activity",
+      "subtitle": "{{name}} · {{period}} · UTC",
+      "metric": "Show activity by",
+      "sessions": "Sessions",
+      "spend": "Spend",
+      "day": "Day",
+      "byTask": {
+        "sessions": "Agent work by session",
+        "spend": "Agent work by spend"
+      },
+      "byModel": {
+        "sessions": "Model usage by session",
+        "spend": "Model usage by spend"
+      },
+      "notConnected": "Daily work by task and model is not connected yet."
+    },
+    "tasks": {
+      "feature": "Implementation",
+      "debugging": "Debugging",
+      "incident": "Incident response",
+      "code_review": "Code review",
+      "testing": "Testing & evaluation",
+      "refactor": "Refactoring and migration",
+      "infra": "Infra and DevOps",
+      "research": "Research and Q&A",
+      "data": "Data and analytics",
+      "docs": "Docs and communication",
+      "unlabeled": "Unlabeled",
+      "other": "Other",
+      "empty": "No labeled spend in this range yet"
     }
   }
 }

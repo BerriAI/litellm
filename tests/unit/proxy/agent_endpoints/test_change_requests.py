@@ -1,11 +1,10 @@
-from typing import Final, cast
+from typing import Final
 
 import pytest
 from pydantic import ValidationError
 
 from litellm.proxy.agent_endpoints.change_refusal import Refused
-from litellm.proxy.agent_endpoints.change_requests import Actor, Decision, Submit, decide, invalid_field
-from litellm.proxy.utils import PrismaClient
+from litellm.proxy.agent_endpoints.change_requests import Decision, Submit, invalid_field
 
 _EDIT: Final = {
     "resource_type": "agent",
@@ -93,10 +92,3 @@ def test_an_approval_needs_no_note_and_a_rejection_takes_a_long_one(body: dict[s
 
 def test_a_proposal_has_no_note_of_its_own_to_get_wrong() -> None:
     assert _refused(note="x").code == "invalid_field"
-
-
-@pytest.mark.asyncio
-async def test_an_approval_is_refused_before_anything_is_read() -> None:
-    answer: Final = await decide(cast(PrismaClient, None), Actor("reviewer", admin=True), "any", Decision(deploy=True))
-
-    assert isinstance(answer, Refused) and answer.code == "approval_unavailable"

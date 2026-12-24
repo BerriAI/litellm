@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import dataclasses
 import datetime
+import functools
 import json
 import re
 import unittest
@@ -872,6 +873,11 @@ async def test_a_cache_polled_background_stream_is_priced_by_its_own_stream():
     assert polled_metadata["user_api_key_alias"] == "creator"
 
 
+def _nested(depth: int) -> object:
+    """A value nested deeper than the stored row's JSON column accepts."""
+    return functools.reduce(lambda inner, _: {"k": inner}, range(depth), "leaf")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("requested", "stored"),
@@ -891,6 +897,12 @@ async def test_a_cache_polled_background_stream_is_priced_by_its_own_stream():
             id="extra_body_wins_over_top_level",
         ),
         pytest.param({}, None, id="no_options"),
+        pytest.param(
+            {"background_options": {"completion_window": "2h", "extra": _nested(300)}},
+            {"completion_window": "2h"},
+            id="only_the_window_is_kept",
+        ),
+        pytest.param({"background_options": {"completion_window": _nested(300)}}, None, id="window_not_a_string"),
     ],
 )
 async def test_responses_api_background_create_stores_the_completion_window_the_provider_does_not_echo(
@@ -944,6 +956,7 @@ async def test_responses_api_background_create_stores_the_completion_window_the_
     assert result.model_dump().get("background_options") is None
     stored_response: Final = managed_files.store_unified_object_id.await_args.kwargs["file_object"]
     assert stored_response.model_dump().get("background_options") == stored
+    assert json.loads(stored_response.model_dump_json()).get("background_options") == stored
 
 
 @pytest.mark.asyncio
@@ -2981,6 +2994,10 @@ class TestResponsesWSFirstFrameValidation:
         ws.close.assert_awaited_once_with(code=1011, reason="Internal server error")
 
 
+async def _relay_that_records(released_while_open: list[object], released: Sequence[object]) -> None:
+    released_while_open.extend(released)
+
+
 def _spend_log_row(write: Mapping[str, object]) -> Mapping[str, object]:
     from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
@@ -4867,6 +4884,86 @@ class TestResponsesWSFirstFrameModelAuth:
             return
         assert [write["completion_response"] for write in close_writes] == [crash]
         assert _spend_log_row(close_writes[0])["spend"] == 0.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("first_frame", "released_while_open"),
+        [
+            ({"type": "content_part_buffer.create", "buffer_id": "buf_1"}, True),
+            ({"type": "content_part_buffer.append", "buffer_id": "buf_1", "data": "UklGRg=="}, True),
+            ({"type": "content_part_buffer.delete", "buffer_id": "buf_1"}, True),
+            ({"type": "response.create", "input": []}, False),
+        ],
+    )
+    @pytest.mark.parametrize("model_in_url", [True, False])
+    async def test_a_socket_opened_with_a_buffer_event_gives_its_budget_hold_back_while_it_is_open(
+        self, first_frame: Mapping[str, object], released_while_open: bool, model_in_url: bool
+    ):
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
+
+        ws = MagicMock()
+        ws.headers = {}
+        ws.query_params = {}
+        ws.scope = {"headers": []}
+        ws.url = "ws://testserver/v1/responses"
+        ws.accept = AsyncMock()
+        frame_model = {} if model_in_url else {"model": "gpt-audio-group"}
+        ws.receive_text = AsyncMock(return_value=json.dumps({**first_frame, **frame_model}))
+        ws.close = AsyncMock()
+        budget_reservation = {"reserved_cost": 0.5, "entries": []}
+        frame_model_reservation = {"reserved_cost": 0.75, "entries": []}
+
+        async def authorize_frame_model(user_api_key_dict, **kwargs):
+            user_api_key_dict.budget_reservation = frame_model_reservation
+
+        held = budget_reservation if model_in_url else frame_model_reservation
+        user_api_key_dict = UserAPIKeyAuth(
+            api_key="sk-socket", request_route="/v1/responses", budget_reservation=budget_reservation
+        )
+        held_at_admission = []
+        released_before_relay = []
+
+        async def admit(user_api_key_dict, **kwargs):
+            held_at_admission.append(user_api_key_dict.budget_reservation)
+            return {"model": "gpt-audio-group", "litellm_metadata": {}}, MagicMock()
+
+        processor = MagicMock()
+        processor.common_processing_pre_call_logic = AsyncMock(side_effect=admit)
+        proxy_logging_obj = MagicMock()
+        proxy_logging_obj.arelease_responses_websocket_slot = AsyncMock(return_value=None)
+
+        with (
+            patch(  # test-quality-ok: settling the reservation is a Redis write; when the socket asks for it is under test
+                "litellm.proxy.spend_tracking.budget_reservation.release_budget_reservation", new_callable=AsyncMock
+            ) as release,
+            patch(  # test-quality-ok: the pre-call processor needs a live proxy; the hold it is handed is under test
+                "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+                return_value=processor,
+            ),
+            patch(  # test-quality-ok: routing is the seam where the socket is open with its upstream relay running
+                "litellm.proxy.route_llm_request.route_request",
+                new_callable=AsyncMock,
+                side_effect=lambda **kwargs: _relay_that_records(
+                    released_before_relay, [call.kwargs["budget_reservation"] for call in release.await_args_list]
+                ),
+            ),
+            patch(  # test-quality-ok: the release hook needs the proxy's rate limiter, which has its own tests
+                "litellm.proxy.proxy_server.proxy_logging_obj",
+                proxy_logging_obj,
+            ),
+            patch(  # test-quality-ok: the frame's model is authorized against a live proxy; the hold it takes is under test
+                "litellm.proxy.response_api_endpoints.endpoints._enforce_responses_ws_first_frame_model_auth",
+                new_callable=AsyncMock,
+                side_effect=authorize_frame_model,
+            ),
+        ):
+            await responses_websocket_endpoint(
+                websocket=ws, model="gpt-audio-group" if model_in_url else None, user_api_key_dict=user_api_key_dict
+            )
+
+        assert released_before_relay == ([held] if released_while_open else [])
+        assert held_at_admission == [None if released_while_open else held]
 
     @pytest.mark.asyncio
     async def test_a_refused_turn_row_shares_the_session_id_of_the_turns_the_router_relays(self):
