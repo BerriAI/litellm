@@ -110,7 +110,6 @@ type EditProps = {
   name: keyof Draft;
   value: string;
   disabled: boolean;
-  /** What the form keeps for the value just typed. */
   edited: (value: string) => string | undefined;
 };
 
