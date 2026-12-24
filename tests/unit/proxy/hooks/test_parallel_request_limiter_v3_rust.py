@@ -3639,6 +3639,27 @@ async def test_a_realtime_turn_charges_the_team_model_window_unless_the_key_owns
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("own_key", "key_tokens"),
+    [(None, 0), ("jwt-session-alice", 300)],
+    ids=["signed_in_without_a_key", "own_key"],
+)
+async def test_a_realtime_turn_counts_key_tokens_only_for_a_caller_with_its_own_key_v3(
+    own_key: str | None, key_tokens: int
+) -> None:
+    local_cache: Final = DualCache()
+    handler: Final = _handler_with_socket_tag_limit(local_cache, None)
+    auth: Final = UserAPIKeyAuth(user_id="alice", api_key=own_key, jwt_claims={"sub": "alice"})
+    await _open_realtime_session(handler, local_cache, auth)
+    tokens_at_open: Final = _tokens_counted(handler, "api_key", "jwt-session-alice")
+
+    await handler.charge_realtime_turn_usage(auth, _REALTIME_MODEL, _realtime_turn_usage(300))
+
+    assert _tokens_counted(handler, "api_key", "jwt-session-alice") - tokens_at_open == key_tokens
+    assert _tokens_counted(handler, "user", "alice") == 300
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reservation", ("true", "false"))
 async def test_a_realtime_session_close_charges_no_tokens_beyond_its_turns_v3(
     reservation: str, monkeypatch: pytest.MonkeyPatch

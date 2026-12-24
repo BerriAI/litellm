@@ -1504,6 +1504,7 @@ class ParallelRequestLimiterHook(CustomLogger):
                 "litellm_params": {
                     "metadata": {
                         "model_group": requested_model,
+                        "user_api_key_auth": user_api_key_dict,
                         "user_api_key_metadata": LiteLLMProxyRequestSetup.get_tenant_logging_metadata(
                             user_api_key_dict
                         )["user_api_key_metadata"],
