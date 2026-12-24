@@ -2977,6 +2977,14 @@ async def test_a_refusal_right_after_thinking_written_after_text_completes_as_it
         ("truncation", "auto", "auto"),
         ("instructions", "be brief", "be brief"),
         ("text", {"format": {"type": "text"}}, {"format": {"type": "text"}}),
+        ("temperature", 0.5, 0.5),
+        ("top_p", 0.9, 0.9),
+        ("metadata", {"team": "search"}, {"team": "search"}),
+        (
+            "tools",
+            [{"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}],
+            [{"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}],
+        ),
     ],
 )
 @pytest.mark.asyncio

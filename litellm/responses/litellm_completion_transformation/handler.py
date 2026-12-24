@@ -13,7 +13,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm.caching.caching import responses_input_message_count, with_caller_message_count
-from litellm.exceptions import UnknownPreviousResponseError, UnresolvablePreviousResponseError
+from litellm.exceptions import BadRequestError, UnknownPreviousResponseError, UnresolvablePreviousResponseError
 from litellm.litellm_core_utils.allowed_tools_tool_choice import unenforced_allowed_tools_tool_choice
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, drops_unsupported_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -41,6 +41,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
     holds_an_earlier_reply,
     hosted_searches_sent,
+    malformed_bridge_fields,
     previous_response_ids_metadata,
     previous_response_not_found,
     previous_response_refusal,
@@ -133,6 +134,35 @@ def _invalid_previous_response_id(
             "code": "invalid_type",
         },
     )
+
+
+def _malformed_bridge_field(
+    name: str, expected: str, value: object, model: str, provider: str | None
+) -> BadRequestError:
+    message: Final = invalid_type_message(name, value, expected)
+    return BadRequestError(
+        message=message,
+        model=model,
+        llm_provider=provider or "",
+        body={"message": message, "type": "invalid_request_error", "param": name, "code": "invalid_type"},
+    )
+
+
+def _with_usable_bridge_fields(
+    request: ResponsesAPIOptionalRequestParams, model: str, provider: str | None, drop_params: bool
+) -> ResponsesAPIOptionalRequestParams:
+    malformed: Final = malformed_bridge_fields(request)
+    if not malformed:
+        return request
+    if not drop_params:
+        raise _malformed_bridge_field(*malformed[0], model, provider)
+    names: Final = frozenset(name for name, _, _ in malformed)
+    return {
+        **request,
+        "instructions": None if "instructions" in names else request.get("instructions"),
+        "truncation": None if "truncation" in names else request.get("truncation"),
+        "text": None if "text" in names else request.get("text"),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,11 +279,17 @@ class LiteLLMCompletionTransformationHandler:
         if missing_role is not None:
             raise missing_role
         summarizes: Final = ends_in_compaction_trigger(input)
-        request: Final = without_a_forced_tool(responses_api_request) if summarizes else responses_api_request
+        drop_params: Final = drops_unsupported_params(request_kwargs.get("drop_params"))
+        request: Final = _with_usable_bridge_fields(
+            without_a_forced_tool(responses_api_request) if summarizes else responses_api_request,
+            model,
+            custom_llm_provider,
+            drop_params,
+        )
         hoisted: Final = hoist_additional_tools(
             with_trailing_compaction_trigger_as_summary_prompt(input),
             request.get("tools"),
-            drop_params=drops_unsupported_params(request_kwargs.get("drop_params")),
+            drop_params=drop_params,
         )
         previous_response_id: Final = request.get("previous_response_id")
         if is_present_non_string(previous_response_id):
