@@ -25,6 +25,7 @@ from typing import Final
 
 from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    LOGGING_RECORD_ID_METADATA_KEYS,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     NON_INFERENCE_CALL_TYPES,
     SESSION_ID_GENERATED_METADATA_KEY,
@@ -43,15 +44,6 @@ from litellm.types.utils import (
 )
 
 BUDGET_RESERVATION_METADATA_KEYS: Final = frozenset({"user_api_key_budget_reservation"})
-
-LOGGING_RECORD_ID_METADATA_KEYS: Final = frozenset(
-    {"generation_id", "id", "run_id", "dotted_order", "span_id", "step_id"}
-)
-"""Keys that name one log record (Langfuse, LangSmith, Braintrust, Datadog LLM Obs, Literal AI), so
-a sub-call that kept them would log under the request's own record id. Dropping them lets each logger mint the
-sub-call its own id, while trace and parent keys (``trace_id``, ``existing_trace_id``, ``parent_observation_id``,
-``parent_run_id``, ``session_id``, tags) keep it beside the request in the caller's trace. ``gcs_log_id`` stays because
-the GCS bucket logger already adds a fresh uuid to every object it names from it."""
 
 _LANGFUSE_HEADER_PREFIX: Final = "langfuse_"
 
@@ -246,6 +238,29 @@ def without_logging_record_id_headers(
 ) -> dict[str, object]:  # mutable-ok: proxy_server_request headers kwarg
     """Langfuse reads ``langfuse_<key>`` request headers as metadata, so these carry record ids too."""
     return {k: v for k, v in headers.items() if not _names_a_logging_record_id(k)}
+
+
+_METADATA_KWARGS: Final = frozenset({"metadata", "litellm_metadata"})
+
+
+def _without_logging_record_ids_in(key: str, value: object) -> object:
+    mapping: Final = as_str_mapping(value)
+    if mapping is None:
+        return value
+    if key in _METADATA_KWARGS:
+        return without_logging_record_ids(mapping)
+    headers: Final = as_str_mapping(mapping.get("headers"))
+    if key != "proxy_server_request" or headers is None:
+        return value
+    return {**mapping, "headers": without_logging_record_id_headers(headers)}
+
+
+def without_logging_record_ids_in_call_kwargs(
+    kwargs: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: SDK call kwargs
+    """A request's call kwargs for a call LiteLLM makes itself from them (a mirror, an agentic follow-up), with the
+    request's log record ids dropped from both metadata buckets and from its ``langfuse_*`` request headers."""
+    return {key: _without_logging_record_ids_in(key, value) for key, value in kwargs.items()}
 
 
 def forwarded_internal_call_metadata(
