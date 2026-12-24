@@ -1291,6 +1291,30 @@ def _replace_boolean_subschemas(schema: JsonValue, depth: int = 0) -> None:
         _replace_boolean_subschemas(subschema, depth + 1)
 
 
+def _subschemas_with_oneof_as_anyof(keyword: str, value: JsonValue, depth: int) -> JsonValue:
+    match value:
+        case dict() if keyword in _MAP_SCHEMA_KEYWORDS:
+            return {name: _with_oneof_as_anyof(subschema, depth + 1) for name, subschema in value.items()}
+        case dict() if keyword in _SINGLE_SCHEMA_KEYWORDS:
+            return _with_oneof_as_anyof(value, depth + 1)
+        case list() if keyword in _LIST_SCHEMA_KEYWORDS:
+            return [_with_oneof_as_anyof(subschema, depth + 1) for subschema in value]
+        case _:
+            return value
+
+
+def _with_oneof_as_anyof(schema: JsonValue, depth: int = 0) -> JsonValue:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH or not isinstance(schema, dict):
+        return schema
+    renames_oneof: Final = depth > 0 and "anyOf" not in schema and bool(_list_field(schema, "oneOf"))
+    return {
+        ("anyOf" if renames_oneof and keyword == "oneOf" else keyword): _subschemas_with_oneof_as_anyof(
+            keyword, value, depth
+        )
+        for keyword, value in schema.items()
+    }
+
+
 def build_vertex_schema(
     parameters: dict,
     add_property_ordering: bool = False,
@@ -1338,16 +1362,17 @@ def build_vertex_schema_within(
     # with circular references (see issue #19098). unpack_defs handles nested
     # refs recursively and correctly detects/skips circular references.
     unpack_defs(parameters, defs if isinstance(defs, dict) else {})
-    _replace_boolean_subschemas(
+    schema: Final = _with_oneof_as_anyof(
         cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
     )
+    _replace_boolean_subschemas(schema)
     if pin_consts:
-        _pin_scalar_consts(
-            cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
-            pins_empty_string=False,
-        )
+        _pin_scalar_consts(schema, pins_empty_string=False)
 
-    converted, budget_left = _convert_schema_types(parameters, merge_budget)
+    converted, budget_left = _convert_schema_types(
+        cast("dict[str, object]", schema),  # cast-ok: renaming oneOf keys keeps the JSON object an object
+        merge_budget,
+    )
     converted_parameters: Final = dict(converted)
 
     # 5. Nullable fields:

@@ -1147,50 +1147,19 @@ def test_vertex_ai_complex_response_schema():
     subfield2 = field3_items["properties"]["subfield2"]
     assert subfield2["type"] == "array"
 
-    # Check subfield2 items structure
-    subfield2_items = subfield2["items"]
-    assert subfield2_items["type"] == "object"
-    assert "propertyOrdering" in subfield2_items
-    assert subfield2_items["propertyOrdering"] == ["Type1", "Type3", "Type2"]
-
-    # Check Type1 structure
-    type1 = subfield2_items["properties"]["Type1"]
-    assert type1["type"] == "object"
-    assert "propertyOrdering" in type1
-    assert type1["propertyOrdering"] == ["prop1", "prop2"]
-    assert set(type1["required"]) == {"prop1", "prop2"}
-
-    # Check Type2 structure
-    type2 = subfield2_items["properties"]["Type2"]
-    assert type2["type"] == "object"
-    assert "propertyOrdering" in type2
-    assert type2["propertyOrdering"] == ["prop1", "prop3"]
-    assert set(type2["required"]) == {"prop1", "prop3"}
-
-    # Check Type3 structure
-    type3 = subfield2_items["properties"]["Type3"]
-    assert type3["type"] == "object"
-    assert "propertyOrdering" in type3
-    assert type3["propertyOrdering"] == ["prop1", "prop3"]
-    assert set(type3["required"]) == {"prop1", "prop3"}
-
-    # Check nested items in Type3's prop3
-    type3_prop3 = type3["properties"]["prop3"]
-    assert type3_prop3["type"] == "array"
-    type3_prop3_items = type3_prop3["items"]
-    assert type3_prop3_items["type"] == "object"
-    assert "propertyOrdering" in type3_prop3_items
-    assert type3_prop3_items["propertyOrdering"] == ["item1", "item2"]
-    assert set(type3_prop3_items["required"]) == {"item1", "item2"}
+    # Check subfield2 items structure: each oneOf branch goes out as an anyOf branch with the node's properties
+    subfield2_branches = subfield2["items"]["anyOf"]
+    assert [branch["required"] for branch in subfield2_branches] == [["Type1"], ["Type2"], ["Type3"]]
+    for branch in subfield2_branches:
+        assert branch["type"] == "object"
+        assert list(branch["properties"]) == ["Type1", "Type3", "Type2"]
+        assert set(branch["properties"]["Type1"]["required"]) == {"prop1", "prop2"}
+        assert set(branch["properties"]["Type2"]["required"]) == {"prop1", "prop3"}
+        assert set(branch["properties"]["Type3"]["required"]) == {"prop1", "prop3"}
+        assert set(branch["properties"]["Type3"]["properties"]["prop3"]["items"]["required"]) == {"item1", "item2"}
 
     # Verify additionalProperties were removed during transformation
-    assert "additionalProperties" not in transformed_schema
-    assert "additionalProperties" not in field3_items
-    assert "additionalProperties" not in subfield2_items
-    assert "additionalProperties" not in type1
-    assert "additionalProperties" not in type2
-    assert "additionalProperties" not in type3
-    assert "additionalProperties" not in type3_prop3_items
+    assert "additionalProperties" not in json.dumps(transformed_schema)
 
 
 @pytest.mark.parametrize(
@@ -3728,6 +3697,167 @@ def test_build_vertex_schema_moves_scalar_fields_next_to_anyof_into_each_branch(
             {"type": "string", "description": "A short code", "pattern": "^a", "nullable": True, "maxLength": 5},
         ],
     }
+
+
+def _with_union_keyword(schema: JsonValue, keyword: str) -> JsonValue:
+    match schema:
+        case dict():
+            return {
+                (keyword if key == "oneOf" else key): _with_union_keyword(value, keyword) for key, value in schema.items()
+            }
+        case list():
+            return [_with_union_keyword(item, keyword) for item in schema]
+        case _:
+            return schema
+
+
+_ONEOF_TWO_OBJECTS: Final[list[JsonValue]] = [
+    {"properties": {"a": {"type": "string"}}},
+    {"properties": {"b": {"type": "string"}}},
+]
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        {"type": "object", "required": ["a"], "oneOf": _ONEOF_TWO_OBJECTS},
+        {"type": ["object", "null"], "required": ["a"], "oneOf": _ONEOF_TWO_OBJECTS},
+        {"type": "array", "items": {"type": "object", "required": ["a"], "oneOf": _ONEOF_TWO_OBJECTS}},
+        {"type": "object", "properties": {"x": {"type": "string"}}, "oneOf": [{"required": ["x"]}, {}]},
+        {"type": "string", "oneOf": [{"enum": ["red"]}, {"enum": ["blue"]}]},
+        {"oneOf": [{"type": "string"}, {"type": "integer"}]},
+        {"oneOf": [True, {"type": "string"}]},
+        {
+            "type": "object",
+            "required": ["id"],
+            "properties": {"id": {"type": "string"}},
+            "oneOf": [{"oneOf": _ONEOF_TWO_OBJECTS}],
+        },
+    ],
+    ids=[
+        "object",
+        "nullable_object",
+        "array_items",
+        "required_only_branches",
+        "enum_branches",
+        "scalar",
+        "true",
+        "nested",
+    ],
+)
+def test_build_vertex_schema_sends_a_oneof_field_as_the_anyof_it_matches(field: JsonValue):
+    schema: Final = {"type": "object", "properties": {"field": field}}
+
+    built: Final = build_vertex_schema(schema)
+
+    assert '"anyOf"' in json.dumps(built)
+    assert built == build_vertex_schema(_with_union_keyword(schema, "anyOf"))
+
+
+def test_build_vertex_schema_defines_every_required_name_of_a_oneof_object_field():
+    built: Final = build_vertex_schema(
+        {"type": "object", "properties": {"f": {"type": "object", "required": ["a"], "oneOf": _ONEOF_TWO_OBJECTS}}}
+    )
+
+    assert built["properties"]["f"] == {
+        "anyOf": [
+            {"type": "object", "required": ["a"], "properties": {"a": {"type": "string"}}},
+            {"type": "object", "properties": {"b": {"type": "string"}}},
+        ]
+    }
+
+
+def test_build_vertex_schema_sends_a_pydantic_discriminated_union_as_anyof_branches():
+    card: Final = {
+        "type": "object",
+        "properties": {"kind": {"const": "card", "type": "string"}, "number": {"type": "string"}},
+        "required": ["kind", "number"],
+    }
+    bank: Final = {
+        "type": "object",
+        "properties": {"kind": {"const": "bank", "type": "string"}, "iban": {"type": "string"}},
+        "required": ["kind", "iban"],
+    }
+
+    built: Final = build_vertex_schema(
+        {
+            "$defs": {"Card": card, "Bank": bank},
+            "type": "object",
+            "properties": {
+                "payment": {
+                    "discriminator": {"propertyName": "kind"},
+                    "oneOf": [{"$ref": "#/$defs/Card"}, {"$ref": "#/$defs/Bank"}],
+                }
+            },
+            "required": ["payment"],
+        }
+    )
+
+    assert [branch["properties"]["kind"]["enum"] for branch in built["properties"]["payment"]["anyOf"]] == [
+        ["card"],
+        ["bank"],
+    ]
+    assert [branch["required"] for branch in built["properties"]["payment"]["anyOf"]] == [
+        ["kind", "number"],
+        ["kind", "iban"],
+    ]
+
+
+@pytest.mark.parametrize(
+    "field, expected",
+    [
+        (
+            {"type": "object", "anyOf": [{"properties": {"a": {"type": "string"}}}], "oneOf": _ONEOF_TWO_OBJECTS},
+            {"anyOf": [{"type": "object", "properties": {"a": {"type": "string"}}}]},
+        ),
+        (
+            {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"], "oneOf": []},
+            {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+        ),
+        (
+            {"type": "object", "properties": {"oneOf": {"type": "string"}}, "default": {"oneOf": [{"a": 1}]}},
+            {"type": "object", "properties": {"oneOf": {"type": "string"}}, "default": {"oneOf": [{"a": 1}]}},
+        ),
+    ],
+    ids=["next_to_anyof", "empty", "property_name_and_default_data"],
+)
+def test_build_vertex_schema_keeps_todays_output_where_oneof_has_no_anyof_to_become(
+    field: JsonValue, expected: JsonValue
+):
+    built: Final = build_vertex_schema({"type": "object", "properties": {"field": field}})
+
+    assert built["properties"]["field"] == expected
+
+
+def test_build_vertex_schema_keeps_todays_output_for_a_oneof_at_the_schema_root():
+    branches: Final[list[JsonValue]] = [
+        {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]},
+        {"type": "object", "properties": {"y": {"type": "integer"}}, "required": ["y"]},
+    ]
+
+    built: Final = build_vertex_schema({"oneOf": branches})
+
+    assert "anyOf" not in built
+    assert "oneOf" not in built
+
+
+def test_map_function_sends_oneof_tool_branches_and_leaves_caller_tools_alone():
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    tools: Final = [
+        _tool("record_it", {"f": {"type": ["object", "null"], "required": ["a"], "oneOf": _ONEOF_TWO_OBJECTS}})
+    ]
+    caller_tools: Final = copy.deepcopy(tools)
+
+    mapped: Final = VertexGeminiConfig()._map_function(tools, {})
+
+    assert mapped[0]["function_declarations"][0]["parameters"]["properties"]["f"] == {
+        "anyOf": [
+            {"type": "object", "required": ["a"], "properties": {"a": {"type": "string"}}, "nullable": True},
+            {"type": "object", "properties": {"b": {"type": "string"}}, "nullable": True},
+        ]
+    }
+    assert tools == caller_tools
 
 
 def test_build_vertex_schema_keeps_object_fields_off_a_scalar_anyof_branch():
