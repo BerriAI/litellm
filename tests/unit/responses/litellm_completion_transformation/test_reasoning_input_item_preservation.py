@@ -287,6 +287,108 @@ class TestEncryptedReasoningRoundTrip:
         assert [message["thinking_blocks"] for message in assistants] == step_blocks
         assert [len(message["tool_calls"]) for message in assistants] == [1, 1]
 
+    @pytest.mark.parametrize(
+        "hosted_step",
+        [
+            pytest.param(
+                {
+                    "type": "code_interpreter_call",
+                    "id": "srvtoolu_1",
+                    "code": "print(2 + 2)",
+                    "container_id": "cntr_1",
+                    "status": "completed",
+                    "outputs": [{"type": "logs", "logs": "4"}],
+                },
+                id="code_execution",
+            ),
+            pytest.param(
+                {
+                    "type": "mcp_call",
+                    "id": "mcptoolu_1",
+                    "server_label": "deepwiki",
+                    "name": "read_wiki_structure",
+                    "arguments": "{}",
+                    "output": "docs",
+                },
+                id="remote_mcp",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("turn_shape", ["blocks_before_step", "text_before_step", "blocks_around_step"])
+    def test_hosted_step_before_a_client_tool_call_replays_only_the_newest_block(
+        self, hosted_step: dict[str, object], turn_shape: str
+    ) -> None:
+        hosted_turn_blocks: Final = [
+            {"type": "thinking", "thinking": "", "signature": f"sig-hosted-{position}"} for position in range(2)
+        ]
+        client_turn_blocks: Final = [
+            {"type": "thinking", "thinking": "", "signature": f"sig-client-{position}"} for position in range(2)
+        ]
+
+        def reasoning(item_id: str, blocks: list[dict[str, str]]) -> dict[str, object]:
+            return {"type": "reasoning", "id": item_id, "summary": [], "encrypted_content": json.dumps(blocks)}
+
+        messages: Final = _transform_input(
+            [
+                {"role": "user", "content": "Add 2 and 2, then record the result."},
+                *{
+                    "blocks_before_step": [reasoning("rs_1", hosted_turn_blocks), hosted_step],
+                    "text_before_step": [
+                        reasoning("rs_1", hosted_turn_blocks),
+                        {"type": "message", "role": "assistant", "content": "Adding them."},
+                        hosted_step,
+                    ],
+                    "blocks_around_step": [
+                        reasoning("rs_1", hosted_turn_blocks[:1]),
+                        hosted_step,
+                        reasoning("rs_2", hosted_turn_blocks[1:]),
+                    ],
+                }[turn_shape],
+                {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": '{"sum": 4}'},
+                {"type": "function_call_output", "call_id": "call_1", "output": "recorded"},
+                reasoning("rs_3", client_turn_blocks),
+                {"type": "function_call", "call_id": "call_2", "name": "record_result", "arguments": '{"sum": 4}'},
+                {"type": "function_call_output", "call_id": "call_2", "output": "recorded"},
+            ]
+        )
+        assistants: Final = [message for message in messages if message["role"] == "assistant"]
+        assert [message["thinking_blocks"] for message in assistants] == [hosted_turn_blocks[-1:], client_turn_blocks]
+        assert [[call["id"] for call in message["tool_calls"]] for message in assistants] == [["call_1"], ["call_2"]]
+
+    @pytest.mark.parametrize(
+        ("tools", "kept_blocks"),
+        [
+            pytest.param(
+                [{"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"}],
+                1,
+                id="remote_mcp_offered",
+            ),
+            pytest.param([], 2, id="client_tools_only"),
+        ],
+    )
+    def test_a_request_offering_remote_mcp_replays_only_the_newest_block_of_a_client_tool_call_turn(
+        self, tools: list[dict[str, object]], kept_blocks: int
+    ) -> None:
+        blocks: Final = [
+            {"type": "thinking", "thinking": "", "signature": "sig-before-mcp"},
+            {"type": "thinking", "thinking": "", "signature": "sig-after-mcp"},
+        ]
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Read the wiki, then record the result."},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
+                {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "recorded"},
+            ],
+            responses_api_request={
+                "tools": [*tools, {"type": "function", "name": "record_result", "parameters": {"type": "object"}}]
+            },
+            replay_reasoning=True,
+        )
+        assistants: Final = [message for message in messages if message["role"] == "assistant"]
+        assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
+        assert [len(message["tool_calls"]) for message in assistants] == [1]
+
     def test_merge_keeps_only_the_newest_block(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
             [
@@ -837,4 +939,55 @@ def test_two_thinking_blocks_before_the_text_both_go_back_when_thinking_follows_
         second_thinking,
         {"type": "text", "text": "Checking Linz now."},
         {"type": "tool_use", "id": "toolu_linz", "name": "get_inventory", "input": {"warehouse": "Linz"}},
+    ]
+
+
+def test_a_user_follow_up_after_a_text_answer_with_thinking_between_its_text_replays_both_blocks_in_order() -> None:
+    impression: Final = "Linz looks stronger at first glance. "
+    answer: Final = "I would pick Linz."
+    first_thinking: Final = {"type": "thinking", "thinking": "Linz or Graz?", "signature": "sig-over-nothing"}
+    second_thinking: Final = {
+        "type": "thinking",
+        "thinking": "Transport links and labour cost favour Linz.",
+        "signature": "sig-over-the-impression",
+    }
+    turn: Final = litellm.ModelResponse(
+        choices=[
+            {
+                "finish_reason": "stop",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": impression + answer,
+                    "thinking_blocks": [first_thinking, {**second_thinking, "text_offset": len(impression)}],
+                    "reasoning_content": "Linz or Graz?Transport links and labour cost favour Linz.",
+                },
+            }
+        ]
+    )
+
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Linz or Graz?", responses_api_request={}, chat_completion_response=turn
+    ).output
+    replayed: Final = litellm.AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=_transform_input(
+            [
+                {"role": "user", "content": "Linz or Graz?"},
+                *(item.model_dump(exclude_none=True) for item in output),
+                {"role": "user", "content": "Which city did you pick, in one word?"},
+            ]
+        ),
+        optional_params={"thinking": {"type": "adaptive"}},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert [item.type for item in output] == ["reasoning", "message", "reasoning", "message"]
+    assert [message["role"] for message in replayed] == ["user", "assistant", "user"]
+    assert replayed[1]["content"] == [
+        first_thinking,
+        {"type": "text", "text": impression},
+        second_thinking,
+        {"type": "text", "text": answer},
     ]
