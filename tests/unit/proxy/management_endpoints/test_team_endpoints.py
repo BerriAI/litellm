@@ -21073,6 +21073,51 @@ async def test_team_update_is_refused_when_another_team_took_the_org_throughput_
 
 
 @pytest.mark.asyncio
+async def test_team_update_queued_on_the_org_allocation_lock_gets_more_than_the_default_transaction_time() -> None:
+    """Saves of one organization's teams wait for each other on its allocation lock inside the transaction. Ten
+    at once wait past the default 5 seconds, which closed the transaction and failed the save with a 500."""
+    from litellm.proxy.management_endpoints.team_endpoints import _OrgAllocation, _write_team_update
+    from litellm.proxy.utils import _PRISMA_DEFAULT_TX_TIMEOUT
+
+    tx: Final = MagicMock()
+    tx.query_raw = AsyncMock(
+        side_effect=[
+            [{"locked": 1}],
+            [{"team_id": "team-1", "tpm_limit": 600, "rpm_limit": None, "metadata": {}}],
+        ]
+    )
+    tx.litellm_teamtable.update = AsyncMock(return_value="stored")
+    tx_cm: Final = MagicMock()
+    tx_cm.__aenter__ = AsyncMock(return_value=tx)
+    tx_cm.__aexit__ = AsyncMock(return_value=False)
+    prisma_client: Final = MagicMock()
+    prisma_client.tx = MagicMock(return_value=tx_cm)
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-1",
+        budget_id="budget-1",
+        models=[],
+        created_by="admin",
+        updated_by="admin",
+        litellm_budget_table=LiteLLM_BudgetTable(tpm_limit=1000),
+    )
+    request_data: Final = UpdateTeamRequest(
+        team_id="team-1", tpm_limit=690, metadata={"tpm_limit_type": "guaranteed_throughput"}
+    )
+
+    stored: Final = await _write_team_update(
+        prisma_client,
+        "team-1",
+        {"tpm_limit": 690},
+        None,
+        None,
+        _OrgAllocation(org_table=org_table, data=request_data),
+    )
+
+    assert stored == "stored"
+    assert prisma_client.tx.call_args.kwargs["timeout"] >= 6 * _PRISMA_DEFAULT_TX_TIMEOUT
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("request_data", "refusal"),
     [
