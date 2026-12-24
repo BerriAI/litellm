@@ -3790,7 +3790,6 @@ async def _prepare_vertex_auth_headers(
             - vertex_project: str | None - Updated vertex project ID
             - vertex_location: str | None - Updated vertex location
     """
-    vertex_llm_base: Final = VertexBase()
     headers_passed_through = False
 
     # Use headers from the incoming request if no vertex credentials are found
@@ -4048,7 +4047,7 @@ async def _vertex_search_fallback_request(
     matched: re.Match[str], target: VectorStoreTarget, request: httpx.Request
 ) -> httpx.Request:
     litellm_params: Final = with_named_credential(target.params)
-    token, project = await VertexBase().ensure_access_token_async(
+    token, project = await vertex_llm_base.ensure_access_token_async(
         credentials=_optional_str(litellm_params.get("vertex_credentials")),
         project_id=_optional_str(litellm_params.get("vertex_project")),
         custom_llm_provider="vertex_ai",
@@ -4226,7 +4225,7 @@ async def interactions_passthrough_poll_headers(url: httpx.URL) -> Mapping[str, 
     )
     if vertex_credentials is None or vertex_credentials.vertex_project is None:
         return None
-    access_token, _ = await VertexBase().ensure_access_token_async(
+    access_token, _ = await vertex_llm_base.ensure_access_token_async(
         credentials=vertex_credentials.vertex_credentials,
         project_id=vertex_credentials.vertex_project,
         custom_llm_provider="vertex_ai_beta",
