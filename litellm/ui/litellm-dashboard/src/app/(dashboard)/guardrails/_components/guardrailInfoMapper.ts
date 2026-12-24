@@ -323,18 +323,34 @@ export const withLatestOptionalParams = <T extends GuardrailParamsHolder>(
   const saved = updateData.litellm_params?.optional_params;
   const latest = latestGuardrail.litellm_params?.optional_params;
   const shown = guardrailInfoToFormValues(guardrailData);
+  const providerFields =
+    guardrailProviderSpecificParams?.[asText(guardrailData.litellm_params?.guardrail).toLowerCase()];
   const differs = (a: unknown, b: unknown): boolean =>
     JSON.stringify(blankToNull(a)) !== JSON.stringify(blankToNull(b));
+  const edited = (value: unknown, stored: unknown, field?: { default_value?: unknown }): boolean =>
+    differs(value, stored) && (stored !== undefined || differs(value, field?.default_value));
   const editedNames = [
     ...syncedOptionalNames(guardrailData, guardrailProviderSpecificParams).filter((name) =>
-      differs(readRecord(values.optional_params, name), readRecord(shown.optional_params, name)),
+      edited(
+        readRecord(values.optional_params, name),
+        readRecord(shown.optional_params, name),
+        providerFields?.optional_params?.fields?.[name],
+      ),
     ),
-    ...nestedFirstProviderFields(guardrailData.litellm_params).filter((name) => differs(values[name], shown[name])),
+    ...nestedFirstProviderFields(guardrailData.litellm_params).filter((name) =>
+      edited(values[name], shown[name], providerFields?.[name]),
+    ),
   ];
   const changedElsewhere = (name: string): boolean =>
     differs(readRecord(latest, name), readRecord(guardrailData.litellm_params?.optional_params, name));
+  const nextValue = (name: string): unknown => {
+    if (editedNames.includes(name)) {
+      return readRecord(saved, name) ?? readRecord(updateData.litellm_params, name) ?? undefined;
+    }
+    return readRecord(changedElsewhere(name) ? latest : saved, name);
+  };
   const merged = Object.keys({ ...(latest ?? {}), ...(saved ?? {}) })
-    .map((name) => [name, readRecord(!editedNames.includes(name) && changedElsewhere(name) ? latest : saved, name)])
+    .map((name) => [name, nextValue(name)])
     .filter(([, value]) => value !== undefined);
   return {
     ...updateData,

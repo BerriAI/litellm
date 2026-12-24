@@ -11,7 +11,7 @@ vi.mock("@/components/networking", () => ({
   updateGuardrailCall: vi.fn(),
 }));
 
-const stored = (other: string) => ({
+const stored = (nested: Record<string, unknown>) => ({
   guardrail_id: "123",
   guardrail_name: "Test Guardrail",
   litellm_params: {
@@ -19,36 +19,68 @@ const stored = (other: string) => ({
     mode: "pre_call",
     default_on: true,
     severity_threshold: 2,
-    optional_params: { severity_threshold: 2, other },
+    optional_params: { severity_threshold: 2, ...nested },
   },
   created_at: "2024-01-01T00:00:00Z",
   updated_at: "2024-01-01T00:00:00Z",
   guardrail_definition_location: "database",
 });
 
-it("keeps an optional_params value that was changed elsewhere while the form was open", async () => {
-  const fields = { severity_threshold: { description: "Severity threshold", required: false, type: "number" } };
+const FIELDS = {
+  severity_threshold: { description: "Severity threshold", required: false, type: "number" },
+  block_on_detection: { description: "Block", required: false, type: "boolean", default_value: true },
+  sampling_rate: { description: "Sampling rate", required: false, type: "number", default_value: 5 },
+};
+
+const UI_SETTINGS = {
+  supported_entities: [],
+  supported_actions: [],
+  pii_entity_categories: [],
+  supported_modes: ["pre_call"],
+  providers_without_directional_logging_only_scope: [],
+};
+
+const saveWhileChangedElsewhere = async (
+  opened: Record<string, unknown>,
+  newer: Record<string, unknown>,
+  edits: Record<string, string>,
+) => {
+  vi.mocked(networking.updateGuardrailCall).mockClear();
   vi.mocked(networking.getGuardrailProviderSpecificParams).mockResolvedValue({
-    bedrock: { optional_params: { description: "Optional parameters", required: false, type: "nested", fields } },
+    bedrock: {
+      optional_params: { description: "Optional parameters", required: false, type: "nested", fields: FIELDS },
+    },
   });
-  vi.mocked(networking.getGuardrailUISettings).mockResolvedValue({
-    supported_entities: [],
-    supported_actions: [],
-    pii_entity_categories: [],
-    supported_modes: ["pre_call"],
-    providers_without_directional_logging_only_scope: [],
-  });
-  vi.mocked(networking.getGuardrailInfo).mockResolvedValueOnce(stored("opened")).mockResolvedValue(stored("newer"));
+  vi.mocked(networking.getGuardrailUISettings).mockResolvedValue(UI_SETTINGS);
+  vi.mocked(networking.getGuardrailInfo).mockResolvedValueOnce(stored(opened)).mockResolvedValue(stored(newer));
   const user = userEvent.setup({ delay: null });
   render(<GuardrailInfoView guardrailId="123" onClose={vi.fn()} onDeleted={vi.fn()} accessToken="123" isAdmin />);
   await user.click(await screen.findByText("Settings"));
   await user.click(await screen.findByText("Edit Settings"));
 
-  fireEvent.change(await screen.findByPlaceholderText("Severity threshold"), { target: { value: "4" } });
+  await screen.findByPlaceholderText("Severity threshold");
+  Object.entries(edits).forEach(([placeholder, value]) =>
+    fireEvent.change(screen.getByPlaceholderText(placeholder), { target: { value } }),
+  );
   await user.click(screen.getByText("Save Changes"));
 
   await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
-  expect(vi.mocked(networking.updateGuardrailCall).mock.calls[0][2]).toEqual({
-    litellm_params: { severity_threshold: 4, optional_params: { severity_threshold: 4, other: "newer" } },
-  });
+  return vi.mocked(networking.updateGuardrailCall).mock.calls[0][2].litellm_params.optional_params;
+};
+
+it("keeps an optional_params value that was changed elsewhere while the form was open", async () => {
+  const saved = await saveWhileChangedElsewhere({ other: "opened" }, { other: "newer" }, { "Severity threshold": "4" });
+  expect(saved).toEqual({ severity_threshold: 4, other: "newer" });
+});
+
+it("keeps settings added elsewhere when the form only showed their defaults", async () => {
+  const added = { block_on_detection: false, sampling_rate: 9 };
+  const saved = await saveWhileChangedElsewhere({}, added, { "Severity threshold": "4" });
+  expect(saved).toEqual({ severity_threshold: 4, ...added });
+});
+
+it("saves the admin's own edit to a setting that was also added elsewhere", async () => {
+  const edits = { "Severity threshold": "4", "Sampling rate": "7" };
+  const saved = await saveWhileChangedElsewhere({}, { sampling_rate: 9 }, edits);
+  expect(saved).toEqual({ severity_threshold: 4, sampling_rate: 7 });
 });
