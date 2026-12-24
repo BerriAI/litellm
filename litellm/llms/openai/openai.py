@@ -62,7 +62,7 @@ from litellm.litellm_core_utils.recovered_provider_errors import (
 )
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, MockResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
-from litellm.llms.custom_httpx.http_handler import normalize_keepalive_timeout
+from litellm.llms.custom_httpx.http_handler import normalize_keepalive_timeout, outbound_proxy_of
 from litellm.llms.openai.embedding_response import embedding_response_dict
 from litellm.types.utils import (
     EmbeddingResponse,
@@ -610,6 +610,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 async_http_client: Final = OpenAIChatCompletion._get_async_http_client(
                     shared_session=shared_session,
                     keepalive_timeout=keepalive_timeout,
+                    outbound_proxy=outbound_proxy_of(litellm_params),
                 )
                 http_client: httpx.Client | httpx.AsyncClient | None = async_http_client
                 _new_client: OpenAI | AsyncOpenAI = (
@@ -632,7 +633,9 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     )
                 )
             else:
-                sync_http_client: Final = OpenAIChatCompletion._get_sync_http_client()
+                sync_http_client: Final = OpenAIChatCompletion._get_sync_http_client(
+                    outbound_proxy=outbound_proxy_of(litellm_params)
+                )
                 http_client = sync_http_client
                 _new_client = (
                     OpenAI(

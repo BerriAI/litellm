@@ -22,7 +22,12 @@ from litellm.constants import DEFAULT_MAX_RETRIES
 from litellm.litellm_core_utils.core_helpers import SupportsGet, as_str_mapping, str_param
 from litellm.litellm_core_utils.single_flight import SingleFlight, single_flight_lru_cache
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.custom_httpx.http_handler import HTTPHandler, MaskedHTTPStatusError, normalize_keepalive_timeout
+from litellm.llms.custom_httpx.http_handler import (
+    HTTPHandler,
+    MaskedHTTPStatusError,
+    normalize_keepalive_timeout,
+    outbound_proxy_of,
+)
 from litellm.llms.openai.common_utils import BaseOpenAILLM, OpenAIAsyncHTTPClient, OpenAIHTTPClient
 from litellm.secret_managers.get_azure_ad_token_provider import (
     get_azure_ad_token_provider,
@@ -1048,6 +1053,7 @@ class BaseAzureLLM(BaseOpenAILLM):
             "azure_ad_token_provider": azure_ad_token_provider,
         }
         # init http client + SSL Verification settings
+        outbound_proxy: Final = outbound_proxy_of(litellm_params)
         if is_async is True:
             lp_map: Final = as_str_mapping(litellm_params)  # pyright: ignore[reportUnknownArgumentType]  # initialize_azure_openai_client takes untyped dict
             shared_session_val: Final[object] = lp_map.get("shared_session") if lp_map is not None else None
@@ -1055,9 +1061,10 @@ class BaseAzureLLM(BaseOpenAILLM):
             azure_client_params["http_client"] = self._get_async_http_client(
                 shared_session=shared_session_val if isinstance(shared_session_val, ClientSession) else None,
                 keepalive_timeout=normalize_keepalive_timeout(keepalive_val),
+                outbound_proxy=outbound_proxy,
             )
         else:
-            azure_client_params["http_client"] = self._get_sync_http_client()
+            azure_client_params["http_client"] = self._get_sync_http_client(outbound_proxy=outbound_proxy)
 
         azure_client_params["max_retries"] = max_retries
         if timeout is not None:

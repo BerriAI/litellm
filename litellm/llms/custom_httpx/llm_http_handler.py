@@ -200,6 +200,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
     header_value,
+    httpx_client_params,
 )
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
 from litellm.llms.custom_httpx.stream_close import aiter_bytes_then_close
@@ -1117,10 +1118,14 @@ def _merge_messages_header_sources(*sources: _HeaderItems | None) -> Mapping[str
     )
 
 
-def _async_client_params_dict(ssl_verify: object, keepalive_timeout: object) -> Mapping[str, object]:
-    if keepalive_timeout is not None:
-        return {"ssl_verify": ssl_verify, "keepalive_timeout": keepalive_timeout}
-    return {"ssl_verify": ssl_verify}
+def _async_client_params_dict(
+    ssl_verify: object, keepalive_timeout: object, outbound_proxy: object = None
+) -> Mapping[str, object]:
+    return (
+        {"ssl_verify": ssl_verify}
+        | ({"keepalive_timeout": keepalive_timeout} if keepalive_timeout is not None else {})
+        | ({"outbound_proxy": outbound_proxy} if outbound_proxy is not None else {})
+    )
 
 
 def _build_async_client_params(litellm_params: object) -> Mapping[str, object]:
@@ -1128,11 +1133,14 @@ def _build_async_client_params(litellm_params: object) -> Mapping[str, object]:
         return _async_client_params_dict(
             litellm_params.get("ssl_verify", None),
             litellm_params.get("keepalive_timeout"),
+            litellm_params.get("outbound_proxy"),
         )
     mapping: Final = as_str_mapping(litellm_params)
     if mapping is None:
         return {"ssl_verify": None}
-    return _async_client_params_dict(mapping.get("ssl_verify", None), mapping.get("keepalive_timeout"))
+    return _async_client_params_dict(
+        mapping.get("ssl_verify", None), mapping.get("keepalive_timeout"), mapping.get("outbound_proxy")
+    )
 
 
 class BaseLLMHTTPHandler:
@@ -1612,7 +1620,7 @@ class BaseLLMHTTPHandler:
 
         if client is None or not isinstance(client, HTTPHandler):
             sync_httpx_client = get_httpx_client(
-                params={"ssl_verify": litellm_params.get("ssl_verify", None)},
+                params=httpx_client_params(litellm_params),
             )
         else:
             sync_httpx_client = client
@@ -1661,11 +1669,7 @@ class BaseLLMHTTPHandler:
         json_mode: bool = False,
     ) -> tuple[object, dict[str, object]]:
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(
-                {
-                    "ssl_verify": litellm_params.get("ssl_verify", None),
-                }
-            )
+            sync_httpx_client = get_httpx_client(httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
         stream = True
@@ -1975,7 +1979,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -3756,7 +3760,7 @@ class BaseLLMHTTPHandler:
         litellm_metadata: dict[str, object] | None,  # mutable-ok: callees take this same dict
     ) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -4322,7 +4326,7 @@ class BaseLLMHTTPHandler:
                 shared_session=shared_session,
             )
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -4424,7 +4428,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -4636,7 +4640,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -5649,7 +5653,7 @@ class BaseLLMHTTPHandler:
                 shared_session=shared_session,
             )
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -5822,7 +5826,7 @@ class BaseLLMHTTPHandler:
                 shared_session=shared_session,
             )
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -8166,7 +8170,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -8468,7 +8472,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -8722,7 +8726,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -8951,7 +8955,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -9131,7 +9135,7 @@ class BaseLLMHTTPHandler:
 
         # For sync calls, use sync HTTP client directly (like video_generation does)
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -9312,7 +9316,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -9471,7 +9475,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -9605,7 +9609,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -9820,7 +9824,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -10208,7 +10212,7 @@ class BaseLLMHTTPHandler:
 
         # For sync calls, use sync HTTP client directly (like video_generation does)
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -10402,7 +10406,7 @@ class BaseLLMHTTPHandler:
 
         # For sync calls, use sync HTTP client
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -10580,7 +10584,7 @@ class BaseLLMHTTPHandler:
 
         # For sync calls, use sync HTTP client
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -10750,7 +10754,7 @@ class BaseLLMHTTPHandler:
 
         # For sync calls, use sync HTTP client
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -10924,7 +10928,7 @@ class BaseLLMHTTPHandler:
 
         # For sync calls, use sync HTTP client
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -11103,7 +11107,7 @@ class BaseLLMHTTPHandler:
 
         # For sync calls, use sync HTTP client
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -11275,7 +11279,7 @@ class BaseLLMHTTPHandler:
 
         # For sync calls, use sync HTTP client
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -11477,7 +11481,7 @@ class BaseLLMHTTPHandler:
             async_httpx_client = get_async_httpx_client(
                 llm_provider=litellm.LlmProviders(custom_llm_provider),
                 params={
-                    "ssl_verify": litellm_params.get("ssl_verify", None),
+                    **httpx_client_params(litellm_params),
                     **vector_store_provider_config.get_async_httpx_client_params(),
                 },
             )
@@ -11675,7 +11679,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -11888,7 +11892,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -12016,7 +12020,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -12154,7 +12158,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -12298,7 +12302,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -12428,7 +12432,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -12563,7 +12567,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -12707,7 +12711,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -12844,7 +12848,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -12979,7 +12983,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -13124,7 +13128,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -13260,7 +13264,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -13399,7 +13403,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -13620,7 +13624,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -13874,7 +13878,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -13996,7 +14000,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -14102,7 +14106,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -14205,7 +14209,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -14312,7 +14316,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -14418,7 +14422,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -14524,7 +14528,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -14629,7 +14633,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -14733,7 +14737,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -14834,7 +14838,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -14941,7 +14945,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -15047,7 +15051,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -15153,7 +15157,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -15256,7 +15260,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 
@@ -15357,7 +15361,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+            sync_httpx_client = get_httpx_client(params=httpx_client_params(litellm_params))
         else:
             sync_httpx_client = client
 

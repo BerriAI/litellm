@@ -75,6 +75,7 @@ CONNECTION_NAMES: Final = (
     "shared_session",
     "keepalive_timeout",
     "ssl_verify",
+    "outbound_proxy",
     "request_timeout",
     "force_timeout",
     "stream_timeout",

@@ -44,10 +44,13 @@ from litellm.llms.custom_httpx.http2_graceful_goaway import drain_http2_connecti
 from litellm.llms.custom_httpx.http_handler import (
     _DEFAULT_TTL_FOR_HTTPX_CLIENTS,
     AsyncHTTPHandler,
+    HTTPHandler,
     build_httpx_limits,
     get_ssl_configuration,
     http2_enabled,
     normalize_keepalive_timeout,
+    outbound_proxy_of,
+    resolve_outbound_proxy,
 )
 from litellm.llms.openai_like.common_utils import accepts_openai_key
 from litellm.secret_managers.main import get_secret_str
@@ -678,6 +681,7 @@ class BaseOpenAILLM:
 
         for param in openai_client_fields:
             key_parts.append(f"{param}={client_initialization_params.get(param)}")
+        key_parts.append(f"outbound_proxy={outbound_proxy_of(client_initialization_params.get('litellm_params'))}")
 
         _cache_key: Final = ",".join(key_parts)
         return _cache_key
@@ -696,6 +700,7 @@ class BaseOpenAILLM:
     def _get_async_http_client(
         shared_session: Optional["ClientSession"] = None,
         keepalive_timeout: float | None = None,
+        outbound_proxy: str | None = None,
     ) -> httpx.AsyncClient | DefaultAsyncHttpxClient | None:
         if litellm.aclient_session is not None:
             return litellm.aclient_session
@@ -708,8 +713,22 @@ class BaseOpenAILLM:
         # Get unified SSL configuration
         ssl_config: Final = get_ssl_configuration()
         use_http2: Final = http2_enabled()
-        replaces_aiohttp: Final = use_http2 and AsyncHTTPHandler.should_use_aiohttp_transport()
         normalized_keepalive: Final = normalize_keepalive_timeout(keepalive_timeout)
+        deployment_proxy: Final = resolve_outbound_proxy(outbound_proxy)
+        if deployment_proxy is not None:
+            proxy_limits: Final = build_httpx_limits(replaces_aiohttp=False, keepalive_timeout=normalized_keepalive)
+            return httpx.AsyncClient(
+                verify=ssl_config,
+                transport=AsyncHTTPHandler.create_outbound_proxy_transport(
+                    deployment_proxy, verify=ssl_config, cert=None, http2=use_http2, limits=proxy_limits
+                ),
+                limits=proxy_limits,
+                follow_redirects=True,
+                http2=use_http2,
+                headers=ACCEPT_ENCODING_HEADER,
+                trust_env=False,
+            )
+        replaces_aiohttp: Final = use_http2 and AsyncHTTPHandler.should_use_aiohttp_transport()
         limits: Final = build_httpx_limits(replaces_aiohttp=replaces_aiohttp, keepalive_timeout=normalized_keepalive)
         transport: Final = AsyncHTTPHandler.create_async_transport(
             ssl_context=(ssl_config if isinstance(ssl_config, ssl.SSLContext) else None),
@@ -737,11 +756,12 @@ class BaseOpenAILLM:
         cls,
         shared_session: Optional["ClientSession"] = None,
         keepalive_timeout: float | None = None,
+        outbound_proxy: str | None = None,
     ) -> httpx.AsyncClient | None:
-        return cls._get_async_http_client(shared_session, keepalive_timeout)
+        return cls._get_async_http_client(shared_session, keepalive_timeout, outbound_proxy=outbound_proxy)
 
     @staticmethod
-    def _get_sync_http_client() -> httpx.Client | DefaultHttpxClient | None:
+    def _get_sync_http_client(outbound_proxy: str | None = None) -> httpx.Client | DefaultHttpxClient | None:
         if litellm.client_session is not None:
             return litellm.client_session
 
@@ -755,6 +775,18 @@ class BaseOpenAILLM:
         use_http2: Final = http2_enabled()
         if use_http2:
             drain_http2_connections_on_graceful_goaway()
+        deployment_proxy: Final = resolve_outbound_proxy(outbound_proxy)
+        if deployment_proxy is not None:
+            return httpx.Client(
+                verify=ssl_config,
+                transport=HTTPHandler.create_sync_outbound_proxy_transport(
+                    deployment_proxy, verify=ssl_config, cert=None, http2=use_http2
+                ),
+                follow_redirects=True,
+                http2=use_http2,
+                headers=ACCEPT_ENCODING_HEADER,
+                trust_env=False,
+            )
 
         return httpx.Client(
             verify=ssl_config,
