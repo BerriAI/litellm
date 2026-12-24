@@ -78,6 +78,7 @@ from litellm.llms.predibase.chat.transformation import PredibaseConfig
 from litellm.llms.sagemaker.completion.transformation import SagemakerConfig
 from litellm.llms.vertex_ai.gemini.transformation import gemini_convert_messages_with_history
 from litellm.llms.vllm.completion import handler as vllm_handler
+from tests.thinking_after_text import FIRST, MESSAGES, SECOND, TURN
 from litellm.llms.watsonx.common_utils import _convert_watsonx_messages_core
 from litellm.types.llms.bedrock import BedrockConverseReasoningContentBlock
 from litellm.types.llms.bedrock import ContentBlock as BedrockContentBlock
@@ -11304,3 +11305,10 @@ def test_custom_prompt_keeps_every_text_part_including_bare_strings():
     )
 
     assert prompt == "[INST] Hello, some text here, and a typed part [/INST]"
+
+
+def test_blank_text_between_thinking_blocks_is_not_sent_as_its_own_text_block() -> None:
+    turn: Final = {**TURN, "content": "\n\nDone.", "thinking_blocks": [FIRST, {**SECOND, "text_offset": 2}]}
+    replayed: Final = anthropic_messages_pt([MESSAGES[0], turn, MESSAGES[2]], "claude-opus-5-6", "anthropic")
+
+    assert replayed[1]["content"] == [FIRST, SECOND, {"type": "text", "text": "Done."}]
