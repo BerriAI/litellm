@@ -8,12 +8,15 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import click
 import requests
+from dotenv.main import DotEnv
 from pydantic import TypeAdapter, ValidationError
 
 from ..up import UpError, secure_create
@@ -39,7 +42,7 @@ class PidRecord:
 _PID_RECORD_ADAPTER: Final = TypeAdapter(PidRecord)
 
 
-_PROXY_RUNTIME_MODULES: tuple[str, ...] = ("fastapi", "uvicorn", "backoff", "orjson", "websockets", "apscheduler")
+_PROXY_RUNTIME_MODULES: tuple[str, ...] = ("fastapi", "uvicorn", "backoff", "meteorjson", "websockets", "apscheduler")
 
 
 def missing_proxy_runtime_modules() -> tuple[str, ...]:
@@ -66,23 +69,206 @@ def is_port_available(port: int) -> bool:
         return True
 
 
+_PATH_SETTINGS: Final = frozenset(
+    (
+        "SSL_CERT_FILE",
+        "SSL_CERTIFICATE",
+        "SSL_CERTFILE_PATH",
+        "SSL_KEYFILE_PATH",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "AWS_CA_BUNDLE",
+        "REDIS_SSL_CA_CERTS",
+        "REDIS_SSL_CERTFILE",
+        "REDIS_SSL_KEYFILE",
+        "REDIS_GCP_SSL_CA_CERTS",
+        "DATABASE_SSLROOTCERT",
+        "OTEL_EXPORTER_OTLP_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_CLIENT_KEY",
+        "OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY",
+        "OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY",
+        "OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_API_CERTIFICATE_CONFIG",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONFIG_FILE",
+        "AZURE_CERTIFICATE_PATH",
+        "AZURE_FEDERATED_TOKEN_FILE",
+        "AZURE_CLIENT_CERTIFICATE_PATH",
+        "CLOUDSDK_CONFIG",
+        "CLOUDSDK_CONTEXT_AWARE_CERTIFICATE_CONFIG_FILE_PATH",
+        "OCI_KEY_FILE",
+        "AICORE_CONFIG",
+        "AICORE_HOME",
+        "AICORE_CERT_FILE_PATH",
+        "AICORE_KEY_FILE_PATH",
+        "HCP_VAULT_CLIENT_CERT",
+        "HCP_VAULT_CLIENT_KEY",
+        "CYBERARK_CLIENT_CERT",
+        "CYBERARK_CLIENT_KEY",
+        "CHATGPT_TOKEN_DIR",
+        "GITHUB_COPILOT_TOKEN_DIR",
+        "XAI_OAUTH_TOKEN_DIR",
+        "CONFIG_FILE_PATH",
+        "LITELLM_UI_PATH",
+        "LITELLM_ASSETS_PATH",
+        "LITELLM_MIGRATION_DIR",
+        "PRISMA_CLI_PATH",
+        "PRISMA_SCHEMA_PATH",
+        "PROMETHEUS_MULTIPROC_DIR",
+        "CUSTOM_TIKTOKEN_CACHE_DIR",
+        "MCP_NPM_CACHE_DIR",
+        "NPM_CONFIG_CACHE",
+        "NETRC",
+        "SSLKEYLOGFILE",
+        "HF_HOME",
+    )
+)
+_PATH_LIST_SETTINGS: Final = frozenset(("SSL_CERT_DIR", "AWS_DATA_PATH", "PYTHONPATH"))
+_PATH_OR_VALUE_SETTINGS: Final = frozenset(
+    (
+        "SSL_VERIFY",
+        "VERTEX_CREDENTIALS",
+        "VERTEXAI_CREDENTIALS",
+        "DEFAULT_GOOGLE_APPLICATION_CREDENTIALS",
+        "GCS_PATH_SERVICE_ACCOUNT",
+        "FOCUS_GCS_PATH_SERVICE_ACCOUNT",
+        "UI_LOGO_PATH",
+        "UI_LOGO_PATH_DARK",
+    )
+)
+
+
+def _anchor(start_folder: Path, value: str) -> str:
+    return value if not value or value.startswith(("~", "$", "%")) else str(start_folder / value)
+
+
+def _anchor_relative_path(start_folder: Path, name: str, value: str) -> str:
+    if name in _PATH_LIST_SETTINGS:
+        return os.pathsep.join(_anchor(start_folder, entry) for entry in value.split(os.pathsep))
+    if name in _PATH_SETTINGS or (name in _PATH_OR_VALUE_SETTINGS and os.path.exists(_anchor(start_folder, value))):
+        return _anchor(start_folder, value)
+    return value
+
+
+def _start_folder() -> Path | None:
+    try:
+        return Path.cwd()
+    except FileNotFoundError:
+        return None
+
+
+def _holds_dotenv(folder: Path) -> bool:
+    dotenv_path: Final = folder / ".env"
+    return dotenv_path.is_file() or dotenv_path.is_fifo()
+
+
+def _search_reaches_home_dotenv(start_folder: Path) -> bool:
+    nearest: Final = next(
+        (folder / ".env" for folder in (start_folder, *start_folder.parents) if _holds_dotenv(folder)), None
+    )
+    return nearest is not None and nearest.resolve() == (Path.home() / ".env").resolve()
+
+
+_DOTENV_DISABLED_VALUES: Final = frozenset(("1", "true", "t", "yes", "y"))
+_PROCESS_START_PREFIXES: Final = ("PYTHON", "LC_", "LD_", "DYLD_", "MALLOC_")
+_PROCESS_START_SETTINGS: Final = frozenset(("LANG", "LANGUAGE", "GLIBC_TUNABLES"))
+_READ_AFTER_START_SETTINGS: Final = frozenset(("PYTHON_GC_THRESHOLD", "PYTHONASYNCIODEBUG", "PYTHONBREAKPOINT"))
+_SLOW_DOTENV_NOTICE_SECONDS: Final = 3.0
+
+
+def _read_home_dotenv() -> Mapping[str, str | None]:
+    home_dotenv: Final = Path.home() / ".env"
+    notice: Final = threading.Timer(
+        _SLOW_DOTENV_NOTICE_SECONDS,
+        click.echo,
+        args=(
+            f"Still reading {home_dotenv}. If it is a named pipe, start whatever serves it, or press Ctrl-C to stop.",
+        ),
+        kwargs={"err": True},
+    )
+    notice.start()
+    try:
+        return DotEnv(home_dotenv, override=False, encoding="utf-8").dict()
+    except (OSError, UnicodeDecodeError) as error:
+        raise click.ClickException(f"Could not read {home_dotenv}: {error}") from error
+    finally:
+        notice.cancel()
+
+
+def _shapes_process_start(name: str) -> bool:
+    return name not in _READ_AFTER_START_SETTINGS and (
+        name in _PROCESS_START_SETTINGS or name.startswith(_PROCESS_START_PREFIXES)
+    )
+
+
+def _home_dotenv_settings(start_folder: Path) -> Mapping[str, str]:
+    """The ``~/.env`` settings the proxy would have loaded from the caller's folder, minus the Python, locale, loader
+    and allocator ones, which it loaded only after it had started and so never changed how it started."""
+    if (
+        os.getenv("LITELLM_MODE", "DEV") != "DEV"
+        or os.getenv("PYTHON_DOTENV_DISABLED", "").casefold() in _DOTENV_DISABLED_VALUES
+        or not _search_reaches_home_dotenv(start_folder)
+    ):
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            name: value
+            for name, value in _read_home_dotenv().items()
+            if value is not None and not _shapes_process_start(name)
+        }
+    )
+
+
+def _proxy_environment(start_folder: Path | None) -> Mapping[str, str] | None:
+    if start_folder is None:
+        return None
+    settings: Final = {**_home_dotenv_settings(start_folder), **os.environ}
+    return MappingProxyType(
+        {name: _anchor_relative_path(start_folder, name, value) for name, value in settings.items()}
+    )
+
+
 def launch_proxy(config_path: Path, port: int, log_path: Path) -> "subprocess.Popen[bytes]":
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(log_path, "w") as log_file:
+    """Starts the proxy in a folder lite owns, never the caller's, since ``python -m`` puts the working folder first on
+    ``sys.path`` and the proxy also puts the folder two levels above it there, so both stay inside the log's folder.
+    An empty ``.env`` there ends the proxy's upward ``.env`` search. When the search from the caller's folder would
+    have reached ``~/.env``, lite hands its settings to the proxy without applying them to itself, and relative paths
+    in the caller's settings, a relative ``config_path`` and a relative ``log_path`` still point into the caller's
+    folder."""
+    start_folder: Final = _start_folder()
+    proxy_config_path: Final = config_path if start_folder is None else start_folder / config_path
+    proxy_log_path: Final = log_path if start_folder is None else start_folder / log_path
+    working_dir: Final = proxy_log_path.parent / "proxy" / "workdir"
+    working_dir.mkdir(parents=True, exist_ok=True)
+    (working_dir / ".env").write_text("")
+    environment: Final = _proxy_environment(start_folder)
+    with open(proxy_log_path, "w") as log_file:
         return subprocess.Popen(
             [
                 sys.executable,
                 "-m",
                 "litellm.proxy.proxy_cli",
                 "--config",
-                str(config_path),
+                str(proxy_config_path),
                 "--port",
                 str(port),
                 "--host",
                 "127.0.0.1",
             ],
+            cwd=working_dir,
+            env=environment,
             stdout=log_file,
             stderr=subprocess.STDOUT,
+            start_new_session=os.name != "nt",
         )
 
 
@@ -138,9 +324,35 @@ def clear_pid_record(path: Path | None = None) -> None:
     resolved_path.unlink(missing_ok=True)
 
 
-def is_running(pid: int) -> bool:
+def _leads_proxy_session(pid: int, port: int) -> bool:
+    """launch_proxy makes the proxy a session leader, which a reused pid leading a shell job is not.
+
+    Once the proxy died its session can no longer be read, so the group it led counts as its workers
+    only while they still hold the proxy's port.
+    """
+    if os.name == "nt":
+        return False
     try:
-        os.kill(pid, 0)
+        return os.getsid(pid) == pid
+    except ProcessLookupError:
+        return not is_port_available(port)
+
+
+def _signal_proxy(pid: int, sig: int, *, whole_group: bool) -> None:
+    """Signal the process group pid leads, so the proxy's workers get it even after the proxy itself died.
+
+    A pid that leads no group (a proxy recorded before launch_proxy started its own session) is signalled alone.
+    """
+    if whole_group:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, sig)
+            return
+    os.kill(pid, sig)
+
+
+def _responds(pid: int, *, whole_group: bool) -> bool:
+    try:
+        _signal_proxy(pid, 0, whole_group=whole_group)
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -148,18 +360,22 @@ def is_running(pid: int) -> bool:
     return True
 
 
-def terminate(pid: int, grace_period: float = 5.0) -> None:
-    """Terminate a process by pid, escalating from SIGTERM to SIGKILL if needed."""
-    if not is_running(pid):
+def is_running(pid: int, port: int) -> bool:
+    return _responds(pid, whole_group=_leads_proxy_session(pid, port))
+
+
+def terminate(pid: int, port: int, grace_period: float = 5.0) -> None:
+    """Terminate the proxy serving port and its workers by pid, escalating from SIGTERM to SIGKILL if needed."""
+    whole_group: Final = _leads_proxy_session(pid, port)
+    if not _responds(pid, whole_group=whole_group):
         return
     with contextlib.suppress(ProcessLookupError):
-        os.kill(pid, signal.SIGTERM)
-    deadline: Final = time.monotonic() + grace_period
-    while time.monotonic() < deadline and is_running(pid):
-        time.sleep(0.2)
-    if is_running(pid):
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGKILL)
+        _signal_proxy(pid, signal.SIGTERM, whole_group=whole_group)
+        deadline: Final = time.monotonic() + grace_period
+        while time.monotonic() < deadline and _responds(pid, whole_group=whole_group):
+            time.sleep(0.2)
+        if _responds(pid, whole_group=whole_group):
+            _signal_proxy(pid, signal.SIGKILL, whole_group=whole_group)
 
 
 def stream_log(log_path: Path, stop_event: threading.Event) -> None:

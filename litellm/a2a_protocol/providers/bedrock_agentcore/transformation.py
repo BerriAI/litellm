@@ -5,6 +5,7 @@ Constructs JSON-RPC envelopes, derives AgentCore URLs from model ARNs,
 and signs requests via AmazonAgentCoreConfig (SigV4 or JWT).
 """
 
+import hashlib
 import json
 from collections.abc import AsyncIterator, Mapping
 from typing import Final, Protocol
@@ -13,11 +14,13 @@ from litellm._logging import verbose_logger
 from litellm.a2a_protocol.litellm_completion_bridge.handler import (
     A2A_USER_API_KEY_HASH_PARAM,
 )
+from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import CallerTokenParams, token_headers
 from litellm.a2a_protocol.utils import (
     get_session_id_from_a2a_params,
     scope_session_to_principal,
 )
 from litellm.exceptions import BadRequestError
+from litellm.llms.bedrock.base_aws_llm import bedrock_bearer_token
 from litellm.llms.bedrock.chat.agentcore.transformation import AmazonAgentCoreConfig
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines
 
@@ -46,6 +49,10 @@ _RESERVED_PREFIX_HEADERS: Final[tuple[str, ...]] = (
     "x-amzn-bedrock-agentcore-runtime-",
     "x-amz-",
 )
+
+
+class KeylessAgentCoreSessionPrincipal(str):
+    """A verified custom-auth principal whose context has the unprefixed length budget."""
 
 
 class _SSELineSource(Protocol):
@@ -101,7 +108,13 @@ def _request_scoped_runtime_session_id(
     context_id: Final = get_session_id_from_a2a_params(params)
     if not isinstance(context_id, str) or not context_id:
         return None
-    return scope_session_to_principal(context_id, _calling_key_hash(litellm_params))
+    principal: Final = _calling_key_hash(litellm_params)
+    if isinstance(principal, KeylessAgentCoreSessionPrincipal):
+        if not RUNTIME_SESSION_ID_MIN_LENGTH <= len(context_id) <= RUNTIME_SESSION_ID_MAX_LENGTH:
+            return context_id
+        context_hash: Final = hashlib.sha256(context_id.encode("utf-8")).hexdigest()
+        return scope_session_to_principal(context_hash, principal)
+    return scope_session_to_principal(context_id, principal)
 
 
 def _validate_runtime_session_id(session_id: str, model: str) -> str:
@@ -110,9 +123,8 @@ def _validate_runtime_session_id(session_id: str, model: str) -> str:
     raise BadRequestError(
         message=(
             f"Invalid AgentCore runtime session id {session_id!r}: AWS requires "
-            f"{RUNTIME_SESSION_ID_MIN_LENGTH}-{RUNTIME_SESSION_ID_MAX_LENGTH} characters. It is built from the A2A "
-            "message.contextId (prefixed with a 16-hex-char hash of the calling key and '-') when set, "
-            "otherwise from the agent's configured runtimeSessionId."
+            f"{RUNTIME_SESSION_ID_MIN_LENGTH}-{RUNTIME_SESSION_ID_MAX_LENGTH} characters. It is derived from the A2A "
+            "message.contextId when set, otherwise from the agent's configured runtimeSessionId."
         ),
         model=model,
         llm_provider="bedrock",
@@ -162,7 +174,7 @@ class BedrockAgentCoreA2ATransformation:
                 ``api_key`` / ``runtimeUserId`` / ``runtimeSessionId`` in litellm_params
                 (not ``agent_extra_headers``) to override those values. The runtime
                 session id is taken from ``params["message"]["contextId"]`` (scoped to
-                the calling key) when present, then ``runtimeSessionId``, else generated.
+                the authenticated principal) when present, then ``runtimeSessionId``, else generated.
 
         Returns:
             Tuple of (url, signed_headers, signed_body_bytes)
@@ -221,6 +233,20 @@ class BedrockAgentCoreA2ATransformation:
         if safe_extra_headers:
             headers.update(safe_extra_headers)
 
+        if isinstance(litellm_params, CallerTokenParams):
+            approved_model: Final = agentcore_model == f"agentcore/{litellm_params.runtime_arn}"
+            sigv4: Final = configured_api_key in (None, "") and not bedrock_bearer_token(signing_api_key)
+            if not approved_model or optional_params.get("aws_bedrock_runtime_endpoint") or not sigv4:
+                raise BadRequestError(
+                    message="AgentCore caller-token forwarding requires the approved AWS runtime and SigV4",
+                    model=model,
+                    llm_provider="bedrock",
+                )
+            try:
+                headers.update(token_headers(litellm_params.token))
+            except ValueError as exc:
+                raise BadRequestError(message=str(exc), model=model, llm_provider="bedrock") from None
+
         # Sign the request (SigV4 or JWT depending on api_key presence)
         signed_headers, signed_body = agentcore_config.sign_request(
             headers=headers,
@@ -239,7 +265,9 @@ class BedrockAgentCoreA2ATransformation:
         return url, signed_headers, signed_body
 
     @staticmethod
-    async def parse_sse_events(response: _SSELineSource) -> AsyncIterator[dict[str, object]]:
+    async def parse_sse_events(
+        response: _SSELineSource, *, log_invalid_data: bool = True
+    ) -> AsyncIterator[dict[str, object]]:
         """
         Parse SSE events from an httpx streaming response.
 
@@ -247,6 +275,7 @@ class BedrockAgentCoreA2ATransformation:
 
         Args:
             response: httpx streaming response
+            log_invalid_data: Include malformed event text in debug output.
 
         Yields:
             Parsed JSON dicts from SSE data lines
@@ -264,5 +293,6 @@ class BedrockAgentCoreA2ATransformation:
                     event = json.loads(data_str)
                     yield event
                 except json.JSONDecodeError:
-                    verbose_logger.debug("BedrockAgentCore A2A: Skipping non-JSON SSE line: %s", data_str[:100])
+                    if log_invalid_data:
+                        verbose_logger.debug("BedrockAgentCore A2A: Skipping non-JSON SSE line: %s", data_str[:100])
                     continue

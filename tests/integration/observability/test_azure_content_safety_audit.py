@@ -540,7 +540,7 @@ def test_openai_sdk_responses_calls_are_scanned_and_billed(
 @pytest.mark.parametrize(
     ("bad_input", "expected_status", "max_provider_calls"),
     [
-        pytest.param(123, 500, 0, id="int-input"),
+        pytest.param(123, 400, 0, id="int-input"),
         pytest.param({"a": 1}, 200, 1, id="dict-input"),
         pytest.param("", 200, 1, id="empty-string-input"),
     ],

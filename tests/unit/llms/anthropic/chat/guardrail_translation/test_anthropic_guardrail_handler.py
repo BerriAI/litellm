@@ -5,6 +5,8 @@ Tests the handler's ability to process streaming output for Anthropic Messages A
 with guardrail transformations, specifically testing edge cases with empty choices.
 """
 
+import asyncio
+import itertools
 import json
 import logging
 import re
@@ -29,6 +31,37 @@ from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequest
 from litellm.types.llms.anthropic import AnthropicResponseContentBlockText, AnthropicResponseContentBlockToolUse
 from litellm.types.llms.openai import ChatCompletionToolParam
 from litellm.types.utils import ChatCompletionMessageToolCall, GenericGuardrailAPIInputs
+
+CLAUDE_CODE_BILLING_HEADER: Final = "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli; cch=7c1d2;"
+CLAUDE_CODE_SUBAGENT_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_is_subagent=true;"
+CLAUDE_CODE_GATEWAY_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_gateway=1;"
+CLAUDE_CODE_SDK_BILLING_HEADER: Final = CLAUDE_CODE_BILLING_HEADER.replace("cc_entrypoint=cli", "cc_entrypoint=sdk-ts")
+CLAUDE_CODE_DESKTOP_3P_BILLING_HEADER: Final = CLAUDE_CODE_BILLING_HEADER.replace(
+    "cc_entrypoint=cli", "cc_entrypoint=claude-desktop-3p"
+)
+CALLER_WORD: Final = "project-falcon"
+CLAUDE_CODE_WORKLOAD_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_workload={CALLER_WORD};"
+CLAUDE_CODE_CUSTOM_ENTRYPOINT_BILLING_HEADER: Final = CLAUDE_CODE_BILLING_HEADER.replace(
+    "cc_entrypoint=cli", f"cc_entrypoint={CALLER_WORD}"
+)
+CLAUDE_CODE_PREV_REQ_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_req=req_{CALLER_WORD};"
+CLAUDE_CODE_PROJECT_BILLING_HEADER: Final = (
+    f"{CLAUDE_CODE_BILLING_HEADER} cc_project=claude_proj_01SECRETTKN2345678abcdef; cc_project_src=user;"
+)
+HEADER_SHAPED_CLIENT_TEXT: Final = "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli; note=POISON;"
+CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER: Final = (
+    f"{CLAUDE_CODE_BILLING_HEADER} cc_prompt_id=3f2b8c1e-9a4d-4e7f-b6c5-1d2e3f4a5b6c; "
+    "cc_turn_origin=task_notification; cc_prompt_index=2; cc_turn_index=3;"
+)
+HEADER_SHAPED_CLIENT_PROSE: Final = "x-anthropic-billing-header: cc_version=The deploy key is POISON; cc_entrypoint=cli;"
+HEADER_SHAPED_UNKNOWN_CC_FIELD: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_note=the key is POISON;"
+CLAUDE_CODE_UNKNOWN_FIELD_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_team={CALLER_WORD};"
+CREDENTIAL_SHAPED_WORDS: Final = (
+    "-".join(("sk", "ant", "api03", "Zx8Qm4Lt7Wv2Rk9Pd3Nc")),
+    "_".join(("ghp", "Zx8Qm4Lt7Wv2Rk9Pd3NcZx8Qm4Lt7Wv2Rk9P")),
+    "AKIA" + "ZX8QM4LT7WV2RK9P",
+)
+HEADER_SHAPED_KNOWN_FIELD_WRONG_VALUE: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_is_subagent=POISON;"
 
 
 class MockPassThroughGuardrail(CustomGuardrail):
@@ -163,6 +196,24 @@ class MockStructuredMaskingGuardrail(CustomGuardrail):
                 {**message, "content": self._mask_content(message.get("content"))} for message in structured
             ]
         return masked
+
+
+class MockStructuredMaskingGuardrailWithTexts(MockStructuredMaskingGuardrail):
+    def __init__(self, texts: Callable[[list[str]], list[str]]):
+        super().__init__()
+        self.texts = texts
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        masked: Final = await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+        return GenericGuardrailAPIInputs(
+            texts=self.texts(masked.get("texts", [])), structured_messages=masked.get("structured_messages", [])
+        )
 
 
 class MockNumberMaskingGuardrail(MockStructuredMaskingGuardrail):
@@ -1121,6 +1172,105 @@ class TestAnthropicMessagesHandlerInputProcessing:
 
         assert data.get("litellm_metadata", {}).get("guardrails")
         assert guardrail.dynamic_params == {"policy_id": "policy-123"}
+
+    @pytest.mark.asyncio
+    async def test_messages_without_a_valid_role_are_still_guardrailed_and_left_for_the_bridge_to_reject(self):
+        handler: Final = AnthropicMessagesHandler()
+        guardrail: Final = MockMaskingGuardrail()
+        data: Final = {
+            "model": "fireworks_ai/accounts/fireworks/models/kimi-k3",
+            "messages": [
+                {"content": "no role"},
+                {"role": "bogus", "content": "made up role"},
+                {"role": "user", "content": "prohibited correction"},
+            ],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+        assert guardrail.inputs is not None
+        assert guardrail.inputs["texts"] == ["no role", "made up role", "prohibited correction"]
+        assert data["messages"] == [
+            {"content": "no role"},
+            {"role": "bogus", "content": "made up role"},
+            {"role": "user", "content": "[MASKED]"},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "guardrail",
+        [
+            MockStructuredMaskingGuardrail(),
+            MockStructuredMaskingGuardrailWithTexts(lambda texts: texts[:-1]),
+            MockStructuredMaskingGuardrailWithTexts(lambda texts: []),
+        ],
+    )
+    async def test_a_structured_rewrite_keeps_messages_without_a_valid_role_in_place_without_their_content(
+        self, guardrail: CustomGuardrail
+    ):
+        data: Final = {
+            "model": "anthropic/claude-opus-5-5",
+            "messages": [
+                {"role": "user", "content": "mail bob@example.com"},
+                {"content": "no role bob@example.com"},
+                {"role": "assistant", "content": "Sure."},
+                {
+                    "role": "bogus",
+                    "content": [
+                        {"type": "text", "text": "made up role bob@example.com"},
+                        {"type": "tool_use", "id": "toolu_1", "name": "send", "input": {"to": "bob@example.com"}},
+                    ],
+                },
+                {"role": "user", "content": "thanks bob@example.com"},
+            ],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+        assert data["messages"] == [
+            {"role": "user", "content": [{"type": "text", "text": "mail <EMAIL>"}]},
+            {"content": ""},
+            {"role": "assistant", "content": [{"type": "text", "text": "Sure."}]},
+            {"role": "bogus", "content": ""},
+            {"role": "user", "content": [{"type": "text", "text": "thanks <EMAIL>"}]},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_structured_rewrite_empties_a_message_object_whose_role_messages_does_not_accept(self):
+        data: Final = {
+            "model": "anthropic/claude-opus-5-5",
+            "messages": [
+                {"role": "user", "content": "mail bob@example.com"},
+                litellm.Message(role="tool", content="tool output bob@example.com"),
+            ],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(
+            data=data, guardrail_to_apply=MockStructuredMaskingGuardrail()
+        )
+
+        restored: Final = data["messages"][1]
+        assert (restored["role"], restored["content"]) == ("tool", "")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("guardrail", [MockMaskingGuardrail(), MockStructuredMaskingGuardrail()])
+    @pytest.mark.parametrize(
+        "not_an_object", ["hi bob@example.com", None, 5, [{"type": "text", "text": "bob@example.com"}]]
+    )
+    async def test_a_message_that_is_not_an_object_is_rejected_with_a_400_before_the_guardrail_reads_the_request(
+        self, guardrail: CustomGuardrail, not_an_object: object
+    ):
+        data: Final = {
+            "model": "anthropic/claude-opus-5-5",
+            "messages": [{"role": "user", "content": "prohibited correction"}, not_an_object],
+        }
+
+        with pytest.raises(litellm.MissingMessageRoleError) as raised:
+            await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+        assert "messages.1: Input does not match the expected shape." in str(raised.value)
+        assert raised.value.body == {"type": "invalid_request_error", "param": "messages.1"}
+        assert data["messages"] == [{"role": "user", "content": "prohibited correction"}, not_an_object]
 
     @pytest.mark.asyncio
     async def test_provider_native_tools_survive_guardrail_round_trip(self):
@@ -2310,9 +2460,11 @@ class TestAnthropicMessagesIncrementalScan:
 class MockCanaryMaskingGuardrail(CustomGuardrail):
     """Records every text handed to it and masks a canary token in place."""
 
-    def __init__(self, guardrail_name: str = "mask-canary"):
+    def __init__(self, guardrail_name: str = "mask-canary", canary: str = "POISON", replacement: str = "[BLOCKED]"):
         super().__init__(guardrail_name=guardrail_name)
         self.seen_texts: list[str] = []
+        self.canary = canary
+        self.replacement = replacement
 
     async def apply_guardrail(
         self,
@@ -2323,7 +2475,7 @@ class MockCanaryMaskingGuardrail(CustomGuardrail):
     ) -> GenericGuardrailAPIInputs:
         texts = list(inputs.get("texts") or [])
         self.seen_texts.extend(texts)
-        inputs["texts"] = [t.replace("POISON", "[BLOCKED]") for t in texts]
+        inputs["texts"] = [t.replace(self.canary, self.replacement) for t in texts]
         return inputs
 
 
@@ -2956,6 +3108,429 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         assert data["system"] == [
             {"type": "text", "text": "first block [BLOCKED]"},
             {"type": "text", "text": "second block", "cache_control": {"type": "ephemeral"}},
+        ]
+
+    @staticmethod
+    def _claude_code_system_blocks(last_block: str) -> list[dict[str, object]]:
+        return [
+            {"type": "text", "text": CLAUDE_CODE_BILLING_HEADER},
+            {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+            {"type": "text", "text": last_block, "cache_control": {"type": "ephemeral"}},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("guardrail_factory", "expected_last_block"),
+        [
+            (lambda: MockPassThroughGuardrail(guardrail_name="no-op"), "The deploy key is POISON."),
+            (MockCanaryMaskingGuardrail, "The deploy key is [BLOCKED]."),
+            (StructuredMessagesRewritingGuardrail, "The deploy key is [BLOCKED]."),
+        ],
+        ids=["no-op", "masking", "structured-rewrite"],
+    )
+    async def test_claude_code_billing_header_block_keeps_every_system_block_in_its_own_slot(
+        self, guardrail_factory: Callable[[], CustomGuardrail], expected_last_block: str
+    ):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": self._claude_code_system_blocks("The deploy key is POISON."),
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=guardrail_factory())
+
+        assert data["system"] == self._claude_code_system_blocks(expected_last_block)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("guardrail_factory", "expected_prompt"),
+        [
+            (lambda: MockPassThroughGuardrail(guardrail_name="no-op"), "You are Claude Code. The deploy key is POISON."),
+            (MockCanaryMaskingGuardrail, "You are Claude Code. The deploy key is [BLOCKED]."),
+        ],
+        ids=["no-op", "masking"],
+    )
+    async def test_string_system_led_by_the_billing_header_goes_out_as_a_header_block_and_a_prompt_block(
+        self, guardrail_factory: Callable[[], CustomGuardrail], expected_prompt: str
+    ):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": f"{CLAUDE_CODE_BILLING_HEADER}\nYou are Claude Code. The deploy key is POISON.",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=guardrail_factory())
+
+        assert data["system"] == [
+            {"type": "text", "text": CLAUDE_CODE_BILLING_HEADER},
+            {"type": "text", "text": expected_prompt},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_string_system_whose_prompt_the_guardrail_empties_keeps_only_the_billing_header(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": f"{CLAUDE_CODE_BILLING_HEADER}\nPOISON",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary="POISON", replacement="")
+        )
+
+        assert data["system"] == CLAUDE_CODE_BILLING_HEADER
+
+    @pytest.mark.asyncio
+    async def test_string_system_a_second_guardrail_empties_keeps_only_the_billing_header_block(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": f"{CLAUDE_CODE_BILLING_HEADER}\nPOISON",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockPassThroughGuardrail(guardrail_name="no-op")
+        )
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary="POISON", replacement=" ")
+        )
+
+        assert data["system"] == [{"type": "text", "text": CLAUDE_CODE_BILLING_HEADER}]
+
+    @pytest.mark.asyncio
+    async def test_system_blocks_a_guardrail_empties_are_left_out_and_the_rest_keep_their_order(self):
+        handler: Final = AnthropicMessagesHandler()
+        kept_block: Final = {"type": "text", "text": "You are helpful.", "cache_control": {"type": "ephemeral"}}
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [{"type": "text", "text": "POISON"}, dict(kept_block), {"type": "text", "text": "POISON"}],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary="POISON", replacement="")
+        )
+
+        assert data["system"] == [kept_block]
+
+    @pytest.mark.asyncio
+    async def test_system_blocks_a_guardrail_empties_entirely_send_no_system_prompt(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [{"type": "text", "text": "POISON"}],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary="POISON", replacement="")
+        )
+
+        assert "system" not in data
+
+    @pytest.mark.asyncio
+    async def test_guardrail_that_finishes_after_another_dropped_a_system_block_rewrites_its_own_blocks(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": "POISON"},
+                {"type": "text", "text": "Keep SECRET safe."},
+                {"type": "text", "text": "You are helpful."},
+            ],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+        slow_guardrail_started: Final = asyncio.Event()
+        fast_guardrail_finished: Final = asyncio.Event()
+
+        class SlowMaskingGuardrail(MockCanaryMaskingGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                slow_guardrail_started.set()
+                await fast_guardrail_finished.wait()
+                return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+        async def run_fast_guardrail() -> None:
+            await slow_guardrail_started.wait()
+            await handler.process_input_messages(
+                data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary="POISON", replacement="")
+            )
+            fast_guardrail_finished.set()
+
+        await asyncio.gather(
+            handler.process_input_messages(
+                data=data, guardrail_to_apply=SlowMaskingGuardrail(canary="SECRET", replacement="[MASKED]")
+            ),
+            run_fast_guardrail(),
+        )
+
+        assert data["system"] == [
+            {"type": "text", "text": "Keep [MASKED] safe."},
+            {"type": "text", "text": "You are helpful."},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_structured_rewrite_of_a_string_system_keeps_the_billing_header_first(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": f"{CLAUDE_CODE_BILLING_HEADER}\nYou are Claude Code. The deploy key is POISON.",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=StructuredMessagesRewritingGuardrail())
+
+        assert data["system"] == [
+            {"type": "text", "text": CLAUDE_CODE_BILLING_HEADER},
+            {"type": "text", "text": "You are Claude Code. The deploy key is [BLOCKED]."},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "header_line",
+        [
+            f"{CLAUDE_CODE_BILLING_HEADER} cc_turn_origin=falcon;",
+            f"{CLAUDE_CODE_BILLING_HEADER} cch=decaf;",
+            HEADER_SHAPED_CLIENT_TEXT,
+        ],
+        ids=["unlisted-turn-origin", "repeated-field", "unknown-field"],
+    )
+    async def test_structured_rewrite_of_a_string_system_with_a_scanned_header_line_keeps_it_a_string(
+        self, header_line: str
+    ):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": f"{header_line}\nThe deploy key is POISON.",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=StructuredMessagesRewritingGuardrail())
+
+        assert data["system"] == f"{header_line}\nThe deploy key is POISON.".replace("POISON", "[BLOCKED]")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "billing_header",
+        [
+            CLAUDE_CODE_SUBAGENT_BILLING_HEADER,
+            CLAUDE_CODE_GATEWAY_BILLING_HEADER,
+            CLAUDE_CODE_SDK_BILLING_HEADER,
+            CLAUDE_CODE_DESKTOP_3P_BILLING_HEADER,
+            CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER,
+            CLAUDE_CODE_WORKLOAD_BILLING_HEADER,
+            CLAUDE_CODE_CUSTOM_ENTRYPOINT_BILLING_HEADER,
+            CLAUDE_CODE_UNKNOWN_FIELD_BILLING_HEADER,
+            CLAUDE_CODE_PREV_REQ_BILLING_HEADER,
+            CLAUDE_CODE_PROJECT_BILLING_HEADER,
+        ],
+        ids=[
+            "subagent",
+            "gateway",
+            "sdk-entrypoint",
+            "desktop-3p-entrypoint",
+            "first-party-turn-fields",
+            "workload",
+            "custom-entrypoint",
+            "unknown-cc-field",
+            "prev-req",
+            "project",
+        ],
+    )
+    async def test_claude_code_billing_header_with_optional_fields_stays_out_of_the_scan(self, billing_header: str):
+        handler: Final = AnthropicMessagesHandler()
+        guardrail: Final = InputsRecordingGuardrail()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": billing_header},
+                {"type": "text", "text": "The deploy key is POISON."},
+            ],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+        assert guardrail.seen_texts == ["The deploy key is POISON.", "hello"]
+        assert data["system"] == [
+            {"type": "text", "text": billing_header},
+            {"type": "text", "text": "The deploy key is [BLOCKED]."},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("as_blocks", [True, False], ids=["blocks", "string"])
+    @pytest.mark.parametrize(
+        ("billing_header", "caller_word"),
+        [
+            (f"{CLAUDE_CODE_BILLING_HEADER} cc_turn_origin=falcon;", "falcon"),
+            (f"{CLAUDE_CODE_BILLING_HEADER} cch=decaf;", "decaf"),
+            (f"{CLAUDE_CODE_BILLING_HEADER} cc_workload=the falcon project;", "falcon"),
+            (CLAUDE_CODE_BILLING_HEADER.replace("cc_entrypoint=cli", "cc_entrypoint=the falcon project"), "falcon"),
+            (f"{CLAUDE_CODE_BILLING_HEADER} cc_workload={'a' * 65};", "a" * 65),
+            *(
+                (f"{CLAUDE_CODE_BILLING_HEADER} {field}={word};", word)
+                for field, word in itertools.product(
+                    ("cc_team", "cc_workload", "cc_prev_req", "cc_project"), CREDENTIAL_SHAPED_WORDS
+                )
+            ),
+            *(
+                (CLAUDE_CODE_BILLING_HEADER.replace("cc_entrypoint=cli", f"cc_entrypoint={word}"), word)
+                for word in CREDENTIAL_SHAPED_WORDS
+            ),
+        ],
+    )
+    async def test_claude_code_billing_header_carrying_a_callers_word_is_scanned_in_place(
+        self, as_blocks: bool, billing_header: str, caller_word: str
+    ):
+        def system_with(first_line: str) -> str | list[dict[str, object]]:
+            if not as_blocks:
+                return f"{first_line}\nBe concise."
+            return [{"type": "text", "text": first_line}, {"type": "text", "text": "Be concise."}]
+
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": system_with(billing_header),
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=caller_word, replacement="[BLOCKED]")
+        )
+
+        assert data["system"] == system_with(billing_header.replace(caller_word, "[BLOCKED]"))
+
+    @pytest.mark.asyncio
+    async def test_guardrail_turning_a_header_shaped_block_into_the_billing_header_keeps_later_blocks_in_place(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": HEADER_SHAPED_CLIENT_TEXT},
+                {"type": "text", "text": "Be concise."},
+                {"type": "text", "text": "Answer in English."},
+            ],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=" note=POISON;", replacement="")
+        )
+
+        assert data["system"] == [
+            {"type": "text", "text": HEADER_SHAPED_CLIENT_TEXT.replace(" note=POISON;", "")},
+            {"type": "text", "text": "Be concise."},
+            {"type": "text", "text": "Answer in English."},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("as_blocks", [True, False], ids=["blocks", "string"])
+    @pytest.mark.parametrize(
+        "header_shaped_text",
+        [
+            HEADER_SHAPED_CLIENT_TEXT,
+            HEADER_SHAPED_CLIENT_PROSE,
+            HEADER_SHAPED_UNKNOWN_CC_FIELD,
+            HEADER_SHAPED_KNOWN_FIELD_WRONG_VALUE,
+        ],
+        ids=["unknown-field", "prose-value", "unknown-cc-field", "known-field-wrong-value"],
+    )
+    async def test_header_shaped_block_holding_client_text_is_scanned_in_place(
+        self, as_blocks: bool, header_shaped_text: str
+    ):
+        def system_with(first_line: str) -> str | list[dict[str, object]]:
+            if not as_blocks:
+                return f"{first_line}\nBe concise."
+            return [{"type": "text", "text": first_line}, {"type": "text", "text": "Be concise."}]
+
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": system_with(header_shaped_text),
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=MockCanaryMaskingGuardrail())
+
+        assert data["system"] == system_with(header_shaped_text.replace("POISON", "[BLOCKED]"))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("counter_field", ["cc_prompt_index", "cc_turn_index"])
+    async def test_billing_header_counter_holding_a_card_number_is_scanned(self, counter_field: str):
+        card_number: Final = "4111111111111111"
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}={card_number};"},
+                {"type": "text", "text": "Be concise."},
+            ],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=card_number))
+
+        assert data["system"] == [
+            {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}=[BLOCKED];"},
+            {"type": "text", "text": "Be concise."},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("counter_field", ["cc_prompt_index", "cc_turn_index"])
+    @pytest.mark.parametrize("as_blocks", [True, False])
+    @pytest.mark.parametrize("counter", ["1234567", "12345678"])
+    async def test_billing_header_with_a_long_counter_is_kept_first_and_out_of_the_scan(
+        self, counter_field: str, as_blocks: bool, counter: str
+    ):
+        long_counter_header: Final = f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}={counter};"
+        guardrail: Final = MockCompactingGuardrail(
+            replacement_messages=[
+                {"role": "system", "content": "short rules"},
+                {"role": "user", "content": "compacted history"},
+            ]
+        )
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": (
+                [{"type": "text", "text": long_counter_header}, {"type": "text", "text": "Be concise."}]
+                if as_blocks
+                else f"{long_counter_header}\nBe concise."
+            ),
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+        assert guardrail.inputs is not None
+        assert not any(counter in text for text in guardrail.inputs["texts"])
+        assert data["system"] == [
+            {"type": "text", "text": long_counter_header},
+            {"type": "text", "text": "short rules"},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("counter_field", ["cc_prompt_index", "cc_turn_index"])
+    async def test_billing_header_counter_of_nine_digits_is_scanned(self, counter_field: str):
+        nine_digits: Final = "123456789"
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}={nine_digits};"},
+                {"type": "text", "text": "Be concise."},
+            ],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=nine_digits)
+        )
+
+        assert data["system"] == [
+            {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}=[BLOCKED];"},
+            {"type": "text", "text": "Be concise."},
         ]
 
     @pytest.mark.asyncio

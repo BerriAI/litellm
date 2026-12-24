@@ -17,10 +17,15 @@ from litellm.proxy.auth.resolvers.grants import (
     LookupDegraded,
     NotAMember,
     ResolvedGrants,
+    RestrictedModelGrant,
     TeamGone,
+    UnreadableModelGrant,
+    UnrestrictedModelGrant,
     UserGone,
     UserLookup,
+    UserModelGrant,
     raise_public,
+    read_user_model_grant,
     user_models,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -255,3 +260,34 @@ def test_raise_public_maps_a_deleted_team_to_404():
 )
 def test_user_models_reads_the_column_as_a_tuple_of_names(stored, expected):
     assert user_models(LiteLLM_UserTable(user_id=USER_ID, models=stored)) == expected
+
+
+@pytest.mark.parametrize(
+    ("user_object", "expected"),
+    [
+        (None, UnreadableModelGrant()),
+        (LiteLLM_UserTable(user_id=USER_ID, models=[]), UnrestrictedModelGrant()),
+        (
+            LiteLLM_UserTable(user_id=USER_ID, models=["gpt-5.5", "claude-opus-5"]),
+            RestrictedModelGrant(models=("gpt-5.5", "claude-opus-5")),
+        ),
+        (LiteLLM_UserTable(user_id=USER_ID, models=[{"not": "a model"}]), UnreadableModelGrant()),
+        (LiteLLM_UserTable(user_id=USER_ID, models=[123]), UnreadableModelGrant()),
+        (LiteLLM_UserTable.model_construct(user_id=USER_ID, models=None), UnreadableModelGrant()),
+        (LiteLLM_UserTable.model_construct(user_id=USER_ID, models="gpt-5.5"), UnreadableModelGrant()),
+    ],
+    ids=[
+        "missing-user",
+        "explicit-unrestricted",
+        "restricted-list",
+        "dict-entry",
+        "int-entry",
+        "none-column",
+        "bare-string",
+    ],
+)
+def test_read_user_model_grant_separates_unrestricted_from_unreadable(
+    user_object: LiteLLM_UserTable | None,
+    expected: UserModelGrant,
+) -> None:
+    assert read_user_model_grant(user_object) == expected

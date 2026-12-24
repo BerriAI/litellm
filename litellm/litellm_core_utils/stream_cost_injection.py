@@ -7,9 +7,9 @@ from typing import Final, overload
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import stream_cost_injection_requested
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
+from litellm.litellm_core_utils.core_helpers import claude_subscription_usage, stream_cost_injection_requested
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.types.utils import ModelResponse, Usage
@@ -223,8 +223,18 @@ def inject_cost_into_usage_dict(
         return None
     service_tier: Final = obj.get("service_tier")
     served_model: Final = litellm_logging_obj.model if litellm_logging_obj is not None else None
+    response: Final = ModelResponse(model=served_model, usage=stream_usage)
+    delta: Final = obj.get("delta") if obj.get("type") == "message_delta" else None
+    refusal: Final = delta if is_str_keyed_dict(delta) and delta.get("stop_reason") == "refusal" else None
+    if (
+        refusal is not None
+        and litellm_logging_obj is not None
+        and claude_subscription_usage(litellm_logging_obj.model_call_details) is not None
+    ):
+        # The final cost calculator needs the refusal category to distinguish billable attempts.
+        response.choices[0].message.provider_specific_fields = refusal
     cost_val: Final = streamed_usage_cost(
-        ModelResponse(model=served_model, usage=stream_usage),
+        response,
         model_name,
         service_tier if isinstance(service_tier, str) else None,
         litellm_logging_obj,

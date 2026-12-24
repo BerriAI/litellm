@@ -13,6 +13,7 @@ import os
 import sys
 import threading
 import warnings
+import wave
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,6 +33,7 @@ from opentelemetry import trace
 from pydantic import BaseModel, TypeAdapter
 
 import litellm
+from litellm.cost.shared.batch_rates import BATCH_DISCOUNT
 from litellm import APIConnectionError, Router
 from litellm._logging import verbose_logger, verbose_router_logger
 from litellm.caching import RedisClusterCache
@@ -46,6 +48,7 @@ from litellm.exceptions import (
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.token_counter import (
     PdfDocumentPricing,
+    estimate_media_block_tokens,
     inline_pdf_token_delta,
     inline_pdf_token_deltas,
 )
@@ -59,6 +62,7 @@ from litellm.llms.anthropic.messages.native.agentic_streaming_iterator import (
     SERVER_FULFILLED_TOOL_LEAK_ERROR_SSE_BYTES,
 )
 from litellm.llms.bedrock.common_utils import BedrockError
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.models.access_group import LiteLLM_AccessGroupTable
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, Member, ProxyException, UserAPIKeyAuth
 from litellm.router_rust.invoke.streaming import (
@@ -73,7 +77,9 @@ from litellm.router_rust.invoke.streaming import (
     _is_retriable_anthropic_status,
     _responses_stream_holds_event,
 )  # noqa: PLC2701
-from litellm.router_rust.steps.precall import STAND_IN_OVERCOUNT_MARGIN, stand_in_tokenizer
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.router_python_host import python_host
+from litellm.router_rust.steps.precall import STAND_IN_OVERCOUNT_MARGIN, PreCallFacts, stand_in_tokenizer
 from litellm.router_rust.surface.registry import _search_tool_support  # noqa: PLC2701
 from litellm.proxy.response_polling.polling_handler import should_use_polling_for_request
 from litellm.router_strategy import simple_shuffle
@@ -1932,7 +1938,11 @@ def test_model_group_info_lists_every_cost_map_price_of_a_deployment(local_model
 
     assert group is not None
     assert [(p.provider, dict(p.costs), p.tiered_pricing) for p in group.deployment_pricing] == [
-        ("openai", dict(_HUB_PRICES), ())
+        (
+            "openai",
+            {**_HUB_PRICES, "output_cost_per_token_batches": _HUB_PRICES["output_cost_per_token"] * BATCH_DISCOUNT},
+            (),
+        )
     ]
 
 
@@ -2170,7 +2180,12 @@ def test_model_group_info_lists_custom_prices_of_an_unmapped_deployment_and_skip
     assert [(p.provider, dict(p.costs)) for p in group.deployment_pricing] == [
         (
             "openai",
-            {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06, "cache_read_input_token_cost": 1e-07},
+            {
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 2e-06,
+                "cache_read_input_token_cost": 1e-07,
+                "cache_read_input_token_cost_batches": 5e-08,
+            },
         )
     ]
 
@@ -4464,6 +4479,59 @@ async def test_a_pdf_no_deployment_fits_names_each_deployments_own_count():
     assert all(part in str(async_error.value) for part in expected)
 
 
+def _voicemail_prompt(seconds: int) -> list[dict[str, object]]:
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * 16000 * seconds)
+    audio: Final = {"data": base64.b64encode(buffer.getvalue()).decode(), "format": "wav"}
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Summarize this voicemail in one sentence."},
+                {"type": "input_audio", "input_audio": audio},
+            ],
+        }
+    ]
+
+
+_VOICEMAIL_PROMPT: Final = _voicemail_prompt(4)
+
+
+def _own_audio_rate_tokens(served: str) -> int:
+    audio: Final = _VOICEMAIL_PROMPT[0]["content"][1]
+    openai_rate_audio: Final = estimate_media_block_tokens(audio, (), None)
+    return _stand_in_tokens(_VOICEMAIL_PROMPT) - openai_rate_audio + estimate_media_block_tokens(audio, (served,), None)
+
+
+@pytest.mark.parametrize("gemini", _GEMINI_MODELS)
+async def test_gemini_counts_audio_at_its_own_rate_against_its_window(gemini: str):
+    own: Final = _own_audio_rate_tokens(gemini)
+    fitting: Final = _window_router(own, gemini)
+    overflowing: Final = _window_router(own - 1, gemini)
+
+    assert own > _stand_in_tokens(_VOICEMAIL_PROMPT)
+    assert _kept_models(fitting, messages=_VOICEMAIL_PROMPT) == [gemini]
+    assert (await fitting.acompletion(model="docs", messages=_VOICEMAIL_PROMPT)).choices[0].message.content == gemini
+    with pytest.raises(litellm.ContextWindowExceededError, match=f"Got={own}"):
+        _kept_models(overflowing, messages=_VOICEMAIL_PROMPT)
+    with pytest.raises(litellm.ContextWindowExceededError, match=f"Got={own}"):
+        await overflowing.acompletion(model="docs", messages=_VOICEMAIL_PROMPT)
+
+
+async def test_gemini_audio_is_not_counted_against_its_window_when_token_counting_is_disabled(monkeypatch):
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    router: Final = _window_router(1, _GEMINI_MODELS[0])
+
+    assert _kept_models(router, messages=_VOICEMAIL_PROMPT) == [_GEMINI_MODELS[0]]
+    assert (await router.acompletion(model="docs", messages=_VOICEMAIL_PROMPT)).choices[0].message.content == (
+        _GEMINI_MODELS[0]
+    )
+
+
 @pytest.mark.parametrize(
     "served", [*_CLAUDE_MODELS, "mistral/mistral-large-latest", "openrouter/google/gemini-3.5-flash-lite"]
 )
@@ -4702,10 +4770,13 @@ async def test_an_over_window_prompt_without_a_pdf_fetches_its_remote_image_once
 ):
     monkeypatch.setattr(litellm, "user_url_validation", False)
     prompt: Final = [
-        {"role": "user", "content": [
-            {"type": "text", "text": caption},
-            {"type": "image_url", "image_url": {"url": _REMOTE_IMAGE_URL, "detail": "high"}},
-        ]}
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": caption},
+                {"type": "image_url", "image_url": {"url": _REMOTE_IMAGE_URL, "detail": "high"}},
+            ],
+        }
     ]
     router: Final = _window_router(1, _GEMINI_MODELS[0], _CLAUDE_MODELS[0])
 
@@ -4811,15 +4882,43 @@ def test_every_occurrence_of_a_pdf_is_repriced_for_the_deployment_it_fits(
     [
         {"messages": _PDF_DOCUMENT_PROMPT},
         {"input": _PDF_RESPONSES_INPUT},
-        {"messages": [{"role": "user", "content": [
-            {"type": "document", "source": {"type": "url", "url": _PDF_URL}},
-        ]}]},
-        {"messages": [{"role": "user", "content": [
-            {"type": "document", "source": {"type": "content", "content": _PDF_DOCUMENT_PROMPT[0]["content"]}},
-        ]}]},
-        {"messages": [{"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": "document-tool", "content": _PDF_DOCUMENT_PROMPT[0]["content"]},
-        ]}]},
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "document", "source": {"type": "url", "url": _PDF_URL}},
+                    ],
+                }
+            ]
+        },
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "source": {"type": "content", "content": _PDF_DOCUMENT_PROMPT[0]["content"]},
+                        },
+                    ],
+                }
+            ]
+        },
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "document-tool",
+                            "content": _PDF_DOCUMENT_PROMPT[0]["content"],
+                        },
+                    ],
+                }
+            ]
+        },
     ],
     ids=["anthropic_document", "responses_input_file", "document_url", "nested_document", "tool_result"],
 )
@@ -5015,26 +5114,26 @@ async def test_a_wildcard_route_checks_the_context_window_with_the_requested_ope
     assert (sync_response.choices[0].message.content, async_response.choices[0].message.content) == ("ok", "ok")
 
 
-_AUDIO_PROMPT: Final = [
+_VIDEO_PROMPT: Final = [
     {
         "role": "user",
         "content": [
-            {"type": "text", "text": "What do you hear? One word."},
-            {"type": "input_audio", "input_audio": {"data": "UklGRiQAAABXQVZF", "format": "wav"}},
+            {"type": "text", "text": "What happens in this clip? One word."},
+            {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}},
         ],
     }
 ]
 
 
 async def test_a_prompt_the_pre_call_check_cannot_count_is_served_with_one_debug_line_and_no_error(caplog):
-    """The token counter does not read `input_audio` parts, so the context window check is skipped and
+    """The token counter does not read `video_url` parts, so the context window check is skipped and
     the request goes through. That skip used to log at ERROR on every such request, which a log pipeline
     counted as a proxy error although the request succeeded."""
     router: Final = litellm.Router(
         model_list=[
             {
-                "model_name": "audio",
-                "litellm_params": {"model": "openai/gpt-audio-1.5", "api_key": "sk-test"},
+                "model_name": "video",
+                "litellm_params": {"model": "gemini/gemini-3.8-flash", "api_key": "<API_KEY>"},
                 "model_info": {"max_input_tokens": 128000},
             }
         ],
@@ -5042,8 +5141,8 @@ async def test_a_prompt_the_pre_call_check_cannot_count_is_served_with_one_debug
     )
 
     with caplog.at_level(logging.DEBUG, logger="LiteLLM Router"):
-        sync_response: Final = router.completion(model="audio", messages=_AUDIO_PROMPT, mock_response="ok")
-        async_response: Final = await router.acompletion(model="audio", messages=_AUDIO_PROMPT, mock_response="ok")
+        sync_response: Final = router.completion(model="video", messages=_VIDEO_PROMPT, mock_response="ok")
+        async_response: Final = await router.acompletion(model="video", messages=_VIDEO_PROMPT, mock_response="ok")
 
     assert (sync_response.choices[0].message.content, async_response.choices[0].message.content) == ("ok", "ok")
     count_failures: Final = [record for record in caplog.records if "failed to count tokens" in record.getMessage()]
@@ -5147,6 +5246,17 @@ def test_count_pre_call_check_tokens_skips_the_history_a_compaction_item_replace
     assert compacted_tokens == router._count_pre_call_check_tokens(
         messages=None, input=[{"role": "user", "content": summary}, next_turn]
     )
+
+
+def test_count_pre_call_check_tokens_skips_resent_gemini_web_searches() -> None:
+    router: Final = litellm.Router(model_list=[{"model_name": "m", "litellm_params": {"model": "gpt-3.5-turbo"}}])
+    question: Final = {"role": "user", "content": "Find a fruit tree"}
+    follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
+    searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon", "fig"])]
+
+    with_searches: Final = router._count_pre_call_check_tokens(messages=None, input=[question, *searches, follow_up])
+
+    assert with_searches == router._count_pre_call_check_tokens(messages=None, input=[question, follow_up])
 
 
 @pytest.mark.asyncio
@@ -9893,6 +10003,195 @@ class TestPreRoutingStrategyRegistryLifecycle:
         hooks = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
         assert len(hooks) == 1
 
+    def test_set_model_list_keeps_adaptive_feedback_with_the_router_that_had_it(self):
+        import litellm as litellm_module
+        from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        def model_list() -> list[Mapping[str, object]]:
+            return [
+                {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+                {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+                {
+                    "model_name": "smart-router",
+                    "litellm_params": {
+                        "model": "auto_router/adaptive_router",
+                        "adaptive_router_config": {"available_models": ["gpt-4o", "gpt-4o-mini"]},
+                    },
+                    "model_info": {"id": "router-1"},
+                },
+            ]
+
+        router: Final = litellm.Router(model_list=model_list(), ignore_invalid_deployments=True)
+        router.init_adaptive_router_deployment(
+            Deployment(
+                model_name="legacy-router",
+                litellm_params=LiteLLM_Params(
+                    model="auto_router/adaptive_router",
+                    adaptive_router_config={"available_models": ["gpt-4o-mini"]},
+                ),
+                model_info=ModelInfo(id="router-2"),
+            )
+        )
+
+        router.set_model_list(model_list())
+
+        hooks: Final = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
+        assert [hook.adaptive_router.router_name for hook in hooks] == ["smart-router"]
+
+    def test_set_model_list_renames_an_adaptive_router_in_the_registry_a_caller_holds(self):
+        def model_list(router_name: str) -> list[Mapping[str, object]]:
+            return [
+                {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+                {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+                {
+                    "model_name": router_name,
+                    "litellm_params": {
+                        "model": "auto_router/adaptive_router",
+                        "adaptive_router_config": {"available_models": ["gpt-4o", "gpt-4o-mini"]},
+                    },
+                    "model_info": {"id": "router-1"},
+                },
+            ]
+
+        router: Final = litellm.Router(model_list=model_list("smart-router"))
+        held: Final = router.registry().plugins("adaptive")
+
+        router.set_model_list(model_list("renamed-router"))
+
+        assert list(held) == ["renamed-router"]
+
+    def test_upsert_keeps_feedback_for_a_router_registered_before_a_broken_marker(self):
+        import litellm as litellm_module
+        from litellm.router_api import ChangeSet
+        from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        def adaptive_marker(name: str, quality_weight: float) -> Deployment:
+            return Deployment(
+                model_name=name,
+                litellm_params=LiteLLM_Params(
+                    model="auto_router/adaptive_router",
+                    adaptive_router_config={
+                        "available_models": ["gpt-4o", "gpt-4o-mini"],
+                        "weights": {"quality": quality_weight, "cost": 0.3},
+                    },
+                ),
+                model_info=ModelInfo(id=f"{name}-id"),
+            )
+
+        router: Final = litellm.Router(
+            model_list=[
+                {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+                {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+            ],
+            ignore_invalid_deployments=True,
+        )
+        for marker in (
+            adaptive_marker("broken-first", quality_weight=0.6),
+            adaptive_marker("smart-router", quality_weight=0.7),
+            adaptive_marker("broken-last", quality_weight=0.6),
+            adaptive_marker("broken-first", quality_weight=0.7),
+        ):
+            router.apply(ChangeSet(upsert=[marker]))
+
+        assert "smart-router" in router.adaptive_routers
+        hooks: Final = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
+        assert [hook.adaptive_router.router_name for hook in hooks] == ["smart-router"]
+
+    def test_failed_adaptive_upsert_on_another_router_keeps_this_routers_feedback(self):
+        import litellm as litellm_module
+        from litellm.router_api import ChangeSet
+        from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        candidates: Final = (
+            {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+        )
+        other_router: Final = litellm.Router(model_list=[*candidates], ignore_invalid_deployments=True)
+        router: Final = litellm.Router(
+            model_list=[
+                *candidates,
+                {
+                    "model_name": "smart-router",
+                    "litellm_params": {
+                        "model": "auto_router/adaptive_router",
+                        "adaptive_router_config": {"available_models": ["gpt-4o", "gpt-4o-mini"]},
+                    },
+                    "model_info": {"id": "smart-router-id"},
+                },
+            ],
+        )
+
+        other_router.apply(
+            ChangeSet(
+                upsert=[
+                    Deployment(
+                        model_name="broken-router",
+                        litellm_params=LiteLLM_Params(
+                            model="auto_router/adaptive_router",
+                            adaptive_router_config={
+                                "available_models": ["gpt-4o", "gpt-4o-mini"],
+                                "weights": {"quality": 0.6, "cost": 0.3},
+                            },
+                        ),
+                        model_info=ModelInfo(id="broken-router-id"),
+                    )
+                ]
+            )
+        )
+
+        assert "broken-router" not in other_router.adaptive_routers
+        assert "smart-router" in router.adaptive_routers
+        hooks: Final = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
+        assert [hook.adaptive_router.router_name for hook in hooks] == ["smart-router"]
+
+    def test_rpm_only_adaptive_upsert_brings_back_feedback_another_router_dropped(self):
+        import litellm as litellm_module
+        from litellm.router_api import ChangeSet
+        from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        candidates: Final = (
+            {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+        )
+        router: Final = litellm.Router(
+            model_list=[
+                *candidates,
+                {
+                    "model_name": "smart-router",
+                    "litellm_params": {
+                        "model": "auto_router/adaptive_router",
+                        "adaptive_router_config": {"available_models": ["gpt-4o", "gpt-4o-mini"]},
+                    },
+                    "model_info": {"id": "smart-router-id"},
+                    "rpm": 100,
+                },
+            ],
+        )
+        _ = litellm.Router(model_list=[*candidates], ignore_invalid_deployments=True)
+
+        router.apply(
+            ChangeSet(
+                upsert=[
+                    Deployment(
+                        model_name="smart-router",
+                        litellm_params=LiteLLM_Params(
+                            model="auto_router/adaptive_router",
+                            adaptive_router_config={"available_models": ["gpt-4o", "gpt-4o-mini"]},
+                        ),
+                        model_info=ModelInfo(id="smart-router-id"),
+                        rpm=200,
+                    )
+                ]
+            )
+        )
+
+        hooks: Final = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
+        assert [hook.adaptive_router.router_name for hook in hooks] == ["smart-router"]
+
 
 def test_model_info_is_active_for_environment_matrix(monkeypatch):
     """The model-write endpoints consult this predicate to tell a deliberately
@@ -14377,9 +14676,7 @@ class TestMemberAutoRouterInference:
         assert (await self._route(router, request)).model == "permitted-model"
         assert len(self.teams.lookups) == 1
         assert len(self.stores.team_membership.lookups) == 1
-        self.teams.rows["router-team"] = self.team.model_copy(
-            update={"members_with_roles": []}
-        )
+        self.teams.rows["router-team"] = self.team.model_copy(update={"members_with_roles": []})
         await delete_cache_team_object(
             team_id=self.team.team_id,
             team_alias=None,
@@ -15161,22 +15458,20 @@ class TestAutoRouterTraceProvenance:
         request: Final = {"metadata": {**stale}, "litellm_metadata": {**stale}}
         with logger.tracer.start_as_current_span("request") as root:
             set_request_root_span(root)
-            call: Final = router.async_get_available_deployment(
+            deployment: Final = await router.async_get_available_deployment(
                 model="semantic", request_kwargs=request, messages=[{"role": "user", "content": "query-retry"}]
             )
-            if build_fails:
-                with pytest.raises(ValueError, match="API call failed"):
-                    await call
-            else:
-                await call
         spans: Final = {span.name: span for span in exporter.get_finished_spans()}
+        assert deployment["model_name"] == "answer"
         assert spans["route semantic"].attributes["litellm.routing.router_config_id"] == "semantic-definition"
         assert not any(event.name == "litellm.routing.retry" for event in spans["request"].events)
+        assert "routing_decision" not in request["metadata"]
+        assert "_autorouter_baseline_route" not in request["metadata"]
+        assert "_autorouter_baseline_route" not in request["litellm_metadata"]
         if build_fails:
-            assert all(
-                "routing_decision" not in bucket and "_autorouter_baseline_route" not in bucket
-                for bucket in (request["metadata"], request["litellm_metadata"])
-            )
+            assert request["litellm_metadata"]["routing_decision"]["cause"] == "semantic_error"
+            assert request["litellm_metadata"]["routing_decision"]["routed_model"] == "answer"
+            assert request["litellm_metadata"]["routing_decision"]["router_model_name"] == "semantic"
         else:
             assert sum(json.loads(call.request.content)["input"] == ["query-retry"] for call in upstream.calls) == 2
             assert request["litellm_metadata"]["routing_decision"]["cause"] == "semantic_match"
@@ -18731,61 +19026,39 @@ def test_router_get_model_info(model: str, base_model: str | None, llm_provider:
         assert model_info is not None
 
 
-@pytest.mark.parametrize(
-    "model, base_model, llm_provider",
-    [
-        ("azure/gpt-4", None, "azure"),
-        ("azure/gpt-4", "azure/gpt-4-0125-preview", "azure"),
-        ("gpt-4", None, "openai"),
-    ],
-)
-def test_router_context_window_pre_call_check(model, base_model, llm_provider):
-    """
-    - For an azure model
-    - if no base model set
-    - don't enforce context window limits
-    """
-    try:
-        model_list = [
-            {
-                "model_name": "gpt-4",
-                "litellm_params": {
-                    "model": model,
-                    "api_key": "my-fake-key",
-                    "api_base": "my-fake-base",
-                },
-                "model_info": {"base_model": base_model, "id": "1"},
-            }
-        ]
-        router = Router(
-            model_list=model_list,
-            set_verbose=True,
-            enable_pre_call_checks=True,
-            num_retries=0,
-        )
+def _deployments_after_an_oversized_pre_call_check(
+    monkeypatch: pytest.MonkeyPatch, model: str, base_model: str | None
+) -> Sequence[Mapping[str, object]]:
+    model_list: Final = [
+        {
+            "model_name": "gpt-4",
+            "litellm_params": {"model": model, "api_key": "my-fake-key", "api_base": "my-fake-base"},
+            "model_info": {"base_model": base_model, "id": "1"},
+        }
+    ]
+    router: Final = Router(model_list=model_list, enable_pre_call_checks=True, num_retries=0)
+    monkeypatch.setattr(litellm, "token_counter", lambda *args, **kwargs: 1_000_000)
+    return router._pre_call_checks(
+        model="gpt-4",
+        healthy_deployments=model_list,
+        messages=[{"role": "user", "content": "Hey, how's it going?"}],
+    )
 
-        litellm.token_counter = MagicMock()
 
-        def token_counter_side_effect(*args, **kwargs):
-            # Process args and kwargs if needed
-            return 1000000
+@pytest.mark.parametrize("model, base_model", [("azure/gpt-4", "azure/gpt-4-0125-preview"), ("gpt-4", None)])
+def test_router_context_window_pre_call_check(
+    monkeypatch: pytest.MonkeyPatch, model: str, base_model: str | None
+) -> None:
+    with pytest.raises(litellm.ContextWindowExceededError):
+        _deployments_after_an_oversized_pre_call_check(monkeypatch, model, base_model)
 
-        litellm.token_counter.side_effect = token_counter_side_effect
-        try:
-            updated_list = router._pre_call_checks(
-                model="gpt-4",
-                healthy_deployments=model_list,
-                messages=[{"role": "user", "content": "Hey, how's it going?"}],
-            )
-            if llm_provider == "azure" and base_model is None:
-                assert len(updated_list) == 1
-            else:
-                pytest.fail("Expected to raise an error. Got={}".format(updated_list))
-        except Exception as e:
-            if (llm_provider == "azure" and base_model is not None) or llm_provider == "openai":
-                pass
-    except Exception as e:
-        pytest.fail(f"Got unexpected exception on router! - {str(e)}")
+
+def test_router_skips_the_context_window_check_for_an_azure_model_without_a_base_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deployments: Final = _deployments_after_an_oversized_pre_call_check(monkeypatch, "azure/gpt-4", None)
+
+    assert [deployment["model_info"]["id"] for deployment in deployments] == ["1"]
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])
@@ -18884,54 +19157,23 @@ async def test_aaarouter_dynamic_cooldown_message_retry_time(sync_mode):
 
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio()
-@pytest.mark.flaky(retries=6, delay=1)
 async def test_router_weighted_pick(sync_mode: bool) -> None:
-    router = Router(
+    router: Final = Router(
         model_list=[
             {
                 "model_name": "gpt-3.5-turbo",
-                "litellm_params": {
-                    "model": "gpt-3.5-turbo",
-                    "weight": 2,
-                    "mock_response": "Hello world 1!",
-                },
-                "model_info": {"id": "1"},
-            },
-            {
-                "model_name": "gpt-3.5-turbo",
-                "litellm_params": {
-                    "model": "gpt-3.5-turbo",
-                    "weight": 1,
-                    "mock_response": "Hello world 2!",
-                },
-                "model_info": {"id": "2"},
-            },
+                "litellm_params": {"model": "gpt-3.5-turbo", "weight": weight, "mock_response": "Hello world!"},
+                "model_info": {"id": model_id},
+            }
+            for model_id, weight in (("weighted", 1), ("unweighted", 0))
         ]
     )
+    request: Final = {"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "Hello world!"}]}
+    responses: Final = [
+        router.completion(**request) if sync_mode else await router.acompletion(**request) for _ in range(50)
+    ]
 
-    model_id_1_count = 0
-    model_id_2_count = 0
-    for _ in range(50):
-        if sync_mode:
-            response = router.completion(
-                model="gpt-3.5-turbo",
-                messages=[{"role": "user", "content": "Hello world!"}],
-            )
-        else:
-            response = await router.acompletion(
-                model="gpt-3.5-turbo",
-                messages=[{"role": "user", "content": "Hello world!"}],
-            )
-
-        model_id = int(response._hidden_params["model_id"])
-
-        if model_id == 1:
-            model_id_1_count += 1
-        elif model_id == 2:
-            model_id_2_count += 1
-        else:
-            raise Exception("invalid model id returned!")
-    assert model_id_1_count > model_id_2_count
+    assert {response._hidden_params["model_id"] for response in responses} == {"weighted"}
 
 
 @pytest.mark.parametrize("hidden", [True, False])
@@ -20902,6 +21144,49 @@ def test_pre_call_checks_enforce_an_operator_cap_below_the_cost_map_window_exact
 
     with pytest.raises(litellm.ContextWindowExceededError, match=f"Max Input Tokens={tokens - 1}, Got={tokens}"):
         _kept_ids(_single_deployment(model, tokens - 1), _RUSSIAN_PROMPT)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("counted_async", [False, True])
+@pytest.mark.parametrize(
+    "first_cap",
+    [
+        pytest.param(lambda tokens: 100_000, id="prompt-fits"),
+        pytest.param(lambda tokens: tokens // 4, id="prompt-over-twice-every-cap"),
+        pytest.param(lambda tokens: tokens - 20, id="prompt-over-every-cap-within-the-margin"),
+    ],
+)
+async def test_pre_call_facts_read_each_capped_stand_in_deployment_model_info_at_most_once(
+    counted_async: bool, first_cap: Callable[[int], int]
+):
+    tokens: Final = _stand_in_tokens(_RUSSIAN_PROMPT)
+    model: Final = _cost_map_window("anthropic/my-fake-claude-model", 200_000)
+    caps: Final = {f"d{index}": first_cap(tokens) + index for index in range(20)}
+    records: Final = {
+        id: {
+            "model_name": "m",
+            "litellm_params": {"model": model, "api_key": "my-fake-key"},
+            "model_info": {"id": id, "max_input_tokens": cap},
+        }
+        for id, cap in caps.items()
+    }
+    registry: Final = Mock(wraps=Router(model_list=list(records.values()), enable_pre_call_checks=True)._registry_state)
+    facts: Final = PreCallFacts(
+        python_host,
+        registry,
+        {"model_group": "m", "model": "m", "candidates": list(caps), "pool": list(caps)},
+        records.__getitem__,
+        {},
+        _RUSSIAN_PROMPT,
+        None,
+    )
+
+    answer: Final = await facts.answer_async() if counted_async else facts.answer()
+
+    rows: Final = as_str_mapping(answer.get("deployments")) or {}
+    assert {id: (as_str_mapping(row) or {}).get("max_input_tokens") for id, row in rows.items()} == caps
+    assert {(as_str_mapping(row) or {}).get("input_tokens") for row in rows.values()} == {tokens}
+    assert registry._core_get_router_model_info.call_count <= len(caps)
 
 
 @pytest.mark.usefixtures("local_model_cost_map")

@@ -11,16 +11,17 @@ use litellm_callbacks::{
 };
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{
-    Affiliation, Caller, Credential, Named, StoredKey, Team,
+    Affiliation, Caller, Credential, DATABASE_UNAVAILABLE_USER_ID, Named, StoredKey, Team,
     record::{Budget, Label},
 };
 use litellm_gateway_inference::{
     CallType,
-    record::{CallState, Charged, Ended, HeadSent, unix},
+    record::{AttemptRecord, CallState, Charged, Ended, HeadSent, unix},
 };
 use litellm_host::interceptors::Cost as Settled;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use litellm_python_compat::datetime::{IsoDateTime, UtcDateTime};
+use litellm_spend_log_row::jwt_session_key;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -60,7 +61,9 @@ pub enum Unwritable {
 
 /// Who `identity` is charged as: a key by the hash its row is stored under, its alias and its
 /// owner, the master key by Python's alias for it and the proxy admin, and a JWT by the user it
-/// names, as Python's `UserAPIKeyAuth` for a JWT holds no key, each with the team, organization,
+/// names and that user's session key, as Python's `get_logged_api_key` gives a JWT that holds no
+/// key, and a JWT that names no user by no key, and a caller served while the
+/// database is unavailable by the key and user the auth core names it, each with the team, organization,
 /// project and end user it names. Only a stored row gives an alias. The spend,
 /// budget and metadata are what the proxy's `get_sanitized_user_information_from_key` logs of the
 /// `UserAPIKeyAuth`: the key row's own, and for the master key the defaults of the admin identity
@@ -85,6 +88,14 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
             None,
             Some(Map::new()),
         ),
+        Credential::DatabaseUnavailable => (
+            None,
+            None,
+            Some(DATABASE_UNAVAILABLE_USER_ID.to_owned()),
+            Some(Budget::default()),
+            None,
+            Some(Map::new()),
+        ),
         Credential::Key { key, .. } => (
             identity.hash().map(ToString::to_string),
             key.alias().map(str::to_owned),
@@ -93,14 +104,14 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
             key.budget_reset_at().map(isoformat),
             Some(key.metadata().clone()),
         ),
-        Credential::Jwt { .. } => (
-            None,
-            None,
-            holder.user().map(|user| user.id().to_owned()),
-            None,
-            None,
-            None,
-        ),
+        Credential::Jwt { .. } => {
+            let user_id = holder.user().map(|user| user.id().to_owned());
+            let session_key = user_id
+                .as_deref()
+                .filter(|user_id| !user_id.is_empty())
+                .map(jwt_session_key);
+            (session_key, None, user_id, None, None, None)
+        }
     };
     Charged {
         key_hash,
@@ -342,6 +353,11 @@ fn spend_log_input(entries: &CallState) -> Option<Value> {
         user_agent: entries.user_agent.as_deref(),
         deployment_tags: &deployment_tags,
         call: entries.served_call()?,
+        cache_key: entries.attempt.as_ref().and_then(AttemptRecord::cache_key),
+        injected_cache: entries
+            .attempt
+            .as_ref()
+            .and_then(AttemptRecord::injected_cache),
     })
 }
 
@@ -914,9 +930,9 @@ mod tests {
         })
     }
 
-    fn jwt_user() -> Named<UserRow> {
+    fn jwt_user(user_id: &str) -> Named<UserRow> {
         Named::Stored(UserRow::from(UserRecord {
-            user_id: "u1".to_owned(),
+            user_id: user_id.to_owned(),
             ..UserRecord::default()
         }))
     }
@@ -992,20 +1008,56 @@ mod tests {
             ..Charged::default()
         }
     )]
-    #[case::a_jwt_that_names_a_user(
-        jwt(Holder::User(jwt_user())),
+    #[case::a_key_unread_while_the_database_is_unavailable(
+        Authenticated::from(Caller::database_unavailable()),
         Charged {
+            user_id: Some("__db_unavailable_fallback__".to_owned()),
+            spend: Some(0.0),
+            metadata: Some(Map::new()),
+            ..Charged::default()
+        }
+    )]
+    #[case::a_jwt_that_names_a_user(
+        jwt(Holder::User(jwt_user("u1"))),
+        Charged {
+            key_hash: Some("jwt-session-u1".to_owned()),
             user_id: Some("u1".to_owned()),
+            ..Charged::default()
+        }
+    )]
+    #[case::a_jwt_that_names_a_user_whose_id_has_two_dots(
+        jwt(Holder::User(jwt_user("jane.doe@example.com"))),
+        Charged {
+            key_hash: Some("jwt-session-jane.doe@example.com".to_owned()),
+            user_id: Some("jane.doe@example.com".to_owned()),
+            ..Charged::default()
+        }
+    )]
+    #[case::a_jwt_that_names_a_user_with_an_empty_id(
+        jwt(Holder::User(jwt_user(""))),
+        Charged {
+            user_id: Some(String::new()),
+            ..Charged::default()
+        }
+    )]
+    #[case::a_jwt_that_names_only_a_team(
+        jwt(Holder::Team(jwt_team())),
+        Charged {
+            team: Some(Label {
+                id: "t1".to_owned(),
+                alias: Some("team one".to_owned()),
+            }),
             ..Charged::default()
         }
     )]
     #[case::a_jwt_whose_user_belongs_to_its_team(
         jwt(Holder::Member {
-            user: jwt_user(),
+            user: jwt_user("u1"),
             team: jwt_team(),
             membership: None,
         }),
         Charged {
+            key_hash: Some("jwt-session-u1".to_owned()),
             user_id: Some("u1".to_owned()),
             team: Some(Label {
                 id: "t1".to_owned(),

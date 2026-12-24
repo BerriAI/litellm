@@ -44,6 +44,25 @@ def test_request_get(client):
     assert responses.calls[0].request.headers["Authorization"] == "Bearer test-key"
 
 
+@pytest.mark.parametrize("timeout", [0.25, (0.25, 0.5), (0.25, None), None])
+@responses.activate
+def test_request_timeout_override_applies_to_that_request_only(
+    timeout: float | tuple[float | None, float | None] | None,
+) -> None:
+    client = HTTPClient(base_url="http://localhost:4000", timeout=7)
+    for path, expected_timeout in (("/models", 7), ("/health/liveliness", timeout)):
+        responses.add(
+            responses.GET,
+            f"http://localhost:4000{path}",
+            json={"path": path},
+            match=[responses.matchers.request_kwargs_matcher({"timeout": expected_timeout})],
+        )
+
+    assert client.request("GET", "/models") == {"path": "/models"}
+    assert client.request("GET", "/health/liveliness", timeout=timeout) == {"path": "/health/liveliness"}
+    assert client.request("GET", "/models") == {"path": "/models"}
+
+
 @responses.activate
 def test_request_post_with_json(client):
     """Test making a POST request with JSON data."""

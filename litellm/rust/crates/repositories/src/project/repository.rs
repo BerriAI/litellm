@@ -3,6 +3,7 @@
 use litellm_db::Call;
 
 use super::queries::{self, Project};
+use crate::database::DefaultSchema;
 
 use crate::{Database, Side};
 
@@ -28,9 +29,11 @@ impl ProjectRepository {
         project_id: &str,
     ) -> Result<Option<Project>, litellm_db::Error> {
         self.database
-            .run(FIND_PROJECT, || async {
-                let mut session = self.database.open_session(Side::Read).await?;
-                queries::find_project(session.executor(), project_id).await
+            .run(FIND_PROJECT, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::find_project(db, project_id).await
+                    })
             })
             .await
     }

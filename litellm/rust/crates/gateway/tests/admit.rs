@@ -19,7 +19,7 @@ use axum::{
 use litellm_config::{Config, Environment};
 use litellm_gateway::{StoredConfig, host::auth::AuthStore};
 use litellm_license::Entitlements;
-use litellm_model_catalog::{CostMap, IntegrityLimits};
+use litellm_model_catalog::{BUNDLED_REGISTRY, CostMap, IntegrityLimits};
 use litellm_repositories::StoredObjects;
 use rstest::rstest;
 use serde::Deserialize;
@@ -67,6 +67,9 @@ struct Scenario {
     /// What the identity provider answers at its JWKS URL.
     #[serde(default)]
     jwks: Jwks,
+    /// The rows the cost map holds beside the bundled ones, each under its key.
+    #[serde(default)]
+    cost_map_rows: serde_json::Map<String, serde_json::Value>,
     requests: Vec<Sent>,
 }
 
@@ -253,6 +256,7 @@ fn an_hour() -> i64 {
 enum AuthTable {
     Organization,
     Membership,
+    Config,
 }
 
 impl AuthTable {
@@ -263,6 +267,9 @@ impl AuthTable {
             }
             Self::Membership => {
                 r#"ALTER TABLE "LiteLLM_TeamMembership" RENAME COLUMN "total_spend" TO "unavailable_total_spend""#
+            }
+            Self::Config => {
+                r#"ALTER TABLE "LiteLLM_Config" RENAME COLUMN "param_value" TO "unavailable_param_value""#
             }
         }
     }
@@ -318,11 +325,21 @@ impl Sent {
 #[rstest]
 #[case::mixed_groups("mixed_groups")]
 #[case::honored_settings("honored_settings")]
+#[case::forward_client_headers("forward_client_headers")]
+#[case::forward_client_headers_with_provider_auth("forward_client_headers_with_provider_auth")]
+#[case::python_enforced_settings("python_enforced_settings")]
 #[case::allowed_routes("allowed_routes")]
 #[case::allowed_routes_unwritten("allowed_routes_unwritten")]
 #[case::allowed_ips("allowed_ips")]
 #[case::setting_for_every_request("setting_for_every_request")]
+#[case::service_callback("service_callback")]
+#[case::service_callback_string("service_callback_string")]
+#[case::service_callback_beside_another("service_callback_beside_another")]
 #[case::setting_for_messages_only("setting_for_messages_only")]
+#[case::response_cache_redis("response_cache_redis")]
+#[case::response_cache_redis_unread("response_cache_redis_unread")]
+#[case::response_cache_other_types("response_cache_other_types")]
+#[case::response_cache_from_environment("response_cache_from_environment")]
 #[case::fallback_shapes("fallback_shapes")]
 #[case::drop_params_set("drop_params_set")]
 #[case::database("database")]
@@ -330,6 +347,7 @@ impl Sent {
 #[case::store_model_in_db("store_model_in_db")]
 #[case::store_model_in_db_unread("store_model_in_db_unread")]
 #[case::ui_settings_unread("ui_settings_unread")]
+#[case::coordination_redis("coordination_redis")]
 #[case::environment_variables("environment_variables")]
 #[case::store_prompts_off("store_prompts_off")]
 #[case::store_prompts_off_beside_its_variable("store_prompts_off_beside_its_variable")]
@@ -341,12 +359,14 @@ impl Sent {
 #[case::model_aliases("model_aliases")]
 #[case::router_setting_for_every_request("router_setting_for_every_request")]
 #[case::router_host_steps("router_host_steps")]
+#[case::encrypted_content_affinity("encrypted_content_affinity")]
 #[case::callers("callers")]
 #[case::virtual_key_models("virtual_key_models")]
 #[case::user_api_key_cache_settings("user_api_key_cache_settings")]
 #[case::virtual_key_token_limits("virtual_key_token_limits")]
 #[case::dynamic_rate_limiter("dynamic_rate_limiter")]
 #[case::dynamic_rate_limiter_borrowing("dynamic_rate_limiter_borrowing")]
+#[case::deployment_pricing("deployment_pricing")]
 #[case::messages_settings("messages_settings")]
 #[case::request_timeout_float_refuses("request_timeout_float_refuses")]
 #[case::request_timeout_beside_router_timeout("request_timeout_beside_router_timeout")]
@@ -355,6 +375,7 @@ impl Sent {
 )]
 #[case::pre_call_checks("pre_call_checks")]
 #[case::claude_only_providers("claude_only_providers")]
+#[case::cache_control_injection_points("cache_control_injection_points")]
 #[case::claude_code_model_ids("claude_code_model_ids")]
 #[case::claude_code_model_ids_beside_wildcard("claude_code_model_ids_beside_wildcard")]
 #[case::cloud_providers("cloud_providers")]
@@ -369,6 +390,13 @@ impl Sent {
 #[case::virtual_key_budgets_without_database("virtual_key_budgets_without_database")]
 #[case::end_user("end_user")]
 #[case::end_user_token_database("end_user_token_database")]
+#[case::outage_handling_token_database("outage_handling_token_database")]
+#[case::outage_handling_healthy_database("outage_handling_healthy_database")]
+#[case::outage_handling_stored_config_unread("outage_handling_stored_config_unread")]
+#[case::outage_handling_ui_settings_unread("outage_handling_ui_settings_unread")]
+#[case::outage_handling_token_database_stored_config(
+    "outage_handling_token_database_stored_config"
+)]
 #[case::virtual_key_team("virtual_key_team")]
 #[case::virtual_key_owner("virtual_key_owner")]
 #[case::virtual_key_project("virtual_key_project")]
@@ -393,11 +421,16 @@ impl Sent {
 #[case::jwt_user_claim("jwt_user_claim")]
 #[case::jwt_user_id_upsert("jwt_user_id_upsert")]
 #[case::jwt_user_id_upsert_with_defaults("jwt_user_id_upsert_with_defaults")]
+#[case::model_info_mode("model_info_mode")]
+#[case::customer_apps("customer_apps")]
+#[case::customer_apps_undefined("customer_apps_undefined")]
+#[case::customer_apps_unread("customer_apps_unread")]
 #[tokio::test(flavor = "multi_thread")]
 async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
     litellm_gateway::install_crypto_provider();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/admit/{name}.yaml"));
     let text = std::fs::read_to_string(&path).unwrap();
+    let text = text.replace("<generated-master-key>", &uuid::Uuid::new_v4().to_string());
     let scenario: Scenario =
         serde_yaml_ng::from_value(litellm_yaml::from_str(&text).unwrap()).unwrap();
     let nothing_held = scenario.keys.is_empty()
@@ -421,6 +454,19 @@ async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
     let state = litellm_gateway::AppState::over(&config, &Environment::default(), &resources)
         .await
         .unwrap();
+    if !scenario.cost_map_rows.is_empty() {
+        let mut rows: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(BUNDLED_REGISTRY).unwrap();
+        rows.extend(scenario.cost_map_rows.clone());
+        state.inference.install(
+            CostMap::read(
+                &serde_json::to_vec(&rows).unwrap(),
+                None,
+                IntegrityLimits::UNCHECKED,
+            )
+            .unwrap(),
+        );
+    }
     let state = match scenario.enterprise {
         false => state,
         true => litellm_gateway::AppState {
@@ -442,6 +488,7 @@ async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
         &config,
         &state,
         stored_config(scenario.stored, scenario.held),
+        litellm_gateway::Companion::Python,
     ));
 
     let mut responses = Vec::with_capacity(scenario.requests.len());
@@ -522,6 +569,7 @@ general_settings:
         &config,
         &state,
         StoredConfig::Unused,
+        litellm_gateway::Companion::Python,
     ));
     let over = || {
         let admit = admit.clone();

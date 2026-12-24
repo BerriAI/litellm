@@ -198,10 +198,20 @@ def test_wire_value_carries_no_prose():
         ("unreachable", None, 502),
         ("upstream_error", 500, 502),
         ("internal", None, 500),
+        ("internal", 400, 500),
+        ("internal", 503, 503),
     ],
 )
 def test_single_upstream_http_status_is_truthful(tag, status_code, expected):
     assert list_fault_http_status(ServerListFault(tag=tag, status_code=status_code)) == expected
+
+
+def test_http_503_preserves_retryable_status_on_listing_fault() -> None:
+    from fastapi import HTTPException
+
+    fault: Final = classify_list_exception(HTTPException(status_code=503, detail="JWKS unavailable"))
+    assert fault == ServerListFault(tag="internal", status_code=503)
+    assert list_fault_http_status(fault) == 503
 
 
 @pytest.mark.asyncio

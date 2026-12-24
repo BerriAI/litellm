@@ -82,6 +82,41 @@ print("UserAPIKeyAuth identity: True")
     )
 
 
+def _run_router_import_check(repo_root: Path) -> subprocess.CompletedProcess[str]:
+    program: Final = """
+import importlib.abc
+import pathlib
+import sys
+import traceback
+
+repo_root = sys.argv[1]
+
+class ImportTracer(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name == "litellm.proxy":
+            print("FIRST litellm.proxy importer chain:")
+            for frame in traceback.extract_stack():
+                if repo_root in frame.filename:
+                    print(f"  {frame.filename}:{frame.lineno} {frame.line}")
+        return None
+
+sys.meta_path.insert(0, ImportTracer())
+import litellm
+from litellm.router import Router
+from litellm.router_host import router_host
+if not pathlib.Path(litellm.__file__).resolve().is_relative_to(pathlib.Path(repo_root)):
+    raise SystemExit(f"imported litellm from {litellm.__file__}, expected under {repo_root}")
+print("proxy loaded by the router import:", "litellm.proxy" in sys.modules)
+    """
+    return subprocess.run(
+        [sys.executable, "-I", "-c", program, str(repo_root.resolve())],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 @pytest.mark.parametrize("block_enterprise", (False, True))
 def test_import_litellm_does_not_load_proxy_types(block_enterprise: bool) -> None:
     result: Final = _run_import_check(block_enterprise, _REPO_ROOT)
@@ -97,6 +132,12 @@ def test_proxy_types_attribute_access_still_works() -> None:
     assert "UserAPIKeyAuth identity: True" in result.stdout
 
 
+def test_import_router_does_not_load_the_proxy() -> None:
+    result: Final = _run_router_import_check(_REPO_ROOT)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "proxy loaded by the router import: False" in result.stdout, result.stdout + result.stderr
+
+
 def main(repo_root: Path = _REPO_ROOT) -> None:
     results: Final = (
         ("enterprise blocked: False", _run_import_check(False, repo_root), "_types loaded: False"),
@@ -105,6 +146,11 @@ def main(repo_root: Path = _REPO_ROOT) -> None:
             "proxy._types attribute access",
             _run_proxy_types_attribute_access(repo_root),
             "UserAPIKeyAuth identity: True",
+        ),
+        (
+            "router import",
+            _run_router_import_check(repo_root),
+            "proxy loaded by the router import: False",
         ),
     )
     for label, result, expected_output in results:

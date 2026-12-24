@@ -23,6 +23,7 @@ from litellm.litellm_core_utils import litellm_logging, streaming_handler
 from litellm.litellm_core_utils.core_helpers import process_response_headers
 from litellm.litellm_core_utils.fallback_utils import (
     async_completion_with_fallbacks,
+    completion_with_fallbacks,
 )
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.chatgpt.common_utils import CHATGPT_DEVICE_CODE_URL
@@ -30,7 +31,15 @@ from litellm.main import acompletion as python_acompletion
 from litellm.main import completion as python_completion
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
-from litellm.types.utils import CallTypes, CallTypesLiteral, Choices, CredentialItem, LLMResponseTypes, Message, ModelResponse
+from litellm.types.utils import (
+    CallTypes,
+    CallTypesLiteral,
+    Choices,
+    CredentialItem,
+    LLMResponseTypes,
+    Message,
+    ModelResponse,
+)
 from litellm.vector_stores.vector_store_registry import LiteLLM_ManagedVectorStore, VectorStoreRegistry
 
 LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
@@ -134,6 +143,122 @@ async def test_async_completion_with_fallbacks_header_is_zero_when_primary_succe
     headers = hidden_params.get("additional_headers") or {}
     assert headers.get("x-litellm-attempted-fallbacks") == 0
     assert response.choices[0].message.content == "primary-resp"
+
+
+def _failing_primary_request() -> dict[str, object]:
+    return {
+        "model": "openai/primary-llm",
+        "messages": [{"role": "user", "content": "hi"}],
+        "mock_response": Exception("forced failure"),
+    }
+
+
+def _answer_and_attempted_fallbacks(response: object) -> tuple[str | None, object]:
+    assert isinstance(response, ModelResponse)
+    choice: Final = response.choices[0]
+    assert isinstance(choice, Choices)
+    return choice.message.content, response._hidden_params["additional_headers"]["x-litellm-attempted-fallbacks"]
+
+
+@pytest.mark.asyncio
+async def test_async_completion_with_fallbacks_uses_a_top_level_fallbacks_argument():
+    response: Final = await async_completion_with_fallbacks(
+        **_failing_primary_request(),
+        fallbacks=[{"model": "openai/backup-llm", "mock_response": "backup-resp"}],
+    )
+
+    assert _answer_and_attempted_fallbacks(response) == ("backup-resp", 1)
+
+
+def test_completion_with_fallbacks_uses_a_top_level_fallbacks_argument():
+    response: Final = completion_with_fallbacks(
+        **_failing_primary_request(),
+        fallbacks=[{"model": "openai/backup-llm", "mock_response": "backup-resp"}],
+    )
+
+    assert _answer_and_attempted_fallbacks(response) == ("backup-resp", 1)
+
+
+@pytest.mark.asyncio
+async def test_async_completion_with_fallbacks_prefers_nested_fallbacks_over_top_level_ones():
+    response: Final = await async_completion_with_fallbacks(
+        **_failing_primary_request(),
+        fallbacks=[{"model": "openai/top-level-llm", "mock_response": "top-level-resp"}],
+        kwargs={"fallbacks": [{"model": "openai/nested-llm", "mock_response": "nested-resp"}]},
+    )
+
+    assert _answer_and_attempted_fallbacks(response) == ("nested-resp", 1)
+
+
+@pytest.mark.asyncio
+async def test_async_completion_with_fallbacks_tries_no_fallback_when_the_nested_list_is_empty():
+    with pytest.raises(Exception, match="forced failure"):
+        await async_completion_with_fallbacks(
+            **_failing_primary_request(),
+            fallbacks=[{"model": "openai/top-level-llm", "mock_response": "top-level-resp"}],
+            kwargs={"fallbacks": []},
+        )
+
+
+@pytest.mark.asyncio
+async def test_async_completion_with_fallbacks_uses_top_level_fallbacks_when_the_nested_value_is_none():
+    response: Final = await async_completion_with_fallbacks(
+        **_failing_primary_request(),
+        fallbacks=[{"model": "openai/backup-llm", "mock_response": "backup-resp"}],
+        kwargs={"fallbacks": None},
+    )
+
+    assert _answer_and_attempted_fallbacks(response) == ("backup-resp", 1)
+
+
+@pytest.mark.asyncio
+async def test_async_completion_with_fallbacks_ignores_a_malformed_top_level_fallbacks_value_when_the_primary_answers():
+    response: Final = await async_completion_with_fallbacks(
+        model="openai/primary-llm",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="primary-resp",
+        fallbacks="openai/backup-llm",
+    )
+
+    assert _answer_and_attempted_fallbacks(response) == ("primary-resp", 0)
+
+
+def test_completion_with_fallbacks_ignores_a_malformed_top_level_fallbacks_value_when_the_primary_answers():
+    response: Final = completion_with_fallbacks(
+        model="openai/primary-llm",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="primary-resp",
+        fallbacks="openai/backup-llm",
+    )
+
+    assert _answer_and_attempted_fallbacks(response) == ("primary-resp", 0)
+
+
+@pytest.mark.asyncio
+async def test_async_completion_with_fallbacks_raises_the_primary_error_when_the_top_level_fallbacks_value_is_malformed():
+    with pytest.raises(Exception, match=r"forced failure\. All fallback attempts failed") as raised:
+        await async_completion_with_fallbacks(**_failing_primary_request(), fallbacks="openai/backup-llm")
+
+    assert isinstance(raised.value.__cause__, litellm.InternalServerError)
+
+
+def test_completion_with_fallbacks_raises_the_primary_error_when_the_top_level_fallbacks_value_is_malformed():
+    with pytest.raises(Exception, match=r"forced failure\. All fallback attempts failed") as raised:
+        completion_with_fallbacks(**_failing_primary_request(), fallbacks="openai/backup-llm")
+
+    assert isinstance(raised.value.__cause__, litellm.InternalServerError)
+
+
+def test_completion_with_fallbacks_keeps_a_malformed_top_level_fallbacks_value_out_of_the_logs(
+    caplog: pytest.LogCaptureFixture,
+):
+    provider_key: Final = "-".join(("malformed", "fallbacks", "provider", "key"))
+    with caplog.at_level("WARNING", logger="LiteLLM"), pytest.raises(Exception, match="All fallback attempts failed"):
+        completion_with_fallbacks(
+            **_failing_primary_request(), fallbacks={"model": "openai/backup-llm", "api_key": provider_key}
+        )
+
+    assert "Ignoring malformed top-level fallbacks" in caplog.text and provider_key[-8:] not in caplog.text
 
 
 def test_process_response_headers_preserves_x_litellm_headers_when_internal():
@@ -409,6 +534,92 @@ async def test_acompletion_fallbacks_with_dict_config(
     assert tuple(call.request.headers["authorization"] for call in route.calls) == (
         "Bearer invalid-key",
         "Bearer fallback-key",
+    )
+
+
+def _route_failing_the_first_model(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, fallback_status: int
+) -> respx.Route:
+    monkeypatch.setattr(litellm, "num_retries", 2)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    answer: Final = {
+        "id": "chatcmpl-fallback",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "second",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+    failure: Final = {"error": {"message": "boom", "type": "server_error"}}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content)["model"] == "first":
+            return httpx.Response(500, json=failure)
+        return httpx.Response(fallback_status, json=answer if fallback_status == 200 else failure)
+
+    return respx_mock.post("https://fallbacks.test/v1/chat/completions").mock(side_effect=respond)
+
+
+def _completion_falling_back_to_second(*, sync: bool) -> object:
+    request: Final = {
+        "model": "openai/first",
+        "messages": [{"role": "user", "content": "hi"}],
+        "fallbacks": ["openai/second"],
+        "api_base": "https://fallbacks.test/v1",
+        "api_key": "unused",
+        "max_retries": 0,
+    }
+    return litellm.completion(**request) if sync else asyncio.run(litellm.acompletion(**request))
+
+
+def _models_requested(route: respx.Route) -> tuple[object, ...]:
+    return tuple(json.loads(call.request.content)["model"] for call in route.calls)
+
+
+@pytest.mark.parametrize("sync", [True, False])
+def test_litellm_num_retries_is_spent_on_the_first_model_before_falling_back(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    route: Final = _route_failing_the_first_model(respx_mock, monkeypatch, fallback_status=200)
+
+    _completion_falling_back_to_second(sync=sync)
+
+    assert _models_requested(route) == ("first", "first", "first", "second")
+
+
+@pytest.mark.parametrize("sync", [True, False])
+def test_litellm_num_retries_is_spent_once_on_each_model_when_every_model_fails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    route: Final = _route_failing_the_first_model(respx_mock, monkeypatch, fallback_status=500)
+
+    with pytest.raises(Exception, match="All fallback attempts failed"):
+        _completion_falling_back_to_second(sync=sync)
+
+    assert _models_requested(route) == ("first", "first", "first", "second", "second", "second")
+
+
+@pytest.mark.parametrize("sync", [True, False])
+def test_litellm_num_retries_is_spent_once_when_a_responses_call_sent_as_chat_falls_back(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    route: Final = _route_failing_the_first_model(respx_mock, monkeypatch, fallback_status=500)
+    request: Final = {
+        "model": "openai/first",
+        "input": "hi",
+        "use_chat_completions_api": True,
+        "fallbacks": ["openai/second"],
+        "api_base": "https://fallbacks.test/v1",
+        "api_key": "unused",
+        "max_retries": 0,
+    }
+
+    with pytest.raises(litellm.APIConnectionError, match="All fallback attempts failed"):
+        _ = litellm.responses(**request) if sync else asyncio.run(litellm.aresponses(**request))
+
+    assert _models_requested(route) == ("first", "second") * 3, (
+        "the responses call owns the retries, so the chain of two models is walked 1 + 2 times"
     )
 
 

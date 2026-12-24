@@ -136,19 +136,39 @@ impl ContentBlock {
     }
 }
 
+/// How long a prompt cache entry lives, shortest first, so a prompt's breakpoints may only
+/// shorten along it.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, PartialOrd, Ord, strum::VariantArray)]
+pub enum CacheTtl {
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    #[serde(rename = "1h")]
+    OneHour,
+}
+
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[derive(Default)]
 pub struct CacheControl {
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub cache_type: Option<String>,
+    #[serde(
+        rename = "type",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::recognized::present"
+    )]
+    pub cache_type: Option<Recognized<String>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::recognized::null_or_known"
+        deserialize_with = "crate::recognized::present"
     )]
-    pub ttl: Option<Recognized<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scope: Option<String>,
+    pub ttl: Option<Recognized<CacheTtl>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    pub scope: Option<Option<String>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -349,6 +369,8 @@ pub enum ThinkingConfig {
     Enabled(EnabledThinking),
     Adaptive(AdaptiveThinking),
     Disabled(DisabledThinking),
+    #[serde(rename = "between_tools")]
+    BetweenTools(DisabledThinking),
 }
 
 impl ThinkingConfig {
@@ -454,11 +476,15 @@ pub struct MessagesOptionalParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cache_control: Option<Value>,
+    pub cache_control: Option<Recognized<CacheControl>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safeguards: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumption: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_timeout_minutes: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Value>,
     #[serde(flatten)]
@@ -610,6 +636,8 @@ mod tests {
     #[case::safeguards(json!({"safeguards": [{"type": "dangerous_tool_use"}]}))]
     #[case::thread(json!({"thread": {"type": "continue", "previous_message_id": "msg_1"}}))]
     #[case::thread_of_any_shape(json!({"thread": "opaque"}))]
+    #[case::resumption(json!({"resumption": {"type": "enabled"}}))]
+    #[case::server_timeout_minutes(json!({"server_timeout_minutes": 30}))]
     fn a_typed_param_of_any_shape_is_sent_on_as_given(#[case] params: Value) {
         let body = with_required_fields(&params);
 
@@ -628,6 +656,8 @@ mod tests {
     #[case::cache_control("cache_control")]
     #[case::safeguards("safeguards")]
     #[case::thread("thread")]
+    #[case::resumption("resumption")]
+    #[case::server_timeout_minutes("server_timeout_minutes")]
     fn a_null_param_is_left_out_of_the_body(#[case] name: &str) {
         let request: MessagesRequest =
             serde_json::from_value(with_required_fields(&json!({name: null}))).unwrap();
@@ -1076,6 +1106,25 @@ mod tests {
         assert_eq!(block.content.as_ref(), wire.get("content"));
         assert_eq!(block.extra.get("source"), wire.get("source"));
         assert_eq!(serde_json::to_value(block).unwrap(), wire);
+    }
+
+    #[rstest]
+    fn cache_control_round_trip_preserves_an_explicit_null_type() {
+        let wire = json!({"cache_control": {"type": null}});
+        assert_eq!(round_trip::<MessagesOptionalParams>(&wire), wire);
+    }
+
+    #[rstest]
+    fn cache_control_round_trip_preserves_explicit_null_members() {
+        let wire = json!({
+            "cache_control": {
+                "type": null,
+                "ttl": null,
+                "scope": null,
+                "future_member": null
+            }
+        });
+        assert_eq!(round_trip::<MessagesOptionalParams>(&wire), wire);
     }
 
     fn sent_system(system: Value) -> Result<Option<Recognized<SystemPrompt>>, serde_json::Error> {

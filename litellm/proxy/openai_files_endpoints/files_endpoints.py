@@ -36,6 +36,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.exceptions import RequestValidationError
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly
 
@@ -58,7 +59,10 @@ from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     litellm_executed_provider_of,
     resolve_litellm_executed_provider,
 )
-from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_request_processing import (
+    ProxyBaseLLMRequestProcessing,
+    resolve_litellm_call_id,
+)
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     extract_nested_form_metadata,
@@ -70,10 +74,13 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
     get_custom_llm_provider_from_request_query,
 )
 from litellm.proxy.common_utils.openai_error_payload import (
+    LITELLM_CALL_ID_HEADER,
     error_status_code,
     openai_error_param,
     openai_error_type,
-    with_notice_when_the_create_may_exist,
+    relayable_raised_headers,
+    with_litellm_call_id,
+    with_notice_when_the_file_or_batch_create_may_exist,
 )
 from litellm.proxy.openai_files_endpoints.batch_file_validation import (
     BATCH_LINE_SHAPE,
@@ -638,6 +645,30 @@ async def route_create_file(
     )
 
 
+async def _upload_provider(request: Request, provider: str | None) -> str:
+    return (
+        provider
+        or get_custom_llm_provider_from_request_headers(request=request)
+        or get_custom_llm_provider_from_request_query(request=request)
+        or await get_custom_llm_provider_from_request_body(request=request)
+        or "openai"
+    )
+
+
+async def _upload_purpose(
+    request: Request,
+    provider: str | None = None,
+    purpose: str | None = Form(default=None),
+) -> str:
+    if purpose is not None:
+        return purpose
+    if await _upload_provider(request, provider) == LlmProviders.ANTHROPIC.value:
+        return "messages"
+    raise RequestValidationError(
+        [{"type": "missing", "loc": ("body", "purpose"), "msg": "Field required", "input": None}]
+    )
+
+
 @router.post(
     "/{provider}/v1/files",
     dependencies=[Depends(user_api_key_auth)],
@@ -656,7 +687,7 @@ async def route_create_file(
 async def create_file(
     request: Request,
     fastapi_response: Response,
-    purpose: str = Form(...),
+    purpose: str = Depends(_upload_purpose),
     target_model_names: str = Form(default=""),
     target_storage: str = Form(default="default"),
     provider: str | None = None,
@@ -693,6 +724,7 @@ async def create_file(
     )
 
     data: dict = {}
+    litellm_call_id: Final = resolve_litellm_call_id(request.headers.get(LITELLM_CALL_ID_HEADER))
     # Spools this request owns. Starlette owns the upload handle; anything the guardrail scan
     # opens is ours, and a batch upload that fails after the scan would otherwise hold the
     # descriptor and its disk blocks until the collector runs.
@@ -717,13 +749,7 @@ async def create_file(
             file_source = await file.read(max_file_size_mb * MB + 1)
         else:
             file_source = await file.read()
-        custom_llm_provider = (
-            provider
-            or get_custom_llm_provider_from_request_headers(request=request)
-            or get_custom_llm_provider_from_request_query(request=request)
-            or await get_custom_llm_provider_from_request_body(request=request)
-            or "openai"
-        )
+        custom_llm_provider = await _upload_provider(request, provider)
 
         # Extract file creation parameters using utility function
         request_body: Final = await read_request_body(request=request) or {}
@@ -890,16 +916,22 @@ async def create_file(
             "content_type": file.content_type,
             "size": file.size,
         }
+        data["litellm_call_id"] = litellm_call_id
         data["purpose"] = purpose
         data["file"] = uploaded_file_info
+        data["target_model_names"] = (
+            (model_param,)
+            if model_param is not None and target_storage == "default"
+            else tuple(target_model_names_list)
+        )
         hooked_data: Final = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=data,
             call_type="acreate_file",
         )
         data = hooked_data if hooked_data is not None else data
-        data.pop("purpose", None)
-        data.pop("file", None)
+        for hook_only_field in ("purpose", "file", "target_model_names"):
+            data.pop(hook_only_field, None)
 
         # /v1/files stores its proxy metadata under litellm_metadata, not metadata
         request_metadata: Final = data.get("metadata") or data.get("litellm_metadata") or EMPTY_MAPPING
@@ -1024,12 +1056,16 @@ async def create_file(
                 api_base=api_base,
                 version=version,
                 model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
+                call_id=litellm_call_id,
             )
         )
         return response
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.acreate_file.value,
         )
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.create_file(): Exception occured - %s", e)
         if isinstance(e, ProxyException):
@@ -1039,19 +1075,25 @@ async def create_file(
                 message=getattr(e, "message", str(e.detail)),
                 type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
             )
         else:
             error_msg: Final = f"{e}"
-            raise with_notice_when_the_create_may_exist(
-                ProxyException(
-                    message=getattr(e, "message", error_msg),
-                    type=openai_error_type(e, error_status_code(e, 500)),
-                    param=openai_error_param(e),
-                    code=error_status_code(e, 500),
+            raise with_notice_when_the_file_or_batch_create_may_exist(
+                with_litellm_call_id(
+                    ProxyException(
+                        message=getattr(e, "message", error_msg),
+                        type=openai_error_type(e, error_status_code(e, 500)),
+                        param=openai_error_param(e),
+                        code=error_status_code(e, 500),
+                    ),
+                    litellm_call_id,
                 ),
                 e,
                 "file",
+                proxy_logging_obj.get_proxy_hook("managed_files"),
+                user_api_key_dict,
             )
     finally:
         for spool in spools:
@@ -1344,7 +1386,10 @@ async def get_file_content(
 
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.afile_content.value,
         )
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.retrieve_file_content(): Exception occured - %s", e)
         verbose_proxy_logger.debug(traceback.format_exc())
@@ -1355,6 +1400,7 @@ async def get_file_content(
                 message=getattr(e, "message", str(e.detail)),
                 type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
             )
         else:
@@ -1544,7 +1590,10 @@ async def get_file(
 
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.afile_retrieve.value,
         )
         verbose_proxy_logger.error("litellm.proxy.proxy_server.retrieve_file(): Exception occured - %s", e)
         verbose_proxy_logger.debug(traceback.format_exc())
@@ -1553,6 +1602,7 @@ async def get_file(
                 message=getattr(e, "message", str(e.detail)),
                 type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
             )
         else:
@@ -1765,7 +1815,10 @@ async def delete_file(
 
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.afile_delete.value,
         )
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.delete_file(): Exception occured - %s", e)
         if isinstance(e, HTTPException):
@@ -1773,6 +1826,7 @@ async def delete_file(
                 message=getattr(e, "message", str(e.detail)),
                 type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
             )
         else:
@@ -2044,7 +2098,7 @@ async def list_files(
             version=version,
             proxy_logging_obj=proxy_logging_obj,
             proxy_config=proxy_config,
-            route_type=CallTypes.alist_fine_tuning_jobs.value,
+            route_type=CallTypes.afile_list.value,
         )
 
         response: Any | None = None
@@ -2197,7 +2251,10 @@ async def list_files(
 
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.afile_list.value,
         )
         verbose_proxy_logger.error("litellm.proxy.proxy_server.list_files(): Exception occured - %s", e)
         verbose_proxy_logger.debug(traceback.format_exc())
@@ -2208,6 +2265,7 @@ async def list_files(
                 message=getattr(e, "message", str(e.detail)),
                 type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
             )
         else:

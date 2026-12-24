@@ -20,7 +20,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from litellm.caching.dual_cache import DualCache
-from litellm.proxy._types import ProxyException
+from litellm.proxy._types import CLI_SSO_AUTO_ENROLL, CLI_SSO_DEFAULT_TEAM_ID, ClaudeCodeGatewaySettings, ProxyException
 from litellm.proxy.anthropic_endpoints import gateway_endpoints
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 from litellm.proxy.management_endpoints.ui_sso import (
@@ -441,6 +441,86 @@ def test_token_mints_for_the_team_chosen_in_the_browser(
     assert _opened_refresh(resp.json()["refresh_token"]).team_id == minted_team_id
 
 
+@pytest.mark.parametrize(
+    ("default_team_id", "chosen_team_id"),
+    [("team-a", None), ("team-a", "team-other"), ("missing-team", "missing-team")],
+    ids=["missing-choice", "different-choice", "unresolved-team"],
+)
+def test_device_grant_rejects_an_unverified_default_team(default_team_id: str, chosen_team_id: str | None) -> None:
+    with _gateway_env() as (client, cache):
+        device_code: Final = _start_device_flow(client)
+        _complete_flow(cache, device_code)
+        key: Final = _get_cli_sso_flow_cache_key(_login_id(device_code))
+        flow: Final = cache.get_cache(key=key)
+        assert isinstance(flow, dict)
+        cache.set_cache(
+            key=key, value={**flow, CLI_SSO_DEFAULT_TEAM_ID: default_team_id, "chosen_team_id": chosen_team_id}, ttl=600
+        )
+        response: Final = _request_token(client, device_code)
+    assert response.status_code == 400, response.text
+    assert response.json() == {
+        "error": "invalid_grant",
+        "error_description": (
+            f"Ask your administrator for access to team {default_team_id} to sign in with the Claude gateway."
+        ),
+    }
+
+
+@pytest.mark.parametrize("auto_enroll", [False, True])
+def test_device_authorization_stamps_the_configured_team_and_enrollment_policy(auto_enroll: bool) -> None:
+    from litellm.proxy.proxy_server import proxy_config
+
+    settings: Final = ClaudeCodeGatewaySettings(default_team_id="company-team", auto_enroll=auto_enroll)
+    with _gateway_env() as (client, cache), patch.object(proxy_config, "claude_code_gateway", settings):
+        device_code: Final = _start_device_flow(client)
+        flow: Final = cache.get_cache(key=_get_cli_sso_flow_cache_key(_login_id(device_code)))
+
+    assert isinstance(flow, dict)
+    assert flow[CLI_SSO_DEFAULT_TEAM_ID] == "company-team"
+    assert flow[CLI_SSO_AUTO_ENROLL] is auto_enroll
+
+
+def test_configured_gateway_returns_oauth_503_when_the_membership_writer_is_unreachable() -> None:
+    from litellm.proxy import proxy_server
+
+    prisma: Final = MagicMock()
+    lookup: Final = AsyncMock(side_effect=ConnectionError("writer unreachable"))
+    prisma.writer_db.litellm_usertable.find_unique = lookup
+    with _gateway_env() as (client, cache):
+        with (
+            patch.object(
+                proxy_server.proxy_config, "claude_code_gateway", ClaudeCodeGatewaySettings(default_team_id="team-a")
+            ),
+            patch.object(proxy_server, "prisma_client", prisma),
+        ):
+            device_code: Final = _start_device_flow(client)
+            _complete_flow(cache, device_code)
+            key: Final = _get_cli_sso_flow_cache_key(_login_id(device_code))
+            flow: Final = cache.get_cache(key=key)
+            assert isinstance(flow, dict)
+            cache.set_cache(key=key, value={**flow, "chosen_team_id": "team-a"}, ttl=600)
+            response: Final = _request_token(client, device_code)
+
+    lookup.assert_awaited_once_with(where={"user_id": "user-123"})
+    assert response.status_code == 503, response.text
+    assert response.json() == {"error": "temporarily_unavailable"}
+
+
+def test_configured_gateway_rejects_an_unstamped_device_grant() -> None:
+    from litellm.proxy.proxy_server import proxy_config
+
+    with _gateway_env() as (client, cache):
+        device_code: Final = _start_device_flow(client)
+        _complete_flow(cache, device_code)
+        with patch.object(
+            proxy_config, "claude_code_gateway", ClaudeCodeGatewaySettings(default_team_id="company-team")
+        ):
+            response: Final = _request_token(client, device_code)
+
+    assert response.status_code == 400, response.text
+    assert response.json() == {"error": "invalid_grant", "error_description": "Start a new Claude gateway sign-in"}
+
+
 def test_token_refuses_a_browser_choice_that_is_no_longer_one_of_the_session_teams():
     with _gateway_env() as (client, cache):
         resp: Final = _request_token_after_browser_choice(client, cache, "team-gone")
@@ -575,7 +655,10 @@ def test_token_signs_in_without_a_refresh_token_when_session_signing_is_unusable
         assert replay.status_code == 400
         assert replay.json()["error"] == "expired_token"
         principal = SessionPrincipal(
-            user_id="user-123", client_id=gateway_endpoints.CLAUDE_CODE_CLIENT_ID, audience="proxy_api", team_id="team-a"
+            user_id="user-123",
+            client_id=gateway_endpoints.CLAUDE_CODE_CLIENT_ID,
+            audience="proxy_api",
+            team_id="team-a",
         )
         refused = _refresh(client, _foreign_refresh_token(principal))
     assert refused.status_code == 500
