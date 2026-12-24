@@ -140,6 +140,7 @@ import type {
 import type { RoutingDecision } from "./logs/detail/RoutingDecisionCard";
 import { controlPlaneProxyOrigin, proxyFetch as fetch } from "@/lib/http/controlPlaneProxy";
 import {
+  ApiError,
   createApiClient,
   deriveErrorMessage,
   extractProxyErrorMessage,
@@ -444,6 +445,7 @@ export interface LiteLLMWellKnownUiConfig {
   gateway_base_url?: string | null;
   auto_redirect_to_sso: boolean;
   admin_ui_disabled: boolean;
+  agent_discovery_enabled?: boolean;
   sso_configured: boolean;
   hide_default_credentials_hint?: boolean;
   is_control_plane?: boolean;
@@ -4802,9 +4804,13 @@ export const revokeMCPServerUserCredential = async (
   });
 };
 
-export const approveMCPServer = async (accessToken: string, serverId: string) => {
+const seenQuery = (seenAt?: string) => (seenAt ? `?expected_updated_at=${encodeURIComponent(seenAt)}` : "");
+
+export const approveMCPServer = async (accessToken: string, serverId: string, seenAt?: string) => {
   try {
-    const url = (proxyBaseUrl ? `${proxyBaseUrl}` : "") + `/v1/mcp/server/${encodeURIComponent(serverId)}/approve`;
+    const url =
+      (proxyBaseUrl ? `${proxyBaseUrl}` : "") +
+      `/v1/mcp/server/${encodeURIComponent(serverId)}/approve${seenQuery(seenAt)}`;
     const response = await fetch(url, {
       method: HTTP_REQUEST.PUT,
       headers: {
@@ -4815,7 +4821,7 @@ export const approveMCPServer = async (accessToken: string, serverId: string) =>
       const errorData = await response.json().catch(() => ({}));
       const errorMessage = deriveErrorMessage(errorData);
       handleError(errorMessage);
-      throw new Error(errorMessage);
+      throw new ApiError(errorMessage, response.status, errorData);
     }
     return response.json();
   } catch (error) {
@@ -4824,9 +4830,11 @@ export const approveMCPServer = async (accessToken: string, serverId: string) =>
   }
 };
 
-export const rejectMCPServer = async (accessToken: string, serverId: string, reviewNotes?: string) => {
+export const rejectMCPServer = async (accessToken: string, serverId: string, reviewNotes?: string, seenAt?: string) => {
   try {
-    const url = (proxyBaseUrl ? `${proxyBaseUrl}` : "") + `/v1/mcp/server/${encodeURIComponent(serverId)}/reject`;
+    const url =
+      (proxyBaseUrl ? `${proxyBaseUrl}` : "") +
+      `/v1/mcp/server/${encodeURIComponent(serverId)}/reject${seenQuery(seenAt)}`;
     const response = await fetch(url, {
       method: HTTP_REQUEST.PUT,
       headers: {

@@ -156,6 +156,11 @@ def bridge_reasoning_effort(
     return nested if nested is not None and (reasoning_effort is None or reaches_openai) else reasoning_effort
 
 
+def resolved_openai_api_host(api_base: str | None) -> str | None:
+    resolved_api_base: Final = _resolve_openai_api_base(api_base).strip()
+    return urlsplit(resolved_api_base if "://" in resolved_api_base else f"https://{resolved_api_base}").hostname
+
+
 def _targets_openai_api(api_base: str | None) -> bool:
     resolved_api_base: Final = _resolve_openai_api_base(api_base).strip()
     return resolved_api_base == "" or _is_openai_backed_api_base(resolved_api_base)

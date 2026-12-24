@@ -1568,7 +1568,9 @@ def _claude_code_user_id(session_id: str) -> str:
 CLAUDE_CODE_USER_ID: Final = _claude_code_user_id("session-abc")
 
 
-def _translate_with_metadata(model: str, metadata: dict[str, str], custom_llm_provider: str | None) -> dict[str, Any]:
+def _translate_with_metadata(
+    model: str, metadata: dict[str, str], custom_llm_provider: str | None, api_base: str | None = None
+) -> dict[str, Any]:
     openai_request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
         anthropic_message_request={
             "model": model,
@@ -1577,6 +1579,7 @@ def _translate_with_metadata(model: str, metadata: dict[str, str], custom_llm_pr
             "messages": [{"role": "user", "content": "hi"}],
         },
         custom_llm_provider=custom_llm_provider,
+        api_base=api_base,
     )
     return cast(dict[str, Any], openai_request)
 
@@ -1651,6 +1654,8 @@ def test_translate_anthropic_to_openai_sets_prompt_cache_key_for_vertex_maas_mod
         ("vertex_ai/openai/mg-endpoint-lit8592", "vertex_ai"),
         ("anthropic/claude-sonnet-4-5", "anthropic"),
         ("bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0", "bedrock"),
+        ("groq/openai/gpt-oss-120b", "groq"),
+        ("groq/qwen/qwen3.8-27b", "groq"),
         ("no-such-model-lit5875", "no-such-provider-lit5875"),
     ],
 )
@@ -1662,11 +1667,85 @@ def test_translate_anthropic_to_openai_skips_prompt_cache_key_when_provider_lack
     assert "prompt_cache_key" not in openai_request
 
 
+@pytest.mark.parametrize(
+    "thinking, deployment_model_info",
+    [({"type": "enabled", "budget_tokens": 1024}, None), (None, {"mode": "responses"})],
+)
+def test_translate_anthropic_to_openai_keeps_prompt_cache_key_when_groq_is_reached_through_responses(
+    thinking: dict[str, object] | None, deployment_model_info: dict[str, object] | None
+):
+    request: dict[str, object] = {
+        "model": "openai/gpt-oss-120b",
+        "max_tokens": 100,
+        "metadata": {"user_id": CLAUDE_CODE_USER_ID},
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    if thinking is not None:
+        request["thinking"] = thinking
+    openai_request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        anthropic_message_request=cast(Any, request),
+        custom_llm_provider="openai",
+        api_base="https://api.groq.com/openai/v1",
+        deployment_model_info=deployment_model_info,
+    )
+    assert openai_request.get("prompt_cache_key") == "session-abc"
+
+
+@pytest.mark.parametrize("env_var", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
+def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_openai_with_groq_set_in_env(
+    monkeypatch: pytest.MonkeyPatch, env_var: str
+):
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setenv(env_var, "https://api.groq.com/openai/v1")
+    openai_request = _translate_with_metadata("openai/gpt-oss-120b", {"user_id": CLAUDE_CODE_USER_ID}, "openai")
+    assert openai_request["user"] == CLAUDE_CODE_USER_ID
+    assert "prompt_cache_key" not in openai_request
+
+
 def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_chained_litellm_proxy():
     assert "prompt_cache_key" in litellm.get_supported_openai_params(model="xai", custom_llm_provider="litellm_proxy")
     openai_request = _translate_with_metadata("litellm_proxy/xai", {"user_id": CLAUDE_CODE_USER_ID}, "litellm_proxy")
     assert openai_request["user"] == CLAUDE_CODE_USER_ID
     assert "prompt_cache_key" not in openai_request
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["openai", "custom_openai", "aiohttp_openai"])
+@pytest.mark.parametrize(
+    "api_base",
+    ["https://api.groq.com/openai/v1", "https://generativelanguage.googleapis.com/v1beta/openai/"],
+)
+def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_openai_shape_at_hosts_that_reject_it(
+    custom_llm_provider: str, api_base: str
+):
+    assert "prompt_cache_key" in litellm.get_supported_openai_params(
+        model="gpt-oss-120b", custom_llm_provider=custom_llm_provider
+    )
+    openai_request = _translate_with_metadata(
+        f"{custom_llm_provider}/gpt-oss-120b", {"user_id": CLAUDE_CODE_USER_ID}, custom_llm_provider, api_base
+    )
+    assert openai_request["user"] == CLAUDE_CODE_USER_ID
+    assert "prompt_cache_key" not in openai_request
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["openai", "custom_openai"])
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://api.openai.com/v1",
+        "https://eu.api.openai.com/v1",
+        "https://openrouter.ai/api/v1",
+        "https://my-resource.openai.azure.com/openai/v1",
+        "https://gateway.example.com/v1",
+    ],
+)
+def test_translate_anthropic_to_openai_keeps_prompt_cache_key_for_openai_shape_at_other_hosts(
+    custom_llm_provider: str, api_base: str
+):
+    openai_request = _translate_with_metadata(
+        f"{custom_llm_provider}/gpt-5.6-luna", {"user_id": CLAUDE_CODE_USER_ID}, custom_llm_provider, api_base
+    )
+    assert openai_request["prompt_cache_key"] == "session-abc"
 
 
 def test_translate_anthropic_to_openai_skips_prompt_cache_key_without_provider():

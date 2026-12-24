@@ -43,7 +43,9 @@ from litellm.llms.anthropic.common_utils import (
 )
 from litellm.llms.anthropic.messages.adapters.transformation import (
     AnthropicAdapter,
+    ChatRouteInputs,
     LiteLLMAnthropicMessagesAdapter,
+    derived_cache_key_meets_a_chat_endpoint_that_refuses_it,
     openai_thinking_routes_to_responses,
 )
 from litellm.llms.anthropic.messages.context_management import (
@@ -641,6 +643,20 @@ def _drops_converse_stamp(param: object) -> bool:
 
 class LiteLLMMessagesToCompletionTransformationHandler:
     @staticmethod
+    def _target_takes_cache_key_hint(
+        cache_key_hint: str,
+        model: str,
+        target_provider: str | None,
+        deployment_model_info: Mapping[str, object] | None,
+        route: ChatRouteInputs,
+    ) -> bool:
+        return LiteLLMAnthropicMessagesAdapter.supports_prompt_cache_key(
+            cache_key_hint, model, target_provider, route.api_base
+        ) and not derived_cache_key_meets_a_chat_endpoint_that_refuses_it(
+            model, target_provider, deployment_model_info, route
+        )
+
+    @staticmethod
     def _route_openai_thinking_to_responses_api_if_needed(
         completion_kwargs: _CompletionKwargs,
         *,
@@ -1128,8 +1144,18 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         elif (
             "prompt_cache_key" not in completion_kwargs
             and cache_key_hint is not None
-            and LiteLLMAnthropicMessagesAdapter.supports_prompt_cache_key(
-                cache_key_hint, model, target_provider, api_base if isinstance(api_base, str) else None
+            and LiteLLMMessagesToCompletionTransformationHandler._target_takes_cache_key_hint(
+                cache_key_hint,
+                model,
+                target_provider,
+                deployment_model_info,
+                ChatRouteInputs(
+                    tools=openai_request.get("tools"),
+                    reasoning_effort=openai_request.get("reasoning_effort"),
+                    api_base=api_base if isinstance(api_base, str) else None,
+                    thinking=thinking,
+                    reasoning_summary=peek_reasoning_summary_aliases(provider_kwargs),
+                ),
             )
         ):
             completion_kwargs["prompt_cache_key"] = cache_key_hint
