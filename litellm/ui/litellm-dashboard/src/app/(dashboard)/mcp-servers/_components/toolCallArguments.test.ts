@@ -193,18 +193,29 @@ describe("hasNestedParamsSchema", () => {
 describe("initialArgumentValues", () => {
   const seed = (schema: InputSchema): unknown[] => initialArgumentValues(toolArgumentFields(schema));
 
-  it("seeds each primitive type with its empty value when the schema declares no default", () => {
-    expect(
-      seed({
-        type: "object",
-        properties: {
-          message: { type: "string" },
-          attempts: { type: "integer" },
-          ratio: { type: "number" },
-          active: { type: "boolean" },
-        },
-      }),
-    ).toEqual(["", 0, 0, false]);
+  it("leaves every primitive type unset when the schema declares no default, so an untouched form sends none of them", () => {
+    const fields = toolArgumentFields({
+      type: "object",
+      properties: {
+        message: { type: "string" },
+        attempts: { type: "integer" },
+        ratio: { type: "number" },
+        active: { type: "boolean" },
+      },
+    });
+
+    expect(initialArgumentValues(fields)).toEqual(["", "", "", null]);
+    expect(buildToolCallArguments(fields, initialArgumentValues(fields))).toEqual({});
+  });
+
+  it("blocks an untouched required number or boolean instead of sending 0 or false for it", () => {
+    const fields = [field("item_id", "integer", true), field("force", "boolean", true)];
+    const seeded = initialArgumentValues(fields);
+
+    expect(fields.map((entry, index) => validateToolArgument(entry, seeded[index]))).toEqual([
+      "Please enter item_id",
+      "Please enter force",
+    ]);
   });
 
   it("prefers a declared default over the empty value", () => {
@@ -277,7 +288,41 @@ describe("initialArgumentValues", () => {
       },
     });
 
-    expect(rows).toBe(JSON.stringify([{ id: "a", n: 0 }], null, 2));
+    expect(rows).toBe(JSON.stringify([{ id: "a" }], null, 2));
+  });
+
+  it("leaves a tuple unset rather than shifting later items into the slot of a number with no default", () => {
+    const seedTuple = (first: InputSchemaProperty) =>
+      seed({
+        type: "object",
+        properties: { pair: { type: "array", items: [first, { type: "string", default: "x" }] } },
+      })[0];
+
+    expect(seedTuple({ type: "integer" })).toBe(JSON.stringify([], null, 2));
+    expect(seedTuple({ type: "integer", default: 0 })).toBe(JSON.stringify([0, "x"], null, 2));
+  });
+
+  it("leaves a nested number or boolean out of the seeded JSON unless the schema declares a default for it", () => {
+    const fields = toolArgumentFields({
+      type: "object",
+      properties: {
+        options: {
+          type: "object",
+          properties: {
+            dry_run: { type: "boolean" },
+            limit: { type: "integer" },
+            force: { type: "boolean", default: false },
+            offset: { type: "integer", default: 0 },
+          },
+        },
+        ids: { type: "array", items: { type: "integer" } },
+      },
+    });
+
+    expect(buildToolCallArguments(fields, initialArgumentValues(fields))).toEqual({
+      options: { force: false, offset: 0 },
+      ids: [],
+    });
   });
 
   it("does not mutate the schema it seeds from", () => {

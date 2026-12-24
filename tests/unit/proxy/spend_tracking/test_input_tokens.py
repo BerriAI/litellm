@@ -91,6 +91,7 @@ def _router(*deployments: tuple[str, str]) -> Router:
         ("pdf-reports", "openrouter/openai/gpt-5.6-sol", "openrouter/openai/gpt-5.6-sol"),
         ("pdf-reports", "openai/gpt-5.6-sol", "openai/gpt-5.6-sol"),
         ("pdf-reports", "gpt-5.6-sol", "openai/gpt-5.6-sol"),
+        ("pdf-reports", "bedrock/us.deepseek.r1-v1:0", "us.deepseek.r1-v1:0"),
     ],
     ids=[
         "gpt-named-group-served-by-claude",
@@ -99,6 +100,7 @@ def _router(*deployments: tuple[str, str]) -> Router:
         "custom-group-served-by-openrouter-gpt",
         "custom-group-served-by-openai-gpt",
         "custom-group-served-by-unprefixed-openai-gpt",
+        "custom-group-served-by-bedrock-deepseek-r1",
     ],
 )
 def test_a_model_group_counts_like_the_deployment_that_serves_it(

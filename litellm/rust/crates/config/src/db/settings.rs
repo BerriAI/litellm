@@ -344,6 +344,12 @@ mod tests {
         "general_settings: {max_parallel_requests: 1, global_max_parallel_requests: 5}",
         &[]
     )]
+    #[case::stored_team_guardrail_settings_fill_general_settings(
+        "general_settings: {max_parallel_requests: 1}",
+        r#"{"general_settings": {"team_guardrails_apply_to_all_teams": true, "team_guardrails_resolve_os_environ": true}}"#,
+        "general_settings: {max_parallel_requests: 1, team_guardrails_apply_to_all_teams: true, team_guardrails_resolve_os_environ: true}",
+        &[]
+    )]
     #[case::file_value_wins_and_shadows_a_different_stored_value(
         "router_settings: {num_retries: 1}",
         r#"{"router_settings": {"num_retries": 3, "timeout": 30}}"#,

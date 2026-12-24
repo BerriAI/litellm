@@ -5,7 +5,7 @@ const BASE_URL = "https://proxy.example.com";
 
 describe("modelUsageExample", () => {
   it("posts a decision model to /v1/systemone on the proxy", () => {
-    const example = modelUsageExample("evaluation", BASE_URL, "jev-latest", "Authorization");
+    const example = modelUsageExample("decisions", BASE_URL, "jev-latest", "Authorization");
     expect(example).toContain('"https://proxy.example.com/v1/systemone"');
     expect(example).toContain('"model": "jev-latest"');
     expect(example).toContain('"type": "noul"');
@@ -13,10 +13,10 @@ describe("modelUsageExample", () => {
   });
 
   it("sends the key in the header the proxy reads keys from", () => {
-    expect(modelUsageExample("evaluation", BASE_URL, "jev-latest", "Authorization")).toContain(
+    expect(modelUsageExample("decisions", BASE_URL, "jev-latest", "Authorization")).toContain(
       'headers={"Authorization": "Bearer your_api_key"}',
     );
-    expect(modelUsageExample("evaluation", BASE_URL, "jev-latest", "X-Litellm-Key")).toContain(
+    expect(modelUsageExample("decisions", BASE_URL, "jev-latest", "X-Litellm-Key")).toContain(
       'headers={"X-Litellm-Key": "Bearer your_api_key"}',
     );
   });
@@ -31,6 +31,18 @@ describe("modelUsageExample", () => {
     expect(example).not.toContain("/v1/systemone");
   });
 
+  it("posts a rerank model to /v1/rerank with a query and documents", () => {
+    const example = modelUsageExample("rerank", BASE_URL, "example-reranker", "X-Litellm-Key");
+    expect(example).toContain('"https://proxy.example.com/v1/rerank"');
+    expect(example).toContain('headers={"X-Litellm-Key": "Bearer your_api_key"}');
+    expect(example).toContain('"model": "example-reranker"');
+    expect(example).toContain('"query": ');
+    expect(example).toContain('"documents": [');
+    expect(example).toContain('"top_n": ');
+    expect(example).not.toContain("chat.completions");
+    expect(example).not.toContain("messages");
+  });
+
   it("keeps the chat completions example for every other mode", () => {
     for (const mode of ["chat", null, undefined]) {
       const example = modelUsageExample(mode, BASE_URL, "gpt-5.5", "Authorization");
@@ -43,7 +55,7 @@ describe("modelUsageExample", () => {
   });
 
   it("escapes quotes in a model name so the snippet stays valid Python", () => {
-    expect(modelUsageExample("evaluation", BASE_URL, 'team"model', "Authorization")).toContain(
+    expect(modelUsageExample("decisions", BASE_URL, 'team"model', "Authorization")).toContain(
       '"model": "team\\"model"',
     );
     expect(modelUsageExample("chat", BASE_URL, 'team"model', "Authorization")).toContain('model="team\\"model"');
