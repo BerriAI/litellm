@@ -182,13 +182,7 @@ class ClaudeCodeRoutingNames:
             return False
         return self._routes(name) or self._anthropic_target(name) is not None
 
-    def _routes(self, name: str) -> bool:
-        return self._names_exactly(name) or (
-            self.llm_router is not None
-            and bool(self.llm_router.registry().names(name, kind="route_candidates", team_id=self.team_id))
-        )
-
-    def _names_exactly(self, name: str) -> bool:
+    def _aliased_or_deployment_id(self, name: str) -> bool:
         if name in litellm.model_alias_map or any(
             isinstance(aliases, Mapping) and name in aliases for aliases in self.alias_maps
         ):
@@ -199,9 +193,26 @@ class ClaudeCodeRoutingNames:
         return (
             name in registry.aliases()  # pyright: ignore[reportUnknownMemberType]  # registry().aliases() is the untyped model_group_alias dict
             or registry.has_deployment(name)
-            or name in registry.names(kind="group_set")
-            or name in registry.names(kind="team_public", team_id=self.team_id)
         )
+
+    def _routes(self, name: str) -> bool:
+        return self._aliased_or_deployment_id(name) or (
+            self.llm_router is not None
+            and bool(self.llm_router.registry().names(name, kind="route_candidates", team_id=self.team_id))
+        )
+
+    def _names_exactly(self, name: str) -> bool:
+        if self._aliased_or_deployment_id(name):
+            return True
+        if self.llm_router is None:
+            return False
+        registry: Final = self.llm_router.registry()
+        return name in registry.names(kind="group_set") or (
+            self.team_id is not None and name in registry.names(kind="team_public", team_id=self.team_id)
+        )
+
+    def owns_as_anthropic_name(self, name: object) -> bool:
+        return isinstance(name, str) and (self._names_exactly(name) or self._anthropic_target(name) is not None)
 
     def _anthropic_target(self, name: str) -> str | None:
         if self.llm_router is None:
@@ -514,8 +525,19 @@ def claude_code_requested_group(
     alias_maps: tuple[object, ...] = (),
 ) -> str | None:
     names: Final = ClaudeCodeRoutingNames(llm_router, team_id, alias_maps)
-    read_back: Final = _rust.claude_code_read_back(requested, names)
-    return names.anthropic_group(requested if read_back is None else read_back) or read_back
+    anthropic_spelling: Final = _rust.claude_code_read_back(requested, _AnthropicNameOwners(names)) or requested
+    return names.anthropic_group(anthropic_spelling) or _rust.claude_code_read_back(requested, names)
+
+
+@dataclass(frozen=True, slots=True)
+class _AnthropicNameOwners:
+    """The names that keep a Claude Code spelling of an `anthropic_model_name` from reading back to it:
+    exact models, deployment ids, and aliases, never a wildcard route that merely matches it."""
+
+    names: ClaudeCodeRoutingNames
+
+    def __contains__(self, name: object) -> bool:
+        return self.names.owns_as_anthropic_name(name)
 
 
 class TeamModelNameTranslator:

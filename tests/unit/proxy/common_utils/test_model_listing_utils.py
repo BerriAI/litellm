@@ -328,6 +328,22 @@ def test_a_wildcard_route_that_matches_an_anthropic_name_does_not_take_it(patter
     assert dict(anthropic_names) == {SONNET_EU: "claude-sonnet-5-6-eu"}
     assert claude_code_requested_group("claude-sonnet-5-6-eu", router, None) == SONNET_EU
     assert claude_code_requested_group(view[SONNET_EU], router, None) == SONNET_EU
+    assert claude_code_requested_group("claude-sonnet-5-6-eu[1m]", router, None) == SONNET_EU
+
+
+def test_a_wildcard_route_does_not_take_the_claude_code_spelling_of_a_non_claude_anthropic_name():
+    router = Router(model_list=[_deployment("GPT EU", "gpt-eu"), _deployment("*", model="openai/*")])
+
+    assert claude_code_requested_group("claude-router-" + "gpt-eu".encode().hex(), router, None) == "GPT EU"
+    assert claude_code_requested_group("claude-router-" + "gpt-eu".encode().hex() + "[1m]", router, None) == "GPT EU"
+
+
+def test_a_caller_with_no_team_never_reads_a_team_public_name_back_from_its_claude_code_spelling():
+    router = Router(
+        model_list=[_deployment("model_name_team-a_sonnet", team_id="team-a", team_public_model_name="team-sonnet")]
+    )
+
+    assert claude_code_requested_group("claude-router-" + "team-sonnet".encode().hex(), router, None) is None
 
 
 @pytest.mark.parametrize("target", [SONNET_EU, {"model": SONNET_EU, "hidden": True}], ids=["visible", "hidden"])
