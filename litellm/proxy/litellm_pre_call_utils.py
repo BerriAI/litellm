@@ -1215,24 +1215,71 @@ def _strip_router_reserved_metadata(
 
 
 _METADATA_SLOTS: Final = ("metadata", "litellm_metadata")
+_FALLBACK_LIST_KEYS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+_CALLER_UNSETTABLE_METADATA_FIELDS: Final = ROUTER_RESERVED_METADATA_FIELDS | frozenset(
+    {"standard_logging_guardrail_information"}
+)
 
 
 def _is_proxy_or_router_owned_metadata_key(key: str) -> bool:
-    return _is_proxy_owned_metadata_key(key) or key in ROUTER_RESERVED_METADATA_FIELDS
+    return _is_proxy_owned_metadata_key(key) or key in _CALLER_UNSETTABLE_METADATA_FIELDS
+
+
+def _without_system_tags(tags: object) -> object:
+    entries: Final = as_object_list(tags)
+    if entries is None:
+        return tags
+    return [tag for tag in entries if not is_system_tag(tag)]
 
 
 def _caller_settable_metadata(metadata: object) -> object:
     fields: Final = as_str_mapping(metadata)
     if fields is None:
         return metadata
-    return {key: value for key, value in fields.items() if not _is_proxy_or_router_owned_metadata_key(key)}
+    return {
+        key: _without_system_tags(value) if key == "tags" else value
+        for key, value in fields.items()
+        if not _is_proxy_or_router_owned_metadata_key(key)
+    }
+
+
+def _fallbacks_without_target_metadata(fallbacks: object, depth: int = 0) -> object:
+    entries: Final = as_object_list(fallbacks)
+    if entries is None:
+        return fallbacks
+    if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
+        return []
+    return [_fallback_entry_without_target_metadata(entry, depth) for entry in entries]
+
+
+def _fallback_entry_without_target_metadata(entry: object, depth: int) -> object:
+    fields: Final = as_str_mapping(entry)
+    if fields is None:
+        return entry
+    if not isinstance(fields.get("model"), str):
+        return {group: _fallbacks_without_target_metadata(targets, depth + 1) for group, targets in fields.items()}
+    return {
+        key: _fallbacks_without_target_metadata(value, depth + 1) if key in _FALLBACK_LIST_KEYS else value
+        for key, value in fields.items()
+        if key not in _METADATA_SLOTS
+    }
+
+
+def _caller_settable_param(key: str, value: object) -> object:
+    if key in _METADATA_SLOTS:
+        return _caller_settable_metadata(value)
+    if key == "tags":
+        return _without_system_tags(value)
+    if key in _FALLBACK_LIST_KEYS:
+        return _fallbacks_without_target_metadata(value)
+    return value
 
 
 def _with_litellm_metadata_under_metadata(params: Mapping[str, object]) -> Mapping[str, object]:
     litellm_metadata: Final = as_str_mapping(params.get("litellm_metadata"))
-    metadata: Final = as_str_mapping(params.get("metadata") or {})
-    if litellm_metadata is None or metadata is None:
+    if litellm_metadata is None:
         return params
+    metadata: Final = as_str_mapping(params.get("metadata")) or {}
     merged: Final = {
         **metadata,
         **metadata_defaults_under_request(defaults=litellm_metadata, request_metadata=metadata),
@@ -1245,8 +1292,7 @@ def _default_params_without_proxy_owned_metadata(default_params: object) -> obje
     if params is None:
         return default_params
     return {
-        key: _caller_settable_metadata(value) if key in _METADATA_SLOTS else value
-        for key, value in _with_litellm_metadata_under_metadata(params).items()
+        key: _caller_settable_param(key, value) for key, value in _with_litellm_metadata_under_metadata(params).items()
     }
 
 
@@ -1258,9 +1304,7 @@ def _deployment_without_proxy_owned_metadata(deployment: object) -> object:
     return {
         **fields,
         "litellm_params": {
-            key: _caller_settable_metadata(value) if key == "metadata" else value
-            for key, value in params.items()
-            if key != "litellm_metadata"
+            key: _caller_settable_param(key, value) for key, value in params.items() if key != "litellm_metadata"
         },
     }
 
@@ -1268,6 +1312,8 @@ def _deployment_without_proxy_owned_metadata(deployment: object) -> object:
 def _user_config_entry_without_proxy_owned_metadata(key: str, value: object) -> object:
     if key == "default_litellm_params":
         return _default_params_without_proxy_owned_metadata(value)
+    if key in _FALLBACK_LIST_KEYS:
+        return _fallbacks_without_target_metadata(value)
     deployments: Final = as_object_list(value) if key == "model_list" else None
     if deployments is None:
         return value
@@ -1275,10 +1321,11 @@ def _user_config_entry_without_proxy_owned_metadata(key: str, value: object) -> 
 
 
 def _user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[str, object] | None:
-    """The router fills request metadata from a client ``user_config``'s defaults and deployments after the
-    request's own metadata strip, so the same proxy- and router-owned names are dropped from those slots too. A
-    default ``litellm_metadata`` folds under the default ``metadata`` as the request's own does, and a deployment's is
-    dropped, since it reaches nothing but a second logging bucket or, on generic routes, the provider."""
+    """The router fills request metadata from a client ``user_config``'s defaults, deployments and fallback targets
+    after the request's own metadata strip, so the names, guardrail results and system tags that strip drops are
+    dropped from those slots too. A default ``litellm_metadata`` folds under the default ``metadata`` as the request's
+    own does, while a deployment's or a fallback target's metadata is dropped, since a deployment's reaches nothing but
+    a second logging bucket or, on generic routes, the provider, and a target's replaces the request's own."""
     fields: Final = as_str_mapping(user_config)
     if fields is None:
         return None

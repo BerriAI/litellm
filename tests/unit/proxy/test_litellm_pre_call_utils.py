@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import copy
+import functools
 import io
 import json
 import logging
@@ -15272,6 +15273,8 @@ _OTHER_PRINCIPAL_METADATA: Final = MappingProxyType(
         "attempted_fallbacks": 7,
         "original_model_group": "other-group",
         "requester_ip_address": "203.0.113.9",
+        "standard_logging_guardrail_information": [{"guardrail_name": "never-ran", "guardrail_status": "success"}],
+        "tags": ["litellm:forged-system-tag", "caller-tag"],
     }
 )
 
@@ -15352,6 +15355,24 @@ async def test_user_config_metadata_cannot_change_who_the_request_is_attributed_
     assert metadata.get("user_api_key_customer_usage") is None
     assert (metadata.get("attempted_fallbacks"), metadata.get("original_model_group")) == (0, "user-config-chat")
     assert metadata.get("requester_ip_address") == "127.0.0.1"
+    assert metadata.get("standard_logging_guardrail_information") is None
+    assert "litellm:forged-system-tag" not in (metadata.get("tags") or [])
+
+
+async def _pre_call_user_config(user_config: object) -> object:
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "model": "user-config-chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "user_config": copy.deepcopy(user_config),
+        },
+        request=_make_request_mock("/v1/chat/completions", {"content-type": "application/json"}),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-caller-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    return updated["user_config"]
 
 
 @pytest.mark.asyncio
@@ -15368,29 +15389,38 @@ async def test_user_config_keeps_everything_but_proxy_owned_metadata() -> None:
                     "model": "openai/gpt-5.4-mini",
                     "metadata": {"tags": ["deployment-tag"], "user_api_key_team_id": "other-team"},
                     "litellm_metadata": "not-a-mapping",
+                    "tags": ["deployment-top-tag", "LITELLM_AI_TOOL:other-team-tool"],
+                    "fallbacks": [{"model": "deployment-fallback", "metadata": {"user_api_key_user_id": "x"}}],
                 },
+            },
+            {
+                "model_name": "odd-shapes",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "metadata": "not-a-mapping", "tags": "not-a-list"},
             },
         ],
         "default_litellm_params": {
             "temperature": 0,
+            "tags": ["default-top-tag", "litellm:system-tag"],
             "metadata": {"tags": ["default-tag"], "attempted_fallbacks": 7, "user_api_key_auth": {"user_id": "x"}},
         },
+        "fallbacks": [
+            "plain-target",
+            {
+                "user-config-chat": [
+                    {
+                        "model": "fallback-chat",
+                        "temperature": 0,
+                        "metadata": {"user_api_key_team_id": "other-team"},
+                        "fallbacks": [{"model": "nested-fallback", "litellm_metadata": {"user_api_key_user_id": "x"}}],
+                    }
+                ]
+            },
+            {"odd-group": "not-a-list"},
+        ],
+        "context_window_fallbacks": "not-a-list",
     }
 
-    updated: Final = await add_litellm_data_to_request(
-        data={
-            "model": "user-config-chat",
-            "messages": [{"role": "user", "content": "hi"}],
-            "user_config": copy.deepcopy(sent_user_config),
-        },
-        request=_make_request_mock("/v1/chat/completions", {"content-type": "application/json"}),
-        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-caller-key"),
-        proxy_config=MagicMock(),
-        general_settings={},
-        version="test-version",
-    )
-
-    assert updated["user_config"] == {
+    assert await _pre_call_user_config(sent_user_config) == {
         "num_retries": 1,
         "model_list": [
             "not-a-deployment",
@@ -15398,11 +15428,54 @@ async def test_user_config_keeps_everything_but_proxy_owned_metadata() -> None:
             {"model_name": "string-params", "litellm_params": "not-a-mapping"},
             {
                 "model_name": "user-config-chat",
-                "litellm_params": {"model": "openai/gpt-5.4-mini", "metadata": {"tags": ["deployment-tag"]}},
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "metadata": {"tags": ["deployment-tag"]},
+                    "tags": ["deployment-top-tag"],
+                    "fallbacks": [{"model": "deployment-fallback"}],
+                },
+            },
+            {
+                "model_name": "odd-shapes",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "metadata": "not-a-mapping", "tags": "not-a-list"},
             },
         ],
-        "default_litellm_params": {"temperature": 0, "metadata": {"tags": ["default-tag"]}},
+        "default_litellm_params": {
+            "temperature": 0,
+            "tags": ["default-top-tag"],
+            "metadata": {"tags": ["default-tag"]},
+        },
+        "fallbacks": [
+            "plain-target",
+            {
+                "user-config-chat": [
+                    {"model": "fallback-chat", "temperature": 0, "fallbacks": [{"model": "nested-fallback"}]}
+                ]
+            },
+            {"odd-group": "not-a-list"},
+        ],
+        "context_window_fallbacks": "not-a-list",
     }
+    assert await _pre_call_user_config({"default_litellm_params": None}) == {"default_litellm_params": None}
+
+
+@pytest.mark.asyncio
+async def test_user_config_fallbacks_deeper_than_the_router_follows_are_dropped() -> None:
+    depth: Final = 2 * litellm.ROUTER_MAX_FALLBACKS + 2
+    chain: Final = functools.reduce(
+        lambda nested, level: [{"model": f"fallback-{level}", "fallbacks": nested}],
+        range(depth, 0, -1),
+        [{"model": "too-deep", "metadata": {"user_api_key_user_id": "x"}}],
+    )
+
+    sanitized: Final = await _pre_call_user_config({"fallbacks": chain})
+
+    walked: Final = functools.reduce(
+        lambda entries, _: as_str_mapping((entries or [{}])[0]).get("fallbacks") if entries else entries,
+        range(depth),
+        as_str_mapping(sanitized)["fallbacks"],
+    )
+    assert walked == []
 
 
 async def _send_user_config_chat(
@@ -15428,16 +15501,20 @@ async def _send_user_config_chat(
     return recorder.metadata[-1]
 
 
+@pytest.mark.parametrize(
+    "default_metadata",
+    [pytest.param({}, id="no-default-metadata"), pytest.param({"metadata": "not-an-object"}, id="string-default-metadata")],
+)
 @pytest.mark.asyncio
 async def test_a_shared_user_config_does_not_carry_one_keys_agent_to_another_key(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, default_metadata: dict[str, object]
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     recorder: Final = _CallbackMetadataRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
     shared_user_config: Final = {
         "model_list": [dict(_USER_CONFIG_DEPLOYMENT)],
-        "default_litellm_params": {"litellm_metadata": {"tags": ["shared-config"]}},
+        "default_litellm_params": {**default_metadata, "litellm_metadata": {"tags": ["shared-config"]}},
     }
 
     try:
@@ -15530,3 +15607,72 @@ async def test_a_user_config_deployments_litellm_metadata_is_not_sent_to_the_pro
     sent: Final = json.loads(upstream.calls.last.request.content)
     assert "deployment_note" not in json.dumps(sent.get("metadata") or {})
 
+
+_USER_CONFIG_FALLBACK_API_BASE: Final = "https://user-config-fallback.example/v1"
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_fallback_target_cannot_change_who_the_fallback_call_is_attributed_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _CallbackMetadataRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    target: Final = {"model": "user-config-fallback", "metadata": dict(_OTHER_PRINCIPAL_METADATA)}
+    user_config: Final = {
+        "model_list": [
+            dict(_USER_CONFIG_DEPLOYMENT),
+            {
+                "model_name": "user-config-fallback",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_key": "<API_KEY>",
+                    "api_base": _USER_CONFIG_FALLBACK_API_BASE,
+                },
+            },
+        ],
+        "num_retries": 0,
+        "fallbacks": [{"user-config-chat": [target]}],
+    }
+    caller: Final = UserAPIKeyAuth(api_key="hashed-caller-key", user_id="key-user")
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "user-config-chat", "messages": [{"role": "user", "content": "hi"}], "user_config": user_config},
+        request=_make_request_mock("/v1/chat/completions", {"content-type": "application/json"}),
+        user_api_key_dict=caller,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    try:
+        with respx.mock(assert_all_called=True) as respx_mock:
+            respx_mock.post(f"{_USER_CONFIG_API_BASE}/chat/completions").mock(
+                return_value=httpx.Response(500, json={"error": {"message": "primary down"}})
+            )
+            respx_mock.post(f"{_USER_CONFIG_FALLBACK_API_BASE}/chat/completions").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "id": "chatcmpl-1",
+                        "object": "chat.completion",
+                        "created": 1,
+                        "model": "gpt-5.4-mini",
+                        "choices": [
+                            {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                        ],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                    },
+                )
+            )
+            await (await route_request(updated, None, None, "acompletion"))
+            await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+    finally:
+        user_config_routers.clear()
+
+    metadata: Final = recorder.metadata[-1]
+    auth: Final = metadata["user_api_key_auth"]
+    assert isinstance(auth, UserAPIKeyAuth), auth
+    assert (auth.user_id, auth.team_id) == ("key-user", None)
+    assert metadata["user_api_key_user_id"] == "key-user"
+    assert metadata.get("user_api_key_team_id") is None
+    assert metadata.get("user_api_key_customer_usage") is None
