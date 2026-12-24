@@ -2836,6 +2836,7 @@ class ImageObject(OpenAIImage):
     b64_json: str | None = None
     url: str | None = None
     revised_prompt: str | None = None
+    encrypted_edit_state: str | None = None
     provider_specific_fields: dict[str, Any] | None = None
 
     def __init__(
@@ -2844,11 +2845,27 @@ class ImageObject(OpenAIImage):
         url=None,
         revised_prompt=None,
         provider_specific_fields=None,
+        encrypted_edit_state: str | None = None,
         **kwargs,
     ) -> None:
-        super().__init__(b64_json=b64_json, url=url, revised_prompt=revised_prompt)
+        super().__init__(
+            b64_json=b64_json,
+            url=url,
+            revised_prompt=revised_prompt,
+            encrypted_edit_state=encrypted_edit_state,
+        )
         if provider_specific_fields:
             self.provider_specific_fields = provider_specific_fields
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_edit_state(  # noqa: ANN202  # annotating it replaces the model's serialization schema
+        self, handler: SerializerFunctionWrapHandler
+    ):
+        raw: Final[object] = handler(self)
+        serialized: Final = as_str_mapping(raw)
+        if serialized is None or serialized.get("encrypted_edit_state") is not None:
+            return raw
+        return {key: value for key, value in serialized.items() if key != "encrypted_edit_state"}
 
     def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator

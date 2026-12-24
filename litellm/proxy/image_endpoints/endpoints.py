@@ -1,6 +1,6 @@
 import asyncio
 import io
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import datetime
 from functools import partial
 from itertools import chain
@@ -10,7 +10,9 @@ from typing import Annotated, Final, Protocol, get_type_hints
 import anyio
 import meteorjson
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
+from fastapi.routing import APIRoute
 from pydantic import TypeAdapter
+from typing_extensions import override
 
 import litellm
 from litellm.constants import MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY
@@ -40,6 +42,7 @@ from litellm.proxy.common_request_processing import (
 from litellm.proxy.common_utils.http_parsing_utils import (
     coerce_numeric_form_fields,
     dispatches_url_model,
+    is_multipart_content_type,
     numeric_form_fields,
     read_json_route_body,
     resolve_inference_model,
@@ -50,7 +53,23 @@ from litellm.types.images.main import ImageEditRequestParams
 from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.utils import CallTypes, ImageResponse
 
-router: Final = APIRouter()
+OPENAI_ENCRYPTED_EDIT_STATE_MAX_LENGTH: Final = 33_555_456
+
+
+class _ImageFormRoute(APIRoute):
+    @override
+    def get_route_handler(self) -> Callable[[Request], Coroutine[object, object, Response]]:
+        handler: Final = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            if is_multipart_content_type(request.headers.get("content-type", "")):
+                await request.form(max_part_size=OPENAI_ENCRYPTED_EDIT_STATE_MAX_LENGTH)
+            return await handler(request)
+
+        return handle
+
+
+router: Final = APIRouter(route_class=_ImageFormRoute)
 _IMAGE_GENERATION_MODEL_ADAPTER: Final[TypeAdapter[object]] = TypeAdapter(object)
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
 

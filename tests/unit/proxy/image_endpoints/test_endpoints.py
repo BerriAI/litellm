@@ -1129,6 +1129,95 @@ def test_image_edit_json_body_with_image_references_reaches_openai_as_json(monke
     assert [image["b64_json"] for image in response.json()["data"]] == ["ZWRpdGVk"]
 
 
+_OPENAI_IMAGE_BASE: Final = "https://images.example/v1"
+_EDIT_STATE_OVER_ONE_MEBIBYTE: Final = "edit-state-" * 100_000
+
+
+def _openai_image_proxy(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
+    from litellm.proxy import proxy_server
+
+    cache: Final = UserApiKeyCache()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-image-2.6-sunburst",
+                "litellm_params": {
+                    "model": "openai/gpt-image-2.6-sunburst",
+                    "api_key": "sk-upstream",
+                    "api_base": _OPENAI_IMAGE_BASE,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_alias_map", {})
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "proxy_config", ProxyConfig())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=cache))
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "version", "test-version")
+    app: Final = FastAPI()
+    app.include_router(endpoints.router)
+    app.add_exception_handler(ProxyException, proxy_server.openai_exception_handler)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
+    return app
+
+
+def test_image_generation_returns_the_edit_state_openai_sent_with_each_image(monkeypatch: pytest.MonkeyPatch) -> None:
+    app: Final = _openai_image_proxy(monkeypatch)
+    upstream_images: Final = [{"b64_json": "Zmlyc3Q=", "encrypted_edit_state": "state-1"}, {"b64_json": "c2Vjb25k"}]
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        respx_mock.post(f"{_OPENAI_IMAGE_BASE}/images/generations").mock(
+            return_value=httpx.Response(200, json={"created": 1712697600, "data": upstream_images})
+        )
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response: Final = client.post(
+                "/v1/images/generations", json={"model": "gpt-image-2.6-sunburst", "prompt": "a fox"}
+            )
+
+    assert response.status_code == 200, response.text
+    assert [
+        {key: value for key, value in image.items() if key in ("b64_json", "encrypted_edit_state")}
+        for image in response.json()["data"]
+    ] == upstream_images
+    assert "encrypted_edit_state" not in response.json()["data"][1]
+
+
+def test_multipart_image_edit_sends_back_an_edit_state_over_one_mebibyte_and_returns_the_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app: Final = _openai_image_proxy(monkeypatch)
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_OPENAI_IMAGE_BASE}/images/edits").mock(
+            return_value=httpx.Response(
+                200,
+                json={"created": 1712697600, "data": [{"b64_json": "ZWRpdGVk", "encrypted_edit_state": "state-2"}]},
+            )
+        )
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response: Final = client.post(
+                "/v1/images/edits",
+                files={"image[]": ("fox.png", b"\x89PNG\r\n\x1a\nfox", "image/png")},
+                data={
+                    "model": "gpt-image-2.6-sunburst",
+                    "prompt": "add a scarf",
+                    "encrypted_edit_state": _EDIT_STATE_OVER_ONE_MEBIBYTE,
+                },
+            )
+
+    assert response.status_code == 200, response.text
+    assert (
+        f'name="encrypted_edit_state"\r\n\r\n{_EDIT_STATE_OVER_ONE_MEBIBYTE}\r\n'.encode()
+        in upstream.calls.last.request.content
+    )
+    assert response.json()["data"][0]["encrypted_edit_state"] == "state-2"
+
+
 _STREAMED_IMAGE: Final = "RklOQUw="
 _STREAMED_USAGE: Final = {
     "total_tokens": 220,
