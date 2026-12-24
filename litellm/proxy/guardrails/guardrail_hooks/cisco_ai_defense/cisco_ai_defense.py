@@ -433,6 +433,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             )
             return response
 
+        for custom_tool_call in custom_tool_calls:
+            await self._inspect_custom_tool_input(custom_tool_call, data, user_api_key_dict)
         if response_messages:
             request_messages: Final = self._extract_inspect_messages_from_request(data)
             await self._inspect_chat(
@@ -442,8 +444,6 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 direction="output",
                 response_obj=response,
             )
-        for custom_tool_call in custom_tool_calls:
-            await self._inspect_custom_tool_input(custom_tool_call, data, user_api_key_dict)
 
         add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
         return response
@@ -1181,12 +1181,6 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         if not isinstance(metadata_store, dict):
             return
         prefix: Final = f"cisco_ai_defense_{context.surface}_{context.direction}"
-        flagged: Final = CiscoAIDefenseGuardrail._field(request_data["metadata"], f"{prefix}_action") in (
-            _ACTION_BLOCK,
-            _ACTION_REDACT,
-        )
-        if context.direction == "output" and flagged and verdict.action == _ACTION_ALLOW:
-            return
         metadata_store[f"{prefix}_is_safe"] = verdict.is_safe
         if verdict.action:
             metadata_store[f"{prefix}_action"] = verdict.action

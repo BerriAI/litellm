@@ -123,8 +123,8 @@ def test_custom_tool_input_in_a_responses_reply_carries_the_cisco_redaction(guar
     assert response.status_code == 200, response.text
     scans: Final = [_JSON_OBJECT.validate_json(request.body)["messages"] for request in guarded.vendor.drain()]
     assert scans == [
-        [{"role": "user", "content": "mail the customer"}, {"role": "assistant", "content": "Running it."}],
         [{"role": "assistant", "content": _CALL["input"]}],
+        [{"role": "user", "content": "mail the customer"}, {"role": "assistant", "content": "Running it."}],
     ]
     output: Final = _JSON_OBJECT.validate_json(response.content)["output"]
     assert isinstance(output, list), output

@@ -984,17 +984,17 @@ class TestCiscoAIDefenseRedactionEdgeCases:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("typed", (False, True), ids=("dict-item", "typed-item"))
     @pytest.mark.parametrize(
-        ("message", "tool_input", "redacted_message", "redacted_input", "action"),
+        ("message", "tool_input", "redacted_message", "redacted_input", "message_action"),
         (
             ("ssn 123-45-6789.", "ls -la\n", "ssn [REDACTED].", "ls -la\n", "redact"),
-            ("Running it.", "echo 123-45-6789", "Running it.", "echo [REDACTED]", "redact"),
+            ("Running it.", "echo 123-45-6789", "Running it.", "echo [REDACTED]", "allow"),
             ("ssn 123-45-6789.", "echo 123-45-6789", "ssn [REDACTED].", "echo [REDACTED]", "redact"),
             ("Running it.", "ls -la\n", "Running it.", "ls -la\n", "allow"),
         ),
         ids=("message", "input", "both", "neither"),
     )
     async def test_redact_keeps_message_text_and_custom_tool_input_apart(
-        self, typed: bool, message: str, tool_input: str, redacted_message: str, redacted_input: str, action: str
+        self, typed: bool, message: str, tool_input: str, redacted_message: str, redacted_input: str, message_action: str
     ) -> None:
         from litellm.types.llms.openai import ResponsesAPIResponse
         from litellm.types.responses.main import CustomToolCallOutputItem
@@ -1035,7 +1035,7 @@ class TestCiscoAIDefenseRedactionEdgeCases:
         output: Final = result.model_dump()["output"]
         assert output[0]["content"][0]["text"] == redacted_message
         assert [item["input"] for item in output[1:]] == [redacted_input, "pwd"]
-        assert data["metadata"]["cisco_ai_defense_chat_output_action"] == action
+        assert data["metadata"]["cisco_ai_defense_chat_output_action"] == message_action
 
     @pytest.mark.asyncio
     async def test_redact_applies_to_all_choices_for_n_gt_1(self):
