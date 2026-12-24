@@ -363,6 +363,16 @@ class StreamAttempt:
         if self.fallback_hops:
             run_async_function(self.log_fallbacks, succeeded=succeeded)
 
+    def __del__(self) -> None:
+        if not self.fallback_hops:
+            return
+        try:
+            _ = asyncio.get_running_loop()
+        except RuntimeError:
+            self.log_fallbacks_sync(succeeded=True)
+            return
+        _ = _record_in_background(self.log_fallbacks(succeeded=True))
+
     def report_success(self, total_tokens: int, last: object = None, cache_read: int | None = None) -> None:
         """The stream ended: count its success and the tokens the attempt did not count, and re-pin
         the session on ``last``, the stream's final item (``deployment_callback_on_success``), in the

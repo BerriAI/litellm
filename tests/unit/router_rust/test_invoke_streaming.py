@@ -4,6 +4,8 @@ from types import MappingProxyType
 from typing import Final
 from unittest.mock import Mock
 
+import asyncio
+import gc
 import httpx
 import pytest
 
@@ -535,6 +537,45 @@ async def test_a_streamed_fallback_is_logged_once_its_stream_ends_as_the_stream_
     await stream.aclose()  # pyright: ignore[reportUnknownMemberType]  # an async stream
 
     assert events.events == [(logged, "a")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed_first", (False, True))
+async def test_a_streamed_fallback_nobody_reads_is_logged_as_successful_once_it_is_dropped(
+    monkeypatch: pytest.MonkeyPatch, closed_first: bool
+) -> None:
+    events: Final = _FallbackEvents()
+    monkeypatch.setattr(litellm, "callbacks", [events])
+    host: Final = ScriptedHost()
+    host.answer("openai/a", rate_limit())
+    host.answer("openai/b", chat_stream("served"))
+
+    stream: Final = await _core_falling_back(host).acompletion(model="a", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # endpoint method
+    if closed_first:
+        await stream.aclose()  # pyright: ignore[reportUnknownMemberType]  # an async stream
+    del stream
+    host.raised.clear()
+    _ = gc.collect()
+    await asyncio.sleep(0)
+
+    assert events.events == [("success", "a")]
+
+
+def test_a_sync_streamed_fallback_nobody_reads_is_logged_as_successful_once_it_is_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: Final = _FallbackEvents()
+    monkeypatch.setattr(litellm, "callbacks", [events])
+    host: Final = ScriptedHost()
+    host.answer("openai/a", rate_limit())
+    host.answer("openai/b", chat_stream("served", sync=True))
+
+    stream: Final = _core_falling_back(host).completion(model="a", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # endpoint method
+    del stream
+    host.raised.clear()
+    _ = gc.collect()
+
+    assert events.events == [("success", "a")]
 
 
 @pytest.mark.parametrize(
