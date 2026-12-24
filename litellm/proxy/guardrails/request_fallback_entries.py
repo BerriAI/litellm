@@ -192,22 +192,52 @@ def map_request_fallback_targets(
 class _Scanned:
     scanned: Mapping[str, object]
     rerouted: Mapping[str, object]
-    request: dict[str, object]  # mutable-ok: the request carrying the metadata this scan's guardrails wrote
 
 
-def _metadata_after_scan(
-    request_bucket: object, scanned_bucket: object
-) -> dict[str, object] | None:  # mutable-ok: a request metadata bucket
-    scanned: Final = as_str_mapping(scanned_bucket)
-    if scanned is None:
-        return None
-    request_own: Final = as_str_mapping(request_bucket) or {}
-    kept: Final = {key: request_own[key] for key in _GUARDRAIL_LOG_KEYS if key in request_own}
-    return {**{key: value for key, value in scanned.items() if key not in _GUARDRAIL_LOG_KEYS}, **kept}
+def _log_records_with_scan(
+    request_bucket: Mapping[str, object], scanned_bucket: Mapping[str, object]
+) -> Mapping[str, object]:
+    return {
+        key: [*own, *added[len(own) :]]
+        for key in _GUARDRAIL_LOG_KEYS
+        if isinstance(added := scanned_bucket.get(key), list) and isinstance(own := request_bucket.get(key, []), list)
+    }
+
+
+def _adopted_bucket(
+    request_bucket: Mapping[str, object], scanned_bucket: Mapping[str, object], with_log_records: bool
+) -> Mapping[str, object]:
+    state: Final = {key: value for key, value in scanned_bucket.items() if key not in _GUARDRAIL_LOG_KEYS}
+    return {**state, **(_log_records_with_scan(request_bucket, scanned_bucket) if with_log_records else {})}
+
+
+def _adopt_scan_bucket(
+    request: dict[str, object],  # mutable-ok: the proxy request payload guardrails keep their state in
+    field: str,
+    scanned_bucket: Mapping[str, object],
+    with_log_records: bool,
+) -> None:
+    request_bucket: Final = request.get(field)
+    if isinstance(request_bucket, dict):
+        request_bucket.update(_adopted_bucket(request_bucket, scanned_bucket, with_log_records))
+        return
+    adopted: Final = dict(_adopted_bucket({}, scanned_bucket, with_log_records))
+    request[field] = adopted  # rebind-ok: the request keeps the scan's guardrail state
+
+
+def _adopt_scan_metadata(
+    request: dict[str, object],  # mutable-ok: the proxy request payload guardrails keep their state in
+    scanned: Mapping[str, object],
+    *,
+    with_log_records: bool,
+) -> None:
+    for field in _METADATA_FIELDS:
+        if (scanned_bucket := as_str_mapping(scanned.get(field))) is not None:
+            _adopt_scan_bucket(request, field, scanned_bucket, with_log_records)
 
 
 async def _scan_once(
-    request: dict[str, object],  # mutable-ok: the checked request payload, only read
+    request: dict[str, object],  # mutable-ok: the proxy request payload guardrails keep their state in
     overlay: Mapping[str, object],
     scanner: EntryScanner,
     left_out: frozenset[str] = frozenset(),
@@ -223,36 +253,31 @@ async def _scan_once(
     )
     scan_input: Final = {**base, **isolated, **copied}
     sent_model: Final = scan_input.get("model")
-    result: Final = await scanner(scan_input)
+    try:
+        result: Final = await scanner(scan_input)
+    except Exception:
+        _adopt_scan_metadata(request, scan_input, with_log_records=True)
+        raise
     scanned: Final = scan_input if result is None else result
-    metadata: Final = {
-        field: adopted
-        for field in _METADATA_FIELDS
-        if (adopted := _metadata_after_scan(request.get(field), scanned.get(field))) is not None
-    }
+    _adopt_scan_metadata(request, scanned, with_log_records=False)
     rerouted: Final = {"model": scanned["model"]} if scanned.get("model", sent_model) != sent_model else {}
-    return _Scanned(scanned=scanned, rerouted=rerouted, request={**request, **metadata})
+    return _Scanned(scanned=scanned, rerouted=rerouted)
 
 
 @dataclass(frozen=True, slots=True)
 class _ScanState:
-    request: dict[str, object]  # mutable-ok: the request carrying every scan's guardrail metadata so far
+    request: dict[str, object]  # mutable-ok: the proxy request payload every scan keeps its guardrail state in
     entries: Mapping[int, Mapping[str, object]]
 
-    def with_entry(
-        self,
-        target: Mapping[str, object],
-        entry: Mapping[str, object],
-        request: dict[str, object],  # mutable-ok: the request payload the next scan reads
-    ) -> "_ScanState":
-        return _ScanState(request=request, entries=MappingProxyType({**self.entries, id(target): entry}))
+    def with_entry(self, target: Mapping[str, object], entry: Mapping[str, object]) -> "_ScanState":
+        return _ScanState(request=self.request, entries=MappingProxyType({**self.entries, id(target): entry}))
 
     async def after_own_content(self, target: Mapping[str, object], scanner: EntryScanner) -> "_ScanState":
         if not _carries_own_content(target):
-            return self.with_entry(target, target, self.request)
+            return self.with_entry(target, target)
         overlay: Final = {key: value for key, value in target.items() if _overlaid(key)}
         result: Final = await _scan_once(self.request, overlay, scanner)
-        return self.with_entry(target, {**_entry_after_scan(target, result.scanned), **result.rerouted}, result.request)
+        return self.with_entry(target, {**_entry_after_scan(target, result.scanned), **result.rerouted})
 
     async def after_extra_body_content(self, target: Mapping[str, object], scanner: EntryScanner) -> "_ScanState":
         entry: Final = self.entries[id(target)]
@@ -264,7 +289,7 @@ class _ScanState:
         }
         result: Final = await _scan_once(self.request, {**settings, **content}, scanner, PRE_CALL_CONTENT_KEYS)
         rebuilt: Final = _with_extra_body_after_scan(entry, content, result.scanned)
-        return self.with_entry(target, {**rebuilt, **result.rerouted}, result.request)
+        return self.with_entry(target, {**rebuilt, **result.rerouted})
 
     async def after(self, target: Mapping[str, object], scanner: EntryScanner) -> "_ScanState":
         return await (await self.after_own_content(target, scanner)).after_extra_body_content(target, scanner)
@@ -300,8 +325,8 @@ async def scan_request_fallback_entries(
         raise _too_many_entries(len(targets))
     if any("messages" in target and not isinstance(target["messages"], list) for target in targets):
         raise _malformed_messages()
-    state: _ScanState = _ScanState(request, MappingProxyType({}))  # rebind-ok: each scan reads the last one's metadata
+    state: _ScanState = _ScanState(request, MappingProxyType({}))  # rebind-ok: each scan adds its entry
     for target in targets:
         state = await state.after(target, scanner)
     final: Final = state
-    return map_request_fallback_targets(final.request, lambda entry: final.entries.get(id(entry), entry))
+    return map_request_fallback_targets(request, lambda entry: final.entries.get(id(entry), entry))

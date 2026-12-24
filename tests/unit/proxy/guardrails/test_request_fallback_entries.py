@@ -166,7 +166,7 @@ async def test_an_entry_cannot_switch_its_own_scan_off() -> None:
         "tags": ["skip-scans"],
         "stream": True,
     }
-    request: Final = _request(metadata=request_metadata, guardrails=["content-filter"], fallbacks=[entry])
+    request: Final = _request(metadata=copy.deepcopy(request_metadata), guardrails=["content-filter"], fallbacks=[entry])
     rebuilt: Final = await scan_request_fallback_entries(request, scanner)
     (scan_input,) = scanner.inputs
     assert scan_input["metadata"] == request_metadata
@@ -176,7 +176,7 @@ async def test_an_entry_cannot_switch_its_own_scan_off() -> None:
     )
     assert scan_input["messages"] == list(BLOCKED_MESSAGES)
     assert rebuilt["fallbacks"] == [{**entry, "messages": MASKED_MESSAGES}]
-    assert request["metadata"] == request_metadata
+    assert {key: request["metadata"][key] for key in request_metadata} == request_metadata
 
 
 def _entry(model: str, messages: object) -> dict[str, object]:  # mutable-ok: request payload shape
@@ -310,7 +310,7 @@ async def test_guardrail_metadata_from_each_entry_scan_reaches_the_next_scan_and
         [{"role": "user", "content": "<FRUIT_3>"}],
     ]
     assert sorted(rebuilt["metadata"]["pii_tokens"]) == ["<FRUIT_1>", "<FRUIT_2>", "<FRUIT_3>"]
-    assert request["metadata"] == request_metadata
+    assert request["metadata"] == rebuilt["metadata"]
 
 
 @pytest.mark.asyncio
@@ -432,4 +432,26 @@ async def test_an_entry_scan_leaves_the_requests_logging_untouched_and_keeps_oth
     assert scan_input["proxy_server_request"] is raw_request
     assert rebuilt["litellm_logging_obj"] is logging_obj
     assert rebuilt["metadata"] == {**request_metadata, "pii_tokens": {"<PERSON_9>": "Margaret"}}
-    assert request["metadata"] == request_metadata
+    assert request["metadata"] == rebuilt["metadata"]
+
+
+class _BlockingLoggingScanner:
+    async def __call__(self, scan_input: dict[str, object]) -> Mapping[str, object]:  # mutable-ok: payload
+        metadata: Final = scan_input["metadata"]
+        assert isinstance(metadata, dict)
+        metadata.setdefault("standard_logging_guardrail_information", []).append({"status": "guardrail_intervened"})
+        raise ValueError("blocked by the fake guardrail")
+
+
+@pytest.mark.asyncio
+async def test_a_blocking_entry_scan_leaves_its_guardrail_record_on_the_request() -> None:
+    request: Final = _request(
+        metadata={"standard_logging_guardrail_information": [{"status": "success"}]},
+        fallbacks=[_entry("backup", BLOCKED_MESSAGES)],
+    )
+    with pytest.raises(ValueError, match="blocked by the fake guardrail"):
+        await scan_request_fallback_entries(request, _BlockingLoggingScanner())
+    assert request["metadata"]["standard_logging_guardrail_information"] == [
+        {"status": "success"},
+        {"status": "guardrail_intervened"},
+    ]

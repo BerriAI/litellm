@@ -216,6 +216,53 @@ async def test_a_fallbacks_entrys_own_image_prompt_is_guarded_and_kept(monkeypat
     assert routed["fallbacks"] == [{"model": "backup-image", "prompt": "a red [KEYWORD_REDACTED] on white"}]
     assert "messages" not in routed
 
+
+@pytest.mark.asyncio
+async def test_a_guardrail_record_from_a_blocked_image_prompt_reaches_the_failure_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failure_requests: Final[list[dict[str, object]]] = []  # mutable-ok: records each failure hook call
+
+    async def blocking_pre_call_hook(*, user_api_key_dict: object, data: dict[str, object], call_type: str) -> None:
+        data["metadata"] = {"standard_logging_guardrail_information": [{"status": "guardrail_intervened"}]}
+        raise HTTPException(status_code=400, detail={"error": "Content blocked"})
+
+    async def capture_failure(*, request_data: dict[str, object], **_: object) -> None:
+        failure_requests.append(request_data)
+
+    async def no_op(**_: object) -> None:
+        return None
+
+    async def returned_data(**kwargs: object) -> object:
+        return kwargs["data"]
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", returned_data)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", {})
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.proxy_logging_obj",
+        SimpleNamespace(
+            pre_call_hook=blocking_pre_call_hook,
+            update_request_status=no_op,
+            post_call_failure_hook=capture_failure,
+        ),
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
+    body: Final = meteorjson.dumps({"model": "primary-image", "prompt": "a pineapple on a table"})
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    scope: Final = {"type": "http", "method": "POST", "path": "/v1/images/generations", "headers": []}
+    with pytest.raises(ProxyException):
+        await endpoints.image_generation(
+            request=Request(scope, receive), fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth()
+        )
+    (failed,) = failure_requests
+    assert failed["metadata"] == {"standard_logging_guardrail_information": [{"status": "guardrail_intervened"}]}
+
 def _image_edit_client(monkeypatch, captured: Dict[str, Any]) -> TestClient:
     class CaptureProcessing:
         def __init__(self, data: Dict[str, Any]) -> None:

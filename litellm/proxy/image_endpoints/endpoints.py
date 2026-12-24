@@ -267,11 +267,10 @@ async def image_generation(
                 "content": prompt_value,
             }
             data["messages"] = [user_message]
+        data.update(map_request_fallback_targets(data, _prompt_mirrored_into_messages))
         data = map_request_fallback_targets(
             await proxy_logging_obj.pre_call_hook(
-                user_api_key_dict=user_api_key_dict,
-                data=map_request_fallback_targets(data, _prompt_mirrored_into_messages),
-                call_type="image_generation",
+                user_api_key_dict=user_api_key_dict, data=data, call_type="image_generation"
             ),
             _prompt_from_mirrored_messages,
         )
