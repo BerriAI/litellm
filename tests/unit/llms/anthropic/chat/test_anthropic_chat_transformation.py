@@ -2818,6 +2818,31 @@ def test_anthropic_chat_request_drop_params_keeps_an_effort_the_deployment_model
     assert result.get("output_config") == {"effort": effort}
 
 
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        pytest.param({"model_info": {"supports_xhigh_reasoning_effort": False}}, id="no_drop_params"),
+        pytest.param(
+            {"drop_params": True, "model_info": {"supports_xhigh_reasoning_effort": False}}, id="drop_params"
+        ),
+    ],
+)
+def test_anthropic_chat_request_on_a_shipped_name_keeps_a_level_its_call_model_info_disables(
+    litellm_params: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model=_claude_model_with_xhigh(),
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "xhigh"}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "xhigh"}
+
+
 def test_vertex_anthropic_request_strips_an_effort_the_deployment_disables_despite_a_capable_base_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
