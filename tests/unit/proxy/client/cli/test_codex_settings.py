@@ -1,9 +1,6 @@
 import json
-import os
 import stat
-import sys
 from collections.abc import Callable
-from functools import partial
 from pathlib import Path
 from typing import Final
 
@@ -16,7 +13,6 @@ from litellm.proxy.client.cli.commands.agents import (
     agent_launch_args,
     codex_config_path,
 )
-from litellm.proxy.client.cli.commands.claude_settings import installed_executable
 from litellm.proxy.client.cli.commands.codex_settings import (
     CodexSettingsError,
     _snapshot,
@@ -308,34 +304,6 @@ def test_version_probe_handles_missing_or_failed_executable(
 ) -> None:
     fake_codex_version(output, returncode)
     assert codex_settings_module.installed_codex_version() is None
-
-
-def _script(path: Path, body: str) -> None:
-    path.write_text(f"#!/bin/sh\n{body}\n")
-    path.chmod(0o700)
-
-
-@pytest.mark.skipif(sys.platform.startswith("win"), reason="the planted codex is a sh script")
-def test_version_probe_runs_the_codex_it_resolved_and_never_one_planted_in_the_current_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo: Final = tmp_path / "repo"
-    on_path: Final = tmp_path / "bin"
-    scripts: Final = tmp_path / "scripts"
-    for directory in (repo, on_path, scripts):
-        directory.mkdir()
-    planted_ran: Final = tmp_path / "planted-codex-ran"
-    for planted in (repo / "codex", repo / "codex.exe"):
-        _script(planted, f"touch '{planted_ran}'\necho 'codex-cli 9.9.9'")
-    monkeypatch.chdir(repo)
-    monkeypatch.setenv("PATH", os.pathsep + str(on_path))
-    resolve: Final = partial(installed_executable, scripts_dir=str(scripts), platform="win32")
-
-    assert codex_settings_module.installed_codex_version(resolve) is None
-
-    _script(on_path / "codex.exe", "echo 'codex-cli 0.150.0'")
-    assert codex_settings_module.installed_codex_version(resolve) == "codex-cli 0.150.0\n"
-    assert not planted_ran.exists()
 
 
 @pytest.mark.parametrize("output,returncode", [

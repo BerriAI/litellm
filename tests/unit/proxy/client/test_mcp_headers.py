@@ -1,9 +1,10 @@
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Final
 
 import pytest
+import time_machine
 from click.testing import CliRunner
 
 from litellm.litellm_core_utils.cli_keyring import KeyringDisabled, KeyringNotInstalled, KeyringUnreachable
@@ -16,14 +17,15 @@ HELPER_ARGV: Final = ("--base-url", GATEWAY, "auth", "print-token", "--mcp-heade
 KEY: Final = "stored-login-key"
 PRINTED_FOR_KEY: Final = json.dumps({"x-litellm-api-key": f"Bearer {KEY}"})
 SIGNED_IN_AT: Final = 1_700_000_000.0
-EXPIRES_IN_2100: Final = 4_102_444_800.0
-EXPIRED_IN_1970: Final = 1.0
+NOW: Final = SIGNED_IN_AT + 600
+EXPIRES_IN_AN_HOUR: Final = NOW + 3600
+EXPIRED_A_SECOND_AGO: Final = NOW - 1
 
 FRESH_LOGIN: Final[Mapping[str, object]] = {
     "base_url": GATEWAY,
     "user_id": "u-1",
     "timestamp": SIGNED_IN_AT,
-    "expires_at": EXPIRES_IN_2100,
+    "expires_at": EXPIRES_IN_AN_HOUR,
 }
 
 
@@ -36,12 +38,13 @@ def _no_keychain(failure: KeyringDisabled | KeyringNotInstalled | KeyringUnreach
 
 
 @pytest.fixture
-def home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+def home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Path]:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.delenv("LITELLM_PROXY_URL", raising=False)
     monkeypatch.delenv("LITELLM_PROXY_API_KEY", raising=False)
-    return tmp_path
+    with time_machine.travel(NOW, tick=False):
+        yield tmp_path
 
 
 def _keychain_beside_the_login(
@@ -92,7 +95,7 @@ def test_a_fresh_stored_login_is_answered_with_exactly_what_the_full_command_pri
         pytest.param(None, FakeSecretVault, id="no login"),
         pytest.param("{not json", FakeSecretVault, id="unreadable login"),
         pytest.param(
-            json.dumps({**FRESH_LOGIN, "key": KEY, "expires_at": EXPIRED_IN_1970}), FakeSecretVault, id="expired"
+            json.dumps({**FRESH_LOGIN, "key": KEY, "expires_at": EXPIRED_A_SECOND_AGO}), FakeSecretVault, id="expired"
         ),
         pytest.param(
             json.dumps({**FRESH_LOGIN, "key": KEY, "base_url": "https://other.example.com"}),
