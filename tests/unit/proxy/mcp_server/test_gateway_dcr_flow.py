@@ -1143,7 +1143,9 @@ def _sealed_wire_json(sealed, prefix, debug_key):
 
 
 @pytest.mark.parametrize("sealed_with", ["salt key", "master key hash"])
-def test_an_authorization_code_sealed_without_the_master_key_does_not_open(monkeypatch, sealed_with: str):
+def test_an_authorization_code_sealed_without_the_master_key_does_not_open(
+    monkeypatch: pytest.MonkeyPatch, sealed_with: str
+) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-a-different-salt-key")
     payload: Final = {
         "user_id": "an-admin",
