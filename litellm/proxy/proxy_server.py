@@ -536,6 +536,7 @@ from litellm.proxy.auth.auth_utils import (
     model_name_holds_a_newline,
     warn_once_if_custom_auth_skips_common_checks,
 )
+from litellm.proxy.auth.client_version import MIN_CLIENT_VERSIONS_SETTING
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck, router_fallback_budget_check
 from litellm.proxy.auth.fallback_model_access import router_fallback_access_check
 from litellm.proxy.auth.fallback_rate_limit import RouterFallbackRateLimitCheck
@@ -6418,6 +6419,7 @@ def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
             CLAUDE_CODE_GATEWAY_SETTING,
             "fail_startup_on_invalid_guardrail",
             "skill_hub_refresh_tokens",
+            MIN_CLIENT_VERSIONS_SETTING,
         ):
             raise HTTPException(
                 status_code=400, detail={"error": f"general_settings.{name} can only be set in the YAML config file."}

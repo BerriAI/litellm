@@ -2319,13 +2319,6 @@ async def run_pre_body_auth_checks(
     request: Request, api_key: str | None, custom_litellm_key_header: str | None
 ) -> None:
     _ensure_parent_otel_span_on_request_state(request)
-    from litellm.proxy import proxy_server
-
-    refusal: Final = client_version_refusal(
-        request.headers.get("user-agent"), proxy_server.general_settings_view().get(MIN_CLIENT_VERSIONS_SETTING)
-    )
-    if refusal is not None:
-        raise refusal
     await _reject_from_headers_before_reading_body(
         request=request,
         api_key=api_key,
@@ -2334,12 +2327,13 @@ async def run_pre_body_auth_checks(
     )
 
 
-async def _record_unparsable_body_failure(
+async def _record_refused_request(
     user_api_key_dict: UserAPIKeyAuth,
-    body_parse_exception: ProxyException,
+    refusal: ProxyException,
+    error_type: ProxyErrorTypes,
     route: str,
 ) -> None:
-    """Record the 400 an unparsable body earns as a failed request log.
+    """Record a 400 the auth step refuses (an unparsable body, an outdated client) as a failed request log.
 
     The endpoint never runs for these, so no downstream failure hook writes the
     spend log row the Admin UI reads. Logging must not change what the caller
@@ -2350,13 +2344,22 @@ async def _record_unparsable_body_failure(
     try:
         await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # bare dict in sig
             request_data={},
-            original_exception=body_parse_exception,
+            original_exception=refusal,
             user_api_key_dict=user_api_key_dict,
-            error_type=ProxyErrorTypes.bad_request_error,
+            error_type=error_type,
             route=route,
         )
     except Exception as e:  # noqa: BLE001  # any logging failure must leave the caller's 400 untouched
-        verbose_proxy_logger.exception("Failed to log the request rejected for an unparsable body: %s", e)
+        verbose_proxy_logger.exception("Failed to log the request refused at auth: %s", e)
+
+
+def _client_version_refusal(
+    request: Request, route: str, general_settings: Mapping[str, object]
+) -> ProxyException | None:
+    configured: Final = general_settings.get(MIN_CLIENT_VERSIONS_SETTING)
+    if not configured or RustAuth.is_public_route(route, core.proxy_settings()):
+        return None
+    return client_version_refusal(safe_get_request_headers(request).get("user-agent"), configured)
 
 
 def _custom_auth_token_for_this_request(response: object) -> UserAPIKeyAuth:
@@ -4144,6 +4147,15 @@ async def user_api_key_auth(
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)
         _seed_request_destinations(request_auth, request)
         _seed_request_user_id(request_auth, request_data, request)
+        version_refusal: Final = _client_version_refusal(request, route, settings)
+        if version_refusal is not None:
+            await _record_refused_request(
+                user_api_key_dict=request_auth,
+                refusal=version_refusal,
+                error_type=ProxyErrorTypes.client_version_too_old,
+                route=route,
+            )
+            raise version_refusal
 
         # A body that never parsed is authenticated (so the trace carries identity
         # and this ``auth`` span) but not authorized: there is no model to check it
@@ -4176,9 +4188,10 @@ async def user_api_key_auth(
     REQUEST_AUTH.set(user_api_key_auth_obj)
 
     if body_parse_exception is not None:
-        await _record_unparsable_body_failure(
+        await _record_refused_request(
             user_api_key_dict=user_api_key_auth_obj,
-            body_parse_exception=body_parse_exception,
+            refusal=body_parse_exception,
+            error_type=ProxyErrorTypes.bad_request_error,
             route=route,
         )
         raise body_parse_exception

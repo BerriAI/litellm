@@ -602,6 +602,19 @@ def test_per_user_params_without_an_attached_session_answer_not_connected(per_us
     assert exc.value.type == _NOT_CONNECTED_TYPE
 
 
+def test_a_typed_seat_failure_keeps_its_metric_and_log_class_names(per_user_credential):
+    from litellm.exceptions import logged_class_name
+    from litellm.integrations.prometheus import PrometheusLogger
+
+    with pytest.raises(CallerCredentialAuthenticationError) as exc:
+        require_github_copilot_user_session({"litellm_credential_name": "copilot-cred"})
+
+    assert (PrometheusLogger._get_exception_class_name(exc.value), logged_class_name(exc.value)) == (
+        "Github_copilot.CallerCredentialAuthenticationError",
+        "CallerCredentialAuthenticationError",
+    )
+
+
 def test_legacy_connection_without_host_uses_github_com(per_user_credential):
     with github_http(_user_responder()) as requests:
         kwargs: Final = _kwargs_with_connection(github_host=None)

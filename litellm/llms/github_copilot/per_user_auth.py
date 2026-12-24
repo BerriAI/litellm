@@ -259,6 +259,9 @@ def _cache_session(cache_key: str, github_token: str, session: GithubCopilotUser
 
 
 class GithubCopilotNotConnectedError(CallerCredentialAuthenticationError):
+    logged_error_class: Final = "CallerCredentialAuthenticationError"
+    prometheus_exception_class_name: Final = "Github_copilot.CallerCredentialAuthenticationError"
+
     def __init__(self, message: str) -> None:
         super().__init__(message=message, llm_provider=_LLM_PROVIDER, model="")
         self.type = GITHUB_COPILOT_NOT_CONNECTED_ERROR_TYPE

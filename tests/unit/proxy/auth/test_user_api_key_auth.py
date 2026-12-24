@@ -1208,12 +1208,12 @@ async def test_user_api_key_auth_accepts_a_plain_key_in_the_body_api_key() -> No
 _VSCODE_MINIMUM: Final = {"min_client_versions": {"litellm-vscode": "2.0.0"}}
 
 
-async def _authenticate_as_client(user_agent: str | None) -> UserAPIKeyAuth:
+async def _authenticate_as_client(user_agent: str | None, path: str = "/model_group/info") -> UserAPIKeyAuth:
     from fastapi import Request
 
     headers: Final = [] if user_agent is None else [(b"user-agent", user_agent.encode())]
-    request: Final = Request(scope={"type": "http", "method": "GET", "path": "/model_group/info", "headers": headers})
-    request._url = URL(url="/model_group/info")
+    request: Final = Request(scope={"type": "http", "method": "GET", "path": path, "headers": headers})
+    request._url = URL(url=path)
 
     async def return_body() -> bytes:
         return b""
@@ -1282,6 +1282,36 @@ async def test_a_client_its_minimum_does_not_refuse_authenticates_as_before(
     result: Final = await _authenticate_as_client(user_agent)
 
     assert result.user_role == LitellmUserRoles.PROXY_ADMIN
+
+
+@pytest.mark.asyncio
+async def test_a_refused_old_client_is_logged_as_a_failed_request_with_its_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failure_hook: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", _VSCODE_MINIMUM)
+    monkeypatch.setattr(litellm.proxy.proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _authenticate_as_client("litellm-vscode/1.0.0")
+
+    failure_hook.assert_awaited_once()
+    logged: Final = failure_hook.await_args.kwargs
+    assert logged["original_exception"] is exc_info.value
+    assert logged["error_type"] == ProxyErrorTypes.client_version_too_old
+    assert logged["user_api_key_dict"].user_role == LitellmUserRoles.PROXY_ADMIN
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/public/v1/model_hub", "/public/model_hub", "/health/liveliness"])
+async def test_an_old_client_still_reaches_the_public_routes(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", _VSCODE_MINIMUM)
+
+    result: Final = await _authenticate_as_client("litellm-vscode/0.1.0", path=path)
+
+    assert isinstance(result, UserAPIKeyAuth)
 
 
 @pytest.mark.asyncio()
