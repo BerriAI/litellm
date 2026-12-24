@@ -2995,8 +2995,9 @@ class _PreCallRun:
         if any(callback is member for member in picked):
             return callback
         stand_in: Final = next((member for member in picked if eligible(member)), None)
-        if stand_in is not None:
-            self.balanced_turns.append(stand_in)
+        if stand_in is None or (adapter_for(stand_in).parallel and not adapter_for(callback).parallel):
+            return None
+        self.balanced_turns.append(stand_in)
         return stand_in
 
     def settle_parallel(self) -> None:

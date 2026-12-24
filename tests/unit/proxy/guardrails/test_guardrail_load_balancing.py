@@ -894,6 +894,52 @@ async def test_a_picked_copy_runs_before_a_hook_listed_between_the_copies(
     assert sum(cb.calls for cb in copies) == 20
 
 
+class ScanningGuardrail(MockGuardrail):
+    def __init__(self, guardrail_name: str, guardrail_id: str, run_in_parallel: bool) -> None:
+        super().__init__(
+            guardrail_name,
+            guardrail_id,
+            event_hook=GuardrailEventHooks.pre_call,
+            default_on=True,
+            run_in_parallel=run_in_parallel,
+        )
+        self.seen: list[object] = []
+
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: Mapping[str, object],
+        call_type: CallTypesLiteral,
+    ) -> None:
+        self.calls += 1
+        self.seen.append(data["messages"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("weights", ((0, 1), (1, 0), ()))
+async def test_a_parallel_copy_picked_from_a_mixed_pool_still_runs_after_the_sequential_checks(
+    weights: tuple[int, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sequential: Final = ScanningGuardrail("scanner", "sequential", run_in_parallel=False)
+    parallel: Final = ScanningGuardrail("scanner", "parallel", run_in_parallel=True)
+    masker: Final = MaskingGuardrail("pii", "masker", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+    router: Final = Router(model_list=[], guardrail_list=_pool("scanner", (sequential, parallel), "pre_call", weights))
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    monkeypatch.setattr(litellm, "callbacks", [sequential, masker, parallel])
+    logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    for _ in range(20):
+        await logging.pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            data={"model": "test", "messages": [{"role": "user", "content": "raw"}]},
+            call_type="completion",
+        )
+    assert parallel.seen == [[{"role": "user", "content": "masked"}]] * parallel.calls
+    assert sequential.seen == [[{"role": "user", "content": "raw"}]] * sequential.calls
+    assert sequential.calls + parallel.calls == 20
+    assert masker.calls == 20
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("weights", "expected"),
