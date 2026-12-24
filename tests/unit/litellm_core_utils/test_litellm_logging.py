@@ -910,6 +910,7 @@ def test_get_masked_api_base(logging_obj):
             "https://user:*****@host.example.com/v1?key=*****3456",
         ),
         ("https://user@host.example.com/v1", "https://user@host.example.com/v1"),
+        ("https://user:secret-pass@[::1/v1", "*****"),
     ],
 )
 def test_get_masked_api_base_hides_a_url_password(logging_obj, api_base, masked):

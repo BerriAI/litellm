@@ -893,7 +893,7 @@ def _mask_url_password(api_base: str) -> str:
         parts: Final = urlsplit(api_base)
         password: Final = parts.password
     except ValueError:
-        return api_base
+        return "*****"
     if password is None:
         return api_base
     userinfo, _, host = parts.netloc.rpartition("@")
