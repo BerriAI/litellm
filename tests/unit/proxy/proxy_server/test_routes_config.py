@@ -482,6 +482,39 @@ def test_config_field_update_saves_a_safeguards_threshold_the_classifier_then_us
     assert read_flag_threshold_setting() == 0.3
 
 
+def test_config_field_update_accepts_agents_in_supported_db_objects(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager[object]],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table: Final = _install_litellm_config(mock_prisma)
+    table.upsert = AsyncMock(return_value={})
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    _seed_settings_store(monkeypatch, {})
+    monkeypatch.setattr(ps, "general_settings", {})
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response: Final = client.post(
+            "/config/field/update",
+            json={
+                "field_name": "supported_db_objects",
+                "field_value": ["models", "agents"],
+                "config_type": "general_settings",
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(table.upsert.await_args.kwargs["data"]["update"]["param_value"]) == {
+        "supported_db_objects": ["models", "agents"]
+    }
+    assert ps.should_load_db_object("agents") is True
+    assert ps.should_load_db_object("mcp") is False
+
+
 def test_config_field_update_non_admin_rejected(client, auth_as, mock_prisma, monkeypatch):
     """Non-admin cannot update config fields — returns 400 with not-allowed
     detail (handler uses 400 for the auth gate, not 403)."""

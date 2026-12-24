@@ -198,6 +198,7 @@ class SupportedDBObjectType(str, enum.Enum):
     TOOLS = "tools"
     CONFIG_OVERRIDES = "config_overrides"
     WEBSEARCH_INTERCEPTION_SETTINGS = "websearch_interception_settings"
+    AGENTS = "agents"
 
     def __str__(self):
         return str(self.value)
@@ -3210,7 +3211,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     supported_db_objects: list[SupportedDBObjectType] | None = Field(
         None,
-        description="Fine-grained control over which object types to load from the database when store_model_in_db is True. Available types: 'models', 'mcp', 'guardrails', 'vector_stores', 'pass_through_endpoints', 'prompts', 'model_cost_map', 'tools', 'config_overrides'. If not set, all objects are loaded (default behavior).",
+        description="Fine-grained control over which object types to load from the database when store_model_in_db is True. Available types: 'models', 'mcp', 'guardrails', 'vector_stores', 'pass_through_endpoints', 'prompts', 'model_cost_map', 'tools', 'config_overrides', 'agents'. If not set, all objects are loaded (default behavior).",
     )
     self_serve_budget_policy: Literal["disabled", "lower_only", "ceiling"] | None = Field(
         None,
