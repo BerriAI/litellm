@@ -730,7 +730,9 @@ def test_samplings_started_after_their_tool_call_returned_stay_within_the_keys_p
         provider.release.set()
     assert late_in_flight == 0, late_outcomes
     assert len(late_outcomes) == LATE_SAMPLINGS, late_outcomes
-    assert all(outcome.startswith("refused:") for outcome in late_outcomes), late_outcomes
+    assert all(outcome.startswith("refused:") and "max_parallel_requests" in outcome for outcome in late_outcomes), (
+        late_outcomes
+    )
     eventually(lambda: sampling_rig.chat(key).status_code, lambda status: status == 200, seconds=20)
 
 
