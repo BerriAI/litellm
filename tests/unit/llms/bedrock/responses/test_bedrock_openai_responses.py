@@ -21,6 +21,7 @@ import litellm
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.llms.bedrock.common_utils import bedrock_supports_openai_responses
 from litellm.llms.bedrock.responses.transformation import (
+    BEDROCK_RUNTIME_WEB_SEARCH_REGIONS,
     BedrockOpenAIResponsesConfig,
     _without_disabled_reasoning_effort,
 )
@@ -292,16 +293,51 @@ class TestUnsupportedToolDrop:
         "tools": [{"type": "function", "name": "spawn_agent"}],
     }
 
-    def _outbound_tools(self, tools: list[dict]) -> object:
+    def _outbound_tools(self, tools: list[dict], litellm_params: GenericLiteLLMParams | None = None) -> object:
         params = _cfg().map_openai_params(response_api_optional_params={"tools": tools}, model=MODEL, drop_params=False)
         body = _cfg().transform_responses_api_request(
             model=MODEL,
             input="count the lines",
             response_api_optional_request_params=params,
-            litellm_params=GenericLiteLLMParams(),
+            litellm_params=litellm_params or GenericLiteLLMParams(aws_region_name="us-east-1"),
             headers={},
         )
         return body.get("tools")
+
+    @pytest.mark.parametrize("region", sorted(BEDROCK_RUNTIME_WEB_SEARCH_REGIONS))
+    def test_web_search_is_sent_from_a_region_that_runs_it(self, region: str):
+        outbound = self._outbound_tools(
+            [self._SHELL_TOOL, self._WEB_SEARCH_TOOL], GenericLiteLLMParams(aws_region_name=region)
+        )
+        assert outbound == [self._SHELL_TOOL, self._WEB_SEARCH_TOOL]
+
+    def test_web_search_is_dropped_in_a_region_that_rejects_it(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            outbound = self._outbound_tools(
+                [self._SHELL_TOOL, self._WEB_SEARCH_TOOL], GenericLiteLLMParams(aws_region_name="eu-west-1")
+            )
+        assert outbound == [self._SHELL_TOOL]
+        assert [r.getMessage() for r in caplog.records if "dropping unsupported tool type(s) ['web_search']" in r.getMessage()], caplog.text
+
+    def test_web_search_alone_in_a_region_that_rejects_it_means_no_tools_key(self):
+        assert self._outbound_tools([self._WEB_SEARCH_TOOL], GenericLiteLLMParams(aws_region_name="eu-west-1")) is None
+
+    @pytest.mark.parametrize(
+        ("endpoint_region", "expected"),
+        [("eu-west-1", [_SHELL_TOOL]), ("us-east-2", [_SHELL_TOOL, _WEB_SEARCH_TOOL])],
+    )
+    def test_web_search_follows_the_endpoint_host_region_over_aws_region_name(
+        self, endpoint_region: str, expected: list[dict]
+    ):
+        aws_region_name = "us-east-1" if endpoint_region == "eu-west-1" else "eu-west-1"
+        outbound = self._outbound_tools(
+            [self._SHELL_TOOL, self._WEB_SEARCH_TOOL],
+            GenericLiteLLMParams(
+                aws_region_name=aws_region_name,
+                aws_bedrock_runtime_endpoint=f"https://bedrock-runtime.{endpoint_region}.amazonaws.com",
+            ),
+        )
+        assert outbound == expected
 
     def test_codex_default_tools_reach_the_endpoint_with_web_search(self, caplog):
         with caplog.at_level(logging.WARNING, logger="LiteLLM"):

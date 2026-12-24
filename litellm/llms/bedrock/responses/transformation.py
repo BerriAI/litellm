@@ -12,7 +12,9 @@ OpenAIResponsesAPIConfig and overrides only the endpoint URL, authentication, th
 Codex history-item normalization the endpoint requires, and the tool filter below.
 
 Tools: bedrock-runtime hosts Web Search on the Responses API, so ``web_search``
-is forwarded. Other unsupported server-side tool types (such as ``file_search``
+is forwarded from the source Regions that run it. Every other Region rejects the
+whole request with "The 'web_search' tool is not supported.", so the tool is
+dropped there. Other unsupported server-side tool types (such as ``file_search``
 and ``image_generation``) are still dropped the same way the Converse bridge
 dropped them. The supported set matches what bedrock-runtime accepts.
 
@@ -79,6 +81,8 @@ BEDROCK_RUNTIME_OPENAI_BASE_SUFFIXES: Final = (
 BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES: Final = frozenset(
     {"function", "mcp", "custom", "apply_patch", "namespace", "tool_search", "computer", "web_search"}
 )
+# https://docs.aws.amazon.com/bedrock/latest/userguide/web-search.html#web-search-regions (2026-12-23)
+BEDROCK_RUNTIME_WEB_SEARCH_REGIONS: Final = frozenset({"us-east-1", "us-east-2", "us-west-2", "us-gov-west-1"})
 BEDROCK_RUNTIME_UNSUPPORTED_RESPONSE_PARAMS: Final = frozenset({"background"})
 REMOTE_IMAGE_URL_SCHEMES: Final = ("http://", "https://")
 IMAGE_BLOCK_KEYS: Final = ("content", "output")
@@ -213,6 +217,32 @@ def _without_top_p_kimi_k3_rejects(
     return {key: value for key, value in params.items() if key != "top_p"}
 
 
+def _without_unsupported_tools(
+    params: Mapping[str, object], supported_types: frozenset[str]
+) -> dict[str, object]:  # mutable-ok: becomes the request params handed to the OpenAI transform
+    tools: Final = params.get("tools")
+    if not isinstance(tools, list):
+        return dict(params)
+    kept, dropped_types = drop_unsupported_tools(tools, supported_types)
+    if not dropped_types:
+        return dict(params)
+    verbose_logger.warning(
+        "Bedrock Runtime Responses API: dropping unsupported tool type(s) %s (supported: %s).",
+        list(dropped_types),
+        sorted(supported_types),
+    )
+    without_tools: Final = {key: value for key, value in params.items() if key != "tools"}
+    if not kept:
+        return without_tools
+    return {**without_tools, "tools": list(kept)}
+
+
+def _tool_types_supported_in(region: str) -> frozenset[str]:
+    if region in BEDROCK_RUNTIME_WEB_SEARCH_REGIONS:
+        return BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES
+    return BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES - {"web_search"}
+
+
 class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
     """Responses API config for the OpenAI models on the bedrock-runtime endpoint."""
 
@@ -258,6 +288,12 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
 
     def _region_name(self, params: Mapping[str, object]) -> str:
         return self._get_aws_region_name(optional_params=dict(params), model=None)
+
+    def _source_region(self, litellm_params: GenericLiteLLMParams) -> str:
+        params: Final = dict(litellm_params)
+        return get_bedrock_host_region(self.get_complete_url(litellm_params.api_base, params)) or self._region_name(
+            params
+        )
 
     def get_complete_url(
         self,
@@ -360,21 +396,7 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         params: Final = _without_top_p_kimi_k3_rejects(
             _without_disabled_reasoning_effort(supported, model, drop_params), model, drop_params
         )
-        tools: Final = params.get("tools")
-        if not isinstance(tools, list):
-            return params
-        kept, dropped_types = drop_unsupported_tools(tools, BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES)
-        if not dropped_types:
-            return params
-        verbose_logger.warning(
-            "Bedrock Runtime Responses API: dropping unsupported tool type(s) %s (supported: %s).",
-            list(dropped_types),
-            sorted(BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES),
-        )
-        without_tools: Final = {key: value for key, value in params.items() if key != "tools"}
-        if not kept:
-            return without_tools
-        return {**without_tools, "tools": list(kept)}
+        return _without_unsupported_tools(params, BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES)
 
     def transform_responses_api_request(
         self,
@@ -430,7 +452,9 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         return super().transform_responses_api_request(
             model=_without_chat_completions_route(model),
             input=normalized_input,
-            response_api_optional_request_params=response_api_optional_request_params,
+            response_api_optional_request_params=_without_unsupported_tools(
+                response_api_optional_request_params, _tool_types_supported_in(self._source_region(litellm_params))
+            ),
             litellm_params=litellm_params,
             headers=headers,
         )
