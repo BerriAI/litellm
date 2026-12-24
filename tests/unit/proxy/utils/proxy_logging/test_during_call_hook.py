@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 import litellm
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
@@ -151,3 +152,24 @@ async def test_a_during_call_filter_passes_a_clean_request_fallbacks_entry(
         call_type="acompletion",
     )
     assert out is data
+
+
+class _KeywordModeration(CustomLogger):
+    async def async_moderation_hook(self, data, user_api_key_dict, call_type):
+        if "pineapple" in str(data.get("messages")):
+            raise HTTPException(status_code=400, detail="flagged by moderation")
+
+
+@pytest.mark.asyncio
+async def test_a_moderation_callback_that_is_no_guardrail_checks_a_request_fallbacks_entry(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [_KeywordModeration()])
+
+    with pytest.raises(HTTPException) as refused:
+        await proxy_logging.during_call_hook(
+            data=_request_with_fallback_entry("tell me about pineapple"),
+            user_api_key_dict=make_user_api_key_auth(),
+            call_type="acompletion",
+        )
+    assert refused.value.detail == "flagged by moderation"

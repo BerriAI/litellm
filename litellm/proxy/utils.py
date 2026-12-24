@@ -2667,6 +2667,7 @@ class _PreCallRun:
     latest: dict[str, object] | None  # mutable-ok: the request as the callbacks have left it so far
     pipeline_managed: frozenset[str] = frozenset()
     deferred: SensitiveDataRouteException | None = None
+    persist_reroute: bool = True
     parallel: list[tuple[CustomGuardrail, list[object]]] = field(  # mutable-ok: parallel results in list order
         default_factory=list
     )
@@ -4180,6 +4181,7 @@ class ProxyLogging:
         guardrails_only: bool = False,
         skip_guardrails: bool = False,
         endpoint_type: EndpointType = EndpointType.GENERIC,
+        persist_reroute: bool = True,
     ) -> None:
         pass
 
@@ -4192,6 +4194,7 @@ class ProxyLogging:
         guardrails_only: bool = False,
         skip_guardrails: bool = False,
         endpoint_type: EndpointType = EndpointType.GENERIC,
+        persist_reroute: bool = True,
     ) -> dict:
         pass
 
@@ -4203,6 +4206,7 @@ class ProxyLogging:
         guardrails_only: bool = False,
         skip_guardrails: bool = False,
         endpoint_type: EndpointType = EndpointType.GENERIC,
+        persist_reroute: bool = True,
     ) -> dict | None:
         """
         Allows users to modify/reject the incoming request to the proxy, without having to deal with parsing Request body.
@@ -4215,6 +4219,9 @@ class ProxyLogging:
         With ``guardrails_only`` the walk is limited to guardrails and guardrail pipelines: rate
         limiting, budget accounting, prompt templates and hanging-request alerting are skipped.
         Use it to scan a payload that is not itself a request, such as one record of a batch file.
+
+        With ``persist_reroute`` off, a sensitive-data reroute changes only this payload's model: the
+        session keeps its routing and the request's metadata is not marked as rerouted.
         """
         verbose_proxy_logger.debug("Inside Proxy Logging Pre-call hook!")
 
@@ -4296,6 +4303,7 @@ class ProxyLogging:
                 endpoint_type=endpoint_type,
                 raw_request_snapshot=raw_request_snapshot,
                 latest=data,
+                persist_reroute=persist_reroute,
             )
         )
         if checked is None or guardrails_only or skip_guardrails:
@@ -4312,6 +4320,7 @@ class ProxyLogging:
                 call_type=call_type,
                 guardrails_only=True,
                 endpoint_type=endpoint_type,
+                persist_reroute=False,
             )
 
         return await scan_request_fallback_entries(checked, scan_fallback_entry)
@@ -4370,7 +4379,9 @@ class ProxyLogging:
                 self._process_guardrail_metadata(run.latest, skip_guardrails=run.skip_guardrails)
             return run.latest
         except SensitiveDataRouteException as e:
-            rerouted: Final = await self._handle_sensitive_data_route_exception(e, run.latest, run.user_api_key_dict)
+            rerouted: Final = await self._handle_sensitive_data_route_exception(
+                e, run.latest, run.user_api_key_dict, persist=run.persist_reroute
+            )
             if rerouted is not None:
                 self._process_guardrail_metadata(rerouted, skip_guardrails=run.skip_guardrails)
             return rerouted
@@ -4447,7 +4458,9 @@ class ProxyLogging:
         data: Final = _request_dict(fields[Field.deprecated_kwargs])
         if run.deferred is None or data is None:
             return fields
-        rerouted: Final = await self._handle_sensitive_data_route_exception(run.deferred, data, run.user_api_key_dict)
+        rerouted: Final = await self._handle_sensitive_data_route_exception(
+            run.deferred, data, run.user_api_key_dict, persist=run.persist_reroute
+        )
         run.latest = rerouted
         return apply_patch(fields, Patch().set(Field.deprecated_kwargs, rerouted))
 
@@ -4492,6 +4505,8 @@ class ProxyLogging:
         exc: SensitiveDataRouteException,
         data: dict | None,
         user_api_key_dict: UserAPIKeyAuth | None,
+        *,
+        persist: bool = True,
     ) -> dict | None:
         """
         Handle SensitiveDataRouteException by rerouting the current request to
@@ -4500,6 +4515,8 @@ class ProxyLogging:
         """
         if data is None:
             return None
+        if not persist:
+            return {**data, "model": exc.route_to_model}
 
         verbose_proxy_logger.info(
             "SensitiveDataRouteException caught: session_id=%s route_to_model=%s guardrail=%s sticky=%s",
@@ -5055,7 +5072,35 @@ class ProxyLogging:
         caps: Final = ProxyLogging.callback_capabilities()
         if not caps.has_guardrail and not caps.has_moderation_override and not caps.has_v2:
             return data
-        subscribers: Final = hook_subscribers(Hook.during_call, litellm.callbacks, include_v2=not guardrails_only)
+        await self._run_during_call(
+            data, user_api_key_dict, call_type, include_v2=not guardrails_only, guardrails_only=guardrails_only
+        )
+        if not guardrails_only and self._checks_fallback_entries_during_call(data, caps):
+            _ = await scan_request_fallback_entries(
+                data,
+                lambda entry_request: self._run_during_call(
+                    entry_request, user_api_key_dict, call_type, include_v2=False, guardrails_only=False
+                ),
+            )
+        return data
+
+    def _checks_fallback_entries_during_call(self, data: Mapping[str, object], caps: _CallbackCapabilities) -> bool:
+        if not has_content_fallback_entries(data):
+            return False
+        return caps.has_moderation_override or self.request_has_pre_call_guardrails(
+            data, GuardrailEventHooks.during_call
+        )
+
+    async def _run_during_call(
+        self,
+        data: dict[str, object],  # mutable-ok: the request payload the during-call hooks read and edit
+        user_api_key_dict: UserAPIKeyAuth | None,
+        call_type: CallTypesLiteral,
+        *,
+        include_v2: bool,
+        guardrails_only: bool,
+    ) -> None:
+        subscribers: Final = hook_subscribers(Hook.during_call, litellm.callbacks, include_v2=include_v2)
 
         def start(callback: object, request: object) -> Awaitable[object] | None:
             return self._start_during_call(callback, request, user_api_key_dict, call_type, guardrails_only)
@@ -5063,21 +5108,6 @@ class ProxyLogging:
         _ = kwargs_after(
             raise_v2_abort(await run_subscribers(subscribers, KwargsFields(data, PROXY_REQUEST_KEYS), start))
         )
-        if (
-            not guardrails_only
-            and has_content_fallback_entries(data)
-            and self.request_has_pre_call_guardrails(data, GuardrailEventHooks.during_call)
-        ):
-            _ = await scan_request_fallback_entries(
-                data,
-                lambda entry_request: self.during_call_hook(
-                    data=entry_request,
-                    user_api_key_dict=user_api_key_dict,
-                    call_type=call_type,
-                    guardrails_only=True,
-                ),
-            )
-        return data
 
     def _start_during_call(
         self,

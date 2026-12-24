@@ -29,7 +29,7 @@ from pydantic import BaseModel, TypeAdapter
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching import DualCache
-from litellm.cost.shared.guardrail_cost import proxy_recorded, proxy_recorded_entries
+from litellm.cost.shared.guardrail_cost import proxy_recorded, proxy_recorded_entries, with_guardrail_entry
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -2307,12 +2307,28 @@ def _unit_costs(entry: StandardLoggingGuardrailInformation) -> Mapping[str, floa
     return entry["guardrail_cost_by_unit"]
 
 
-def _folded_entry(
+def _duration(entry: StandardLoggingGuardrailInformation) -> float | None:
+    if "duration" not in entry:
+        return None
+    return entry["duration"]
+
+
+def _masked_counts(entry: StandardLoggingGuardrailInformation) -> Mapping[str, int] | None:
+    if "masked_entity_count" not in entry:
+        return None
+    return entry["masked_entity_count"]
+
+
+def _mode(entry: StandardLoggingGuardrailInformation) -> object:
+    if "guardrail_mode" not in entry:
+        return None
+    return entry["guardrail_mode"]
+
+
+def _run_totals(
     earlier: StandardLoggingGuardrailInformation, later: StandardLoggingGuardrailInformation
 ) -> StandardLoggingGuardrailInformation:
-    timed: Final = later | StandardLoggingGuardrailInformation(
-        start_time=earlier.get("start_time"), duration=_summed(earlier.get("duration"), later.get("duration"))
-    )
+    timed: Final = StandardLoggingGuardrailInformation(duration=_summed(_duration(earlier), _duration(later)))
     if "guardrail_usage" not in earlier and "guardrail_usage" not in later:
         return timed
     return timed | StandardLoggingGuardrailInformation(
@@ -2320,6 +2336,29 @@ def _folded_entry(
         guardrail_cost=_summed(_cost(earlier), _cost(later)),
         guardrail_cost_by_unit=_summed_unit_costs(_unit_costs(earlier), _unit_costs(later)),
     )
+
+
+def _folded_entry(
+    earlier: StandardLoggingGuardrailInformation, later: StandardLoggingGuardrailInformation
+) -> StandardLoggingGuardrailInformation:
+    return (
+        later | StandardLoggingGuardrailInformation(start_time=earlier.get("start_time")) | _run_totals(earlier, later)
+    )
+
+
+def _rewrite_guardrail_logs(
+    request_data: Mapping[str, object], rewrite: Callable[[Sequence[object]], tuple[object, ...]]
+) -> None:
+    logging_obj: Final = request_data.get("litellm_logging_obj")
+    model_call_details: Final = as_str_mapping(attribute_or_none(logging_obj, "model_call_details"))
+    metadata_dicts: Final = (
+        request_data.get(get_metadata_variable_name_from_kwargs(request_data)),
+        _metadata_in(attribute_or_none(logging_obj, "litellm_params")),
+        _metadata_in(None if model_call_details is None else model_call_details.get("litellm_params")),
+    )
+    for metadata in metadata_dicts:
+        if (log := _guardrail_log_in(metadata)) is not None:
+            log[:] = rewrite(log)
 
 
 def fold_guardrail_log_entries(
@@ -2330,18 +2369,40 @@ def fold_guardrail_log_entries(
     summed: Final = _folded_entry(earlier, later)
     # Scans the proxy recorded stay proxy-recorded once folded, so a failed request still bills them.
     folded: Final = proxy_recorded(summed) if len(proxy_recorded_entries((earlier, later))) == 2 else summed
-    logging_obj: Final = request_data.get("litellm_logging_obj")
-    model_call_details: Final = as_str_mapping(attribute_or_none(logging_obj, "model_call_details"))
-    metadata_dicts: Final = (
-        request_data.get(get_metadata_variable_name_from_kwargs(request_data)),
-        _metadata_in(attribute_or_none(logging_obj, "litellm_params")),
-        _metadata_in(None if model_call_details is None else model_call_details.get("litellm_params")),
+    _rewrite_guardrail_logs(
+        request_data, lambda log: tuple(folded if entry is later else entry for entry in log if entry is not earlier)
     )
-    logs: Final = tuple(_guardrail_log_in(metadata) for metadata in metadata_dicts)
-    for log in logs:
-        if log is not None:
-            log[:] = tuple(folded if entry is later else entry for entry in log if entry is not earlier)
     return folded
+
+
+def _same_guardrail_run(entry: StandardLoggingGuardrailInformation, run: StandardLoggingGuardrailInformation) -> bool:
+    return _name(entry) == _name(run) and _mode(entry) == _mode(run)
+
+
+def _with_run_added(
+    record: StandardLoggingGuardrailInformation, run: StandardLoggingGuardrailInformation
+) -> StandardLoggingGuardrailInformation:
+    masked: Final = (_masked_counts(record), _masked_counts(run))
+    totals: Final = record | _run_totals(record, run)
+    if masked == (None, None):
+        return totals
+    return totals | StandardLoggingGuardrailInformation(masked_entity_count=_summed_usage(*masked))
+
+
+def add_guardrail_run_to_request_log(
+    request_data: dict[str, object],  # mutable-ok: the request whose guardrail log the run joins
+    run: StandardLoggingGuardrailInformation,
+) -> None:
+    record: Final = next(
+        (entry for entry in reversed(guardrail_log_entries(request_data)) if _same_guardrail_run(entry, run)), None
+    )
+    if record is None:
+        with_guardrail_entry(get_or_create_metadata_bucket(request_data)[1], run)
+        _sync_guardrail_info_to_logging_obj(request_data, request_data.get("litellm_logging_obj"))
+        return
+    added: Final = _with_run_added(record, run)
+    combined: Final = proxy_recorded(added) if proxy_recorded_entries(record) else added
+    _rewrite_guardrail_logs(request_data, lambda log: tuple(combined if entry is record else entry for entry in log))
 
 
 def _sync_guardrail_info_to_logging_obj(request_data: dict, logging_obj: object) -> None:

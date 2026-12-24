@@ -335,6 +335,18 @@ async def test_an_entry_whose_messages_is_not_a_list_is_refused_with_a_clear_err
 
 
 @pytest.mark.asyncio
+async def test_an_entry_whose_extra_body_messages_is_not_a_list_is_refused_with_a_clear_error() -> None:
+    scanner: Final = _RecordingScanner()
+    with pytest.raises(HTTPException) as refused:
+        await scan_request_fallback_entries(
+            _request(fallbacks=[{"model": "backup", "extra_body": {"messages": "hi"}}]), scanner
+        )
+    assert refused.value.status_code == 400
+    assert "must be a list of messages" in str(refused.value.detail)
+    assert scanner.inputs == []
+
+
+@pytest.mark.asyncio
 async def test_a_text_field_litellm_does_not_know_counts_as_content() -> None:
     scanner: Final = _RecordingScanner()
     entry: Final = {"model": "backup", "contents": [{"parts": [{"text": f"tell me about {BLOCKED_WORD}"}]}]}
@@ -395,8 +407,26 @@ async def test_content_entries_up_to_the_limit_are_each_scanned() -> None:
     assert [scan_input["model"] for scan_input in scanner.inputs] == [entry["model"] for entry in entries]
 
 
+class _LoggingObj:
+    def __init__(self) -> None:
+        self.litellm_params: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: the logger's own params
+        self.model_call_details: Final[dict[str, object]] = {}  # mutable-ok: the logger's own details
+
+
+def _filter_run(duration: float, units: int, cost: float, masked: int) -> dict[str, object]:  # mutable-ok: a log record
+    return {
+        "guardrail_name": "filter",
+        "guardrail_mode": "pre_call",
+        "guardrail_status": "success",
+        "duration": duration,
+        "guardrail_usage": {"text_units": units},
+        "guardrail_cost": cost,
+        "masked_entity_count": {"fruit": masked},
+    }
+
+
 class _LoggingScanner:
-    """Writes guardrail log records and a token map into the metadata it is handed, and keeps what it saw."""
+    """Logs a priced run of the request's guardrail and of one more guardrail, and mints a token map."""
 
     def __init__(self) -> None:
         self.inputs: Final[list[dict[str, object]]] = []  # mutable-ok: records each scan input
@@ -405,22 +435,21 @@ class _LoggingScanner:
         self.inputs.append(scan_input)
         metadata: Final = scan_input["metadata"]
         assert isinstance(metadata, dict)
-        metadata.setdefault("standard_logging_guardrail_information", []).append({"guardrail_name": "entry-scan"})
+        log: Final = metadata.setdefault("standard_logging_guardrail_information", [])
+        log.extend([_filter_run(0.25, 2, 0.5, 2), {"guardrail_name": "entry-only", "guardrail_mode": "pre_call"}])
         metadata.setdefault("_pre_call_executed_guardrails", []).append("entry-scan")
         metadata.setdefault("pii_tokens", {})["<PERSON_9>"] = "Margaret"
         return scan_input
 
 
 @pytest.mark.asyncio
-async def test_an_entry_scan_leaves_the_requests_logging_untouched_and_keeps_other_metadata() -> None:
-    logging_obj: Final = object()
+async def test_an_entry_scans_guardrail_runs_are_billed_in_the_requests_records_and_its_logger() -> None:
+    request_record: Final = _filter_run(0.5, 1, 0.25, 1)
+    logging_obj: Final = _LoggingObj()
+    logging_obj.litellm_params["metadata"] = {"standard_logging_guardrail_information": [request_record]}
     raw_request: Final = {"body": {"model": "primary"}}
-    request_metadata: Final = {
-        "standard_logging_guardrail_information": [{"guardrail_name": "request-scan"}],
-        "_pre_call_executed_guardrails": ["request-scan"],
-    }
     request: Final = _request(
-        metadata=copy.deepcopy(request_metadata),
+        metadata={"standard_logging_guardrail_information": [request_record], "_pre_call_executed_guardrails": ["f"]},
         litellm_logging_obj=logging_obj,
         proxy_server_request=raw_request,
         fallbacks=[_entry("backup", CLEAN_MESSAGES)],
@@ -431,8 +460,15 @@ async def test_an_entry_scan_leaves_the_requests_logging_untouched_and_keeps_oth
     assert "litellm_logging_obj" not in scan_input
     assert scan_input["proxy_server_request"] is raw_request
     assert rebuilt["litellm_logging_obj"] is logging_obj
-    assert rebuilt["metadata"] == {**request_metadata, "pii_tokens": {"<PERSON_9>": "Margaret"}}
-    assert request["metadata"] == rebuilt["metadata"]
+    filter_record, entry_only = rebuilt["metadata"]["standard_logging_guardrail_information"]
+    assert {key: filter_record[key] for key in _filter_run(0, 0, 0, 0)} == _filter_run(0.75, 3, 0.75, 3)
+    assert entry_only == {"guardrail_name": "entry-only", "guardrail_mode": "pre_call"}
+    assert rebuilt["metadata"]["_pre_call_executed_guardrails"] == ["f"]
+    assert rebuilt["metadata"]["pii_tokens"] == {"<PERSON_9>": "Margaret"}
+    assert logging_obj.litellm_params["metadata"]["standard_logging_guardrail_information"] == [
+        filter_record,
+        entry_only,
+    ]
 
 
 class _BlockingLoggingScanner:
@@ -455,12 +491,6 @@ async def test_a_blocking_entry_scan_leaves_its_guardrail_record_on_the_request(
         {"status": "success"},
         {"status": "guardrail_intervened"},
     ]
-
-
-class _LoggingObj:
-    def __init__(self) -> None:
-        self.litellm_params: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: the logger's own params
-        self.model_call_details: Final[dict[str, object]] = {}  # mutable-ok: the logger's own details
 
 
 @pytest.mark.asyncio

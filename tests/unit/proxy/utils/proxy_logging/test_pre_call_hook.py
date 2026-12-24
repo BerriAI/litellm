@@ -15,7 +15,9 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
+from litellm.proxy.hooks.sensitive_data_routing import PROXY_SensitiveDataRoutingHandler
 from litellm.proxy.utils import ProxyLogging
+from litellm.redis.stores.sensitive_route_pins import SensitiveRoutePinStore
 from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
 from litellm.types.utils import CallTypesLiteral
 
@@ -1189,3 +1191,65 @@ async def test_a_token_a_guardrail_mints_for_a_fallbacks_entry_stays_in_the_requ
     (entry,) = out["fallbacks"]
     assert entry["messages"] == [{"role": "user", "content": "My colleague <PERSON_1> will join"}]
     assert out["metadata"]["pii_tokens"] == {"<PERSON_1>": "Margaret"}
+
+
+class _SensitiveRouteGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="sensitive-route", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        if "Margaret" in str(data["messages"]):
+            self.raise_sensitive_data_route_exception(route_to_model="onprem-chat", request_data=data)
+        return data
+
+
+class _RecordedRoutePins:
+    def __init__(self) -> None:
+        self.pins: Final[dict[tuple[str, str], str]] = {}  # mutable-ok: the pins the handler saved
+
+    async def get(self, tenant: str, session_id: str, default_ttl_seconds: float) -> str | None:
+        return self.pins.get((tenant, session_id))
+
+    async def set(self, tenant: str, session_id: str, model: str, ttl_seconds: float) -> None:
+        self.pins[(tenant, session_id)] = model
+
+
+@pytest.mark.parametrize(
+    ("top_level_text", "fallback_text", "expected_model", "expected_entry_model", "expected_pins"),
+    [
+        ("hello there", "My colleague Margaret will join", "primary-chat", "onprem-chat", set()),
+        ("My colleague Margaret will join", "hello there", "onprem-chat", "backup-chat", {"onprem-chat"}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_sensitive_data_reroute_of_a_fallbacks_entry_stays_on_that_entry(
+    proxy_logging,
+    make_user_api_key_auth,
+    monkeypatch,
+    top_level_text: str,
+    fallback_text: str,
+    expected_model: str,
+    expected_entry_model: str,
+    expected_pins: set[str],
+):
+    pins: Final = _RecordedRoutePins()
+    monkeypatch.setattr(litellm, "callbacks", [_SensitiveRouteGuardrail()])
+    monkeypatch.setitem(
+        proxy_logging.proxy_hook_mapping,
+        "sensitive_data_routing",
+        PROXY_SensitiveDataRoutingHandler(internal_usage_cache=MagicMock(), route_pins=SensitiveRoutePinStore(pins)),
+    )
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    data: Final = {
+        **_request_with_fallback_entry(fallback_text),
+        "messages": [{"role": "user", "content": top_level_text}],
+        "metadata": {"session_id": "session-1"},
+    }
+
+    out: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(), data=data, call_type="acompletion"
+    )
+    assert out["model"] == expected_model
+    assert out["fallbacks"][0]["model"] == expected_entry_model
+    assert set(pins.pins.values()) == expected_pins
+    assert ("sensitive_data_routing_applied" in out["metadata"]) is bool(expected_pins)

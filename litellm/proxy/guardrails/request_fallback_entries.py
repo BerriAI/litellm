@@ -18,6 +18,8 @@ from litellm.integrations.custom_guardrail import (
     MCP_SERVER_GUARDRAILS_KEY,
     PRE_CALL_CONTENT_KEYS,
     _sync_guardrail_info_to_logging_obj,  # pyright: ignore[reportPrivateUsage]  # share the guardrail logging bridge
+    add_guardrail_run_to_request_log,
+    guardrail_log_entries,
 )
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, independent_snapshot
 from litellm.proxy.auth.auth_utils import REQUEST_FALLBACK_FIELDS, ROUTER_SETTINGS_OVERRIDE_FIELD
@@ -265,6 +267,8 @@ async def _scan_once(
         raise
     scanned: Final = scan_input if result is None else result
     _adopt_scan_metadata(request, scanned, with_log_records=False)
+    for run in guardrail_log_entries(scanned)[len(guardrail_log_entries(request)) :]:
+        add_guardrail_run_to_request_log(request, run)
     rerouted: Final = {"model": scanned["model"]} if scanned.get("model", sent_model) != sent_model else {}
     return _Scanned(scanned=scanned, rerouted=rerouted)
 
@@ -312,6 +316,11 @@ def _too_many_entries(count: int) -> HTTPException:
     )
 
 
+def _entry_messages(targets: Sequence[Mapping[str, object]]) -> Iterator[object]:
+    for target in targets:
+        yield from (source["messages"] for source in (target, _extra_body_content(target)) if "messages" in source)
+
+
 def _malformed_messages() -> HTTPException:
     return HTTPException(
         status_code=400,
@@ -328,7 +337,7 @@ async def scan_request_fallback_entries(
         return request
     if len(targets) > MAX_SCANNED_FALLBACK_ENTRIES:
         raise _too_many_entries(len(targets))
-    if any("messages" in target and not isinstance(target["messages"], list) for target in targets):
+    if any(not isinstance(messages, list) for messages in _entry_messages(targets)):
         raise _malformed_messages()
     state: _ScanState = _ScanState(request, MappingProxyType({}))  # rebind-ok: each scan adds its entry
     for target in targets:
