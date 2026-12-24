@@ -109,6 +109,9 @@ struct FallbackChain {
     guardrail_blocked_a_retry: bool,
     /// A deployment of the chain failed with a status a retry is due for, or with none.
     a_retry_is_due: bool,
+    /// The routing strategy refused every candidate of one of the chain's tiers, each at its rpm
+    /// or tpm limit: that tier is out only for now.
+    strategy_refused_a_tier: bool,
     /// The order tier the chain's latest hop serves, of whichever group walked it, unset when
     /// that hop is a fallback group.
     last_hop_tier: Option<(String, i64)>,
@@ -124,6 +127,13 @@ impl FallbackChain {
         self.a_retry_is_due |= reached
             && !matches!(&*failed.error, Error::Attempt { failure, .. }
                 if failure.status.is_some_and(|status| !should_retry_status(status)));
+        self.strategy_refused_a_tier |= matches!(
+            &*failed.error,
+            Error::NoHealthyDeployments {
+                request_ids: None,
+                ..
+            }
+        );
     }
 
     fn attempted_targets(&self) -> Vec<FallbackTarget> {
@@ -671,7 +681,9 @@ impl<H: RouterHost> Call<'_, H> {
         // deployment's own answer stays too when no deployment of the chain failed with a status a
         // retry is due for and the chain ends
         // on a tier of this order walk that had none to try and none of its deployments is out
-        // only for now, since no wait makes that tier serve the request.
+        // only for now, since no wait makes that tier serve the request. A tier of the chain whose
+        // candidates the routing strategy all refused (each at its rpm or tpm limit) is out only
+        // for now, so the chain's last error stays.
         let refused_before_any_attempt = raised_while_picking
             && !level.chain.reached_a_deployment
             && matches!(&error, Error::Attempt { failure, .. } if failure.status.is_some());
@@ -686,6 +698,7 @@ impl<H: RouterHost> Call<'_, H> {
             && (refused_before_any_attempt
                 || (failed_on_a_deployment
                     && !level.chain.a_retry_is_due
+                    && !level.chain.strategy_refused_a_tier
                     && match &level.chain.last_hop_tier {
                         Some(tier) if tier.0 == order_group => {
                             !self.is_out_for_now(&level, tier).await

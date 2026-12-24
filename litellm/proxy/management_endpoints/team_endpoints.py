@@ -7856,9 +7856,6 @@ class _TeamDailyActivityScope(NamedTuple):
     api_key_filter: str | list[str] | None  # mutable-ok: downstream daily-activity signatures take str | list unions
 
 
-_EVERY_TEAM_ALIAS_SQL: Final = 'SELECT team_id, team_alias FROM "LiteLLM_TeamTable"'
-
-
 class _TeamAliasRow(TypedDict):
     team_id: ReadOnly[str]
     team_alias: ReadOnly[str | None]
@@ -7870,7 +7867,7 @@ _TEAM_ALIAS_ROWS: Final = TypeAdapter(tuple[_TeamAliasRow, ...])
 async def _alias_metadata_of_every_team(
     prisma_client: PrismaClient,
 ) -> dict[str, dict[str, object]]:  # mutable-ok: entity_metadata_field shape
-    rows: Final = _TEAM_ALIAS_ROWS.validate_python(await prisma_client.db.query_raw(_EVERY_TEAM_ALIAS_SQL))
+    rows: Final = _TEAM_ALIAS_ROWS.validate_python(await _team_db(prisma_client).group_by(by=["team_id", "team_alias"]))
     return {row["team_id"]: {"team_alias": row["team_alias"]} for row in rows}
 
 
