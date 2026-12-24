@@ -61,6 +61,7 @@ from litellm.litellm_core_utils.core_helpers import (
     str_param,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import (
+    ProviderApiBaseOriginError,
     declared_authenticating_provider,
     get_provider_affinity_header,
 )
@@ -1572,6 +1573,8 @@ def _resolve_prompt_swapped_provider(
         original_provider: Final = (
             custom_llm_provider or litellm.get_llm_provider(model=original_model, litellm_params=litellm_params)[1]
         )
+    except ProviderApiBaseOriginError:
+        raise
     except litellm.BadRequestError:
         return swapped_provider
     if swapped_provider == original_provider:

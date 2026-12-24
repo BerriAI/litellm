@@ -18298,6 +18298,30 @@ def only_the_openai_key_is_set(monkeypatch: pytest.MonkeyPatch) -> str:
     return "openai-canary"
 
 
+_KNOWN_PROVIDER_HOST_OVER_HTTP: Final = "http://api.groq.com/openai/v1"
+
+
+@pytest.mark.parametrize(
+    "moderate",
+    (
+        lambda: litellm.moderation(input="hi", model="omni-moderation-latest", api_base=_KNOWN_PROVIDER_HOST_OVER_HTTP),
+        lambda: asyncio.run(
+            litellm.amoderation(input="hi", model="omni-moderation-latest", api_base=_KNOWN_PROVIDER_HOST_OVER_HTTP)
+        ),
+    ),
+    ids=("sync", "async"),
+)
+def test_moderation_on_a_known_provider_host_over_http_sends_nothing(
+    only_the_openai_key_is_set: str, moderate: Callable[[], object]
+):
+    with respx.mock(assert_all_called=False) as upstream:
+        route: Final = upstream.route().respond(200, json=dict(_MODERATION_RESPONSE))
+        with pytest.raises(litellm.BadRequestError, match="another scheme or port"):
+            moderate()
+
+    assert route.call_count == 0
+
+
 @pytest.mark.parametrize("moderate", (_moderate_sync, _moderate_async), ids=("sync", "async"))
 def test_moderation_for_another_provider_without_its_key_never_sends_the_openai_key(
     only_the_openai_key_is_set: str, moderate: Callable[[str], object]

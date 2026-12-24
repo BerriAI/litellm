@@ -566,6 +566,20 @@ def test_resolve_prompt_swapped_provider_raises_cross_provider_with_credentials(
         )
 
 
+def test_resolve_prompt_swapped_provider_keeps_refusing_a_known_provider_host_over_http():
+    import litellm
+    from litellm.responses.main import _resolve_prompt_swapped_provider
+
+    with pytest.raises(litellm.BadRequestError, match="another scheme or port"):
+        _resolve_prompt_swapped_provider(
+            original_model="some-model",
+            swapped_model="openai/gpt-4o-mini",
+            custom_llm_provider="",
+            kwargs={"api_base": "http://api.groq.com/openai/v1"},
+            prompt_id="p1",
+        )
+
+
 def test_resolve_prompt_swapped_provider_allows_swap_without_credentials():
     from litellm.responses.main import _resolve_prompt_swapped_provider
 

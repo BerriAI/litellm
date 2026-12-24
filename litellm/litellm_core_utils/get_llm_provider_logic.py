@@ -25,6 +25,10 @@ from ..types.router import GenericLiteLLMParams, LiteLLM_Params
 _DEFAULT_PORT_BY_SCHEME: Final = MappingProxyType({"http": 80, "https": 443})
 
 
+class ProviderApiBaseOriginError(litellm.exceptions.BadRequestError):
+    pass
+
+
 def _get_together_ai_api_key() -> str | None:
     return next(filter(None, (get_secret_str(name) for name in TOGETHER_AI_API_KEY_ENV_VARS)), None)
 
@@ -345,7 +349,7 @@ def _get_llm_provider(
             for endpoint in litellm.openai_compatible_endpoints:
                 if _endpoint_matches_api_base(endpoint, api_base):
                     if not _shares_endpoint_origin(endpoint, api_base):
-                        raise litellm.exceptions.BadRequestError(
+                        raise ProviderApiBaseOriginError(
                             message=(
                                 "This api_base reaches a known provider's host on another scheme or port, so LiteLLM "
                                 "will not pick that provider or send its key there. Use the provider's https URL on "
