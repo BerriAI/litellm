@@ -331,8 +331,9 @@ async def test_key_list_returns_each_tied_key_once_across_pages(
         await table.delete_many(where={"token": {"in": tokens}})
 
 
+@pytest.mark.parametrize("field", ("spend", "user_id"))
 async def test_key_list_returns_each_archive_of_one_token_once_across_pages(
-    gateway: Gateway, db: ManagementDatabase, resources: ScratchResources
+    field: str, gateway: Gateway, db: ManagementDatabase, resources: ScratchResources
 ) -> None:
     table: Final = DeletedVerificationTokenRepository(db.prisma).table
     token: Final = hash_token(resources.prefix)
@@ -348,7 +349,7 @@ async def test_key_list_returns_each_archive_of_one_token_once_across_pages(
                 params={
                     "key_alias": resources.prefix,
                     "status": "deleted",
-                    "sort_by": "spend",
+                    "sort_by": field,
                     "return_full_object": "true",
                     "size": "2",
                     "page": str(page),
@@ -357,7 +358,8 @@ async def test_key_list_returns_each_archive_of_one_token_once_across_pages(
             for page in (1, 2, 3)
         ]
         assert all(page.status_code == 200 for page in pages), [page.text for page in pages]
-        assert [key["id"] for page in pages for key in page.json()["keys"]] == ids
+        keys: Final = chain.from_iterable(page.json()["keys"] for page in pages)
+        assert [key["id"] for key in keys] == ids
     finally:
         await table.delete_many(where={"token": token})
 

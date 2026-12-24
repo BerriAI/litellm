@@ -8762,6 +8762,7 @@ async def _find_keys_page(
     skip: int,
     take: int,
     order: Mapping[str, object] | Sequence[Mapping[str, object]],
+    ownerless_order: Sequence[Mapping[str, object]],
     include: Mapping[str, object] | None = None,
 ) -> Sequence[_KeyRowT]:
     """Sorting by ``user_id`` counts both NULL and empty owners as ownerless and pages them last."""
@@ -8776,7 +8777,7 @@ async def _find_keys_page(
         where={"AND": [where, {"OR": [{"user_id": None}, {"user_id": ""}]}]},
         skip=max(skip - owned_count, 0),
         take=take - len(owned),
-        order={"token": "asc"},
+        order=ownerless_order,
         include=include,
     )
     return (*owned, *ownerless)
@@ -9044,6 +9045,7 @@ async def list_key_helper(
                 ),
                 {"id": "asc"},
             ],
+            ownerless_order=[{"token": "asc"}, {"id": "asc"}],
         )
     else:
         keys = await _find_keys_page(
@@ -9060,6 +9062,7 @@ async def list_key_helper(
                     {"token": "desc"},  # fallback sort
                 ]
             ),
+            ownerless_order=[{"token": "asc"}],
             include={"object_permission": True, "litellm_budget_table": True},
         )
 
