@@ -1688,6 +1688,23 @@ class TestARenewalStoppedMidSave:
 
         assert fake.entries == {}
 
+    def test_a_recovery_whose_staged_write_the_keychain_refused_still_stamps_the_token_file(
+        self, renewal_stopped_at
+    ):
+        """Once the live entry holds the recovered secret no later read sees the recovery as pending, so the stamp
+        has to land then, or a logout that cannot reach the keychain leaves a note that pairs with nothing."""
+        fake = renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
+        fake.refused = frozenset((KEYRING_STAGING_ACCOUNT,))
+        load_cli_token(vault=KeyringVault())
+        locked = KeyringVault()
+        locked.stopped_answering.set()
+
+        clear_cli_token(vault=locked)
+        fake.refused = frozenset()
+        left = load_cli_token_left_in_keychain(vault=KeyringVault())
+
+        assert (left.key, left.refresh_token) == ("sk-renewed", "rt-renewed")
+
     def test_a_logout_afterwards_leaves_no_credential_behind(self, isolated_home, renewal_stopped_at):
         fake = renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
 
