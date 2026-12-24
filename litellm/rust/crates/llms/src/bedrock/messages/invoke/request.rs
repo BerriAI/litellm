@@ -1154,14 +1154,19 @@ mod tests {
         json!([
             {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;"},
             {"type": "text", "text": "be terse"},
+            {"type": "text", "text": "x-anthropic-billing-header: private"},
             {"type": "text", "text": "leading"}
         ]),
     )]
-    #[case::billing_prefix_without_claude_code_fields_drops(
+    #[case::leading_billing_prefix_without_claude_code_fields_drops(
         "x-anthropic-billing-header: team=qa",
-        json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "leading"}]),
+        json!([
+            {"type": "text", "text": "be terse"},
+            {"type": "text", "text": "x-anthropic-billing-header: private"},
+            {"type": "text", "text": "leading"}
+        ]),
     )]
-    fn only_a_claude_code_billing_block_reaches_bedrock(
+    fn only_a_claude_code_billing_block_leads_the_bedrock_system_prompt(
         #[case] billing: &str,
         #[case] expected: Value,
     ) {

@@ -70,8 +70,8 @@ from claude_code.cli_driver import (
 # Haiku is excluded from this row. See module docstring for the
 # per-cell-aggregator rationale.
 VERTEX_AI_MODELS: Sequence[str] = (
-    "claude-sonnet-5-5-vertex",
-    "claude-opus-5-5-vertex",
+    "claude-sonnet-5-6-vertex",
+    "claude-opus-5-6-vertex",
 )
 
 # Beta header that opts an Anthropic-shape model into the 1M context
