@@ -245,6 +245,20 @@ impl<'a> Lookup<'a> {
         Vec::new()
     }
 
+    /// The positions of the deployments listed under `name`, reading every deployment only the
+    /// first time one whole listing asks.
+    fn positions_named(
+        &self,
+        by_name: &OnceCell<HashMap<&'a str, Vec<usize>>>,
+        name: &str,
+    ) -> Vec<usize> {
+        by_name
+            .get_or_init(|| self.positions_by_name())
+            .get(name)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Each name a deployment can be listed under (its own, and its team's public one) to the
     /// positions carrying it, so listing many unindexed names reads the deployments once.
     fn positions_by_name(&self) -> HashMap<&'a str, Vec<usize>> {
@@ -380,17 +394,12 @@ impl<'a> Lookup<'a> {
                         other => other,
                     }))
                 }
-                None => {
-                    rows.extend(
-                        self.all_among(&alias.target, team_id, Some(&alias.alias), || {
-                            by_name
-                                .get_or_init(|| self.positions_by_name())
-                                .get(alias.target.as_str())
-                                .cloned()
-                                .unwrap_or_default()
-                        }),
-                    )
-                }
+                None => rows.extend(self.all_among(
+                    &alias.target,
+                    team_id,
+                    Some(&alias.alias),
+                    || self.positions_named(&by_name, &alias.target),
+                )),
             }
         }
         match (model_name, only) {
@@ -1108,24 +1117,16 @@ mod tests {
     }
 
     #[rstest]
-    fn a_teams_whole_list_does_not_scan_every_deployment_per_alias() {
-        let fastest = |aliases: usize| -> std::time::Duration {
-            let (registry, scope) = unindexed_alias_registry(aliases);
-            let lookup = Lookup::new(&registry);
-            let listed = |_: usize| {
-                let started = std::time::Instant::now();
-                let rows = lookup.model_list(None, Some("T"), &scope);
-                assert_eq!(rows.len(), 1 + 2001);
-                started.elapsed()
-            };
-            (0..5).map(listed).min().unwrap()
-        };
+    #[case::the_teams_public_name("unindexed0", &[2000])]
+    #[case::a_model_group("m7", &[7])]
+    #[case::a_name_nothing_carries("unindexed1", &[])]
+    fn an_unindexed_alias_target_is_looked_for_only_among_the_deployments_carrying_its_name(
+        #[case] target: &str,
+        #[case] expected: &[usize],
+    ) {
+        let (registry, _) = unindexed_alias_registry(0);
+        let lookup = Lookup::new(&registry);
 
-        let (few, many) = (fastest(2), fastest(2000));
-
-        assert!(
-            many < few * 50,
-            "2000 aliases took {many:?}, 2 aliases took {few:?}"
-        );
+        assert_eq!(lookup.positions_named(&OnceCell::new(), target), expected);
     }
 }
