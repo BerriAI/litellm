@@ -4562,17 +4562,6 @@ def _convert_stringified_numbers(value: object):
     return value
 
 
-_BEDROCK_REGION_PREFIXES: Final = (
-    "us.",
-    "eu.",
-    "apac.",
-    "jp.",
-    "au.",
-    "us-gov.",
-    "global.",
-    "ap-northeast-1.",
-)
-
 _TOKEN_COST_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
 _DERIVED_NATIVE_OUTPUT_FIELDS: Final = frozenset(
     {"supports_native_structured_output", "supports_bedrock_native_structured_output_by_default"}
@@ -4817,7 +4806,10 @@ def _resolve_builtin_model_cost_entry(
     the value names none, for the provider prefix the key itself carries,
     which is what ``get_model_info`` derives when it reads the key back.
     """
-    from litellm.llms.bedrock.common_utils import strip_bedrock_routing_prefix
+    from litellm.llms.bedrock.common_utils import (
+        get_bedrock_cross_region_inference_regions,
+        strip_bedrock_routing_prefix,
+    )
 
     segments: Final = key.split("/")
     match_provider: Final = provider or (segments[0] if len(segments) > 1 and segments[0] in LlmProvidersSet else "")
@@ -4829,8 +4821,12 @@ def _resolve_builtin_model_cost_entry(
     base: Final = (
         strip_bedrock_routing_prefix(prefix_free) if match_provider in ("bedrock", "bedrock_converse") else prefix_free
     )
+    region_prefixes: Final = (
+        *(f"{region}." for region in get_bedrock_cross_region_inference_regions()),
+        "ap-northeast-1.",
+    )
     region_stripped: Final = tuple(
-        base[len(region_prefix) :] for region_prefix in _BEDROCK_REGION_PREFIXES if base.startswith(region_prefix)
+        base[len(region_prefix) :] for region_prefix in region_prefixes if base.startswith(region_prefix)
     )
     stripped: Final = _strip_model_name(model=base, custom_llm_provider=match_provider) if match_provider else base
     row_names: Final = (key, *prefix_stripped, base, stripped)
