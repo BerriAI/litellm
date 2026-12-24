@@ -536,6 +536,9 @@ async def test_oauth2_proxy_auth_preserves_native_identity_and_peer_trust(
         litellm_teamtable: Final = EmptyTable()
         litellm_teammembership: Final = EmptyTable()
 
+        async def query_raw(self, *_: object) -> list[object]:
+            return []
+
     class UserInfoDatabase:
         db: Final = DatabaseTables()
 

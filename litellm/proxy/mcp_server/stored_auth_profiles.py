@@ -144,3 +144,21 @@ def decrypt_auth_profiles(
             for profile in profiles
         ),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedAuthProfiles:
+    """What a registry entry carries. An account whose secret can't be decrypted has none; its calls fail alone."""
+
+    profiles: tuple[MCPAuthProfile, ...] | None  # None never had accounts; () had them all removed
+    unreadable: bool  # the stored set cannot be parsed or was never read, so every assigned call fails
+
+
+def load_auth_profiles(server_id: str, stored: object, *, signing_key: str) -> LoadedAuthProfiles:
+    """One server's stored column as the running server uses it."""
+    if stored is None:
+        return LoadedAuthProfiles(None, unreadable=False)
+    profiles: Final = decrypt_auth_profiles(server_id, stored, signing_key=signing_key)
+    if isinstance(profiles, InvalidAuthProfiles):
+        return LoadedAuthProfiles(None, unreadable=True)
+    return LoadedAuthProfiles(profiles, unreadable=False)

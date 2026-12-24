@@ -4,7 +4,7 @@ import json
 import logging
 import sys
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
@@ -7295,7 +7295,9 @@ _BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS: Final = (
 )
 
 
-def _system_sent_upstream(module_path: str, class_name: str, billing_text: str) -> list[str]:
+def _system_sent_upstream(
+    module_path: str, class_name: str, billing_text: str, texts_ahead: Sequence[str] = ()
+) -> list[str]:
     """The system texts a host config sends for a billing-prefixed block followed by a real prompt."""
     import importlib
 
@@ -7303,21 +7305,22 @@ def _system_sent_upstream(module_path: str, class_name: str, billing_text: str) 
 
     config: Final = getattr(importlib.import_module(module_path), class_name)()
     billing_block: Final = {"type": "text", "text": billing_text}
+    system_blocks: Final = [
+        *({"type": "text", "text": text} for text in texts_ahead),
+        billing_block,
+        {"type": "text", "text": "real system prompt"},
+    ]
     if hasattr(config, "translate_system_message"):
         return [
             block["text"]
-            for block in config.translate_system_message(
-                messages=[
-                    {"role": "system", "content": [billing_block, {"type": "text", "text": "real system prompt"}]}
-                ]
-            )
+            for block in config.translate_system_message(messages=[{"role": "system", "content": system_blocks}])
         ]
     request: Final = config.transform_anthropic_messages_request(
         model="claude-sonnet-4-5",
         messages=[{"role": "user", "content": "hi"}],
         anthropic_messages_optional_request_params={
             "max_tokens": 16,
-            "system": [billing_block, {"type": "text", "text": "real system prompt"}],
+            "system": system_blocks,
         },
         litellm_params=GenericLiteLLMParams(),
         headers={},
@@ -7345,6 +7348,45 @@ def test_bedrock_invoke_keeps_claude_codes_billing_block(module_path, class_name
 def test_vertex_ai_keeps_billing_blocks_out_of_the_cached_system_prefix(module_path, class_name, billing_text):
     """Vertex AI hashes the block into the prompt cache prefix, so each conversation would rewrite the cache."""
     assert _system_sent_upstream(module_path, class_name, billing_text) == ["real system prompt"]
+
+
+@pytest.mark.parametrize(
+    ("module_path", "class_name", "billing_text"),
+    (
+        *((*host, BILLING_HEADER_BLOCK["text"]) for host in _BILLING_KEEPING_HOSTS),
+        *(
+            (*host, billing_text)
+            for host, billing_text in itertools.product(
+                (*_BILLING_KEEPING_HOSTS, *_VERTEX_HOSTS), _BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS
+            )
+        ),
+    ),
+)
+def test_a_billing_prefixed_block_after_the_first_system_block_reaches_the_model(module_path, class_name, billing_text):
+    """Only a block that leads the system prompt is billing metadata. Later text is the caller's instruction."""
+    assert _system_sent_upstream(module_path, class_name, billing_text, texts_ahead=("be terse",)) == [
+        "be terse",
+        billing_text,
+        "real system prompt",
+    ]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), _VERTEX_HOSTS)
+def test_vertex_ai_keeps_claude_codes_billing_block_out_of_the_cached_prefix_after_other_system_text(
+    module_path, class_name
+):
+    """A hook or gateway can put its own text ahead of Claude Code's block, whose cch differs per conversation."""
+    assert _system_sent_upstream(module_path, class_name, BILLING_HEADER_BLOCK["text"], texts_ahead=("be terse",)) == [
+        "be terse",
+        "real system prompt",
+    ]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), _VERTEX_HOSTS)
+def test_vertex_ai_drops_every_billing_block_ahead_of_the_real_system_prompt(module_path, class_name):
+    assert _system_sent_upstream(
+        module_path, class_name, "x-anthropic-billing-header: private", texts_ahead=(BILLING_HEADER_BLOCK["text"],)
+    ) == ["real system prompt"]
 
 
 def test_namespace_tool_flat_nested_tools_are_extracted():
@@ -14364,3 +14406,108 @@ def test_unusable_signature_thinking_block_not_duplicated_across_content_and_thi
     assistant_blocks: Final = result["messages"][1]["content"]
     thinking_blocks: Final = [b for b in assistant_blocks if isinstance(b, dict) and b.get("type") == "thinking"]
     assert thinking_blocks == [{"type": "thinking", "thinking": "Step one"}]
+
+
+_THINKING_BEFORE_TEXT: Final = {"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-1"}
+_THINKING_AFTER_TEXT: Final = {"type": "thinking", "thinking": "Linz or Graz? Linz.", "signature": "sig-2"}
+_REDACTED_AFTER_TEXT: Final = {"type": "redacted_thinking", "data": "redacted-after-the-plan"}
+_INVENTORY_CALL: Final = {
+    "type": "tool_use",
+    "id": "toolu_linz",
+    "name": "get_inventory",
+    "input": {"warehouse": "Linz"},
+}
+
+
+@pytest.mark.parametrize(
+    "written, expected_offsets",
+    [
+        pytest.param(
+            (
+                _THINKING_BEFORE_TEXT,
+                {"type": "text", "text": "I will check Linz first. "},
+                _THINKING_AFTER_TEXT,
+                {"type": "text", "text": "Checking Linz now."},
+                _INVENTORY_CALL,
+            ),
+            [None, 25],
+            id="thinking-text-thinking-text",
+        ),
+        pytest.param(
+            (
+                {"type": "text", "text": "Let me plan. "},
+                _REDACTED_AFTER_TEXT,
+                _THINKING_AFTER_TEXT,
+                _INVENTORY_CALL,
+            ),
+            [13, 13],
+            id="text-then-two-blocks",
+        ),
+        pytest.param(
+            (
+                _THINKING_BEFORE_TEXT,
+                _THINKING_AFTER_TEXT,
+                {"type": "text", "text": "Checking Linz now."},
+                _INVENTORY_CALL,
+            ),
+            [None, None],
+            id="no-thinking-after-text",
+        ),
+    ],
+)
+def test_a_turn_goes_back_to_anthropic_with_thinking_and_text_where_claude_wrote_them(
+    written: tuple[dict[str, object], ...], expected_offsets: list[int | None]
+) -> None:
+    text, _, thinking_blocks, _, tool_calls, _, _, _ = AnthropicConfig().extract_response_content(
+        {"content": copy.deepcopy(list(written))}
+    )
+    assistant: Final = {
+        "role": "assistant",
+        "content": text,
+        "thinking_blocks": thinking_blocks,
+        "tool_calls": tool_calls,
+    }
+    history: Final = [
+        {"role": "user", "content": "Check a warehouse"},
+        json.loads(json.dumps(assistant)),
+        {"role": "tool", "tool_call_id": "toolu_linz", "content": "42 units"},
+    ]
+
+    replayed: Final = anthropic_messages_pt(messages=history, model="claude-opus-5-6", llm_provider="anthropic")
+
+    assert [block.get("text_offset") for block in thinking_blocks or []] == expected_offsets
+    assert replayed[1]["content"] == list(written)
+
+
+def test_json_tool_answer_after_prose_and_thinking_stays_one_parseable_message() -> None:
+    from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+
+    answer: Final = {"city": "Paris", "population": 2}
+    response: Final = AnthropicConfig().transform_parsed_response(
+        completion_response={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-6",
+            "content": [
+                {"type": "text", "text": "Here you go."},
+                {"type": "thinking", "thinking": "Paris.", "signature": "sig-one"},
+                {"type": "tool_use", "id": "toolu_1", "name": "json_tool_call", "input": answer},
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 5, "output_tokens": 5},
+        },
+        raw_response=httpx.Response(200, headers={}),
+        model_response=ModelResponse(),
+        json_mode=True,
+    )
+
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Which city?", responses_api_request={}, chat_completion_response=response
+    ).output
+
+    assert response.choices[0].message.thinking_blocks == [
+        {"type": "thinking", "thinking": "Paris.", "signature": "sig-one"}
+    ]
+    assert [item.type for item in output] == ["reasoning", "message"]
+    assert json.loads(output[1].content[0].text) == answer

@@ -26,6 +26,7 @@ from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.database_relay import NthStatementDropRelay, plaintext_database_url
 from tests.integration._support.ports import allocate_port
 from tests.integration._support.prisma_clients import connected_proxy_prisma
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 _ISSUER: Final = "https://acme.okta.com/oauth2/default"
 _REGISTRY: Final = AgentRegistry()
@@ -42,7 +43,7 @@ def agent_database(_migrated_database: str, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("DATABASE_URL", _migrated_database)
     monkeypatch.delenv("DIRECT_URL", raising=False)
     monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
-    monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", "true")
+    switch_change_requests(monkeypatch, True)
     monkeypatch.setattr(
         proxy_server,
         "litellm_jwtauth",
@@ -192,10 +193,10 @@ async def test_an_edit_made_with_change_requests_off_is_recorded_at_the_next_sav
     client: PrismaClient, agent_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     saved: Final = await _create(client, AgentConfig(agent_name=_name(), agent_card_params={}))
-    monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", "false")
+    switch_change_requests(monkeypatch, False)
     await _patch(client, saved.agent_id, {"rpm_limit": 7}, "offline")
     assert _version(agent_database, saved.agent_id) == [(1,)]
-    monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", "true")
+    switch_change_requests(monkeypatch, True)
     await _patch(client, saved.agent_id, {"tpm_limit": 9})
     assert _history(agent_database, saved.agent_id) == [
         (1, "admin_create", None, "alice", "alice"),
