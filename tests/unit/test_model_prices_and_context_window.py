@@ -1310,6 +1310,54 @@ def test_opencode_go_gpt_luna_bills_12h_cache_writes_above_30m(
     )
 
 
+AZURE_GPT_5_6_LUNA_ROWS: Final = (
+    "azure/gpt-5.6-luna",
+    "azure/gpt-5.6-luna-2026-07-09",
+    "azure_ai/gpt-5.6-luna",
+    "azure_ai/gpt-5.6-luna-2026-07-09",
+)
+
+
+def _azure_luna_priority_cost(model: str, prompt_tokens: int, details: CacheCreationTokenDetails | None) -> float:
+    provider, _, name = model.partition("/")
+    usage: Final = Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=1_000,
+        total_tokens=prompt_tokens + 1_000,
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            cache_creation_tokens=100_000,
+            cache_creation_token_details=details,
+        ),
+    )
+    return completion_cost(
+        completion_response=litellm.ModelResponse(model=name, usage=usage),
+        model=model,
+        custom_llm_provider=provider,
+        service_tier="priority",
+    )
+
+
+@pytest.mark.parametrize(
+    ("prompt_tokens", "expected"),
+    (
+        pytest.param(200_000, 100_000 * 0.4e-6 + 100_000 * 0.5e-6 + 1_000 * 2.4e-6, id="up_to_272k"),
+        pytest.param(300_000, 200_000 * 0.8e-6 + 100_000 * 1.0e-6 + 1_000 * 3.6e-6, id="above_272k"),
+    ),
+)
+@pytest.mark.parametrize("ttl", ("12h", "unspecified"))
+@pytest.mark.parametrize("model", AZURE_GPT_5_6_LUNA_ROWS)
+def test_azure_gpt_5_6_luna_priority_bills_every_token_at_the_priority_meters(
+    local_model_cost_map: None, model: str, ttl: str, prompt_tokens: int, expected: float
+) -> None:
+    """Azure's eastus Global priority meters for 5.6 luna are $0.40 input, $0.50 cache write and $2.40 output
+    per 1M tokens up to 272k prompt tokens, and $0.80, $1.00 and $3.60 above it. Azure lists no separate
+    priority meter for a 12h write, so a 12h write bills at the priority write meter (prices.azure.com retail
+    price feed, serviceName Foundry Models, read 2026-12-24)."""
+    details: Final = CacheCreationTokenDetails(ephemeral_12h_input_tokens=100_000) if ttl == "12h" else None
+
+    assert _azure_luna_priority_cost(model, prompt_tokens, details) == pytest.approx(expected)
+
+
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
 def test_tencent_tokenhub_deepseek_rows_bill_half_rate_outside_weekday_peak_hours(path: Path):
     """Tencent TokenHub applies the DeepSeek weekday peak windows and half-rate off-peak prices
