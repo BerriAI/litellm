@@ -189,3 +189,28 @@ async def test_a_late_reply_does_not_hide_a_newer_sample(
 
     local: Final = await worker.router_cache.async_get_cache(_LATENCY_KEY, local_only=True)
     assert local["both"]["latency_normalized"] == [1.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_a_merge_whose_reply_is_lost_keeps_what_other_workers_shared(
+    redis_server: OwnedRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _succeed(_worker(redis_server), "theirs", 1.0)
+    worker: Final = _worker(redis_server)
+    redis_cache: Final = worker.router_cache.redis_cache
+    assert redis_cache is not None
+    merge: Final = redis_cache.async_register_script
+
+    def reply_lost(script: str) -> Callable[[Sequence[str], Sequence[str | int]], Awaitable[object]]:
+        run: Final = merge(script)
+
+        async def merged(keys: Sequence[str], args: Sequence[str | int]) -> object:
+            await run(keys, args)
+            raise TimeoutError
+
+        return merged
+
+    monkeypatch.setattr(redis_cache, "async_register_script", reply_lost)
+    await _succeed(worker, "ours", 2.0)
+
+    assert await _shared_samples(redis_server, "latency_normalized") == {"theirs": [1.0], "ours": [2.0]}

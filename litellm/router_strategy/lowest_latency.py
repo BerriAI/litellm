@@ -195,7 +195,14 @@ def _script_readable(latency_map: Mapping[str, Mapping[str, object]]) -> Mapping
 
 def _saved_by_an_older_version(shared: object) -> str:
     """Older versions saved the map as a Python repr, which only the cache's own reader can decode."""
-    return json.dumps(_script_readable(_SHARED_LATENCY_MAP.validate_python(shared or {})))
+    return json.dumps(_script_readable(_SHARED_LATENCY_MAP.validate_python(shared)))
+
+
+def _refused_the_script(error: Exception) -> bool:
+    """Only a Redis that cannot run scripts gets the whole-map write, since any other failure may follow a merge."""
+    from redis.exceptions import ResponseError  # noqa: PLC0415  # redis is installed whenever a RedisCache exists
+
+    return isinstance(error, (NotImplementedError, ResponseError))
 
 
 def _merged_sample(redis_cache: RedisCache, latency_key: str, sample: tuple[str | int, ...]) -> object:
@@ -314,8 +321,10 @@ class LowestLatencyLoggingHandler(CustomLogger):
         sample: Final = self._shared_sample_args(deployment_id, latency, time_to_first_token)
         try:
             self._adopt_shared_samples(latency_key, latency_map, _merged_sample(redis_cache, latency_key, sample))
-        except Exception as e:  # noqa: BLE001  # a Redis that cannot run the script still gets this worker's map
+        except Exception as e:  # noqa: BLE001  # a sample that cannot be shared must not fail the request it timed
             verbose_logger.debug("lowest_latency: shared samples were not merged - %s", e)
+            if not _refused_the_script(e):
+                return
             redis_cache.set_cache(  # pyright: ignore[reportUnknownMemberType]  # RedisCache.set_cache is untyped
                 latency_key, json.dumps(_script_readable(latency_map)), ttl=self.routing_args.ttl
             )
@@ -341,6 +350,8 @@ class LowestLatencyLoggingHandler(CustomLogger):
             )
         except Exception as e:  # noqa: BLE001  # see _record_samples
             verbose_logger.debug("lowest_latency: shared samples were not merged - %s", e)
+            if not _refused_the_script(e):
+                return
             await redis_cache.async_set_cache(  # pyright: ignore[reportUnknownMemberType]  # untyped, as above
                 latency_key, _script_readable(latency_map), ttl=self.routing_args.ttl
             )
