@@ -145,6 +145,7 @@ class TestIsAdditiveMigration:
             'CREATE TABLE IF NOT EXISTS "t" ("a" INT) /* ( /* nested */ */; DELETE FROM "u";',
             'CREATE TABLE IF NOT EXISTS "t" ("a" INT); -- why\rDELETE FROM "u";',
             'CREATE TABLE IF NOT EXISTS "t" AS WITH "d" AS (DELETE FROM "u" RETURNING *) SELECT * FROM "d";',
+            'CREATE TABLE IF NOT EXISTS "t" WITH (fillfactor = 70) AS SELECT * FROM "u";',
         ),
         ids=(
             "delete-after-dashes-in-a-string",
@@ -158,6 +159,7 @@ class TestIsAdditiveMigration:
             "delete-after-a-nested-comment",
             "delete-after-a-carriage-return",
             "table-filled-by-a-query",
+            "table-filled-by-a-query-after-options",
         ),
     )
     def test_any_statement_that_can_change_existing_state_is_not_additive(self, script: str):

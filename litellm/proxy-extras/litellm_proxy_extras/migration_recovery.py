@@ -195,16 +195,25 @@ _ADD_COLUMNS_RE: Final = re.compile(
     re.IGNORECASE,
 )
 _SELECT_ONE_RE: Final = re.compile(r"SELECT\s+1", re.IGNORECASE)
-_CREATE_TABLE_AS_RE: Final = re.compile(
-    rf"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+{_NAME}(?:\.{_NAME})?\s*(?:\(.*?\))?\s*AS\b", re.IGNORECASE
-)
+_TOP_LEVEL_AS_RE: Final = re.compile(r"\bAS\b", re.IGNORECASE)
 _ADDITIVE_STATEMENT_RE: Final = re.compile(
     r"SET\s+LOCAL\b.*|SELECT\s+1|CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\b.*|CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\b.*",
     re.IGNORECASE,
 )
 
 
-def _statements(script: str) -> tuple[tuple[str, ...], ...] | None:
+@dataclass(frozen=True, slots=True)
+class _Clause:
+    text: str
+    top_level: str
+
+
+def _top_level(text: str, depth: int) -> str:
+    """The part of a token outside every parenthesis and quote, so `AS` in a column definition never counts."""
+    return text if depth == 0 and text not in ("(", ")") and text[:1] not in ("'", '"') else " "
+
+
+def _statements(script: str) -> tuple[tuple[_Clause, ...], ...] | None:
     """Each statement as its top-level comma-separated clauses, comments dropped and whitespace collapsed.
     None when the script has dollar quotes, backslash escapes, a nested comment, unbalanced parentheses or text
     outside the tokens read here, so a statement Postgres would run is never hidden inside what looks like a string,
@@ -220,24 +229,35 @@ def _statements(script: str) -> tuple[tuple[str, ...], ...] | None:
     depths: Final = tuple(itertools.accumulate(int(text == "(") - int(text == ")") for text in texts))
     if any(depth < 0 or (text == ";" and depth != 0) for text, depth in zip(texts, depths, strict=True)):
         return None
+    separators: Final = tuple(text in (";", ",") and depth == 0 for text, depth in zip(texts, depths, strict=True))
     marked: Final = "".join(
-        _SEPARATOR + text if text in (";", ",") and depth == 0 else text
-        for text, depth in zip(texts, depths, strict=True)
+        _SEPARATOR + text if separator else text for text, separator in zip(texts, separators, strict=True)
+    )
+    marked_top_level: Final = "".join(
+        _SEPARATOR + text if separator else _top_level(text, depth)
+        for text, depth, separator in zip(texts, depths, separators, strict=True)
     )
     statements: Final = tuple(
-        tuple(" ".join(clause.split()) for clause in statement.split(_SEPARATOR + ","))
-        for statement in marked.split(_SEPARATOR + ";")
+        tuple(
+            _Clause(" ".join(clause.split()), " ".join(top_level.split()))
+            for clause, top_level in zip(
+                statement.split(_SEPARATOR + ","), statement_top_level.split(_SEPARATOR + ","), strict=True
+            )
+        )
+        for statement, statement_top_level in zip(
+            marked.split(_SEPARATOR + ";"), marked_top_level.split(_SEPARATOR + ";"), strict=True
+        )
     )
-    return tuple(statement for statement in statements if statement != ("",))
+    return tuple(statement for statement in statements if statement[0].text or len(statement) > 1)
 
 
-def _is_additive(clauses: tuple[str, ...]) -> bool:
-    if _ADD_COLUMNS_RE.fullmatch(clauses[0]):
-        return all(_ADD_COLUMN_RE.fullmatch(clause) for clause in clauses[1:])
+def _is_additive(clauses: tuple[_Clause, ...]) -> bool:
+    if _ADD_COLUMNS_RE.fullmatch(clauses[0].text):
+        return all(_ADD_COLUMN_RE.fullmatch(clause.text) for clause in clauses[1:])
     return (
         len(clauses) == 1
-        and _ADDITIVE_STATEMENT_RE.fullmatch(clauses[0]) is not None
-        and _CREATE_TABLE_AS_RE.match(clauses[0]) is None
+        and _ADDITIVE_STATEMENT_RE.fullmatch(clauses[0].text) is not None
+        and _TOP_LEVEL_AS_RE.search(clauses[0].top_level) is None
     )
 
 
@@ -246,7 +266,7 @@ def is_inert_migration(script: str) -> bool:
     applying it can neither repeat nor skip a database change."""
     statements: Final = _statements(script)
     return statements is not None and all(
-        len(statement) == 1 and _SELECT_ONE_RE.fullmatch(statement[0]) for statement in statements
+        len(statement) == 1 and _SELECT_ONE_RE.fullmatch(statement[0].text) for statement in statements
     )
 
 
