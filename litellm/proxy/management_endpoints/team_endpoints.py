@@ -2559,20 +2559,21 @@ def _refuse_members_naming_nobody(members: Sequence[Member]) -> None:
 
 
 async def _member_resolved_by_email(member: Member, prisma_client: PrismaClient) -> Member:
-    email: Final = member.user_email.strip() if member.user_email is not None else None
-    if member.user_id is not None or not email:
-        return member.model_copy(update={"user_email": email})
+    if member.user_id is not None or member.user_email is None:
+        return member.model_copy()
+    email: Final = member.user_email.strip()
     return member.model_copy(
         update={"user_email": email, "user_id": await existing_user_id_for_email(email, prisma_client)}
     )
 
 
 async def _members_resolved_by_email(members: Sequence[Member], prisma_client: PrismaClient) -> tuple[Member, ...]:
-    """Copies of the members with each email trimmed and a member still named only by email given the user id the
+    """Copies of the members, where a member still named only by email gets that email trimmed and the user id the
     organization step matches.
 
     The earlier lookup matches the email as sent, so it misses a padded email of an existing user that the
-    organization step would match, and that user would skip the checks made by user id.
+    organization step would match, and that user would skip the checks made by user id. A member sent with a user
+    id keeps its email as sent, since the trimmed one could belong to another user.
     """
     return tuple([await _member_resolved_by_email(member, prisma_client) for member in members])
 
@@ -2582,9 +2583,10 @@ async def _strict_new_team_request(
 ) -> NewTeamRequest:
     """The request with its listed members made members of the team's organization and resolved to user ids"""
     _refuse_members_naming_nobody(data.members_with_roles)
-    for member in data.members_with_roles:
+    listed_members: Final = tuple(member.model_copy() for member in data.members_with_roles)
+    for member in listed_members:
         await _validate_and_populate_member_user_info(member=member, prisma_client=prisma_client)
-    members: Final = await _members_resolved_by_email(data.members_with_roles, prisma_client)
+    members: Final = await _members_resolved_by_email(listed_members, prisma_client)
     await _enforce_strict_org_membership_for_team_add(
         organization_id=data.organization_id,
         members=members,
@@ -5108,6 +5110,27 @@ async def reset_team_member_budget_fn(
     )
 
 
+def _updated_user_named_by(member: Member, updated_users: Sequence[LiteLLM_UserTable]) -> LiteLLM_UserTable | None:
+    """The updated user this member names.
+
+    A member added by an email sent with spaces around it can be stored under the trimmed email, so that is tried
+    when nothing matches the member as sent.
+    """
+    as_sent: Final = next(
+        (
+            user
+            for user in updated_users
+            if (member.user_id and user.user_id == member.user_id)
+            or (member.user_email and user.user_email == member.user_email)
+        ),
+        None,
+    )
+    if as_sent is not None or member.user_id is not None or member.user_email is None:
+        return as_sent
+    trimmed_email: Final = member.user_email.strip()
+    return next((user for user in updated_users if user.user_email == trimmed_email), None)
+
+
 def _create_results_from_response(
     members: Sequence[Member],
     response: TeamAddMemberResponse,
@@ -5118,14 +5141,8 @@ def _create_results_from_response(
     results: Final[list[TeamMemberAddResult]] = []
 
     for member in members:
-        # Find corresponding updated user
-        updated_user = None
-        for user in response.updated_users:
-            if (member.user_id and user.user_id == member.user_id) or (
-                member.user_email and user.user_email == member.user_email
-            ):
-                updated_user = user.model_dump()
-                break
+        named_user = _updated_user_named_by(member, response.updated_users)
+        updated_user = named_user.model_dump() if named_user is not None else None
 
         # Find corresponding updated team membership
         updated_team_membership = None

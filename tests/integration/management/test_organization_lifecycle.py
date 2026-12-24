@@ -1007,3 +1007,102 @@ def test_strict_proxy_admin_can_add_another_orgs_member_to_an_organization(
         )
         assert response.status_code == 200, response.text
         assert actors.member_of_org_b in _org_member_ids(actors.org_a)
+
+
+@_STRICT_GROUP
+def test_strict_add_of_a_user_id_sent_with_another_users_spaced_email_leaves_that_user_addable(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        team: Final = scenario.team(organization_id=organization)
+        email: Final = f"integration-{uuid.uuid4().hex}@example.com"
+        email_owner: Final = scenario.user(user_role="internal_user", user_email=email)
+        other_user: Final = scenario.user(user_role="internal_user")
+        first: Final = strict_membership_gateway.request(
+            "POST",
+            "/team/member_add",
+            {"team_id": team, "member": {"role": "user", "user_id": other_user, "user_email": f" {email} "}},
+        )
+        second: Final = strict_membership_gateway.request(
+            "POST", "/team/member_add", {"team_id": team, "member": {"role": "user", "user_id": email_owner}}
+        )
+        assert first.status_code == 200, first.text
+        assert second.status_code == 200, second.text
+        assert {other_user, email_owner} <= _team_membership_user_ids(team)
+
+
+@_STRICT_GROUP
+def test_strict_bulk_member_add_by_a_spaced_email_reports_the_user_it_added(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        team: Final = scenario.team(organization_id=organization)
+        email: Final = f"integration-{uuid.uuid4().hex}@example.com"
+        existing_user: Final = scenario.user(user_role="internal_user", user_email=email)
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/team/bulk_member_add",
+            {"team_id": team, "members": [{"role": "user", "user_email": f" {email} "}]},
+        )
+        assert response.status_code == 200, response.text
+        row: Final = object_value(response.json()["results"][0])
+        assert object_value(row["updated_user"])["user_id"] == existing_user, row
+        assert existing_user in _team_membership_user_ids(team)
+
+
+def test_strict_flag_off_bulk_create_keeps_the_team_when_the_org_add_fails(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        standalone_team: Final = scenario.team()
+        user_id: Final = f"integration-{uuid.uuid4().hex}"
+        scenario.cleanups.callback(scenario.delete_user, user_id)
+        response: Final = gateway.request(
+            "POST",
+            "/management/v1/users/bulk",
+            {
+                "users": [
+                    {
+                        "user_id": user_id,
+                        "user_role": "internal_user",
+                        "auto_create_key": False,
+                        "teams": [standalone_team],
+                        "organizations": [f"org-does-not-exist-{uuid.uuid4().hex}"],
+                    }
+                ]
+            },
+        )
+        assert response.status_code == 200, response.text
+        result: Final = object_value(response.json()["data"][0])
+        assert "Failed to add user to organizations" in string_value(result.get("error") or ""), result
+        assert user_id in _team_membership_user_ids(standalone_team)
+
+
+def test_strict_flag_off_bulk_create_key_keeps_its_team_when_the_org_add_fails(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        standalone_team: Final = scenario.team()
+        user_id: Final = f"integration-{uuid.uuid4().hex}"
+        scenario.cleanups.callback(scenario.delete_user, user_id)
+        response: Final = gateway.request(
+            "POST",
+            "/management/v1/users/bulk",
+            {
+                "users": [
+                    {
+                        "user_id": user_id,
+                        "user_role": "internal_user",
+                        "auto_create_key": True,
+                        "team_id": standalone_team,
+                        "organizations": [f"org-does-not-exist-{uuid.uuid4().hex}"],
+                    }
+                ]
+            },
+        )
+        assert response.status_code == 200, response.text
+        result: Final = object_value(response.json()["data"][0])
+        assert user_id in _team_membership_user_ids(standalone_team)
+        key_rows: Final = read_rows(
+            'SELECT team_id FROM "LiteLLM_VerificationToken" WHERE token = %s',
+            (sha256(string_value(result["key"]).encode()).hexdigest(),),
+        )
+        assert key_rows == [{"team_id": standalone_team}]

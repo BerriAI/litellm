@@ -36,6 +36,7 @@ from litellm.proxy._types import (
     ProxyErrorTypes,
     ProxyException,
     ResetSpendRequest,
+    TeamAddMemberResponse,
     TeamMemberAddRequest,
     TeamMemberUpdateRequest,
     UpdateTeamRequest,
@@ -54,6 +55,7 @@ from litellm.proxy.management_endpoints.team_endpoints import (
     DeletedTeams,
     UpdateTeamMemberPermissionsRequest,
     _build_team_list_where_conditions,
+    _create_results_from_response,
     _enrich_team_list_with_caller_membership,
     _get_org_admin_org_ids,
     _persist_deleted_team_records,
@@ -3750,6 +3752,15 @@ async def test_backfill_team_member_budget_entries_empty_members():
 
     mock_prisma.db.litellm_teammembership.find_many.assert_not_awaited()
     mock_prisma.db.litellm_teammembership.create_many.assert_not_awaited()
+
+
+def test_bulk_member_add_row_reports_the_existing_user_added_by_an_email_sent_with_spaces() -> None:
+    added_user: Final = LiteLLM_UserTable(user_id="user-1", user_email="user1@example.com")
+    rows: Final = _create_results_from_response(
+        [Member(role="user", user_email=" user1@example.com ")],
+        TeamAddMemberResponse(team_id="team-1", updated_users=[added_user], updated_team_memberships=[]),
+    )
+    assert [row.updated_user for row in rows] == [added_user.model_dump()]
 
 
 @pytest.mark.asyncio
