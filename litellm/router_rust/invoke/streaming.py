@@ -1538,7 +1538,6 @@ def _opens_message_start(chunk: object) -> bool:
 
 _RETRY_OUTPUT_FRAME_TYPES: Final = frozenset(
     (
-        "message_start",
         "content_block_start",
         "content_block_delta",
         "content_block_stop",
@@ -1546,11 +1545,14 @@ _RETRY_OUTPUT_FRAME_TYPES: Final = frozenset(
         "message_stop",
     )
 )
-_RETRY_OUTPUT_FRAME_TYPE_NAMES: Final = tuple(frame_type.encode() for frame_type in _RETRY_OUTPUT_FRAME_TYPES)
+_RETRY_AWAITED_FRAME_TYPE_NAMES: Final = (
+    b"message_start",
+    *(frame_type.encode() for frame_type in _RETRY_OUTPUT_FRAME_TYPES),
+)
 
 
-def _names_no_retry_output(frame: bytes) -> bool:
-    return b"\\u" not in frame and not any(name in frame for name in _RETRY_OUTPUT_FRAME_TYPE_NAMES)
+def _names_no_awaited_frame_type(frame: bytes) -> bool:
+    return b"\\u" not in frame and not any(name in frame for name in _RETRY_AWAITED_FRAME_TYPE_NAMES)
 
 
 def _dispatches_no_sse_event(frame: bytes) -> bool:
@@ -1560,8 +1562,10 @@ def _dispatches_no_sse_event(frame: bytes) -> bool:
 def _awaited_frame_type(chunk: object) -> str | None:
     if isinstance(chunk, (bytes, bytearray)):
         frame: Final = bytes(chunk)
-        if _names_no_retry_output(frame) or _dispatches_no_sse_event(frame):
+        if _names_no_awaited_frame_type(frame):
             return None
+        if _dispatches_no_sse_event(frame):
+            return "message_start" if _sse_named_event(frame) == "message_start" else None
         data_type: Final = _sse_data_type(frame)
         return "message_start" if data_type == "message_start" else _sse_named_event(frame) or data_type
     event: Final = as_str_mapping(chunk)
@@ -2004,7 +2008,7 @@ async def _anthropic_yield_recovered(
         else _anthropic_replayed_stream(recovered)
     )
     frames: Final = sse_frames(events) if message_start_sent else events
-    awaiting_repeat = message_start_sent  # rebind-ok: until the response's message_start or other output comes
+    awaiting_repeat = message_start_sent  # rebind-ok: until the response's first message output comes
     try:
         async for frame in frames:
             wrapper.follow_source_attribution()

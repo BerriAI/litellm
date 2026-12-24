@@ -780,7 +780,6 @@ async def test_a_retry_after_a_live_message_start_drops_its_data_only_one_when_i
         DATA_ONLY_PING,
         b"retry: 3000\n\n",
         b"id: 7\n\n",
-        b"event: message_start\n\n",
     ],
     ids=[
         "ping-id-line-first",
@@ -788,7 +787,6 @@ async def test_a_retry_after_a_live_message_start_drops_its_data_only_one_when_i
         "ping-data-only",
         "retry-field-only",
         "id-field-only",
-        "start-event-line-without-data",
     ],
 )
 @pytest.mark.parametrize(
@@ -807,6 +805,31 @@ async def test_a_retry_after_a_live_message_start_drops_its_own_behind_a_keepali
     frames = await collect_bytes(await open_stream(core))
     assert b"".join(frames) == MESSAGE_START + retry_keepalive + text_delta("A") + MESSAGE_STOP
     assert host.deployments_called() == ["a", "a"]
+
+
+@pytest.mark.parametrize(
+    "retry_first_start",
+    [
+        b"event: message_start\n\n",
+        b"event: ping\n" + RETRY_MESSAGE_START.removeprefix(b"event: message_start\n"),
+    ],
+    ids=["start-event-line-without-data", "start-data-under-a-ping-event-line"],
+)
+@pytest.mark.parametrize(
+    "retry_event_lines", [b"event: message_start\n", b""], ids=["start-with-event-line", "start-data-only"]
+)
+async def test_a_retry_after_a_live_message_start_drops_every_start_it_sends_before_its_output(
+    make_core: MakeCore, host: ScriptedHost, retry_first_start: bytes, retry_event_lines: bytes
+) -> None:
+    retry_message_start: Final = retry_event_lines + RETRY_MESSAGE_START.removeprefix(b"event: message_start\n")
+    host.answer(
+        "openai/a",
+        anthropic_stream(MESSAGE_START, error_frame()),
+        anthropic_stream(retry_first_start, retry_message_start, text_delta("A"), MESSAGE_STOP),
+    )
+    core: Final = make_core(model_list=[deployment("a", "a")], num_retries=1)
+    frames: Final = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, text_delta("A"), MESSAGE_STOP]
 
 
 @pytest.mark.parametrize(
