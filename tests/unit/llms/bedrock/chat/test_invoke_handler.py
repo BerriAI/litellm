@@ -3227,6 +3227,7 @@ async def test_a_nova_stream_reporting_all_zero_usage_is_estimated_like_one_repo
             (1500, 1500, 7),
             id="full-cache-hit",
         ),
+        pytest.param({"inputTokens": 12, "outputTokens": 0, "totalTokens": 12}, False, (12, 0, 0), id="no-output"),
     ],
 )
 @pytest.mark.asyncio
@@ -3250,6 +3251,48 @@ async def test_a_nova_stream_reporting_usage_keeps_the_bedrock_counts(
     assert (server_tool_use and server_tool_use.web_search_requests) == (1 if grounded else None)
     assert isinstance(final_usage, litellm.Usage)
     assert (final_usage.prompt_tokens, final_usage.completion_tokens) == (usage.prompt_tokens, usage.completion_tokens)
+
+
+@pytest.mark.parametrize("include_usage", [False, True])
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+async def test_a_traced_nova_stream_reporting_all_zero_usage_rebuilds_from_dumped_chunks_as_an_estimate(
+    _aws_test_credentials: None, async_mode: bool, include_usage: bool
+) -> None:
+    model, stream_body = _CONVERSE_ROUTE
+    traced_zero_report: Final = (
+        "metadata",
+        {"usage": _ALL_ZERO_USAGE, "metrics": {"latencyMs": 1}, "trace": {"guardrail": {"inputAssessment": {}}}},
+    )
+    body: Final = stream_body((*_nova_stream_events(False, None), traced_zero_report))
+
+    def reply(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers=_event_stream_headers())
+
+    request: Final = {
+        "model": model,
+        "messages": list(_NOVA_STREAM_MESSAGES),
+        "aws_region_name": "us-east-1",
+        "stream": True,
+        **({"stream_options": {"include_usage": True}} if include_usage else {}),
+    }
+    chunks: Final = (
+        [chunk async for chunk in await litellm.acompletion(**request, client=AsyncHTTPHandler(transport=httpx.MockTransport(reply)))]
+        if async_mode
+        else list(litellm.completion(**request, client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(reply)))))
+    )
+    _, no_report_chunks = await _nova_stream(model, stream_body(_nova_stream_events(False, None)), async_mode)
+
+    rebuilt: Final = litellm.stream_chunk_builder(
+        chunks=[chunk.model_dump() for chunk in chunks], messages=list(_NOVA_STREAM_MESSAGES)
+    )
+    estimate: Final = no_report_chunks[-1].usage
+    assert not any(getattr(chunk, "usage", None) is not None and chunk.usage.prompt_tokens == 0 for chunk in chunks)
+    assert (rebuilt.usage.prompt_tokens, rebuilt.usage.completion_tokens) == (
+        estimate.prompt_tokens,
+        estimate.completion_tokens,
+    )
+    assert rebuilt.usage.prompt_tokens > 0
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
