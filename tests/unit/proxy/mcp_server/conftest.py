@@ -2,13 +2,16 @@ import asyncio
 import os
 from collections.abc import Mapping
 from types import SimpleNamespace
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import pytest
 
 import litellm
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from tests._module_state import collect_flushable_caches, flush_caches, restore_mutable_state, snapshot_mutable_state
+
+if TYPE_CHECKING:
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable
 
 _LITELLM_STATE: Final = snapshot_mutable_state(litellm)
 _FLUSHABLE_CACHES: Final = collect_flushable_caches((litellm,))
@@ -124,6 +127,32 @@ def _hermetic_server_root_path():
             os.environ["SERVER_ROOT_PATH"] = saved
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_public_dns_for_mcp_tests(monkeypatch):
+    import ipaddress
+    import socket
+
+    from litellm.litellm_core_utils import url_utils
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def _getaddrinfo(host, port, *args, **kwargs):
+        if isinstance(host, str):
+            normalized = host.lower().rstrip(".")
+            if normalized in ("localhost", "localhost.localdomain"):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port or 80))]
+            try:
+                ip = ipaddress.ip_address(normalized)
+            except ValueError:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 80))]
+            family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+            sockaddr = (str(ip), port or 80, 0, 0) if ip.version == 6 else (str(ip), port or 80)
+            return [(family, socket.SOCK_STREAM, 6, "", sockaddr)]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(url_utils.socket, "getaddrinfo", _getaddrinfo)
+
+
 @pytest.fixture
 def _mcp_request_ctx():
     def _mcp_request_ctx(**overrides):
@@ -195,3 +224,10 @@ def credentials_prisma(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     prisma: Final = SimpleNamespace(db=database, writer_db=database)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     return prisma
+
+
+@pytest.fixture
+def grants_database(monkeypatch: pytest.MonkeyPatch) -> dict[str, "LiteLLM_ObjectPermissionTable"]:
+    from tests._support.mcp_auth_profiles import install_grants_database
+
+    return install_grants_database(monkeypatch)

@@ -36,11 +36,17 @@ impl TeamDatabase {
     /// The team `team_id` with the object permission it points at, as `get_team_object` nests
     /// it, or `None` when no row has that id. `last_refreshed_at` is unset, since the host that
     /// caches the team stamps it.
-    pub async fn team(&self, team_id: &str, side: Side) -> Result<Option<TeamEntry>, Error> {
+    pub async fn find_with_object_permission(
+        &self,
+        team_id: &str,
+        side: Side,
+    ) -> Result<Option<TeamEntry>, Error> {
         let Some(row) = self.teams.find_with_model_aliases(team_id, side).await? else {
             return Ok(None);
         };
-        self.nested(team_entry(row)?, side).await.map(Some)
+        self.with_object_permission(team_entry(row)?, side)
+            .await
+            .map(Some)
     }
 
     /// Creates `team` as `_get_team_db_check` does under `team_id_upsert`, through `new_team` as a
@@ -54,9 +60,10 @@ impl TeamDatabase {
         let team = match stored.team {
             Inserted::Created(row) => Inserted::Created(team_entry(row)?),
             Inserted::Conflict(None) => Inserted::Conflict(None),
-            Inserted::Conflict(Some(row)) => {
-                Inserted::Conflict(Some(self.nested(team_entry(row)?, Side::Writer).await?))
-            }
+            Inserted::Conflict(Some(row)) => Inserted::Conflict(Some(
+                self.with_object_permission(team_entry(row)?, Side::Writer)
+                    .await?,
+            )),
         };
         Ok(CreatedTeam {
             team,
@@ -64,10 +71,14 @@ impl TeamDatabase {
         })
     }
 
-    async fn nested(&self, team: TeamEntry, side: Side) -> Result<TeamEntry, Error> {
+    async fn with_object_permission(
+        &self,
+        team: TeamEntry,
+        side: Side,
+    ) -> Result<TeamEntry, Error> {
         let object_permission = self
             .object_permissions
-            .nested(team.object_permission_id.as_deref(), side)
+            .find_object_permission(team.object_permission_id.as_deref(), side)
             .await?;
         Ok(TeamEntry {
             object_permission,
@@ -79,7 +90,7 @@ impl TeamDatabase {
     /// `get_team_object_by_alias` reads it. Every
     /// row found is shaped before they are counted, since Python validates both rows before it
     /// refuses an alias two teams share.
-    pub async fn team_by_alias(&self, alias: &str) -> Result<AliasMatch<TeamEntry>, Error> {
+    pub async fn find_team_by_alias(&self, alias: &str) -> Result<AliasMatch<TeamEntry>, Error> {
         let entries = self
             .teams
             .find_up_to_two_by_alias(alias)
@@ -88,7 +99,7 @@ impl TeamDatabase {
             .map(team_entry)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(match <[TeamEntry; 1]>::try_from(entries) {
-            Ok([entry]) => AliasMatch::Found(self.nested(entry, Side::Read).await?),
+            Ok([entry]) => AliasMatch::Found(self.with_object_permission(entry, Side::Read).await?),
             Err(entries) if entries.is_empty() => AliasMatch::Absent,
             Err(_) => AliasMatch::Ambiguous,
         })

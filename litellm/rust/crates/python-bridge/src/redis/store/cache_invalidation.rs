@@ -11,20 +11,20 @@ use parking_lot::Mutex;
 use pyo3::prelude::*;
 use tokio::task::AbortHandle;
 
-use super::{PyNumber, auth_cache::NativeAuthCache, spend_counters::NativeSpendCounters};
+use super::{PyNumber, auth_cache::PyAuthCache, spend_counters::PySpendCounters};
 use crate::{
     execution::run_async_value,
-    redis::{client::NativeRedisClient, events::RedisCall},
+    redis::{client::PyRedisClient, events::RedisCall},
 };
 
 const HOST_MODULE: &str = "litellm.rust_bridge.host.cache_invalidation";
 
 /// The auth cache invalidation channel: publishes in the background, and while started applies
-/// every message to the native auth cache and spend counters, then hands it to the host for the
+/// every message to the Rust auth cache and spend counters, then hands it to the host for the
 /// caches still in Python (`python_caches`, held opaquely). The subscription ends at `stop` or when
 /// this is dropped.
-#[pyclass(frozen, name = "NativeCacheInvalidation")]
-pub(crate) struct NativeCacheInvalidation {
+#[pyclass(frozen, name = "RustCacheInvalidation")]
+pub(crate) struct RustCacheInvalidation {
     channel: CacheInvalidation,
     auth_cache: Arc<AuthCache>,
     spend_counters: Arc<SpendCounters>,
@@ -35,14 +35,14 @@ pub(crate) struct NativeCacheInvalidation {
 }
 
 #[pymethods]
-impl NativeCacheInvalidation {
+impl RustCacheInvalidation {
     #[new]
     fn new(
         py: Python<'_>,
-        client: PyRef<'_, NativeRedisClient>,
+        client: PyRef<'_, PyRedisClient>,
         namespace: Option<&str>,
-        auth_cache: PyRef<'_, NativeAuthCache>,
-        spend_counters: PyRef<'_, NativeSpendCounters>,
+        auth_cache: PyRef<'_, PyAuthCache>,
+        spend_counters: PyRef<'_, PySpendCounters>,
         python_caches: Py<PyAny>,
     ) -> PyResult<Self> {
         Ok(Self {
@@ -143,7 +143,7 @@ impl NativeCacheInvalidation {
     }
 }
 
-impl NativeCacheInvalidation {
+impl RustCacheInvalidation {
     fn unsubscribe(&self) {
         if let Some(task) = self.subscription.lock().take() {
             task.abort();
@@ -151,7 +151,7 @@ impl NativeCacheInvalidation {
     }
 }
 
-impl Drop for NativeCacheInvalidation {
+impl Drop for RustCacheInvalidation {
     fn drop(&mut self) {
         self.unsubscribe();
     }

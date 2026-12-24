@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 from litellm._internal_context import with_service_target
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import AUTH_OBJECTS_TARGET
-from litellm.rust_bridge._native import NativeCacheInvalidation
+from litellm.rust_bridge._rust import RustCacheInvalidation
 
 if TYPE_CHECKING:
     from litellm.redis.stores.auth_cache import AuthCacheStore
@@ -94,5 +94,5 @@ def connect_invalidation(
     if redis.client is None:
         return None
     return CacheInvalidation(
-        NativeCacheInvalidation(redis.client, namespace, auth_cache.native, spend_counters.native, python_caches)
+        RustCacheInvalidation(redis.client, namespace, auth_cache.native, spend_counters.native, python_caches)
     )

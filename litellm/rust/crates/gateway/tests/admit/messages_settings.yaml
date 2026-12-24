@@ -1,5 +1,5 @@
 # The messages settings a request, its deployment and litellm_settings set, each read by the
-# native call as Python reads it. A deployment timeout Python keeps and the native call does not
+# Rust call as Python reads it. A deployment timeout Python keeps and the Rust call does not
 # sends its group to Python.
 config:
   model_list:

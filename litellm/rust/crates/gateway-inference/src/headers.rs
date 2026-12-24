@@ -12,9 +12,10 @@
 //!
 //! Python only sends a custom header whose value is set, so a value that is empty is left out. It
 //! builds the call's details from the response's `_hidden_params`, which a `/v1/messages`
-//! response only carries for a stream, so the api base, the callback duration and the provider's
-//! headers of a complete Messages response are not sent. An OCR response carries them, but its
-//! provider headers are never copied in, so only its error response sends them.
+//! response only carries for a stream, so the api base and the callback duration of a complete
+//! Messages response are not sent. Its provider's headers are, since Python reads them off the
+//! call's logging object. An OCR response carries hidden params, but its provider headers are
+//! never copied in, so only its error response sends them.
 
 use std::time::Instant;
 
@@ -84,7 +85,7 @@ struct Served {
 }
 
 impl Routing {
-    pub(crate) fn served<R>(routed: &RouterResponse<R>) -> Self {
+    pub(crate) fn from_routed<R>(routed: &RouterResponse<R>) -> Self {
         Self {
             deployment_id: routed.deployment_id.clone(),
             served: Some(Served {
@@ -386,7 +387,7 @@ fn served_details(entries: &CallState, now: Instant) -> Vec<(String, String)> {
             }
         })
         .unwrap_or(now);
-    let total = milliseconds(end.saturating_duration_since(entries.started()));
+    let total = milliseconds(end.saturating_duration_since(entries.start_instant()));
     let mut out = Headers::default();
     if let Some(deployment) = deployment {
         out.put("x-litellm-model-name", deployment.model.clone());
@@ -406,7 +407,7 @@ fn served_details(entries: &CallState, now: Instant) -> Vec<(String, String)> {
                     .iter()
                     .filter_map(|record| record.started)
                     .fold(served, Instant::min);
-                milliseconds(first.saturating_duration_since(entries.started()))
+                milliseconds(first.saturating_duration_since(entries.start_instant()))
                     + milliseconds(end.saturating_duration_since(served))
             }
             None => total,
@@ -423,7 +424,9 @@ fn served_details(entries: &CallState, now: Instant) -> Vec<(String, String)> {
         );
     }
     let mut out = out.0;
-    if stream && let Some(record) = attempt {
+    if (stream || entries.call_type == Some(CallType::AnthropicMessages))
+        && let Some(record) = attempt
+    {
         out.extend(served_provider_headers(&record.provider_headers));
     }
     present(out)
@@ -565,10 +568,10 @@ mod tests {
     /// response, and whether it then ended on an error on `d1`.
     fn entries(added: &[(&str, Value)], ended: bool) -> CallState {
         let mut entries = CallState::new("trace-1".to_owned());
-        entries.routed(
+        entries.record_routing(
             Routing::served_by("d1", "public/model", 1),
             None,
-            AttemptRecord::cached("k1"),
+            AttemptRecord::from_cache("k1"),
         );
         for (name, value) in added {
             entries
@@ -588,7 +591,7 @@ mod tests {
             HeaderName::from_static("content-type"),
             HeaderValue::from_static("application/json"),
         )]);
-        let started = entries.started();
+        let started = entries.start_instant();
         head(entries, &mut headers, started);
         headers
             .iter()
@@ -799,7 +802,7 @@ mod tests {
     fn served_call(call_type: CallType, stream: bool) -> CallState {
         let mut entries = CallState::new("trace-1".to_owned());
         entries.call_type = Some(call_type);
-        entries.routed(
+        entries.record_routing(
             Routing::served_by("d1", "public/model", 0),
             Some(ServedDeployment {
                 model: "anthropic/claude-x".to_owned(),
@@ -895,7 +898,7 @@ mod tests {
         #[case] expected: &[(&str, &str)],
     ) {
         let mut entries = served_call(CallType::AnthropicMessages, stream);
-        let started = entries.started();
+        let started = entries.start_instant();
         let at = |ms: u64| started + Duration::from_millis(ms);
         entries
             .failed_attempts

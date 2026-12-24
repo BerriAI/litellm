@@ -12,6 +12,7 @@ from pydantic import JsonValue, TypeAdapter
 import litellm
 from litellm._internal_context import current_billing_time, pinned_billing_time
 from litellm.caching.dual_cache import DualCache
+from litellm.cost.chat.providers.anthropic_prompt_cache import price_cache_tokens
 from litellm.llms.anthropic.prompt_cache_prediction import (
     NativePredictionTarget,
     PromptPrefix,
@@ -26,7 +27,6 @@ from litellm.llms.anthropic.prompt_cache_prediction import (
     resolve_prediction_target_without_fetch,
     supported_prediction_headers,
 )
-from litellm.llms.anthropic.prompt_cache_pricing import price_cache_tokens
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.management_endpoints.prompt_cache_prediction import (
     CacheCostScenario,

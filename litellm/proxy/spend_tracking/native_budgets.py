@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Final, Literal
@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from pydantic import Field as PydanticField
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_logger_v2.derivations import (
     budget_reservation,
     mapping,
@@ -22,10 +23,10 @@ from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.spend_tracking.spend_counter_batch import PendingSpendIncrement, spend_counter_batch_scope
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.types.integrations.custom_logger_v2 import BudgetPlan, BudgetReservation, coerce_record
-from litellm.types.proxy.native_budgets import BudgetCheck, NativeSettlement
+from litellm.types.proxy.native_budgets import BudgetCheck, BudgetRefusal, NativeSettlement
 
 if TYPE_CHECKING:
-    from litellm.rust_bridge._native import NativeBudgets
+    from litellm.rust_bridge._rust import Budgets
 
 
 def new_reservation_id() -> str:
@@ -83,17 +84,25 @@ _CHECK: Final[TypeAdapter[BudgetCheck]] = TypeAdapter(BudgetCheck)
 _HELD_ENTRIES: Final = TypeAdapter(Iterable[object])
 
 
-def _refusal(refused: _Refused) -> Exception:
+def _refusal(refused: _Refused, on_refusal: Callable[[BudgetRefusal], None] | None = None) -> Exception:
     match refused.kind:
         case "budget_exceeded":
             exceeded: Final = _BudgetExceededFields.model_validate(refused.fields)
-            return litellm.BudgetExceededError(
+            error: Final = litellm.BudgetExceededError(
                 current_cost=exceeded.current_cost,
                 max_budget=exceeded.max_budget,
                 message=exceeded.message,
                 entity_type=exceeded.entity_type,
                 entity_id=exceeded.entity_id,
             )
+            if on_refusal is not None:
+                try:
+                    on_refusal(BudgetRefusal.model_validate(refused.fields))
+                except Exception as alert_error:  # noqa: BLE001  # alert failures must preserve the admission denial
+                    verbose_proxy_logger.warning(
+                        "Budget refusal alert dispatch failed (%s)", type(alert_error).__name__
+                    )
+            return error
         case "budget_unavailable":
             return HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -150,20 +159,20 @@ async def observed_counter_spend(plan: BudgetPlan) -> tuple[Mapping[str, object]
         )
 
 
-_engine: Final[list[tuple[SpendCounterStore, NativeBudgets]]] = []  # mutable-ok: the engine for the proxy's store
+_engine: Final[list[tuple[SpendCounterStore, Budgets]]] = []  # mutable-ok: the engine for the proxy's store
 
 
-def native_budgets() -> NativeBudgets | None:
+def native_budgets() -> Budgets | None:
     from litellm.proxy.proxy_server import spend_counter_store
 
     if _engine and _engine[0][0] is spend_counter_store:
         return _engine[0][1]
-    from litellm.rust_bridge._native import NativeBudgets, NativeSpendCounters
+    from litellm.rust_bridge._rust import Budgets, SpendCounters
 
     handle: Final = spend_counter_store.handle
-    if not isinstance(handle, NativeSpendCounters):
+    if not isinstance(handle, SpendCounters):
         return None
-    budgets: Final = NativeBudgets(handle)
+    budgets: Final = Budgets(handle)
     _engine[:] = [(spend_counter_store, budgets)]
     return budgets
 
@@ -172,6 +181,8 @@ async def reserve_native(
     plan: Mapping[str, object],
     identity: UserAPIKeyAuth,
     window_resets: Mapping[str, str],
+    *,
+    on_refusal: Callable[[BudgetRefusal], None] | None = None,
 ) -> dict[str, object] | None:  # mutable-ok: settlement stamps the reservation it returns
     budgets: Final = native_budgets()
     if budgets is None:
@@ -179,7 +190,7 @@ async def reserve_native(
     record: Final = coerce_record(BudgetPlan, plan)
     admission: Final = _ADMISSION.validate_python(await budgets.reserve(record, await observed_counter_spend(record)))
     if isinstance(admission, _Refused):
-        raise _refusal(admission)
+        raise _refusal(admission, on_refusal)
     if isinstance(admission, _Skipped):
         return None
     held: Final = _with_window_resets(admission.reservation, window_resets)
@@ -324,6 +335,6 @@ class BudgetDecision(BaseModel):
 
 
 def native_budget_decision(check: Mapping[str, object]) -> BudgetDecision:
-    from litellm.rust_bridge._native import budget_check_decision
+    from litellm.rust_bridge._rust import budget_check_decision
 
     return BudgetDecision.model_validate(budget_check_decision(_CHECK.validate_python(check)))

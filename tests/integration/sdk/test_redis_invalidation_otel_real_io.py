@@ -21,7 +21,7 @@ from litellm.redis.stores.auth_cache import AuthCacheSettings, AuthCacheStore
 from litellm.redis.stores.cache_invalidation import PythonCaches, connect_invalidation
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
-from litellm.rust_bridge._native import NativeBudgets
+from litellm.rust_bridge._rust import Budgets
 from litellm.types.integrations.custom_logger_v2 import BudgetPlan, BudgetPlanCounter
 
 
@@ -98,7 +98,7 @@ async def test_native_budget_reservation_keeps_its_redis_operations_under_the_jo
 
     with background_job_span("reserve_budget"):
         parent: Final = trace.get_current_span().get_span_context()
-        admission: Final = await NativeBudgets(redis.spend_counters()).reserve(
+        admission: Final = await Budgets(redis.spend_counters()).reserve(
             plan, ({"counter_key": counter, "spend": 0.0},)
         )
         calls = await _redis_reports(exporter, 1)

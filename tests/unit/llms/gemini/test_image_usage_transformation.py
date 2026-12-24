@@ -67,6 +67,31 @@ def test_image_generation_cached_usage_cost_matches_chat(
     )
 
 
+@pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
+def test_fully_cached_image_generation_without_a_breakdown_matches_chat_under_an_image_cache_rate(
+    provider: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model: Final = f"{provider}/gemini-3.1-flash-lite-image"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {**litellm.model_cost[model], "cache_read_input_image_token_cost": 9e-7},
+    )
+    metadata: Final[UsageMetadata] = {
+        "promptTokenCount": 1000,
+        "candidatesTokenCount": 100,
+        "totalTokenCount": 1100,
+        "cachedContentTokenCount": 1000,
+        "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 800}, {"modality": "IMAGE", "tokenCount": 200}],
+        "candidatesTokensDetails": [{"modality": "IMAGE", "tokenCount": 100}],
+    }
+    image_response: Final = ImageResponse(usage=transform_gemini_image_usage(metadata))
+    chat_response: Final = ModelResponse(usage=VertexGeminiConfig.calculate_usage({"usageMetadata": metadata}))
+    assert litellm.completion_cost(completion_response=image_response, model=model) == pytest.approx(
+        litellm.completion_cost(completion_response=chat_response, model=model)
+    )
+
+
 @pytest.mark.parametrize(
     ("candidates_details", "expected_output_details"),
     [

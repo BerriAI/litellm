@@ -14,7 +14,7 @@ import asyncio
 import json
 from collections.abc import Callable, Mapping
 from functools import partial
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, TypeAlias
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -32,8 +32,8 @@ from litellm.proxy.mcp_server.outbound_credentials.dual_cache_token_backend impo
 )
 from litellm.proxy.mcp_server.outbound_credentials.oauth_token_store import (
     CachedOAuthTokenStore,
-    InvalidatableOAuthTokenStore,
     OAuthToken,
+    ReactiveOAuthTokenStore,
     RefreshCoordinator,
     RefreshingTokenStore,
     TokenCacheBackend,
@@ -58,8 +58,8 @@ if TYPE_CHECKING:
 # A token with no declared expiry is cached for this long; one with an expiry is cached until then.
 _DEFAULT_TTL_SECONDS: Final = 300.0
 
-ServerLookup = Callable[[str], "MCPServer | None"]
-StoreBuilder = Callable[[ServerLookup], tuple[InvalidatableOAuthTokenStore, bool]]
+ServerLookup: TypeAlias = Callable[[str], "MCPServer | None"]
+StoreBuilder: TypeAlias = Callable[[ServerLookup], tuple[ReactiveOAuthTokenStore, bool]]
 _TOKEN_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
 
 
@@ -67,7 +67,7 @@ async def _read_credential(user_id: str, server_id: str) -> Mapping[str, object]
     from litellm.proxy.mcp_server.db import (  # noqa: PLC0415
         get_user_oauth_credential,
     )
-    from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415
+    from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415  # runtime global is wired after module import
 
     if prisma_client is None:
         raise TokenStoreUnavailable("Database not connected")
@@ -88,7 +88,7 @@ async def _persist_credential(
     from litellm.proxy.mcp_server.db import (  # noqa: PLC0415
         store_user_oauth_credential,
     )
-    from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415
+    from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415  # runtime global is wired after module import
 
     if prisma_client is None:
         return
@@ -108,18 +108,35 @@ async def _persist_credential(
 
 
 async def _post_token_endpoint(
-    url: str, form: dict[str, str], headers: dict[str, str]
+    url: str,
+    form: Mapping[str, str],
+    headers: Mapping[str, str],
+    *,
+    server: MCPServer | None = None,
 ) -> AuthorizationCodeTokenSuccess | AuthorizationCodeTokenDenied | AuthorizationCodeTokenUnreachable:
     from litellm.llms.custom_httpx.http_handler import (  # noqa: PLC0415
         get_async_httpx_client,  # pyright: ignore
+    )
+    from litellm.proxy.mcp_server.oauth_utils import (  # noqa: PLC0415  # avoid a cycle with the credential store
+        post_mcp_oauth_endpoint,
+        should_follow_mcp_oauth_redirects,
+        validate_mcp_oauth_endpoint,
     )
     from litellm.types.llms.custom_http import httpxSpecialProvider  # noqa: PLC0415
 
     provider: Final = httpxSpecialProvider.Oauth2Check
     request_headers: Final = {"Accept": "application/json", **headers}
     try:
+        pinned_ips: Final = await validate_mcp_oauth_endpoint(url, server, "token")
         client: Final = get_async_httpx_client(llm_provider=provider)  # pyright: ignore
-        response: Final = await client.post(url, headers=request_headers, data=form)  # pyright: ignore
+        response: Final = await post_mcp_oauth_endpoint(
+            client,
+            url,
+            pinned_ips=pinned_ips,
+            headers=request_headers,
+            data=form,
+            follow_redirects=should_follow_mcp_oauth_redirects(),
+        )
         response.raise_for_status()  # pyright: ignore
     except httpx.HTTPStatusError as exc:
         verbose_logger.warning("MCP OAuth refresh token endpoint returned HTTP %s", exc.response.status_code)
@@ -187,7 +204,8 @@ def _cred_error_detail(err: CredError) -> str:
         case "precondition_required":
             return err.precondition_required
         case "upstream_unavailable":
-            return err.upstream_unavailable
+            detail: Final = err.upstream_unavailable
+            return detail if isinstance(detail, str) else err.summary
         case _:
             return err.summary
 
@@ -262,8 +280,18 @@ def _build_per_user_oauth_token_store(
     server_lookup: ServerLookup,
 ) -> tuple[CachedOAuthTokenStore, bool]:
     backend, coordinator, uses_redis = _runtime_backend_and_coordinator()
+
+    async def _post_for_server(
+        server: MCPServer, url: str, form: Mapping[str, str], headers: Mapping[str, str]
+    ) -> AuthorizationCodeTokenSuccess | AuthorizationCodeTokenDenied | AuthorizationCodeTokenUnreachable:
+        return await _post_token_endpoint(url, form, headers, server=server)
+
     refresher: Final = AuthorizationCodeRefresher(
-        server_lookup, _post_token_endpoint, _persist_credential, revoke=_revoke_credential
+        server_lookup,
+        _post_token_endpoint,
+        _persist_credential,
+        revoke=_revoke_credential,
+        post_for_server=_post_for_server,
     )
     refreshing: Final = RefreshingTokenStore(
         V2PerUserTokenStore(partial(_read_bound_credential, server_lookup)), refresher, coordinator=coordinator
@@ -296,7 +324,7 @@ class LazyPerUserOAuthTokenStore:
         self._server_lookup = server_lookup
         self._store_builder = store_builder
         self._redis_available = redis_available
-        self._store: InvalidatableOAuthTokenStore | None = None
+        self._store: ReactiveOAuthTokenStore | None = None
         self._uses_redis = False
         self._fetch_lock = asyncio.Condition()
         self._local_fetches = 0
@@ -311,11 +339,7 @@ class LazyPerUserOAuthTokenStore:
         outcome: Final = await self.fetch_result(user_id, server_id)
         return outcome.ok if isinstance(outcome, Ok) else None
 
-    async def fetch_result(self, user_id: str, server_id: str) -> Result[OAuthToken, CredError]:
-        outcome: Final = await self._fetch_token_result(user_id, server_id)
-        if isinstance(outcome, Error):
-            return outcome
-        token: Final = outcome.ok
+    async def _enforce_identity_binding(self, user_id: str, server_id: str, token: OAuthToken) -> bool:
         server: Final = self._server_lookup(server_id)
         binding: Final = server.oauth_identity_binding if server else None
         if binding is not None and binding.mode == "enforce":
@@ -323,16 +347,22 @@ class LazyPerUserOAuthTokenStore:
                 binding, user_id, server_id, {"identity_binding_proof": token.identity_binding_proof}
             ):
                 await self.invalidate(user_id, server_id)
-                return Error(
-                    CredError.of_unauthorized("Authorization required: complete the OAuth flow for this server.")
-                )
+                return False
+        return True
+
+    async def fetch_result(self, user_id: str, server_id: str) -> Result[OAuthToken, CredError]:
+        outcome: Final = await self._fetch_token_result(user_id, server_id)
+        if isinstance(outcome, Error):
+            return outcome
+        if not await self._enforce_identity_binding(user_id, server_id, outcome.ok):
+            return Error(CredError.of_unauthorized("Authorization required: complete the OAuth flow for this server."))
         return outcome
 
     async def _fetch_token_result(self, user_id: str, server_id: str) -> Result[OAuthToken, CredError]:
         if self._uses_redis:
-            store = self._store
-            if store is not None:
-                return await fetch_token_result(store, user_id, server_id)
+            cached_store: Final = self._store
+            if cached_store is not None:
+                return await fetch_token_result(cached_store, user_id, server_id)
 
         store, uses_redis = await self._store_for_fetch()
         task: Final = asyncio.create_task(self._fetch_then_finish(store, uses_redis, user_id, server_id))
@@ -341,10 +371,62 @@ class LazyPerUserOAuthTokenStore:
         return await asyncio.shield(task)
 
     async def _fetch_then_finish(
-        self, store: InvalidatableOAuthTokenStore, uses_redis: bool, user_id: str, server_id: str
+        self, store: ReactiveOAuthTokenStore, uses_redis: bool, user_id: str, server_id: str
     ) -> Result[OAuthToken, CredError]:
         try:
             return await fetch_token_result(store, user_id, server_id)
+        finally:
+            if not uses_redis:
+                await self._finish_local_fetch()
+
+    async def peek(self, user_id: str, server_id: str) -> OAuthToken | None:
+        token: Final = await self._peek_token(user_id, server_id)
+        if token is not None and not await self._enforce_identity_binding(user_id, server_id, token):
+            return None
+        return token
+
+    async def _peek_token(self, user_id: str, server_id: str) -> OAuthToken | None:
+        if self._uses_redis:
+            cached_store: Final = self._store
+            if cached_store is not None:
+                return await cached_store.peek(user_id, server_id)
+
+        store, uses_redis = await self._store_for_fetch()
+        task: Final = asyncio.create_task(self._peek_then_finish(store, uses_redis, user_id, server_id))
+        self._shielded_tasks.add(task)
+        task.add_done_callback(self._finish_shielded_task)
+        return await asyncio.shield(task)
+
+    async def _peek_then_finish(
+        self, store: ReactiveOAuthTokenStore, uses_redis: bool, user_id: str, server_id: str
+    ) -> OAuthToken | None:
+        try:
+            return await store.peek(user_id, server_id)
+        finally:
+            if not uses_redis:
+                await self._finish_local_fetch()
+
+    async def refresh_now(
+        self, user_id: str, server_id: str, failed_access_token: str
+    ) -> Result[OAuthToken, CredError]:
+        if self._uses_redis:
+            cached_store: Final = self._store
+            if cached_store is not None:
+                return await cached_store.refresh_now(user_id, server_id, failed_access_token)
+
+        store, uses_redis = await self._store_for_fetch()
+        task: Final = asyncio.create_task(
+            self._refresh_then_finish(store, uses_redis, user_id, server_id, failed_access_token)
+        )
+        self._shielded_tasks.add(task)
+        task.add_done_callback(self._finish_shielded_task)
+        return await asyncio.shield(task)
+
+    async def _refresh_then_finish(
+        self, store: ReactiveOAuthTokenStore, uses_redis: bool, user_id: str, server_id: str, failed_access_token: str
+    ) -> Result[OAuthToken, CredError]:
+        try:
+            return await store.refresh_now(user_id, server_id, failed_access_token)
         finally:
             if not uses_redis:
                 await self._finish_local_fetch()
@@ -377,7 +459,7 @@ class LazyPerUserOAuthTokenStore:
             if not uses_redis:
                 await self._finish_local_fetch()
 
-    async def _store_for_fetch(self) -> tuple[InvalidatableOAuthTokenStore, bool]:
+    async def _store_for_fetch(self) -> tuple[ReactiveOAuthTokenStore, bool]:
         async with self._fetch_lock:
             while (
                 self._store is not None and not self._uses_redis and self._redis_available() and self._local_fetches > 0

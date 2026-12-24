@@ -13,13 +13,13 @@ use crate::{
 };
 
 /// A step error with `message`, which may start with its Python exception class.
-pub(crate) fn failed(message: impl Into<String>) -> CallbackError {
+pub(crate) fn callback_error(message: impl Into<String>) -> CallbackError {
     CallbackError::Failed(message.into())
 }
 
 /// A step error raised as `error_type` with `text`.
 pub(crate) fn raised(error_type: &str, text: &str) -> CallbackError {
-    failed(format!("{error_type}: {text}"))
+    callback_error(format!("{error_type}: {text}"))
 }
 
 /// The exception class and text of `message` when it starts with a class name.
@@ -33,7 +33,7 @@ pub(crate) fn named_error(message: &str) -> Option<(&str, &str)> {
 
 /// The `TypeError` of comparing `value` with an `int` by `operator`.
 pub(crate) fn not_comparable(operator: &str, value: &Value) -> CallbackError {
-    failed(format!(
+    callback_error(format!(
         "TypeError: '{operator}' not supported between instances of '{}' and 'int'",
         py_type_name(value)
     ))
@@ -48,7 +48,7 @@ pub(crate) fn not_subtractable(has_end: bool, has_start: bool) -> CallbackError 
             "NoneType"
         }
     };
-    failed(format!(
+    callback_error(format!(
         "TypeError: unsupported operand type(s) for -: '{}' and '{}'",
         name(has_end),
         name(has_start)
@@ -59,16 +59,16 @@ pub(crate) fn not_subtractable(has_end: bool, has_start: bool) -> CallbackError 
 pub(crate) fn py_float(value: &Value) -> Result<f64, CallbackError> {
     match value {
         _ if is_py_number(value) => {
-            py_number(value).ok_or_else(|| failed("float() of a number failed"))
+            py_number(value).ok_or_else(|| callback_error("float() of a number failed"))
         }
         Value::Bool(flag) => Ok(if *flag { 1.0 } else { 0.0 }),
         Value::String(text) => py_float_text(text).ok_or_else(|| {
-            failed(format!(
+            callback_error(format!(
                 "could not convert string to float: {}",
                 repr::str_repr(text)
             ))
         }),
-        other => Err(failed(format!(
+        other => Err(callback_error(format!(
             "TypeError: float() argument must be a string or a real number, not '{}'",
             py_type_name(other)
         ))),
@@ -144,12 +144,14 @@ impl Emitter<'_> {
         if self.store.is_wrapped(id) {
             return family
                 .iter()
-                .map(|name| lookup(name).ok_or_else(|| failed(format!("KeyError: '{name}'"))))
+                .map(|name| {
+                    lookup(name).ok_or_else(|| callback_error(format!("KeyError: '{name}'")))
+                })
                 .collect::<Result<Vec<_>, _>>()
                 .map(|values| label_strings(&values));
         }
         if family.is_empty() {
-            return Err(failed(format!(
+            return Err(callback_error(format!(
                 "ValueError: No label names were set when constructing {}",
                 self.store.display_name(id)
             )));
@@ -159,7 +161,7 @@ impl Emitter<'_> {
         wanted.sort();
         given.sort();
         if wanted != given {
-            return Err(failed("Incorrect label names"));
+            return Err(callback_error("Incorrect label names"));
         }
         Ok(label_strings(
             &family
@@ -196,10 +198,10 @@ impl Emitter<'_> {
         let target = self
             .store
             .labels(id, &values)
-            .map_err(|error| failed(error.to_string()))?;
+            .map_err(|error| callback_error(error.to_string()))?;
         self.store
             .apply(id, &target, op()?)
-            .map_err(|error| failed(error.to_string()))?;
+            .map_err(|error| callback_error(error.to_string()))?;
         if track_end_user {
             self.track_end_user(id, labels);
         }

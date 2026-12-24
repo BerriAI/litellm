@@ -23,7 +23,7 @@ pub trait PricingTable: CandidateTable {
     type Row: LoweredRow;
 
     /// The row under exactly `key`, lowered for billing as `provider`. `None` when the table has no such key
-    fn lowered(&self, key: &str, provider: &str) -> Option<Arc<Self::Row>>;
+    fn find_lowered_row(&self, key: &str, provider: &str) -> Option<Arc<Self::Row>>;
     /// The row under exactly `key`, billed as the provider it names
     fn row_at(&self, key: &str) -> Option<RowRef>;
     fn config(&self) -> &Arc<CostConfig>;
@@ -50,7 +50,7 @@ pub fn pricing_rows<T: PricingTable + ?Sized>(
         .map(|(_, row)| row.clone())
         .chain(rows)
         .filter_map(|row_ref| {
-            let row = table.lowered(&row_ref.key, &row_ref.provider)?;
+            let row = table.find_lowered_row(&row_ref.key, &row_ref.provider)?;
             Some((priced_ref(&row_ref), row))
         });
     PricingRows {
@@ -167,7 +167,7 @@ pub struct AdjustFacts {
 
 /// The receipt of a token call, `None` when the core leaves it to the host. `per_call` lowers a row the caller passed
 /// for this call alone, for the provider the call is billed as
-pub fn priced<T: PricingTable + ?Sized>(
+pub fn price_token_call<T: PricingTable + ?Sized>(
     table: &T,
     call: TokenCall,
     per_call: Option<impl FnOnce(&str) -> T::Row>,

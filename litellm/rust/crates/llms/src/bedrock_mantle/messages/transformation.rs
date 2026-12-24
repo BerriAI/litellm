@@ -101,6 +101,7 @@ const BEDROCK_ROUTE_REQUEST_SETTINGS: InvokeRequestSettings = InvokeRequestSetti
     beta_headers_provider: BetaProvider::BedrockMantle,
     filters_caller_betas: false,
     drops_dangerous_tool_use_beta_without_safeguards: false,
+    adds_interleaved_beta_for_injected_thinking: true,
     extra_allowed_top_level_fields: &MANTLE_ALLOWED_TOP_LEVEL_FIELDS,
     ..BEDROCK_INVOKE_REQUEST_SETTINGS
 };
@@ -806,6 +807,14 @@ impl MessagesAuth for BedrockMantleMessagesConfig {
 }
 
 impl MessagesDialect for BedrockMantleMessagesConfig {
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        ANTHROPIC_MESSAGES_CONFIG.without_dropped_thinking(request, context)
+    }
+
     fn shape_request(
         &self,
         request: MessagesRequest,
@@ -1473,6 +1482,38 @@ mod tests {
     }
 
     #[rstest]
+    #[case::enabled_thinking(false)]
+    #[case::adaptive_thinking(true)]
+    fn mantle_adds_the_interleaved_beta_to_the_thinking_clear_thinking_turns_on(
+        #[case] adaptive: bool,
+    ) {
+        let request: MessagesRequest = serde_json::from_value(request(
+            "anthropic.claude-opus-4-5",
+            json!({"max_tokens": 32000, "context_management": {"edits": [{"type": "clear_thinking_20251015"}]}}),
+        ))
+        .unwrap();
+        let capabilities = MessagesModelCapabilities {
+            supports_adaptive_thinking: adaptive,
+            bedrock: crate::base_llm::messages::context::BedrockCapabilities {
+                supports_adaptive_thinking: adaptive,
+                ..Default::default()
+            },
+            ..MessagesModelCapabilities::default()
+        };
+        let (_, headers) = BEDROCK_MANTLE_MESSAGES_CONFIG
+            .finalize_request(
+                request,
+                vec![],
+                &MessagesTransformContext::new(capabilities, false),
+            )
+            .unwrap();
+        assert_eq!(
+            header(&headers, "anthropic-beta"),
+            vec!["context-management-2025-06-27,interleaved-thinking-2025-05-14"]
+        );
+    }
+
+    #[rstest]
     #[case::bedrock_mantle(&BEDROCK_MANTLE_MESSAGES_CONFIG)]
     #[case::bedrock_mantle_route(&BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG)]
     fn mantle_logs_the_tools_the_invoke_transform_shapes(#[case] config: &dyn BaseMessagesConfig) {
@@ -1659,13 +1700,71 @@ mod tests {
     struct Warnings(std::sync::mpsc::Sender<String>);
 
     impl litellm_tracing::Sink for Warnings {
-        fn enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+        fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
             *metadata.level() == litellm_tracing::Level::WARN
         }
 
         fn emit(&self, record: &litellm_tracing::Record) {
             self.0.send(record.message.clone()).unwrap();
         }
+    }
+
+    #[rstest]
+    #[case::thinking_cannot_come_back_without_drop_params(
+        "anthropic.claude-haiku-4-5",
+        2048,
+        false,
+        true,
+        None
+    )]
+    #[case::thinking_cannot_come_back_with_drop_params(
+        "anthropic.claude-haiku-4-5",
+        2048,
+        true,
+        false,
+        None
+    )]
+    #[case::thinking_comes_back("anthropic.claude-opus-4-5", 2048, true, true, Some(json!({"type": "enabled", "budget_tokens": 1024})))]
+    #[case::max_tokens_leave_no_room_for_thinking(
+        "anthropic.claude-opus-4-5",
+        1024,
+        true,
+        false,
+        None
+    )]
+    fn effort_none_keeps_the_sent_clear_thinking_edit_only_when_thinking_can_come_back(
+        #[case] model: &str,
+        #[case] max_tokens: u64,
+        #[case] drop_params: bool,
+        #[case] keeps_edit: bool,
+        #[case] thinking: Option<Value>,
+    ) {
+        let request: MessagesRequest = serde_json::from_value(request(
+            model,
+            json!({
+                "max_tokens": max_tokens,
+                "reasoning_effort": "none",
+                "context_management": {"edits": [{"type": "clear_thinking_20251015"}]},
+            }),
+        ))
+        .unwrap();
+        let context = MessagesTransformContext::new(
+            MessagesModelCapabilities {
+                supports_reasoning: true,
+                ..MessagesModelCapabilities::default()
+            },
+            drop_params,
+        );
+        let (request, _) = BEDROCK_MANTLE_MESSAGES_CONFIG
+            .finalize_request(request, vec![], &context)
+            .unwrap();
+        let body =
+            BEDROCK_MANTLE_MESSAGES_CONFIG.wire_body(serde_json::to_value(&request).unwrap());
+        let edits = body.pointer("/context_management/edits").cloned();
+        assert_eq!(
+            (edits.is_some(), body.get("thinking").cloned()),
+            (keeps_edit, thinking)
+        );
     }
 
     #[rstest]
@@ -2049,7 +2148,7 @@ mod tests {
             body.params
                 .temperature
                 .as_ref()
-                .and_then(Recognized::known)
+                .and_then(Recognized::as_known)
                 .copied(),
             temperature
         );

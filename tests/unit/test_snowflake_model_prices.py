@@ -5,7 +5,7 @@ from typing import Final
 import pytest
 
 from litellm import register_model
-from litellm.cost_calculator import cost_per_token
+from litellm.cost.dispatch import cost_per_token
 
 REPO_ROOT: Final = Path(__file__).parents[2]
 MAIN_PATH: Final = REPO_ROOT / "model_prices_and_context_window.json"

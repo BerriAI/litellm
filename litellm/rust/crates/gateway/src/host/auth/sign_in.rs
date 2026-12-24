@@ -1,7 +1,7 @@
 //! A JWT's user, and the sign-in its row still owes. Authentication only reads a user, so a
 //! request that goes to Python has written nothing here and Python makes the sign-in itself. The
 //! write the read found owed (an SSO id to link, an email to fill, a user to create) rides on the
-//! user's row to `admit`, which makes it last, once every check has passed and the native app is
+//! user's row to `admit`, which makes it last, once every check has passed and the Rust app is
 //! certain to serve the request.
 
 use std::{fmt, sync::Arc};
@@ -14,7 +14,7 @@ use litellm_gateway_auth_core::{
 };
 use litellm_repositories::SignIn;
 
-use super::{AuthStore, NativeRows, affiliation};
+use super::{AuthStore, RustRows, affiliation};
 
 /// The user the core carries for this host: its record, and the sign-in it still owes.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,7 +41,7 @@ impl Record for UserRow {
 
 impl UserRow {
     /// The sign-in this user's row still owes.
-    pub(super) fn owed(&self) -> Option<&Owed> {
+    pub(super) fn owed_sign_in(&self) -> Option<&Owed> {
         self.owed.as_deref()
     }
 }
@@ -66,7 +66,7 @@ impl Owed {
     }
 
     /// Makes the sign-in, as `get_user_object` makes it. `false` when it failed, or left another
-    /// user than the one this request was authenticated as or one the native app does not serve,
+    /// user than the one this request was authenticated as or one the Rust app does not serve,
     /// which a write that landed between the read and now can do.
     pub(crate) async fn settle(&self) -> bool {
         let signed_in = self.store.signed_in(&self.sign_in, self.upsert).await;
@@ -126,7 +126,7 @@ pub(super) fn carrying(user: User<UserRecord>, owed: Option<Owed>) -> User<UserR
 
 /// The user `sign_in` creates, as the core reads the row the insert stores: no role, no team, and
 /// the email the sign-in carries.
-pub(super) fn created(sign_in: &SignIn) -> User<UserRecord> {
+pub(super) fn user_to_create(sign_in: &SignIn) -> User<UserRecord> {
     User {
         user_id: sign_in.user_id.clone(),
         user_email: sign_in.user_email.clone(),
@@ -142,7 +142,11 @@ pub(super) fn created(sign_in: &SignIn) -> User<UserRecord> {
 }
 
 /// The sign-in `caller`'s user still owes.
-pub(crate) fn owed(caller: &Authenticated<NativeRows>) -> Option<&Owed> {
-    let user = caller.affiliation.holder.user().and_then(Named::stored)?;
-    user.owed()
+pub(crate) fn caller_owed_sign_in(caller: &Authenticated<RustRows>) -> Option<&Owed> {
+    let user = caller
+        .affiliation
+        .holder
+        .user()
+        .and_then(Named::as_stored)?;
+    user.owed_sign_in()
 }

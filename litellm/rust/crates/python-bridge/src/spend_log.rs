@@ -13,10 +13,10 @@ use litellm_spend_log_writer::PgLedgerStore;
 use pyo3::{prelude::*, types::PyDict};
 
 use crate::{
-    redaction::NativeTokenRedactor,
+    redaction::PyTokenRedactor,
     redis::{
         events::RedisCall,
-        store::{request::NativeRequestRedis, spend_counters::NativeSpendCounters},
+        store::{request::PyRequestRedis, spend_counters::PySpendCounters},
     },
     spend_log_writer::RustSpendLogWriter,
 };
@@ -32,15 +32,15 @@ impl RustSpendLog {
     fn new(
         py: Python<'_>,
         writer: PyRef<'_, RustSpendLogWriter>,
-        spend_counters: PyRef<'_, NativeSpendCounters>,
-        token_redactor: PyRef<'_, NativeTokenRedactor>,
+        spend_counters: PyRef<'_, PySpendCounters>,
+        token_redactor: PyRef<'_, PyTokenRedactor>,
     ) -> Self {
         Self(Arc::new(SpendLogCallback::new(SpendLogParts {
-            writer: writer.shared(),
+            writer: writer.writer(),
             budgets: Arc::new(
                 Budgets::new(spend_counters.store()).with_logger(crate::logger::capture(py)),
             ),
-            tokens: token_redactor.shared(),
+            tokens: token_redactor.redactor(),
         })))
     }
 
@@ -60,7 +60,7 @@ impl RustSpendLog {
         fields: &Bound<'py, PyDict>,
         call: Option<&Bound<'py, PyAny>>,
         host: Py<PyAny>,
-        request: Option<PyRef<'py, NativeRequestRedis>>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
     ) -> PyResult<Execution> {
         let input = hook_input(Callback::manifest(&*self.0), hook, fields, call)?;
         let redis_call = RedisCall::caller(fields.py(), None)?;

@@ -8,9 +8,9 @@ use serde_json::Value;
 
 use crate::{
     attempt::AttemptFacts,
-    emit::{Emitter, failed},
+    emit::{Emitter, callback_error},
     labels::LabelValues,
-    success::{LogLine, Success, get, metadata, stamped},
+    success::{LogLine, Success, get, metadata, metadata_item},
 };
 
 /// One failed attempt being recorded.
@@ -29,11 +29,13 @@ impl Failure<'_> {
         let facts = self.facts;
         let identity = metadata(facts)?;
         let labels = &facts.deployment_labels;
-        let user_id = stamped(identity, "user_api_key_user_id", identity.user_id.as_ref())?;
-        let hashed_api_key = stamped(identity, "user_api_key_hash", identity.key_hash.as_ref())?;
-        let api_key_alias = stamped(identity, "user_api_key_alias", identity.key_alias.as_ref())?;
-        let team = stamped(identity, "user_api_key_team_id", identity.team_id.as_ref())?;
-        let team_alias = stamped(
+        let user_id = metadata_item(identity, "user_api_key_user_id", identity.user_id.as_ref())?;
+        let hashed_api_key =
+            metadata_item(identity, "user_api_key_hash", identity.key_hash.as_ref())?;
+        let api_key_alias =
+            metadata_item(identity, "user_api_key_alias", identity.key_alias.as_ref())?;
+        let team = metadata_item(identity, "user_api_key_team_id", identity.team_id.as_ref())?;
+        let team_alias = metadata_item(
             identity,
             "user_api_key_team_alias",
             identity.team_alias.as_ref(),
@@ -55,7 +57,9 @@ impl Failure<'_> {
         )
         .with("requested_model", get(labels, "model_group").clone())
         .with("api_provider", get(labels, "custom_llm_provider").clone());
-        let context = values.checked_context(facts.settings()).map_err(failed)?;
+        let context = values
+            .checked_context(facts.settings())
+            .map_err(callback_error)?;
         self.emit
             .inc("litellm_llm_api_failed_requests_metric", &context, 1.0)?;
         let success = Success {

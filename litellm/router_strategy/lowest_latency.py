@@ -3,7 +3,6 @@
 import random
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from itertools import chain
 from math import ceil, isfinite
 from types import MappingProxyType
@@ -24,10 +23,10 @@ from litellm.litellm_core_utils.core_helpers import (
     safe_divide_seconds,
     subscript,
 )
-from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models
-from litellm.litellm_core_utils.token_counter import embedding_aware_token_count
+from litellm.litellm_core_utils.token_counter import deployment_input_tokens, deployment_input_tokens_async
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
 from litellm.responses.utils import ResponseAPILoggingUtils
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import response_tpm_tokens
 from litellm.types.caching import RedisPipelineIncrementOperation
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.utils import LiteLLMPydanticObjectBase
@@ -98,6 +97,16 @@ def _shared_usage_key(model_group: str, deployment_id: str, minute: str, kind: L
     return f"{_SHARED_USAGE_KEY_PREFIX}:{len(model_group)}:{model_group}:{deployment_id}:{minute}:{kind}"
 
 
+def _configured_limit(deployment: Mapping[str, object], kind: Literal["tpm", "rpm"]) -> float:
+    sections: Final = (
+        deployment,
+        as_str_mapping(deployment.get("litellm_params")) or {},
+        as_str_mapping(deployment.get("model_info")) or {},
+    )
+    limits: Final = (section.get(kind) for section in sections)
+    return next((limit for limit in limits if isinstance(limit, (int, float))), float("inf"))
+
+
 def _limited_deployment_id(deployment: Mapping[str, object]) -> str | None:
     model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
     sections: Final = (deployment, as_str_mapping(deployment.get("litellm_params")) or {}, model_info)
@@ -161,9 +170,14 @@ class LowestLatencyLoggingHandler(CustomLogger):
     logged_success: int = 0
     logged_failure: int = 0
 
-    def __init__(self, router_cache: DualCache, routing_args: dict = {}, clock: Callable[[], datetime] = _local_now):
+    def __init__(
+        self,
+        router_cache: DualCache,
+        routing_args: Mapping[str, object] = {},
+        clock: Callable[[], datetime] = _local_now,
+    ):
         self.router_cache = router_cache
-        self.routing_args = RoutingArgs(**routing_args)
+        self.routing_args = RoutingArgs.model_validate(routing_args)
         self.clock: Final = clock
 
     def _increment_shared_usage(
@@ -298,7 +312,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                     if _usage is not None:
                         completion_tokens: Final = _usage.completion_tokens
                         if isinstance(response_obj, ModelResponse):
-                            total_tokens = _usage.total_tokens
+                            total_tokens = response_tpm_tokens(kwargs, response_obj, _usage.total_tokens)
 
                         # response_ms is already normalized to float seconds above
                         response_seconds: Final = response_ms
@@ -505,7 +519,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                     if _usage is not None:
                         completion_tokens: Final = _usage.completion_tokens
                         if isinstance(response_obj, ModelResponse):
-                            total_tokens = _usage.total_tokens
+                            total_tokens = response_tpm_tokens(kwargs, response_obj, _usage.total_tokens)
 
                         # response_ms is already normalized to float seconds above
                         response_seconds: Final = response_ms
@@ -582,9 +596,8 @@ class LowestLatencyLoggingHandler(CustomLogger):
     def _get_available_deployments(
         self,
         model_group: str,
-        healthy_deployments: list,
-        messages: list[dict[str, str]] | None = None,
-        input: str | list | None = None,
+        healthy_deployments: Sequence[Mapping[str, Any]],
+        input_tokens: Callable[[object], int],
         request_kwargs: dict | None = None,
         request_count_dict: dict | None = None,
         *,
@@ -615,13 +628,6 @@ class LowestLatencyLoggingHandler(CustomLogger):
                     precise_minute: {"tpm": 0, "rpm": 0},
                 }
 
-        try:
-            input_tokens = embedding_aware_token_count(
-                messages, input, partial(deployment_backend_models, healthy_deployments)
-            )
-        except Exception:
-            input_tokens = 0
-
         # randomly sample from all_deployments, incase all deployments have latency=0.0
         _items: Final = all_deployments.items()
 
@@ -640,19 +646,10 @@ class LowestLatencyLoggingHandler(CustomLogger):
             if _deployment is None:
                 continue  # skip to next one
 
-            _deployment_tpm = (
-                _deployment.get("tpm", None)
-                or _deployment.get("litellm_params", {}).get("tpm", None)
-                or _deployment.get("model_info", {}).get("tpm", None)
-                or float("inf")
-            )
-
-            _deployment_rpm = (
-                _deployment.get("rpm", None)
-                or _deployment.get("litellm_params", {}).get("rpm", None)
-                or _deployment.get("model_info", {}).get("rpm", None)
-                or float("inf")
-            )
+            _deployment_tpm = _configured_limit(_deployment, "tpm")
+            _deployment_rpm = _configured_limit(_deployment, "rpm")
+            if _deployment_tpm <= 0 or _deployment_rpm <= 0:
+                continue
             item_latency = item_map.get("latency_normalized", [])
             item_ttft_latency = item_map.get("time_to_first_token_seconds", [])
             item_rpm = item_map.get(precise_minute, {}).get("rpm", 0)
@@ -684,10 +681,12 @@ class LowestLatencyLoggingHandler(CustomLogger):
             # End of Debugging Logic
             # -------------- #
 
-            if shared is not None and (shared[0] + input_tokens > _deployment_tpm or shared[1] + 1 > _deployment_rpm):
+            if shared is not None and (
+                shared[0] + input_tokens(_deployment) > _deployment_tpm or shared[1] + 1 > _deployment_rpm
+            ):
                 continue
             if (
-                item_tpm + input_tokens > _deployment_tpm or item_rpm + 1 > _deployment_rpm
+                item_tpm + input_tokens(_deployment) > _deployment_tpm or item_rpm + 1 > _deployment_rpm
             ):  # if user passed in tpm / rpm in the model_list
                 continue
             else:
@@ -720,7 +719,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
         model_group: str,
         healthy_deployments: Sequence[Mapping[str, object]],
         messages: list[dict[str, str]] | None = None,
-        input: str | list | None = None,
+        input: str | list[str] | None = None,
         request_kwargs: dict[str, object] | None = None,
     ):
         # get list of potential deployments
@@ -735,8 +734,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
         return self._get_available_deployments(
             model_group,
             list(healthy_deployments),
-            messages,
-            input,
+            await deployment_input_tokens_async(messages, input, healthy_deployments),
             request_kwargs,
             request_count_dict,
             now=now,
@@ -749,7 +747,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
         model_group: str,
         healthy_deployments: Sequence[Mapping[str, object]],
         messages: list[dict[str, str]] | None = None,
-        input: str | list | None = None,
+        input: str | list[str] | None = None,
         request_kwargs: dict[str, object] | None = None,
     ):
         """
@@ -765,8 +763,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
         return self._get_available_deployments(
             model_group,
             list(healthy_deployments),
-            messages,
-            input,
+            deployment_input_tokens(messages, input, healthy_deployments),
             request_kwargs,
             request_count_dict,
             now=now,

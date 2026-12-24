@@ -89,7 +89,7 @@ jobs:
           if [ "${BRIDGE_RESTORED}" = true ]; then
             uv sync --frozen --group proxy-dev --group e2e-dev --extra proxy --no-install-project --no-install-package litellm-proxy
             uv pip install --no-deps --python .venv/bin/python rust-bridge-dist/*.whl
-            cp rust-bridge-dist/litellm/rust_bridge/_native.abi3.so litellm/rust_bridge/_native.abi3.so
+            cp rust-bridge-dist/litellm/rust_bridge/_rust.abi3.so litellm/rust_bridge/_rust.abi3.so
           else
             uv sync --frozen --group proxy-dev --group e2e-dev --extra proxy
           fi

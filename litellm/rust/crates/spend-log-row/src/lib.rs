@@ -49,7 +49,10 @@ pub use accounting::{
 };
 pub use consts::VIDEO_STATUS_CALL_TYPES;
 pub use input::RowInput;
-pub use row::{SpendLogRow, SpendLogStatus, hash_token, is_sha256_hex, strip_bearer};
+pub use row::{
+    SpendLogRow, SpendLogStatus, hash_token, is_jwt_session_key, is_sha256_hex, jwt_session_key,
+    strip_bearer,
+};
 
 /// The default of `MAX_STRING_LENGTH_PROMPT_IN_DB`.
 pub const DEFAULT_MAX_STRING_LENGTH_PROMPT_IN_DB: i64 = 2048;
@@ -67,7 +70,8 @@ pub enum RowError {
 /// The proxy settings the row policy reads, resolved in Python by the helpers `get_logging_payload`
 /// itself uses and rebuilt only when one of them changes. The prompt storage decision is per
 /// request, so it rides on the [`RowInput`] instead.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RowConfig {
     /// `stores_latest_turn_only()`: `spend_logs_prompt_storage: latest_turn`.
     pub latest_turn_only: bool,

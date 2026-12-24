@@ -1,7 +1,7 @@
 use litellm_error::Report;
 use litellm_model_catalog::{CostMap, IntegrityLimits};
 
-use crate::fetch::redacted;
+use crate::fetch::redact_url;
 use crate::{Failed, Source};
 
 /// What a refresh found. Only `Replaced` hands the host a new document, and it keeps what it serves otherwise
@@ -41,14 +41,14 @@ impl Refreshed {
                 detail: Report::new(&error).to_string(),
                 reason: format!(
                     "model cost map from {} failed integrity validation",
-                    redacted(url)
+                    redact_url(url)
                 ),
                 fallback_reason: "Remote data failed integrity validation".to_owned(),
                 retryable: false,
             }),
             Self::Rejected(error) => {
                 let detail = Report::new(&error).to_string();
-                let reason = format!("invalid JSON from {}: {detail}", redacted(url));
+                let reason = format!("invalid JSON from {}: {detail}", redact_url(url));
                 Err(Kept {
                     fallback_reason: format!("Remote fetch failed: {reason}"),
                     detail,

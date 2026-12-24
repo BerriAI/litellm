@@ -11,14 +11,14 @@ pytestmark = pytest.mark.requires_rust_extension
 _NATIVE_CONTRACT = textwrap.dedent(
     """
     import os
-    from litellm.rust_bridge import _native
+    from litellm.rust_bridge import _rust
     from litellm.rust_bridge.fork_guard import reserve_process_for_forking
 
     def native_route_error():
         import asyncio
 
         async def call():
-            await _native.ResponsesWebSocketConnection.connect("ws://127.0.0.1:1", {}, 0.2)
+            await _rust.ResponsesWebSocketConnection.connect("ws://127.0.0.1:1", {}, 0.2)
 
         try:
             asyncio.run(call())
@@ -26,15 +26,15 @@ _NATIVE_CONTRACT = textwrap.dedent(
             return f"{type(error).__name__}: {error}"
         return ""
 
-    assert _native.process_state_started() is False
+    assert _rust.process_state_started() is False
     reserve_process_for_forking("the test master")
     assert native_route_error().startswith("ProcessReservedForForking: ")
-    assert _native.process_state_started() is False
+    assert _rust.process_state_started() is False
 
     pid = os.fork()
     if pid == 0:
         error = native_route_error()
-        started = _native.process_state_started()
+        started = _rust.process_state_started()
         os._exit(0 if started and "reserved" not in error and "forked" not in error else 1)
     assert os.waitpid(pid, 0)[1] == 0
 
@@ -43,7 +43,7 @@ _NATIVE_CONTRACT = textwrap.dedent(
         native_route_error()
         grandchild = os.fork()
         if grandchild == 0:
-            os._exit(0 if native_route_error().startswith("ForkedAfterNativeRuntimeStarted: ") else 1)
+            os._exit(0 if native_route_error().startswith("ForkedAfterRustRuntimeStarted: ") else 1)
         os._exit(os.waitpid(grandchild, 0)[1])
     assert os.waitpid(pid, 0)[1] == 0
     """
@@ -65,7 +65,7 @@ _SDK_CONTRACT = textwrap.dedent(
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     import litellm
-    from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted
+    from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted
     from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 
     class Handler(BaseHTTPRequestHandler):
@@ -99,7 +99,7 @@ _SDK_CONTRACT = textwrap.dedent(
     def outcome(asynchronous):
         try:
             response = asyncio.run(litellm.aocr(**arguments)) if asynchronous else litellm.ocr(**arguments)
-        except ForkedAfterNativeRuntimeStarted:
+        except ForkedAfterRustRuntimeStarted:
             return REFUSED
         except Exception:
             return OTHER
@@ -152,7 +152,7 @@ import asyncio
 import os
 import litellm
 from litellm.proxy.spend_tracking.input_tokens import count_input_tokens
-from litellm.rust_bridge import _native, catalog
+from litellm.rust_bridge import _rust, catalog
 from litellm.rust_bridge.catalog import Route, RouteRule
 from litellm.rust_bridge.configuration import Rollout
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer
@@ -164,28 +164,28 @@ catalog.RULES = (
     *catalog.RULES,
 )
 litellm.anthropic_models = {*litellm.anthropic_models, "tokenizer-fork-fixture"}
-_native.reserve_process_for_forking()
+_rust.reserve_process_for_forking()
 for create in (
-    lambda: _native.Tokenizer.from_tiktoken("cl100k_base"),
-    lambda: _native.Tokenizer.from_json(claude_json_str),
+    lambda: _rust.Tokenizer.from_tiktoken("cl100k_base"),
+    lambda: _rust.Tokenizer.from_json(claude_json_str),
     lambda: litellm.token_counter(model="tokenizer-fork-fixture", text="hello"),
 ):
     try:
         create()
-    except _native.ProcessReservedForForking:
+    except _rust.ProcessReservedForForking:
         pass
     else:
         raise AssertionError("reserved parent ran a native tokenizer")
-assert not _native.process_state_started()
+assert not _rust.process_state_started()
 
 pid = os.fork()
 if pid == 0:
     tokenizer = HuggingFaceTokenizer.from_str(claude_json_str)
-    encoding = _native.Tokenizer.from_tiktoken("cl100k_base")
+    encoding = _rust.Tokenizer.from_tiktoken("cl100k_base")
     if os.environ["WARM_FAST_COUNTER"] == "True":
-        _native.TokenCounter.from_tokenizer(encoding, fast=True)
+        _rust.TokenCounter.from_tokenizer(encoding, fast=True)
     expected = [item.ids for item in tokenizer.encode_batch(["hello", "world"])]
-    assert _native.process_state_started()
+    assert _rust.process_state_started()
     grandchild = os.fork()
     if grandchild == 0:
         for call in (
@@ -193,16 +193,16 @@ if pid == 0:
             lambda: tokenizer.encode("hello"),
             lambda: encoding.count("hello"),
             lambda: encoding.count("hello", fast=True),
-            lambda: _native.TokenCounter.from_tokenizer(encoding),
-            lambda: _native.TokenCounter.from_tokenizer(encoding, fast=True),
-            lambda: _native.Tokenizer.from_tiktoken("cl100k_base"),
+            lambda: _rust.TokenCounter.from_tokenizer(encoding),
+            lambda: _rust.TokenCounter.from_tokenizer(encoding, fast=True),
+            lambda: _rust.Tokenizer.from_tiktoken("cl100k_base"),
             lambda: asyncio.run(
                 count_input_tokens({"prompt": "hello"}, b'{"prompt": "hello"}', ("counter-fork-fixture",))
             ),
         ):
             try:
                 call()
-            except _native.ForkedAfterNativeRuntimeStarted:
+            except _rust.ForkedAfterRustRuntimeStarted:
                 pass
             else:
                 os._exit(1)

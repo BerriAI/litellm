@@ -7,7 +7,7 @@
 //! The estimate is a stand-in for the provider's tokenizer, so router-core keeps a deployment it
 //! overflows by up to twice its window for the provider to judge, as it keeps Python's stand-in
 //! count. A window the deployment's own `model_info.max_input_tokens` caps below the cost map's is
-//! the operator's limit and holds exactly, as Python's `_caps_below_catalog` reads it.
+//! the operator's limit and holds exactly, as Python's `_ModelInfoRead.caps_below_catalog` reads it.
 //!
 //! A deployment's window depends on the deployment and the cost map alone, so [`ContextWindows`] reads
 //! each one once at boot. A call and `admit` read that one table, and so hold to the same window.
@@ -32,7 +32,7 @@ use litellm_router_core::{
 use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
 
-use super::model_info::NativeModelInfoHost;
+use super::model_info::RustModelInfoHost;
 use crate::prompt_estimate::Countable;
 
 /// A deployment's context window, and whether its own `model_info.max_input_tokens` caps it below
@@ -132,7 +132,7 @@ pub(super) async fn merged_info(
         extra_base_model: base_model(deployment.params.extra.get("base_model")),
         received_model_name: deployment.model_name.clone(),
     };
-    let host = NativeModelInfoHost {
+    let host = RustModelInfoHost {
         catalog,
         deployment,
     };
@@ -160,7 +160,7 @@ async fn tokens(prompt: &Prompt<'_>) -> Option<i64> {
 const ALLOWED_MODEL_REGION: Option<Value> = None;
 
 /// No requested param. `response_format` is the one param the check filters on, and `admit`
-/// sends a body that names it to Python, so no native call sends one.
+/// sends a body that names it to Python, so no Rust call sends one.
 const REQUESTED_PARAMS: Vec<String> = Vec::new();
 
 /// The facts for one call. Its prompt is the same on every retry and fallback, so it is counted

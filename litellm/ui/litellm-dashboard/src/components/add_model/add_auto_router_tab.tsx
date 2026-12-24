@@ -8,9 +8,12 @@ import React, { useEffect, useState } from "react";
 import BlockedReasonTooltip from "./BlockedReasonTooltip";
 import { useSwitchyardOption } from "./SwitchyardRouterForm";
 import { useTranslation } from "react-i18next";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import { useQuery } from "@tanstack/react-query";
 import { useWatch } from "react-hook-form";
-import { z } from "zod";
+import { autoRouterSchema, EMPTY_AUTO_ROUTER_FORM_VALUES as EMPTY_FORM_VALUES } from "./autoRouterFormSchema";
 import { FieldGroup } from "@/components/ui/field";
 import { FormField } from "@/components/shared/form/FormField";
 import { Button } from "@/components/ui/button";
@@ -29,6 +32,7 @@ import TeamDropdown from "../common_components/team_dropdown";
 import { type AddAutoRouterValues, handleAddAutoRouterSubmit } from "./handle_add_auto_router_submit";
 import { fetchAutoRouterModels, fetchAvailableModels, type ModelGroup } from "@/components/llm_calls/fetch_models";
 import { autoRouterListKey, fetchAllModelDeployments } from "@/app/(dashboard)/hooks/models/useModels";
+import type { AutoRouterDeployment } from "@/app/(dashboard)/hooks/models/useModels";
 import ComplexityRouterConfig, {
   ComplexityRouterConfigValue,
   effectiveClassifierType,
@@ -97,7 +101,7 @@ import {
 } from "./auto_setup";
 
 interface AddAutoRouterTabProps {
-  handleOk: () => void;
+  handleOk: (created: AutoRouterDeployment | null) => void;
   accessToken: string;
   userRole: string;
   userId?: string | null;
@@ -147,26 +151,6 @@ export const getSubmitBlockedReason = (
   );
 };
 
-const autoRouterSchema = (requiresTeamScope: boolean) =>
-  z.object({
-    auto_router_name: z.string().min(1, { error: () => i18n.t("addModel.addAutoRouterTab.nameRequired") }),
-    team_id: z
-      .string()
-      .nullable()
-      .refine((teamId) => !requiresTeamScope || Boolean(teamId), {
-        error: () => i18n.t("addModel.addAutoRouterTab.teamRequired"),
-      }),
-    model_access_group: z.array(z.string()).optional(),
-  });
-
-type AddAutoRouterFormValues = z.infer<ReturnType<typeof autoRouterSchema>>;
-
-const EMPTY_FORM_VALUES: AddAutoRouterFormValues = {
-  auto_router_name: "auto-router",
-  team_id: null,
-  model_access_group: undefined,
-};
-
 const teamScopePayload = (requiresTeamScope: boolean, teamId: string | null): { team_id?: string } =>
   requiresTeamScope && teamId ? { team_id: teamId } : {};
 
@@ -179,6 +163,7 @@ const AddAutoRouterTab: React.FC<AddAutoRouterTabProps> = ({
   teams = null,
 }) => {
   const { t } = useTranslation();
+  const unavailableReason = useControlPlane() ? t("controlPlane.actionUnavailable") : null;
   const requiresTeamScope = createScope === "team-required";
   const form = useZodForm(autoRouterSchema(requiresTeamScope), { defaultValues: EMPTY_FORM_VALUES });
   const watchedName = useWatch({ control: form.control, name: "auto_router_name" });
@@ -186,11 +171,7 @@ const AddAutoRouterTab: React.FC<AddAutoRouterTabProps> = ({
   const watchedTeamId = useWatch({ control: form.control, name: "team_id" });
   const actor = { userRole, userID: userId ?? null, isViewOnly: false };
   const isMemberManaged =
-    requiresTeamScope &&
-    !canModifyModel(actor, teams, {
-      teamId: watchedTeamId,
-      isDbModel: true,
-    });
+    requiresTeamScope && !canModifyModel(actor, teams, { teamId: watchedTeamId, isDbModel: true });
   const [modelAccessGroups, setModelAccessGroups] = useState<string[]>([]);
 
   const [advancedConfig, setComplexityRouterConfig] = useState<ComplexityRouterConfigValue>({
@@ -467,6 +448,7 @@ const AddAutoRouterTab: React.FC<AddAutoRouterTabProps> = ({
   const jevRequest = jevRequestParams ? buildAutoRouterRoutingTestRequest(jevRequestParams) : undefined;
 
   const submitRecommendedRouter = async (name: string) => {
+    const isSameSession = captureProxySession();
     // The one answer the submit button reads, so a disabled button and a refused submit cannot
     // disagree about why. The handler needs it in its own right: the form fires this on Enter
     // regardless of the button's disabled state.
@@ -506,6 +488,10 @@ const AddAutoRouterTab: React.FC<AddAutoRouterTabProps> = ({
       complexityRouterConfigPayload as unknown as Record<string, unknown>,
       requiresTeamScope ? form.getValues("team_id") ?? undefined : undefined,
     );
+    if (!isSameSession()) {
+      toast.fromError(t("controlPlane.dataplaneChanged"));
+      return;
+    }
     const dryRunError = dryRunRejection(serverVerdict);
     if (dryRunError) {
       setShowValidationErrors(true);
@@ -781,29 +767,31 @@ const AddAutoRouterTab: React.FC<AddAutoRouterTabProps> = ({
                   <TooltipContent>{t("addModel.addAutoRouterTab.helpTooltip")}</TooltipContent>
                 </Tooltip>
                 <div className="flex flex-wrap gap-2">
-                  <BlockedReasonTooltip reason={submitBlockedReason}>
+                  <BlockedReasonTooltip reason={unavailableReason ?? submitBlockedReason}>
                     <Button
                       type="button"
                       variant="outline"
                       data-testid="auto-router-test-routing-btn"
                       hidden={switchyard.selected}
-                      disabled={submitBlockedReason !== null || isSubmitting}
+                      disabled={unavailableReason !== null || submitBlockedReason !== null || isSubmitting}
                       onClick={() => setIsRoutingTestVisible(true)}
                     >
                       {t("addModel.addAutoRouterTab.testRouting")}
                     </Button>
                   </BlockedReasonTooltip>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    data-testid="auto-router-test-connect-btn"
-                    hidden={switchyard.selected}
-                    onClick={handleTestConnection}
-                    disabled={isTestingConnection}
-                  >
-                    {isTestingConnection && <UiLoadingSpinner className="size-4" />}
-                    {t("addModel.addAutoRouterTab.testConnection")}
-                  </Button>
+                  <ControlPlaneActionTooltip reason={unavailableReason ?? undefined}>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      data-testid="auto-router-test-connect-btn"
+                      hidden={switchyard.selected}
+                      onClick={handleTestConnection}
+                      disabled={isTestingConnection || unavailableReason !== null}
+                    >
+                      {isTestingConnection && <UiLoadingSpinner className="size-4" />}
+                      {t("addModel.addAutoRouterTab.testConnection")}
+                    </Button>
+                  </ControlPlaneActionTooltip>
                   <BlockedReasonTooltip reason={switchyard.selected ? null : saveBlockedReason}>
                     <Button
                       type="button"

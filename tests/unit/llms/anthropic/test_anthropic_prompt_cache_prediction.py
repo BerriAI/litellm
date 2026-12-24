@@ -125,6 +125,10 @@ async def test_observer_records_only_version_supported_by_token_counter(version:
         ({"anthropic-version": "2099-01-01"}, False),
         ({"Anthropic-Beta": ""}, False),
         ({"anthropic-beta": "future-feature"}, False),
+        ({"anthropic-beta": "resumption-2026-10-08"}, True),
+        ({"Anthropic-Beta": " resumption-2026-10-08 "}, True),
+        ({"anthropic-beta": "resumption-2026-10-08,future-feature"}, False),
+        ({"anthropic-beta": "resumption-2026-10-08,"}, False),
     ],
 )
 def test_prediction_header_eligibility(headers: Mapping[str, str], supported: bool) -> None:
@@ -783,6 +787,24 @@ def test_native_baseline_body_leaves_out_a_listed_sampling_param_the_model_does_
     assert body is not None
     assert "top_k" not in body
     assert body["max_tokens"] == 64
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_native_baseline_body_honors_per_request_drop_params_for_none_on_an_always_thinking_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    request: Final = {
+        "model": "claude-opus-5-5",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "none",
+        "drop_params": True,
+    }
+
+    body: Final = prepare_native_baseline_body(request, "anthropic/claude-opus-5-5")
+
+    assert body is not None
+    assert "thinking" not in body
 
 
 @pytest.mark.usefixtures("local_model_cost_map")

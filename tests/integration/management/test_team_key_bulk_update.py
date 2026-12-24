@@ -16,18 +16,21 @@ _KEY_UPDATE = KeyManagementRoutes.KEY_UPDATE.value
 
 # POST /team/key/bulk_update — PROXY_ADMIN bypasses; otherwise
 # can_team_member_execute_key_management_endpoint runs with route=KEY_UPDATE.
-# A team admin always passes; a "user"-role member passes only when the team's
-# team_member_permissions grants /key/update; a non-member is 401. ORG_ADMIN is
+# A team admin always passes; a "user"-role member passes that gate only when the
+# team's team_member_permissions grants /key/update; a non-member is 401. ORG_ADMIN is
 # stopped 401 at the management-route gate before the handler (the body has a
 # team_id but no organization_id, so the org-admin route branch never matches).
+# Every key then goes through the /key/update validator, so a permitted member
+# still cannot edit another member's key: the call is 200 and that key is
+# reported under failed_updates, unchanged.
 _MATRIX = [
-    ("admin/proxy_admin", Actor.PROXY_ADMIN, "admin", 200),
-    ("admin/internal_user", Actor.INTERNAL_USER, "admin", 200),
-    ("member_allowed/internal_user", Actor.INTERNAL_USER, "member_allowed", 200),
-    ("member_denied/internal_user", Actor.INTERNAL_USER, "member_denied", 401),
-    ("nonmember/internal_user", Actor.INTERNAL_USER, "nonmember", 401),
-    ("nonmember/org_admin", Actor.ORG_ADMIN, "nonmember", 401),
-    ("nonmember/proxy_admin", Actor.PROXY_ADMIN, "nonmember", 200),
+    ("admin/proxy_admin", Actor.PROXY_ADMIN, "admin", 200, True),
+    ("admin/internal_user", Actor.INTERNAL_USER, "admin", 200, True),
+    ("member_allowed/internal_user", Actor.INTERNAL_USER, "member_allowed", 200, False),
+    ("member_denied/internal_user", Actor.INTERNAL_USER, "member_denied", 401, False),
+    ("nonmember/internal_user", Actor.INTERNAL_USER, "nonmember", 401, False),
+    ("nonmember/org_admin", Actor.ORG_ADMIN, "nonmember", 401, False),
+    ("nonmember/proxy_admin", Actor.PROXY_ADMIN, "nonmember", 200, True),
 ]
 
 
@@ -77,14 +80,15 @@ async def _seed_team_key(db, gateway_client, prefix: str, actors, shape: str) ->
 
 
 @pytest.mark.parametrize(
-    "actor,shape,expected_status",
-    [(a, sh, s) for (_id, a, sh, s) in _MATRIX],
+    "actor,shape,expected_status,key_is_updated",
+    [(a, sh, s, updated) for (_id, a, sh, s, updated) in _MATRIX],
     ids=[s[0] for s in _MATRIX],
 )
 async def test_team_key_bulk_update_authz_matrix(
     actor: Actor,
     shape: str,
     expected_status: int,
+    key_is_updated: bool,
     gateway_client,
     db,
     resources,
@@ -110,7 +114,11 @@ async def test_team_key_bulk_update_authz_matrix(
     row = await db.db.litellm_verificationtoken.find_unique(where={"token": hashed})
     assert row is not None
     if expected_status == 200:
-        assert len(resp.json()["successful_updates"]) == 1
+        body = resp.json()
+        assert (len(body["successful_updates"]), len(body["failed_updates"])) == (
+            (1, 0) if key_is_updated else (0, 1)
+        ), resp.text
+    if key_is_updated:
         assert row.max_budget == _MARKER_BUDGET
     else:
         assert row.max_budget != _MARKER_BUDGET, "denied but key mutated"
