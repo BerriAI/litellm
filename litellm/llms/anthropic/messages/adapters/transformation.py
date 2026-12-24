@@ -403,6 +403,19 @@ def _keeps_encrypted_reasoning_for_responses(
     )
 
 
+def derived_cache_key_meets_a_chat_endpoint_that_refuses_it(
+    model: str | None,
+    custom_llm_provider: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+    route: ChatRouteInputs,
+) -> bool:
+    return (
+        custom_llm_provider in PROVIDERS_SPEAKING_OPENAIS_API_AT_ANY_HOST
+        and resolved_openai_api_host(route.api_base) in HOSTS_WHOSE_OPENAI_COMPATIBLE_API_REJECTS_PROMPT_CACHE_KEY
+        and not _keeps_encrypted_reasoning_for_responses(model, custom_llm_provider, deployment_model_info, route)
+    )
+
+
 def _anthropic_thinking_blocks(source: object) -> tuple[Mapping[str, object], ...]:
     return thinking_blocks_with_encrypted_reasoning(
         getattr(source, "thinking_blocks", None),
@@ -1231,11 +1244,6 @@ class LiteLLMAnthropicMessagesAdapter:
             return False
         if custom_llm_provider in PROVIDERS_PROXYING_AN_UNKNOWN_BACKEND:
             return False
-        if (
-            custom_llm_provider in PROVIDERS_SPEAKING_OPENAIS_API_AT_ANY_HOST
-            and resolved_openai_api_host(api_base) in HOSTS_WHOSE_OPENAI_COMPATIBLE_API_REJECTS_PROMPT_CACHE_KEY
-        ):
-            return False
         supported_params: Final = litellm.get_supported_openai_params(
             model=model, custom_llm_provider=custom_llm_provider
         )
@@ -1802,20 +1810,25 @@ class LiteLLMAnthropicMessagesAdapter:
             translate_bare_output_effort=translate_bare_output_effort,
         )
         ## CONVERT ANTHROPIC MESSAGES TO OPENAI, after tools and thinking pick the route
+        route: Final = ChatRouteInputs(
+            tools=new_kwargs.get("tools"),
+            reasoning_effort=new_kwargs.get("reasoning_effort"),
+            api_base=api_base,
+            thinking=anthropic_message_request.get("thinking"),
+            reasoning_summary=reasoning_summary,
+        )
         new_messages: Final = self.translate_anthropic_messages_to_openai(
             messages=messages_list,
             model=anthropic_message_request.get("model"),
             custom_llm_provider=custom_llm_provider,
             deployment_model_info=deployment_model_info,
             preserve_midturn_system=preserve_midturn_system,
-            route=ChatRouteInputs(
-                tools=new_kwargs.get("tools"),
-                reasoning_effort=new_kwargs.get("reasoning_effort"),
-                api_base=api_base,
-                thinking=anthropic_message_request.get("thinking"),
-                reasoning_summary=reasoning_summary,
-            ),
+            route=route,
         )
+        if "prompt_cache_key" in new_kwargs and derived_cache_key_meets_a_chat_endpoint_that_refuses_it(
+            new_kwargs["model"], custom_llm_provider, deployment_model_info, route
+        ):
+            del new_kwargs["prompt_cache_key"]
         ## ADD SYSTEM MESSAGE TO MESSAGES
         self._add_system_message_to_messages(
             new_messages, anthropic_message_request, custom_llm_provider, deployment_base_model(deployment_model_info)

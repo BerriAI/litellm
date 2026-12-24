@@ -1650,6 +1650,30 @@ def test_translate_anthropic_to_openai_skips_prompt_cache_key_when_provider_lack
     assert "prompt_cache_key" not in openai_request
 
 
+@pytest.mark.parametrize(
+    "thinking, deployment_model_info",
+    [({"type": "enabled", "budget_tokens": 1024}, None), (None, {"mode": "responses"})],
+)
+def test_translate_anthropic_to_openai_keeps_prompt_cache_key_when_groq_is_reached_through_responses(
+    thinking: dict[str, object] | None, deployment_model_info: dict[str, object] | None
+):
+    request: dict[str, object] = {
+        "model": "openai/gpt-oss-120b",
+        "max_tokens": 100,
+        "metadata": {"user_id": CLAUDE_CODE_USER_ID},
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    if thinking is not None:
+        request["thinking"] = thinking
+    openai_request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        anthropic_message_request=cast(Any, request),
+        custom_llm_provider="openai",
+        api_base="https://api.groq.com/openai/v1",
+        deployment_model_info=deployment_model_info,
+    )
+    assert openai_request.get("prompt_cache_key") == "session-abc"
+
+
 @pytest.mark.parametrize("env_var", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
 def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_openai_with_groq_set_in_env(
     monkeypatch: pytest.MonkeyPatch, env_var: str

@@ -83,6 +83,16 @@ def test_prepare_completion_kwargs_keeps_prompt_cache_key_for_custom_openai_at_o
     assert completion_kwargs["prompt_cache_key"] == "session-abc"
 
 
+def test_prepare_completion_kwargs_keeps_prompt_cache_key_when_groq_is_reached_through_responses():
+    completion_kwargs = _prepare(
+        "openai/gpt-oss-120b",
+        {"custom_llm_provider": "openai", "api_base": "https://api.groq.com/openai/v1"},
+        thinking={"type": "enabled", "budget_tokens": 1024},
+    )
+    assert completion_kwargs["model"] == "openai/responses/gpt-oss-120b"
+    assert completion_kwargs["prompt_cache_key"] == "session-abc"
+
+
 def test_prepare_completion_kwargs_keeps_prompt_cache_key_through_responses_reroute():
     completion_kwargs = _prepare(
         "openai/gpt-5.6-luna",

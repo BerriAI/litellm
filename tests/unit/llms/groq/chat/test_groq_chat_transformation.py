@@ -71,6 +71,15 @@ def test_groq_still_sends_a_refused_value_without_drop_params(param: str, value:
     assert optional_params[param] == value
 
 
+def test_groq_drops_a_refused_value_when_drop_params_is_set_globally(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "drop_params", True)
+    optional_params = get_optional_params(
+        model="openai/gpt-oss-120b", custom_llm_provider="groq", logprobs=True, n=2
+    )
+    assert "logprobs" not in optional_params
+    assert "n" not in optional_params
+
+
 def test_groq_sends_a_refused_value_the_caller_allows_even_with_drop_params():
     optional_params = get_optional_params(
         model="openai/gpt-oss-120b",
