@@ -7941,6 +7941,7 @@ class BaseLLMHTTPHandler:
         turn_usage_recorder: "ResponsesWsTurnUsageRecorder | None" = None,
         frame_guard: "ResponsesWsFrameGuard | None" = None,
         on_unfinished_turn: Callable[[], None] | None = None,
+        upstream_model: str | None = None,
         **kwargs: object,
     ) -> Exception | None:
         """
@@ -8099,6 +8100,7 @@ class BaseLLMHTTPHandler:
                     output_guardrail_callbacks=_ws_output_guardrail_callbacks,
                     quota_callbacks=_ws_quota_callbacks,
                     authorized_model=model,
+                    upstream_model=upstream_model,
                     custom_llm_provider=custom_llm_provider,
                     request_defaults=request_defaults,
                     turn_admission=turn_admission,

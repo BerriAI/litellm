@@ -730,9 +730,6 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
 
         return final_request_params
 
-    def model_sent_upstream(self, model: str, litellm_params: GenericLiteLLMParams) -> str:
-        return model
-
     def _system_item_placement(
         self,
         model: str,

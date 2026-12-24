@@ -7540,6 +7540,66 @@ class TestResponsesWebSocketCredentials:
         return headers
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("host_key", ["api_base", "base_url"])
+    async def test_an_azure_base_naming_a_deployment_sends_websocket_turns_to_that_deployment(
+        self, monkeypatch: pytest.MonkeyPatch, host_key: str
+    ) -> None:
+        from types import TracebackType
+        from unittest.mock import AsyncMock, patch
+
+        from litellm.responses import main as responses_main
+
+        monkeypatch.setenv("LITELLM_RUST", "false")
+        sent_frames: Final[list[str]] = []  # mutable-ok: records what the fake backend receives
+
+        class FakeBackend:
+            async def send(self, frame: str) -> None:
+                sent_frames.append(frame)
+
+            def __aiter__(self) -> "FakeBackend":
+                return self
+
+            async def __anext__(self) -> str:
+                raise StopAsyncIteration
+
+            async def recv(self) -> str:
+                raise StopAsyncIteration
+
+            async def close(self) -> None:
+                return None
+
+        class FakeConnect:
+            def __init__(self, _url: str, **_kwargs: object) -> None:
+                return None
+
+            async def __aenter__(self) -> FakeBackend:
+                return FakeBackend()
+
+            async def __aexit__(
+                self,
+                _exc_type: type[BaseException] | None,
+                _exc: BaseException | None,
+                _tb: TracebackType | None,
+            ) -> None:
+                return None
+
+        websocket: Final = MagicMock()
+        websocket.close = AsyncMock()
+        websocket.send_text = AsyncMock()
+        websocket.receive_text = AsyncMock(side_effect=RuntimeError("client closed"))
+        with patch("websockets.connect", FakeConnect):
+            await responses_main._aresponses_websocket.__wrapped__(
+                websocket=websocket,
+                litellm_logging_obj=MagicMock(),
+                model="azure/gpt-6.1-sol",
+                api_key="azure-key",
+                first_message=json.dumps({"type": "response.create", "model": "gpt-6.1-sol", "input": "hi"}),
+                **{host_key: "https://res.openai.azure.com/openai/deployments/prod-sol"},
+            )
+
+        assert [json.loads(frame)["model"] for frame in sent_frames] == ["prod-sol"]
+
+    @pytest.mark.asyncio
     async def test_a_deployment_set_with_base_url_only_opens_its_websocket_on_that_host(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -176,6 +176,9 @@ class BaseResponsesAPIConfig(ABC):
         """Runs after caller extra_headers are merged, so a provider can keep headers the caller must not replace."""
         return headers
 
+    def model_sent_upstream(self, model: str, litellm_params: GenericLiteLLMParams) -> str:
+        return model
+
     @abstractmethod
     def get_complete_url(
         self,

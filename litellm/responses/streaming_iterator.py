@@ -3460,6 +3460,7 @@ class ResponsesWebSocketStreaming:
         output_guardrail_callbacks: list[PresidioGuardrailCallback] | None = None,
         quota_callbacks: Sequence[ProjectQuotaCallback] | None = None,
         authorized_model: str | None = None,
+        upstream_model: str | None = None,
         custom_llm_provider: str | None = None,
         request_defaults: ResponsesWebSocketRequestDefaults | None = None,
         turn_admission: ResponsesWsTurnAdmission | None = None,
@@ -3492,6 +3493,7 @@ class ResponsesWebSocketStreaming:
         # Model name authorized at connection time; enforced on every
         # response.create frame to prevent deployment-substitution attacks.
         self.authorized_model: str | None = authorized_model
+        self.upstream_model: Final = upstream_model or authorized_model
         self.request_defaults: ResponsesWebSocketRequestDefaults | None = request_defaults
         self.turn_admission: ResponsesWsTurnAdmission | None = turn_admission
         self.turn_usage_recorder: ResponsesWsTurnUsageRecorder | None = turn_usage_recorder
@@ -3802,14 +3804,14 @@ class ResponsesWebSocketStreaming:
         modified = False
         nested: Final = msg_obj.get("response")
         if _is_json_object(nested):
-            if nested.get("model") != self.authorized_model:
-                nested["model"] = self.authorized_model
+            if nested.get("model") != self.upstream_model:
+                nested["model"] = self.upstream_model
                 modified = True
-            if "model" in msg_obj and msg_obj["model"] != self.authorized_model:
-                msg_obj["model"] = self.authorized_model
+            if "model" in msg_obj and msg_obj["model"] != self.upstream_model:
+                msg_obj["model"] = self.upstream_model
                 modified = True
-        elif msg_obj.get("model") != self.authorized_model:
-            msg_obj["model"] = self.authorized_model
+        elif msg_obj.get("model") != self.upstream_model:
+            msg_obj["model"] = self.upstream_model
             modified = True
         return modified
 
