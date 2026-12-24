@@ -8,8 +8,6 @@ import {
   copilotFallbackIn,
   describeFailure,
   fallbackWarning,
-  isExpiredKeyBody,
-  isExpiredSession,
   namesCopilotError,
   type GatewayFailure,
   type Notifier,
@@ -39,9 +37,9 @@ import { lockRefusal, sessionRouteRefusal, type EffectiveSettings } from "./poli
 import { callWithSession, type SessionAccess, type SessionChange } from "./session";
 import { NO_STREAM_FACTS, observeChunk, observeChunks, responseParts, type ResponsePart, type StreamFacts } from "./stream";
 
-export type ModelRoute =
-  | { readonly kind: "manual"; readonly gateway: GatewayConfig }
-  | { readonly kind: "session"; readonly gatewayRoot: string };
+export type SessionRoute = { readonly kind: "session"; readonly gatewayRoot: string };
+
+export type ModelRoute = { readonly kind: "manual"; readonly gateway: GatewayConfig } | SessionRoute;
 
 export interface LiteLLMModel extends vscode.LanguageModelChatInformation {
   readonly route: ModelRoute;
@@ -77,7 +75,7 @@ export interface ProviderDeps {
   readonly notifier: Notifier;
   readonly account: () => AccountContext;
   readonly onRequestFinished: (summary: RequestSummary) => void;
-  readonly copilotApi: (route: ModelRoute) => CopilotApi;
+  readonly copilotApi: (gatewayRoot: string) => CopilotApi;
   readonly onDidChangeInputs: (listener: (change: InputChange) => void) => Subscription;
 }
 
@@ -118,7 +116,6 @@ const discoveryFailure = (result: Exclude<ModelGroupsResult, { kind: "ok" }>, ba
   }
 };
 
-const isExpiredListing = (result: ModelGroupsResult): boolean => result.kind === "http_error" && isExpiredKeyBody(result.status, result.body);
 
 const gatewayOf = (route: ModelRoute): string => (route.kind === "manual" ? route.gateway.baseUrl : route.gatewayRoot);
 
@@ -271,9 +268,12 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       this.deps.sessions,
       root,
       (apiKey) => withAbortSignal(token, (signal) => this.deps.gateway.listModelGroups({ baseUrl: root, apiKey }, signal)),
-      isExpiredListing,
+      isSessionRejection,
     );
     if (called.kind === "signed_out") {
+      if (called.renewalFailed) {
+        this.deps.notifier.error(SIGNED_OUT_NOTICE);
+      }
       return [];
     }
     if (isSessionRejection(called.value)) {
@@ -288,39 +288,49 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     this.deps.notifier.error(SIGNED_OUT_NOTICE);
   }
 
-  private async openStream(route: ModelRoute, params: ChatCompletionCreateParamsStreaming, signal: AbortSignal): Promise<OpenedStream> {
-    const openWith = (config: GatewayConfig, body: ChatCompletionCreateParamsStreaming): Promise<StreamOpening> =>
-      this.deps.gateway.streamChatCompletion(config, body, signal).then(
-        (stream): StreamOpening => ({ kind: "opened", stream }),
-        (error: unknown): StreamOpening => ({ kind: "rejected", error }),
-      );
-    const open = (config: GatewayConfig): Promise<StreamOpening> => openWith(config, params);
-    switch (route.kind) {
-      case "manual": {
-        const refusal = lockRefusal(this.deps.connection(), route.gateway.baseUrl);
-        if (refusal !== undefined) {
-          return { kind: "refused", message: refusal };
-        }
-        return { ...(await open(route.gateway)), sessionKey: undefined };
-      }
-      case "session": {
-        const refusal = sessionRouteRefusal(this.deps.connection(), route.gatewayRoot);
-        if (refusal !== undefined) {
-          return { kind: "refused", message: refusal };
-        }
-        const sessionParams = { ...params, ...SESSION_REQUEST_EXTRAS };
-        const called = await callWithSession(
-          this.deps.sessions,
-          route.gatewayRoot,
-          (apiKey, mode) => openWith({ baseUrl: route.gatewayRoot, apiKey }, mode === "sso" ? sessionParams : params),
-          (opening) => opening.kind === "rejected" && isExpiredSession(classifyThrown(opening.error)),
-        );
-        if (called.kind === "signed_out") {
-          return called;
-        }
-        return { ...called.value, sessionKey: called.apiKey };
-      }
+  private openWith(config: GatewayConfig, body: ChatCompletionCreateParamsStreaming, signal: AbortSignal): Promise<StreamOpening> {
+    return this.deps.gateway.streamChatCompletion(config, body, signal).then(
+      (stream): StreamOpening => ({ kind: "opened", stream }),
+      (error: unknown): StreamOpening => ({ kind: "rejected", error }),
+    );
+  }
+
+  private async respondAsBefore(
+    gateway: GatewayConfig,
+    params: ChatCompletionCreateParamsStreaming,
+    progress: vscode.Progress<vscode.LanguageModelResponsePart>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const refusal = lockRefusal(this.deps.connection(), gateway.baseUrl);
+    if (refusal !== undefined) {
+      throw new Error(refusal);
     }
+    const opening = await this.openWith(gateway, params, signal);
+    if (opening.kind === "rejected") {
+      throw opening.error;
+    }
+    const relayed = await relay(opening.stream.chunks, progress);
+    if (relayed.kind === "failed") {
+      throw relayed.error;
+    }
+  }
+
+  private async openSession(route: SessionRoute, params: ChatCompletionCreateParamsStreaming, signal: AbortSignal): Promise<OpenedStream> {
+    const refusal = sessionRouteRefusal(this.deps.connection(), route.gatewayRoot);
+    if (refusal !== undefined) {
+      return { kind: "refused", message: refusal };
+    }
+    const sessionParams = { ...params, ...SESSION_REQUEST_EXTRAS };
+    const called = await callWithSession(
+      this.deps.sessions,
+      route.gatewayRoot,
+      (apiKey, mode) => this.openWith({ baseUrl: route.gatewayRoot, apiKey }, mode === "sso" ? sessionParams : params, signal),
+      (opening) => opening.kind === "rejected" && classifyThrown(opening.error)?.kind === "signed_out",
+    );
+    if (called.kind === "signed_out") {
+      return called;
+    }
+    return { ...called.value, sessionKey: called.apiKey };
   }
 
   private async respond(
@@ -329,10 +339,14 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     progress: vscode.Progress<vscode.LanguageModelResponsePart>,
     signal: AbortSignal,
   ): Promise<void> {
-    const opened = await this.openStream(model.route, params, signal);
+    if (model.route.kind === "manual") {
+      return this.respondAsBefore(model.route.gateway, params, progress, signal);
+    }
+    const route = model.route;
+    const opened = await this.openSession(route, params, signal);
     if (opened.kind !== "opened") {
       this.deps.onRequestFinished({ model: model.id, answeredBy: undefined, answered: false, cost: undefined });
-      throw await this.openingError(model, opened);
+      throw await this.openingError(model, route, opened);
     }
     const { stream } = opened;
     const headerNamesCopilot = copilotFallbackIn(stream.fallbackErrors);
@@ -341,7 +355,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     }
     const seatMissing =
       !headerNamesCopilot && stream.attemptedFallbacks > 0 && model.providers.includes(GITHUB_COPILOT_PROVIDER)
-        ? hasUnconnectedCopilotSeat(this.deps.copilotApi(model.route))
+        ? hasUnconnectedCopilotSeat(this.deps.copilotApi(route.gatewayRoot))
         : Promise.resolve(false);
     const relayed = await relay(stream.chunks, progress);
     const answer = answerPricing({
@@ -361,28 +375,28 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       this.deps.notifier.warning(fallbackWarning(model.id));
     }
     if (relayed.kind === "failed") {
-      throw await this.thrownError(model, relayed.error, opened.sessionKey);
+      throw await this.thrownError(model, route, relayed.error, opened.sessionKey);
     }
   }
 
-  private async openingError(model: LiteLLMModel, opened: Exclude<OpenedStream, { kind: "opened" }>): Promise<unknown> {
+  private async openingError(model: LiteLLMModel, route: SessionRoute, opened: Exclude<OpenedStream, { kind: "opened" }>): Promise<unknown> {
     switch (opened.kind) {
       case "refused":
         return new Error(opened.message);
       case "signed_out":
         return this.surface(model, { kind: "signed_out", expired: false });
       case "rejected":
-        return this.thrownError(model, opened.error, opened.sessionKey);
+        return this.thrownError(model, route, opened.error, opened.sessionKey);
     }
   }
 
-  private async thrownError(model: LiteLLMModel, error: unknown, sessionKey: string | undefined): Promise<unknown> {
+  private async thrownError(model: LiteLLMModel, route: SessionRoute, error: unknown, sessionKey: string | undefined): Promise<unknown> {
     const failure = classifyThrown(error);
-    if (failure === undefined || failure.kind === "other" || (failure.kind === "signed_out" && model.route.kind === "manual")) {
+    if (failure === undefined || failure.kind === "other") {
       return error;
     }
-    if (failure.kind === "signed_out" && model.route.kind === "session" && sessionKey !== undefined) {
-      await this.deps.sessions.endSession(model.route.gatewayRoot, sessionKey);
+    if (failure.kind === "signed_out" && sessionKey !== undefined) {
+      await this.deps.sessions.endSession(route.gatewayRoot, sessionKey);
     }
     return this.surface(model, failure);
   }

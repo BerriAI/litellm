@@ -11,3 +11,4 @@ vitest.config.mts
 **/*.ts
 **/*.map
 **/*.vsix
+scripts/**

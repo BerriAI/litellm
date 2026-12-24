@@ -42,7 +42,11 @@ export interface EffectiveSettings {
 }
 
 export const POLICY_FILE_NAME = "vscode-policy.json";
-export const DEFAULT_PROGRAM_DATA = "C:\\ProgramData";
+export const POLICY_REGISTRY_KEY = "HKLM\\SOFTWARE\\Policies\\LiteLLM\\VSCode";
+export const POLICY_REGISTRY_VALUE = "Policy";
+export const REG_QUERY_ARGS: readonly string[] = ["query", POLICY_REGISTRY_KEY, "/v", POLICY_REGISTRY_VALUE, "/reg:64"];
+export const DEFAULT_SYSTEM_ROOT = "C:\\Windows";
+export const REG_NOT_FOUND_EXIT_CODE = 1;
 export const HIDE_MODELS_NOTE =
   "litellm.hideModelsOutsideGateway is set. An extension cannot hide VS Code's built-in models, so hide them through your GitHub Copilot or VS Code policy";
 
@@ -57,16 +61,50 @@ export const POLICY_KEYS = {
 
 const KNOWN_KEYS: ReadonlySet<string> = new Set(Object.values(POLICY_KEYS));
 
-export const policyFilePath = (platform: string, env: { readonly [name: string]: string | undefined }): string => {
+export type PolicySource = { readonly kind: "file"; readonly path: string } | { readonly kind: "registry"; readonly regExe: string };
+
+export interface CommandResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export type RunCommand = (file: string, args: readonly string[]) => Promise<CommandResult>;
+
+export const policySource = (platform: string, env: { readonly [name: string]: string | undefined }): PolicySource => {
   switch (platform) {
     case "darwin":
-      return `/Library/Application Support/LiteLLM/${POLICY_FILE_NAME}`;
+      return { kind: "file", path: `/Library/Application Support/LiteLLM/${POLICY_FILE_NAME}` };
     case "win32":
-      return win32.join(env.ProgramData?.trim() || DEFAULT_PROGRAM_DATA, "LiteLLM", POLICY_FILE_NAME);
+      return { kind: "registry", regExe: win32.join(env.SystemRoot?.trim() || DEFAULT_SYSTEM_ROOT, "System32", "reg.exe") };
     default:
-      return `/etc/litellm/${POLICY_FILE_NAME}`;
+      return { kind: "file", path: `/etc/litellm/${POLICY_FILE_NAME}` };
   }
 };
+
+export const describePolicySource = (source: PolicySource): string =>
+  source.kind === "file" ? source.path : `${POLICY_REGISTRY_KEY}\\${POLICY_REGISTRY_VALUE}`;
+
+const REG_VALUE_LINE = /^[ \t]+Policy[ \t]+(REG_\w+)[ \t]+([\s\S]*)$/im;
+
+export const parseRegQuery = (result: CommandResult): PolicyFileRead => {
+  if (result.exitCode === REG_NOT_FOUND_EXIT_CODE) {
+    return { kind: "missing" };
+  }
+  if (result.exitCode !== 0) {
+    return { kind: "unreadable", reason: `reg.exe exited with ${result.exitCode}: ${result.stderr.trim()}` };
+  }
+  const match = REG_VALUE_LINE.exec(result.stdout.replace(/\r\n/g, "\n"));
+  const [, type, value] = match ?? [];
+  if (type === undefined || value === undefined) {
+    return { kind: "unreadable", reason: "reg.exe printed no Policy value" };
+  }
+  return type.toUpperCase() === "REG_SZ"
+    ? { kind: "read", text: value.trim() }
+    : { kind: "unreadable", reason: `the Policy value must be a REG_SZ string, not ${type}` };
+};
+
+export const readRegistryPolicy = async (run: RunCommand, regExe: string): Promise<PolicyFileRead> => parseRegQuery(await run(regExe, REG_QUERY_ARGS));
 
 const isSignInMode = (value: unknown): value is SignInMode => value === "sso" || value === "key";
 

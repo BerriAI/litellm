@@ -133,18 +133,18 @@ class FakeSessions implements SessionAccess {
 }
 
 interface FakeCopilot {
-  readonly api: (route: ModelRoute) => CopilotApi;
-  readonly listedFor: ModelRoute[];
+  readonly api: (gatewayRoot: string) => CopilotApi;
+  readonly listedFor: string[];
 }
 
 const fakeCopilot = (connections: readonly CopilotConnection[]): FakeCopilot => {
-  const listedFor: ModelRoute[] = [];
+  const listedFor: string[] = [];
   const unused = async (): Promise<ApiResult<never>> => ({ kind: "failed", failure: { kind: "other", message: "unused" }, status: undefined });
   return {
     listedFor,
-    api: (route) => ({
+    api: (gatewayRoot) => ({
       listConnections: async () => {
-        listedFor.push(route);
+        listedFor.push(gatewayRoot);
         return { kind: "ok", value: connections };
       },
       start: unused,
@@ -512,8 +512,8 @@ describe("provideLanguageModelChatResponse", () => {
         })(),
       ),
     );
-    const { provider, finished } = harness({ gateway: client });
-    const { parts, run } = collect(provider, model({ prices: { inputCostPerToken: 3e-6, outputCostPerToken: 1.5e-5 } }));
+    const { provider, finished } = harness({ gateway: client, sessions: new FakeSessions("sso") });
+    const { parts, run } = collect(provider, model({ route: sessionRoute, prices: { inputCostPerToken: 3e-6, outputCostPerToken: 1.5e-5 } }));
     await run;
     expect(parts).toEqual([new LanguageModelTextPart("done")]);
     expect(finished).toHaveLength(1);
@@ -683,7 +683,7 @@ describe("fallback errors on the extension's own session", () => {
       copilotApi: copilot.api,
     });
     await collect(provider, copilotModel()).run;
-    expect(copilot.listedFor).toEqual([sessionRoute]);
+    expect(copilot.listedFor).toEqual([SESSION_ROOT]);
     expect(warnings).toEqual([
       expect.objectContaining({ message: expect.stringContaining("fallback"), action: { label: "Connect Copilot seat", command: Commands.connectCopilotSeat } }),
     ]);
@@ -719,14 +719,62 @@ describe("fallback errors on the extension's own session", () => {
 });
 
 describe("a session the gateway no longer accepts", () => {
-  it("clears a revoked key or deleted user's session and offers to sign in again from the chat", async () => {
+  it("clears a revoked virtual key on the first 401 and offers to sign in again from the chat", async () => {
+    const client = fakeGateway(modelGroups, () => gatewayError(401, "auth_error", "Authentication Error, Key is blocked."));
+    const sessions = new FakeSessions("sk-revoked", "never-used", "key");
+    const { provider, errors } = harness({ gateway: client, sessions });
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow("You were signed out of LiteLLM. Your chat is kept");
+    expect(sessions.renewals).toEqual([]);
+    expect(sessions.ended).toEqual(["sk-revoked"]);
+    expect(errors).toEqual([SIGNED_OUT_NOTICE]);
+    expect(client.streamRequests).toHaveLength(1);
+  });
+
+  it("signs a deleted SSO user out once the renewal is refused too", async () => {
     const client = fakeGateway(modelGroups, () => gatewayError(401, "auth_error", "Authentication Error, user 'u-1' no longer exists."));
     const sessions = new FakeSessions("access-deleted");
     const { provider, errors } = harness({ gateway: client, sessions });
     await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow("You were signed out of LiteLLM. Your chat is kept");
-    expect(sessions.ended).toEqual(["access-deleted"]);
+    expect(sessions.renewals).toEqual(["access-deleted"]);
     expect(errors).toEqual([SIGNED_OUT_NOTICE]);
     expect(client.streamRequests).toHaveLength(1);
+  });
+
+  it("renews an SSO session after any non-Copilot 401 and keeps it when the retried call goes through", async () => {
+    const client = fakeGateway(modelGroups, (config) =>
+      config.apiKey === "old"
+        ? gatewayError(401, "auth_error", "Authentication Error")
+        : streamOf(
+            (async function* () {
+              yield chunk({ content: "still signed in" });
+            })(),
+          ),
+    );
+    const sessions = new FakeSessions("old", "renewed");
+    const { provider, errors } = harness({ gateway: client, sessions });
+    const { parts, run } = collect(provider, model({ route: sessionRoute }));
+    await run;
+    expect(parts).toEqual([new LanguageModelTextPart("still signed in")]);
+    expect(client.streamRequests.map((request) => request.config.apiKey)).toEqual(["old", "renewed"]);
+    expect(sessions.ended).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+
+  it("renews an SSO session after a generic 401 on model listing and lists with the renewed token", async () => {
+    const body = JSON.stringify({ error: { message: "Authentication Error", type: "auth_error", param: null, code: "401" } });
+    const listCalls: string[] = [];
+    const client: GatewayClient = {
+      async listModelGroups(config) {
+        listCalls.push(config.apiKey);
+        return config.apiKey === "old" ? { kind: "http_error", status: 401, body } : modelGroups;
+      },
+      streamChatCompletion: async () => emptyStream(),
+    };
+    const sessions = new FakeSessions("old", "renewed");
+    const models = await harness({ gateway: client, sessions }).provider.provideLanguageModelChatInformation(prepare(undefined), token());
+    expect(listCalls).toEqual(["old", "renewed"]);
+    expect(models.map((listed) => listed.id)).toEqual(["gpt-5.6"]);
+    expect(sessions.ended).toEqual([]);
   });
 
   it("clears the session only after the one renewal of an expired SSO token also fails", async () => {
@@ -757,7 +805,7 @@ describe("a session the gateway no longer accepts", () => {
 
   it("clears the session and lists nothing when model listing is rejected, instead of leaving an error behind", async () => {
     const body = JSON.stringify({ error: { message: "Authentication Error, Key is blocked.", type: "auth_error", param: null, code: "401" } });
-    const sessions = new FakeSessions("sk-blocked");
+    const sessions = new FakeSessions("sk-blocked", undefined, "key");
     const { provider, errors } = harness({ gateway: fakeGateway({ kind: "http_error", status: 401, body }), sessions });
     expect(await provider.provideLanguageModelChatInformation(prepare(undefined), token())).toEqual([]);
     expect(sessions.ended).toEqual(["sk-blocked"]);
@@ -846,6 +894,7 @@ describe("a mid-chat rejection with the real session store", () => {
       secrets: new MemorySecrets(),
       tokens: { refresh: async () => ({ kind: "invalid_grant" }), revoke: async () => undefined },
       now: () => 0,
+      sleep: async () => undefined,
       log: { info: () => undefined, warn: () => undefined, error: () => undefined },
       onDidChange: (change) => inputs.fire(change),
     });
@@ -921,5 +970,37 @@ describe("a session model after the gateway setting or policy changed", () => {
     });
     await collect(provider, model({ route: sessionRoute })).run;
     expect(client.streamRequests).toHaveLength(1);
+  });
+});
+
+describe("a manually added provider group behaves as it did in 0.1.0", () => {
+  const manualCases: readonly (readonly [string, Error])[] = [
+    ["a Copilot seat error", gatewayError(401, "authentication_error", "User 'u' (the owner of this key) has not connected GitHub Copilot for 'copilot-seat'.")],
+    ["a budget error", gatewayError(429, "budget_exceeded", "Budget has been exceeded! Current cost: 200.0, Max budget: 200.0")],
+    ["a model access error", gatewayError(403, "team_model_access_denied", "team not allowed to access model")],
+    ["an unreachable gateway", new APIConnectionError({ cause: new Error("getaddrinfo ENOTFOUND litellm.example.com") })],
+  ];
+
+  it.each(manualCases)("passes %s through as the gateway's own error with no notice", async (_name, error) => {
+    const { provider, errors, warnings, finished } = harness({ gateway: fakeGateway(modelGroups, () => error), sessions: new FakeSessions("sso") });
+    await expect(collect(provider).run).rejects.toBe(error);
+    expect([...errors, ...warnings]).toEqual([]);
+    expect(finished).toEqual([]);
+  });
+
+  it("shows no fallback warning and sends no Copilot connection check after a fallback", async () => {
+    const header = JSON.stringify([{ message: "User 'u' has not connected GitHub Copilot for 'copilot-seat'.", type: "authentication_error", code: "401" }]);
+    const copilot = fakeCopilot([seat(false)]);
+    const { provider, warnings, finished } = harness({
+      gateway: fakeGateway(modelGroups, answering("claude-sonnet-4-5", 1, header)),
+      sessions: new FakeSessions("sso"),
+      copilotApi: copilot.api,
+    });
+    const { parts, run } = collect(provider, model({ providers: ["github_copilot"] }));
+    await run;
+    expect(parts).toEqual([new LanguageModelTextPart("answer")]);
+    expect(warnings).toEqual([]);
+    expect(copilot.listedFor).toEqual([]);
+    expect(finished).toEqual([]);
   });
 });

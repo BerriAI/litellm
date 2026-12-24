@@ -6,10 +6,14 @@ import {
   loadPolicy,
   lockRefusal,
   parsePolicy,
-  policyFilePath,
+  describePolicySource,
+  parseRegQuery,
+  policySource,
+  readRegistryPolicy,
   policyLogLines,
   sessionRouteRefusal,
   type PolicyLoad,
+  type RunCommand,
   type UserSettings,
 } from "../src/policy";
 
@@ -24,16 +28,65 @@ const rolloutPolicy = JSON.stringify({
   "litellm.organization": "Platform Engineering",
 });
 
-describe("policyFilePath", () => {
-  it("uses the machine-wide path each OS reserves for admins", () => {
-    expect(policyFilePath("darwin", {})).toBe("/Library/Application Support/LiteLLM/vscode-policy.json");
-    expect(policyFilePath("linux", {})).toBe("/etc/litellm/vscode-policy.json");
-    expect(policyFilePath("win32", { ProgramData: "D:\\ProgramData" })).toBe("D:\\ProgramData\\LiteLLM\\vscode-policy.json");
+describe("policySource", () => {
+  it("uses a path only an administrator can change on macOS and Linux", () => {
+    expect(policySource("darwin", {})).toEqual({ kind: "file", path: "/Library/Application Support/LiteLLM/vscode-policy.json" });
+    expect(policySource("linux", {})).toEqual({ kind: "file", path: "/etc/litellm/vscode-policy.json" });
   });
 
-  it("falls back to C:\\ProgramData when Windows does not say where ProgramData is", () => {
-    expect(policyFilePath("win32", {})).toBe("C:\\ProgramData\\LiteLLM\\vscode-policy.json");
-    expect(policyFilePath("win32", { ProgramData: "  " })).toBe("C:\\ProgramData\\LiteLLM\\vscode-policy.json");
+  it("reads the Windows policy from the HKLM registry with the system reg.exe, never from ProgramData", () => {
+    expect(policySource("win32", { ProgramData: "C:\\ProgramData", SystemRoot: "D:\\Windows" })).toEqual({
+      kind: "registry",
+      regExe: "D:\\Windows\\System32\\reg.exe",
+    });
+    expect(policySource("win32", {})).toEqual({ kind: "registry", regExe: "C:\\Windows\\System32\\reg.exe" });
+    expect(describePolicySource(policySource("win32", {}))).toBe("HKLM\\SOFTWARE\\Policies\\LiteLLM\\VSCode\\Policy");
+  });
+});
+
+const regOutput = (type: string, value: string): string =>
+  `\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\LiteLLM\\VSCode\r\n    Policy    ${type}    ${value}\r\n\r\n`;
+
+describe("readRegistryPolicy", () => {
+  it("queries the 64-bit Policy value and validates its JSON like the policy file", async () => {
+    const calls: (readonly string[])[] = [];
+    const run: RunCommand = async (file, args) => {
+      calls.push([file, ...args]);
+      return { exitCode: 0, stdout: regOutput("REG_SZ", rolloutPolicy), stderr: "" };
+    };
+    const read = await readRegistryPolicy(run, "C:\\Windows\\System32\\reg.exe");
+    expect(calls).toEqual([["C:\\Windows\\System32\\reg.exe", "query", "HKLM\\SOFTWARE\\Policies\\LiteLLM\\VSCode", "/v", "Policy", "/reg:64"]]);
+    expect(effectiveSettings(loadPolicy(read), noUserSettings)).toMatchObject({
+      gatewayRoot: "https://litellm.corp.example.com",
+      lockedGateway: "https://litellm.corp.example.com",
+      organization: "Platform Engineering",
+    });
+  });
+
+  it("keeps a JSON value an admin pasted over several lines", () => {
+    const multiLine = '{\r\n  "litellm.gatewayUrl": "https://litellm.corp.example.com",\r\n  "litellm.signIn": "key"\r\n}';
+    expect(loadPolicy(parseRegQuery({ exitCode: 0, stdout: regOutput("REG_SZ", multiLine), stderr: "" }))).toMatchObject({
+      kind: "loaded",
+      policy: { gatewayUrl: "https://litellm.corp.example.com", signIn: "key" },
+    });
+  });
+
+  it("treats a missing key as no policy and anything else unexpected as an ignored policy", () => {
+    expect(parseRegQuery({ exitCode: 1, stdout: "", stderr: "ERROR: The system was unable to find the specified registry key or value." })).toEqual({
+      kind: "missing",
+    });
+    expect(parseRegQuery({ exitCode: 0, stdout: regOutput("REG_DWORD", "0x1"), stderr: "" })).toEqual({
+      kind: "unreadable",
+      reason: "the Policy value must be a REG_SZ string, not REG_DWORD",
+    });
+    expect(parseRegQuery({ exitCode: -1, stdout: "", stderr: "spawn reg.exe ENOENT" })).toEqual({
+      kind: "unreadable",
+      reason: "reg.exe exited with -1: spawn reg.exe ENOENT",
+    });
+    expect(loadPolicy(parseRegQuery({ exitCode: 0, stdout: regOutput("REG_SZ", "{ not json"), stderr: "" }))).toEqual({
+      kind: "ignored",
+      reason: "the policy file is not a JSON object",
+    });
   });
 });
 

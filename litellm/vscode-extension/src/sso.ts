@@ -113,6 +113,26 @@ const CONTRACT_FIELDS = [
   "resource",
 ] as const;
 
+const reportsHttpForHttps = (issuer: string, root: string): boolean => {
+  try {
+    const issued = new URL(issuer);
+    const configured = new URL(root);
+    return (
+      issued.protocol === "http:" &&
+      configured.protocol === "https:" &&
+      issued.hostname === configured.hostname &&
+      issued.pathname.replace(/\/+$/, "") === configured.pathname.replace(/\/+$/, "")
+    );
+  } catch {
+    return false;
+  }
+};
+
+const issuerMismatch = (issuer: string, root: string, url: string): string =>
+  reportsHttpForHttps(issuer, root)
+    ? `The gateway reports its address as ${issuer}, not ${root}. Ask the gateway's admin to set PROXY_BASE_URL to ${root} so SSO sign-in works`
+    : `${url} is issued for ${issuer}, not ${root}. Set litellm.gatewayUrl to that address`;
+
 export const validateContract = (body: unknown, root: string, url: string): SsoResult<CliAuthContract> => {
   if (!isRecord(body) || body.contract_version !== 1) {
     return failed(`${url} returned an unsupported discovery document`);
@@ -126,7 +146,7 @@ export const validateContract = (body: unknown, root: string, url: string): SsoR
     return failed("the gateway does not support PKCE S256");
   }
   if (canonicalUrl(fields.issuer) !== canonicalUrl(root)) {
-    return failed(`${url} is issued for ${fields.issuer}, not ${root}. Set litellm.gatewayUrl to that address`);
+    return failed(issuerMismatch(fields.issuer, root, url));
   }
   const rootOrigin = originOf(root);
   const foreign = [fields.authorization_endpoint, fields.token_endpoint, fields.registration_endpoint, fields.revocation_endpoint, fields.resource].filter(

@@ -1,8 +1,23 @@
+import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { basename, dirname } from "node:path";
 import * as vscode from "vscode";
 import type { Logger } from "./ids";
-import { effectiveSettings, loadPolicy, policyLogLines, type EffectiveSettings, type PolicyFileRead, type PolicyLoad, type UserSettings } from "./policy";
+import {
+  describePolicySource,
+  effectiveSettings,
+  loadPolicy,
+  policyLogLines,
+  readRegistryPolicy,
+  type EffectiveSettings,
+  type PolicyFileRead,
+  type PolicyLoad,
+  type PolicySource,
+  type RunCommand,
+  type UserSettings,
+} from "./policy";
+
+const COMMAND_TIMEOUT_MS = 10_000;
 
 export const SETTINGS_SECTION = "litellm";
 
@@ -22,6 +37,22 @@ export const readPolicyFile = async (path: string): Promise<PolicyFileRead> => {
   }
 };
 
+export const runCommand: RunCommand = (file, args) =>
+  new Promise((resolve) => {
+    execFile(file, [...args], { windowsHide: true, timeout: COMMAND_TIMEOUT_MS, encoding: "utf8" }, (error, stdout, stderr) => {
+      const exitCode = error === null ? 0 : typeof error.code === "number" ? error.code : -1;
+      resolve({ exitCode, stdout, stderr: stderr === "" && error !== null ? error.message : stderr });
+    });
+  });
+
+export const readPolicy = (source: PolicySource, run: RunCommand): Promise<PolicyFileRead> =>
+  source.kind === "file" ? readPolicyFile(source.path) : readRegistryPolicy(run, source.regExe);
+
+const watchPolicyFile = (path: string, reload: () => void): readonly vscode.Disposable[] => {
+  const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(dirname(path)), basename(path)));
+  return [watcher, watcher.onDidCreate(reload), watcher.onDidChange(reload), watcher.onDidDelete(reload)];
+};
+
 const readUserSettings = (): UserSettings => {
   const configuration = vscode.workspace.getConfiguration(SETTINGS_SECTION);
   return {
@@ -38,17 +69,12 @@ export class SettingsState implements vscode.Disposable {
   readonly onDidChange = this.emitter.event;
 
   constructor(
-    private readonly policyPath: string,
+    private readonly source: PolicySource,
     private readonly log: Logger,
+    private readonly run: RunCommand = runCommand,
   ) {
-    const watcher = vscode.workspace.createFileSystemWatcher(
-      new vscode.RelativePattern(vscode.Uri.file(dirname(policyPath)), basename(policyPath)),
-    );
     this.subscriptions = [
-      watcher,
-      watcher.onDidCreate(() => void this.reloadPolicy()),
-      watcher.onDidChange(() => void this.reloadPolicy()),
-      watcher.onDidDelete(() => void this.reloadPolicy()),
+      ...(source.kind === "file" ? watchPolicyFile(source.path, () => void this.reloadPolicy()) : []),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (event.affectsConfiguration(SETTINGS_SECTION)) {
           this.emitter.fire();
@@ -62,8 +88,8 @@ export class SettingsState implements vscode.Disposable {
   }
 
   async reloadPolicy(): Promise<void> {
-    this.policy = loadPolicy(await readPolicyFile(this.policyPath));
-    policyLogLines(this.policyPath, this.policy).forEach((line) => this.log.info(line));
+    this.policy = loadPolicy(await readPolicy(this.source, this.run));
+    policyLogLines(describePolicySource(this.source), this.policy).forEach((line) => this.log.info(line));
     this.emitter.fire();
   }
 

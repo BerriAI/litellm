@@ -272,6 +272,7 @@ export const registerCommands = (deps: CommandDeps): readonly vscode.Disposable[
   vscode.commands.registerCommand(Commands.signOut, () => signOut(deps)),
   vscode.commands.registerCommand(Commands.connectCopilotSeat, () => connectCopilotSeat(deps)),
   vscode.commands.registerCommand(Commands.refreshModels, async () => {
+    await deps.settings.reloadPolicy();
     deps.provider.refresh();
     await deps.status.refresh();
   }),

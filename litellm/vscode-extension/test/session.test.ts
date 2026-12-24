@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   RENEW_BEFORE_EXPIRY_MS,
+  ROTATION_GRACE_MS,
   SessionManager,
   callWithSession,
   parseStoredSession,
@@ -58,6 +59,7 @@ interface Harness {
 }
 
 const harness = (refresh: (session: SsoSession) => Promise<RefreshResult>, secrets = new MemorySecrets()): Harness => {
+  const clock = { now: NOW };
   const refreshed: SsoSession[] = [];
   const revoked: SsoSession[] = [];
   const warnings: string[] = [];
@@ -75,7 +77,10 @@ const harness = (refresh: (session: SsoSession) => Promise<RefreshResult>, secre
   const manager = new SessionManager({
     secrets,
     tokens,
-    now: () => NOW,
+    now: () => clock.now,
+    sleep: async (milliseconds) => {
+      clock.now += milliseconds;
+    },
     log: { info: () => undefined, warn: (message) => warnings.push(message), error: () => undefined },
     onDidChange: (change) => {
       changes.count += 1;
@@ -168,6 +173,72 @@ describe("SessionManager.credential", () => {
     expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "sk-virtual", mode: "key" });
     expect(await manager.renewAfterRejection(ROOT, "sk-virtual")).toEqual({ kind: "signed_out" });
     expect(refreshed).toEqual([]);
+  });
+});
+
+describe("two VS Code windows renewing one SSO session", () => {
+  interface Window {
+    readonly manager: SessionManager;
+    readonly changes: SessionChange[];
+  }
+
+  const windowOver = (secrets: SecretStore, tokens: TokenClient, clock: { now: number }): Window => {
+    const changes: SessionChange[] = [];
+    const manager = new SessionManager({
+      secrets,
+      tokens,
+      now: () => clock.now,
+      sleep: async (milliseconds) => {
+        clock.now += milliseconds;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      },
+      log: { info: () => undefined, warn: () => undefined, error: () => undefined },
+      onDidChange: (change) => changes.push(change),
+    });
+    return { manager, changes };
+  };
+
+  const singleUseGateway = (winnerSavesAfterMs: number): TokenClient => {
+    const state = { valid: "refresh-1", releaseWinner: (): void => undefined };
+    return {
+      refresh: (session) => {
+        if (session.refreshToken !== state.valid) {
+          setTimeout(() => state.releaseWinner(), winnerSavesAfterMs);
+          return Promise.resolve({ kind: "invalid_grant" });
+        }
+        state.valid = "refresh-2";
+        return new Promise((resolve) => {
+          state.releaseWinner = () => resolve(rotated(session));
+        });
+      },
+      revoke: async () => undefined,
+    };
+  };
+
+  it.each([1, 25, 49])("keeps both windows signed in when the winner saves %i ms after the loser was refused", async (delay) => {
+    const secrets = new MemorySecrets();
+    await secrets.store(sessionKey(ROOT), JSON.stringify(expiringSoon));
+    const tokens = singleUseGateway(delay);
+    const first = windowOver(secrets, tokens, { now: NOW });
+    const second = windowOver(secrets, tokens, { now: NOW });
+    const results = await Promise.all([first.manager.credential(ROOT), second.manager.credential(ROOT)]);
+    expect(results).toEqual([
+      { kind: "ok", apiKey: "access-2", mode: "sso" },
+      { kind: "ok", apiKey: "access-2", mode: "sso" },
+    ]);
+    expect(stored(secrets)).toMatchObject({ refreshToken: "refresh-2" });
+    expect([...first.changes, ...second.changes]).toEqual([]);
+  });
+
+  it("signs out only after the grace when the spent refresh token is still the stored one", async () => {
+    const clock = { now: NOW };
+    const secrets = new MemorySecrets();
+    await secrets.store(sessionKey(ROOT), JSON.stringify(expiringSoon));
+    const lonely = windowOver(secrets, { refresh: async () => ({ kind: "invalid_grant" }), revoke: async () => undefined }, clock);
+    expect(await lonely.manager.credential(ROOT)).toEqual({ kind: "signed_out" });
+    expect(clock.now - NOW).toBeGreaterThanOrEqual(ROTATION_GRACE_MS);
+    expect(secrets.values.has(sessionKey(ROOT))).toBe(false);
+    expect(lonely.changes).toEqual(["session_ended"]);
   });
 });
 
@@ -285,6 +356,6 @@ describe("callWithSession", () => {
     const keyAccess = sessions("key", "second");
     expect(await callWithSession(keyAccess, ROOT, async () => "expired", () => true)).toEqual({ kind: "done", value: "expired", apiKey: "first" });
     expect(keyAccess.renewals).toEqual([]);
-    expect(await callWithSession(sessions("sso", undefined), ROOT, async () => "expired", () => true)).toEqual({ kind: "signed_out" });
+    expect(await callWithSession(sessions("sso", undefined), ROOT, async () => "expired", () => true)).toEqual({ kind: "signed_out", renewalFailed: true });
   });
 });

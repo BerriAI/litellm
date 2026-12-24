@@ -3,9 +3,9 @@ import { openGetStarted, registerCommands, vscodeNotifier } from "./commands";
 import { OneAtATime, createCopilotApi } from "./copilot";
 import { createGatewayClient } from "./gateway";
 import { VENDOR } from "./ids";
-import { policyFilePath } from "./policy";
+import { policySource } from "./policy";
 import { LiteLLMChatProvider, type InputChange } from "./provider";
-import { SESSION_KEY_PREFIX, SessionManager, fixedKeyAccess } from "./session";
+import { SESSION_KEY_PREFIX, SessionManager } from "./session";
 import { SettingsState } from "./settings";
 import { refreshSession, revokeSession } from "./sso";
 import { StatusController } from "./status";
@@ -14,7 +14,7 @@ const WALKTHROUGH_SHOWN_KEY = "litellm.walkthroughShown";
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const log = vscode.window.createOutputChannel("LiteLLM", { log: true });
-  const settings = new SettingsState(policyFilePath(process.platform, process.env), log);
+  const settings = new SettingsState(policySource(process.platform, process.env), log);
   const inputsChanged = new vscode.EventEmitter<InputChange>();
   const refreshStatus = (): void => void status.refresh();
   const inputsDidChange = (change: InputChange): void => {
@@ -33,6 +33,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       },
     },
     now: Date.now,
+    sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
     log,
     onDidChange: inputsDidChange,
   });
@@ -50,10 +51,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     notifier: vscodeNotifier,
     account: () => status.accountContext(),
     onRequestFinished: (summary) => status.recordRequest(summary),
-    copilotApi: (route) =>
-      route.kind === "session"
-        ? createCopilotApi(fetch, sessions, route.gatewayRoot)
-        : createCopilotApi(fetch, fixedKeyAccess(route.gateway.apiKey), route.gateway.baseUrl),
+    copilotApi: (gatewayRoot) => createCopilotApi(fetch, sessions, gatewayRoot),
     onDidChangeInputs: inputsChanged.event,
   });
   context.subscriptions.push(

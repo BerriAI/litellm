@@ -36,11 +36,14 @@ export interface SessionDeps {
   readonly secrets: SecretStore;
   readonly tokens: TokenClient;
   readonly now: () => number;
+  readonly sleep: (milliseconds: number) => Promise<void>;
   readonly log: Logger;
   readonly onDidChange: (change: SessionChange) => void;
 }
 
 export const RENEW_BEFORE_EXPIRY_MS = 5 * 60 * 1000;
+export const ROTATION_GRACE_MS = 3000;
+export const ROTATION_POLL_MS = 250;
 export const SESSION_KEY_PREFIX = "litellm.session:";
 
 export const sessionKey = (root: string): string => `${SESSION_KEY_PREFIX}${root}`;
@@ -186,24 +189,36 @@ export class SessionManager implements SessionAccess {
   }
 
   private async afterInvalidGrant(root: string, spent: SsoSession): Promise<CredentialLookup> {
-    const current = await this.session(root);
-    if (current?.kind === "sso" && current.refreshToken !== spent.refreshToken) {
-      return usable(current);
+    const rotated = await this.rotatedElsewhere(root, spent, this.deps.now() + ROTATION_GRACE_MS);
+    if (rotated !== "still_spent") {
+      return rotated;
     }
     await this.deps.secrets.delete(sessionKey(root));
     this.deps.log.warn(`The LiteLLM sign-in for ${root} ended and cannot be renewed. Sign in again`);
     this.deps.onDidChange("session_ended");
     return SIGNED_OUT;
   }
+
+  private async rotatedElsewhere(root: string, spent: SsoSession, deadline: number): Promise<CredentialLookup | "still_spent"> {
+    const current = await this.session(root);
+    if (current === undefined) {
+      return SIGNED_OUT;
+    }
+    if (current.kind !== "sso" || current.refreshToken !== spent.refreshToken) {
+      return usable(current);
+    }
+    if (this.deps.now() >= deadline) {
+      return "still_spent";
+    }
+    await this.deps.sleep(ROTATION_POLL_MS);
+    return this.rotatedElsewhere(root, spent, deadline);
+  }
 }
 
-export type SessionCall<T> = { readonly kind: "signed_out" } | { readonly kind: "done"; readonly value: T; readonly apiKey: string };
+export type SessionCall<T> =
+  | { readonly kind: "signed_out"; readonly renewalFailed: boolean }
+  | { readonly kind: "done"; readonly value: T; readonly apiKey: string };
 
-export const fixedKeyAccess = (apiKey: string): SessionAccess => ({
-  credential: async () => ({ kind: "ok", apiKey, mode: "key" }),
-  renewAfterRejection: async () => SIGNED_OUT,
-  endSession: async () => undefined,
-});
 
 export const callWithSession = async <T>(
   sessions: SessionAccess,
@@ -213,12 +228,14 @@ export const callWithSession = async <T>(
 ): Promise<SessionCall<T>> => {
   const first = await sessions.credential(root);
   if (first.kind !== "ok") {
-    return { kind: "signed_out" };
+    return { kind: "signed_out", renewalFailed: false };
   }
   const value = await call(first.apiKey, first.mode);
   if (first.mode !== "sso" || !rejectedAsExpired(value)) {
     return { kind: "done", value, apiKey: first.apiKey };
   }
   const renewed = await sessions.renewAfterRejection(root, first.apiKey);
-  return renewed.kind === "ok" ? { kind: "done", value: await call(renewed.apiKey, renewed.mode), apiKey: renewed.apiKey } : { kind: "signed_out" };
+  return renewed.kind === "ok"
+    ? { kind: "done", value: await call(renewed.apiKey, renewed.mode), apiKey: renewed.apiKey }
+    : { kind: "signed_out", renewalFailed: true };
 };

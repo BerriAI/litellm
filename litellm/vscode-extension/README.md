@@ -12,13 +12,20 @@ The status bar then shows who is signed in and the budget that runs out first, f
 
 ## For platform admins
 
-Push one JSON policy file to every machine with your MDM tool. The extension reads it from a machine path users cannot write
+Push one JSON policy to every machine with your MDM tool. The extension reads it from a machine-wide place that standard users cannot change
 
-| OS | Policy file |
-| --- | --- |
-| macOS | `/Library/Application Support/LiteLLM/vscode-policy.json` |
-| Windows | `%ProgramData%\LiteLLM\vscode-policy.json` (usually `C:\ProgramData`) |
-| Linux | `/etc/litellm/vscode-policy.json` |
+| OS | Where the policy goes | Who can change it |
+| --- | --- | --- |
+| macOS | File `/Library/Application Support/LiteLLM/vscode-policy.json` | Users in the admin group |
+| Windows | Registry value `Policy` (REG_SZ) under `HKLM\SOFTWARE\Policies\LiteLLM\VSCode` | Administrators |
+| Linux | File `/etc/litellm/vscode-policy.json` | root |
+
+On Windows the policy is a registry value rather than a file, because standard users can create folders under `C:\ProgramData`. Intune and Group Policy can both push a registry value. The value holds the same JSON as the file on the other systems, so one JSON works everywhere. To set it by hand from an elevated PowerShell, with the JSON saved as `vscode-policy.json`
+
+```powershell
+New-Item -Path 'HKLM:\SOFTWARE\Policies\LiteLLM\VSCode' -Force | Out-Null
+Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\LiteLLM\VSCode' -Name Policy -Type String -Value (Get-Content -Raw .\vscode-policy.json)
+```
 
 A complete example
 
@@ -35,7 +42,7 @@ A complete example
 
 `litellm.gatewayUrl` is the gateway every developer signs in to, so nobody types a URL. `litellm.signIn` is `sso` for browser sign-in or `key` for a pasted virtual key. `litellm.lockConnection` makes the extension talk only to that gateway, and a provider group someone adds by hand for any other address is refused with a message that names your organization and the allowed URL. `litellm.connectCopilotSeat` turns the offer to connect a GitHub Copilot seat after sign-in on or off. `litellm.organization` is the name shown as "set by ..." next to the gateway in the status bar tooltip
 
-Policy values win over the user's own settings. The extension picks up a changed file right away, and a reload of the VS Code window always does. A file that is not valid JSON, or a value of the wrong type, is ignored and the reason is written to the LiteLLM output channel (`LiteLLM: Show Log`), so a bad push never breaks the extension
+Policy values win over the user's own settings. On macOS and Linux the extension picks up a changed file right away. On Windows it reads the registry value when VS Code starts and on `LiteLLM: Refresh Models`, and a reload of the VS Code window always picks up a change. A policy that is not valid JSON, or a value of the wrong type, is ignored and the reason is written to the LiteLLM output channel (`LiteLLM: Show Log`), so a bad push never breaks the extension
 
 `litellm.hideModelsOutsideGateway` is accepted, but an extension cannot hide the models VS Code and GitHub ship with. Hide them through your GitHub Copilot organization policy or VS Code's own enterprise policies, which your MDM tool can push too. VS Code does not let third-party extensions add entries to its enterprise policy list, which is why this extension reads its own file
 
@@ -47,7 +54,9 @@ With `sso`, `LiteLLM: Sign In` opens your gateway's sign-in page in the browser 
 
 With `key`, `LiteLLM: Sign In` asks for a LiteLLM virtual key and keeps it in VS Code's secret storage
 
-You can still add the gateway by hand with `Chat: Manage Language Models`, a gateway URL, and a virtual key, for example to reach a second gateway. Those provider groups work exactly as before, unless the policy locks the connection to another gateway
+You can still add the gateway by hand with `Chat: Manage Language Models`, a gateway URL, and a virtual key, for example to reach a second gateway. Those provider groups work exactly as before, with the gateway's own error messages and none of the sign-in, Copilot seat, or budget buttons, unless the policy locks the connection to another gateway
+
+In Remote-SSH, WSL, and dev container windows the extension runs on your own computer, not on the remote machine, so the managed policy and the browser sign-in come from your computer and the gateway must be reachable from it. In VS Code in the browser, such as Codespaces opened in the browser, the extension runs on the remote machine and SSO sign-in cannot finish, because the gateway only sends the sign-in back to a loopback address the browser cannot reach there. Set `litellm.signIn` to `key` and paste a virtual key instead. vscode.dev with no remote machine cannot run the extension at all, since it needs Node.js
 
 ## GitHub Copilot seat
 

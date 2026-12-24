@@ -255,6 +255,14 @@ describe("runSsoSignIn", () => {
       kind: "failed",
       reason: expect.stringContaining("is issued for https://a.example.com"),
     });
+    expect(validateContract(discovery("http://a.example.com"), "https://a.example.com", "u")).toEqual({
+      kind: "failed",
+      reason: "The gateway reports its address as http://a.example.com, not https://a.example.com. Ask the gateway's admin to set PROXY_BASE_URL to https://a.example.com so SSO sign-in works",
+    });
+    expect(validateContract(discovery("http://b.example.com"), "https://a.example.com", "u")).toMatchObject({
+      kind: "failed",
+      reason: expect.stringContaining("Set litellm.gatewayUrl to that address"),
+    });
     expect(validateContract(discovery("https://a.example.com", { code_challenge_methods_supported: ["plain"] }), "https://a.example.com", "u")).toEqual({
       kind: "failed",
       reason: "the gateway does not support PKCE S256",

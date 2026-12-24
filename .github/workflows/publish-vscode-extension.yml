@@ -58,5 +58,8 @@ jobs:
             exit 1
           fi
 
+      - name: Check the commit is on main
+        run: bash scripts/check-on-main.sh "$GITHUB_SHA"
+
       - name: Publish to the Visual Studio Marketplace
         run: npx vsce publish --oidc --no-dependencies
