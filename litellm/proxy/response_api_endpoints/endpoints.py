@@ -92,6 +92,7 @@ from litellm.proxy.common_request_processing import (
     refuse_s3_media_the_key_may_not_read,
     resolve_counted_tool_fields,
     resolve_litellm_call_id,
+    resolve_per_request_model_group_alias,
 )
 from litellm.proxy.common_utils.error_body_call_id import error_body_call_id, with_call_id
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
@@ -2347,16 +2348,29 @@ def _responses_ws_failure_frame(failure: Exception) -> str:
     return responses_ws_error_frame(status, responses_ws_error_type(status), proxy_exception.message)
 
 
-async def _caller_model_group_alias_target(model: str, user_api_key_dict: UserAPIKeyAuth) -> str:
+async def _caller_router_settings(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
     from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_config, proxy_logging_obj
 
     if llm_router is None:
-        return model
+        return EMPTY_MAPPING
     settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=user_api_key_dict, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
-    aliases: Final = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
-    return resolve_model_group_alias(aliases, model) or model
+    return EMPTY_MAPPING if settings is None else settings
+
+
+async def _pre_call_model_group_alias_target(
+    model: str, router_settings: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, llm_router: "Router | None"
+) -> str:
+    if llm_router is None:
+        return model
+    target: Final = await resolve_per_request_model_group_alias(
+        requested_model=model,
+        router_settings=router_settings,
+        user_api_key_dict=user_api_key_dict,
+        llm_router=llm_router,
+    )
+    return model if target is None else target
 
 
 async def _enforce_responses_ws_first_frame_model_auth(
@@ -2961,7 +2975,10 @@ async def _responses_websocket_session(
     if result is None:
         return
     resolved_model, first_message = result
-    routed_model: Final = await _caller_model_group_alias_target(resolved_model, user_api_key_dict)
+    router_settings: Final = await _caller_router_settings(user_api_key_dict)
+    routed_model: Final = (
+        resolve_model_group_alias(router_settings.get("model_group_alias"), resolved_model) or resolved_model
+    )
 
     data: dict[str, object] = {
         "model": routed_model,
@@ -2989,7 +3006,6 @@ async def _responses_websocket_session(
     request.body = return_body
 
     # Phase 1: pre-call processing (auth, guardrails, rate limits)
-    base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
         if not model:
             await _enforce_responses_ws_first_frame_model_auth(
@@ -2998,8 +3014,12 @@ async def _responses_websocket_session(
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
             )
+        served_model: Final = await _pre_call_model_group_alias_target(
+            routed_model, router_settings, user_api_key_dict, llm_router
+        )
         if not _is_response_create(first_message):
             await _release_admission_budget_hold(user_api_key_dict)
+        base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data={**data, "model": served_model})
         (
             data,
             litellm_logging_obj,
