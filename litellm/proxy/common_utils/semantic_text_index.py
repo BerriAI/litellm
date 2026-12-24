@@ -95,19 +95,27 @@ def embedding_spend_metadata(user_api_key_dict: UserAPIKeyAuth) -> dict[str, obj
 _TAGS: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 
 
-def _with_only_constraint_tag_routing(
-    metadata: Mapping[str, object], tag_routing_prefix: str
+def _is_constraint(tag: object, tag_routing_prefix: str) -> bool:
+    return isinstance(tag, str) and tag.removeprefix(tag_routing_prefix).startswith(("&", "!"))
+
+
+def _routing_tags_after_hooks(
+    metadata: Mapping[str, object], spend_tags: object, tag_routing_prefix: str
 ) -> dict[str, object]:  # mutable-ok: router mutates it
-    """Spend tags only label the call. The caller's `&tag` and `!tag` policy still limits where the text is sent."""
+    """Spend tags only label the call. The caller's `&tag` and `!tag` policy and any tag a pre-call hook added route."""
     tags: Final = metadata.get("tags")
-    if not isinstance(tags, list):
+    if not isinstance(spend_tags, list) or not isinstance(tags, list):
         return dict(metadata)
-    constraints: Final = tuple(
-        tag
-        for tag in _TAGS.validate_python(tags)
-        if isinstance(tag, str) and tag.removeprefix(tag_routing_prefix).startswith(("&", "!"))
+    labels: Final = frozenset(
+        tag for tag in _TAGS.validate_python(spend_tags) if not _is_constraint(tag, tag_routing_prefix)
     )
-    return {**metadata, ROUTING_REQUEST_TAGS_METADATA_KEY: constraints, "inherited_tags": constraints}
+    return {
+        **metadata,
+        ROUTING_REQUEST_TAGS_METADATA_KEY: tuple(tag for tag in _TAGS.validate_python(tags) if tag not in labels),
+        "inherited_tags": tuple(
+            tag for tag in _TAGS.validate_python(spend_tags) if _is_constraint(tag, tag_routing_prefix)
+        ),
+    }
 
 
 def router_embedder(
@@ -123,13 +131,8 @@ def router_embedder(
     async def embed(texts: Sequence[str]) -> Sequence[Vector]:
         if check_model is not None:
             await check_model(embedding_model)
-        request: Final = {
-            "model": embedding_model,
-            "input": list(texts),
-            "metadata": _with_only_constraint_tag_routing(
-                embedding_spend_metadata(user_api_key_dict), router.settings().tag_routing_prefix or ""
-            ),
-        }
+        spend_metadata: Final = embedding_spend_metadata(user_api_key_dict)
+        request: Final = {"model": embedding_model, "input": list(texts), "metadata": dict(spend_metadata)}
         processed: Final = _EmbeddingRequest.model_validate(
             await proxy_logging_obj.pre_call_hook(
                 user_api_key_dict=user_api_key_dict, data=request, call_type="aembedding"
@@ -142,7 +145,9 @@ def router_embedder(
         response: Final = await router.aembedding(
             model=processed.model,
             input=list(processed.input),
-            metadata=processed.metadata,
+            metadata=_routing_tags_after_hooks(
+                processed.metadata, spend_metadata.get("tags"), router.settings().tag_routing_prefix or ""
+            ),
             **routing,
         )
         return tuple(item.embedding for item in _EmbeddingData.model_validate(response.model_dump()).data)
