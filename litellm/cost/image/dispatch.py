@@ -536,6 +536,11 @@ def _rust_token_image_cost(
     ``reports_on_model_row`` off and no ``pricing``, the row the model name resolves to. None for a call that ran search grounding, which Python bills on top."""
     if attribute_or_none(image_response.usage, "web_search_requests"):
         return None
+    if image_response.usage is not None and not all(
+        hasattr(image_response.usage, count) for count in ("input_tokens", "output_tokens", "total_tokens")
+    ):
+        # a usage object of another shape is read, or refused, by the Python calculator
+        return None
     usage: Final = normalized_image_usage(image_response, infer_full_cache_split=infer_full_cache_split)
     receipt: Final = rust_image_receipt(
         model,
