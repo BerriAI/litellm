@@ -1474,7 +1474,7 @@ def _thinking_block_texts(thinking_blocks: object) -> tuple[str, ...]:
         if (block := as_str_mapping(item)) is not None
         and block.get("type") == "thinking"
         and isinstance(thinking := block.get("thinking"), str)
-        and thinking
+        and thinking.strip()
     )
 
 
