@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { policyJson, type RolloutSettings } from "./rolloutPolicy";
+import { isGatewayUrl, policyJson, type RolloutSettings } from "./rolloutPolicy";
 
 const settings: RolloutSettings = {
   gatewayUrl: "https://gateway.example.com",
@@ -35,4 +35,20 @@ describe("policyJson", () => {
       "litellm.gatewayUrl": "https://gw.example.com",
     });
   });
+});
+
+describe("isGatewayUrl", () => {
+  it.each(["https://gateway.example.com", "http://127.0.0.1:4000", " https://gw.example.com/v1 \n"])(
+    "accepts %j, an http or https URL",
+    (value) => {
+      expect(isGatewayUrl(value)).toBe(true);
+    },
+  );
+
+  it.each(["", "   ", "gateway.example.com", "ftp://gateway.example.com", "javascript:alert(1)"])(
+    "rejects %j, which would leave every extension refusing the policy",
+    (value) => {
+      expect(isGatewayUrl(value)).toBe(false);
+    },
+  );
 });

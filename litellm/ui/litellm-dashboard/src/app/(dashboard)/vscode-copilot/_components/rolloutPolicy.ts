@@ -15,9 +15,19 @@ export const POLICY_FILENAME = "vscode-policy.json";
 
 export const POLICY_LOCATIONS = [
   { os: productNames.macOS, path: "/Library/Application Support/LiteLLM/vscode-policy.json" },
-  { os: productNames.windows, path: "%ProgramData%\\LiteLLM\\vscode-policy.json" },
+  { os: productNames.windows, path: "HKLM\\SOFTWARE\\Policies\\LiteLLM\\VSCode\\Policy (REG_SZ)" },
   { os: productNames.linux, path: "/etc/litellm/vscode-policy.json" },
 ] as const;
+
+const GATEWAY_PROTOCOLS: ReadonlySet<string> = new Set(["http:", "https:"]);
+
+export const isGatewayUrl = (value: string): boolean => {
+  try {
+    return GATEWAY_PROTOCOLS.has(new URL(value.trim()).protocol);
+  } catch {
+    return false;
+  }
+};
 
 export const policyJson = (settings: RolloutSettings): string => {
   const organization = settings.organization.trim();

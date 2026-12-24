@@ -12,7 +12,15 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { POLICY_FILENAME, POLICY_LOCATIONS, policyJson, type RolloutSettings, type SignIn } from "./rolloutPolicy";
+import { codeSamples } from "@/i18n/untranslated/codeSamples";
+import {
+  isGatewayUrl,
+  POLICY_FILENAME,
+  POLICY_LOCATIONS,
+  policyJson,
+  type RolloutSettings,
+  type SignIn,
+} from "./rolloutPolicy";
 
 function SettingRow({ label, hint, children }: { label: string; hint: string; children: React.ReactNode }) {
   return (
@@ -47,6 +55,7 @@ export default function RolloutTab() {
     organization,
   };
   const policy = policyJson(settings);
+  const gatewayUrlValid = isGatewayUrl(gatewayUrl);
 
   return (
     <div className="grid items-start gap-6 *:min-w-0 lg:grid-cols-2">
@@ -57,12 +66,20 @@ export default function RolloutTab() {
         </CardHeader>
         <CardContent className="divide-y divide-border">
           <SettingRow label={t("vscodeCopilot.rollout.gatewayUrl")} hint={t("vscodeCopilot.rollout.gatewayUrlHint")}>
-            <Input
-              aria-label={t("vscodeCopilot.rollout.gatewayUrl")}
-              className="w-64 max-w-full font-mono text-xs"
-              value={gatewayUrl}
-              onChange={(event) => setGatewayUrl(event.target.value)}
-            />
+            <div className="flex w-64 max-w-full flex-col gap-1">
+              <Input
+                aria-label={t("vscodeCopilot.rollout.gatewayUrl")}
+                aria-invalid={!gatewayUrlValid}
+                className="font-mono text-xs"
+                value={gatewayUrl}
+                onChange={(event) => setGatewayUrl(event.target.value)}
+              />
+              {!gatewayUrlValid && (
+                <p role="alert" className="text-xs text-destructive">
+                  {t("vscodeCopilot.rollout.gatewayUrlInvalid")}
+                </p>
+              )}
+            </div>
           </SettingRow>
           <SettingRow
             label={t("vscodeCopilot.rollout.organization")}
@@ -136,13 +153,13 @@ export default function RolloutTab() {
           </pre>
           <div className="flex flex-wrap items-center gap-2">
             <CopyButton
-              value={policy}
+              value={gatewayUrlValid ? policy : null}
               variant="action"
               label={t("vscodeCopilot.rollout.copy")}
               copiedLabel={t("vscodeCopilot.rollout.copied")}
               className="h-8 px-3 text-sm text-foreground"
             />
-            <Button variant="outline" size="sm" onClick={() => downloadPolicy(policy)}>
+            <Button variant="outline" size="sm" disabled={!gatewayUrlValid} onClick={() => downloadPolicy(policy)}>
               <Download />
               {t("vscodeCopilot.rollout.download", { file: POLICY_FILENAME })}
             </Button>
@@ -157,6 +174,20 @@ export default function RolloutTab() {
                 </div>
               ))}
             </dl>
+            <p className="text-sm text-muted-foreground">{t("vscodeCopilot.rollout.windowsNote")}</p>
+            <pre
+              aria-label={t("vscodeCopilot.rollout.windowsCommands")}
+              className="overflow-x-auto whitespace-pre-wrap break-all rounded-lg bg-muted p-3 font-mono text-xs leading-relaxed text-foreground"
+            >
+              {codeSamples.vscodeCopilot.windowsPolicyPowershell}
+            </pre>
+            <CopyButton
+              value={codeSamples.vscodeCopilot.windowsPolicyPowershell}
+              variant="action"
+              label={t("vscodeCopilot.rollout.copyWindowsCommands")}
+              copiedLabel={t("vscodeCopilot.rollout.copied")}
+              className="h-8 w-fit px-3 text-sm text-foreground"
+            />
           </div>
         </CardContent>
       </Card>

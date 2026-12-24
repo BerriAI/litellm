@@ -62,7 +62,7 @@ export default function SpendByTeamTab() {
 
   const { teams, start_date, end_date } = spendQuery.data;
   const totals = teamSpendTotals(teams);
-  const usd = (value: number) => t("format.usd", { val: value });
+  const usd = (value: number) => t("format.usd", { val: value, minimumFractionDigits: 2, maximumFractionDigits: 4 });
   const integer = (value: number) => t("format.number", { val: value });
   const percent = (value: number) => t("format.number", { val: value, style: "percent", maximumFractionDigits: 1 });
 

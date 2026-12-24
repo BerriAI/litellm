@@ -23258,11 +23258,15 @@
       "connectSeat": "Connect each developer's Copilot seat",
       "connectSeatHint": "Needed when the gateway serves models on each developer's own GitHub Copilot seat",
       "policyTitle": "Managed policy",
-      "policyDescription": "Push this file with Intune, Jamf, or Group Policy to the path for each operating system",
+      "policyDescription": "Push this policy with Intune, Jamf, or Group Policy to the place each operating system reads it from",
       "copy": "Copy policy for MDM",
       "copied": "Copied",
       "download": "Download {{file}}",
-      "locationsTitle": "Where the file goes"
+      "locationsTitle": "Where the policy goes",
+      "windowsNote": "On Windows the policy is a registry value that holds the same JSON. To set it from an elevated PowerShell, save the JSON as vscode-policy.json and run",
+      "windowsCommands": "PowerShell commands for Windows",
+      "copyWindowsCommands": "Copy PowerShell commands",
+      "gatewayUrlInvalid": "Enter an http or https URL. The extension refuses a policy without one"
     },
     "developers": {
       "stats": {

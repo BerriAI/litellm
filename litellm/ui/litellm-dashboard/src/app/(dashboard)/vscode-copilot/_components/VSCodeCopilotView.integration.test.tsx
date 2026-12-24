@@ -147,6 +147,18 @@ describe("VSCodeCopilotView", () => {
     expect(await blobText(downloads[0].blob)).toBe(shown);
   });
 
+  it("refuses to hand out a policy whose gateway URL the extension would reject", () => {
+    renderWithProviders(<VSCodeCopilotView />);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Gateway URL" }), {
+      target: { value: "gateway.example.com" },
+    });
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Enter an http or https URL");
+    expect(screen.getByRole("button", { name: "Download vscode-policy.json" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Copy policy for MDM" })).not.toBeInTheDocument();
+  });
+
   it("lists the developers the API returns with their status, reason and period", async () => {
     const user = userEvent.setup();
     renderWithProviders(<VSCodeCopilotView />, { searchParams: "?tab=developers" });
