@@ -10,7 +10,8 @@ content frame, restoring per-token cadence on cache hits.
 """
 
 from datetime import datetime
-from itertools import accumulate
+from itertools import accumulate, count
+from collections.abc import Iterator
 from typing import Final, Literal
 
 import pytest
@@ -23,7 +24,7 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
     convert_to_streaming_response_async,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.types.utils import ChatCompletionTokenLogprob, ModelResponseStream
+from litellm.types.utils import ModelResponseStream, TopLogprob
 
 
 def _async_payload(content="Hello world! How are you?"):
@@ -391,24 +392,30 @@ async def test_a_replayed_streams_logprobs_never_spell_text_the_stream_has_not_s
     assert len([chunk for chunk in chunks if _tokens_sent_with(chunk.choices[0])]) > 1
 
 
+def _top_logprob_counting_its_copies(copies: Iterator[int]) -> TopLogprob:
+    class _CountedTopLogprob(TopLogprob):
+        def __deepcopy__(self, memo: dict[int, object] | None = None) -> "_CountedTopLogprob":
+            next(copies)
+            return self
+
+    return _CountedTopLogprob(token="word", logprob=-0.2, bytes=None)
+
+
 @pytest.mark.parametrize("replay", ["async", "sync"])
 @pytest.mark.asyncio
-async def test_a_replayed_stream_copies_each_tokens_logprobs_once_not_once_per_chunk(replay, monkeypatch):
+async def test_a_replayed_stream_copies_each_tokens_logprobs_once_not_once_per_chunk(replay):
     tokens: Final = tuple(f" word{index}" for index in range(40))
-    cached: Final = _payload_with_logprobs("".join(tokens), {"content": _token_logprobs(tokens)})
-    copied: Final[list[str]] = []
-    copy_entry: Final = ChatCompletionTokenLogprob.__deepcopy__
-
-    def counting_copy(entry: ChatCompletionTokenLogprob, memo: dict[int, object] | None = None) -> object:
-        copied.append(entry.token)
-        return copy_entry(entry, memo)
-
-    monkeypatch.setattr(ChatCompletionTokenLogprob, "__deepcopy__", counting_copy)
+    copies: Final = count()
+    entries: Final = [
+        {**entry, "top_logprobs": [_top_logprob_counting_its_copies(copies)]} for entry in _token_logprobs(tokens)
+    ]
+    cached: Final = _payload_with_logprobs("".join(tokens), {"content": entries})
 
     chunks: Final = await _collect_async(cached) if replay == "async" else list(convert_to_streaming_response(cached))
 
+    copied: Final = next(copies)
     assert len(chunks) > len(tokens) / 2
-    assert len(copied) <= len(tokens), f"{len(copied)} copies of {len(tokens)} tokens over {len(chunks)} chunks"
+    assert copied <= len(tokens), f"{copied} copies of {len(tokens)} tokens over {len(chunks)} chunks"
 
 
 @pytest.mark.parametrize(
@@ -546,9 +553,7 @@ def test_sync_annotations_arrive_once_with_the_last_content_slice():
     assert chunks[last_content].choices[0].delta.annotations == annotations
 
 
-async def _client_stream(
-    message: dict[str, JsonValue], replay: Literal["async", "sync"]
-) -> list[dict[str, JsonValue]]:
+async def _client_stream(message: dict[str, JsonValue], replay: Literal["async", "sync"]) -> list[dict[str, JsonValue]]:
     payload: Final = {
         **_async_payload(),
         "choices": [{"index": 0, "message": {"role": "assistant", **message}, "finish_reason": "stop"}],

@@ -385,10 +385,11 @@ def _replay_frames(response: ModelResponseStream, prompt_fields: Mapping[str, ob
     logprobs: Final = _logprobs_by_chunk(
         getattr(choice, "logprobs", None), tuple(chunk.delta.content or "" for chunk in chunks)
     )
-    set_extra_attribute(choice, "logprobs", None)  # each frame copies the response, and gets its own logprobs
+    # Each frame copies the response and gets its own logprobs, so the copies leave the whole list behind.
+    without_logprobs: Final = response.model_copy(update={"choices": [choice.model_copy(update={"logprobs": None})]})
     for index, chunk in enumerate(chunks):
         yield _replay_frame(
-            response,
+            without_logprobs,
             chunk,
             finish_reason=None,
             keeps_choice_metadata=index == first_text,
@@ -396,7 +397,7 @@ def _replay_frames(response: ModelResponseStream, prompt_fields: Mapping[str, ob
             logprobs=logprobs[index],
         )
     finish_frame: Final = _replay_frame(
-        response, _ReplayChunk(Delta()), finish_reason=choice.finish_reason, keeps_choice_metadata=False
+        without_logprobs, _ReplayChunk(Delta()), finish_reason=choice.finish_reason, keeps_choice_metadata=False
     )
     if usage is not None:
         setattr(finish_frame, "usage", usage)
