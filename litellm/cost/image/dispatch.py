@@ -13,6 +13,7 @@ from litellm.cost.shared.constants import IMAGE_CALL_TYPES
 from litellm.cost.shared.image_pricing import default_image_cost_calculator, prices_image_units
 from litellm.cost.shared.image_token_cost import (
     ImageTokenCostReporter,
+    calculate_image_response_web_search_cost,
     normalized_image_usage,
     prices_tokens,
     resolve_image_model_info,
@@ -528,14 +529,13 @@ def _rust_token_image_cost(
     report_token_cost: ImageTokenCostReporter | None = None,
     pricing: ModelInfo | None = None,
     reports_on_model_row: bool = True,
+    bills_search_grounding: bool = False,
 ) -> float | None:
     """The Rust cost core's price for a call billed on the tokens its response reports, else on each returned image,
     or on the ``images`` the request asked for where the provider bills those. ``flat`` leaves the tokens out.
     A call billed on tokens hands ``report_token_cost`` its input and output shares, with the reasoning and cache
     lines read off the row Python read them off: ``pricing`` over the model's row, or with
-    ``reports_on_model_row`` off and no ``pricing``, the row the model name resolves to. None for a call that ran search grounding, which Python bills on top."""
-    if attribute_or_none(image_response.usage, "web_search_requests"):
-        return None
+    ``reports_on_model_row`` off and no ``pricing``, the row the model name resolves to. ``bills_search_grounding`` adds the provider's fee for the search grounding requests the usage reports."""
     if image_response.usage is not None and not all(
         hasattr(image_response.usage, count) for count in ("input_tokens", "output_tokens", "total_tokens")
     ):
@@ -554,8 +554,15 @@ def _rust_token_image_cost(
     )
     if receipt is None:
         return None
+    total: Final = receipt.total + (
+        calculate_image_response_web_search_cost(
+            image_response, custom_llm_provider, resolve_image_model_info(model, custom_llm_provider, pricing)
+        )
+        if bills_search_grounding and attribute_or_none(image_response.usage, "web_search_requests")
+        else 0.0
+    )
     if report_token_cost is None or flat:
-        return receipt.total
+        return total
     reported_row: Final = (
         resolve_image_model_info(model, custom_llm_provider, pricing)
         if pricing is not None or reports_on_model_row
@@ -578,7 +585,7 @@ def _rust_token_image_cost(
                 current_time=current_billing_time(),
             ),
         )
-    return receipt.total
+    return total
 
 
 def _rust_first_token_image_cost(
@@ -592,6 +599,7 @@ def _rust_first_token_image_cost(
     images: int | None = None,
     regional: bool = False,
     reports_on_model_row: bool = True,
+    bills_search_grounding: bool = False,
 ) -> float | None:
     """The Rust cost core's price for a token-billed image call. None for a ``regional`` call that names a Vertex AI
     location or a service tier, which the provider's Python calculator handles."""
@@ -609,6 +617,7 @@ def _rust_first_token_image_cost(
         report_token_cost=report_token_cost,
         pricing=pricing,
         reports_on_model_row=reports_on_model_row,
+        bills_search_grounding=bills_search_grounding,
     )
 
 
@@ -621,7 +630,12 @@ def _gemini_image_cost(
 ) -> float:
     """The cost from the Rust cost core, else from the Gemini generation or edit calculator."""
     rust_cost: Final = _rust_first_token_image_cost(
-        model, litellm.LlmProviders.GEMINI.value, image_response, pricing, report_token_cost
+        model,
+        litellm.LlmProviders.GEMINI.value,
+        image_response,
+        pricing,
+        report_token_cost,
+        bills_search_grounding=True,
     )
     if rust_cost is not None:
         return rust_cost
@@ -656,6 +670,7 @@ def _vertex_ai_image_cost(
         pricing,
         report_token_cost,
         regional=vertex_location is not None or service_tier is not None,
+        bills_search_grounding=True,
     )
     if rust_cost is not None:
         return rust_cost
