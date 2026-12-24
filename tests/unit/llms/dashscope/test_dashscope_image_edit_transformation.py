@@ -319,6 +319,8 @@ UNLOADABLE_IMAGES: Final = (
     [{"image_url": 7}],
     [{"image_url": "file-abc"}],
     [{"image_url": base64.b64encode(PNG).decode()}],
+    [{"image_url": "https://"}],
+    [{"image_url": "https:///circle.png"}],
     ["https://images.example.com/circle.png"],
     {"image_url": "https://images.example.com/circle.png"},
     "not a json list",
@@ -416,7 +418,6 @@ def test_images_sent_as_a_json_text_form_field_reach_dashscope_like_a_list(drop_
     (
         f"data:application/octet-stream;base64,{base64.b64encode(PNG).decode()}",
         "oss://dashscope-instant/uploads/circle.png",
-        "HTTPS://images.example.com/circle.png",
     ),
 )
 def test_every_reference_form_dashscope_loads_is_sent_as_given(reference: str, drop_params: bool) -> None:
@@ -434,6 +435,31 @@ def test_every_reference_form_dashscope_loads_is_sent_as_given(reference: str, d
 
     (request,) = seen
     assert json.loads(request.content)["input"]["messages"][0]["content"] == [{"image": reference}, {"text": "p"}]
+
+
+@pytest.mark.parametrize(
+    ("reference", "sent"),
+    (
+        ("HTTPS://images.example.com/Circle.png", "https://images.example.com/Circle.png"),
+        ("OSS://dashscope-instant/uploads/Circle.png", "oss://dashscope-instant/uploads/Circle.png"),
+        (f"DATA:IMAGE/PNG;BASE64,{base64.b64encode(PNG).decode()}", PNG_DATA_URI),
+    ),
+    ids=("https", "oss", "data-url"),
+)
+def test_an_uppercase_scheme_reaches_dashscope_in_the_lowercase_form_it_loads(reference: str, sent: str) -> None:
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+
+    litellm.image_edit(
+        model="dashscope/qwen-image-2.0",
+        image=None,
+        images=[{"image_url": reference}],
+        prompt="p",
+        api_key="k",
+        client=_sync_client(seen),
+    )
+
+    (request,) = seen
+    assert json.loads(request.content)["input"]["messages"][0]["content"] == [{"image": sent}, {"text": "p"}]
 
 
 @pytest.mark.parametrize(

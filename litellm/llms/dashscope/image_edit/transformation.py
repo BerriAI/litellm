@@ -50,7 +50,7 @@ class _ImageReference(TypedDict):
 
 _IMAGES: Final = TypeAdapter(tuple[object, ...])
 _IMAGE_REFERENCE: Final = TypeAdapter(_ImageReference)
-_LOADABLE_URL: Final = re.compile(r"(?:https?|oss)://|data:[^,]*;base64,", re.IGNORECASE)
+_LOADABLE_URL: Final = re.compile(r"(?:https?|oss)://(?=[^/?#\s])|data:[^,]*;base64,", re.IGNORECASE)
 
 
 def _entries(references: object) -> tuple[object, ...] | None:
@@ -65,7 +65,8 @@ def _loadable_url(entry: object) -> str | None:
         url: Final = _IMAGE_REFERENCE.validate_python(entry)["image_url"]
     except ValidationError:
         return None
-    return url if _LOADABLE_URL.match(url) else None
+    match: Final = _LOADABLE_URL.match(url)
+    return None if match is None else match.group().lower() + url[match.end() :]
 
 
 def _reference_urls(references: object) -> tuple[str | None, ...]:
