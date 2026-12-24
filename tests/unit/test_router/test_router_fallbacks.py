@@ -10,9 +10,11 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 import respx
+import time_machine
 
 import litellm
 from litellm import Router
+from litellm.router_api import ChangeSet
 import os
 from tests.fake_openai_endpoint import FAKE_OPENAI_API_BASE
 from tests.unit.llms.bedrock.slow_upstream import CONVERSE_ANSWER
@@ -994,14 +996,15 @@ def test_usage_based_routing_falls_back_after_rpm_exhaustion() -> None:
         routing_strategy="usage-based-routing-v2",
         num_retries=0,
     )
-    responses: Final = tuple(
-        router.completion(
-            model="primary",
-            messages=[{"role": "user", "content": "usage-based fallback"}],
-            mock_response="fallback response",
+    with time_machine.travel("2026-07-15T10:17:00Z", tick=False):
+        responses: Final = tuple(
+            router.completion(
+                model="primary",
+                messages=[{"role": "user", "content": "usage-based fallback"}],
+                mock_response="fallback response",
+            )
+            for _ in range(11)
         )
-        for _ in range(11)
-    )
 
     assert responses[0]._hidden_params["model_id"] == "1"
     assert responses[-1]._hidden_params["model_id"] == "4"
@@ -2764,3 +2767,44 @@ async def test_anthropic_shaped_caller_key_stays_on_openai_without_an_anthropic_
     models: Final = frozenset(json.loads(call.request.content)["model"] for call in route.calls)
     authorizations: Final = frozenset(call.request.headers["authorization"] for call in route.calls)
     assert (models, authorizations) == (expected_models, frozenset({f"Bearer {_CALLER_ANTHROPIC_KEY}"}))
+
+
+def _router_with_default_fallbacks() -> Router:
+    return Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/gpt-4o-mini", "mock_response": f"{name} answer"}}
+            for name in ("primary", "default", "explicit")
+        ],
+        default_fallbacks=["default"],
+        fallbacks=[{"audio": []}],
+    )
+
+
+def _fallback_answer_and_wildcards(router: Router) -> tuple[str | None, list[object]]:
+    response: Final = router.completion(
+        model="primary", messages=[{"role": "user", "content": "hi"}], mock_testing_fallbacks=True
+    )
+    return response.choices[0].message.content, [entry for entry in router.settings().fallbacks or [] if "*" in entry]
+
+
+@pytest.mark.parametrize("change", ["settings", "assign"])
+@pytest.mark.parametrize(
+    ("updated_fallbacks", "expected_model"),
+    [
+        ([{"audio": []}], "default"),
+        ([{"audio": []}, {"*": ["explicit"]}], "explicit"),
+        ([], "default"),
+    ],
+)
+def test_default_fallbacks_survive_a_fallbacks_settings_update(
+    change: Literal["settings", "assign"], updated_fallbacks: list[dict[str, list[str]]], expected_model: str
+) -> None:
+    router: Final = _router_with_default_fallbacks()
+
+    router.apply(
+        ChangeSet(settings={"fallbacks": updated_fallbacks})
+        if change == "settings"
+        else ChangeSet(assign={"fallbacks": updated_fallbacks})
+    )
+
+    assert _fallback_answer_and_wildcards(router) == (f"{expected_model} answer", [{"*": [expected_model]}])

@@ -2,7 +2,8 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cache, partial
+from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
@@ -24,10 +25,12 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
 )
 from litellm.litellm_core_utils.routing_common_utils import provider_for_generic_call
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.decisions.message_assets import fits_an_asset
 from litellm.llms.base_llm.decisions.transformation import (
     BaseDecisionsConfig,
     DecisionsResponseValidationError,
     catalog_mode,
+    has_file_input,
     has_json_input,
     image_media_type,
     image_param,
@@ -39,6 +42,8 @@ from litellm.llms.base_llm.decisions.transformation import (
     with_images_where,
     with_inlined_images,
     with_readable_raw_prompt_cache_breakpoints,
+    with_request_images_where,
+    without_file_input,
     without_json_input,
     without_prompt_cache_breakpoints,
     without_raw_prompt_cache_breakpoints,
@@ -57,6 +62,7 @@ from litellm.types.decisions import (
     DecisionsAssets,
     DecisionsAudio,
     DecisionsBase64Image,
+    DecisionsDocument,
     DecisionsImage,
     DecisionsIRAnswer,
     DecisionsIRBoxQuestion,
@@ -95,6 +101,7 @@ DecisionsImages: TypeAlias = Sequence[str | DecisionsBase64Image | Mapping[str, 
 DecisionsAssetEntries: TypeAlias = Mapping[str, DecisionsAsset | Mapping[str, object]]
 DecisionsAudioClips: TypeAlias = Sequence[DecisionsAudio | Mapping[str, object]]
 DecisionsVideoClips: TypeAlias = Sequence[DecisionsVideo | Mapping[str, object]]
+DecisionsDocumentInputs: TypeAlias = Sequence[DecisionsDocument | Mapping[str, object]]
 DecisionsPromptCacheOptions: TypeAlias = OpenAIDecisionPromptCacheOptions | Mapping[str, object]
 DecisionsRequestFormat: TypeAlias = DecisionsRequestBody | OpenAIDecisionRequestBody
 
@@ -114,6 +121,7 @@ _PROMPT_CACHE_OPTION_ENTRIES_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] =
 _IMAGES_ADAPTER: Final[TypeAdapter[tuple[DecisionsImage, ...] | None]] = TypeAdapter(
     tuple[DecisionsImage, ...] | None, config=ConfigDict(title="images")
 )
+_DOCUMENTS_ADAPTER: Final[TypeAdapter[tuple[DecisionsDocument, ...]]] = TypeAdapter(tuple[DecisionsDocument, ...])
 
 
 def _without_surrounding_whitespace(value: str) -> str:
@@ -247,6 +255,7 @@ class SystemOneRequestFields:
     assets: object = None
     audio: DecisionsAudioClips | None = None
     videos: DecisionsVideoClips | None = None
+    documents: DecisionsDocumentInputs | None = None
 
     def validate(self, *, safety_identifier: str | None, drops_params: bool) -> DecisionsRequestBody:
         return _SYSTEMONE_REQUEST_ADAPTER.validate_python(
@@ -257,6 +266,7 @@ class SystemOneRequestFields:
                 "assets": _request_assets(self.assets, drops_params),
                 "audio": self.audio,
                 "videos": self.videos,
+                "documents": self.documents,
             }
         )
 
@@ -267,6 +277,7 @@ class OpenAIDecisionRequestFields:
     questions: OpenAIDecisionQuestions | None
     audio: DecisionsAudioClips | None = None
     videos: DecisionsVideoClips | None = None
+    documents: DecisionsDocumentInputs | None = None
     prompt_cache_key: str | None = None
     prompt_cache_options: DecisionsPromptCacheOptions | None = None
     keeps_prompt_cache_breakpoints: bool = True
@@ -281,6 +292,7 @@ class OpenAIDecisionRequestFields:
                 "safety_identifier": safety_identifier,
                 "audio": self.audio,
                 "videos": self.videos,
+                "documents": self.documents,
                 "prompt_cache_key": (
                     _valid_prompt_cache_key(self.prompt_cache_key) if drops_params else self.prompt_cache_key
                 ),
@@ -294,6 +306,18 @@ class OpenAIDecisionRequestFields:
 
 
 RequestFields: TypeAlias = SystemOneRequestFields | OpenAIDecisionRequestFields
+
+
+def _dropped_request_image_positions(fields: RequestFields, drops_params: bool) -> frozenset[int]:
+    match fields:
+        case SystemOneRequestFields() if drops_params:
+            return frozenset(
+                position
+                for position, image in enumerate(_image_entries(fields.images), start=1)
+                if _valid_image(image) is None
+            )
+        case _:
+            return frozenset()
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -354,6 +378,41 @@ def validate_router_connection(model: str, provider: str | None, request: Mappin
         raise litellm.BadRequestError(message=str(error), model=model, llm_provider=provider) from error
 
 
+@cache
+def _provider_request_fields() -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            frozenset(
+                chain.from_iterable(
+                    get_decisions_provider_config("", provider).provider_request_fields
+                    for provider in supported_decisions_providers()
+                )
+            )
+        )
+    )
+
+
+def _sent_provider_fields(kwargs: Mapping[str, object], names: Sequence[str]) -> Mapping[str, object]:
+    return MappingProxyType({name: kwargs[name] for name in names if kwargs.get(name) is not None})
+
+
+def _split_provider_documents(
+    fields: SystemOneRequestFields | OpenAIDecisionRequestFields,
+    provider_config: BaseDecisionsConfig,
+    *,
+    takes_pdf: bool,
+) -> tuple[SystemOneRequestFields | OpenAIDecisionRequestFields, Mapping[str, object]]:
+    if fields.documents is None or "documents" not in provider_config.provider_request_fields:
+        return fields, MappingProxyType({})
+    if not takes_pdf:
+        return replace(fields, documents=None), MappingProxyType({"documents": fields.documents})
+    try:
+        _DOCUMENTS_ADAPTER.validate_python(fields.documents)
+    except ValidationError:
+        return replace(fields, documents=None), MappingProxyType({"documents": fields.documents})
+    return fields, MappingProxyType({})
+
+
 class _UserConfigDeployment(BaseModel):
     model_config = ConfigDict(frozen=True)
     model_name: str | None = None
@@ -412,15 +471,28 @@ def _validate_deployment_connection(litellm_params: Mapping[str, object]) -> Non
 
 
 def _ir_request(
-    request: DecisionsRequestFormat, safety_identifier: str | None, drop_params: bool
+    request: DecisionsRequestFormat,
+    safety_identifier: str | None,
+    drop_params: bool,
+    dropped_image_positions: frozenset[int],
+    provider_fields: Mapping[str, object],
 ) -> DecisionsIRRequest:
     match request:
         case DecisionsRequestBody():
             return replace(
-                systemone_request_to_ir(request), safety_identifier=safety_identifier, drop_params=drop_params
+                systemone_request_to_ir(request),
+                safety_identifier=safety_identifier,
+                drop_params=drop_params,
+                dropped_image_positions=dropped_image_positions,
+                provider_fields=provider_fields,
             )
         case OpenAIDecisionRequestBody():
-            return replace(openai_request_to_ir(request), drop_params=drop_params)
+            return replace(
+                openai_request_to_ir(request),
+                drop_params=drop_params,
+                dropped_image_positions=dropped_image_positions,
+                provider_fields=provider_fields,
+            )
         case _:
             assert_never(request)
 
@@ -461,6 +533,7 @@ class _DeploymentCapabilities(BaseModel):
     supports_box_questions: _DeploymentFlag = None
     supports_audio_input: _DeploymentFlag = None
     supports_video_input: _DeploymentFlag = None
+    supports_pdf_input: _DeploymentFlag = None
 
     def decisions_media_flag(self, flag: bool | None, model: str, custom_llm_provider: str) -> bool | None:
         if flag is None:
@@ -474,6 +547,7 @@ class _ResolvedSupport:
     box_questions: bool
     audio: bool
     videos: bool
+    pdf: bool
 
 
 def _takes_audio(
@@ -496,6 +570,16 @@ def _takes_videos(
     )
 
 
+def _takes_pdf(
+    provider_config: BaseDecisionsConfig, model: str, custom_llm_provider: str, deployment: _DeploymentCapabilities
+) -> bool:
+    return provider_config.supports_pdf_input(
+        model,
+        custom_llm_provider,
+        deployment.decisions_media_flag(deployment.supports_pdf_input, model, custom_llm_provider),
+    )
+
+
 def deployment_refuses_media(
     model: str,
     custom_llm_provider: str,
@@ -504,23 +588,34 @@ def deployment_refuses_media(
     *,
     audio: bool,
     videos: bool,
+    documents: bool = False,
     decision_input: DecisionsIRState | DecisionsIRMessages | None,
 ) -> bool:
     json_input: Final = decision_input is not None and has_json_input(decision_input)
+    file_input: Final = decision_input is not None and has_file_input(decision_input)
     drops_params: Final = _drops_params(call_kwargs)
-    if drops_params and not json_input:
+    if drops_params and not json_input and not file_input:
         return False
     provider_config: Final = get_decisions_provider_config(model, custom_llm_provider)
+    canonical_model: Final = provider_config.canonical_model(model)
+    deployment: Final = _DeploymentCapabilities.model_validate(model_info)
+    takes_audio: Final = audio and _takes_audio(provider_config, canonical_model, custom_llm_provider, deployment)
+    takes_videos: Final = videos and _takes_videos(provider_config, canonical_model, custom_llm_provider, deployment)
+    takes_pdf: Final = _takes_pdf(provider_config, canonical_model, custom_llm_provider, deployment)
+    takes_documents: Final = takes_pdf or "documents" in provider_config.provider_request_fields
     if drops_params and decision_input is not None:
         headers: Final = decisions_outbound_headers(call_kwargs.get("extra_headers"), custom_llm_provider, call_kwargs)
         return _leaves_no_input(
-            _with_images_surely_kept(_supported_input(decision_input, provider_config, headers), provider_config)
+            _with_images_surely_kept(
+                _supported_input(decision_input, provider_config, headers, supports_pdf=takes_pdf), provider_config
+            ),
+            has_top_level_media=takes_audio or takes_videos or (documents and takes_documents),
         )
-    canonical_model: Final = provider_config.canonical_model(model)
-    deployment: Final = _DeploymentCapabilities.model_validate(model_info)
     return (
-        (audio and not _takes_audio(provider_config, canonical_model, custom_llm_provider, deployment))
-        or (videos and not _takes_videos(provider_config, canonical_model, custom_llm_provider, deployment))
+        (audio and not takes_audio)
+        or (videos and not takes_videos)
+        or (documents and not takes_documents)
+        or (file_input and not takes_pdf)
         or (json_input and not provider_config.supports_json_input)
     )
 
@@ -549,6 +644,7 @@ def _resolved_support(
         ),
         audio=bool(fields.audio) and _takes_audio(provider_config, model, custom_llm_provider, deployment),
         videos=bool(fields.videos) and _takes_videos(provider_config, model, custom_llm_provider, deployment),
+        pdf=_takes_pdf(provider_config, model, custom_llm_provider, deployment),
     )
 
 
@@ -561,6 +657,7 @@ def _fields_without_unsupported_media(
         fields,
         audio=fields.audio if support.audio else None,
         videos=fields.videos if support.videos else None,
+        documents=fields.documents if support.pdf else None,
     )
 
 
@@ -614,6 +711,8 @@ def _unsupported_params(
     refuses_box_questions: Final = _has_box_question(ir_request.questions) and not support.box_questions
     refuses_audio: Final = bool(ir_request.audio) and not support.audio
     refuses_videos: Final = bool(ir_request.videos) and not support.videos
+    refuses_documents: Final = bool(ir_request.documents) and not support.pdf
+    refuses_file_input: Final = has_file_input(ir_request.input) and not support.pdf
     refuses_developer_and_system_messages: Final = (
         _has_developer_or_system_message(ir_request.input)
         and not provider_config.supports_developer_and_system_messages
@@ -632,6 +731,8 @@ def _unsupported_params(
         *(("box questions",) if refuses_box_questions else ()),
         *(("audio",) if refuses_audio else ()),
         *(("videos",) if refuses_videos else ()),
+        *(("documents",) if refuses_documents else ()),
+        *(("input_file",) if refuses_file_input else ()),
         *(("developer and system messages",) if refuses_developer_and_system_messages else ()),
         *(("prompt_cache_key",) if refuses_prompt_cache_key else ()),
         *(("prompt_cache_options",) if refuses_prompt_cache_options else ()),
@@ -667,11 +768,14 @@ def _supported_input(
     decision_input: DecisionsIRState | DecisionsIRMessages,
     provider_config: BaseDecisionsConfig,
     headers: Mapping[str, str],
+    *,
+    supports_pdf: bool,
 ) -> DecisionsIRState | DecisionsIRMessages:
     supported_messages: Final = _supported_messages(decision_input, provider_config)
-    supported_input: Final = (
+    without_unsupported_json: Final = (
         supported_messages if provider_config.supports_json_input else without_json_input(supported_messages)
     )
+    supported_input: Final = without_unsupported_json if supports_pdf else without_file_input(without_unsupported_json)
     if provider_config.supports_images_in(supported_input, headers):
         return supported_input
     return with_images_where(supported_input, _no_image)
@@ -685,7 +789,7 @@ def _without_unsupported_params(
 ) -> DecisionsIRRequest:
     return replace(
         ir_request,
-        input=_supported_input(ir_request.input, provider_config, headers),
+        input=_supported_input(ir_request.input, provider_config, headers, supports_pdf=support.pdf),
         safety_identifier=ir_request.safety_identifier if provider_config.supports_safety_identifier else None,
         prompt_cache_key=ir_request.prompt_cache_key if provider_config.supports_prompt_cache else None,
         prompt_cache_options=ir_request.prompt_cache_options if provider_config.supports_prompt_cache else None,
@@ -696,8 +800,10 @@ def _without_unsupported_params(
     )
 
 
-def _leaves_no_input(decision_input: DecisionsIRState | DecisionsIRMessages) -> bool:
-    return isinstance(decision_input, DecisionsIRMessages) and not decision_input.messages
+def _leaves_no_input(
+    decision_input: DecisionsIRState | DecisionsIRMessages, *, has_top_level_media: bool = False
+) -> bool:
+    return isinstance(decision_input, DecisionsIRMessages) and not decision_input.messages and not has_top_level_media
 
 
 def _without_malformed_images(
@@ -706,8 +812,10 @@ def _without_malformed_images(
     malformed: Final = sum(1 for image in input_images(ir_request.input) if not _is_well_formed_image(image))
     if not malformed:
         return ir_request
-    well_formed: Final = replace(ir_request, input=with_images_where(ir_request.input, _is_well_formed_image))
-    if not drops_params or _leaves_no_input(well_formed.input):
+    well_formed: Final = with_request_images_where(ir_request, _is_well_formed_image)
+    if not drops_params or _leaves_no_input(
+        well_formed.input, has_top_level_media=bool(well_formed.audio or well_formed.videos or well_formed.documents)
+    ):
         return _MalformedImages(count=malformed)
     return well_formed
 
@@ -726,7 +834,9 @@ def _provider_ir_request(
     if not _drops_params(kwargs):
         return _UnsupportedParams(names=unsupported)
     supported: Final = _without_unsupported_params(ir_request, provider_config, headers, support)
-    if _leaves_no_input(supported.input):
+    if _leaves_no_input(
+        supported.input, has_top_level_media=bool(supported.audio or supported.videos or supported.documents)
+    ):
         return _NothingLeftAfterDrop(names=unsupported, missing="input to decide on")
     if not supported.questions:
         return _NothingLeftAfterDrop(names=unsupported, missing="questions to answer")
@@ -802,10 +912,14 @@ def _jsonable_fallback(value: object) -> object:
     return dict(_LOGGED_FIELDS_ADAPTER.validate_python(value)) if isinstance(value, Mapping) else str(value)
 
 
-def _logged_request_message(caller_request: object) -> ChatCompletionUserMessage:
-    caller_fields: Final = _LOGGED_FIELDS_ADAPTER.validate_python(
-        to_jsonable_python(caller_request, fallback=_jsonable_fallback, bytes_mode="base64")
+def _jsonable_fields(fields: object) -> Mapping[str, object]:
+    return _LOGGED_FIELDS_ADAPTER.validate_python(
+        to_jsonable_python(fields, fallback=_jsonable_fallback, bytes_mode="base64")
     )
+
+
+def _logged_request_message(caller_request: object, provider_fields: Mapping[str, object]) -> ChatCompletionUserMessage:
+    caller_fields: Final = {**_jsonable_fields(caller_request), **_jsonable_fields(dict(provider_fields))}
     sent_fields: Final = json.dumps(
         dict((name, value) for name, value in caller_fields.items() if value not in (None, [], {}))
     )
@@ -816,7 +930,9 @@ def log_caller_request(kwargs: Mapping[str, object], caller_request: object) -> 
     """Record every request field the caller sent as the logged `messages`, before any validation."""
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     if isinstance(logging_obj, LiteLLMLoggingObj):
-        logging_obj.update_messages([_logged_request_message(caller_request)])
+        logging_obj.update_messages(
+            [_logged_request_message(caller_request, _sent_provider_fields(kwargs, _provider_request_fields()))]
+        )
 
 
 def _config_for_shape(provider_config: BaseDecisionsConfig, fields: RequestFields) -> BaseDecisionsConfig:
@@ -866,10 +982,14 @@ def prepare_call(
     try:
         headers: Final = decisions_outbound_headers(extra_headers, provider, kwargs)
         support: Final = _resolved_support(provider_config, canonical_model, provider, headers, kwargs, fields)
+        validated_fields, provider_documents = _split_provider_documents(fields, provider_config, takes_pdf=support.pdf)
         request_safety_identifier: Final = _request_safety_identifier(safety_identifier, provider_config, kwargs)
-        request: Final = _fields_without_unsupported_breakpoints(
-            _fields_without_unsupported_media(fields, support, kwargs), provider_config
-        ).validate(safety_identifier=request_safety_identifier, drops_params=_drops_params(kwargs))
+        sent_fields: Final = _fields_without_unsupported_breakpoints(
+            _fields_without_unsupported_media(validated_fields, support, kwargs), provider_config
+        )
+        request: Final = sent_fields.validate(
+            safety_identifier=request_safety_identifier, drops_params=_drops_params(kwargs)
+        )
     except ValidationError as error:
         raise litellm.BadRequestError(
             message=f"Invalid Decisions request: {error}",
@@ -900,7 +1020,16 @@ def prepare_call(
 
     caller_ir_request: Final = _without_malformed_images(
         _without_unsupported_breakpoints(
-            _ir_request(request, request_safety_identifier, _caller_drops_params(kwargs)), provider_config
+            _ir_request(
+                request,
+                request_safety_identifier,
+                _caller_drops_params(kwargs),
+                _dropped_request_image_positions(sent_fields, _drops_params(kwargs)),
+                MappingProxyType(
+                    {**_sent_provider_fields(kwargs, provider_config.provider_request_fields), **provider_documents}
+                ),
+            ),
+            provider_config,
         ),
         _drops_params(kwargs),
     )
@@ -1066,9 +1195,9 @@ def _checked_image_types(call: DecisionsCall) -> DecisionsCall:
     )
     if not unsupported:
         return call
-    supported: Final = with_images_where(call.ir_request.input, partial(_has_media_type_in, media_types))
-    if _drops_params(call.litellm_params) and not _leaves_no_input(supported):
-        return replace(call, ir_request=replace(call.ir_request, input=supported))
+    supported: Final = with_request_images_where(call.ir_request, partial(_has_media_type_in, media_types))
+    if _drops_params(call.litellm_params) and not _leaves_no_input(supported.input):
+        return replace(call, ir_request=supported)
     raise litellm.BadRequestError(
         message=(
             f"{call.custom_llm_provider} takes only {', '.join(sorted(media_types))} images, "
@@ -1079,9 +1208,28 @@ def _checked_image_types(call: DecisionsCall) -> DecisionsCall:
     )
 
 
+def _checked_image_encoding(call: DecisionsCall) -> DecisionsCall:
+    if not call.provider_config.sends_images_as_assets:
+        return call
+    unfit: Final = sum(1 for image in input_images(call.ir_request.input) if not fits_an_asset(image))
+    if not unfit:
+        return call
+    fitting: Final = with_request_images_where(call.ir_request, fits_an_asset)
+    if _drops_params(call.litellm_params) and not _leaves_no_input(fitting.input):
+        return replace(call, ir_request=fitting)
+    raise litellm.BadRequestError(
+        message=(
+            f"{call.custom_llm_provider} takes image base64 only in the base64 alphabet, and {unfit} image(s) "
+            "have other characters, such as a line break"
+        ),
+        model=call.requested_model,
+        llm_provider=call.custom_llm_provider,
+    )
+
+
 def _checked_image_count(call: DecisionsCall) -> DecisionsCall:
     max_images: Final = call.provider_config.max_images
-    image_count: Final = len(input_images(call.ir_request.input))
+    image_count: Final = len(input_images(call.ir_request.input)) + len(call.ir_request.assets)
     if max_images is None or image_count <= max_images:
         return call
     raise litellm.BadRequestError(
@@ -1091,11 +1239,22 @@ def _checked_image_count(call: DecisionsCall) -> DecisionsCall:
     )
 
 
+def _decoded_base64_bytes(data: str) -> int:
+    return len(data.rstrip("=")) * 3 // 4
+
+
 def _decoded_image_bytes(image: DecisionsImage) -> int:
     if isinstance(image, DecisionsBase64Image):
-        return len(image.base64.rstrip("=")) * 3 // 4
+        return _decoded_base64_bytes(image.base64)
     marker_at: Final = image.lower().find(_BASE64_MARKER)
-    return 0 if marker_at < 0 else len(image[marker_at + len(_BASE64_MARKER) :].rstrip("=")) * 3 // 4
+    return 0 if marker_at < 0 else _decoded_base64_bytes(image[marker_at + len(_BASE64_MARKER) :])
+
+
+def _image_sizes(request: DecisionsIRRequest) -> tuple[int, ...]:
+    return (
+        *(_decoded_image_bytes(image) for image in input_images(request.input)),
+        *(_decoded_base64_bytes(asset.data_base64) for asset in request.assets.values()),
+    )
 
 
 def _byte_limit(limit: int) -> str:
@@ -1103,7 +1262,7 @@ def _byte_limit(limit: int) -> str:
 
 
 def _image_size_error(call: DecisionsCall) -> str | None:
-    sizes: Final = tuple(_decoded_image_bytes(image) for image in input_images(call.ir_request.input))
+    sizes: Final = _image_sizes(call.ir_request)
     largest: Final = max(sizes, default=0)
     per_image: Final = call.provider_config.max_image_bytes
     total: Final = call.provider_config.max_total_image_bytes
@@ -1208,7 +1367,7 @@ def _map_upstream_exception(error: Exception, call: DecisionsCall) -> Exception:
 
 
 async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_image_count(_checked_image_types(call))
+    supported: Final = _checked_image_count(_checked_image_encoding(_checked_image_types(call)))
     inlined: Final = _checked_image_sizes(_checked_image_types(await _async_with_remote_images_inlined(supported)))
     body: Final = _request_body(inlined)
     try:
@@ -1232,7 +1391,7 @@ async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionRespon
 
 
 def send(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_image_count(_checked_image_types(call))
+    supported: Final = _checked_image_count(_checked_image_encoding(_checked_image_types(call)))
     inlined: Final = _checked_image_sizes(_checked_image_types(_with_remote_images_inlined(supported)))
     body: Final = _request_body(inlined)
     try:

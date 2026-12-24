@@ -16,6 +16,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_object_list, iter_items, joined, require_attributes, subscript
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     get_content_from_model_response,
@@ -540,7 +541,7 @@ class GalileoObserve(CustomLogger):
     @staticmethod
     def _build_prompt(kwargs: Mapping[str, object]) -> dict[str, object]:
         optional_params: Final = require_attributes(kwargs.get("optional_params", {}) or {}, _SupportsGet, "get")
-        prompt: Final[dict[str, object]] = {"messages": kwargs.get("messages")}
+        prompt: Final[dict[str, object]] = {"messages": logged_request_messages(kwargs.get("messages"))}
         if optional_params.get("functions") is not None:
             prompt["functions"] = subscript(optional_params, "functions")
         if optional_params.get("tools") is not None:
@@ -601,7 +602,7 @@ class GalileoObserve(CustomLogger):
     @staticmethod
     def _langfuse_style_rerank_prompt(kwargs: Mapping[str, object]) -> dict[str, object]:
         """Match Langfuse rerank input: prompt = {"messages": kwargs.get("messages")}."""
-        return {"messages": kwargs.get("messages")}
+        return {"messages": logged_request_messages(kwargs.get("messages"))}
 
     def _get_galileo_input_output_content(
         self,
@@ -632,7 +633,7 @@ class GalileoObserve(CustomLogger):
             return (
                 self._prompt_to_input_text(prompt),
                 self._serialize_galileo_output(output),
-                kwargs.get("messages") or [],
+                prompt["messages"] or [],
             )
 
         if response_obj is not None and isinstance(response_obj, HttpxBinaryResponseContent):
@@ -643,7 +644,7 @@ class GalileoObserve(CustomLogger):
             return (
                 self._prompt_to_input_text(prompt),
                 self._serialize_galileo_output(output),
-                kwargs.get("messages") or [],
+                prompt["messages"] or [],
             )
 
         if response_obj is not None and isinstance(response_obj, litellm.ImageResponse):
@@ -676,7 +677,7 @@ class GalileoObserve(CustomLogger):
             return (
                 self._prompt_to_input_text(prompt),
                 self._serialize_galileo_output(output),
-                kwargs.get("messages") or [],
+                prompt["messages"] or [],
             )
 
         if call_type == "_arealtime" and response_obj is not None and isinstance(response_obj, list):
@@ -700,10 +701,10 @@ class GalileoObserve(CustomLogger):
             return (
                 self._prompt_to_input_text(prompt),
                 self._serialize_galileo_output(output),
-                kwargs.get("messages") or [],
+                prompt["messages"] or [],
             )
 
-        return self._prompt_to_input_text(prompt), "", kwargs.get("messages") or []
+        return self._prompt_to_input_text(prompt), "", prompt["messages"] or []
 
     def get_output_str_from_response(self, response_obj: object, kwargs: Mapping[str, object]) -> str:
         _, output_text, _ = self._get_galileo_input_output_content(kwargs=kwargs, response_obj=response_obj)

@@ -51,10 +51,19 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import ClassVar, Final, Literal, Protocol, overload
 
+from pydantic import TypeAdapter
+
 import litellm
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, has_attributes, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    float_of,
+    has_attributes,
+    iter_items,
+    require_attributes,
+)
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.types.integrations.base_health_check import IntegrationHealthCheckStatus
@@ -65,6 +74,8 @@ try:
     import newrelic.agent as _newrelic_agent
 except ImportError:
     _newrelic_agent = None
+
+_REQUEST_MESSAGES: Final = TypeAdapter(object)
 
 
 class _SupportsTimestamp(Protocol):
@@ -579,7 +590,9 @@ class NewRelicLogger(CustomLogger):
         if isinstance(slo_messages, list):
             request_messages = slo_messages
         else:
-            request_messages = kwargs.get("messages") or []
+            request_messages = iter_items(
+                logged_request_messages(_REQUEST_MESSAGES.validate_python(kwargs.get("messages"))) or []
+            )
         for raw_msg in request_messages:
             msg = raw_msg if isinstance(raw_msg, Message) else as_str_mapping(raw_msg)
             if msg is None:

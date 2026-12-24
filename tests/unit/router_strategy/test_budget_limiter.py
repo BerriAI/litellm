@@ -24,7 +24,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
-from litellm.types.utils import BudgetConfig, ModelResponse, Usage
+from litellm.types.utils import BudgetConfig, CallTypes, ModelResponse, Usage
 from litellm.types.videos.utils import POLLED_VIDEO_STATUS_KWARG
 import sys, os, asyncio, time, random
 
@@ -1279,3 +1279,74 @@ def test_a_provider_window_attached_outside_an_event_loop_is_read_before_the_nex
         return await cache.in_memory_cache.async_get_cache("provider_budget_start_time:openai")
 
     assert asyncio.run(charge()) == 1000.0
+
+
+@pytest.mark.asyncio
+async def test_over_budget_deployment_error_names_the_budget_it_crossed(disable_budget_sync: None) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "shared",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "mock_response": "spent deployment",
+                    "max_budget": 0.25,
+                    "budget_duration": "1d",
+                },
+                "model_info": {"id": "spent"},
+            }
+        ],
+        num_retries=0,
+    )
+    await router.cache.async_set_cache(key="deployment_spend:spent:1d", value=0.5)
+
+    with pytest.raises(Exception, match=r"model_id: spent: 0\.5 >= 0\.25"):
+        await router.acompletion(model="shared", messages=[{"role": "user", "content": "budget check"}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call_type",
+    [
+        "_arealtime",
+        "aget_interaction",
+        "adelete_interaction",
+        "acancel_interaction",
+        "acreate_realtime_client_secret",
+        "acreate_realtime_transcription_session",
+        "arealtime_calls",
+        "acreate_realtime_translation_client_secret",
+        "arealtime_translation_calls",
+        CallTypes.acreate_realtime_client_secret,
+    ],
+)
+async def test_payloadless_call_types_skip_standard_logging_payload_requirement(
+    disable_budget_sync: None,
+    call_type: str | CallTypes,
+) -> None:
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(),
+        provider_budget_config={"openai": {"budget_limit": 10.0, "time_period": "1d"}},
+    )
+
+    await _log_success(limiter, {"call_type": call_type, "standard_logging_object": None})
+
+    assert await limiter.dual_cache.async_get_cache("provider_spend:openai:1d") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ["acompletion", "aresponses", None])
+async def test_billed_call_type_without_standard_logging_payload_raises_value_error(
+    disable_budget_sync: None,
+    call_type: str | None,
+) -> None:
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(),
+        provider_budget_config={"openai": {"budget_limit": 10.0, "time_period": "1d"}},
+    )
+    kwargs: Final[dict[str, object]] = {"standard_logging_object": None}
+    if call_type is not None:
+        kwargs["call_type"] = call_type
+
+    with pytest.raises(ValueError, match="standard_logging_payload is required"):
+        await _log_success(limiter, kwargs)

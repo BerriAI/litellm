@@ -26,6 +26,10 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.http_parsing_utils import read_raw_json_body
 from litellm.proxy.common_utils.registry_read_through import register_created_vector_store_index
+from litellm.proxy.litellm_pre_call_utils import (
+    drop_client_set_user_api_key_fields,
+    drop_client_set_user_api_key_metadata_fields,
+)
 from litellm.proxy.route_llm_request import JSON_OBJECT_ADAPTER
 from litellm.proxy.utils import jsonify_object
 from litellm.proxy.vector_store_endpoints.utils import (
@@ -320,7 +324,9 @@ async def vector_store_create(
         version,
     )
 
-    data: Final = await read_request_body(request=request)
+    data: Final = cast(  # cast-ok: a JSON request body has string keys
+        "dict[str, object]", await read_request_body(request=request)
+    )
     data[VECTOR_STORE_CALLER_METADATA_KWARG] = callers_metadata_snapshot(
         await read_raw_json_body(request), VectorStoreWriteBody.model_validate(data)
     )
@@ -355,6 +361,8 @@ async def vector_store_create(
                 detail="LLM Router not initialized. Ensure models are added to proxy.",
             )
 
+        drop_client_set_user_api_key_fields(data)
+        drop_client_set_user_api_key_metadata_fields(data)
         # Create vector store across multiple models
         response: Final = await require_attributes(
             managed_vector_stores, _CreatesManagedVectorStores, "acreate_vector_store"

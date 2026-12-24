@@ -17,6 +17,7 @@ from litellm.integrations.braintrust_mock_client import (
 )
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import json_contains, require_attributes, require_get, set_item
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     get_async_httpx_client,
@@ -147,7 +148,7 @@ class BraintrustLogger(CustomLogger):
         try:
             litellm_call_id: Final = kwargs.get("litellm_call_id")
             standard_logging_object: Final = kwargs.get("standard_logging_object", {})
-            prompt: Final = {"messages": kwargs.get("messages")}
+            prompt: Final = {"messages": logged_request_messages(kwargs.get("messages"))}
 
             output = None
             choices = []
@@ -278,7 +279,7 @@ class BraintrustLogger(CustomLogger):
         try:
             litellm_call_id: Final = kwargs.get("litellm_call_id")
             standard_logging_object: Final = kwargs.get("standard_logging_object", {})
-            prompt: Final = {"messages": kwargs.get("messages")}
+            prompt: Final = {"messages": logged_request_messages(kwargs.get("messages"))}
             output = None
             choices = []
             if response_obj is not None and (
