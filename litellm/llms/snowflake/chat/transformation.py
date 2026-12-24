@@ -235,11 +235,10 @@ def _replayable_thinking_blocks(msg: object) -> tuple[Mapping[str, object], ...]
     Only signed blocks round-trip: Cortex rejects a thinking block whose signature is
     missing, which is what an unsigned block from a non-thinking turn would produce.
     """
-    fields: Final = {
-        name: msg.get(name) if isinstance(msg, dict) else getattr(msg, name, None)
-        for name in ("thinking_blocks", "provider_specific_fields")
+    fields: Final = as_str_mapping(msg) or {
+        name: getattr(msg, name, None) for name in ("thinking_blocks", "provider_specific_fields")
     }
-    blocks: Final = with_forwarded_text_offsets(fields, fields["thinking_blocks"])
+    blocks: Final = with_forwarded_text_offsets(fields, fields.get("thinking_blocks"))
     if not isinstance(blocks, list):
         return ()
     mappings: Final = tuple(filter(None, map(as_str_mapping, blocks)))
