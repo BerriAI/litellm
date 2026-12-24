@@ -5,6 +5,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { useTheme } from "@/contexts/ThemeContext";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { useHealthReadinessDetails } from "@/app/(dashboard)/hooks/healthReadiness/useHealthReadinessDetails";
 import { getProxyBaseUrl } from "@/components/networking";
 import { Badge } from "@/components/ui/badge";
@@ -17,7 +18,14 @@ import { productNames } from "@/i18n/untranslated/productNames";
 const LOGO_CLASS_NAME =
   "h-5 w-auto max-w-[150px] object-contain group-data-[collapsible=icon]:h-6 group-data-[collapsible=icon]:w-6";
 
-function bundledLogoSrc(baseUrl: string, { dark, monogram }: { dark: boolean; monogram: boolean }): string {
+function bundledLogoSrc(
+  baseUrl: string,
+  { dark, monogram, controlPlane }: { dark: boolean; monogram: boolean; controlPlane: boolean },
+): string {
+  if (controlPlane) {
+    const suffix = dark ? "_dark" : "";
+    return uiHref(`assets/logos/${monogram ? `litellm_monogram${suffix}.svg` : `litellm_logo${suffix}.png`}`);
+  }
   const query = [dark && "theme=dark", monogram && "variant=monogram"].filter(Boolean).join("&");
   return `${baseUrl}/get_image${query ? `?${query}` : ""}`;
 }
@@ -27,16 +35,18 @@ function SidebarLogo({
   base,
   dark,
   collapsed,
+  controlPlane,
 }: {
   custom: (string | null | undefined)[];
   base: string;
   dark: boolean;
   collapsed: boolean;
+  controlPlane: boolean;
 }) {
   const [failed, setFailed] = useState<string[]>([]);
   const file = collapsed ? "litellm_monogram" : "litellm_logo";
   const bundled = uiHref(`assets/logos/${file}${dark ? "_dark" : ""}.${collapsed ? "svg" : "png"}`);
-  const src = [...custom, bundledLogoSrc(base, { dark, monogram: collapsed }), bundled].find(
+  const src = [...custom, bundledLogoSrc(base, { dark, monogram: collapsed, controlPlane }), bundled].find(
     (value) => value && !failed.includes(value),
   );
   const visibility = dark ? "hidden dark:block" : "dark:hidden";
@@ -65,8 +75,9 @@ export function SidebarBrand({
   const { state, isMobile, toggleSidebar, setOpenMobile } = useSidebar();
   const collapsed = state === "collapsed" && !isMobile;
   const { logoUrl, logoUrlDark } = useTheme();
-  const { data: healthData } = useHealthReadinessDetails(accessToken);
-  const version = healthData?.litellm_version;
+  const session = useControlPlane();
+  const { data: healthData } = useHealthReadinessDetails(session ? null : accessToken);
+  const version = session ? session.version : healthData?.litellm_version;
   const baseUrl = getProxyBaseUrl();
   return (
     <SidebarHeader className="h-14 flex-none border-b border-border p-3 group-data-[collapsible=icon]:h-auto group-data-[collapsible=icon]:py-2">
@@ -78,8 +89,20 @@ export function SidebarBrand({
             className="flex shrink-0 items-center"
             aria-label={homeLabel}
           >
-            <SidebarLogo custom={[logoUrl]} base={baseUrl} dark={false} collapsed={collapsed} />
-            <SidebarLogo custom={[logoUrlDark, logoUrl]} base={baseUrl} dark collapsed={collapsed} />
+            <SidebarLogo
+              custom={[logoUrl]}
+              base={baseUrl}
+              dark={false}
+              collapsed={collapsed}
+              controlPlane={!!session}
+            />
+            <SidebarLogo
+              custom={[logoUrlDark, logoUrl]}
+              base={baseUrl}
+              dark
+              collapsed={collapsed}
+              controlPlane={!!session}
+            />
           </Link>
           {version && (
             <Badge

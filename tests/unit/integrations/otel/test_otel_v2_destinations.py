@@ -60,6 +60,8 @@ from litellm.integrations.otel.model.payloads import (
     MCPToolCallSpanData,
     RequestIdentity,
     ServerInfo,
+    ServiceSpanData,
+    SpanError,
     ToolDefinition,
 )
 from litellm.integrations.otel.model.spans import SpanRole
@@ -69,6 +71,7 @@ from litellm.integrations.otel.plumbing.context import (
     destination_backends,
     request_destinations,
     request_user_id,
+    reset_request_destinations,
     set_request_destinations,
     set_request_metadata,
     set_request_user_id,
@@ -3626,6 +3629,296 @@ class _ExporterCapture:
         )
 
 
+@pytest.mark.parametrize(
+    ("policy", "operator", "count", "expected"),
+    [
+        pytest.param("", True, "128", ("redis get", "postgres query", "redis get"), id="default"),
+        pytest.param("postgres", True, "128", ("redis get", "redis get"), id="truncated-postgres"),
+        pytest.param("redis", True, "0", ("postgres query", "redis get"), id="no-attributes"),
+        pytest.param("redis,postgres", True, "0", ("redis get",), id="both-datastores"),
+        pytest.param("redis,postgres", False, "0", ("redis get", "postgres query", "redis get"), id="tenant-provider"),
+    ],
+)
+def test_datastore_policy_applies_only_to_operator_service_spans(
+    monkeypatch: pytest.MonkeyPatch, policy: str, operator: bool, count: str, expected: tuple[str, ...]
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", policy)
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "operator")
+    monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "8")
+    monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", count)
+    capture: Final = _ExporterCapture()
+    monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, "in_memory", capture.build)
+    config: Final = OpenTelemetryV2Config(exporter="in_memory", capture_message_content=CaptureMessageContent.SPAN_ONLY)
+    provider: Final = build_tracer_provider(config, tenant_overrides=operator, use_simple_processor=True)
+    tracer: Final = provider.get_tracer(__name__)
+    emitter: Final = SpanEmitter(tracer, config)
+    try:
+        emitter.emit(SpanRole.DB_CALL, ServiceSpanData("redis", call_type="get"))
+        emitter.emit(
+            SpanRole.DB_CALL,
+            ServiceSpanData("postgres", call_type="query", error=SpanError(message="database offline")),
+        )
+        tracer.start_span("redis get").end()
+        assert capture.received() == {None: expected}
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("vendor", ["arize", "langfuse"])
+def test_datastore_policy_filters_vendor_and_generic_specs_built_together(
+    monkeypatch: pytest.MonkeyPatch, vendor: str
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis_queue,batch_write_to_db")
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "operator")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "private")
+    monkeypatch.setenv("ARIZE_SPACE_ID", "space")
+    monkeypatch.setenv("ARIZE_API_KEY", "local")
+    monkeypatch.setenv("ARIZE_HTTP_ENDPOINT", "https://arize.example/v1/traces")
+    capture: Final = _ExporterCapture()
+    for kind in ("in_memory", "otlp_http", "otlp_grpc"):
+        monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, kind, capture.build)
+    preset: Final = arize_preset if vendor == "arize" else langfuse_preset
+    config: Final = preset(config_overrides=OpenTelemetryV2Config(exporter="in_memory"))
+    provider: Final = build_tracer_provider(config, tenant_overrides=True, use_simple_processor=True)
+    tracer: Final = provider.get_tracer(__name__)
+    emitter: Final = SpanEmitter(tracer, config)
+    try:
+        with tracer.start_as_current_span("request"):
+            emitter.emit(SpanRole.DB_CALL, ServiceSpanData("redis_queue"))
+            emitter.emit(SpanRole.DB_CALL, ServiceSpanData("batch_write_to_db"))
+        assert tuple(capture.received().values()) == (("request",), ("request",))
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("vendor", ["arize", "langfuse_otel", "otel"])
+@pytest.mark.parametrize(
+    ("source", "scope", "operator_spans", "tenant_spans"),
+    [
+        ("env", None, ("redis", "postgres"), ("postgres",)),
+        ("env", "operator", ("postgres",), ("redis", "postgres")),
+        ("env", "all", ("postgres",), ("postgres",)),
+        ("yaml", None, ("redis", "postgres"), ("postgres",)),
+        ("yaml", "operator", ("postgres",), ("redis", "postgres")),
+        ("yaml", "all", ("postgres",), ("postgres",)),
+        pytest.param("yaml-null", None, ("redis", "postgres"), ("redis",), id="legacy-tenant-null"),
+        pytest.param("yaml-null", "all", ("redis", "postgres"), ("redis", "postgres"), id="all-clears-null"),
+        pytest.param("yaml-null", "operator", ("redis", "postgres"), ("redis", "postgres"), id="operator-clears-null"),
+        pytest.param("yaml-empty", "all", ("redis", "postgres"), ("redis", "postgres"), id="empty-list-clears"),
+        pytest.param("yaml-nonstring-key", "all", ("postgres",), ("postgres",), id="ignore-nonstring-key"),
+        pytest.param("yaml-env-scope", None, ("postgres",), ("postgres",), id="null-scope-inherits-env"),
+        pytest.param("yaml-env-scope", "", ("postgres",), ("postgres",), id="empty-scope-inherits-env"),
+        pytest.param("yaml-env-scope", "  ", ("postgres",), ("postgres",), id="blank-scope-inherits-env"),
+        pytest.param("yaml-env-scope", "invalid", ("redis", "postgres"), ("postgres",), id="invalid-scope-is-tenant"),
+    ],
+)
+def test_shared_exclusion_scope_routes_the_same_list(
+    monkeypatch: pytest.MonkeyPatch,
+    vendor: str,
+    source: str,
+    scope: str | None,
+    operator_spans: tuple[str, ...],
+    tenant_spans: tuple[str, ...],
+) -> None:
+    from litellm.litellm_core_utils import litellm_logging
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    monkeypatch.setenv("LITELLM_OTEL_TENANT_DESTINATION_MODE", "additive")
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis" if source == "env" else "postgres")
+    monkeypatch.delenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", raising=False)
+    settings: Final[dict[object, object]] = {}
+    if source != "env":
+        settings["excluded_services"] = {"yaml-null": None, "yaml-empty": []}.get(source, ["redis"])
+        if source == "yaml-nonstring-key":
+            settings[True] = "ignored"
+        if source == "yaml-env-scope":
+            settings["excluded_services_scope"] = scope
+            monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "all")
+        elif scope is not None:
+            settings["excluded_services_scope"] = scope
+            monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "tenant")
+    elif scope is not None:
+        monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", scope)
+    monkeypatch.setattr(litellm, "callback_settings", {"otel": settings})
+    monkeypatch.setattr(otel_logger, "_published_v2_provider", None)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "private")
+    monkeypatch.setenv("ARIZE_SPACE_ID", "space")
+    monkeypatch.setenv("ARIZE_API_KEY", "local")
+    monkeypatch.setenv("ARIZE_HTTP_ENDPOINT", "https://arize.example/v1/traces")
+    capture: Final = _ExporterCapture()
+    for kind in ("console", "in_memory", "otlp_http", "otlp_grpc"):
+        monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, kind, capture.build)
+    loggers: Final[list[CustomLogger]] = []
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", loggers)
+    logger: Final = litellm_logging._init_custom_logger_compatible_class(
+        vendor, internal_usage_cache=None, llm_router=None
+    )
+    assert isinstance(logger, OpenTelemetryV2)
+    publish_global_otel_v2_provider(loggers, lambda _: None, registered=logger)
+    destination: Final = OtelDestination(
+        endpoint="https://tenant.example",
+        headers={"x-probe": "tenant"},
+        callback_name="weave",
+    )
+    token: Final = set_request_destinations((destination,))
+    try:
+        with logger.tracer.start_as_current_span("request"):
+            logger._emitter.emit(SpanRole.DB_CALL, ServiceSpanData("redis"))
+            logger._emitter.emit(SpanRole.DB_CALL, ServiceSpanData("postgres"))
+        assert logger.tracer_provider.force_flush()
+        received: Final = capture.received()
+        assert tuple(spans for headers, spans in received.items() if headers != "x-probe=tenant") == (
+            (*operator_spans, "request"),
+        )
+        expected_tenant: Final = (
+            ("redis", "postgres") if source == "yaml-null" and scope is None and vendor == "otel" else tenant_spans
+        )
+        assert received["x-probe=tenant"] == (*expected_tenant, "request")
+    finally:
+        reset_request_destinations(token)
+        logger.tracer_provider.shutdown()
+
+
+def test_key_or_team_destination_cannot_set_excluded_services_scope() -> None:
+    with pytest.raises(ValueError, match="Invalid callback variable: excluded_services_scope"):
+        AddTeamCallback(
+            callback_name="langfuse_otel",
+            callback_type="success",
+            callback_vars={"excluded_services_scope": "all"},
+        )
+
+
+@pytest.mark.parametrize(
+    ("tenant_host", "tenant_exclusions", "expected_tenant"),
+    [
+        pytest.param("operator.example", None, ("redis get",), id="same-sink"),
+        pytest.param("operator.example", frozenset({"redis"}), (), id="both-exclude"),
+        pytest.param("tenant.example", None, ("redis get", "request"), id="distinct-sink"),
+    ],
+)
+def test_tenant_receives_datastore_spans_the_operator_drops_when_eligible(
+    monkeypatch: pytest.MonkeyPatch,
+    tenant_host: str,
+    tenant_exclusions: frozenset[str] | None,
+    expected_tenant: tuple[str, ...],
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis")
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "operator")
+    monkeypatch.setenv("LITELLM_OTEL_TENANT_DESTINATION_MODE", "additive")
+    monkeypatch.delenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", raising=False)
+    capture: Final = _ExporterCapture()
+    monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, "otlp_http", capture.build)
+    config: Final = OpenTelemetryV2Config(
+        exporters=[ExporterSpec(kind="otlp_http", endpoint="https://operator.example/v1/traces")]
+    )
+    provider: Final = build_tracer_provider(config, tenant_overrides=True, use_simple_processor=True)
+    attach_tenant_fan_out(provider, config)
+    tracer: Final = provider.get_tracer(__name__)
+    emitter: Final = SpanEmitter(tracer, config)
+    destination: Final = OtelDestination(
+        endpoint=f"https://{tenant_host}",
+        headers=MappingProxyType({}),
+        callback_name="arize",
+        excluded_db_systems=tenant_exclusions,
+    )
+    token: Final = set_request_destinations((destination,))
+    try:
+        with tracer.start_as_current_span("request"):
+            emitter.emit(SpanRole.DB_CALL, ServiceSpanData("redis", call_type="get"))
+        assert provider.force_flush()
+        assert tuple(tuple(span.name for span in exporter.get_finished_spans()) for _, exporter in capture.built) == (
+            (("request",), expected_tenant) if expected_tenant else (("request",),)
+        )
+    finally:
+        reset_request_destinations(token)
+        provider.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("built_policy", "later_policy", "expected"),
+    [
+        pytest.param("operator", "tenant", (("request",), ("redis get",)), id="removed"),
+        pytest.param("tenant", "operator", (("redis get", "request"),), id="added"),
+    ],
+)
+def test_same_sink_dedup_uses_the_operator_provider_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    built_policy: str,
+    later_policy: str,
+    expected: tuple[tuple[str, ...], ...],
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis")
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", built_policy)
+    monkeypatch.setenv("LITELLM_OTEL_TENANT_DESTINATION_MODE", "additive")
+    capture: Final = _ExporterCapture()
+    monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, "otlp_http", capture.build)
+    config: Final = OpenTelemetryV2Config(
+        exporters=[ExporterSpec(kind="otlp_http", endpoint="https://operator.example/v1/traces")]
+    )
+    provider: Final = build_tracer_provider(config, tenant_overrides=True, use_simple_processor=True)
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", later_policy)
+    attach_tenant_fan_out(provider, config)
+    tracer: Final = provider.get_tracer(__name__)
+    destination: Final = OtelDestination(
+        endpoint="https://operator.example", headers=MappingProxyType({}), callback_name="arize"
+    )
+    token: Final = set_request_destinations((destination,))
+    try:
+        with tracer.start_as_current_span("request"):
+            SpanEmitter(tracer, config).emit(SpanRole.DB_CALL, ServiceSpanData("redis", call_type="get"))
+        assert provider.force_flush()
+        assert tuple(tuple(span.name for span in exporter.get_finished_spans()) for _, exporter in capture.built) == (
+            expected
+        )
+    finally:
+        reset_request_destinations(token)
+        provider.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("service", "system", "limit", "value"),
+    [
+        pytest.param("redis", "redis", "OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "0", id="missing-datastore-attribute"),
+        pytest.param("postgres", "postgresql", "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "8", id="truncated-system"),
+    ],
+)
+def test_same_sink_tenant_exclusions_still_require_datastore_attributes(
+    monkeypatch: pytest.MonkeyPatch, service: str, system: str, limit: str, value: str
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", service)
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "all")
+    monkeypatch.setenv("LITELLM_OTEL_TENANT_DESTINATION_MODE", "additive")
+    monkeypatch.setenv(limit, value)
+    capture: Final = _ExporterCapture()
+    monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, "otlp_http", capture.build)
+    config: Final = OpenTelemetryV2Config(
+        exporters=[ExporterSpec(kind="otlp_http", endpoint="https://operator.example/v1/traces")]
+    )
+    provider: Final = build_tracer_provider(config, tenant_overrides=True, use_simple_processor=True)
+    attach_tenant_fan_out(provider, config)
+    tracer: Final = provider.get_tracer(__name__)
+    destination: Final = OtelDestination(
+        endpoint="https://operator.example",
+        headers=MappingProxyType({}),
+        callback_name="arize",
+        excluded_db_systems=frozenset({system}),
+    )
+    token: Final = set_request_destinations((destination,))
+    try:
+        with tracer.start_as_current_span("request"):
+            SpanEmitter(tracer, config).emit(SpanRole.DB_CALL, ServiceSpanData(service, call_type="get"))
+        assert provider.force_flush()
+        assert tuple(tuple(span.name for span in exporter.get_finished_spans()) for _, exporter in capture.built) == (
+            ("request",),
+            (f"{service} get",),
+        )
+    finally:
+        reset_request_destinations(token)
+        provider.shutdown()
+
+
 class TestArizeTenantOnly:
     """An operator whose teams each bring their own Arize space keeps no Arize
     credentials of their own; the preset then exports nowhere for traffic without a
@@ -4141,9 +4434,7 @@ class TestLangfuseDestinationFields:
             return dict(capture.built[0][1].get_finished_spans()[0].attributes or {})
 
         assert [
-            limit
-            for limit in range(1, emitted + 1)
-            if any(_SECRET in str(value) for value in exported(limit).values())
+            limit for limit in range(1, emitted + 1) if any(_SECRET in str(value) for value in exported(limit).values())
         ] == []
 
 
@@ -4640,7 +4931,7 @@ class TestEvictionSafety:
             for index in range(_MAX_CACHED_DESTINATION_PROCESSORS + 30):
                 fan_out._acquire(self._dest(index))
                 fan_out._release(built[-1])
-            grew = self._drain_workers() - before
+            grew = len(self._drain_workers() - before)
             assert grew == 0, f"one drain thread per shed processor: {grew} new threads"
         finally:
             release.set()
@@ -4913,13 +5204,13 @@ class TestEvictionSafety:
                 thread.join(timeout=10)
             self._settle(fan_out)
 
-            assert self._drain_workers() - before == _DRAIN_WORKERS
+            assert len(self._drain_workers() - before) == _DRAIN_WORKERS
 
     @staticmethod
     def _drain_workers():
         import threading
 
-        return len([t for t in threading.enumerate() if t.name.startswith("litellm-otel-destination-drain")])
+        return frozenset(t for t in threading.enumerate() if t.name.startswith("litellm-otel-destination-drain"))
 
     def test_shutdown_does_not_close_a_processor_under_an_in_flight_export(self):
         """``on_end`` runs on whichever thread ends a span, so it reaches the fan-out
@@ -4969,15 +5260,14 @@ class TestEvictionSafety:
 
         before = self._drain_workers()
         fan_out, _ = self._fan_out()
-        assert self._drain_workers() - before == _DRAIN_WORKERS
+        started = self._drain_workers() - before
+        assert len(started) == _DRAIN_WORKERS
 
         fan_out.shutdown()
-        for _ in range(500):
-            if self._drain_workers() == before:
-                break
-            time.sleep(0.02)
+        for worker in started:
+            worker.join(timeout=10)
 
-        assert self._drain_workers() == before, "the drain workers outlived their fan-out"
+        assert not [worker for worker in started if worker.is_alive()], "the drain workers outlived their fan-out"
 
     def test_a_processor_shed_after_shutdown_is_still_closed(self):
         """``close`` retires the workers, so anything handed to the pool afterwards
@@ -6132,8 +6422,9 @@ class TestArizeProjectRouting:
         monkeypatch.setenv("ARIZE_API_KEY", "key-operator")
 
     @classmethod
-    def _team_destination(cls, service_name: str | None = None) -> OtelDestination:
-        destination: Final = destination_for("arize", dict(cls.TEAM_PARAMS), service_name=service_name)
+    def _team_destination(cls, service_name: str | None = None, project: str | None = None) -> OtelDestination:
+        params: Final = {**cls.TEAM_PARAMS, **({} if project is None else {"arize_project_name": project})}
+        destination: Final = destination_for("arize", params, service_name=service_name)
         assert destination is not None, "the team names a space and a key, so it must resolve"
         return destination
 
@@ -6143,13 +6434,13 @@ class TestArizeProjectRouting:
         assert dict(self._team_destination().resource_attributes) == {"model_id": "gateway-prod"}
 
     @classmethod
-    def _forwarded_projects(cls, resource: Resource | None = None) -> set[str]:
+    def _forwarded_projects(cls, resource: Resource | None = None, project: str | None = None) -> set[str]:
         dest = InMemorySpanExporter()
         provider = TracerProvider(resource=resource)
         provider.add_span_processor(TenantFanOutSpanProcessor(processor_factory=lambda _d: SimpleSpanProcessor(dest)))
 
         def run():
-            set_request_destinations((cls._team_destination(),))
+            set_request_destinations((cls._team_destination(project=project),))
             emit(provider)
 
         in_fresh_context(run)
@@ -6187,6 +6478,31 @@ class TestArizeProjectRouting:
         monkeypatch.setenv("ARIZE_PROJECT_NAME", "gateway-prod")
 
         assert self._forwarded_projects() == {"gateway-prod"}
+
+    @pytest.mark.parametrize(
+        ("key_project", "expected"),
+        [
+            ("proj-a", "proj-a"),
+            ("  proj-a  ", "proj-a"),
+            ("", "gateway-prod"),
+            ("   ", "gateway-prod"),
+            ("None", "gateway-prod"),
+        ],
+        ids=["set", "padded", "empty", "blank", "stringified-null"],
+    )
+    def test_the_keys_own_project_wins_over_arize_project_name_unless_blank(
+        self, monkeypatch: pytest.MonkeyPatch, key_project: str, expected: str
+    ) -> None:
+        monkeypatch.setenv("ARIZE_PROJECT_NAME", "gateway-prod")
+
+        assert self._forwarded_projects(Resource({"model_id": "chosen"}), project=key_project) == {expected}
+
+    def test_a_key_project_replaces_only_the_model_id_the_env_path_sets(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("ARIZE_PROJECT_NAME", "gateway-prod")
+
+        keyed: Final = self._team_destination(service_name="team-checkout", project="proj-a")
+
+        assert dict(keyed.resource_attributes) == {"service.name": "team-checkout", "model_id": "proj-a"}
 
 
 _LANGFUSE_REQUEST_METADATA_SPAN: Final = MappingProxyType(
@@ -6515,9 +6831,7 @@ class TestMixpanelGetsTheCallersId:
             return in_fresh_context(run)
 
         def seeded_from_header() -> str | None:
-            _seed_request_user_id(
-                UserAPIKeyAuth(), {}, request_with(((b"x-litellm-customer-id", b"from-header"),))
-            )
+            _seed_request_user_id(UserAPIKeyAuth(), {}, request_with(((b"x-litellm-customer-id", b"from-header"),)))
             return request_user_id()
 
         assert seeded(None, {"metadata": {"user.id": "named"}}) == "named"

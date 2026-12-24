@@ -586,6 +586,70 @@ def test_passthrough_does_not_bill_from_the_result_when_the_app_has_no_single_un
     assert fal_ai_passthrough_result_cost("synthetic/mixed-app", {FAL_BILLABLE_UNITS_HEADER: "20"}) is None
 
 
+def test_passthrough_bills_a_job_at_the_unit_rate_an_operator_registered_when_a_catalog_sibling_differs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/operator-rate-app/v3", dict(_UNIT_ROW))
+    monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/operator-rate-app/v3/texture", dict(_UNIT_ROW))
+    litellm.register_model(
+        {
+            "fal_ai/synthetic/operator-rate-app/v3": {
+                "litellm_provider": "fal_ai",
+                "output_cost_per_billable_unit": 0.01,
+            }
+        },
+        persist_across_reloads=False,
+    )
+    assert fal_ai_passthrough_bills_from_result("synthetic/operator-rate-app/v3") is True
+    assert fal_ai_passthrough_result_cost(
+        "synthetic/operator-rate-app", {FAL_BILLABLE_UNITS_HEADER: "20"}
+    ) == pytest.approx(20 * 0.01)
+    assert fal_ai_passthrough_bills_from_result("synthetic/operator-rate-app/v3/texture") is False
+
+
+def test_passthrough_does_not_bill_from_the_result_when_an_operator_registered_two_unit_rates_for_the_app(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/two-operator-rates/text-to-3d", dict(_UNIT_ROW))
+    monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/two-operator-rates/image-to-3d", dict(_UNIT_ROW))
+    litellm.register_model(
+        {
+            "fal_ai/synthetic/two-operator-rates/text-to-3d": {"output_cost_per_billable_unit": 0.01},
+            "fal_ai/synthetic/two-operator-rates/image-to-3d": {"output_cost_per_billable_unit": 0.02},
+        },
+        persist_across_reloads=False,
+    )
+    assert fal_ai_passthrough_bills_from_result("synthetic/two-operator-rates/text-to-3d") is False
+    assert fal_ai_passthrough_result_cost("synthetic/two-operator-rates", {FAL_BILLABLE_UNITS_HEADER: "20"}) is None
+
+
+def test_passthrough_bills_the_flat_price_an_operator_registered_over_a_catalog_unit_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/operator-flat-app/text-to-3d", dict(_UNIT_ROW))
+    litellm.register_model(
+        {"fal_ai/synthetic/operator-flat-app/text-to-3d": {"litellm_provider": "fal_ai", "output_cost_per_image": 0.5}},
+        persist_across_reloads=False,
+    )
+    assert fal_ai_passthrough_cost("synthetic/operator-flat-app/text-to-3d", {}) == 0.5
+    assert fal_ai_passthrough_bills_from_result("synthetic/operator-flat-app/text-to-3d") is False
+    assert fal_ai_passthrough_result_cost("synthetic/operator-flat-app", {FAL_BILLABLE_UNITS_HEADER: "20"}) is None
+
+
+def test_passthrough_keeps_the_catalog_unit_rate_when_an_operator_registers_no_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/operator-mode-app/text-to-3d", dict(_UNIT_ROW))
+    litellm.register_model(
+        {"fal_ai/synthetic/operator-mode-app/text-to-3d": {"litellm_provider": "fal_ai", "mode": "image_generation"}},
+        persist_across_reloads=False,
+    )
+    assert fal_ai_passthrough_bills_from_result("synthetic/operator-mode-app/text-to-3d") is True
+    assert fal_ai_passthrough_result_cost(
+        "synthetic/operator-mode-app", {FAL_BILLABLE_UNITS_HEADER: "20"}
+    ) == pytest.approx(20 * 0.03)
+
+
 def test_passthrough_result_cost_ignores_units_for_a_model_without_a_unit_rate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -594,3 +658,26 @@ def test_passthrough_result_cost_ignores_units_for_a_model_without_a_unit_rate(
     assert fal_ai_passthrough_bills_from_result("synthetic/not-in-the-cost-map") is False
     assert fal_ai_passthrough_result_cost("synthetic/flat-priced-3d", {FAL_BILLABLE_UNITS_HEADER: "20"}) is None
     assert fal_ai_passthrough_result_cost("synthetic/not-in-the-cost-map", {FAL_BILLABLE_UNITS_HEADER: "20"}) is None
+
+
+def test_passthrough_keeps_the_catalog_unit_rate_when_an_operator_reprices_one_estimate_of_a_unit_billed_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "fal_ai/synthetic/operator-estimate-app/text-to-image",
+        {**_UNIT_ROW, "output_cost_per_image_2K": 0.059, "output_cost_per_image_4K": 0.134},
+    )
+    litellm.register_model(
+        {
+            "fal_ai/synthetic/operator-estimate-app/text-to-image": {
+                "litellm_provider": "fal_ai",
+                "output_cost_per_image_4K": 0.2,
+            }
+        },
+        persist_across_reloads=False,
+    )
+    assert fal_ai_passthrough_bills_from_result("synthetic/operator-estimate-app/text-to-image") is True
+    assert fal_ai_passthrough_result_cost(
+        "synthetic/operator-estimate-app", {FAL_BILLABLE_UNITS_HEADER: "20"}
+    ) == pytest.approx(20 * 0.03)

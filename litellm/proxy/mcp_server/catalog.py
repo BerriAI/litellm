@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import socket
 import time
 from collections import UserDict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Mapping, MutableMapping, Sequence
@@ -26,7 +27,9 @@ from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
+from litellm.proxy.mcp_server.policy_freshness import validated_listing
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
+from litellm.types.mcp_server.mcp_server_manager import BuiltinToolServer
 
 if TYPE_CHECKING:
     from mcp.types import ListToolsResult, PaginatedRequestParams, PaginatedResult
@@ -64,6 +67,11 @@ class CatalogSnapshot:
     routing: MutableMapping[str, str]
 
 
+@dataclass(slots=True)
+class _OperationScope:
+    snapshot: CatalogSnapshot | None
+
+
 def _auth_profile_secrets_digest(server: MCPServer) -> Mapping[str, str]:
     return (
         {"additional_auth_secrets_digest": profile_secrets_digest(server.additional_auth)}
@@ -91,6 +99,9 @@ def _configuration_identity(server: MCPServer) -> str:
                 | (frozenset() if server.issuer_is_anchored else frozenset(("issuer",))),
             ),
             **_auth_profile_secrets_digest(server),
+            "upstream_resource_metadata_url": server.upstream_resource_metadata_url,
+            "use_litellm_resource_url": server.use_litellm_resource_url,
+            "resource_metadata_cache_ttl_seconds": server.resource_metadata_cache_ttl_seconds,
         },
         sort_keys=True,
     )
@@ -113,7 +124,11 @@ def _snapshot(manager: MCPServerManager, database_identity: str) -> CatalogSnaps
             database_identity,
             tuple(sorted(manager.registry)),
             tuple((key, _configuration_identity(value)) for key, value in sorted(manager.config_mcp_servers.items())),
-            tuple(_configuration_identity(value) for value in servers.values() if isinstance(value, BuiltinLensServer)),
+            tuple(
+                _configuration_identity(value)
+                for value in servers.values()
+                if isinstance(value, (BuiltinLensServer, BuiltinToolServer))
+            ),
         ),
         sort_keys=True,
     )
@@ -137,9 +152,7 @@ class CatalogSnapshots:
         self._refresh_complete = False
         self._warned_shadowed_config_server_ids: frozenset[str] = frozenset()
         self._warned_capturing_config_server_ids: frozenset[str] = frozenset()
-        self._operation: ContextVar[tuple[CatalogSnapshot, asyncio.Event] | None] = ContextVar(
-            "mcp_catalog_snapshot", default=None
-        )
+        self._operation: ContextVar[_OperationScope | None] = ContextVar("mcp_catalog_snapshot", default=None)
         self._staged_routing: ContextVar[tuple[dict[str, str], asyncio.Event] | None] = ContextVar(
             "mcp_catalog_routing", default=None
         )
@@ -150,7 +163,7 @@ class CatalogSnapshots:
 
     def current(self) -> CatalogSnapshot | None:
         scoped: Final = self._operation.get()
-        return scoped[0] if scoped is not None and not scoped[1].is_set() else None
+        return scoped.snapshot if scoped is not None else None
 
     def routing(self) -> MutableMapping[str, str]:
         staged: Final = self._staged_routing.get()
@@ -204,7 +217,7 @@ class CatalogSnapshots:
         expected: Final = snapshot.servers[server.server_id]
         registered: Final = (
             self.manager.live_registry().get(server.server_id)
-            if isinstance(expected, BuiltinLensServer)
+            if isinstance(expected, (BuiltinLensServer, BuiltinToolServer))
             else self.manager.registry.get(server.server_id) or self.manager.config_mcp_servers.get(server.server_id)
         )
         if (
@@ -231,13 +244,13 @@ class CatalogSnapshots:
             servers=MappingProxyType({key: value.model_copy(deep=True) for key, value in shared.servers.items()}),
             routing=routing,
         )
-        closed: Final = asyncio.Event()
-        token: Final = self._operation.set((snapshot, closed))
+        scope: Final = _OperationScope(snapshot)
+        token: Final = self._operation.set(scope)
         try:
             with global_mcp_tool_registry.catalog_scope(snapshot.tools):
                 yield snapshot
         finally:
-            closed.set()
+            scope.snapshot = None
             self._operation.reset(token)
             self._retain_discovered_routing(snapshot, frozenset(routing.written_names))
 
@@ -314,7 +327,10 @@ class CatalogSnapshots:
         return (
             snapshot.servers == self.manager.live_registry()
             and not any(server.spec_path for server in self.manager.registry.values())
-            and not any(oauth_endpoints_unresolved(server) for server in snapshot.servers.values())
+            and not any(
+                server.upstream_resource_metadata_url is None and oauth_endpoints_unresolved(server)
+                for server in snapshot.servers.values()
+            )
         )
 
     async def _publish_refresh(self, revision: int | None, *, reuse_unchanged: bool = False) -> None:
@@ -486,7 +502,7 @@ class CatalogSnapshots:
                 # already-decrypted records add_server/update_server are handed.
                 # Decrypt them while building the registry entry.
                 new_server = await self.manager.build_mcp_server_from_table(
-                    server, env_vars_are_encrypted=True, register_oauth_discovery=False
+                    server, env_vars_are_encrypted=True, register_oauth_discovery=False, for_registry=True
                 )
                 # Carry the cached short_prefix from the previous registry entry
                 # (if any) so the prefix is stable across reloads.
@@ -630,6 +646,15 @@ def catalog_operation(
     return decorate
 
 
+def validated_listing_scope(function: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
+    @wraps(function)
+    async def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:  # kwargs-ok: preserves ParamSpec
+        async with validated_listing():
+            return await function(*args, **kwargs)
+
+    return wrapped
+
+
 def global_manager() -> MCPServerManager:
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 
@@ -638,6 +663,46 @@ def global_manager() -> MCPServerManager:
 
 def public_catalog_operation(function: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
     return catalog_operation(global_manager)(function)
+
+
+def _page_has_failure(result: PaginatedResult, outcomes_key: str) -> bool:
+    raw: Final = (result.meta or {}).get(outcomes_key)
+    if not isinstance(raw, Mapping):
+        return False
+    outcomes: Final = _OUTCOME_VALUES.validate_python(raw)
+    return any(isinstance(value, dict) and value.get("tag") != "ok" for value in outcomes.values())
+
+
+def _warn_cursor_rejected(method: str, failed_checks: str, detail: str = "") -> None:
+    if failed_checks:
+        verbose_logger.warning(
+            "MCP pagination cursor rejected on %s for %s: failed checks: %s%s",
+            socket.gethostname(),
+            method,
+            failed_checks,
+            detail,
+        )
+
+
+def _cursor_binding_changed(
+    method: str, state: _ListingState, *, caller_scope: str, snapshot: str, server_ids: tuple[str, ...], now: int
+) -> bool:
+    cursor_ids: Final = tuple(position.server_id for position in state.positions)
+    checks: Final = (
+        ("caller_scope", state.caller_scope != caller_scope),
+        ("snapshot", state.snapshot != snapshot),
+        ("server_ids", cursor_ids != server_ids),
+        ("expired", state.expires_at <= now),
+    )
+    failed: Final = ", ".join(name for name, rejected in checks if rejected)
+    _warn_cursor_rejected(
+        method,
+        failed,
+        f"; caller_scope {state.caller_scope[:8]} -> {caller_scope[:8]}, "
+        f"snapshot {state.snapshot[:8]} -> {snapshot[:8]}, "
+        f"server_ids removed {sorted({*cursor_ids} - {*server_ids})} added {sorted({*server_ids} - {*cursor_ids})}",
+    )
+    return bool(failed)
 
 
 async def paginate_catalog(
@@ -655,8 +720,9 @@ async def paginate_catalog(
     from pydantic import ValidationError
 
     from litellm.constants import MCP_TOOL_LISTING_MAX_PAGES
+    from litellm.proxy.mcp_server.faults.list_outcomes import SERVER_OUTCOMES_META_KEY
     from litellm.proxy.mcp_server.outbound_credentials.result import Error
-    from litellm.proxy.mcp_server.state_tokens import open_state, seal_state
+    from litellm.proxy.mcp_server.state_tokens import StateTokenError, open_state, seal_state
 
     ordered: Final = tuple(sorted(server_ids))
     purpose: Final = "mcp.catalog.list.v1:" + method
@@ -670,16 +736,14 @@ async def paginate_catalog(
     else:
         opened: Final = open_state(cursor, purpose=purpose, now=now)
         if isinstance(opened, Error):
+            _warn_cursor_rejected(method, "expired" if opened.error is StateTokenError.EXPIRED else "")
             raise MCPError(code=INVALID_PARAMS, message=opened.error.value)
         try:
             state = _ListingState.model_validate_json(json.dumps(opened.ok))
         except ValidationError as error:
             raise MCPError(code=INVALID_PARAMS, message="Invalid pagination state; start a fresh listing") from error
-        if (
-            state.caller_scope != caller_scope
-            or state.snapshot != snapshot
-            or tuple(position.server_id for position in state.positions) != ordered
-            or state.expires_at <= now
+        if _cursor_binding_changed(
+            method, state, caller_scope=caller_scope, snapshot=snapshot, server_ids=ordered, now=now
         ):
             raise MCPError(code=INVALID_PARAMS, message="Pagination scope or snapshot changed; start a fresh listing")
 
@@ -687,6 +751,18 @@ async def paginate_catalog(
         if position.complete:
             return position, None
         result: Final = await fetch(position.server_id, position.cursor)
+        if _page_has_failure(result, SERVER_OUTCOMES_META_KEY):
+            return (
+                _UpstreamPosition(
+                    server_id=position.server_id,
+                    cursor=None,
+                    complete=True,
+                    failed=True,
+                    revision=position.revision,
+                    seen=position.seen,
+                ),
+                result,
+            )
         revision: Final = (result.meta or {}).get("revision")
         available_revision: Final = revision if isinstance(revision, (str, int)) else None
         if position.revision is not None and position.revision != available_revision:
@@ -720,7 +796,6 @@ async def paginate_catalog(
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-    from litellm.proxy.mcp_server.faults.list_outcomes import SERVER_OUTCOMES_META_KEY
 
     elapsed: Final = time.monotonic() - started
     pages: Final = tuple(
@@ -741,6 +816,12 @@ async def paginate_catalog(
             "failures": failures,
         }
     )
+    if (
+        cursor is not None
+        and following_state.positions
+        and all(position.failed for position in following_state.positions)
+    ):
+        raise MCPError(code=INVALID_PARAMS, message="Upstream continuation failed; start a fresh listing")
     next_cursor: str | None = None
     if any(not position.complete for position in following_state.positions):
         sealed: Final = seal_state(
@@ -794,6 +875,7 @@ class _UpstreamPosition(BaseModel):
     server_id: str
     cursor: str | None = None
     complete: bool = False
+    failed: bool = False
     revision: str | int | None = None
     seen: tuple[str, ...] = ()
 
@@ -905,7 +987,6 @@ async def get_filtered_server_tools(
 ) -> tuple[ListToolsResult, ServerOutcome]:
     from mcp.types import ListToolsResult
 
-    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import CatalogEntitlements
     from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
     from litellm.proxy.mcp_server.faults.list_outcomes import ServerListOk, classify_list_exception
     from litellm.proxy.mcp_server.operations import (
@@ -970,12 +1051,11 @@ async def get_filtered_server_tools(
         tools: Final = page.tools
         filtered_tools = filter_tools_by_allowed_tools(tools, server)
 
-        with CatalogEntitlements.without_snapshot():
-            filtered_tools = await filter_tools_by_key_team_permissions(
-                tools=filtered_tools,
-                server_id=server.server_id,
-                user_api_key_auth=user_api_key_auth,
-            )
+        filtered_tools = await filter_tools_by_key_team_permissions(
+            tools=filtered_tools,
+            server_id=server.server_id,
+            user_api_key_auth=user_api_key_auth,
+        )
 
         from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
         from litellm.proxy.mcp_server.utils import strip_known_server_prefix
@@ -1113,11 +1193,6 @@ async def aggregate_gateway_tools(
                 listing_updates=listing_updates,
                 use_tool_list_cache=use_tool_list_cache,
             )
-            if cursor is not None and outcome.tag != "ok":
-                from mcp.shared.exceptions import MCPError
-                from mcp.types import INVALID_PARAMS
-
-                raise MCPError(code=INVALID_PARAMS, message="Upstream continuation failed; start a fresh listing")
             return result.model_copy(
                 update={
                     "meta": {
@@ -1139,12 +1214,13 @@ async def aggregate_gateway_tools(
         )
         if params.cursor is None and servers and len(rejections) == len(servers):
             raise rejections[0]
+        outcomes: Final = TypeAdapter(dict[str, ServerOutcome]).validate_python(
+            (result.meta or {}).get(SERVER_OUTCOMES_META_KEY, {})
+        )
         listing_updates.close()
         return AggregateToolListing(
             tools=result.tools,
-            outcomes=TypeAdapter(dict[str, ServerOutcome]).validate_python(
-                (result.meta or {}).get(SERVER_OUTCOMES_META_KEY, {})
-            ),
+            outcomes=outcomes,
             next_cursor=result.next_cursor,
             ttl_ms=result.ttl_ms,
         )
@@ -1199,6 +1275,7 @@ async def list_gateway_tools(
     )
 
 
+@validated_listing_scope
 async def list_gateway_catalog(
     context: OperationContext, request: CatalogListRequest, *, log_list_tools_to_spendlogs: bool = True
 ) -> CatalogListResult:
@@ -1210,7 +1287,7 @@ async def list_gateway_catalog(
     )
 
     from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
-    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import CatalogEntitlements, MCPRequestHandler
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
     from litellm.proxy.mcp_server.auth_profile_selection import (
         ProfileUnavailable,
         raise_unusable_profile,
@@ -1227,8 +1304,7 @@ async def list_gateway_catalog(
     context = replace(context, _caller=await MCPRequestHandler.refresh_catalog_authority(context.user_api_key_auth))
     params: Final = request.params or PaginatedRequestParams()
     if isinstance(request, ListToolsRequest):
-        with CatalogEntitlements().bind():
-            return await list_gateway_tools(context, params, log_list_tools_to_spendlogs=log_list_tools_to_spendlogs)
+        return await list_gateway_tools(context, params, log_list_tools_to_spendlogs=log_list_tools_to_spendlogs)
     caller: Final = context.user_api_key_auth
     scope: Final = context.mcp_servers
     client_ip: Final = context.client_ip
@@ -1250,8 +1326,6 @@ async def list_gateway_catalog(
 
         async def fetch(server_id: str, cursor: str | None) -> CatalogListResult:
             server: Final = servers[server_id]
-            from mcp.shared.exceptions import MCPError
-            from mcp.types import INVALID_PARAMS
 
             from litellm.proxy.mcp_server.faults.list_outcomes import (
                 SERVER_OUTCOMES_META_KEY,
@@ -1296,18 +1370,14 @@ async def list_gateway_catalog(
                     None,
                     {SERVER_OUTCOMES_META_KEY: {_aggregate_server_key(server): token_outcome.model_dump(mode="json")}},
                 )
-            except Exception as error:
-                outcome: Final = classify_list_exception(error)
-                challenge_rejected_credential(server, outcome, allowed, error)
-                if cursor is not None:
-                    raise MCPError(
-                        code=INVALID_PARAMS, message="Upstream continuation failed; start a fresh listing"
-                    ) from error
+            except Exception as exc:  # noqa: BLE001  # isolate upstream failure into per-server outcome
+                outcome: Final = classify_list_exception(exc)
+                challenge_rejected_credential(server, outcome, allowed, exc)
                 return combine_optional_catalog(
                     request,
                     (),
                     None,
-                    {"litellm.ai/server_outcomes": {_aggregate_server_key(server): outcome.model_dump(mode="json")}},
+                    {SERVER_OUTCOMES_META_KEY: {_aggregate_server_key(server): outcome.model_dump(mode="json")}},
                 )
 
         pages, next_cursor, outcomes = await paginate_catalog(
@@ -1330,9 +1400,10 @@ async def list_gateway_catalog(
         )
         from litellm.proxy.mcp_server.operations import unusable_profile_list_outcomes
 
+        page_outcomes: Final = TypeAdapter(dict[str, ServerOutcome]).validate_python(outcomes)
         left_out_outcomes: Final = unusable_profile_list_outcomes(resolutions.left_out)
         typed_outcomes: Final = {
-            **TypeAdapter(dict[str, ServerOutcome]).validate_python(outcomes),
+            **page_outcomes,
             **left_out_outcomes,
         }
         return combine_optional_catalog(

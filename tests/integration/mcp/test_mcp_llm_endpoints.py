@@ -957,7 +957,7 @@ def _elicitation_rig(gateway: Gateway, surface: Surface, error: Mapping[str, Jso
 
 
 @pytest.mark.parametrize("surface", ("chat", "responses", "messages"))
-def test_auto_executed_tool_asking_for_url_elicitation_still_hands_the_model_the_flattened_text_and_logs_a_success(
+def test_auto_executed_tool_asking_for_url_elicitation_still_hands_the_model_the_flattened_text_and_logs_a_failure(
     gateway: Gateway, surface: Surface
 ) -> None:
     with _elicitation_rig(gateway, surface, URL_ELICITATION) as rig:
@@ -975,7 +975,7 @@ def test_auto_executed_tool_asking_for_url_elicitation_still_hands_the_model_the
         )
         assert (rig.final_text(response.json()), [row["status"] for row in tool_rows]) == (
             "MCPError: This request requires more information.",
-            ["success"],
+            ["failure"],
         ), response.text
         assert len(_peer_add_calls(rig.peer)) == 1
 

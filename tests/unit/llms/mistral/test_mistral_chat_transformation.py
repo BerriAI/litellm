@@ -23,29 +23,6 @@ from litellm.types.utils import ModelResponse
 from litellm.utils import supports_reasoning
 
 
-@pytest.mark.asyncio
-async def test_mistral_chat_transformation():
-    mistral_config = MistralConfig()
-    result = mistral_config.transform_messages(
-        **{
-            "messages": [
-                {
-                    "content": [
-                        {"type": "text", "text": "Here is a representation of text"},
-                        {
-                            "type": "image_url",
-                            "image_url": "https://images.pexels.com/photos/13268478/pexels-photo-13268478.jpeg",
-                        },
-                    ],
-                    "role": "user",
-                }
-            ],
-            "model": "mistral-medium-latest",
-            "is_async": True,
-        }
-    )
-
-
 @pytest.fixture
 def fixed_reasoning_capabilities(local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> None:
     import litellm
@@ -341,6 +318,42 @@ class TestMistralReasoningSupport:
         for model in models_to_test:
             supported_params = mistral_config.get_supported_openai_params(model)
             assert "reasoning_effort" in supported_params, f"Failed for model: {model}"
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base"),
+    [
+        ("mistral/mistral-medium-latest", "https://api.mistral.ai/v1"),
+        ("codestral/codestral-latest", "https://codestral.mistral.ai/v1"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("token_params", "sent_max_tokens"),
+    [
+        ({"max_completion_tokens": 100}, 100),
+        ({"max_tokens": 50}, 50),
+        ({"max_tokens": 50, "max_completion_tokens": 100}, 100),
+    ],
+)
+def test_token_limit_is_sent_as_max_tokens_and_max_completion_tokens_wins(
+    respx_mock: respx.MockRouter, model: str, api_base: str, token_params: dict[str, int], sent_max_tokens: int
+) -> None:
+    import litellm
+
+    route: Final = respx_mock.post(f"{api_base}/chat/completions").mock(return_value=_chat_completion_reply())
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="mistral-key",
+        max_retries=0,
+        **token_params,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["max_tokens"] == sent_max_tokens
+    # https://docs.mistral.ai/api/endpoint/chat lists only max_tokens, and sending both got a 422 on 2026-12-22
+    assert "max_completion_tokens" not in sent
 
 
 def test_mistral_streaming_chunk_preserves_thinking_blocks():
@@ -2025,6 +2038,180 @@ def test_prompt_cache_key_stays_unsupported_for_vertex_hosted_mistral(local_mode
     assert "prompt_cache_key" not in dropped
 
 
+_PREDICTION: Final[Mapping[str, object]] = {"type": "content", "content": "ok"}
+_LOGPROBS: Final[Mapping[str, object]] = {"logprobs": True, "top_logprobs": 2}
+
+
+@pytest.fixture
+def logprobs_capabilities(local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+
+    for model, extra in (("with-logprobs", {"supports_logprobs": True}), ("without-logprobs", {})):
+        monkeypatch.setitem(
+            litellm.model_cost, f"mistral/{model}", {"litellm_provider": "mistral", "mode": "chat", **extra}
+        )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "another-provider-with-logprobs",
+        {"litellm_provider": "openai", "mode": "chat", "supports_logprobs": True},
+    )
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["mistral", "codestral"])
+def test_prediction_is_sent_to_the_mistral_api(logprobs_capabilities: None, custom_llm_provider: str) -> None:
+    import litellm
+
+    sent: Final = litellm.get_optional_params(
+        model="without-logprobs", custom_llm_provider=custom_llm_provider, prediction=_PREDICTION
+    )
+
+    assert sent["prediction"] == _PREDICTION
+
+
+@pytest.mark.parametrize("registered_as", ["mistral/with-logprobs", "self-registered-with-logprobs"])
+def test_logprobs_are_sent_for_a_model_that_returns_them(
+    logprobs_capabilities: None, monkeypatch: pytest.MonkeyPatch, registered_as: str
+) -> None:
+    import litellm
+
+    monkeypatch.setitem(
+        litellm.model_cost, registered_as, {"litellm_provider": "mistral", "mode": "chat", "supports_logprobs": True}
+    )
+    model: Final = registered_as.removeprefix("mistral/")
+
+    sent: Final = litellm.get_optional_params(model=model, custom_llm_provider="mistral", **_LOGPROBS)
+
+    assert {param: sent.get(param) for param in _LOGPROBS} == _LOGPROBS
+
+
+def test_logprobs_are_sent_for_a_deployment_whose_base_model_returns_them(logprobs_capabilities: None) -> None:
+    import litellm
+
+    sent: Final = litellm.get_optional_params(
+        model="without-logprobs", custom_llm_provider="mistral", base_model="mistral/with-logprobs", **_LOGPROBS
+    )
+
+    assert {param: sent.get(param) for param in _LOGPROBS} == _LOGPROBS
+
+
+@pytest.mark.parametrize(
+    ("model", "requested"),
+    [
+        ("without-logprobs", _LOGPROBS),
+        ("without-logprobs", {"logprobs": True}),
+        ("not-in-the-cost-map", {"logprobs": True}),
+        ("another-provider-with-logprobs", {"logprobs": True}),
+        ("with-logprobs", {"top_logprobs": 2}),
+        ("with-logprobs", {"logprobs": False, "top_logprobs": 2}),
+    ],
+)
+def test_logprobs_params_mistral_would_refuse_are_rejected_or_dropped(
+    logprobs_capabilities: None, model: str, requested: Mapping[str, object]
+) -> None:
+    import litellm
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.get_optional_params(model=model, custom_llm_provider="mistral", **requested)
+
+    dropped: Final = litellm.get_optional_params(
+        model=model, custom_llm_provider="mistral", drop_params=True, **requested
+    )
+    assert "top_logprobs" not in dropped
+    assert dropped.get("logprobs") in (None, False)
+
+
+@pytest.mark.parametrize(
+    ("requested", "kept"),
+    [
+        # api.mistral.ai answered 200 for top_logprobs 0 to 20 and 500 for 21 on 2026-12-08
+        ({"logprobs": True, "top_logprobs": 21}, {"logprobs": True}),
+        ({"logprobs": True, "top_logprobs": -1}, {"logprobs": True}),
+        ({"logprobs": True, "top_logprobs": "2"}, {"logprobs": True}),
+        ({"logprobs": True, "top_logprobs": True}, {"logprobs": True}),
+        ({"logprobs": 2}, {}),
+        ({"logprobs": 2, "top_logprobs": 2}, {}),
+    ],
+)
+def test_logprobs_values_mistral_cannot_take_are_rejected_or_dropped(
+    logprobs_capabilities: None, requested: Mapping[str, object], kept: Mapping[str, object]
+) -> None:
+    import litellm
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.get_optional_params(model="with-logprobs", custom_llm_provider="mistral", **requested)
+
+    sent: Final = litellm.get_optional_params(
+        model="with-logprobs", custom_llm_provider="mistral", drop_params=True, **requested
+    )
+    assert {param: sent[param] for param in _LOGPROBS if param in sent} == kept
+
+
+@pytest.mark.parametrize("model", ["with-logprobs", "without-logprobs"])
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    "requested",
+    [{"top_logprobs": 2}, {"logprobs": True, "top_logprobs": 25}, {"logprobs": 2}, {"logprobs": 2, "top_logprobs": 2}],
+)
+def test_logprobs_values_named_in_allowed_openai_params_are_sent_as_given(
+    logprobs_capabilities: None, model: str, drop_params: bool, requested: Mapping[str, object]
+) -> None:
+    import litellm
+
+    sent: Final = litellm.get_optional_params(
+        model=model,
+        custom_llm_provider="mistral",
+        drop_params=drop_params,
+        allowed_openai_params=["logprobs", "top_logprobs"],
+        **requested,
+    )
+
+    assert {param: sent[param] for param in _LOGPROBS if param in sent} == requested
+
+
+def test_only_the_logprobs_value_named_in_allowed_openai_params_skips_the_mistral_check(
+    logprobs_capabilities: None,
+) -> None:
+    import litellm
+
+    sent: Final = litellm.get_optional_params(
+        model="with-logprobs",
+        custom_llm_provider="mistral",
+        drop_params=True,
+        allowed_openai_params=["top_logprobs"],
+        logprobs=2,
+        top_logprobs=25,
+    )
+
+    assert {param: sent[param] for param in _LOGPROBS if param in sent} == {"top_logprobs": 25}
+
+
+@pytest.mark.parametrize("top_logprobs", [0, 20])
+def test_top_logprobs_within_the_mistral_range_is_sent(logprobs_capabilities: None, top_logprobs: int) -> None:
+    import litellm
+
+    sent: Final = litellm.get_optional_params(
+        model="with-logprobs", custom_llm_provider="mistral", logprobs=True, top_logprobs=top_logprobs
+    )
+
+    assert sent["top_logprobs"] == top_logprobs
+
+
+@pytest.mark.parametrize("requested", [_LOGPROBS, {"prediction": _PREDICTION}])
+def test_logprobs_and_prediction_stay_unsupported_for_vertex_hosted_mistral(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, requested: Mapping[str, object]
+) -> None:
+    import litellm
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "vertex_ai/mistral-with-logprobs",
+        {"litellm_provider": "vertex_ai-mistral_models", "mode": "chat", "supports_logprobs": True},
+    )
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.get_optional_params(model="mistral-with-logprobs", custom_llm_provider="vertex_ai", **requested)
+
+
 class TestMistralToolChoice:
     """Mistral takes tool_choice as an enum or as {"type": "function", "function": {"name": ...}}, per
     https://docs.mistral.ai/api/endpoint/chat (checked 2026-11-03)"""
@@ -2281,3 +2468,46 @@ def test_mistral_streamed_model_length_stop_is_reported_as_length(respx_mock: re
     )
 
     assert [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices[0].finish_reason] == ["length"]
+
+
+def test_mistral_cited_answer_keeps_the_text_on_both_sides_of_a_reference_chunk(respx_mock: respx.MockRouter) -> None:
+    import litellm
+
+    respx_mock.post("https://mock.invalid/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "mistral-medium-latest",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "text", "text": "The sky is blue during the day"},
+                                {"type": "reference", "reference_ids": [0]},
+                                {"type": "text", "text": ". It turns red at sunset"},
+                                {"type": "reference", "reference_ids": [1]},
+                                {"type": "text", "text": "."},
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 12, "total_tokens": 22},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="mistral/mistral-medium-latest",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://mock.invalid/v1",
+        api_key="test-key",
+        max_retries=0,
+    )
+
+    assert response.choices[0].message.content == "The sky is blue during the day. It turns red at sunset."

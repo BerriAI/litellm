@@ -44,6 +44,11 @@ class RealtimeCapacityCharge(Protocol):
     ) -> None: ...
 
 
+@runtime_checkable
+class RealtimeSessionSlot(Protocol):
+    async def release_realtime_session_slot(self, user_api_key_dict: "UserAPIKeyAuth") -> None: ...
+
+
 RealtimeTurnCharge: TypeAlias = RealtimeTurnLimiter | RealtimeCapacityCharge
 RealtimeTurnLimiterSource: TypeAlias = Callable[[], Sequence[object]]
 
@@ -159,6 +164,16 @@ class RealtimeTurnLimits:
         chargers: Final = (*self.limiters, *self.capacity_charges)
         self._uncharged = (*self._uncharged, *(_UnchargedTurn(charger, usage) for charger in chargers))
         await self._settle_uncharged()
+
+    async def release_session_slot(self) -> bool:
+        holders: Final = tuple(limiter for limiter in self.limiters if isinstance(limiter, RealtimeSessionSlot))
+        try:
+            for holder in holders:
+                await holder.release_realtime_session_slot(self.user_api_key_dict)
+        except Exception as error:  # noqa: BLE001  # the session still logs, and its log frees the slot as before
+            verbose_logger.exception("Realtime session slot release failed: %s", error)
+            return False
+        return bool(holders)
 
     async def _still_uncharged(self, turn: _UnchargedTurn) -> bool:
         try:

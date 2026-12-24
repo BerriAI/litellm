@@ -33,6 +33,7 @@ func TestDataSourceTeamRead(t *testing.T) {
 				"budget_duration": "30d",
 				"blocked": true,
 				"team_member_permissions": ["/key/generate"],
+				"router_settings": {"num_retries": 2, "fallbacks": [{"gpt-4": ["gpt-4o", "claude-3-5-sonnet"]}]},
 				"created_at": "2026-01-01T00:00:00Z",
 				"updated_at": "2026-02-01T00:00:00Z"
 			}
@@ -83,6 +84,15 @@ func TestDataSourceTeamRead(t *testing.T) {
 	perms := d.Get("team_member_permissions").([]interface{})
 	if len(perms) != 1 || perms[0] != "/key/generate" {
 		t.Errorf("unexpected permissions: %v", perms)
+	}
+	fallbacks := d.Get("router_settings_fallbacks").([]interface{})
+	if len(fallbacks) != 1 {
+		t.Fatalf("expected 1 fallback rule, got %v", fallbacks)
+	}
+	fb := fallbacks[0].(map[string]interface{})
+	fbModels := fb["fallback_models"].([]interface{})
+	if fb["model"] != "gpt-4" || len(fbModels) != 2 || fbModels[0] != "gpt-4o" || fbModels[1] != "claude-3-5-sonnet" {
+		t.Errorf("unexpected router_settings_fallbacks: %v", fallbacks)
 	}
 }
 

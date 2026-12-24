@@ -739,10 +739,10 @@ def private_configuration(config: Path, directory: Path) -> Path:
     return destination
 
 
-def pool_limit_for_prisma(connections: int, *, rust_spend_log_writer: bool = True) -> int:
+def pool_limit_for_prisma(connections: int, *, rust_spend_log_writer: bool = False) -> int:
     """The smallest ``database_connection_pool_limit`` that leaves Prisma ``connections`` on the writer after the
-    Rust writer pool's share, which includes the spend log writer's reserve since the ledger is on by default.
-    Pass ``rust_spend_log_writer=False`` for a proxy configured with ``use_spend_logs_ledger: false``."""
+    Rust writer pool's share, which leaves out the spend log writer's reserve since the ledger is off by default.
+    Pass ``rust_spend_log_writer=True`` for a proxy configured with ``use_spend_logs_ledger: true``."""
     if connections < 1:
         raise ValueError(f"Prisma needs at least one connection, not {connections}")
     reserved: Final = rust_writer_reserve(rust_spend_log_writer=rust_spend_log_writer)
@@ -776,7 +776,9 @@ def worker_configuration(config: Path, directory: Path, inherited: Mapping[str, 
     configured: Final = {
         **settings,
         "general_settings": {
-            "database_connection_pool_limit": pool_limit_for_prisma(2),
+            "database_connection_pool_limit": pool_limit_for_prisma(
+                2, rust_spend_log_writer=general.get("use_spend_logs_ledger") is True
+            ),
             **CONFIGURATION.validate_python(general),
         },
     }

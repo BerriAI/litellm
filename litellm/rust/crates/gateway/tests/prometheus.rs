@@ -602,7 +602,6 @@ async fn reloading_different_exclusions_leaves_messages_to_python() {
     "prometheus_initialize_budget_metrics: 'false'",
     "prometheus_initialize_budget_metrics"
 )]
-#[case::service_callback("service_callback: [prometheus_system]", "service_callback")]
 #[tokio::test]
 async fn unsupported_prometheus_settings_leave_messages_to_python(
     #[case] setting: &str,
@@ -1086,27 +1085,6 @@ async fn a_pre_attempt_refused_call_labels_bounded_service_tier(
     assert!(failed[0].contains(expected), "{expected} in {text}");
 }
 
-async fn holding_an_over_budget_key(config: &Config) -> AppState {
-    let cache = keys::memory_cache();
-    let hash = Token::new(LIMITED_KEY).hash().to_string();
-    let entry = json!({
-        "token": hash,
-        "max_budget": 10.0,
-        "spend": 12.5,
-    });
-    cache
-        .set_local(
-            &AuthObject::Key(hash),
-            litellm_python_compat::json::loads(&entry.to_string()).unwrap(),
-            None,
-        )
-        .unwrap();
-    AppState {
-        auth_store: Some(Arc::new(AuthStore::new(cache, keys::unreachable()))),
-        ..state(config).await
-    }
-}
-
 #[rstest]
 #[case::known_tier(Some("flex"), "service_tier=\"flex\"")]
 #[case::uppercase_tier(Some("Standard_Only"), "service_tier=\"standard_only\"")]
@@ -1117,13 +1095,18 @@ async fn a_budget_rejected_call_labels_bounded_service_tier(
     #[case] service_tier: Option<&str>,
     #[case] expected: &str,
 ) {
+    litellm_gateway::install_crypto_provider();
     let upstream = MockServer::start().await;
+    let held = keys::Held::holding(LIMITED_KEY, json!({"max_budget": 10.0, "spend": 12.5})).await;
     let config = configured(
         &upstream,
         "[prometheus]",
-        "  disable_budget_reservation: true\n",
+        &format!(
+            "  database_url: {}\n  disable_budget_reservation: true\n",
+            held.url()
+        ),
     );
-    let app = litellm_gateway::router(holding_an_over_budget_key(&config).await, &config);
+    let app = app(&config).await;
     let mut body = json!({
         "model": "claude",
         "max_tokens": 8,

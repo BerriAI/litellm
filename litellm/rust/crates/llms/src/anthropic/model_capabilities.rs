@@ -26,6 +26,9 @@ const BEDROCK: &str = "bedrock";
 const NATIVE_OUTPUT: &str = "supports_native_structured_output";
 const BEDROCK_NATIVE_OUTPUT: &str = "supports_bedrock_native_structured_output";
 const NATIVE_OUTPUT_BY_DEFAULT: &str = "supports_bedrock_native_structured_output_by_default";
+const NATIVE_OUTPUT_BY_DEFAULT_V2: &str = "bedrock_supports_native_structured_output_by_default_v2";
+const BEDROCK_PROVIDER_CONFIG: &str = "bedrock_provider_config";
+const CONFIG_NATIVE_OUTPUT_BY_DEFAULT: &str = "supports_native_structured_output_by_default";
 const OUTPUT_CONFIG: &str = "supports_output_config";
 const PER_TURN_CONTROL: &str = "supports_per_turn_control";
 const PER_TURN_EFFORT: &str = "supports_per_turn_effort";
@@ -73,8 +76,11 @@ pub fn anthropic_model_capabilities(
     };
     let probe = Probe::new(catalog, model, name, provider, declared);
     let thinking_always_on = probe.supports("thinking_always_on");
+    let supports_reasoning = probe.supports("supports_reasoning");
     let capabilities = MessagesModelCapabilities {
-        supports_reasoning: probe.supports("supports_reasoning"),
+        supports_reasoning,
+        known_non_reasoning: !supports_reasoning
+            && (probe.info.is_some() || declared("supports_reasoning").is_some()),
         supports_adaptive_thinking: probe.supports("supports_adaptive_thinking"),
         thinking_always_on,
         supports_between_tools_thinking: probe.supports("supports_between_tools_thinking"),
@@ -209,11 +215,17 @@ pub fn bedrock_model_capabilities(
 ) -> BedrockCapabilities {
     let model = bedrock_model(model);
     let probe = Probe::new(catalog, model, bedrock_model(model), BEDROCK, &|_| None);
-    let mapped = probe.factory(NATIVE_OUTPUT);
-    let opted_out = declared(BEDROCK_NATIVE_OUTPUT).map_or_else(
-        || mapped_native_output_flag(catalog, model) == Some(false),
-        |opted_in| !opted_in,
-    );
+    let base = match base_model.map(strip_bedrock_routing_prefix) {
+        Some(base) if is_bedrock_application_inference_profile_arn(model) => base,
+        _ => model,
+    };
+    let base_probe = Probe::new(catalog, base, bedrock_model(base), BEDROCK, &|_| None);
+    let mapped = base_probe.factory(NATIVE_OUTPUT);
+    let opted_out = declared(NATIVE_OUTPUT) == Some(false)
+        || declared(BEDROCK_NATIVE_OUTPUT).map_or_else(
+            || mapped_native_output_flag(catalog, base) == Some(false),
+            |opted_in| !opted_in,
+        );
     BedrockCapabilities {
         output_config_effort_ceiling: probe
             .info
@@ -232,24 +244,18 @@ pub fn bedrock_model_capabilities(
             .unwrap_or_else(|| probe.supports(PER_TURN_CONTROL)),
         supports_per_turn_effort: declared(PER_TURN_EFFORT)
             .unwrap_or_else(|| probe.supports(PER_TURN_EFFORT)),
-        supports_server_side_fallback: declared(SERVER_SIDE_FALLBACK).unwrap_or_else(|| {
-            match base_model.map(strip_bedrock_routing_prefix) {
-                Some(base) if is_bedrock_application_inference_profile_arn(model) => {
-                    Probe::new(catalog, base, base, BEDROCK, &|_| None)
-                        .supports(SERVER_SIDE_FALLBACK)
-                }
-                _ => probe.supports(SERVER_SIDE_FALLBACK),
-            }
-        }),
+        supports_server_side_fallback: declared(SERVER_SIDE_FALLBACK)
+            .unwrap_or_else(|| base_probe.supports(SERVER_SIDE_FALLBACK)),
         native_output: NativeOutputSupport {
             enabled: declared(NATIVE_OUTPUT)
                 .unwrap_or_else(|| declared(BEDROCK_NATIVE_OUTPUT) != Some(false) && mapped),
-            opt_in: declared(BEDROCK_NATIVE_OUTPUT)
-                .unwrap_or_else(|| probe.factory(BEDROCK_NATIVE_OUTPUT)),
+            opt_in: declared(NATIVE_OUTPUT) != Some(false)
+                && declared(BEDROCK_NATIVE_OUTPUT)
+                    .unwrap_or_else(|| base_probe.factory(BEDROCK_NATIVE_OUTPUT)),
             mapped,
             replaces_unforceable_tool: backstop(
                 catalog,
-                &probe.fallbacks,
+                &base_probe.fallbacks,
                 "supports_forced_tool_use",
             ) == Some(false)
                 && !opted_out,
@@ -330,16 +336,27 @@ impl<'a> Probe<'a> {
 
 fn model_info_flag(info: &Fields, capability: &str) -> Option<bool> {
     match capability {
-        NATIVE_OUTPUT
-            if info
-                .get(NATIVE_OUTPUT_BY_DEFAULT)
-                .is_some_and(|value| truthy(&from_json(value.clone()))) =>
-        {
+        NATIVE_OUTPUT if native_output_by_default(info) => {
             Some(info.get(BEDROCK_NATIVE_OUTPUT) != Some(&Value::Bool(false)))
         }
         OUTPUT_CONFIG => None,
         _ => flag(Some(info), capability),
     }
+}
+
+fn native_output_by_default(info: &Fields) -> bool {
+    info.get(BEDROCK_PROVIDER_CONFIG)
+        .and_then(|config| config.get(CONFIG_NATIVE_OUTPUT_BY_DEFAULT))
+        .filter(|value| value.is_boolean())
+        .or_else(|| {
+            info.get(NATIVE_OUTPUT_BY_DEFAULT)
+                .filter(|value| value.is_boolean())
+        })
+        .or_else(|| {
+            info.get(NATIVE_OUTPUT_BY_DEFAULT_V2)
+                .filter(|value| value.is_boolean())
+        })
+        .is_some_and(|value| truthy(&from_json(value.clone())))
 }
 
 fn flag(fields: Option<&Fields>, capability: &str) -> Option<bool> {
@@ -459,6 +476,7 @@ mod tests {
 
     use super::{
         anthropic_model_capabilities, bedrock_model_capabilities, messages_route_capabilities,
+        native_output_by_default,
     };
     use crate::base_llm::messages::context::{BedrockCapabilities, NativeOutputSupport};
     use litellm_llms_types::formats::messages::EffortLevel;
@@ -507,6 +525,34 @@ mod tests {
             "mode": "chat",
             "supports_adaptive_thinking": true,
             "supports_output_config": true
+        },
+        "anthropic.claude-native-v2-5": {
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+            "bedrock_supports_native_structured_output_by_default_v2": true
+        },
+        "anthropic.claude-native-legacy-off-5": {
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+            "supports_bedrock_native_structured_output_by_default": false,
+            "bedrock_supports_native_structured_output_by_default_v2": true
+        },
+        "anthropic.claude-native-legacy-on-5": {
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+            "supports_bedrock_native_structured_output_by_default": true,
+            "bedrock_supports_native_structured_output_by_default_v2": false
+        },
+        "anthropic.claude-native-config-on-5": {
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+            "bedrock_provider_config": {"supports_native_structured_output_by_default": true}
+        },
+        "anthropic.claude-native-config-off-5": {
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+            "supports_bedrock_native_structured_output_by_default": true,
+            "bedrock_provider_config": {"supports_native_structured_output_by_default": false}
         },
         "vertex_ai/claude-test-5": {
             "litellm_provider": "vertex_ai-anthropic_models",
@@ -619,6 +665,37 @@ mod tests {
     }
 
     #[rstest]
+    #[case::v2_only("bedrock/anthropic.claude-native-v2-5", true)]
+    #[case::legacy_off_beats_v2("bedrock/anthropic.claude-native-legacy-off-5", false)]
+    #[case::legacy_on_beats_v2("bedrock/anthropic.claude-native-legacy-on-5", true)]
+    #[case::bedrock_config_only("bedrock/anthropic.claude-native-config-on-5", true)]
+    #[case::bedrock_config_beats_legacy("bedrock/anthropic.claude-native-config-off-5", false)]
+    fn native_output_default_reads_the_bedrock_config_then_the_legacy_key_then_v2(
+        catalog: Catalog,
+        #[case] model: &str,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            bedrock_model_capabilities(&catalog, model, None, &|_| None)
+                .native_output
+                .enabled,
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::string_false(Value::from("false"))]
+    #[case::string_true(Value::from("true"))]
+    #[case::number(Value::from(1))]
+    fn native_output_default_ignores_a_v2_value_that_is_not_a_bool(#[case] value: Value) {
+        let info = serde_json::Map::from_iter([(
+            "bedrock_supports_native_structured_output_by_default_v2".to_owned(),
+            value,
+        )]);
+        assert!(!native_output_by_default(&info));
+    }
+
+    #[rstest]
     #[case::default_on("anthropic/claude-default-think-5", true)]
     #[case::always_on("anthropic/claude-always-think-5", true)]
     #[case::off("anthropic/claude-test-5", false)]
@@ -630,6 +707,37 @@ mod tests {
         assert_eq!(
             anthropic_model_capabilities(&catalog, model, None, None, &|_| None)
                 .thinking_on_by_default,
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::listed_without_reasoning("deepseek/deepseek-listed", None, true)]
+    #[case::listed_with_reasoning("deepseek/deepseek-thinker", None, false)]
+    #[case::unlisted("deepseek/deepseek-unlisted", None, false)]
+    #[case::unlisted_declared_off("deepseek/deepseek-unlisted", Some(false), true)]
+    #[case::listed_declared_on("deepseek/deepseek-listed", Some(true), false)]
+    fn known_non_reasoning_needs_a_listed_or_declared_model_without_reasoning(
+        #[case] model: &str,
+        #[case] declared_reasoning: Option<bool>,
+        #[case] expected: bool,
+    ) {
+        let catalog = Catalog::parse(
+            br#"{
+                "deepseek/deepseek-listed": {"litellm_provider": "deepseek", "mode": "chat"},
+                "deepseek/deepseek-thinker": {"litellm_provider": "deepseek", "mode": "chat", "supports_reasoning": true}
+            }"#,
+        )
+        .unwrap()
+        .value;
+        let declared = |capability: &str| {
+            (capability == "supports_reasoning")
+                .then_some(declared_reasoning)
+                .flatten()
+        };
+        assert_eq!(
+            anthropic_model_capabilities(&catalog, model, None, None, &declared)
+                .known_non_reasoning,
             expected
         );
     }
@@ -788,20 +896,20 @@ mod tests {
     #[case::eu("bedrock/eu.anthropic.claude-opus-4-8", (XHIGH, [true, true, true, true, true, true, true, false]))]
     #[case::global("bedrock/global.anthropic.claude-opus-4-8", (XHIGH, [true, true, true, true, true, true, true, false]))]
     #[case::invoke_prefix("bedrock/invoke/us.anthropic.claude-opus-4-8", (XHIGH, [false, true, true, true, true, true, true, false]))]
-    #[case::region_path("bedrock/us-east-1/anthropic.claude-opus-4-8", (XHIGH, [false, true, true, true, false, true, false, false]))]
+    #[case::region_path("bedrock/us-east-1/anthropic.claude-opus-4-8", (XHIGH, [false, true, true, true, true, true, true, false]))]
     #[case::inference_profile_arn(PROFILE, (XHIGH, [false, true, true, true, true, true, true, false]))]
-    #[case::invoke_foundation_arn(FOUNDATION, (XHIGH, [false, true, true, true, false, true, false, false]))]
-    #[case::unprefixed("anthropic.claude-opus-4-8", (XHIGH, [true, true, true, true, false, true, false, false]))]
-    #[case::other_casing("bedrock/ANTHROPIC.CLAUDE-OPUS-4-8", (XHIGH, [true, false, true, true, false, true, false, false]))]
+    #[case::invoke_foundation_arn(FOUNDATION, (XHIGH, [false, true, true, true, true, true, true, false]))]
+    #[case::unprefixed("anthropic.claude-opus-4-8", (XHIGH, [true, true, true, true, true, true, true, false]))]
+    #[case::other_casing("bedrock/ANTHROPIC.CLAUDE-OPUS-4-8", (XHIGH, [true, false, true, true, true, true, true, false]))]
     #[case::sonnet_4_5("bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0", (None, [false, true, true, true, true, false, true, false]))]
     #[case::converse_prefix("bedrock/converse/anthropic.claude-sonnet-4-5-20250929-v1:0", (None, [false, true, true, true, true, false, true, false]))]
     #[case::throughput_suffix("bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0:1000k", (None, [false, true, true, true, true, false, true, false]))]
     #[case::claude_3_5("bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0", (None, [false; 8]))]
-    #[case::opus_4_7_without_version("bedrock/global.anthropic.claude-opus-4-7", (XHIGH, [true, true, true, true, false, false, false, false]))]
+    #[case::opus_4_7_without_version("bedrock/global.anthropic.claude-opus-4-7", (XHIGH, [true, true, true, true, true, false, true, false]))]
     #[case::opus_4_7_invoke("bedrock/invoke/global.anthropic.claude-opus-4-7-v1:0", (None, [false, false, true, true, false, false, false, false]))]
-    #[case::unforceable_tool("bedrock/anthropic.claude-fable-5-1", (XHIGH, [true, true, true, true, false, false, false, true]))]
+    #[case::unforceable_tool("bedrock/anthropic.claude-fable-5-1", (XHIGH, [true, true, true, true, true, false, true, true]))]
     #[case::native_by_default("bedrock/us.anthropic.claude-mythos-5-2", (XHIGH, [true, true, true, true, true, false, true, false]))]
-    #[case::opt_in_only("bedrock/anthropic.claude-sonnet-5", (XHIGH, [true, true, true, true, false, true, false, false]))]
+    #[case::opt_in_only("bedrock/anthropic.claude-sonnet-5", (XHIGH, [true, true, true, true, true, true, true, false]))]
     #[case::unmapped_claude_version("bedrock/anthropic.claude-opus-9-9-v1:0", (None, [false, false, true, true, false, false, false, false]))]
     #[case::unmapped_claude("bedrock/anthropic.claude-newthing", (None, [false; 8]))]
     #[case::application_profile(APPLICATION, (None, [false; 8]))]
@@ -820,17 +928,18 @@ mod tests {
 
     #[rstest]
     #[case::native_on("bedrock/us.anthropic.claude-opus-4-8", &[("supports_native_structured_output", true)], (XHIGH, [true, true, true, true, true, true, true, false]))]
-    #[case::native_off("bedrock/us.anthropic.claude-opus-4-8", &[("supports_native_structured_output", false)], (XHIGH, [true, true, true, true, false, true, true, false]))]
+    #[case::native_off("bedrock/us.anthropic.claude-opus-4-8", &[("supports_native_structured_output", false)], (XHIGH, [true, true, true, true, false, false, true, false]))]
     #[case::bedrock_native_off("bedrock/us.anthropic.claude-opus-4-8", &[("supports_bedrock_native_structured_output", false)], (XHIGH, [true, true, true, true, false, false, true, false]))]
     #[case::per_turn_off("bedrock/us.anthropic.claude-opus-4-8", &[("supports_per_turn_control", false)], (XHIGH, [true, true, true, false, true, true, true, false]))]
     #[case::native_off_opt_in(
         "bedrock/us.anthropic.claude-opus-4-8",
         &[("supports_native_structured_output", false), ("supports_bedrock_native_structured_output", true)],
-        (XHIGH, [true, true, true, true, false, true, true, false])
+        (XHIGH, [true, true, true, true, false, false, true, false])
     )]
-    #[case::unforceable_native_on("bedrock/anthropic.claude-fable-5-1", &[("supports_native_structured_output", true)], (XHIGH, [true, true, true, true, true, false, false, true]))]
-    #[case::unforceable_opt_in("bedrock/anthropic.claude-fable-5-1", &[("supports_bedrock_native_structured_output", true)], (XHIGH, [true, true, true, true, false, true, false, true]))]
-    #[case::unforceable_opted_out("bedrock/anthropic.claude-fable-5-1", &[("supports_bedrock_native_structured_output", false)], (XHIGH, [true, true, true, true, false, false, false, false]))]
+    #[case::unforceable_native_on("bedrock/anthropic.claude-fable-5-1", &[("supports_native_structured_output", true)], (XHIGH, [true, true, true, true, true, false, true, true]))]
+    #[case::unforceable_opt_in("bedrock/anthropic.claude-fable-5-1", &[("supports_bedrock_native_structured_output", true)], (XHIGH, [true, true, true, true, true, true, true, true]))]
+    #[case::unforceable_opted_out("bedrock/anthropic.claude-fable-5-1", &[("supports_bedrock_native_structured_output", false)], (XHIGH, [true, true, true, true, false, false, true, false]))]
+    #[case::unforceable_native_declared_opted_out("bedrock/anthropic.claude-fable-5-1", &[("supports_native_structured_output", false)], (XHIGH, [true, true, true, true, false, false, true, false]))]
     #[case::bedrock_native_on("bedrock/anthropic.claude-haiku-4-5-20251001-v1:0", &[("supports_bedrock_native_structured_output", true)], (None, [false, true, true, true, true, true, true, false]))]
     #[case::per_turn_off_haiku("bedrock/anthropic.claude-haiku-4-5-20251001-v1:0", &[("supports_per_turn_control", false)], (None, [false, true, true, false, true, false, true, false]))]
     fn deployment_model_info_overrides_the_catalog_as_python_does(
@@ -904,6 +1013,24 @@ mod tests {
             messages_route_capabilities(&bundled, profile, None, base_model, &|_| None)
                 .bedrock
                 .supports_server_side_fallback,
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::native_base(Some("bedrock/anthropic.claude-opus-5"), true)]
+    #[case::tool_base(Some("anthropic.claude-3-5-sonnet-20240620-v1:0"), false)]
+    #[case::no_base(None, false)]
+    fn native_output_reads_base_model_for_an_application_inference_profile(
+        bundled: Catalog,
+        #[case] base_model: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            messages_route_capabilities(&bundled, APPLICATION, None, base_model, &|_| None)
+                .bedrock
+                .native_output
+                .enabled,
             expected
         );
     }
