@@ -288,12 +288,14 @@ class TestOllamaGetModelInfo:
             ("ollama_chat/key-probe", "api/chat", None, None, {}),
             ("ollama_chat/key-probe", "api/chat", "global-provider-key", None, {}),
             ("ollama_chat/key-probe", "api/chat", "global-provider-key", "module-ollama-key", {}),
+            ("ollama_chat/key-probe", "api/chat", None, "module-ollama-key", {}),
             ("ollama/key-probe", "api/generate", None, "module-ollama-key", {"OLLAMA_API_KEY": "env-ollama-key"}),
         ],
         ids=[
             "openai-key-only",
             "global-key",
             "ollama-key-over-global-key",
+            "ollama-key-only",
             "ollama-route-keeps-the-env-key",
         ],
     )
