@@ -148,7 +148,8 @@ export const hasNestedParamsSchema = (schema: InputSchema): boolean => {
 function buildArrayItems(items: InputSchemaProperty | InputSchemaProperty[] | undefined): unknown[] {
   if (!items) return [];
   if (Array.isArray(items)) {
-    return items.map((item) => buildDefaultValue(item)).filter((value) => value !== undefined);
+    const seeded = items.map((item) => buildDefaultValue(item));
+    return seeded.includes(undefined) ? [] : seeded;
   }
   const itemDefault = buildDefaultValue(items);
   return itemDefault === undefined ? [] : [itemDefault];

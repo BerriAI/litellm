@@ -291,6 +291,17 @@ describe("initialArgumentValues", () => {
     expect(rows).toBe(JSON.stringify([{ id: "a" }], null, 2));
   });
 
+  it("leaves a tuple unset rather than shifting later items into the slot of a number with no default", () => {
+    const seedTuple = (first: InputSchemaProperty) =>
+      seed({
+        type: "object",
+        properties: { pair: { type: "array", items: [first, { type: "string", default: "x" }] } },
+      })[0];
+
+    expect(seedTuple({ type: "integer" })).toBe(JSON.stringify([], null, 2));
+    expect(seedTuple({ type: "integer", default: 0 })).toBe(JSON.stringify([0, "x"], null, 2));
+  });
+
   it("leaves a nested number or boolean out of the seeded JSON unless the schema declares a default for it", () => {
     const fields = toolArgumentFields({
       type: "object",
