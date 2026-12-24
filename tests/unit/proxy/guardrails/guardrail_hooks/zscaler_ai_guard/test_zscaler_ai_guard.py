@@ -12,19 +12,28 @@ Tests covering:
 
 import asyncio
 import importlib
+import json
 import os
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Final, Literal
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from fastapi import HTTPException
 
 import litellm
-from litellm.proxy.guardrails.guardrail_hooks.zscaler_ai_guard import ZscalerAIGuard
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_endpoints import get_provider_specific_params
+from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
+from litellm.proxy.guardrails.guardrail_hooks.zscaler_ai_guard import ZscalerAIGuard, initialize_guardrail
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
-from litellm.types.utils import GenericGuardrailAPIInputs
+from litellm.types.guardrails import LitellmParams
+from litellm.types.utils import Delta, GenericGuardrailAPIInputs, ModelResponseStream, StreamingChoices
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
@@ -821,3 +830,248 @@ async def test_apply_guardrail_sends_request_user_in_execute_policy_body(
         "policyId": 1,
         **({"user": expected_body_user} if expected_body_user is not None else {}),
     }
+
+
+_SECRET: Final = "jane@example.com"
+_PIECES: Final = ("Hi", f" {_SECRET}", " is", " my", " work", " email", " for", " the", " report", ".")
+_EXECUTE_POLICY: Final = "/v1/detection/execute-policy"
+_EVENT_LOOP_TURNS: Final = 10_000
+_STREAMING_SETTINGS: Final = frozenset(
+    {
+        "streaming_sampling_rate",
+        "streaming_end_of_stream_only",
+        "streaming_buffer_until_moderated",
+        "streaming_buffer_release_on_scan",
+        "streaming_scan_in_background",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _Streamed:
+    text: str
+    error_frames: int
+    raised: HTTPException | None
+    scans: tuple[str, ...]
+
+
+def _chunk(content: str | None, finish_reason: str | None = None) -> ModelResponseStream:
+    return ModelResponseStream(
+        model="gpt-4o-mini",
+        choices=[StreamingChoices(index=0, delta=Delta(content=content), finish_reason=finish_reason)],
+    )
+
+
+async def _upstream() -> AsyncIterator[ModelResponseStream]:
+    for piece in _PIECES:
+        yield _chunk(piece)
+    yield _chunk(None, "stop")
+
+
+def _blocks_the_secret(content: str, _earlier: int) -> bool:
+    return _SECRET in content
+
+
+def _blocks_after_the_first_scan(_content: str, earlier: int) -> bool:
+    return earlier > 0
+
+
+async def _stream_through_ai_guard(
+    settings: Mapping[str, object],
+    blocked: Callable[[str, int], bool],
+    before_verdict: Callable[[int], Awaitable[None]] | None = None,
+    on_piece: Callable[[int], None] | None = None,
+) -> _Streamed:
+    """Stream `_PIECES` through a post_call guardrail built from config litellm_params against an in-process AI Guard."""
+    scans: Final[list[str]] = []
+
+    async def execute_policy(request: httpx.Request) -> httpx.Response:
+        content: Final = json.loads(request.content)["content"]
+        verdict: Final = "BLOCK" if blocked(content, len(scans)) else "ALLOW"
+        scans.append(content)
+        if before_verdict is not None:
+            await before_verdict(len(scans))
+        return httpx.Response(
+            200, json={"statusCode": 200, "action": verdict, "transactionId": "txn-1", "detectorResponses": {}}
+        )
+
+    guardrail: Final = initialize_guardrail(
+        LitellmParams(
+            guardrail="zscaler_ai_guard",
+            mode="post_call",
+            api_key="test_key",
+            api_base=f"http://ai-guard.test{_EXECUTE_POLICY}",
+            policy_id=1,
+            **settings,
+        ),
+        {"guardrail_name": "zscaler-streaming"},
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(execute_policy)),
+    )
+    texts: Final[list[str]] = []
+    frames: Final[list[bytes]] = []
+    try:
+        async for item in UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test", request_route="/chat/completions"),
+            response=_upstream(),
+            request_data={
+                "messages": [{"role": "user", "content": "contact?"}],
+                "guardrail_to_apply": guardrail,
+                "metadata": {"guardrails": ["zscaler-streaming"]},
+            },
+        ):
+            if isinstance(item, bytes):
+                frames.append(item)
+                continue
+            assert isinstance(item, ModelResponseStream), item
+            text = item.choices[0].delta.content or ""
+            if text:
+                texts.append(text)
+                if on_piece is not None:
+                    on_piece(len(texts))
+    except HTTPException as raised:
+        return _Streamed("".join(texts), len(frames), raised, tuple(scans))
+    return _Streamed("".join(texts), len(frames), None, tuple(scans))
+
+
+@pytest.mark.asyncio
+async def test_unset_streaming_settings_keep_the_sampled_live_stream() -> None:
+    streamed: Final = await _stream_through_ai_guard({}, _blocks_the_secret)
+
+    assert streamed.raised is None
+    assert streamed.text == "".join(_PIECES[:4])
+    assert streamed.error_frames == 1
+    assert streamed.scans == ("".join(_PIECES[:5]),)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"streaming_buffer_until_moderated": True},
+        {"streaming_buffer_until_moderated": "true"},
+        {"optional_params": {"streaming_buffer_until_moderated": True}},
+    ],
+    ids=["bool", "string", "nested"],
+)
+async def test_buffer_until_moderated_from_config_withholds_a_blocked_stream(settings: Mapping[str, object]) -> None:
+    streamed: Final = await _stream_through_ai_guard(settings, _blocks_the_secret)
+
+    assert streamed.text == ""
+    assert streamed.raised is not None and streamed.raised.status_code == 400
+    assert streamed.scans == ("".join(_PIECES),)
+
+
+@pytest.mark.asyncio
+async def test_end_of_stream_only_from_config_scans_the_finished_stream_once() -> None:
+    streamed: Final = await _stream_through_ai_guard({"streaming_end_of_stream_only": True}, _blocks_the_secret)
+
+    assert streamed.text == "".join(_PIECES)
+    assert streamed.error_frames == 1
+    assert streamed.scans == ("".join(_PIECES),)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"streaming_sampling_rate": 1},
+        {"streaming_sampling_rate": "1"},
+        {"optional_params": {"streaming_sampling_rate": 1}},
+        {"optional_params": {"streaming_sampling_rate": 5}, "streaming_sampling_rate": 1},
+        {"optional_params": {"streaming_sampling_rate": 1}, "streaming_sampling_rate": "abc"},
+        {"optional_params": {"streaming_sampling_rate": 1}, "streaming_sampling_rate": None},
+    ],
+    ids=["int", "string", "nested", "flat_wins_over_nested", "invalid_flat_keeps_nested", "null_flat_keeps_nested"],
+)
+async def test_sampling_rate_from_config_stops_the_stream_before_the_flagged_piece(
+    settings: Mapping[str, object],
+) -> None:
+    streamed: Final = await _stream_through_ai_guard(settings, _blocks_the_secret)
+
+    assert streamed.text == _PIECES[0]
+    assert streamed.error_frames == 1
+    assert streamed.scans == (_PIECES[0], "".join(_PIECES[:2]))
+
+
+@pytest.mark.asyncio
+async def test_release_on_scan_from_config_releases_only_the_passing_window() -> None:
+    streamed: Final = await _stream_through_ai_guard(
+        {"streaming_buffer_until_moderated": True, "streaming_buffer_release_on_scan": True},
+        _blocks_after_the_first_scan,
+    )
+
+    assert streamed.text == "".join(_PIECES[:5])
+    assert streamed.error_frames == 1
+    assert streamed.scans == ("".join(_PIECES[:5]), "".join(_PIECES))
+
+
+@pytest.mark.asyncio
+async def test_scan_in_background_from_config_streams_while_the_first_scan_is_pending() -> None:
+    every_piece_read: Final = asyncio.Event()
+    every_piece_read_before_first_verdict: Final[list[bool]] = []
+
+    def note_piece(count: int) -> None:
+        if count == len(_PIECES):
+            every_piece_read.set()
+
+    async def hold_first_scan(scan: int) -> None:
+        if scan > 1:
+            return
+        for _ in range(_EVENT_LOOP_TURNS):
+            if every_piece_read.is_set():
+                break
+            await asyncio.sleep(0)
+        every_piece_read_before_first_verdict.append(every_piece_read.is_set())
+
+    streamed: Final = await _stream_through_ai_guard(
+        {"streaming_scan_in_background": True},
+        lambda _content, _earlier: False,
+        before_verdict=hold_first_scan,
+        on_piece=note_piece,
+    )
+
+    assert every_piece_read_before_first_verdict == [True]
+    assert streamed.text == "".join(_PIECES)
+    assert streamed.raised is None and streamed.error_frames == 0
+    assert streamed.scans == ("".join(_PIECES[:5]), "".join(_PIECES))
+
+
+@pytest.mark.asyncio
+async def test_invalid_streaming_settings_keep_the_sampled_live_stream() -> None:
+    streamed: Final = await _stream_through_ai_guard(
+        {
+            "streaming_buffer_until_moderated": "maybe",
+            "streaming_end_of_stream_only": "maybe",
+            "streaming_sampling_rate": 0,
+            "streaming_buffer_release_on_scan": "maybe",
+            "streaming_scan_in_background": "maybe",
+        },
+        _blocks_the_secret,
+    )
+
+    assert streamed.raised is None
+    assert streamed.text == "".join(_PIECES[:4])
+    assert streamed.scans == ("".join(_PIECES[:5]),)
+
+
+def test_unset_streaming_settings_leave_every_consumer_default_in_place() -> None:
+    guardrail: Final = initialize_guardrail(
+        LitellmParams(guardrail="zscaler_ai_guard", mode="post_call", api_key="test_key", policy_id=1),
+        {"guardrail_name": "zscaler-unset"},
+    )
+    consumer_default: Final = object()
+
+    resolved: Final = {
+        name: UnifiedLLMGuardrails().resolve_streaming_flag(guardrail, name, consumer_default)
+        for name in _STREAMING_SETTINGS
+    }
+
+    assert [name for name, value in resolved.items() if value is not consumer_default] == []
+
+
+@pytest.mark.asyncio
+async def test_dashboard_lists_the_streaming_settings_for_zscaler() -> None:
+    zscaler: Final = (await get_provider_specific_params())["zscaler_ai_guard"]
+
+    assert isinstance(zscaler, dict)
+    assert set(zscaler["optional_params"]["fields"]) == _STREAMING_SETTINGS

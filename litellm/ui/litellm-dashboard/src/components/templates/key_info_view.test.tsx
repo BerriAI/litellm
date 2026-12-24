@@ -21,6 +21,7 @@ import { useModelAccessGroupNames } from "@/app/(dashboard)/hooks/models/useMode
 const editViewMocks = vi.hoisted(() => ({
   onSubmit: undefined as ((v: Record<string, any>) => Promise<void>) | undefined,
   editingMemberKeyAsTeamAdmin: undefined as boolean | undefined,
+  isViewOnly: undefined as boolean | undefined,
 }));
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }), usePathname: () => "/ui/alerts" }));
@@ -33,12 +34,15 @@ vi.mock("./key_edit_view", () => ({
   KeyEditView: ({
     onSubmit,
     editingMemberKeyAsTeamAdmin,
+    isViewOnly,
   }: {
     onSubmit: (v: Record<string, any>) => Promise<void>;
     editingMemberKeyAsTeamAdmin?: boolean;
+    isViewOnly?: boolean;
   }) => {
     editViewMocks.onSubmit = onSubmit;
     editViewMocks.editingMemberKeyAsTeamAdmin = editingMemberKeyAsTeamAdmin;
+    editViewMocks.isViewOnly = isViewOnly;
     return <div data-testid="key-edit-view-stub" />;
   },
 }));
@@ -242,6 +246,24 @@ describe("KeyInfoView", () => {
   const openMoreKeyActions = async () => {
     await userEvent.click(await screen.findByRole("button", { name: /more key actions/i }));
   };
+
+  it("shows each configured IP or network once in key settings", async () => {
+    vi.mocked(useAuthorized).mockReturnValue({ ...baseUseAuthorizedMock, userRole: "Admin" });
+    renderWithProviders(
+      <KeyInfoView
+        keyData={{ ...MOCK_KEY_DATA, allowed_ips: ["192.0.2.7", "2001:db8::/32", "192.0.2.7"] }}
+        onClose={() => {}}
+        keyId="test-key-id"
+        teams={[]}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+
+    expect(screen.getByText("Allowed IPs")).toBeVisible();
+    expect(screen.getByText("192.0.2.7")).toBeVisible();
+    expect(screen.getByText("2001:db8::/32")).toBeVisible();
+  });
 
   it("shows key-scoped auto-router usage as its own admin tab", async () => {
     vi.mocked(useAuthorized).mockReturnValue({ ...baseUseAuthorizedMock, userRole: "Admin" });
@@ -536,6 +558,38 @@ describe("KeyInfoView", () => {
       />,
     );
     expect(await within(await screen.findByTestId("key-other-settings")).findByText("test-tag")).toBeInTheDocument();
+  });
+
+  it("lists each model alias the key routes to its target model", async () => {
+    vi.mocked(useAuthorized).mockReturnValue(baseUseAuthorizedMock);
+
+    renderWithProviders(
+      <KeyInfoView
+        keyData={{ ...MOCK_KEY_DATA, aliases: { "team-fast": "gpt-4o-mini", "team-smart": "gpt-4o" } }}
+        onClose={() => {}}
+        keyId={"test-key-id"}
+        onKeyDataUpdate={() => {}}
+        teams={[]}
+      />,
+    );
+    const aliases = await screen.findByTestId("key-model-aliases");
+    expect(aliases).toHaveTextContent("team-fast -> gpt-4o-mini");
+    expect(aliases).toHaveTextContent("team-smart -> gpt-4o");
+  });
+
+  it("says no model aliases are configured for a key without aliases", async () => {
+    vi.mocked(useAuthorized).mockReturnValue(baseUseAuthorizedMock);
+
+    renderWithProviders(
+      <KeyInfoView
+        keyData={{ ...MOCK_KEY_DATA, aliases: {} }}
+        onClose={() => {}}
+        keyId={"test-key-id"}
+        onKeyDataUpdate={() => {}}
+        teams={[]}
+      />,
+    );
+    expect(await screen.findByTestId("key-model-aliases")).toHaveTextContent("No model aliases configured");
   });
 
   it("should not render tags in metadata textarea", async () => {
@@ -971,6 +1025,16 @@ describe("KeyInfoView", () => {
       expect(editViewMocks.editingMemberKeyAsTeamAdmin).toBe(false);
     });
 
+    it.each([true, false])("opens the edit form as view only %s for an admin session that is", async (isViewOnly) => {
+      vi.mocked(useAuthorized).mockReturnValue({ ...baseUseAuthorizedMock, userRole: "Admin", isViewOnly });
+
+      await renderAndOpenSettingsTab();
+
+      await userEvent.click(screen.getByRole("button", { name: /edit settings/i }));
+      expect(await screen.findByTestId("key-edit-view-stub")).toBeInTheDocument();
+      expect(editViewMocks.isViewOnly).toBe(isViewOnly);
+    });
+
     it("should show the Edit Settings button when the user is the key owner", async () => {
       vi.mocked(useAuthorized).mockReturnValue({
         ...baseUseAuthorizedMock,
@@ -1040,6 +1104,58 @@ describe("KeyInfoView", () => {
       await userEvent.click(screen.getByRole("button", { name: /edit settings/i }));
       expect(await screen.findByTestId("key-edit-view-stub")).toBeInTheDocument();
       expect(editViewMocks.editingMemberKeyAsTeamAdmin).toBe(true);
+    });
+
+    describe("for a user-role member of the key's team", () => {
+      const teamId = "test-team-id";
+      const memberUserId = "team-member-user";
+      const ownerlessTeamKey = { ...MOCK_KEY_DATA, team_id: teamId, user_id: null } as unknown as typeof MOCK_KEY_DATA;
+      const signInAsMemberOfTeamGranting = (teamMemberPermissions: string[]) => {
+        vi.mocked(useTeams).mockReturnValue({
+          teams: [
+            {
+              team_id: teamId,
+              team_alias: "Test Team",
+              models: [],
+              max_budget: null,
+              budget_duration: null,
+              tpm_limit: null,
+              rpm_limit: null,
+              organization_id: "org-1",
+              created_at: "2025-01-01T00:00:00Z",
+              keys: [],
+              members_with_roles: [{ user_id: memberUserId, role: "user" }],
+              team_member_permissions: teamMemberPermissions,
+              spend: 0,
+            },
+          ],
+          setTeams: vi.fn(),
+        });
+        vi.mocked(useAuthorized).mockReturnValue({
+          ...baseUseAuthorizedMock,
+          userId: memberUserId,
+          userRole: "Internal User",
+        });
+      };
+
+      it("should open the edit form, and keep Regenerate hidden, when the team grants /key/update", async () => {
+        signInAsMemberOfTeamGranting(["/key/info", "/key/update"]);
+
+        await renderAndOpenSettingsTab(ownerlessTeamKey);
+
+        expect(screen.queryByRole("button", { name: /regenerate/i })).not.toBeInTheDocument();
+        await userEvent.click(screen.getByRole("button", { name: /edit settings/i }));
+        expect(await screen.findByTestId("key-edit-view-stub")).toBeInTheDocument();
+        expect(editViewMocks.editingMemberKeyAsTeamAdmin).toBe(false);
+      });
+
+      it("should not show the Edit Settings button when the team does not grant /key/update", async () => {
+        signInAsMemberOfTeamGranting(["/key/info"]);
+
+        await renderAndOpenSettingsTab(ownerlessTeamKey);
+
+        expect(screen.queryByRole("button", { name: /edit settings/i })).not.toBeInTheDocument();
+      });
     });
   });
 

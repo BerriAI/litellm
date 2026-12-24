@@ -25,6 +25,12 @@ def get_default_encoding() -> "Tokenizer":
 _get_default_encoding = get_default_encoding
 
 
+def get_openai_tokenizer_encoding(model: str) -> "Tokenizer":
+    from litellm.litellm_core_utils.token_counter import openai_tokenizer_encoding
+
+    return openai_tokenizer_encoding(model)
+
+
 def _get_modified_max_tokens() -> "Callable[..., int | None]":
     from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
 
@@ -47,6 +53,12 @@ def get_messages_reach_token_count() -> "Callable[..., bool]":
 
 
 _get_messages_reach_token_count = get_messages_reach_token_count
+
+
+def get_message_has_media() -> "Callable[[object], bool]":
+    from litellm.litellm_core_utils.token_counter import message_has_media
+
+    return message_has_media
 
 
 _NOT_LOADED: Final = object()

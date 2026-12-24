@@ -14,6 +14,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import (
     CLI_SESSION_KEY_PREFIX,
+    JWT_SESSION_KEY_PREFIX,
     SPEND_LOG_KEY_METADATA_CACHE_MAX_ITEMS,
     SPEND_LOG_KEY_METADATA_CACHE_TTL,
     SPEND_LOG_KEY_METADATA_MISS_CACHE_TTL,
@@ -97,6 +98,7 @@ _SPEND_LOG_TRANSACTION_TIMEOUT: Final = timedelta(milliseconds=2 * SPEND_LOG_KEY
 
 _HASHED_JWT_PREFIX: Final = "hashed-jwt-"
 _CLI_SESSION_KEY_PREFIX: Final = f"{CLI_SESSION_KEY_PREFIX}-"
+_JWT_SESSION_KEY_PREFIX: Final = f"{JWT_SESSION_KEY_PREFIX}-"
 
 
 class KeyMetadataDict(TypedDict, total=False):
@@ -296,6 +298,10 @@ def _is_cli_session_key(api_key: str) -> bool:
     return api_key.startswith(_CLI_SESSION_KEY_PREFIX) and len(api_key) > len(_CLI_SESSION_KEY_PREFIX)
 
 
+def _is_jwt_session_key(api_key: str) -> bool:
+    return api_key.startswith(_JWT_SESSION_KEY_PREFIX) and len(api_key) > len(_JWT_SESSION_KEY_PREFIX)
+
+
 def _meta_with_user_details(
     api_key: str, meta: KeyMetadataDict, details: Mapping[str, _UserDetails]
 ) -> KeyMetadataDict:
@@ -344,7 +350,10 @@ async def recover_cli_session_key_metadata(
     missing_keys: AbstractSet[str],
 ) -> Mapping[str, KeyMetadataDict]:
     candidates: Final = MappingProxyType(
-        {key: key.removeprefix(_CLI_SESSION_KEY_PREFIX) for key in missing_keys if _is_cli_session_key(key)}
+        {
+            **{key: key.removeprefix(_CLI_SESSION_KEY_PREFIX) for key in missing_keys if _is_cli_session_key(key)},
+            **{key: key.removeprefix(_JWT_SESSION_KEY_PREFIX) for key in missing_keys if _is_jwt_session_key(key)},
+        }
     )
     if not candidates:
         return _EMPTY_KEY_METADATA

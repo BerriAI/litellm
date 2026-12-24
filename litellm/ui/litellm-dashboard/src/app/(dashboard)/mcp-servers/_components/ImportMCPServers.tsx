@@ -8,6 +8,7 @@ import { Alert, AlertTitle } from "@/components/shared/Alert";
 import { importMCPServers } from "@/components/networking";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
+import { ImportResult } from "./ImportMCPServers/ImportResult";
 import { type MCPConnectorImportResponse, parseConnectorConfig } from "./ImportMCPServers/mapper";
 import { connectorImportSchema } from "./ImportMCPServers/schema";
 
@@ -90,40 +91,7 @@ const ImportMCPServers: React.FC<ImportMCPServersProps> = ({ accessToken, open, 
               <AlertTitle>{parseError}</AlertTitle>
             </Alert>
           )}
-          {result && (
-            <div className="space-y-2 text-sm">
-              {result.imported.length > 0 && (
-                <div>
-                  <span className="font-semibold">{t("mcpServers.importMcpServers.result.imported")}</span>{" "}
-                  {result.imported.map((entry) => entry.alias || entry.name).join(", ")}
-                </div>
-              )}
-              {result.skipped.length > 0 && (
-                <div>
-                  <span className="font-semibold">{t("mcpServers.importMcpServers.result.skipped")}</span>
-                  <ul className="ml-4 list-disc">
-                    {result.skipped.map((entry) => (
-                      <li key={entry.name}>
-                        {entry.name}: {entry.reason}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              {result.errors.length > 0 && (
-                <div>
-                  <span className="font-semibold">{t("mcpServers.importMcpServers.result.failed")}</span>
-                  <ul className="ml-4 list-disc">
-                    {result.errors.map((entry) => (
-                      <li key={entry.name}>
-                        {entry.name}: {entry.error}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-          )}
+          {result && <ImportResult result={result} />}
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={handleClose} disabled={isImporting}>
               {t("mcpServers.importMcpServers.close")}

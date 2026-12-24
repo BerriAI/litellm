@@ -13,9 +13,12 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.core_helpers import iter_items, require_get, subscript
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.embedding.transformation import split_extra_body
+from litellm.llms.ollama.common_utils import OllamaError
 from litellm.types.mcp import has_header
 from litellm.types.utils import EmbeddingResponse
 
@@ -28,6 +31,25 @@ class TokenEncoder(Protocol):
 
 _DECODED_JSON: Final = TypeAdapter(object)
 _TOKEN_COUNT: Final = TypeAdapter(int)
+_NON_JSON_BODY_PREVIEW_CHARS: Final = 200
+
+
+def _decode_ollama_embedding_response(response: httpx.Response) -> object | OllamaError:
+    try:
+        return _DECODED_JSON.validate_python(response.json())
+    except ValueError:
+        verbose_logger.debug(
+            "Ollama embedding endpoint returned a non-JSON body starting with %r",
+            response.text[:_NON_JSON_BODY_PREVIEW_CHARS],
+        )
+        return OllamaError(
+            status_code=httpx.codes.BAD_GATEWAY,
+            message=(
+                f"Ollama embedding endpoint answered HTTP {response.status_code} with a body that is not JSON, "
+                "so api_base is probably a proxy or sign-in page and not Ollama's /api/embed"
+            ),
+            headers={},
+        )
 
 
 def _prepare_ollama_embedding_payload(
@@ -74,6 +96,7 @@ def _process_ollama_embedding_response(
     model_response.object = "list"
     model_response.data = output_data
     model_response.model = "ollama/" + model
+    set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "ollama/")
     model_response.usage = litellm.Usage(
         prompt_tokens=input_tokens,
         completion_tokens=0,
@@ -114,7 +137,9 @@ async def ollama_aembeddings(
         headers=dict(_ollama_embedding_headers(api_key, headers)),
         timeout=timeout,
     )
-    response_json: Final = _DECODED_JSON.validate_python(response.json())
+    response_json: Final = _decode_ollama_embedding_response(response)
+    if isinstance(response_json, OllamaError):
+        raise response_json
 
     return _process_ollama_embedding_response(
         response_json=response_json,
@@ -146,7 +171,9 @@ def ollama_embeddings(
         headers=dict(_ollama_embedding_headers(api_key, headers)),
         timeout=timeout,
     )
-    response_json: Final = _DECODED_JSON.validate_python(response.json())
+    response_json: Final = _decode_ollama_embedding_response(response)
+    if isinstance(response_json, OllamaError):
+        raise response_json
 
     return _process_ollama_embedding_response(
         response_json=response_json,

@@ -140,11 +140,19 @@ const noulAnswerSchema = z.looseObject({ type: z.literal("noul"), noul: probabil
 
 const choiceAnswerShape = {
   type: z.literal("choice"),
+  multiple: z.literal(false).optional(),
   choice: z.string(),
   confidence: probability.nullish(),
   probabilities,
 };
 const choiceAnswerSchema = z.looseObject(choiceAnswerShape);
+const multiChoiceAnswerShape = {
+  type: z.literal("choice"),
+  multiple: z.literal(true),
+  choices: z.array(z.string()),
+  probabilities,
+};
+const multiChoiceAnswerSchema = z.looseObject(multiChoiceAnswerShape);
 
 const scoreAnswerShape = {
   type: z.literal("score"),
@@ -161,7 +169,11 @@ export const systemOneResponseSchema = z.looseObject({
   model: nonEmptyString("playground.systemOne.schemas.modelNonEmpty").nullish(),
   answers: z.record(
     z.string(),
-    z.discriminatedUnion("type", [noulAnswerSchema, choiceAnswerSchema, scoreAnswerSchema]),
+    z.discriminatedUnion("type", [
+      noulAnswerSchema,
+      z.discriminatedUnion("multiple", [choiceAnswerSchema, multiChoiceAnswerSchema]),
+      scoreAnswerSchema,
+    ]),
   ),
   usage: z.looseObject({ input_tokens: tokenCount, output_tokens: tokenCount }).nullish(),
 });

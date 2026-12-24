@@ -19,16 +19,14 @@ from pydantic import ConfigDict, Field
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
+from litellm.cost.shared.rate_keys import get_cost_per_unit
+from litellm.cost.shared.token_cost import calculate_prompt_caching_savings, generic_cost_per_token
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
-from litellm.litellm_core_utils.llm_cost_calc.utils import (
-    calculate_prompt_caching_savings,
-    generic_cost_per_token,
-    get_cost_per_unit,
-)
 from litellm.types.integrations.anthropic_cache_control_hook import (
     GATEWAY_INJECTED_CACHE_METADATA_KEY,
     GATEWAY_INJECTED_FOR_EVERY_DEPLOYMENT,
 )
+from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -241,14 +239,15 @@ def _cost_of_usage(
 ) -> float | None:
     """What ``usage`` costs on ``model``, or ``None`` when the model has no pricing."""
     try:
-        if model.provider == "anthropic":
-            from litellm.llms.anthropic.cost_calculation import cost_per_token
+        if model.provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
+            from litellm.cost.chat.providers.anthropic import cost_per_token
 
             prompt_cost, completion_cost = cost_per_token(
                 model=model.model,
                 usage=usage,
                 service_tier=basis.service_tier,
                 model_info=model_info,
+                custom_llm_provider=model.provider,
             )
         else:
             prompt_cost, completion_cost = generic_cost_per_token(
@@ -366,10 +365,10 @@ def marks_gateway_injection(metadata: Mapping[str, object] | None, model_id: str
     return injected_deployment in (GATEWAY_INJECTED_FOR_EVERY_DEPLOYMENT, model_id)
 
 
-from litellm.litellm_core_utils.llm_cost_calc.cache_tokens import (  # noqa: E402  # re-export at the old path for existing importers
+from litellm.cost.shared.cache_tokens import (  # noqa: E402  # re-export at the old path for existing importers
     extract_cache_creation_tokens as extract_cache_creation_tokens,  # noqa: PLC0414  # explicit re-export marker
 )
-from litellm.litellm_core_utils.llm_cost_calc.cache_tokens import (  # noqa: E402  # re-export at the old path for existing importers
+from litellm.cost.shared.cache_tokens import (  # noqa: E402  # re-export at the old path for existing importers
     extract_cache_read_tokens as extract_cache_read_tokens,  # noqa: PLC0414  # explicit re-export marker
 )
 

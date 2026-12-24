@@ -9,6 +9,7 @@ use crate::{
     Error, ErrorDetail,
     anthropic::{
         beta_gated_fields::strip_beta_gated_request,
+        common_utils::strip_malformed_billing_metadata_from_system,
         messages::transformation::transform_messages_request,
     },
     base_llm::{
@@ -83,6 +84,12 @@ impl InvokeRequestSettings {
     fn allows_top_level_field(&self, field: &str) -> bool {
         BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS.contains(&field)
             || self.extra_allowed_top_level_fields.contains(&field)
+    }
+
+    fn forwards_context_management_edit(&self, edit: &str) -> bool {
+        self.context_management_edits
+            .iter()
+            .any(|(forwarded, _)| *forwarded == edit)
     }
 }
 
@@ -417,6 +424,51 @@ fn ensure_thinking_for_clear_thinking_context_management(
     Ok(true)
 }
 
+/// Port of Python's `BedrockMantleAnthropicMessagesConfig._adds_thinking_back_for_clear_thinking`.
+fn adds_thinking_back_for_clear_thinking(
+    request: &MessagesRequest,
+    context: &MessagesTransformContext,
+) -> Result<bool, Error> {
+    let context_management =
+        serde_json::to_value(&request.params.context_management).map_err(|error| {
+            Error::InvalidRequest(ErrorDetail::failed(
+                "Bedrock clear_thinking add-back check",
+                error,
+            ))
+        })?;
+    let max_tokens = match &request.params.max_tokens {
+        Some(Recognized::Known(max_tokens)) => Value::from(*max_tokens),
+        Some(Recognized::Unrecognized(max_tokens)) => max_tokens.clone(),
+        None => Value::Null,
+    };
+    let mut trial: Body = [
+        ("context_management".to_owned(), context_management),
+        ("max_tokens".to_owned(), max_tokens),
+    ]
+    .into_iter()
+    .collect();
+    ensure_thinking_for_clear_thinking_context_management(
+        &mut trial,
+        &request.model,
+        &context.thinking.capabilities,
+        &context.thinking.budgets,
+        false,
+    )
+}
+
+fn clear_thinking_edit_context(
+    request: &MessagesRequest,
+    context: &MessagesTransformContext,
+    settings: &InvokeRequestSettings,
+) -> Result<MessagesTransformContext, Error> {
+    if settings.forwards_context_management_edit(CLEAR_THINKING_EDIT)
+        && !adds_thinking_back_for_clear_thinking(request, context)?
+    {
+        return Ok(*context);
+    }
+    Ok(context.keeping_clear_thinking_edits())
+}
+
 /// Port of Python's `_remove_ttl_from_cache_control._sanitize_cache_control`.
 fn sanitize_cache_control(cache_control: &mut Value, supports_ttl: bool) {
     let Value::Object(cache_control) = cache_control else {
@@ -551,12 +603,23 @@ pub(crate) fn transform_anthropic_messages_request(
         serde_json::to_value(&request.params.thinking).ok().as_ref(),
     );
     let request = clamp_adaptive_reasoning_effort_for_bedrock(request, capabilities)?;
+    let edit_context = clear_thinking_edit_context(&request, context, settings)?;
     let request = normalize_system_role_messages(
-        transform_messages_request(request, context)?,
+        transform_messages_request(request, &edit_context)?,
         capabilities.supports_mid_conversation_system,
         context.drops_unsupported_params,
         settings.custom_llm_provider,
     );
+    let request = MessagesRequest {
+        params: MessagesOptionalParams {
+            system: request
+                .params
+                .system
+                .and_then(strip_malformed_billing_metadata_from_system),
+            ..request.params
+        },
+        ..request
+    };
     let mut body = to_body(&request)?;
     let shared_params = body.clone();
     if requested_display_updates {
@@ -1017,6 +1080,37 @@ mod tests {
     }
 
     #[rstest]
+    #[case::adaptive_thinking_the_model_cannot_take(
+        MessagesModelCapabilities { supports_reasoning: true, supports_output_config: true, ..Default::default() },
+        json!({"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}})
+    )]
+    #[case::reasoning_effort_none(
+        MessagesModelCapabilities { supports_reasoning: true, ..Default::default() },
+        json!({"reasoning_effort": "none"})
+    )]
+    fn clear_thinking_turns_thinking_back_on_after_thinking_is_turned_off(
+        #[case] capabilities: MessagesModelCapabilities,
+        #[case] params: Value,
+        #[values(false, true)] drop_params: bool,
+    ) {
+        let mut params = params;
+        params.as_object_mut().unwrap().insert(
+            "context_management".into(),
+            json!({"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}),
+        );
+        let (wire, _) = transformed_with(
+            hello("anthropic.claude-opus-4-5-20251101-v1:0", params),
+            &context(capabilities, drop_params),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            wire["thinking"],
+            json!({"type": "enabled", "budget_tokens": 1024})
+        );
+    }
+
+    #[rstest]
     #[case::non_list_edits_dropped(json!({"edits": "x"}), None, json!(null))]
     #[case::unsupported_edits_dropped(json!({"edits": [{"type": "clear_thinking_20251015"}]}), None, json!(null))]
     #[case::compact_kept(json!({"edits": [{"type": "compact_20260112"}]}), Some(json!({"edits": [{"type": "compact_20260112"}]})), json!(["compact-2026-01-12"]))]
@@ -1052,6 +1146,46 @@ mod tests {
             MessagesModelCapabilities::default(),
         );
         assert_eq!(wire.get("compaction").cloned(), expected);
+    }
+
+    #[rstest]
+    #[case::claude_code_attribution_stays(
+        "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;",
+        json!([
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;"},
+            {"type": "text", "text": "be terse"},
+            {"type": "text", "text": "x-anthropic-billing-header: private"},
+            {"type": "text", "text": "leading"}
+        ]),
+    )]
+    #[case::leading_billing_prefix_without_claude_code_fields_drops(
+        "x-anthropic-billing-header: team=qa",
+        json!([
+            {"type": "text", "text": "be terse"},
+            {"type": "text", "text": "x-anthropic-billing-header: private"},
+            {"type": "text", "text": "leading"}
+        ]),
+    )]
+    fn only_a_claude_code_billing_block_leads_the_bedrock_system_prompt(
+        #[case] billing: &str,
+        #[case] expected: Value,
+    ) {
+        let wire = transformed(
+            json!({
+                "model": "anthropic.claude-3",
+                "max_tokens": 10,
+                "system": [{"type": "text", "text": billing}, {"type": "text", "text": "be terse"}],
+                "messages": [
+                    {"role": "system", "content": [
+                        {"type": "text", "text": "x-anthropic-billing-header: private"},
+                        {"type": "text", "text": "leading"}
+                    ]},
+                    {"role": "user", "content": "hi"},
+                ],
+            }),
+            MessagesModelCapabilities::default(),
+        );
+        assert_eq!(wire["system"], expected);
     }
 
     #[test]

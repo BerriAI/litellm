@@ -236,10 +236,7 @@ pub fn decide(check: &Check) -> Decision {
                 token,
             )
         }
-        Check::KeySoft { spend, soft_budget } => match soft_budget {
-            Some(soft) if soft.value() != 0.0 && spend.value() >= soft.value() => Decision::Alert,
-            _ => Decision::Pass,
-        },
+        Check::KeySoft { spend, soft_budget } => decide_soft_budget(Some(spend), soft_budget),
         Check::TeamMax {
             spend,
             max_budget,

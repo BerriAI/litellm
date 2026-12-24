@@ -1,6 +1,7 @@
 import { copyToClipboard } from "@/utils/dataUtils";
 import { useState } from "react";
 import { Check, ChevronDown, ChevronRight, CircleAlert, Copy, Info } from "lucide-react";
+import { useRequestLogTimeZone } from "../request/RequestLogTimeZone";
 import moment from "moment";
 import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -107,6 +108,9 @@ export function LogDetailContent({
           type: errorInfo.error_class || "error",
           code: errorInfo.error_code || "unknown",
           param: null,
+          ...(errorInfo.provider_specific_fields && Object.keys(errorInfo.provider_specific_fields).length > 0
+            ? { provider_specific_fields: errorInfo.provider_specific_fields }
+            : {}),
         },
       };
     }
@@ -338,6 +342,14 @@ function ErrorDescription({ errorInfo }: { errorInfo: any }) {
           <span className="font-semibold">{t("logs.detail.content.errorMessage")}</span> {errorInfo.error_message}
         </div>
       )}
+      {errorInfo.provider_specific_fields && Object.keys(errorInfo.provider_specific_fields).length > 0 && (
+        <div className="mt-2">
+          <span className="font-semibold">{t("logs.detail.content.providerSpecificFields")}</span>
+          <pre className="mt-1 max-h-48 overflow-auto rounded bg-muted/60 p-2 font-mono text-xs whitespace-pre-wrap break-all">
+            {JSON.stringify(errorInfo.provider_specific_fields, null, 2)}
+          </pre>
+        </div>
+      )}
     </div>
   );
 }
@@ -487,6 +499,8 @@ function BatchResultsSection({ logEntry, metadata }: { logEntry: LogEntry; metad
 
 function MetricsSection({ logEntry, metadata }: { logEntry: LogEntry; metadata: Record<string, any> }) {
   const { t } = useTranslation();
+  const zone = useRequestLogTimeZone();
+  const formatTimestamp = (value: string) => moment(value).toISOString(zone === "local");
   const completionStartTime = logEntry.completionStartTime;
   const ttftMs =
     completionStartTime && completionStartTime !== logEntry.endTime
@@ -629,10 +643,10 @@ function MetricsSection({ logEntry, metadata }: { logEntry: LogEntry; metadata: 
             </DescriptionItem>
 
             <DescriptionItem label={t("logs.detail.metrics.startTime")}>
-              {moment(logEntry.startTime).format("YYYY-MM-DDTHH:mm:ss.SSS[Z]")}
+              {formatTimestamp(logEntry.startTime)}
             </DescriptionItem>
             <DescriptionItem label={t("logs.detail.metrics.endTime")}>
-              {moment(logEntry.endTime).format("YYYY-MM-DDTHH:mm:ss.SSS[Z]")}
+              {formatTimestamp(logEntry.endTime)}
             </DescriptionItem>
           </DescriptionList>
         </CardContent>

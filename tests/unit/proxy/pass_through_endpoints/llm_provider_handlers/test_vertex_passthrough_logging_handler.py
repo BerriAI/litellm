@@ -3,7 +3,7 @@ import base64
 import io
 import json
 import wave
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from typing import Final
 
@@ -12,7 +12,11 @@ import pytest
 from pydantic import ValidationError
 
 import litellm
-from litellm.litellm_core_utils.litellm_logging import Logging, resolve_vertex_location_for_cost
+from litellm.litellm_core_utils.litellm_logging import (
+    Logging,
+    get_standard_logging_object_payload,
+    resolve_vertex_location_for_cost,
+)
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
@@ -111,6 +115,123 @@ _UPLIFT_MODEL: Final = "gemini-regional-uplift-probe"
 _UPLIFT_INPUT_RATE: Final = 1e-06
 _UPLIFT_OUTPUT_RATE: Final = 4e-06
 _UPLIFT_MULTIPLIER: Final = 1.1
+
+
+_DECISIONS_MODEL: Final = "gemini-decisions-probe"
+_DECISIONS_INPUT_RATE: Final = 2e-06
+_DECISIONS_OUTPUT_RATE: Final = 5e-06
+
+
+def _logged_decisions_call(
+    monkeypatch: pytest.MonkeyPatch, route: str, usage: dict[str, object] | None, model: str = _DECISIONS_MODEL
+) -> tuple[object, dict[str, object]]:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"vertex_ai/{_DECISIONS_MODEL}",
+        {
+            "input_cost_per_token": _DECISIONS_INPUT_RATE,
+            "output_cost_per_token": _DECISIONS_OUTPUT_RATE,
+            "regional_endpoint_uplift_multiplier": _UPLIFT_MULTIPLIER,
+            "litellm_provider": "vertex_ai",
+            "mode": "decisions",
+        },
+    )
+    logging_obj: Final = Logging(
+        model="unknown",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-1",
+        function_id="fn-1",
+    )
+    logging_obj.optional_params = {}
+    reply: Final = {"answers": {"q": {"type": "noul", "noul": 0.9, "confidence": 0.9}}}
+    response: Final = httpx.Response(200, json=reply if usage is None else {**reply, "usage": usage})
+    logged: Final = PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
+        httpx_response=response,
+        response_body=response.json(),
+        request_body={"model": model, "input": "hi", "questions": {"q": {"type": "noul"}}},
+        logging_obj=logging_obj,
+        url_route=f"https://aiplatform.googleapis.com{route}",
+        result=response.text,
+        start_time=datetime(2026, 1, 1),
+        end_time=datetime(2026, 1, 1),
+        cache_hit=False,
+        custom_llm_provider="vertex_ai",
+    )
+    logged_response: Final = logged["standard_logging_response_object"]
+    logging_obj.model_call_details["litellm_params"] = {"api_base": f"https://aiplatform.googleapis.com{route}"}
+    return (
+        logged_response,
+        {
+            **logged["kwargs"],
+            "standard_logging_object": logged_response
+            and (
+                logged["kwargs"].get("standard_logging_object")
+                or get_standard_logging_object_payload(
+                    kwargs=logging_obj.model_call_details,
+                    init_response_obj=logged_response,
+                    start_time=datetime(2026, 1, 1),
+                    end_time=datetime(2026, 1, 1),
+                    logging_obj=logging_obj,
+                    status="success",
+                )
+            ),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "route, multiplier",
+    [
+        ("/v1/projects/p/locations/global/decisions", 1.0),
+        ("/v1beta1/projects/p/locations/global/decisions/", 1.0),
+        ("/v1/projects/p/locations/us-central1/decisions?alt=json", _UPLIFT_MULTIPLIER),
+    ],
+)
+def test_vertex_decisions_passthrough_logs_the_tokens_google_reported_and_their_cost(
+    monkeypatch: pytest.MonkeyPatch, route: str, multiplier: float
+) -> None:
+    response, kwargs = _logged_decisions_call(
+        monkeypatch, route, {"total_tokens": 88, "total_input_tokens": 85, "total_output_tokens": 3}
+    )
+
+    assert "answers" in json.loads(response["response"]), route
+    logged: Final = kwargs["standard_logging_object"]
+    assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (85, 3, 88)
+    assert "answers" in json.loads(logged["response"]["response"]), route
+    assert logged["api_base"].startswith("https://aiplatform.googleapis.com/"), route
+    assert logged["response_cost"] == pytest.approx(kwargs["response_cost"])
+    assert kwargs["model"] == _DECISIONS_MODEL
+    assert kwargs["custom_llm_provider"] == "vertex_ai"
+    assert kwargs["response_cost"] == pytest.approx(
+        (85 * _DECISIONS_INPUT_RATE + 3 * _DECISIONS_OUTPUT_RATE) * multiplier
+    ), route
+
+
+def test_vertex_decisions_passthrough_without_usage_logs_no_cost(monkeypatch: pytest.MonkeyPatch) -> None:
+    response, kwargs = _logged_decisions_call(monkeypatch, "/v1/projects/p/locations/global/decisions", None)
+
+    assert response is None
+    assert "response_cost" not in kwargs
+
+
+def test_vertex_decisions_passthrough_for_a_model_with_no_price_still_logs_its_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, kwargs = _logged_decisions_call(
+        monkeypatch,
+        "/v1/projects/p/locations/global/decisions",
+        {"total_input_tokens": 85, "total_output_tokens": 3},
+        model="gemini-decisions-unpriced-probe",
+    )
+
+    assert "answers" in json.loads(response["response"])
+    logged: Final = kwargs["standard_logging_object"]
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == (85, 3)
+    assert kwargs["model"] == "gemini-decisions-unpriced-probe"
+    assert "response_cost" not in kwargs
 
 
 @pytest.fixture
@@ -694,3 +815,283 @@ def test_streamed_interaction_is_billed_from_the_usage_on_its_completed_event(ur
     assert kwargs["response_cost"] > 0
     if provider == "vertex_ai":
         assert resolve_vertex_location_for_cost(provider, {}, logging_obj.optional_params, model) == "global"
+
+
+_LYRIA_MODEL: Final = "lyria-clip-probe"
+_LYRIA_CLIP_PRICE: Final = 0.25
+_LYRIA_TOKEN_RATE: Final = 1e-06
+_LYRIA_CLIP: Final = base64.b64encode(b"ID3 scripted mp3 frames").decode()
+
+
+@pytest.fixture
+def lyria_rate_card(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    rates: Final = {
+        "input_cost_per_token": _LYRIA_TOKEN_RATE,
+        "output_cost_per_token": _LYRIA_TOKEN_RATE,
+        "mode": "audio_speech",
+        "output_cost_per_image": _LYRIA_CLIP_PRICE,
+        "supported_audio_formats": ["mp3"],
+    }
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"vertex_ai/{_LYRIA_MODEL}",
+        {**rates, "litellm_provider": "vertex_ai", "vertex_ai_audio_api": "lyria_interactions"},
+    )
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{_LYRIA_MODEL}", {**rates, "litellm_provider": "gemini"})
+    litellm.get_model_info.cache_clear()
+    yield
+    litellm.get_model_info.cache_clear()
+
+
+def _lyria_generate_content_reply(clips: int) -> dict[str, object]:
+    audio: Final = [{"inlineData": {"mimeType": "audio/mpeg", "data": _LYRIA_CLIP}}] * clips
+    cover: Final = {"inlineData": {"mimeType": "image/png", "data": _LYRIA_CLIP}}
+    return {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": "<instrumental>"}, cover, *audio]},
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {"candidatesTokenCount": 533, "totalTokenCount": 533},
+        "modelVersion": _LYRIA_MODEL,
+    }
+
+
+def _lyria_interaction_reply(clips: int) -> dict[str, object]:
+    audio: Final = [{"data": _LYRIA_CLIP, "mime_type": "audio/mpeg", "type": "audio"}] * clips
+    return {
+        "status": "completed",
+        "outputs": [{"text": "[0.0:] lyrics", "type": "text"}, *audio],
+        "role": "model",
+        "object": "interaction",
+        "model": _LYRIA_MODEL,
+    }
+
+
+def _lyria_logged(url_route: str, reply: dict[str, object]) -> tuple[float, PassThroughEndpointLoggingTypedDict, str]:
+    logging_obj: Final = Logging(
+        model="unknown",
+        messages=[{"role": "user", "content": "a short guitar piece"}],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-1",
+        function_id="fn-1",
+    )
+    logging_obj.update_environment_variables(litellm_params={}, optional_params={})
+    response: Final = httpx.Response(200, json=reply)
+    result: Final = VertexPassthroughLoggingHandler.vertex_passthrough_handler(
+        httpx_response=response,
+        logging_obj=logging_obj,
+        url_route=url_route,
+        result=response.text,
+        start_time=datetime(2026, 1, 1),
+        end_time=datetime(2026, 1, 1),
+        cache_hit=False,
+        request_body={"model": _LYRIA_MODEL, "input": "a short guitar piece"},
+    )
+    logging_obj._process_hidden_params_and_response_cost(
+        result["result"], datetime(2026, 1, 1), datetime(2026, 1, 1), build_logging_payload=False
+    )
+    return logging_obj.model_call_details["response_cost"], result, logging_obj.model
+
+
+_LYRIA_GENERATE_CONTENT_ROUTE: Final = (
+    f"https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google/models/{_LYRIA_MODEL}"
+    ":generateContent"
+)
+
+
+@pytest.mark.parametrize("clips", [0, 1, 2])
+@pytest.mark.parametrize(
+    "url_route, reply_for",
+    [
+        (_LYRIA_GENERATE_CONTENT_ROUTE, _lyria_generate_content_reply),
+        (_INTERACTIONS_ROUTE, _lyria_interaction_reply),
+    ],
+    ids=["generateContent", "interactions"],
+)
+def test_vertex_lyria_passthrough_bills_the_clip_price_for_each_audio_clip_returned(
+    lyria_rate_card: None, url_route: str, reply_for: Callable[[int], dict[str, object]], clips: int
+) -> None:
+    reply: Final = reply_for(clips)
+
+    cost, result, logged_model = _lyria_logged(url_route, reply)
+
+    assert cost == pytest.approx(clips * _LYRIA_CLIP_PRICE)
+    assert (result["kwargs"]["response_cost"], result["kwargs"]["model"], logged_model) == (
+        pytest.approx(clips * _LYRIA_CLIP_PRICE),
+        _LYRIA_MODEL,
+        _LYRIA_MODEL,
+    )
+    assert result["kwargs"]["custom_llm_provider"] == "vertex_ai"
+
+
+def test_lyria_generate_content_on_the_gemini_api_host_keeps_token_pricing(lyria_rate_card: None) -> None:
+    cost, _, _ = _lyria_logged(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{_LYRIA_MODEL}:generateContent",
+        _lyria_generate_content_reply(1),
+    )
+
+    assert cost == pytest.approx(533 * _LYRIA_TOKEN_RATE)
+
+
+_LYRIA_USAGE: Final = {
+    "total_tokens": 542,
+    "total_input_tokens": 9,
+    "input_tokens_by_modality": [{"modality": "text", "tokens": 9}],
+    "total_output_tokens": 533,
+    "output_tokens_by_modality": [{"modality": "audio", "tokens": 533}],
+}
+
+
+def test_vertex_lyria_interaction_with_usage_keeps_the_usage_and_bills_per_clip(lyria_rate_card: None) -> None:
+    cost, result, _ = _lyria_logged(_INTERACTIONS_ROUTE, {**_lyria_interaction_reply(2), "usage": _LYRIA_USAGE})
+
+    response: Final = result["result"]
+    assert isinstance(response, ModelResponse), response
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (9, 533)
+    assert cost == pytest.approx(2 * _LYRIA_CLIP_PRICE)
+    assert result["kwargs"]["custom_llm_provider"] == "vertex_ai"
+
+
+@pytest.mark.parametrize("use_steps", [False, True], ids=["outputs", "steps"])
+def test_vertex_lyria_bills_only_model_audio_with_a_payload(lyria_rate_card: None, use_steps: bool) -> None:
+    audio: Final = {"type": "audio", "data": _LYRIA_CLIP}
+    other_audio: Final = {"type": "audio", "uri": "gs://test-bucket/music.mp3"}
+    empty: Final = {"type": "audio"}
+    response_content: Final = (
+        {
+            "steps": [
+                {"type": "user_input", "content": [audio]},
+                {"type": "model_output", "content": [empty, audio]},
+                {"type": "model_output", "content": [other_audio]},
+            ]
+        }
+        if use_steps
+        else {"outputs": [empty, audio, other_audio]}
+    )
+    cost, _, _ = _lyria_logged(_INTERACTIONS_ROUTE, {"model": _LYRIA_MODEL, "status": "completed", **response_content})
+
+    assert cost == pytest.approx(2 * _LYRIA_CLIP_PRICE)
+
+
+def test_lyria_interaction_on_the_gemini_api_keeps_token_pricing(lyria_rate_card: None) -> None:
+    logging_obj: Final = Logging(
+        model="unknown",
+        messages=[{"role": "user", "content": "a short guitar piece"}],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-1",
+        function_id="fn-1",
+    )
+    logging_obj.update_environment_variables(litellm_params={}, optional_params={})
+
+    result: Final = VertexPassthroughLoggingHandler.interactions_passthrough_handler(
+        httpx_response=httpx.Response(200, json={**_lyria_interaction_reply(1), "usage": _LYRIA_USAGE}),
+        request_body={"model": _LYRIA_MODEL, "input": "a short guitar piece"},
+        logging_obj=logging_obj,
+        kwargs={},
+        start_time=datetime(2026, 1, 1),
+        end_time=datetime(2026, 1, 1),
+        custom_llm_provider="gemini",
+        vertex_location=None,
+    )
+
+    assert result["kwargs"]["response_cost"] == pytest.approx((9 + 533) * _LYRIA_TOKEN_RATE)
+    assert result["kwargs"]["custom_llm_provider"] == "gemini"
+
+
+@pytest.mark.parametrize("clips", [0, 2])
+def test_vertex_lyria_stream_generate_content_bills_audio_parts_across_events(
+    lyria_rate_card: None, clips: int
+) -> None:
+    cost: Final = _cost_the_logger_records_for(
+        _LYRIA_GENERATE_CONTENT_ROUTE.replace(":generateContent", ":streamGenerateContent"),
+        stream=True,
+        reply={},
+        stream_events=[_lyria_generate_content_reply(0), *[_lyria_generate_content_reply(1)] * clips],
+    )
+    assert cost == pytest.approx(clips * _LYRIA_CLIP_PRICE)
+
+
+@pytest.mark.parametrize("events", ["content", "step"])
+@pytest.mark.parametrize("with_usage", [False, True])
+def test_vertex_lyria_stream_interactions_bills_audio_outputs_once_across_deltas(
+    lyria_rate_card: None, with_usage: bool, events: str
+) -> None:
+    now: Final = datetime(2026, 1, 1)
+    logging_obj: Final = Logging(
+        model=_LYRIA_MODEL,
+        messages=[],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=now,
+        litellm_call_id="lyria-stream",
+        function_id="fn",
+    )
+    logging_obj.update_environment_variables(litellm_params={}, optional_params={})
+
+    def start(index: int) -> bytes:
+        if events == "step":
+            return _interactions_sse("step.start", {"index": index, "step": {"type": "model_output"}})
+        return _interactions_sse("content.start", {"index": index, "content": {"type": "audio"}})
+
+    def delta(index: int) -> bytes:
+        return _interactions_sse(f"{events}.delta", {"index": index, "delta": {"type": "audio", "data": _LYRIA_CLIP}})
+
+    def stop(index: int) -> bytes:
+        return _interactions_sse(f"{events}.stop", {"index": index})
+
+    step_events: Final = (
+        [
+            _interactions_sse("step.start", {"index": 0, "step": {"type": "user_input"}}),
+            delta(0),
+            stop(0),
+            _interactions_sse(
+                "step.start",
+                {"index": 5, "step": {"type": "model_output", "content": [{"type": "audio", "data": _LYRIA_CLIP}] * 2}},
+            ),
+            stop(5),
+        ]
+        if events == "step"
+        else []
+    )
+    expected_cost: Final = (4 if events == "step" else 2) * _LYRIA_CLIP_PRICE
+    interaction: Final = {"model": _LYRIA_MODEL, **({"usage": _LYRIA_USAGE} if with_usage else {})}
+    result, kwargs = PassThroughStreamingHandler._build_passthrough_logging_result(
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route=_INTERACTIONS_ROUTE,
+        request_body={"model": _LYRIA_MODEL, "stream": True},
+        endpoint_type=HttpPassThroughEndpointHelpers.get_endpoint_type(_INTERACTIONS_ROUTE, "vertex_ai"),
+        start_time=now,
+        end_time=now,
+        model=_LYRIA_MODEL,
+        raw_bytes=[
+            *step_events,
+            start(1),
+            _interactions_sse(f"{events}.delta", {"index": 1, "delta": {"type": "text", "text": "lyrics"}}),
+            delta(1),
+            start(2),
+            delta(2),
+            delta(1),
+            stop(2),
+            stop(1),
+            start(3),
+            stop(3),
+            start(4),
+            delta(4),
+            _interactions_sse(
+                "interaction.completed" if events == "step" else "interaction.complete", {"interaction": interaction}
+            ),
+        ],
+    )
+    assert kwargs["response_cost"] == pytest.approx(expected_cost)
+    assert kwargs["custom_llm_provider"] == "vertex_ai"
+    if with_usage:
+        assert isinstance(result, ModelResponse)
+        assert result.usage.total_tokens == _LYRIA_USAGE["total_tokens"]
+        assert logging_obj.response_cost_calculator(result=result) == pytest.approx(expected_cost)
