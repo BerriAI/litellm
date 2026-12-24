@@ -1320,6 +1320,30 @@ class _AddBlockedUntilReleased(_DeleteThenAddKeyringModule):
             self.taken_back.set()
 
 
+class _LoginSavedDuringTheTakeBack(_AddBlockedUntilReleased):
+    """The same keychain, where another `lite` process saves a new login under the credential lock just as the
+    timed-out renewal reads back the entry it would take back."""
+
+    def __init__(self):
+        super().__init__()
+        self.reads_after_release = 0
+        self.login_saved = threading.Event()
+
+    def get_password(self, service_name, username):
+        value = super().get_password(service_name, username)
+        if username == self.block_account and self.release.is_set():
+            self.reads_after_release += 1
+            if self.reads_after_release == 2:
+                threading.Thread(target=self._save_a_login, daemon=True).start()
+                self.login_saved.wait(0.3)
+        return value
+
+    def _save_a_login(self):
+        with cli_token_lock():
+            self.entries[KEYRING_ACCOUNT] = "a new login"
+        self.login_saved.set()
+
+
 class _NeverAnsweringKeyringModule(_FakeKeyringModule):
     """A keychain whose writes block instead of returning, the way macOS does under a HOME that
     has no usable login keychain."""
@@ -1752,6 +1776,21 @@ class TestARenewalStoppedMidSave:
 
         assert fake.taken_back.wait(5)
         assert fake.entries == {}
+
+    @pytest.mark.timeout(30)
+    def test_taking_back_a_late_write_never_removes_a_login_saved_in_the_meantime(
+        self, isolated_home, install_fake_keyring
+    ):
+        """A `lite login` in another process saves under the credential lock, so the take-back holds it too."""
+        fake = install_fake_keyring(_LoginSavedDuringTheTakeBack())
+        save_cli_token(_about_to_expire(), vault=KeyringVault())
+        fake.block_account = KEYRING_ACCOUNT
+
+        save_cli_token(_renewed(), vault=KeyringVault(preflight_timeout_seconds=0.2), renewal=True)
+        fake.release.set()
+
+        assert fake.login_saved.wait(5)
+        assert fake.entries[KEYRING_ACCOUNT] == "a new login"
 
     def test_a_logout_afterwards_leaves_no_credential_behind(self, isolated_home, renewal_stopped_at):
         fake = renewal_stopped_at(("deleted", KEYRING_ACCOUNT))

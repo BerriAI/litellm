@@ -279,7 +279,11 @@ def _store_unless_given_up(api: KeyringApi, account: str, value: str, given_up: 
 
 
 def _take_back(api: KeyringApi, account: str, value: str) -> None:
-    with suppress(Exception):
+    """Remove a write that landed after the renewal gave up, under the lock every other credential write holds,
+    so a login saved in the meantime is never the one removed."""
+    from litellm.litellm_core_utils.cli_token_utils import cli_token_lock
+
+    with suppress(Exception), cli_token_lock():
         if api.get_password(KEYRING_SERVICE, account) == value:
             api.delete_password(KEYRING_SERVICE, account)
 
