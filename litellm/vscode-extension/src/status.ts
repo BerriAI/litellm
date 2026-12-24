@@ -72,6 +72,7 @@ export class StatusController implements vscode.Disposable {
   private budgetRead: BudgetRead | undefined;
   private seatRead: SeatRead | undefined;
   private pendingBudget: Cancel | undefined;
+  private renderedRoot: string | undefined;
 
   constructor(private readonly deps: StatusDeps) {
     this.item.name = "LiteLLM";
@@ -96,6 +97,9 @@ export class StatusController implements vscode.Disposable {
   recordRequest(summary: RequestSummary): void {
     if (summary.answered) {
       this.lastRequest = { model: summary.model, answeredBy: summary.answeredBy, cost: summary.cost };
+      if (this.renderedRoot !== undefined) {
+        this.renderSignedIn(this.deps.settings.current(), this.renderedRoot);
+      }
     }
     this.scheduleBudgetRefresh();
   }
@@ -185,18 +189,21 @@ export class StatusController implements vscode.Disposable {
   }
 
   private renderBlocked(message: string): void {
+    this.renderedRoot = undefined;
     this.item.text = "LiteLLM: Policy error";
     this.item.tooltip = message;
     this.item.command = Commands.showLog;
   }
 
   private renderSignedOut(): void {
+    this.renderedRoot = undefined;
     this.item.text = "LiteLLM: Sign in";
     this.item.tooltip = "Sign in to your company's LiteLLM AI Gateway";
     this.item.command = Commands.signIn;
   }
 
   private renderSignedIn(settings: EffectiveSettings, root: string): void {
+    this.renderedRoot = root;
     this.item.text = statusBarText(this.account);
     this.item.tooltip = tooltipLines({
       gateway: root,

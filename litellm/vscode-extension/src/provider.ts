@@ -83,6 +83,12 @@ export interface ProviderDeps {
   readonly ready: () => Promise<void>;
 }
 
+interface Rejection {
+  readonly root: string;
+  readonly apiKey: string | undefined;
+  readonly notice: FailureNotice;
+}
+
 interface UsedCredential {
   readonly apiKey: string;
   readonly mode: StoredSession["kind"];
@@ -209,10 +215,15 @@ const withAbortSignal = async <T>(token: vscode.CancellationToken, run: (signal:
 export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<LiteLLMModel>, vscode.Disposable {
   private readonly changeEmitter = new vscode.EventEmitter<void>();
   private readonly inputsSubscription: Subscription;
+  private lastSessionModels: readonly LiteLLMModel[] = [];
+  private lastRejection: Rejection | undefined;
   readonly onDidChangeLanguageModelChatInformation = this.changeEmitter.event;
 
   constructor(private readonly deps: ProviderDeps) {
     this.inputsSubscription = deps.onDidChangeInputs((change) => {
+      if (change === "signed_in") {
+        this.lastRejection = undefined;
+      }
       if (change !== "session_ended") {
         this.refresh();
       }
@@ -235,10 +246,14 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     await this.deps.ready();
     const blocked = this.deps.connection().blocked;
     if (blocked !== undefined) {
+      if (options.configuration === undefined && this.lastSessionModels.length > 0) {
+        return [...this.lastSessionModels];
+      }
       throw new Error(blocked);
     }
     if (options.configuration === undefined) {
-      return this.sessionModels(token);
+      this.lastSessionModels = await this.sessionModels(token);
+      return [...this.lastSessionModels];
     }
     const configured = gatewayConfigFrom(options.configuration);
     if (configured.kind === "unconfigured") {
@@ -300,14 +315,13 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     }
     if (called.kind === "signed_out") {
       if (called.renewalFailed) {
-        this.deps.notifier.error(SIGNED_OUT_NOTICE);
+        this.noticeOnce(root, undefined, SIGNED_OUT_NOTICE);
       }
       return [];
     }
     const rejection = sessionRejection(called.value);
     if (rejection !== undefined) {
-      await this.deps.sessions.endSession(root, called.apiKey);
-      this.deps.notifier.error(signedOutNotice(called.mode, rejection.reason));
+      await this.rejectSession(root, { apiKey: called.apiKey, mode: called.mode }, rejection.reason);
       return [];
     }
     return modelsFrom(called.value, { kind: "session", gatewayRoot: root });
@@ -414,7 +428,9 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       case "refused":
         return new Error(opened.message);
       case "signed_out":
-        return this.surface(model, { kind: "signed_out", expired: false, reason: undefined });
+        return this.lastRejection?.root === route.gatewayRoot
+          ? new Error(this.lastRejection.notice.message)
+          : this.surface(model, { kind: "signed_out", expired: false, reason: undefined });
       case "renewal_unavailable":
         return this.surface(model, { kind: "renewal_unavailable", reason: opened.reason });
       case "rejected":
@@ -430,13 +446,21 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     if (failure.kind !== "signed_out") {
       return this.surface(model, failure);
     }
-    await this.deps.sessions.endSession(route.gatewayRoot, credential.apiKey);
-    return this.notify(signedOutNotice(credential.mode, failure.reason));
+    return new Error((await this.rejectSession(route.gatewayRoot, credential, failure.reason)).message);
   }
 
-  private notify(notice: FailureNotice): Error {
+  private async rejectSession(root: string, credential: UsedCredential, reason: string | undefined): Promise<FailureNotice> {
+    await this.deps.sessions.endSession(root, credential.apiKey);
+    return this.noticeOnce(root, credential.apiKey, signedOutNotice(credential.mode, reason));
+  }
+
+  private noticeOnce(root: string, apiKey: string | undefined, notice: FailureNotice): FailureNotice {
+    if (this.lastRejection?.root === root && this.lastRejection.apiKey === apiKey) {
+      return this.lastRejection.notice;
+    }
+    this.lastRejection = { root, apiKey, notice };
     this.deps.notifier.error(notice);
-    return new Error(notice.message);
+    return notice;
   }
 
   private surface(model: LiteLLMModel, failure: GatewayFailure): Error {

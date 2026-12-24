@@ -189,3 +189,13 @@ describe("StatusController gateway reads", () => {
     expect(item.tooltip).toBe(message);
   });
 });
+
+describe("the last request in the tooltip", () => {
+  it("shows the answer's model and cost as soon as the request finishes, before the throttled budget read", async () => {
+    const { controller, item, scheduled } = statusFor(new SwitchableSessions({ kind: "key", apiKey: "sk-first" }));
+    await controller.refresh();
+    controller.recordRequest({ model: "copilot-gpt-5", answeredBy: "claude-sonnet-4-5", answered: true, cost: 0.18 });
+    expect(item.tooltip).toContain("Last request: claude-sonnet-4-5 instead of copilot-gpt-5, $0.18");
+    expect(scheduled.every((task) => task.delayMs > 0)).toBe(true);
+  });
+});

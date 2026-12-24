@@ -938,12 +938,9 @@ describe("a mid-chat rejection with the real session store", () => {
     expect(await sessions.session(SESSION_ROOT)).toBeUndefined();
     expect(fired).toEqual([]);
 
-    await expect(collect(provider, target).run).rejects.toThrow("You were signed out of LiteLLM. Your chat is kept");
+    await expect(collect(provider, target).run).rejects.toThrow("Your LiteLLM key was rejected: Authentication Error, Key is blocked.");
     expect(client.streamRequests).toHaveLength(1);
-    expect(errors.map((notice) => notice.message)).toEqual([
-      "Your LiteLLM key was rejected: Authentication Error, Key is blocked.",
-      SIGNED_OUT_NOTICE.message,
-    ]);
+    expect(errors.map((notice) => notice.message)).toEqual(["Your LiteLLM key was rejected: Authentication Error, Key is blocked."]);
 
     await sessions.save(SESSION_ROOT, { kind: "key", apiKey: "sk-new" });
     expect(fired).toHaveLength(1);
@@ -1145,5 +1142,87 @@ describe("waiting for the first policy read", () => {
     await expect(request).rejects.toThrow("manages the LiteLLM connection");
     expect(client.listCalls).toEqual([]);
     expect(client.streamRequests).toEqual([]);
+  });
+});
+
+describe("one notice per rejected key", () => {
+  const blockedBody = JSON.stringify({ error: { message: "Authentication Error, Key is blocked.", type: "auth_error", param: null, code: "401" } });
+  const keyRejected = "Your LiteLLM key was rejected: Authentication Error, Key is blocked.";
+
+  it("toasts once when VS Code lists the models first and the chat request follows, and the chat line names the key", async () => {
+    const client: GatewayClient = {
+      listModelGroups: async () => ({ kind: "http_error", status: 401, body: blockedBody }),
+      listModelGroupsAsBefore: async () => modelGroups,
+      streamChatCompletion: async () => {
+        throw gatewayError(401, "auth_error", "Authentication Error, Key is blocked.");
+      },
+    };
+    const sessions = new FakeSessions("sk-blocked", undefined, "key");
+    const { provider, errors } = harness({ gateway: client, sessions });
+    expect(await provider.provideLanguageModelChatInformation(prepare(undefined), token())).toEqual([]);
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(keyRejected);
+    expect(errors.map((notice) => notice.message)).toEqual([keyRejected]);
+  });
+
+  it("toasts once when the chat request is rejected first and VS Code lists the models after", async () => {
+    const client: GatewayClient = {
+      listModelGroups: async () => ({ kind: "http_error", status: 401, body: blockedBody }),
+      listModelGroupsAsBefore: async () => modelGroups,
+      streamChatCompletion: async () => {
+        throw gatewayError(401, "auth_error", "Authentication Error, Key is blocked.");
+      },
+    };
+    const sessions = new FakeSessions("sk-blocked", undefined, "key");
+    const { provider, errors } = harness({ gateway: client, sessions });
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(keyRejected);
+    expect(await provider.provideLanguageModelChatInformation(prepare(undefined), token())).toEqual([]);
+    expect(errors.map((notice) => notice.message)).toEqual([keyRejected]);
+  });
+
+  it("toasts again for a key pasted after a new sign-in", async () => {
+    const client: GatewayClient = {
+      listModelGroups: async () => ({ kind: "http_error", status: 401, body: blockedBody }),
+      listModelGroupsAsBefore: async () => modelGroups,
+      streamChatCompletion: async () => {
+        throw gatewayError(401, "auth_error", "Authentication Error, Key is blocked.");
+      },
+    };
+    const sessions = new FakeSessions("sk-blocked", undefined, "key");
+    const { provider, errors, inputs } = harness({ gateway: client, sessions });
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(keyRejected);
+    sessions.rotate("sk-also-blocked");
+    inputs.fire("signed_in");
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(keyRejected);
+    expect(errors).toHaveLength(2);
+  });
+});
+
+describe("a policy that breaks after this window listed models", () => {
+  const blocked = "Your organization's LiteLLM policy at /etc/litellm/vscode-policy.json could not be read (litellm.lockConnection must be true or false, not \"true\"). Ask your admin to fix it";
+
+  it("keeps the session's last models so a chat request fails with the policy reason and sends nothing", async () => {
+    const client = fakeGateway();
+    const policy = { blocked: undefined as string | undefined };
+    const { provider } = harness({
+      gateway: client,
+      sessions: new FakeSessions("sso"),
+      connection: () => ({ blocked: policy.blocked, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
+    });
+    const [listed] = await provider.provideLanguageModelChatInformation(prepare(undefined), token());
+    policy.blocked = blocked;
+    const kept = await provider.provideLanguageModelChatInformation(prepare(undefined), token());
+    expect(kept.map((entry) => entry.id)).toEqual(["gpt-5.6"]);
+    expect(client.listCalls).toHaveLength(1);
+    await expect(collect(provider, listed).run).rejects.toThrow(blocked);
+    expect(client.streamRequests).toEqual([]);
+    await expect(provider.provideLanguageModelChatInformation(prepare({ baseUrl: SESSION_ROOT, apiKey: "sk" }), token())).rejects.toThrow(blocked);
+  });
+
+  it("throws the reason from listing when this window never listed any session models", async () => {
+    const { provider } = harness({
+      sessions: new FakeSessions("sso"),
+      connection: () => ({ blocked, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
+    });
+    await expect(provider.provideLanguageModelChatInformation(prepare(undefined), token())).rejects.toThrow(blocked);
   });
 });
