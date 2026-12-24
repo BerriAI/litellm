@@ -502,3 +502,14 @@ async def test_a_blocking_entry_scan_reaches_the_requests_logger() -> None:
     assert logging_obj.litellm_params["metadata"] == {
         "standard_logging_guardrail_information": [{"status": "guardrail_intervened"}]
     }
+
+
+@pytest.mark.asyncio
+async def test_an_entry_scan_leaves_the_requests_own_metadata_objects_in_place() -> None:
+    reservation: Final = {"reserved_spend": 0.006, "callback_bound": False}
+    request: Final = _request(
+        metadata={"user_api_key_budget_reservation": reservation}, fallbacks=[_entry("backup", CLEAN_MESSAGES)]
+    )
+    rebuilt: Final = await scan_request_fallback_entries(request, _RecordingScanner())
+    assert rebuilt["metadata"]["user_api_key_budget_reservation"] is reservation
+    assert rebuilt["metadata"]["applied_guardrails"] == ["fake"]

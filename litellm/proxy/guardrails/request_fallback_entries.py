@@ -29,6 +29,7 @@ from litellm.types.router import LiteLLMParamsTypedDict
 
 EntryScanner: TypeAlias = Callable[[dict[str, object]], Awaitable[Mapping[str, object] | None]]
 EntryMapper: TypeAlias = Callable[[Mapping[str, object]], Mapping[str, object]]
+EntryRenderer: TypeAlias = Callable[[dict[str, object]], Awaitable[None]]
 
 _TARGET_LIST_FIELD: Final = "fallbacks"
 _EXTRA_BODY_FIELD: Final = "extra_body"
@@ -58,8 +59,10 @@ _GUARDRAIL_SELECTION_FIELDS: Final = frozenset(
 )
 _KEPT_FROM_ENTRY: Final = _GUARDRAIL_SELECTION_FIELDS | frozenset(REQUEST_FALLBACK_FIELDS)
 _LEFT_OUT_OF_EVERY_SCAN: Final = frozenset((*REQUEST_FALLBACK_FIELDS, *_NESTED_SOURCE_FIELDS, "litellm_logging_obj"))
-_COPIED_FIELDS: Final = PRE_CALL_CONTENT_KEYS | frozenset(_METADATA_FIELDS)
 _GUARDRAIL_LOG_KEYS: Final = ("standard_logging_guardrail_information", PRE_CALL_EXECUTED_GUARDRAILS_KEY)
+_TEMPLATE_FIELDS: Final = frozenset(
+    {"prompt_id", "prompt_variables", "prompt_label", "prompt_version", "prompt_environment"}
+)
 MAX_SCANNED_FALLBACK_ENTRIES: Final = 25
 _SNAPSHOT: Final = TypeAdapter(dict[str, object])
 
@@ -152,6 +155,10 @@ def has_content_fallback_entries(request: Mapping[str, object]) -> bool:
     return any(_needs_scan(target) for target in _request_fallback_targets(request))
 
 
+def has_fallback_entry_templates(request: Mapping[str, object]) -> bool:
+    return any("prompt_id" in target for target in _request_fallback_targets(request))
+
+
 def _mapped_target(target: object, mapper: EntryMapper) -> object:
     entry: Final = as_str_mapping(target)
     return target if entry is None else mapper(entry)
@@ -210,10 +217,14 @@ def _log_records_with_scan(
     }
 
 
+def _set_by_scan(request_bucket: Mapping[str, object], key: str, value: object) -> bool:
+    return key not in _GUARDRAIL_LOG_KEYS and (key not in request_bucket or value is not request_bucket[key])
+
+
 def _adopted_bucket(
     request_bucket: Mapping[str, object], scanned_bucket: Mapping[str, object], with_log_records: bool
 ) -> Mapping[str, object]:
-    state: Final = {key: value for key, value in scanned_bucket.items() if key not in _GUARDRAIL_LOG_KEYS}
+    state: Final = {key: value for key, value in scanned_bucket.items() if _set_by_scan(request_bucket, key, value)}
     return {**state, **(_log_records_with_scan(request_bucket, scanned_bucket) if with_log_records else {})}
 
 
@@ -242,22 +253,39 @@ def _adopt_scan_metadata(
             _adopt_scan_bucket(request, field, scanned_bucket, with_log_records)
 
 
-async def _scan_once(
-    request: dict[str, object],  # mutable-ok: the proxy request payload guardrails keep their state in
-    overlay: Mapping[str, object],
-    scanner: EntryScanner,
-    left_out: frozenset[str] = frozenset(),
-) -> _Scanned:
+def _scan_bucket(bucket: object) -> object:
+    fields: Final = as_str_mapping(bucket)
+    if fields is None:
+        return bucket
+    logs: Final = {
+        key: list(log) for key in _GUARDRAIL_LOG_KEYS if (log := as_object_list(fields.get(key))) is not None
+    }
+    return {**fields, **logs}
+
+
+def _scan_input(
+    request: Mapping[str, object], overlay: Mapping[str, object], left_out: frozenset[str]
+) -> dict[str, object]:  # mutable-ok: the payload a guardrail scan reads and edits
     copied: Final = {key: copy.deepcopy(value) for key, value in overlay.items()}
     base: Final = {
         key: value
         for key, value in request.items()
         if key not in copied and key not in left_out and key not in _LEFT_OUT_OF_EVERY_SCAN
     }
-    isolated: Final = _SNAPSHOT.validate_python(
-        independent_snapshot({key: value for key, value in base.items() if key in _COPIED_FIELDS})
+    content: Final = _SNAPSHOT.validate_python(
+        independent_snapshot({key: value for key, value in base.items() if key in PRE_CALL_CONTENT_KEYS})
     )
-    scan_input: Final = {**base, **isolated, **copied}
+    buckets: Final = {field: _scan_bucket(base[field]) for field in _METADATA_FIELDS if field in base}
+    return {**base, **content, **buckets, **copied}
+
+
+async def _scan_once(
+    request: dict[str, object],  # mutable-ok: the proxy request payload guardrails keep their state in
+    overlay: Mapping[str, object],
+    scanner: EntryScanner,
+    left_out: frozenset[str] = frozenset(),
+) -> _Scanned:
+    scan_input: Final = _scan_input(request, overlay, left_out)
     sent_model: Final = scan_input.get("model")
     try:
         result: Final = await scanner(scan_input)
@@ -326,6 +354,36 @@ def _malformed_messages() -> HTTPException:
         status_code=400,
         detail={"error": "Rejected Request: a fallbacks entry's messages must be a list of messages."},
     )
+
+
+async def _rendered_entry(
+    request: Mapping[str, object], target: Mapping[str, object], renderer: EntryRenderer
+) -> Mapping[str, object]:
+    render_input: Final = _scan_input(
+        request, {key: value for key, value in target.items() if _overlaid(key)}, frozenset()
+    )
+    before: Final = dict(render_input)
+    await renderer(render_input)
+    if "prompt_id" in render_input:
+        return target
+    kept: Final = {key: value for key, value in target.items() if key not in _TEMPLATE_FIELDS}
+    rendered: Final = {
+        key: value
+        for key, value in render_input.items()
+        if _overlaid(key) and key not in _TEMPLATE_FIELDS and (key not in before or value != before[key])
+    }
+    return {**kept, **rendered}
+
+
+async def render_fallback_entry_templates(
+    request: dict[str, object],  # mutable-ok: the proxy request payload, returned as-is or replaced
+    renderer: EntryRenderer,
+) -> dict[str, object]:  # mutable-ok: the proxy request payload callers keep handing on
+    targets: Final = tuple(target for target in _request_fallback_targets(request) if "prompt_id" in target)
+    if not targets:
+        return request
+    rendered: Final = {id(target): await _rendered_entry(request, target, renderer) for target in targets}
+    return map_request_fallback_targets(request, lambda entry: rendered.get(id(entry), entry))
 
 
 async def scan_request_fallback_entries(

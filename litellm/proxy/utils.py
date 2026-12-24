@@ -342,6 +342,8 @@ from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrai
 )
 from litellm.proxy.guardrails.request_fallback_entries import (
     has_content_fallback_entries,
+    has_fallback_entry_templates,
+    render_fallback_entry_templates,
     scan_request_fallback_entries,
 )
 from litellm.proxy.hooks import PROXY_HOOKS, get_proxy_hook
@@ -1504,6 +1506,7 @@ _INPUT_ESTIMABLE_CALL_TYPES: Final = frozenset(
 
 
 _RESPONSES_CALL_TYPES: Final = frozenset((CallTypes.responses.value, CallTypes.aresponses.value))
+_PROMPT_TEMPLATE_CALL_TYPES: Final = frozenset(("completion", "acompletion", "aresponses"))
 _RERANK_CALL_TYPES: Final = frozenset((CallTypes.rerank.value, CallTypes.arerank.value))
 
 _FAILED_ATTEMPTS_USAGE: Final = TypeAdapter(tuple[tuple[Usage, float], ...])
@@ -4308,8 +4311,19 @@ class ProxyLogging:
         )
         if checked is None or guardrails_only or skip_guardrails:
             return checked
-        if not has_content_fallback_entries(checked) or not self.request_has_pre_call_guardrails(checked):
-            return checked
+        return await self._with_fallback_entries_checked(checked, user_api_key_dict, call_type, endpoint_type)
+
+    async def _with_fallback_entries_checked(
+        self,
+        data: dict[str, object],  # mutable-ok: the request payload the entry checks rewrite
+        user_api_key_dict: UserAPIKeyAuth,
+        call_type: CallTypesLiteral,
+        endpoint_type: EndpointType,
+    ) -> dict[str, object]:  # mutable-ok: the request payload the proxy keeps handing on
+        if not has_content_fallback_entries(data) and not has_fallback_entry_templates(data):
+            return data
+        if not self.request_has_pre_call_guardrails(data):
+            return data
 
         async def scan_fallback_entry(
             entry_request: dict[str, object],  # mutable-ok: pre_call_hook rewrites the payload dict it is handed
@@ -4323,7 +4337,38 @@ class ProxyLogging:
                 persist_reroute=False,
             )
 
-        return await scan_request_fallback_entries(checked, scan_fallback_entry)
+        rendered: Final = await render_fallback_entry_templates(
+            data, lambda entry_request: self._render_fallback_entry_template(entry_request, call_type)
+        )
+        return await scan_request_fallback_entries(rendered, scan_fallback_entry)
+
+    async def _render_fallback_entry_template(
+        self,
+        entry_request: dict[str, object],  # mutable-ok: the template step rewrites the payload it is handed
+        call_type: CallTypesLiteral,
+    ) -> None:
+        prompt_id: Final = entry_request.get("prompt_id")
+        if not isinstance(prompt_id, str) or call_type not in _PROMPT_TEMPLATE_CALL_TYPES:
+            return
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.proxy.prompts.prompt_registry import parse_prompt_version
+
+        await self._process_prompt_template(
+            data=entry_request,
+            litellm_logging_obj=Logging(
+                model=str(entry_request.get("model", "")),
+                messages=[],
+                stream=False,
+                call_type=call_type,
+                start_time=datetime.now(timezone.utc),
+                litellm_call_id="fallback-entry-template",
+                function_id="fallback-entry-template",
+                kwargs=entry_request,
+            ),
+            prompt_id=prompt_id,
+            prompt_version=parse_prompt_version(entry_request.get("prompt_version", None)),
+            call_type=call_type,
+        )
 
     async def _dispatch_pre_call(self, run: "_PreCallRun") -> dict[str, object] | None:  # mutable-ok: request dict
         try:
