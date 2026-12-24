@@ -5308,8 +5308,9 @@ def _attach_redis_usage_cache(redis_cache: RedisCache, enable_redis_auth_cache: 
     """
     Wires an established coordination Redis into the proxy-level caches that
     consume it directly: the spend counter cache, the CLI SSO login-session
-    cache, the SAML SSO sign-in cache, the cluster-wide config cache, and (only
-    when opted in) the virtual-key auth cache.
+    cache, the SAML SSO sign-in cache, the Straiker guardrail's blocked-turn
+    memory, the cluster-wide config cache, and (only when opted in) the
+    virtual-key auth cache.
 
     The CLI SSO login-session cache and the SAML SSO sign-in cache are always
     backed by Redis when available so that the browser SSO flows behind
@@ -5324,6 +5325,9 @@ def _attach_redis_usage_cache(redis_cache: RedisCache, enable_redis_auth_cache: 
     from litellm.vector_stores.fallbacks import vector_store_fallback_cooldowns
 
     vector_store_fallback_cooldowns.attach_redis_cache(redis_cache)
+    from litellm.proxy.guardrails.guardrail_hooks.straiker.straiker import v3_blocked_turns
+
+    v3_blocked_turns.attach_redis_cache(redis_cache)
     cli_sso_session_cache.attach_redis_cache(
         redis_cache,
         default_redis_ttl=CLI_SSO_SESSION_TTL_SECONDS,

@@ -458,7 +458,7 @@ class LakeraAIGuardrail(CustomGuardrail):
         try:
             request = dict(
                 LakeraAIRequest(
-                    messages=messages,
+                    messages=list(messages),
                     project_id=self.project_id,
                     payload=self.payload,
                     breakdown=self.breakdown,
