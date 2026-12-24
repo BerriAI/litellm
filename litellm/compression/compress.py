@@ -38,7 +38,6 @@ _SUPPORTED_CALL_TYPES: Final = frozenset(
     }
 )
 _THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
-_SERVER_TOOL_CALL_TYPES: Final = frozenset({"server_tool_use", "mcp_tool_use"})
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MAPPING_LIST: Final = TypeAdapter(list[Mapping[str, object]])
 
@@ -101,17 +100,9 @@ def _content_to_text(content: object) -> str:
             item_type = item.get("type")
             if item_type == "text":
                 parts.append(str(item.get("text", "")))
-            elif item_type == "tool_result" or (isinstance(item_type, str) and item_type.endswith("_tool_result")):
+            elif item_type == "tool_result":
                 stack.append(item.get("content", ""))
-            elif item_type in _SERVER_TOOL_CALL_TYPES or item_type == "web_search_result":
-                parts.append(_server_tool_text(_MAPPING.validate_python(item)))
     return " ".join(parts)
-
-
-def _server_tool_text(block: Mapping[str, object]) -> str:
-    if block.get("type") == "web_search_result":
-        return f"{block.get('title', '')} {block.get('url', '')}"
-    return f"{block.get('name', '')} {json.dumps(block.get('input', {}), default=str)}"
 
 
 def _readable_text(content: object) -> str | None:

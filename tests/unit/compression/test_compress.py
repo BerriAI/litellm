@@ -373,39 +373,38 @@ def test_a_left_out_tool_result_a_stub_cannot_shrink_or_read_back_is_sent_whole(
     assert result["messages"][3:5] == [short_call, short_result]
 
 
-def test_a_left_out_web_search_turn_reads_back_what_it_searched_and_found() -> None:
+def test_a_web_search_turn_that_fits_the_budget_keeps_its_search_results() -> None:
     search_turn: Final = {
         "role": "assistant",
         "content": [
-            {"type": "text", "text": "Let me look that up.\n" * 200},
-            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "Paris rainfall"}},
+            {"type": "text", "text": "I found pages on the Paris climate.\n" * 20},
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "Paris climate"}},
             {
                 "type": "web_search_tool_result",
                 "tool_use_id": "srvtoolu_1",
                 "content": [
                     {
                         "type": "web_search_result",
-                        "title": "Paris climate",
-                        "url": "https://example.com/paris-climate",
+                        "title": f"Paris climate guide part {page} with monthly rainfall and temperature tables",
+                        "url": f"https://example.com/paris-climate/monthly-rainfall-and-temperature/part-{page}",
                         "encrypted_content": "opaque",
                     }
+                    for page in range(40)
                 ],
             },
         ],
     }
     messages: Final = [
-        {"role": "user", "content": "How wet is Paris?"},
+        {"role": "user", "content": "Search the web for the Paris climate."},
         search_turn,
-        {"role": "user", "content": "Thanks."},
-        {"role": "assistant", "content": "Any time."},
-        {"role": "user", "content": "Draft a packing list for a beach holiday in Bali."},
+        {"role": "user", "content": "Here are my packing notes:\n" + "socks, shirts, chargers\n" * 400},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Which pages about the Paris climate did the search find?"},
     ]
 
-    result: Final = _compress_anthropic(messages, trigger=300, target=100)
+    result: Final = _compress_anthropic(messages, trigger=1000, target=600)
 
-    stub_key: Final = _COMPRESSED_STUB_KEY.validate_python(result["messages"][1]["content"]).split()[1]
-    assert "Paris rainfall" in result["cache"][stub_key]
-    assert "https://example.com/paris-climate" in result["cache"][stub_key]
+    assert result["messages"][1] == search_turn
 
 
 def test_a_session_of_left_out_tool_calls_stays_within_its_target() -> None:
