@@ -88,7 +88,7 @@ class OpenCodeEmbeddingConfig(BaseEmbeddingConfig):
             response_type="embedding",
         )
         if not isinstance(response, EmbeddingResponse):
-            raise ValueError("OpenCode embedding response did not produce an EmbeddingResponse")
+            raise TypeError("OpenCode embedding response did not produce an EmbeddingResponse")
         if isinstance(response_json, Mapping):
             reported_cost: Final = opencode_reported_cost(response_json.get("usage"), self.llm_provider)
             if reported_cost is not None:

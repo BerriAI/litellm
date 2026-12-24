@@ -6416,8 +6416,9 @@ def embedding(
                 headers=headers or extra_headers,
                 litellm_params=litellm_params_dict,
             )
-        elif custom_llm_provider == "github_copilot":
-            api_key = api_key or litellm.api_key
+        elif custom_llm_provider in ("github_copilot", "opencode", "opencode_go"):
+            is_github_copilot: Final = custom_llm_provider == "github_copilot"
+            api_key = (api_key or litellm.api_key) if is_github_copilot else api_key
             response = base_llm_http_handler.embedding(
                 model=model,
                 input=input,
@@ -6431,22 +6432,7 @@ def embedding(
                 client=client,
                 aembedding=aembedding,
                 litellm_params=litellm_params_dict,
-            )
-        elif custom_llm_provider in ("opencode", "opencode_go"):
-            response = base_llm_http_handler.embedding(  # rebind-ok: shared response is assigned per provider branch  # pyright: ignore[reportUnknownMemberType]  # untyped shared embedding handler
-                model=model,
-                input=input,  # pyright: ignore[reportUnknownArgumentType]  # embedding wrapper takes untyped input
-                custom_llm_provider=custom_llm_provider,
-                api_base=api_base,
-                api_key=api_key,
-                logging_obj=logging,
-                timeout=timeout,
-                model_response=EmbeddingResponse(),
-                optional_params=optional_params,
-                client=client,  # pyright: ignore[reportUnknownArgumentType]  # client comes from untyped request kwargs
-                aembedding=aembedding,  # pyright: ignore[reportUnknownArgumentType]  # request flag comes from untyped kwargs
-                litellm_params=litellm_params_dict,
-                headers=headers or {},
+                headers=None if is_github_copilot else headers or {},
             )
         elif (
             custom_llm_provider == "openai"
@@ -8166,10 +8152,10 @@ def transcription(
         base_model=pricing_model,
     )
 
+    has_native_endpoint: Final = provider_config is not None and provider_config.has_native_transcription_endpoint
     uses_openai_transport: Final = (
-        custom_llm_provider in OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS
-        and custom_llm_provider not in ("opencode", "opencode_go")
-        and not (provider_config is not None and provider_config.has_native_transcription_endpoint)
+        custom_llm_provider in OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS - {"opencode", "opencode_go"}
+        and not has_native_endpoint
     )
 
     if custom_llm_provider in AZURE_OPENAI_AUDIO_PROVIDERS and provider_config is None:
@@ -8533,8 +8519,7 @@ def speech(
         )
     elif custom_llm_provider == "openai" or (
         custom_llm_provider in litellm.openai_compatible_providers
-        and custom_llm_provider not in AZURE_OPENAI_AUDIO_PROVIDERS
-        and custom_llm_provider not in ("opencode", "opencode_go")
+        and custom_llm_provider not in AZURE_OPENAI_AUDIO_PROVIDERS | {"opencode", "opencode_go"}
     ):
         if voice is None or not (isinstance(voice, str)):
             raise litellm.BadRequestError(

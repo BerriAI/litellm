@@ -11777,17 +11777,17 @@ class ProviderConfigManager:
 
     @staticmethod
     def get_provider_decisions_config(model: str, provider: LlmProviders) -> BaseDecisionsConfig | None:
-        if provider in (LlmProviders.OPENCODE, LlmProviders.OPENCODE_GO):
-            from litellm.llms.opencode.decisions.transformation import (
-                OpenCodeDecisionsConfig,
-                OpenCodeGoDecisionsConfig,
-            )
-
-            return OpenCodeGoDecisionsConfig() if provider == LlmProviders.OPENCODE_GO else OpenCodeDecisionsConfig()
-        if provider in (LlmProviders.GEMINI, LlmProviders.PERPLEXITY):
+        if provider in (
+            LlmProviders.GEMINI,
+            LlmProviders.PERPLEXITY,
+            LlmProviders.OPENCODE,
+            LlmProviders.OPENCODE_GO,
+        ):
             return {
                 LlmProviders.GEMINI: litellm.GeminiDecisionsConfig,
                 LlmProviders.PERPLEXITY: litellm.PerplexityDecisionsConfig,
+                LlmProviders.OPENCODE: litellm.OpenCodeDecisionsConfig,
+                LlmProviders.OPENCODE_GO: litellm.OpenCodeGoDecisionsConfig,
             }[provider]()
         if provider == LlmProviders.TYPESAFE:
             return litellm.TypeSafeDecisionsConfig()
@@ -13259,14 +13259,14 @@ class ProviderConfigManager:
             )
 
             return DashScopeTextToSpeechConfig()
-        elif litellm.LlmProviders.OPENROUTER == provider:
+        elif provider in (litellm.LlmProviders.OPENROUTER, litellm.LlmProviders.OPENCODE):
+            from litellm.llms.opencode.audio_speech.transformation import OpenCodeTextToSpeechConfig
             from litellm.llms.openrouter.text_to_speech.transformation import OpenRouterTextToSpeechConfig
 
-            return OpenRouterTextToSpeechConfig()
-        elif provider == litellm.LlmProviders.OPENCODE:
-            from litellm.llms.opencode.audio_speech.transformation import OpenCodeTextToSpeechConfig
-
-            return OpenCodeTextToSpeechConfig()
+            return {
+                litellm.LlmProviders.OPENROUTER: OpenRouterTextToSpeechConfig,
+                litellm.LlmProviders.OPENCODE: OpenCodeTextToSpeechConfig,
+            }[provider]()
         return None
 
     @staticmethod

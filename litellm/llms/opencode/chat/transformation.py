@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, ClassVar, Final, cast
+from typing import TYPE_CHECKING, ClassVar, Final
 
 import httpx
 from pydantic import TypeAdapter
@@ -30,6 +30,7 @@ from litellm.types.utils import ModelResponse, Usage
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import ModelResponseIterator
     from litellm.types.llms.vertex_ai import GenerateContentResponseBody
     from litellm.types.utils import ModelResponseStream
 
@@ -269,7 +270,7 @@ def _gemini_model_response_iterator(
     streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse,
     sync_stream: bool,
     logging_obj: "Logging",
-) -> object:
+) -> "ModelResponseIterator":
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import ModelResponseIterator
 
     class _OpenCodeGeminiModelResponseIterator(ModelResponseIterator):
@@ -315,11 +316,7 @@ class OpenCodeGeminiChatConfig(_OpenCodeReportedCostMixin, GoogleAIStudioGeminiC
             sync_stream=sync_stream,
             logging_obj=logging_obj,
         )
-        return (
-            iter(cast("Iterator[str]", iterator))  # cast-ok: sync stream iterator
-            if sync_stream
-            else iterator
-        )
+        return iter(iterator) if sync_stream else iterator
 
     @property
     def custom_llm_provider(self) -> str:

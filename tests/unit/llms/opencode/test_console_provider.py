@@ -890,9 +890,7 @@ def _unsigned_reasoning_turn(model: str, turn: int, tool: bool) -> Mapping[str, 
 async def test_console_chat_replays_earlier_unsigned_reasoning_on_every_later_turn(
     opencode_catalog: None, monkeypatch: pytest.MonkeyPatch, model: str, replayed: bool
 ) -> None:
-    monkeypatch.setitem(
-        litellm.model_cost, "opencode/claude-fixture", litellm.model_cost["opencode/fixture-messages"]
-    )
+    monkeypatch.setitem(litellm.model_cost, "opencode/claude-fixture", litellm.model_cost["opencode/fixture-messages"])
     sent: Final[list[Mapping[str, object]]] = []  # mutable-ok: test probe accumulates request bodies
 
     def respond(request: httpx.Request) -> httpx.Response:
