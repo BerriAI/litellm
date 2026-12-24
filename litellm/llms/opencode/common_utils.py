@@ -2,6 +2,7 @@ import re
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import TypeAdapter
 
@@ -65,6 +66,12 @@ def opencode_api_base(api_base: str | None, model: str = "", provider: str = OPE
             or f"https://opencode.ai/inference/go/{family}"
         )
     return api_base or get_secret_str("OPENCODE_API_BASE") or f"https://opencode.ai/inference/{family}"
+
+
+def opencode_api_base_without_version(api_base: str) -> str:
+    parts: Final = urlsplit(api_base.rstrip("/"))
+    path: Final = parts.path.removesuffix("/v1beta").removesuffix("/v1")
+    return urlunsplit(parts._replace(path=path))
 
 
 def opencode_api_key(api_key: str | None, provider: str = OPENCODE_PROVIDER) -> str | None:

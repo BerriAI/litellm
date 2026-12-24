@@ -706,6 +706,40 @@ class TestBedrockMantleRefusedEffort:
         assert len(drop_warnings) == 1
         assert "model_info" not in drop_warnings[0]
 
+    @pytest.mark.parametrize("level", ["none", "minimal"])
+    @pytest.mark.parametrize("model", ["openai.gpt-6.2-cyber", "bedrock_mantle/openai.gpt-6.2-cyber"])
+    def test_level_the_mantle_row_turns_off_is_refused_when_the_bare_row_is_silent(
+        self, local_cost_map: None, model: str, level: str
+    ) -> None:
+        flag: Final = f"supports_{level}_reasoning_effort"
+        assert litellm.model_cost["bedrock_mantle/openai.gpt-6.2-cyber"][flag] is False
+        assert flag not in litellm.model_cost["gpt-6.2-cyber"]
+        cfg: Final = BedrockMantleResponsesAPIConfig()
+
+        dropped: Final = cfg.map_openai_params(
+            response_api_optional_params={"reasoning": {"effort": level, "summary": "auto"}},
+            model=model,
+            drop_params=True,
+        )
+        assert dropped["reasoning"] == {"summary": "auto"}
+
+        with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+            cfg.map_openai_params(
+                response_api_optional_params={"reasoning": {"effort": level}},
+                model=model,
+                drop_params=False,
+            )
+        assert excinfo.value.status_code == 400
+
+    @pytest.mark.parametrize("level", ["low", "xhigh", "max"])
+    def test_level_the_mantle_row_allows_is_still_forwarded(self, local_cost_map: None, level: str) -> None:
+        params: Final = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"reasoning": {"effort": level}},
+            model="openai.gpt-6.2-cyber",
+            drop_params=False,
+        )
+        assert params["reasoning"] == {"effort": level}
+
 
 class TestBedrockMantleReasoningSummary:
     @pytest.mark.parametrize("summary", ["concise", "detailed"])

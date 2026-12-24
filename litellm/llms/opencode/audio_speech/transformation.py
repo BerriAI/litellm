@@ -15,6 +15,7 @@ from litellm.llms.opencode.common_utils import (
     OPENCODE_PROVIDER,
     OpenCodeError,
     opencode_api_base,
+    opencode_api_base_without_version,
     opencode_api_key,
 )
 
@@ -76,7 +77,7 @@ class OpenCodeTextToSpeechConfig(BaseTextToSpeechConfig):
         litellm_params: Mapping[str, object],
     ) -> str:
         return ensure_api_route(
-            opencode_api_base(api_base, model=model, provider=self.llm_provider).rstrip("/").removesuffix("/v1"),
+            opencode_api_base_without_version(opencode_api_base(api_base, model=model, provider=self.llm_provider)),
             "v1/audio/speech",
         )
 

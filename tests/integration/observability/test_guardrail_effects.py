@@ -249,7 +249,7 @@ def test_guardrail_denial_prevents_provider_and_preserves_allowed_control(gatewa
             assert len(policy.drain()) == 2
 
 
-def test_panw_latest_role_message_only_scans_only_latest_turn_on_responses_input(
+def test_panw_latest_role_message_only_scans_latest_turn_and_tool_calls_on_responses_input(
     gateway: Gateway, tmp_path: Path
 ) -> None:
     identity: Final = "guardrail" + uuid.uuid4().hex
@@ -353,7 +353,8 @@ def test_panw_latest_role_message_only_scans_only_latest_turn_on_responses_input
                 assert response.status_code == 200, response.text
                 assert response.json()["output"][0]["content"][0]["text"] == "permitted response"
                 scanned = [json.loads(scan.body)["contents"][0]["prompt"] for scan in policy.drain()]
-                assert scanned == [latest], f"{name}: latest-only scanned {scanned}"
+                tool_calls = ["lookup\n{}" for item in shape["input"] if item.get("type") == "function_call"]
+                assert scanned == [latest, *tool_calls], f"{name}: latest-only scanned {scanned}"
                 assert json.loads(upstream.drain()[0].body)["input"] == shape["input"]
 
 
@@ -697,7 +698,8 @@ def test_instructions_masking_lands_next_to_multimodal_and_tool_loop_input_items
                     "POST", "/v1/responses", {"model": model, "instructions": instructions, "input": shape}
                 )
                 assert response.status_code == 200, f"{name}: {response.text}"
-                assert _scanned_prompts(policy.drain()) == [instructions, "first turn", latest], name
+                tool_calls = ["lookup\n{}" for item in shape if item.get("type") == "function_call"]
+                assert _scanned_prompts(policy.drain()) == [instructions, "first turn", latest, *tool_calls], name
                 (sent,) = _forwarded_bodies(upstream.drain())
                 assert sent["instructions"] == instructions.replace(_SSN, _MASKED_SSN), f"{name}: sent {sent}"
                 expected = json.loads(json.dumps(shape).replace(latest, latest.replace(_SSN, _MASKED_SSN)))

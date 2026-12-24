@@ -8,6 +8,7 @@ const uiSettingsKeys = createQueryKeys("uiSettings");
 export type AriaInternalUserAccess = "none" | "own_usage" | "own_and_team_usage";
 type UISettings = {
   enable_change_requests?: boolean;
+  enable_roles?: boolean;
   supports_similarity_threshold?: boolean;
   ui_theme_image_uploads_available?: boolean;
   values?: Record<string, unknown> & {

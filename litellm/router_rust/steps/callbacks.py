@@ -255,6 +255,7 @@ class OptionalChecks:
             is_priority_group=self._is_priority_group,
             session_affinity_repin_on_failover=self.session_affinity_repin_on_failover,  # pyright: ignore[reportArgumentType]  # same
             session_pin_admits=self._session_pin_admits,
+            registered_deployment_ids=self._hosted._core_get_model_ids,  # pyright: ignore[reportPrivateUsage]  # the host registry's id lookup
         )
 
     async def _session_pin_admits(
@@ -302,6 +303,7 @@ class OptionalChecks:
         existing.ttl_seconds = self.deployment_affinity_ttl_seconds  # pyright: ignore[reportAttributeAccessIssue]  # the argument as passed
         existing.session_affinity_repin_on_failover = self.session_affinity_repin_on_failover  # pyright: ignore[reportAttributeAccessIssue]  # same
         existing.session_pin_admits = self._session_pin_admits
+        existing.registered_deployment_ids = self._hosted._core_get_model_ids  # pyright: ignore[reportPrivateUsage]  # the host registry's id lookup
         if self.model_group_affinity_config:
             existing.model_group_affinity_config = self.model_group_affinity_config
 

@@ -1520,7 +1520,7 @@ func TestResourceLiteLLMModelHighPrecisionTokenCostNoSpuriousDiff(t *testing.T) 
 	}
 }
 
-func modelInfoBodyWithGroups(groups []string) string {
+func modelInfoBodyWithGroups(groups interface{}) string {
 	var body map[string]interface{}
 	_ = json.Unmarshal([]byte(modelInfoBody("")), &body)
 	body["model_info"].(map[string]interface{})["access_groups"] = groups
@@ -1699,5 +1699,93 @@ func TestResourceLiteLLMModelUpdateOmittedAccessGroupsNoPatchNoDiff(t *testing.T
 	}
 	if got := d.Get("access_groups").(*schema.Set).List(); !reflect.DeepEqual(got, []interface{}{"from-access-group-resource"}) {
 		t.Errorf("state groups %v", got)
+	}
+}
+
+func TestResourceLiteLLMModelReadToleratesNonListAccessGroups(t *testing.T) {
+	cases := map[string]struct {
+		stored interface{}
+		want   []interface{}
+	}{
+		"text":            {stored: "ab", want: []interface{}{"a", "b"}},
+		"empty text":      {stored: "", want: []interface{}{}},
+		"object":          {stored: map[string]interface{}{"team-a": true}, want: []interface{}{}},
+		"number":          {stored: 5, want: []interface{}{}},
+		"non-string item": {stored: []interface{}{"team-a", 1, 1.5}, want: []interface{}{"team-a", "1", "1.5"}},
+		"constant items":  {stored: []interface{}{true, false, nil}, want: []interface{}{"True", "False", "None"}},
+		"nested items":    {stored: []interface{}{[]string{"n"}, map[string]int{"k": 1}}, want: []interface{}{`["n"]`, `{"k":1}`}},
+		"null":            {stored: nil, want: []interface{}{}},
+		"list":            {stored: []interface{}{"team-a"}, want: []interface{}{"team-a"}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte(`{"data": [` + modelInfoBodyWithGroups(tc.stored) + `]}`))
+			}))
+			defer srv.Close()
+
+			d := schema.TestResourceDataRaw(t, resourceLiteLLMModel().Schema, map[string]interface{}{})
+			d.SetId("model-123")
+			if err := resourceLiteLLMModelRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+			if got := d.Get("access_groups").(*schema.Set); !got.Equal(schema.NewSet(got.F, tc.want)) {
+				t.Errorf("access_groups in state %v, want %v", got.List(), tc.want)
+			}
+			if got := d.Get("mode").(string); got != "chat" {
+				t.Errorf("mode in state %q, want the rest of the model to be read", got)
+			}
+		})
+	}
+}
+
+func TestResourceLiteLLMModelRecreateSendsOnlyConfiguredAccessGroups(t *testing.T) {
+	cases := map[string]struct {
+		config cty.Value
+		want   interface{}
+	}{
+		"omitted":    {config: cty.NullVal(cty.Set(cty.String)), want: nil},
+		"configured": {config: cty.SetVal([]cty.Value{cty.StringVal("stored")}), want: []interface{}{"stored"}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var created map[string]interface{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/model/update":
+					w.WriteHeader(http.StatusBadRequest)
+					w.Write([]byte(`{"error": {"message": "model not found"}}`))
+				case "/model/new":
+					_ = json.NewDecoder(r.Body).Decode(&created)
+					w.Write([]byte(modelInfoBody("")))
+				default:
+					w.Write([]byte(modelInfoDataEnvelope("")))
+				}
+			}))
+			defer srv.Close()
+
+			res := resourceLiteLLMModel()
+			state := &terraform.InstanceState{ID: "model-123", Attributes: map[string]string{
+				"model_name":          "sonnet-4-5-anthropic",
+				"custom_llm_provider": "anthropic",
+				"base_model":          "claude-sonnet-4-5",
+				"access_groups.#":     "1",
+				"access_groups." + strconv.Itoa(schema.HashSchema(&schema.Schema{Type: schema.TypeString})("stored")): "stored",
+			}}
+			diff := &terraform.InstanceDiff{RawConfig: cty.ObjectVal(map[string]cty.Value{"access_groups": tc.config})}
+			d, err := schema.InternalMap(res.Schema).Data(state, diff)
+			if err != nil {
+				t.Fatalf("data failed: %v", err)
+			}
+			if err := resourceLiteLLMModelUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("update failed: %v", err)
+			}
+			if created == nil {
+				t.Fatal("expected the missing model to be recreated")
+			}
+			if got := created["model_info"].(map[string]interface{})["access_groups"]; !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("recreate sent access_groups %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

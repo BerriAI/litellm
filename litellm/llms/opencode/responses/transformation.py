@@ -8,6 +8,7 @@ from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfi
 from litellm.llms.opencode.common_utils import (
     attach_opencode_reported_cost,
     opencode_api_base,
+    opencode_api_base_without_version,
     opencode_headers,
 )
 from litellm.types.llms.openai import (
@@ -36,7 +37,7 @@ class OpenCodeResponsesConfig(OpenAIResponsesAPIConfig):
 
     def get_complete_url(self, api_base: str | None, litellm_params: Mapping[str, object]) -> str:
         return ensure_api_route(
-            opencode_api_base(api_base, provider=self.llm_provider.value).rstrip("/").removesuffix("/v1"),
+            opencode_api_base_without_version(opencode_api_base(api_base, provider=self.llm_provider.value)),
             "v1/responses",
         )
 

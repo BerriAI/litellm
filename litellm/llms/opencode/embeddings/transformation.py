@@ -12,6 +12,7 @@ from litellm.llms.opencode.common_utils import (
     OPENCODE_PROVIDER,
     OpenCodeError,
     opencode_api_base,
+    opencode_api_base_without_version,
     opencode_headers,
     opencode_reported_cost,
 )
@@ -50,7 +51,7 @@ class OpenCodeEmbeddingConfig(BaseEmbeddingConfig):
         stream: bool | None = None,
     ) -> str:
         return ensure_api_route(
-            opencode_api_base(api_base, model=model, provider=self.llm_provider).rstrip("/").removesuffix("/v1"),
+            opencode_api_base_without_version(opencode_api_base(api_base, model=model, provider=self.llm_provider)),
             "v1/embeddings",
         )
 
@@ -88,7 +89,7 @@ class OpenCodeEmbeddingConfig(BaseEmbeddingConfig):
             response_type="embedding",
         )
         if not isinstance(response, EmbeddingResponse):
-            raise ValueError("OpenCode embedding response did not produce an EmbeddingResponse")
+            raise TypeError("OpenCode embedding response did not produce an EmbeddingResponse")
         if isinstance(response_json, Mapping):
             reported_cost: Final = opencode_reported_cost(response_json.get("usage"), self.llm_provider)
             if reported_cost is not None:

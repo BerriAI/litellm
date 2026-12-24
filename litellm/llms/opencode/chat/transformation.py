@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, ClassVar, Final, cast
+from typing import TYPE_CHECKING, ClassVar, Final
 
 import httpx
 from pydantic import TypeAdapter
@@ -18,6 +18,7 @@ from litellm.llms.opencode.common_utils import (
     OPENCODE_PROVIDER,
     attach_opencode_reported_cost,
     opencode_api_base,
+    opencode_api_base_without_version,
     opencode_api_key,
     opencode_billing_fields,
     opencode_endpoint,
@@ -30,6 +31,9 @@ from litellm.types.utils import ModelResponse, Usage
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
+        ModelResponseIterator as GeminiModelResponseIterator,
+    )
     from litellm.types.llms.vertex_ai import GenerateContentResponseBody
     from litellm.types.utils import ModelResponseStream
 
@@ -125,7 +129,7 @@ class OpenCodeChatConfig(_OpenCodeReportedCostMixin, OpenAILikeChatConfig):
         )
         response: Final = litellm.module_level_client.get(  # pyright: ignore[reportUnknownMemberType]  # legacy HTTP wrapper has untyped query parameters
             url=ensure_api_route(
-                (api_base or default_base).rstrip("/").removesuffix("/v1"),
+                opencode_api_base_without_version(api_base or default_base),
                 "v1/models",
             ),
             headers=(
@@ -199,7 +203,7 @@ class OpenCodeMessagesChatConfig(_OpenCodeReportedCostMixin, AnthropicConfig):
         stream: bool | None = None,
     ) -> str:
         return ensure_api_route(
-            opencode_api_base(api_base, model=model, provider=self.llm_provider).rstrip("/").removesuffix("/v1"),
+            opencode_api_base_without_version(opencode_api_base(api_base, model=model, provider=self.llm_provider)),
             "v1/messages",
         )
 
@@ -271,7 +275,7 @@ def _gemini_model_response_iterator(
     streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse,
     sync_stream: bool,
     logging_obj: "Logging",
-) -> object:
+) -> "GeminiModelResponseIterator":
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import ModelResponseIterator
 
     class _OpenCodeGeminiModelResponseIterator(ModelResponseIterator):
@@ -317,11 +321,9 @@ class OpenCodeGeminiChatConfig(_OpenCodeReportedCostMixin, GoogleAIStudioGeminiC
             sync_stream=sync_stream,
             logging_obj=logging_obj,
         )
-        return (
-            iter(cast("Iterator[str]", iterator))  # cast-ok: sync stream iterator
-            if sync_stream
-            else iterator
-        )
+        if sync_stream:
+            return iter(iterator)
+        return iterator
 
     @property
     def custom_llm_provider(self) -> str:
@@ -337,10 +339,7 @@ class OpenCodeGeminiChatConfig(_OpenCodeReportedCostMixin, GoogleAIStudioGeminiC
         stream: bool | None = None,
     ) -> str:
         base: Final = ensure_api_route(
-            opencode_api_base(api_base, model=model, provider=self.llm_provider)
-            .rstrip("/")
-            .removesuffix("/v1beta")
-            .removesuffix("/v1"),
+            opencode_api_base_without_version(opencode_api_base(api_base, model=model, provider=self.llm_provider)),
             "v1beta/models",
         )
         action: Final = "streamGenerateContent?alt=sse" if stream else "generateContent"

@@ -9,6 +9,7 @@ from litellm.llms.opencode.common_utils import (
     OPENCODE_GO_PROVIDER,
     OPENCODE_PROVIDER,
     opencode_api_base,
+    opencode_api_base_without_version,
     opencode_headers,
 )
 
@@ -53,7 +54,7 @@ class OpenCodeMessagesConfig(AnthropicMessagesConfig):
         stream: bool | None = None,
     ) -> str:
         return ensure_api_route(
-            opencode_api_base(api_base, model=model, provider=self.llm_provider).rstrip("/").removesuffix("/v1"),
+            opencode_api_base_without_version(opencode_api_base(api_base, model=model, provider=self.llm_provider)),
             "v1/messages",
         )
 

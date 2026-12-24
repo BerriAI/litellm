@@ -28,6 +28,15 @@ fn call<'py>(
     py.import(MODULE)?.getattr(name)?.call1(args)
 }
 
+/// What Python's `get_model_info` answers for `model` under `provider`
+pub(crate) fn model_info<'py>(
+    py: Python<'py>,
+    model: &str,
+    provider: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    call(py, "model_info", (model, provider))
+}
+
 /// The row object every name in `names` shares, the owner first
 pub(crate) fn build_entry<'py>(
     fields: Bound<'py, PyAny>,

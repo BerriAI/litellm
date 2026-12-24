@@ -33,6 +33,32 @@
     }
   },
   "providers": {
+    "oathbreaker": {
+      "display_name": "Oathbreaker (`oathbreaker`)",
+      "url": "https://docs.litellm.ai/docs/providers/oathbreaker",
+      "endpoints": {
+        "chat_completions": true,
+        "responses": true,
+        "text_completion": true,
+        "embeddings": false,
+        "image_generations": false,
+        "image_edits": false,
+        "audio_transcriptions": false,
+        "audio_speech": false,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": false,
+        "batches": false,
+        "messages": true,
+        "interactions": true,
+        "systemone": false,
+        "a2a": true,
+        "generateContent": true
+      }
+    },
     "refuseless": {
       "display_name": "Refuseless (`refuseless`)",
       "url": "https://docs.litellm.ai/docs/providers/refuseless",
@@ -1058,6 +1084,32 @@
         "generateContent": false
       }
     },
+    "coreweave": {
+      "display_name": "CoreWeave (`coreweave`)",
+      "url": "https://docs.litellm.ai/docs/providers/coreweave",
+      "endpoints": {
+        "chat_completions": true,
+        "responses": true,
+        "text_completion": true,
+        "embeddings": false,
+        "image_generations": false,
+        "image_edits": false,
+        "audio_transcriptions": false,
+        "audio_speech": false,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": false,
+        "batches": false,
+        "messages": true,
+        "interactions": true,
+        "systemone": false,
+        "a2a": true,
+        "generateContent": true
+      }
+    },
     "coralbricks": {
       "display_name": "CoralBricks (`coralbricks`)",
       "url": "https://docs.litellm.ai/docs/providers/coralbricks",
@@ -1248,7 +1300,7 @@
         "text_completion": true,
         "embeddings": false,
         "image_generations": true,
-        "image_edits": false,
+        "image_edits": true,
         "audio_transcriptions": false,
         "audio_speech": false,
         "rerank": false,
@@ -1274,7 +1326,7 @@
         "text_completion": true,
         "embeddings": false,
         "image_generations": true,
-        "image_edits": false,
+        "image_edits": true,
         "audio_transcriptions": false,
         "audio_speech": false,
         "rerank": false,
@@ -3067,9 +3119,9 @@
       "display_name": "Ollama Chat (`ollama_chat`)",
       "url": "https://docs.litellm.ai/docs/providers/ollama",
       "endpoints": {
-        "chat_completions": false,
-        "responses": false,
-        "text_completion": false,
+        "chat_completions": true,
+        "responses": true,
+        "text_completion": true,
         "embeddings": false,
         "image_generations": false,
         "image_edits": false,
@@ -3082,11 +3134,11 @@
         "realtime": false,
         "video_generations": false,
         "batches": false,
-        "messages": false,
-        "interactions": false,
+        "messages": true,
+        "interactions": true,
         "systemone": false,
-        "a2a": false,
-        "generateContent": false
+        "a2a": true,
+        "generateContent": true
       }
     },
     "oobabooga": {
@@ -3877,6 +3929,32 @@
     "inferenceapis": {
       "display_name": "Inference APIs (`inferenceapis`)",
       "url": "https://docs.litellm.ai/docs/providers/inferenceapis",
+      "endpoints": {
+        "chat_completions": true,
+        "responses": true,
+        "text_completion": true,
+        "embeddings": false,
+        "image_generations": false,
+        "image_edits": false,
+        "audio_transcriptions": false,
+        "audio_speech": false,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": false,
+        "batches": false,
+        "messages": true,
+        "interactions": true,
+        "systemone": false,
+        "a2a": true,
+        "generateContent": true
+      }
+    },
+    "cysuo": {
+      "display_name": "Cysuo (`cysuo`)",
+      "url": "https://docs.litellm.ai/docs/providers/cysuo",
       "endpoints": {
         "chat_completions": true,
         "responses": true,
