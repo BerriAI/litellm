@@ -1,6 +1,6 @@
 import json
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -349,3 +349,83 @@ def test_an_mcp_tool_call_forwarding_the_traceparent_keeps_the_callers_session_w
     assert (trace_id == caller_trace_id) is not rig.ignores, headers
     assert parent_id != CALLER_SPAN, headers
     assert headers.get("tracestate") == CALLER_TRACESTATE, headers
+
+
+def _a2a_agent_card(url: str, name: str) -> dict[str, JsonValue]:
+    return {
+        "protocolVersion": "0.3",
+        "name": name,
+        "description": "Synthetic trace echo agent",
+        "version": "1.0.0",
+        "url": url + "/",
+        "capabilities": {"streaming": True},
+        "defaultInputModes": ["text"],
+        "defaultOutputModes": ["text"],
+        "skills": [],
+    }
+
+
+def _a2a_agent(card: Mapping[str, JsonValue]) -> Callable[[Request], Reply]:
+    def respond(request: Request) -> Reply:
+        if request.method == "GET":
+            return Reply(body=json.dumps(card).encode())
+        rpc: Final = json.loads(request.body)
+        message: Final = {
+            "kind": "message",
+            "role": "agent",
+            "messageId": uuid.uuid4().hex,
+            "parts": [{"kind": "text", "text": "echo"}],
+        }
+        return Reply(body=json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "result": message}).encode())
+
+    return respond
+
+
+@pytest.mark.parametrize("source", ["forwarded", "static"])
+def test_an_a2a_agent_call_continues_the_proxys_own_trace_while_ignoring_propagation(rig: Rig, source: str) -> None:
+    caller_trace_id: Final = uuid.uuid4().hex
+    configured_trace_id: Final = caller_trace_id if source == "forwarded" else uuid.uuid4().hex
+    name: Final = "trace" + uuid.uuid4().hex[:8]
+    route_headers: Final[dict[str, JsonValue]] = (
+        {"extra_headers": ["traceparent", "tracestate"]}
+        if source == "forwarded"
+        else {"static_headers": dict(_caller_trace_headers(configured_trace_id))}
+    )
+    card: Final[dict[str, JsonValue]] = {}
+    with wire_server(_a2a_agent(card)) as agent, rig.proxy.scenario() as scenario:
+        card.update(_a2a_agent_card(agent.url, name))
+        created: Final = rig.proxy.request(
+            "POST", "/v1/agents", {"agent_name": name, "agent_card_params": card, **route_headers}
+        )
+        assert created.status_code == 200, created.text
+        identity: Final = created.json()["agent_id"]
+        scenario.cleanups.callback(lambda: rig.proxy.request("DELETE", f"/v1/agents/{identity}"))
+        response: Final = rig.proxy.request(
+            "POST",
+            f"/a2a/{identity}",
+            {
+                "jsonrpc": "2.0",
+                "id": name,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "kind": "message",
+                        "role": "user",
+                        "messageId": name + "-in",
+                        "parts": [{"kind": "text", "text": "whose trace"}],
+                    }
+                },
+            },
+            headers=_caller_trace_headers(caller_trace_id),
+        )
+        assert response.status_code == 200, response.text
+        assert "error" not in response.json(), response.text
+        (post,) = (item for item in agent.drain() if item.method == "POST")
+
+    _, trace_id, parent_id, _ = post.headers["traceparent"].split("-")
+    proxy_trace_id: Final = response.headers["traceresponse"].split("-")[1]
+    assert (proxy_trace_id == caller_trace_id) is not rig.ignores, response.headers["traceresponse"]
+    assert trace_id == (proxy_trace_id if rig.ignores else configured_trace_id), post.headers
+    assert (parent_id == CALLER_SPAN) is not rig.ignores, post.headers
+    if source == "forwarded" or not rig.ignores:
+        assert post.headers.get("tracestate") == (None if rig.ignores else CALLER_TRACESTATE), post.headers
