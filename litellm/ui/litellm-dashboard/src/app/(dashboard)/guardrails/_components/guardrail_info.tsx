@@ -67,11 +67,19 @@ export interface GuardrailInfoProps {
   guardrailId: string;
   onClose: () => void;
   onDeleted: () => void;
+  onRenamed?: () => void;
   accessToken: string | null;
   isAdmin: boolean;
 }
 
-const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose, onDeleted, accessToken, isAdmin }) => {
+const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({
+  guardrailId,
+  onClose,
+  onDeleted,
+  onRenamed,
+  accessToken,
+  isAdmin,
+}) => {
   const { t, i18n: locale } = useTranslation();
   const [guardrailData, setGuardrailData] = useState<any>(null);
   const [guardrailProviderSpecificParams, setGuardrailProviderSpecificParams] = useState<any>(null);
@@ -306,6 +314,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
       }
 
       await updateGuardrailCall(accessToken, guardrailId, updateData);
+      if (updateData.guardrail_name !== undefined) onRenamed?.();
       toast.success(t("guardrails.info.toasts.updated"));
       setHasUnsavedContentFilterChanges(false);
       fetchGuardrailInfo();

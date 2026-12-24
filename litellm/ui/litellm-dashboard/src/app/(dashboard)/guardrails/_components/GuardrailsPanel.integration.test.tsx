@@ -1,27 +1,32 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
 import GuardrailsPanel from "./GuardrailsPanel";
 import {
+  applyGuardrail,
   deleteGuardrailCall,
   getGuardrailInfo,
   getGuardrailProviderSpecificParams,
   getGuardrailsList,
   getGuardrailUISettings,
+  updateGuardrailCall,
 } from "@/components/networking";
 import { fireEvent, renderWithProviders, screen, waitFor, within } from "@/../tests/test-utils";
 
 vi.mock("@/components/networking", () => ({
+  applyGuardrail: vi.fn(),
   getGuardrailsList: vi.fn(),
   deleteGuardrailCall: vi.fn(),
   getGuardrailInfo: vi.fn(),
   getGuardrailUISettings: vi.fn(),
   getGuardrailProviderSpecificParams: vi.fn(),
+  listGuardrailSubmissions: vi.fn().mockResolvedValue({
+    submissions: [],
+    summary: { total: 0, pending_review: 0, active: 0, rejected: 0 },
+  }),
+  modelAvailableCall: vi.fn().mockResolvedValue({ data: [] }),
+  modelHubCall: vi.fn().mockResolvedValue({ data: [] }),
   updateGuardrailCall: vi.fn(),
 }));
-
-vi.mock("./add_guardrail_form", () => ({ __esModule: true, default: () => null }));
-vi.mock("./guardrail_garden", () => ({ __esModule: true, default: () => null }));
-vi.mock("./GuardrailTestPlayground", () => ({ __esModule: true, default: () => null }));
-vi.mock("./TeamGuardrailsTab", () => ({ TeamGuardrailsTab: () => null }));
 
 const DB_GUARDRAIL = {
   guardrail_id: "db-guardrail-1",
@@ -63,7 +68,7 @@ const UI_SETTINGS = {
   supported_modes: ["pre_call", "post_call"],
 };
 
-describe("GuardrailsPanel delete from the guardrail detail Settings card", () => {
+describe("GuardrailsPanel guardrail details", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(getGuardrailsList).mockResolvedValue({ guardrails: [DB_GUARDRAIL, CONFIG_GUARDRAIL] });
@@ -78,6 +83,32 @@ describe("GuardrailsPanel delete from the guardrail detail Settings card", () =>
     renderWithProviders(<GuardrailsPanel accessToken="test-token" userRole="Admin" />, {
       searchParams: `?guardrail=${guardrailId}`,
     });
+
+  it("refreshes the list and keeps the renamed guardrail selected in the playground", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(applyGuardrail).mockResolvedValue({ response_text: "" });
+    vi.mocked(updateGuardrailCall).mockImplementationOnce(async (_token, _id, patch) => {
+      const saved = { ...DB_GUARDRAIL, ...patch };
+      vi.mocked(getGuardrailsList).mockResolvedValue({ guardrails: [saved] });
+      vi.mocked(getGuardrailInfo).mockResolvedValue(saved);
+      return { status: "success" };
+    });
+    renderDetail(DB_GUARDRAIL.guardrail_id);
+    await user.click(await screen.findByRole("tab", { name: "Test Playground" }));
+    const playground = within(await screen.findByRole("tabpanel", { name: "Test Playground" }));
+    await user.click(await playground.findByText(DB_GUARDRAIL.guardrail_name));
+    await user.click(screen.getByRole("tab", { name: "Guardrails" }));
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: "Edit Settings" }));
+    fireEvent.change(screen.getByLabelText("Guardrail Name"), { target: { value: "renamed" } });
+    await user.click(screen.getByText("Save Changes"));
+    await user.click(await screen.findByRole("button", { name: "Back to Guardrails" }));
+    expect(await screen.findByRole("row", { name: /renamed/ })).toBeVisible();
+    await user.click(screen.getByRole("tab", { name: "Test Playground" }));
+    fireEvent.change(playground.getByPlaceholderText(/Enter text to test/), { target: { value: "hello" } });
+    await user.click(playground.getByRole("button", { name: "Test 1 guardrail" }));
+    expect(vi.mocked(applyGuardrail).mock.calls[0][1]).toBe("renamed");
+  });
 
   it("deletes a DB guardrail only after the admin types its name, then returns to the refreshed table", async () => {
     vi.mocked(deleteGuardrailCall).mockResolvedValue({});
