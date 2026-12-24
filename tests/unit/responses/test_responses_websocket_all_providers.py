@@ -10,16 +10,19 @@ Tests that:
 import asyncio
 import itertools
 import json
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
-from typing import TYPE_CHECKING, Final
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, TypeAlias
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 import respx
+from fastapi import HTTPException
 
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
 from litellm.llms.chatgpt.responses.transformation import ChatGPTResponsesAPIConfig
 from litellm.llms.custom_llm import CustomLLM
@@ -44,6 +47,7 @@ from litellm.llms.openrouter.responses.transformation import (
     OpenRouterResponsesAPIConfig,
 )
 from litellm.llms.perplexity.responses.transformation import PerplexityResponsesConfig
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.llms.volcengine.responses.transformation import (
     VolcEngineResponsesAPIConfig,
 )
@@ -51,11 +55,21 @@ from litellm.llms.xai.responses.transformation import XAIResponsesAPIConfig
 from litellm.redis.stores.connection import RedisStores, connect
 from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
 from litellm.router_python_host import PythonHost
+from litellm.types.responses.streaming_websocket import ResponsesWebSocketRequestDefaults, ResponsesWsTurnHistory
 from litellm.types.utils import GenericStreamingChunk
 
 if TYPE_CHECKING:
+    from opentelemetry.trace import Span
+
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.responses.streaming_iterator import ResponsesWsTurnAdmission
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _PROXY_MaxParallelRequestsHandler_v3
+    from litellm.responses.streaming_iterator import (
+        ManagedResponsesWebSocketHandler,
+        ResponsesWebSocketStreaming,
+        ResponsesWsFrameGuard,
+        ResponsesWsTurnAdmission,
+    )
     from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
 
 
@@ -65,16 +79,12 @@ class TestResponsesAPIWebSocketSupport:
     def test_openai_supports_native_websocket(self):
         """OpenAI should support native websocket"""
         config = OpenAIResponsesAPIConfig()
-        assert (
-            config.supports_native_websocket() is True
-        ), "OpenAI should support native websocket"
+        assert config.supports_native_websocket() is True, "OpenAI should support native websocket"
 
     def test_azure_supports_native_websocket(self):
         """Azure should support native websocket"""
         config = AzureOpenAIResponsesAPIConfig()
-        assert (
-            config.supports_native_websocket() is True
-        ), "Azure should support native websocket"
+        assert config.supports_native_websocket() is True, "Azure should support native websocket"
 
     def test_azure_websocket_url_uses_v1_path(self):
         """Azure WebSocket URL must use /openai/v1/responses (no api-version)"""
@@ -105,7 +115,7 @@ class TestResponsesAPIWebSocketSupport:
 
     def test_azure_websocket_url_requires_api_base(self):
         config = AzureOpenAIResponsesAPIConfig()
-        with pytest.raises(ValueError, match='api_base is required for Azure WebSocket'):
+        with pytest.raises(ValueError, match="api_base is required for Azure WebSocket"):
             config.get_websocket_url(api_base=None, litellm_params={})
 
     def test_azure_model_not_in_websocket_url(self):
@@ -115,9 +125,7 @@ class TestResponsesAPIWebSocketSupport:
     def test_openai_default_websocket_url_converts_scheme(self):
         """The base get_websocket_url default converts the HTTP endpoint to wss://"""
         config = OpenAIResponsesAPIConfig()
-        url = config.get_websocket_url(
-            api_base="https://api.openai.com/v1", litellm_params={}
-        )
+        url = config.get_websocket_url(api_base="https://api.openai.com/v1", litellm_params={})
         assert url == "wss://api.openai.com/v1/responses"
 
     def test_openai_model_in_websocket_url_default(self):
@@ -125,79 +133,119 @@ class TestResponsesAPIWebSocketSupport:
 
     def test_fireworks_ai_uses_managed_websocket(self):
         """Fireworks AI should use managed websocket handler"""
-        assert (
-            FireworksAIResponsesAPIConfig().supports_native_websocket() is False
-        ), "Fireworks AI should use managed websocket handler"
+        assert FireworksAIResponsesAPIConfig().supports_native_websocket() is False, (
+            "Fireworks AI should use managed websocket handler"
+        )
 
     def test_xai_uses_managed_websocket(self):
         """XAI should use managed websocket handler"""
         config = XAIResponsesAPIConfig()
-        assert (
-            config.supports_native_websocket() is False
-        ), "XAI should use managed websocket handler"
+        assert config.supports_native_websocket() is False, "XAI should use managed websocket handler"
 
     def test_github_copilot_uses_managed_websocket(self):
         """GitHub Copilot should use managed websocket handler"""
         config = GithubCopilotResponsesAPIConfig()
-        assert (
-            config.supports_native_websocket() is False
-        ), "GitHub Copilot should use managed websocket handler"
+        assert config.supports_native_websocket() is False, "GitHub Copilot should use managed websocket handler"
 
     def test_chatgpt_uses_managed_websocket(self):
         """ChatGPT should use managed websocket handler"""
         config = ChatGPTResponsesAPIConfig()
-        assert (
-            config.supports_native_websocket() is False
-        ), "ChatGPT should use managed websocket handler"
+        assert config.supports_native_websocket() is False, "ChatGPT should use managed websocket handler"
 
     def test_litellm_proxy_uses_managed_websocket(self):
         """LiteLLM Proxy should use managed websocket handler"""
         config = LiteLLMProxyResponsesAPIConfig()
-        assert (
-            config.supports_native_websocket() is False
-        ), "LiteLLM Proxy should use managed websocket handler"
+        assert config.supports_native_websocket() is False, "LiteLLM Proxy should use managed websocket handler"
 
     def test_volcengine_uses_managed_websocket(self):
         """VolcEngine should use managed websocket handler"""
         config = VolcEngineResponsesAPIConfig()
-        assert (
-            config.supports_native_websocket() is False
-        ), "VolcEngine should use managed websocket handler"
+        assert config.supports_native_websocket() is False, "VolcEngine should use managed websocket handler"
 
     def test_manus_uses_managed_websocket(self):
         """Manus should use managed websocket handler"""
         config = ManusResponsesAPIConfig()
-        assert (
-            config.supports_native_websocket() is False
-        ), "Manus should use managed websocket handler"
+        assert config.supports_native_websocket() is False, "Manus should use managed websocket handler"
 
     def test_perplexity_uses_managed_websocket(self):
         """Perplexity should use managed websocket handler"""
         config = PerplexityResponsesConfig()
-        assert (
-            config.supports_native_websocket() is False
-        ), "Perplexity should use managed websocket handler"
+        assert config.supports_native_websocket() is False, "Perplexity should use managed websocket handler"
 
     def test_databricks_uses_managed_websocket(self):
         """Databricks should use managed websocket handler"""
         config = DatabricksResponsesAPIConfig()
-        assert (
-            config.supports_native_websocket() is False
-        ), "Databricks should use managed websocket handler"
+        assert config.supports_native_websocket() is False, "Databricks should use managed websocket handler"
 
     def test_openrouter_uses_managed_websocket(self):
         """OpenRouter should use managed websocket handler"""
         config = OpenRouterResponsesAPIConfig()
-        assert (
-            config.supports_native_websocket() is False
-        ), "OpenRouter should use managed websocket handler"
+        assert config.supports_native_websocket() is False, "OpenRouter should use managed websocket handler"
 
     def test_hosted_vllm_uses_managed_websocket(self):
         """Hosted vLLM should use managed websocket handler"""
         config = HostedVLLMResponsesAPIConfig()
-        assert (
-            config.supports_native_websocket() is False
-        ), "Hosted vLLM should use managed websocket handler"
+        assert config.supports_native_websocket() is False, "Hosted vLLM should use managed websocket handler"
+
+
+_BASE_INSTRUCTIONS: Final[dict[str, object]] = {
+    "type": "message",
+    "role": "developer",
+    "content": [{"type": "input_text", "text": "You are a coding agent"}],
+}
+_SKILLS: Final[dict[str, object]] = {
+    "type": "message",
+    "role": "developer",
+    "content": [{"type": "input_text", "text": "Skills you can use"}],
+}
+_NON_ASCII_SKILLS: Final[dict[str, object]] = {
+    "type": "message",
+    "role": "developer",
+    "content": [{"type": "input_text", "text": "Compétences à utiliser, écrites en français"}],
+}
+_USER_TURN: Final[dict[str, object]] = {
+    "type": "message",
+    "role": "user",
+    "content": [{"type": "input_text", "text": "Hi"}],
+}
+
+
+async def _no_events() -> AsyncIterator[object]:
+    return
+    yield
+
+
+def _managed_handler_on(websocket: MagicMock, guard: AsyncMock | None = None) -> "ManagedResponsesWebSocketHandler":
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+    return ManagedResponsesWebSocketHandler(
+        websocket=websocket,
+        model="bedrock_mantle/openai.gpt-5.5",
+        logging_obj=Logging(
+            model="bedrock_mantle/openai.gpt-5.5",
+            messages=[],
+            stream=True,
+            call_type="aresponses",
+            start_time=0,
+            litellm_call_id="test-id",
+            function_id="test-func",
+        ),
+        litellm_metadata={"model_group": "gpt-5.5-mantle"},
+        frame_guard=guard,
+    )
+
+
+def _frame_chained_to_last_ack(websocket: MagicMock, params: Mapping[str, object]) -> str:
+    def chained(turn: Mapping[str, object]) -> Mapping[str, object]:
+        if not websocket.send_text.call_args_list:
+            return turn
+        return {"previous_response_id": json.loads(websocket.send_text.call_args.args[0])["response"]["id"], **turn}
+
+    nested: Final = params.get("response")
+    return json.dumps(
+        {"type": "response.create", **({"response": chained(nested)} if isinstance(nested, dict) else chained(params))}
+    )
 
 
 class TestManagedWebSocketHandlerIntegration:
@@ -435,7 +483,10 @@ class TestManagedWebSocketHandlerIntegration:
                     "response": {
                         "id": "resp_1",
                         "output": [
-                            {"type": "message", "content": [{"type": "output_text", "text": "Sent to <EMAIL_ADDRESS_1>"}]}
+                            {
+                                "type": "message",
+                                "content": [{"type": "output_text", "text": "Sent to <EMAIL_ADDRESS_1>"}],
+                            }
                         ],
                     },
                 }
@@ -588,7 +639,13 @@ class TestManagedWebSocketHandlerIntegration:
                 {"type": "custom_tool_call_output", "call_id": "call_exec", "output": "2"},
             ),
             (
-                {"type": "function_call", "id": "fc_1", "call_id": "call_weather", "name": "weather", "arguments": "{}"},
+                {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_weather",
+                    "name": "weather",
+                    "arguments": "{}",
+                },
                 {"type": "function_call_output", "call_id": "call_weather", "output": "sunny"},
             ),
             (
@@ -658,7 +715,12 @@ class TestManagedWebSocketHandlerIntegration:
         litellm.in_memory_llm_clients_cache.flush_cache()
         unanswerable: Final = (
             {"type": "reasoning", "id": "rs_1", "summary": []},
-            {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search", "query": "x"}},
+            {
+                "type": "web_search_call",
+                "id": "ws_1",
+                "status": "completed",
+                "action": {"type": "search", "query": "x"},
+            },
             {"type": "mcp_list_tools", "id": "mcpl_1", "server_label": "deepwiki", "tools": []},
             {
                 "type": "mcp_call",
@@ -927,7 +989,13 @@ class TestManagedWebSocketHandlerIntegration:
                 "tools": [],
             },
         )
-        call: Final = {"type": "function_call", "id": "fc_1", "call_id": "call_weather", "name": "weather", "arguments": "{}"}
+        call: Final = {
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_weather",
+            "name": "weather",
+            "arguments": "{}",
+        }
         answer: Final = {"type": "function_call_output", "call_id": "call_weather", "output": "sunny"}
         provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
             side_effect=[_provider_turn_answering((*search, call)), _provider_turn_answering(())]
@@ -950,9 +1018,7 @@ class TestManagedWebSocketHandlerIntegration:
         assert second_turn_input[1:] == [*search, call, answer]
 
     @pytest.mark.asyncio
-    async def test_warmup_frame_skips_provider_and_sends_synthetic_ack(
-        self, monkeypatch
-    ):
+    async def test_warmup_frame_skips_provider_and_sends_synthetic_ack(self, monkeypatch):
         """
         A generate=false warmup frame (codex prewarm) carries empty input that
         managed HTTP providers reject. It must not call the provider, and should
@@ -1006,9 +1072,7 @@ class TestManagedWebSocketHandlerIntegration:
 
         assert called is False
         assert mock_websocket.send_text.call_count == 2
-        events = [
-            json.loads(call.args[0]) for call in mock_websocket.send_text.call_args_list
-        ]
+        events = [json.loads(call.args[0]) for call in mock_websocket.send_text.call_args_list]
         assert events[0]["type"] == "response.created"
         assert events[0]["response"]["status"] == "in_progress"
         assert events[1]["type"] == "response.completed"
@@ -1017,9 +1081,7 @@ class TestManagedWebSocketHandlerIntegration:
         assert events[1]["response"]["model"] == "gpt-5.5-mantle"
 
     @pytest.mark.asyncio
-    async def test_warmup_previous_response_id_not_forwarded_to_provider(
-        self, monkeypatch
-    ):
+    async def test_warmup_previous_response_id_not_forwarded_to_provider(self, monkeypatch):
         import json
         from unittest.mock import AsyncMock, MagicMock
 
@@ -1070,9 +1132,7 @@ class TestManagedWebSocketHandlerIntegration:
                 }
             )
         )
-        warmup_id = json.loads(mock_websocket.send_text.call_args_list[1].args[0])[
-            "response"
-        ]["id"]
+        warmup_id = json.loads(mock_websocket.send_text.call_args_list[1].args[0])["response"]["id"]
 
         await handler._process_response_create(
             json.dumps(
@@ -1092,6 +1152,198 @@ class TestManagedWebSocketHandlerIntegration:
         )
 
         assert "previous_response_id" not in captured
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "warmups, expected_input",
+        [
+            ([{"input": [_BASE_INSTRUCTIONS]}], [_BASE_INSTRUCTIONS, _USER_TURN]),
+            ([{"response": {"input": [_BASE_INSTRUCTIONS]}}], [_BASE_INSTRUCTIONS, _USER_TURN]),
+            ([{"input": [_BASE_INSTRUCTIONS]}, {"input": [_SKILLS]}], [_BASE_INSTRUCTIONS, _SKILLS, _USER_TURN]),
+            (
+                [{"input": [_BASE_INSTRUCTIONS], "previous_response_id": "resp_this_socket_never_served"}],
+                [_BASE_INSTRUCTIONS, _USER_TURN],
+            ),
+        ],
+        ids=["flat-warmup", "nested-warmup", "warmup-chained-to-a-warmup", "warmup-chained-to-an-unserved-response"],
+    )
+    async def test_turn_continuing_from_a_warmup_sends_what_the_warmup_carried(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        warmups: list[dict[str, object]],
+        expected_input: list[dict[str, object]],
+    ) -> None:
+        import litellm
+        from litellm.responses.streaming_iterator import GuardedResponsesWsFrame
+
+        aresponses: Final = AsyncMock(side_effect=lambda **_: _no_events())
+        monkeypatch.setattr(litellm, "aresponses", aresponses)
+        guard: Final = AsyncMock(side_effect=lambda frame: GuardedResponsesWsFrame(frame=frame))
+        websocket: Final = MagicMock(send_text=AsyncMock())
+        handler: Final = _managed_handler_on(websocket, guard)
+
+        for warmup in warmups:
+            nested = warmup.get("response")
+            await handler._process_response_create(
+                _frame_chained_to_last_ack(
+                    websocket,
+                    {"response": {**nested, "generate": False}}
+                    if isinstance(nested, dict)
+                    else {**warmup, "generate": False},
+                )
+            )
+        turn: Final[dict[str, object]] = {"input": [_USER_TURN]}
+        await handler._process_response_create(
+            _frame_chained_to_last_ack(websocket, {"response": turn} if "response" in warmups[-1] else turn)
+        )
+
+        sent_to_provider: Final = aresponses.call_args.kwargs
+        assert sent_to_provider.get("input") == expected_input
+        assert sent_to_provider.get("previous_response_id") is None
+        guarded: Final = [json.loads(call.args[0]) for call in guard.call_args_list]
+        assert [(frame.get("response") or frame)["input"] for frame in guarded] == [expected_input]
+
+    @pytest.mark.asyncio
+    async def test_turn_continuing_from_a_mid_session_warmup_keeps_the_earlier_turns(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm
+
+        reply: Final[dict[str, object]] = {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Hello"}],
+        }
+
+        async def served_turn() -> AsyncIterator[object]:
+            yield {"type": "response.completed", "response": {"id": "resp_first_turn", "output": [reply]}}
+
+        aresponses: Final = AsyncMock(side_effect=lambda **_: served_turn())
+        monkeypatch.setattr(litellm, "aresponses", aresponses)
+        websocket: Final = MagicMock(send_text=AsyncMock())
+        handler: Final = _managed_handler_on(websocket)
+
+        for turn in ({"input": [_USER_TURN]}, {"input": [_SKILLS], "generate": False}, {"input": [_USER_TURN]}):
+            await handler._process_response_create(_frame_chained_to_last_ack(websocket, turn))
+
+        assert aresponses.call_args.kwargs["input"] == [_USER_TURN, reply, _SKILLS, _USER_TURN]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "chained, continued_warmup, provider_input",
+        [
+            (False, 2, [_BASE_INSTRUCTIONS, _USER_TURN]),
+            (False, 0, None),
+            (True, 2, None),
+            (False, None, [_USER_TURN]),
+        ],
+        ids=[
+            "newest-warmup-kept",
+            "oldest-warmup-forgotten",
+            "chain-reaches-a-forgotten-warmup",
+            "warmup-of-another-connection-still-served",
+        ],
+    )
+    async def test_connection_past_its_warmup_limit_acknowledges_every_warmup_and_refuses_turns_missing_input(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        chained: bool,
+        continued_warmup: int | None,
+        provider_input: list[dict[str, object]] | None,
+    ) -> None:
+        import litellm
+        from litellm.responses import streaming_iterator
+
+        warmup: Final[dict[str, object]] = {"generate": False, "input": [_BASE_INSTRUCTIONS]}
+        monkeypatch.setattr(streaming_iterator, "_MAX_RETAINED_WARMUPS", 2)
+        aresponses: Final = AsyncMock(side_effect=lambda **_: _no_events())
+        monkeypatch.setattr(litellm, "aresponses", aresponses)
+        websocket: Final = MagicMock(send_text=AsyncMock())
+        handler: Final = _managed_handler_on(websocket)
+
+        for _ in range(3):
+            await handler._process_response_create(
+                _frame_chained_to_last_ack(websocket, warmup)
+                if chained
+                else json.dumps({"type": "response.create", **warmup})
+            )
+        acks: Final = [json.loads(call.args[0]) for call in websocket.send_text.call_args_list]
+        await handler._process_response_create(
+            json.dumps(
+                {
+                    "type": "response.create",
+                    "previous_response_id": "resp_warmup_issued_on_another_connection"
+                    if continued_warmup is None
+                    else acks[2 * continued_warmup + 1]["response"]["id"],
+                    "input": [_USER_TURN],
+                }
+            )
+        )
+
+        assert [event["type"] for event in acks] == ["response.created", "response.completed"] * 3
+        after_warmups: Final = [json.loads(call.args[0]) for call in websocket.send_text.call_args_list[len(acks) :]]
+        assert [event["error"].get("code") for event in after_warmups if event["type"] == "error"] == (
+            ["previous_response_not_found"] if provider_input is None else []
+        )
+        assert (aresponses.call_args.kwargs.get("input") if aresponses.called else None) == provider_input
+
+    @pytest.mark.asyncio
+    async def test_warmup_too_large_to_keep_is_acknowledged_and_leaves_the_warmups_already_kept(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm
+        from litellm.responses import streaming_iterator
+
+        kept: Final = json.dumps({"type": "response.create", "generate": False, "input": [_BASE_INSTRUCTIONS]})
+        too_large: Final = json.dumps({"type": "response.create", "generate": False, "input": [_NON_ASCII_SKILLS]})
+        monkeypatch.setattr(
+            streaming_iterator,
+            "_MAX_RETAINED_WARMUP_INPUT_BYTES",
+            len(json.dumps([_NON_ASCII_SKILLS], ensure_ascii=False).encode()) - 1,
+        )
+        aresponses: Final = AsyncMock(side_effect=lambda **_: _no_events())
+        monkeypatch.setattr(litellm, "aresponses", aresponses)
+        websocket: Final = MagicMock(send_text=AsyncMock())
+        handler: Final = _managed_handler_on(websocket)
+
+        for warmup in (kept, too_large):
+            await handler._process_response_create(warmup)
+        acks: Final = [json.loads(call.args[0]) for call in websocket.send_text.call_args_list]
+        for ack in (acks[3], acks[1]):
+            await handler._process_response_create(
+                json.dumps(
+                    {"type": "response.create", "previous_response_id": ack["response"]["id"], "input": [_USER_TURN]}
+                )
+            )
+
+        assert [event["type"] for event in acks] == ["response.created", "response.completed"] * 2
+        after_warmups: Final = [json.loads(call.args[0]) for call in websocket.send_text.call_args_list[len(acks) :]]
+        assert [(event["type"], event["error"].get("code")) for event in after_warmups] == [
+            ("error", "previous_response_not_found")
+        ]
+        assert [call.kwargs.get("input") for call in aresponses.call_args_list] == [[_BASE_INSTRUCTIONS, _USER_TURN]]
+
+    @pytest.mark.asyncio
+    async def test_warmup_limit_counts_non_ascii_input_at_its_utf8_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import litellm
+        from litellm.responses import streaming_iterator
+
+        monkeypatch.setattr(
+            streaming_iterator,
+            "_MAX_RETAINED_WARMUP_INPUT_BYTES",
+            len(json.dumps([_NON_ASCII_SKILLS], ensure_ascii=False).encode()),
+        )
+        aresponses: Final = AsyncMock(side_effect=lambda **_: _no_events())
+        monkeypatch.setattr(litellm, "aresponses", aresponses)
+        websocket: Final = MagicMock(send_text=AsyncMock())
+        handler: Final = _managed_handler_on(websocket)
+
+        await handler._process_response_create(
+            json.dumps({"type": "response.create", "generate": False, "input": [_NON_ASCII_SKILLS]})
+        )
+        await handler._process_response_create(_frame_chained_to_last_ack(websocket, {"input": [_USER_TURN]}))
+
+        assert aresponses.call_args.kwargs.get("input") == [_NON_ASCII_SKILLS, _USER_TURN]
 
 
 class TestChunkTransformation:
@@ -1146,9 +1398,7 @@ class TestChunkTransformation:
             },
         }
 
-        messages = ManagedResponsesWebSocketHandler._extract_output_messages(
-            completed_event
-        )
+        messages = ManagedResponsesWebSocketHandler._extract_output_messages(completed_event)
         assert len(messages) == 1
         assert messages[0]["type"] == "message"
         assert messages[0]["role"] == "assistant"
@@ -1177,9 +1427,7 @@ class TestChunkTransformation:
             },
         }
 
-        messages = ManagedResponsesWebSocketHandler._extract_output_messages(
-            completed_event
-        )
+        messages = ManagedResponsesWebSocketHandler._extract_output_messages(completed_event)
         assert len(messages) == 1
         assert messages[0]["content"][0]["text"] == "Part 1. Part 2."
 
@@ -1205,9 +1453,7 @@ class TestChunkTransformation:
             },
         }
 
-        messages = ManagedResponsesWebSocketHandler._extract_output_messages(
-            completed_event
-        )
+        messages = ManagedResponsesWebSocketHandler._extract_output_messages(completed_event)
         assert len(messages) == 1
         assert messages[0]["type"] == "function_call"
         assert messages[0]["id"] == "call_123"
@@ -1238,9 +1484,7 @@ class TestChunkTransformation:
             },
         }
 
-        messages = ManagedResponsesWebSocketHandler._extract_output_messages(
-            completed_event
-        )
+        messages = ManagedResponsesWebSocketHandler._extract_output_messages(completed_event)
         assert len(messages) == 1
         assert messages[0]["content"][0]["text"] == "Valid text"
 
@@ -1267,9 +1511,7 @@ class TestChunkTransformation:
             },
         }
 
-        messages = ManagedResponsesWebSocketHandler._extract_output_messages(
-            completed_event
-        )
+        messages = ManagedResponsesWebSocketHandler._extract_output_messages(completed_event)
         assert len(messages) == 1
         assert messages[0]["content"][0]["text"] == "Valid"
 
@@ -1361,14 +1603,10 @@ class TestUpdateProxyRequest:
             },
         }
 
-        ManagedResponsesWebSocketHandler._update_proxy_request(
-            call_kwargs, "anthropic/claude-sonnet-4-5"
-        )
+        ManagedResponsesWebSocketHandler._update_proxy_request(call_kwargs, "anthropic/claude-sonnet-4-5")
 
         assert "litellm_params" not in call_kwargs
-        assert call_kwargs["proxy_server_request"]["body"]["model"] == (
-            "anthropic/claude-sonnet-4-5"
-        )
+        assert call_kwargs["proxy_server_request"]["body"]["model"] == ("anthropic/claude-sonnet-4-5")
         assert call_kwargs["proxy_server_request"]["body"]["input"] == "hello"
 
     def test_proxy_server_request_matches_metadata(self):
@@ -1383,10 +1621,7 @@ class TestUpdateProxyRequest:
 
         ManagedResponsesWebSocketHandler._update_proxy_request(call_kwargs, "gpt-4o")
 
-        assert (
-            call_kwargs["proxy_server_request"]
-            == call_kwargs["litellm_metadata"]["proxy_server_request"]
-        )
+        assert call_kwargs["proxy_server_request"] == call_kwargs["litellm_metadata"]["proxy_server_request"]
 
 
 class TestWebSocketEventTypes:
@@ -1627,9 +1862,7 @@ class TestMultiTurnSessionHistory:
             },
         }
 
-        messages = ManagedResponsesWebSocketHandler._extract_output_messages(
-            completed_event
-        )
+        messages = ManagedResponsesWebSocketHandler._extract_output_messages(completed_event)
         assert len(messages) == 3
         assert messages[0]["content"][0]["text"] == "First message"
         assert messages[1]["type"] == "function_call"
@@ -1681,9 +1914,7 @@ class TestMultiTurnSessionHistory:
             },
         }
 
-        messages = ManagedResponsesWebSocketHandler._extract_output_messages(
-            completed_event
-        )
+        messages = ManagedResponsesWebSocketHandler._extract_output_messages(completed_event)
         assert len(messages) == 1
         assert messages[0]["content"][0]["text"] == "Part 1Part 2"
 
@@ -1698,9 +1929,7 @@ class TestMultiTurnSessionHistory:
             "response": {"id": "resp_abc123", "status": "completed"},
         }
 
-        response_id = ManagedResponsesWebSocketHandler._extract_response_id(
-            completed_event
-        )
+        response_id = ManagedResponsesWebSocketHandler._extract_response_id(completed_event)
         assert response_id == "resp_abc123"
 
     def test_extract_response_id_handles_missing_response(self):
@@ -1711,9 +1940,7 @@ class TestMultiTurnSessionHistory:
 
         completed_event = {"type": "response.completed"}
 
-        response_id = ManagedResponsesWebSocketHandler._extract_response_id(
-            completed_event
-        )
+        response_id = ManagedResponsesWebSocketHandler._extract_response_id(completed_event)
         assert response_id is None
 
 
@@ -1751,6 +1978,55 @@ class TestWebSocketErrorHandling:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        "buffer_event",
+        [
+            {
+                "type": "content_part_buffer.create",
+                "buffer_id": "buf_1",
+                "content": {"type": "input_audio", "format": {"type": "audio/wav"}},
+            },
+            {"type": "content_part_buffer.append", "buffer_id": "buf_1", "data": "UklGRg=="},
+            {"type": "content_part_buffer.delete", "buffer_id": "buf_1"},
+        ],
+        ids=lambda event: event["type"],
+    )
+    async def test_managed_handler_answers_an_audio_buffer_first_frame_with_an_error_and_keeps_the_socket_open(
+        self, buffer_event: dict[str, object]
+    ) -> None:
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+        websocket: Final = MagicMock()
+        websocket.send_text = AsyncMock()
+        websocket.receive_text = AsyncMock(side_effect=RuntimeError("client went away"))
+        handler: Final = ManagedResponsesWebSocketHandler(
+            websocket=websocket,
+            model="test-model",
+            first_message=json.dumps(buffer_event),
+            logging_obj=Logging(
+                model="test-model",
+                messages=[],
+                stream=True,
+                call_type="aresponses",
+                start_time=0,
+                litellm_call_id="test-id",
+                function_id="test-func",
+            ),
+        )
+
+        assert await handler.run() is None
+
+        websocket.send_text.assert_called_once()
+        error_event: Final = json.loads(websocket.send_text.call_args[0][0])
+        assert error_event["type"] == "error"
+        assert error_event["status"] == 400
+        assert error_event["error"]["type"] == "invalid_request_error"
+        assert buffer_event["type"] in error_event["error"]["message"]
+        websocket.receive_text.assert_awaited_once()
+        websocket.close.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         ("provider_answer", "expected_status", "expected_type"),
         [
             (
@@ -1763,7 +2039,11 @@ class TestWebSocketErrorHandling:
                 429,
                 "rate_limit_exceeded",
             ),
-            (httpx.Response(503, json={"error": {"message": "overloaded", "type": "server_error"}}), 503, "server_error"),
+            (
+                httpx.Response(503, json={"error": {"message": "overloaded", "type": "server_error"}}),
+                503,
+                "server_error",
+            ),
             (httpx.ConnectError("connection refused"), 500, "server_error"),
         ],
         ids=["400", "429", "503", "transport-error"],
@@ -1988,9 +2268,7 @@ class TestWebSocketProjectQuotaEnforcement:
             quota_callbacks=[quota_callback],
         )
 
-        allowed = await handler._enforce_or_reject_frame(
-            json.dumps({"type": "response.create", "input": "hi"})
-        )
+        allowed = await handler._enforce_or_reject_frame(json.dumps({"type": "response.create", "input": "hi"}))
 
         assert allowed is None
         mock_backend_ws.send.assert_not_called()
@@ -2051,6 +2329,59 @@ class TestWebSocketProjectQuotaEnforcement:
         ]
 
     @pytest.mark.asyncio
+    async def test_native_handler_relays_an_audio_buffer_first_frame_unguarded_and_opens_no_turn(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from litellm.responses.streaming_iterator import GuardedResponsesWsFrame, ResponsesWebSocketStreaming
+
+        guarded_types = []
+
+        async def guard(frame: str) -> GuardedResponsesWsFrame:
+            guarded_types.append(json.loads(frame)["type"])
+            return GuardedResponsesWsFrame(frame=frame)
+
+        create_buffer = json.dumps(
+            {
+                "type": "content_part_buffer.create",
+                "buffer_id": "buf_1",
+                "content": {"type": "input_audio", "format": {"type": "audio/wav"}},
+            }
+        )
+        turn = json.dumps(
+            {
+                "type": "response.create",
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "content_part_buffer_reference", "buffer_id": "buf_1"}],
+                    }
+                ],
+            }
+        )
+        mock_backend_ws = MagicMock()
+        mock_backend_ws.send = AsyncMock()
+        mock_websocket = MagicMock()
+        mock_websocket.send_text = AsyncMock()
+        mock_websocket.receive_text = AsyncMock(side_effect=[turn, RuntimeError("client closed")])
+        logging_obj = MagicMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
+
+        handler = ResponsesWebSocketStreaming(
+            websocket=mock_websocket,
+            backend_ws=mock_backend_ws,
+            logging_obj=logging_obj,
+            first_message=create_buffer,
+            frame_guard=guard,
+        )
+        await handler.client_to_backend()
+
+        assert [call.args[0] for call in mock_backend_ws.send.call_args_list] == [create_buffer, turn]
+        assert guarded_types == ["response.create"]
+        assert logging_obj.copy_for_new_call.call_count == 1
+        mock_websocket.send_text.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_native_handler_drops_a_frame_the_guard_rejects_and_keeps_the_socket_open(self):
         from unittest.mock import AsyncMock, MagicMock
 
@@ -2106,12 +2437,209 @@ class TestWebSocketProjectQuotaEnforcement:
             quota_callbacks=[quota_callback],
         )
 
-        allowed = await handler._enforce_or_reject_frame(
-            json.dumps({"type": "response.create", "input": "hi"})
-        )
+        allowed = await handler._enforce_or_reject_frame(json.dumps({"type": "response.create", "input": "hi"}))
 
         assert allowed is not None
         quota_callback.enforce_project_io_token_quota_for_frame.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("litellm_metadata", "limited_model"),
+        [
+            ({"model_group": "codex-model"}, "codex-model"),
+            ({"deployment_model_name": "codex-model"}, "codex-model"),
+            ({}, "gpt-6.1-sol"),
+        ],
+        ids=["model_group", "deployment_model_name", "authorized_model"],
+    )
+    async def test_native_handler_refuses_a_frame_over_the_project_itpm_limit_of_its_model_group(
+        self, litellm_metadata: Mapping[str, str], limited_model: str
+    ):
+        handler, websocket = _native_handler_on_a_project_limit(
+            {"model_itpm_limit": {limited_model: 100}}, litellm_metadata
+        )
+
+        quota_settlements: Final = await handler._enforce_or_reject_frame(
+            json.dumps({"type": "response.create", "input": "long " * 400})
+        )
+
+        assert quota_settlements is None
+        error_event: Final = json.loads(websocket.send_text.call_args[0][0])
+        assert (error_event["status"], error_event["error"]["type"]) == (429, "rate_limit_exceeded")
+        assert f"ws-project:{limited_model}" in error_event["error"]["message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("frame", "refused"),
+        [
+            ({"type": "response.create", "input": "hi", "generate": False}, False),
+            ({"type": "response.create", "response": {"input": "hi", "generate": False}}, False),
+            ({"type": "response.create", "input": "hi"}, True),
+        ],
+        ids=["flat-warmup", "nested-warmup", "generating-turn"],
+    )
+    async def test_a_native_warmup_frame_holds_none_of_the_project_otpm_limit(
+        self, frame: Mapping[str, object], refused: bool
+    ):
+        handler, websocket = _native_handler_on_a_project_limit(
+            {"model_otpm_limit": {"codex-model": 1000}}, {"model_group": "codex-model"}
+        )
+
+        quota_settlements: Final = await handler._enforce_or_reject_frame(json.dumps(frame))
+
+        assert (quota_settlements is None) is refused
+        assert websocket.send_text.await_count == (1 if refused else 0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_output_tokens", [-200000, 0], ids=["negative", "zero"])
+    async def test_a_frame_without_a_positive_max_output_tokens_holds_what_an_uncapped_frame_holds(
+        self, max_output_tokens: int
+    ):
+        handler, websocket = _native_handler_on_a_project_limit(
+            {"model_otpm_limit": {"codex-model": 1000}}, {"model_group": "codex-model"}
+        )
+
+        uncapped: Final = await handler._enforce_or_reject_frame(
+            json.dumps({"type": "response.create", "input": "hi"})
+        )
+        capped: Final = await handler._enforce_or_reject_frame(
+            json.dumps({"type": "response.create", "input": "hi", "max_output_tokens": max_output_tokens})
+        )
+
+        assert (uncapped, capped) == (None, None)
+        assert websocket.send_text.await_count == 2
+
+
+def _native_handler_on_a_project_limit(
+    project_metadata: Mapping[str, Mapping[str, int]], litellm_metadata: Mapping[str, str]
+) -> "tuple[ResponsesWebSocketStreaming, MagicMock]":
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _PROXY_MaxParallelRequestsHandler_v3
+    from litellm.proxy.utils import InternalUsageCache
+    from litellm.responses.streaming_iterator import ResponsesWebSocketStreaming
+
+    limiter: Final = _PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(DualCache()), model_group_resolver=lambda _: None
+    )
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    websocket: Final = MagicMock()
+    websocket.send_text = AsyncMock()
+    handler: Final = ResponsesWebSocketStreaming(
+        websocket=websocket,
+        backend_ws=backend_ws,
+        logging_obj=MagicMock(),
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="hashed-ws-project-key",
+            project_id="ws-project",
+            project_metadata={name: dict(limits) for name, limits in project_metadata.items()},
+        ),
+        request_data={"litellm_metadata": dict(litellm_metadata)},
+        authorized_model="gpt-6.1-sol",
+        quota_callbacks=[limiter],
+    )
+    return handler, websocket
+
+
+async def _project_session(
+    monkeypatch: pytest.MonkeyPatch,
+    relay: str,
+    project_metadata: Mapping[str, Mapping[str, int]],
+    client: "_ClientSocket",
+    first_message: str,
+    frame_guard: "ResponsesWsFrameGuard | None" = None,
+) -> None:
+    from unittest.mock import patch
+
+    import litellm
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+    if relay == "native":
+        provider: Final = _ProviderResponsesSocket()
+        with patch("websockets.connect", provider.connect):
+            await _routed_project_session(
+                monkeypatch,
+                "openai/gpt-6.3-astra",
+                project_metadata,
+                client,
+                first_message,
+                responses_ws_frame_guard=frame_guard,
+            )
+        return
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "ws-turn-llm", "custom_handler": _TwoOutputTokenTurns()}]
+    )
+    await ManagedResponsesWebSocketHandler(
+        websocket=client,
+        model="ws-turn-llm/turns",
+        logging_obj=Logging(
+            model="ws-turn-llm/turns",
+            messages=[],
+            stream=True,
+            call_type="aresponses",
+            start_time=0,
+            litellm_call_id="test-id",
+            function_id="test-func",
+        ),
+        user_api_key_dict=_project_key(project_metadata),
+        litellm_metadata={"model_group": "codex-model"},
+        first_message=first_message,
+        quota_callbacks=[_project_limiter()],
+        frame_guard=frame_guard,
+    ).run()
+
+
+async def _routed_project_session(
+    monkeypatch: pytest.MonkeyPatch,
+    provider_model: str,
+    project_metadata: Mapping[str, Mapping[str, int]],
+    client: "_ClientSocket",
+    first_message: str,
+    **connection: object,
+) -> None:
+    import litellm
+    from litellm import Router
+
+    monkeypatch.setenv("LITELLM_RUST", "false")
+    monkeypatch.setattr(litellm, "callbacks", [_project_limiter()])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "codex-model",
+                "litellm_params": {"model": provider_model, "api_key": "sk-fake"},
+                "model_info": {"id": "ws-codex-dep"},
+            }
+        ],
+    )
+    await router._aresponses_websocket(
+        model="codex-model",
+        websocket=client,
+        first_message=first_message,
+        user_api_key_dict=_project_key(project_metadata),
+        **connection,
+    )
+
+
+def _project_limiter() -> "_PROXY_MaxParallelRequestsHandler_v3":
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _PROXY_MaxParallelRequestsHandler_v3
+    from litellm.proxy.utils import InternalUsageCache
+
+    return _PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(DualCache()), model_group_resolver=lambda _: None
+    )
+
+
+def _project_key(project_metadata: Mapping[str, Mapping[str, int]]) -> "UserAPIKeyAuth":
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    return UserAPIKeyAuth(
+        api_key="hashed-ws-project-key",
+        project_id="ws-project",
+        project_metadata={name: dict(limits) for name, limits in project_metadata.items()},
+    )
 
 
 _TURN_USAGE: Final = {"input_tokens": 20, "output_tokens": 15, "total_tokens": 35}
@@ -2130,7 +2658,7 @@ def _admission_refusing_the_next_turn():
 
 
 class _TokenLimits:
-    """A proxy hook whose per-turn token check answers each later turn with the next outcome."""
+    """A proxy hook whose per-turn token check answers each turn with the next outcome."""
 
     def __init__(self, *outcomes: Exception | None) -> None:
         self._outcomes: Final = iter(outcomes)
@@ -2141,6 +2669,52 @@ class _TokenLimits:
         outcome: Final = next(self._outcomes)
         if outcome is not None:
             raise outcome
+
+
+class _RoutingCheckBlockingEveryLaterTurn(CustomLogger):
+    """A custom routing callback that admits the socket's opening and blocks every later turn with a 403."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._outcomes: Final = itertools.chain((None,), itertools.repeat(HTTPException(403, {"error": "blocked"})))
+
+    async def async_pre_call_check(
+        self, deployment: dict[str, object], parent_otel_span: "Span | None"
+    ) -> dict[str, object] | None:
+        outcome: Final = next(self._outcomes)
+        if outcome is not None:
+            raise outcome
+        return None
+
+
+class _TurnTokenReservations:
+    """A proxy hook that reserves each turn's tokens and notes which reservations it was asked to give back."""
+
+    def __init__(self) -> None:
+        self._ids: Final = (f"reservation-{turn}" for turn in itertools.count(1))
+        self.refunded: Final[list[str]] = []
+
+    async def enforce_token_limits_for_frame(self, user_api_key_dict: object, requested_model: str | None) -> None:
+        return None
+
+    async def reserve_token_limits_for_turn(
+        self,
+        user_api_key_dict: object,
+        requested_model: str | None,
+        turn: Mapping[str, object],
+        history: ResponsesWsTurnHistory,
+    ) -> object:
+        from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
+        from litellm.types.responses.streaming_websocket import ResponsesWsTurnTokenReservation
+
+        reservation_id: Final = next(self._ids)
+
+        async def refund() -> None:
+            self.refunded.append(reservation_id)
+
+        return ResponsesWsTurnTokenReservation(
+            metadata={SOCKET_TURN_TPM_RESERVATION_ID_KEY: reservation_id}, refund=refund
+        )
 
 
 def _out_of_tokens() -> Exception:
@@ -2155,10 +2729,45 @@ def _counters_unverifiable() -> Exception:
     return ServiceUnavailableError(message="counters could not be verified", llm_provider="litellm_proxy", model="")
 
 
+_PAST_THE_TEAM_MODEL_SHARE: Final = "Team model_tpm_limit reached for ws-model and the model is saturated."
+
+
+def _past_the_team_model_share() -> Exception:
+    from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+
+    return ProxyRateLimitError(detail={"error": _PAST_THE_TEAM_MODEL_SHARE}, headers={"retry-after": "60"})
+
+
+def _past_the_team_ptu_share() -> Exception:
+    from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import PTUShareExceededError
+
+    return PTUShareExceededError(
+        PTUTeamCeiling(model_group="ws-model", tpm_limit=3000, output_to_input_ratio=4.0, cached_input_ratio=0.0),
+        3568,
+    )
+
+
 _TURN_REFUSALS: Final = pytest.mark.parametrize(
     "refusal, refusal_frame",
-    [(_out_of_tokens(), (429, "rate_limit_exceeded")), (_counters_unverifiable(), (503, "server_error"))],
-    ids=["out-of-tokens", "counters-unverifiable"],
+    [
+        (_out_of_tokens(), (429, "rate_limit_exceeded", "litellm.RateLimitError: key is out of tokens")),
+        (
+            _counters_unverifiable(),
+            (503, "server_error", "litellm.ServiceUnavailableError: counters could not be verified"),
+        ),
+        (_past_the_team_model_share(), (429, "rate_limit_exceeded", _PAST_THE_TEAM_MODEL_SHARE)),
+        (
+            _past_the_team_ptu_share(),
+            (
+                400,
+                "invalid_request_error",
+                "This request needs 3568 normalized tokens, more than your team's PTU share of ws-model allows in a "
+                "minute (3000), so it can never be admitted. Lower max_tokens or shorten the prompt.",
+            ),
+        ),
+    ],
+    ids=["out-of-tokens", "counters-unverifiable", "past-the-team-model-share", "past-the-team-ptu-share"],
 )
 
 
@@ -2181,6 +2790,31 @@ class _ClientSocket:
 
     async def close(self, code: int = 1000, reason: str | None = None) -> None:
         self.close_code = code
+
+
+class _ClientLeavingOnTheFirstEvent(_ClientSocket):
+    """A client socket that goes away as the turn's first event reaches it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._left: Final = asyncio.Event()
+
+    async def send_text(self, data: str) -> None:
+        self._left.set()
+        raise RuntimeError("WebSocket is not connected")
+
+    async def receive_text(self) -> str:
+        await self._left.wait()
+        raise RuntimeError("WebSocket is not connected")
+
+
+class _ClientLeavingAtTheDoneEvents(_ClientLeavingOnTheFirstEvent):
+    """A client socket that reads the turn's deltas and goes away as its closing done events reach it."""
+
+    async def send_text(self, data: str) -> None:
+        if str(json.loads(data)["type"]).endswith(".done"):
+            await super().send_text(data)
+        self.sent.append(json.loads(data))
 
 
 class _StalledClientSocket(_ClientSocket):
@@ -2234,9 +2868,15 @@ _WS_DEPLOYMENT: Final = {
 _OTHER_USAGE: Final = 10
 _OUTPUT_TOKENS_PER_TURN: Final = 2
 _UPSTREAM_ERROR: Final = json.dumps({"type": "error", "error": {"type": "server_error", "message": "upstream failed"}})
+_TURN_CREATED: Final = json.dumps({"type": "response.created", "response": {"id": "resp_turn"}})
 
 
-def _turn_completed() -> str:
+def _turn_completed(
+    input_tokens: int = 5,
+    output_tokens: int = _OUTPUT_TOKENS_PER_TURN,
+    instructions: str | None = None,
+    cached_tokens: int | None = None,
+) -> str:
     return json.dumps(
         {
             "type": "response.completed",
@@ -2244,7 +2884,13 @@ def _turn_completed() -> str:
                 "id": "resp_turn",
                 "status": "completed",
                 "output": [],
-                "usage": {"input_tokens": 5, "output_tokens": _OUTPUT_TOKENS_PER_TURN, "total_tokens": 7},
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "total_tokens": input_tokens + output_tokens,
+                    **({} if cached_tokens is None else {"input_tokens_details": {"cached_tokens": cached_tokens}}),
+                },
+                **({} if instructions is None else {"instructions": instructions}),
             },
         }
     )
@@ -2307,7 +2953,7 @@ def _rate_limit_check(usage: RouterUsageStore) -> "ModelRateLimitingCheck":
     return ModelRateLimitingCheck(usage=usage)
 
 
-def _connection_logged_through(rate_limits: "ModelRateLimitingCheck", opened_with: Mapping[str, object]) -> "Logging":
+def _connection_logged_through(rate_limits: CustomLogger, opened_with: Mapping[str, object]) -> "Logging":
     import time
 
     from litellm.litellm_core_utils.litellm_logging import Logging
@@ -2363,8 +3009,9 @@ def _provider_turn_answering(
 class _ProviderResponsesSocket:
     """A provider's native Responses socket that answers each ``response.create`` with a completed turn."""
 
-    def __init__(self) -> None:
+    def __init__(self, reply: Callable[[], str] = _turn_completed) -> None:
         self.sent: Final[list[dict[str, object]]] = []
+        self._reply: Final = reply
         self._replies: Final[asyncio.Queue[str]] = asyncio.Queue()
 
     def connect(self, _url: str, **_kwargs: object) -> "_ProviderResponsesSocket":
@@ -2378,7 +3025,7 @@ class _ProviderResponsesSocket:
 
     async def send(self, message: str) -> None:
         self.sent.append(json.loads(message))
-        await self._replies.put(_turn_completed())
+        await self._replies.put(self._reply())
 
     async def recv(self, decode: bool = False) -> str:
         return await self._replies.get()
@@ -2467,7 +3114,7 @@ def _refund_noting_errors_heard(
 ) -> tuple[AsyncMock, asyncio.Future[int]]:
     errors_heard: Final[asyncio.Future[int]] = asyncio.get_running_loop().create_future()
 
-    def note_errors_heard() -> None:
+    def note_errors_heard(_input_tokens: int, _output_tokens: int) -> None:
         errors_heard.set_result(len(_errors(websocket)))
         if failure is not None:
             raise failure
@@ -2477,6 +3124,290 @@ def _refund_noting_errors_heard(
 
 def _errors(websocket: _ClientSocket) -> list[tuple[object, object]]:
     return [(frame.get("status"), frame["error"]) for frame in websocket.sent if frame.get("type") == "error"]
+
+
+def _retry_afters(websocket: _ClientSocket) -> list[object]:
+    return [
+        headers.get("retry-after") if isinstance(headers := frame.get("headers"), dict) else None
+        for frame in websocket.sent
+        if frame.get("type") == "error"
+    ]
+
+
+_FIVE_HUNDRED_TOKEN_FRAME: Final = {"type": "response.create", "input": "x" * 1600, "max_output_tokens": 100}
+_THREE_HUNDRED_TOKEN_FRAME: Final = {"type": "response.create", "input": "x" * 800, "max_output_tokens": 100}
+_FOUR_HUNDRED_INPUT_TOKENS: Final = {"input": "x" * 1600}
+_SERVED_TURN_USAGE: Final = (300, 200)
+_TPM_KEY: Final = "hashed-tpm-limited-key"
+_TPM_TEAM: Final = "tpm-limited-team"
+
+
+class _ClientChainingOnEachReply(_ClientSocket):
+    """Like Codex, a client that sends each later turn, or leaves, only once the socket answered its last turn,
+    chained on the response id of a completed one."""
+
+    def __init__(self, *turns: Callable[[str], str]) -> None:
+        super().__init__()
+        self._turns: Final = iter(turns)
+        self._answers: Final[asyncio.Queue[str]] = asyncio.Queue()
+
+    async def send_text(self, data: str) -> None:
+        await super().send_text(data)
+        event: Final = json.loads(data)
+        if event.get("type") == "response.completed":
+            self._answers.put_nowait(event["response"]["id"])
+        if event.get("type") == "error":
+            self._answers.put_nowait("")
+
+    async def receive_text(self) -> str:
+        answer: Final = await asyncio.wait_for(self._answers.get(), timeout=10)
+        turn: Final = next(self._turns, None)
+        if turn is None:
+            raise RuntimeError("WebSocket is not connected")
+        return turn(answer)
+
+
+def _chained_on_the_reply(completed_id: str) -> str:
+    return json.dumps({**_FIVE_HUNDRED_TOKEN_FRAME, "previous_response_id": completed_id})
+
+
+def _chained_on_another_sockets_response(_completed_id: str) -> str:
+    return json.dumps({**_FIVE_HUNDRED_TOKEN_FRAME, "previous_response_id": "resp_from_another_socket"})
+
+
+_TWO_HUNDRED_TOKEN_INSTRUCTIONS: Final = "y" * 800
+
+
+def _chained_on_the_reply_resending_its_instructions(completed_id: str) -> str:
+    return json.dumps(
+        {
+            **_FIVE_HUNDRED_TOKEN_FRAME,
+            "instructions": _TWO_HUNDRED_TOKEN_INSTRUCTIONS,
+            "previous_response_id": completed_id,
+        }
+    )
+
+
+def _provider_down() -> str:
+    raise RuntimeError("provider down")
+
+
+async def _relay_natively(
+    websocket: _ClientSocket,
+    first_message: str,
+    user_api_key_dict: "UserAPIKeyAuth",
+    served_turn: Callable[[], str],
+    request_defaults: ResponsesWebSocketRequestDefaults | None = None,
+) -> int:
+    from unittest.mock import patch
+
+    from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+
+    provider: Final = _ProviderResponsesSocket(served_turn)
+    config: Final = MagicMock(spec=OpenAIResponsesAPIConfig)
+    config.supports_native_websocket.return_value = True
+    config.model_in_websocket_url.return_value = True
+    config.get_websocket_url.return_value = "wss://api.openai.com/v1/responses"
+    config.validate_environment.return_value = {}
+    logging_obj: Final = MagicMock()
+    logging_obj.dispatch_success_handlers = AsyncMock()
+    logging_obj.copy_for_new_call.return_value = logging_obj
+
+    with patch("websockets.connect", provider.connect):
+        await BaseLLMHTTPHandler().async_responses_websocket(
+            model="gpt-4o",
+            websocket=websocket,
+            logging_obj=logging_obj,
+            responses_api_provider_config=config,
+            api_key="<API_KEY>",
+            user_api_key_dict=user_api_key_dict,
+            first_message=first_message,
+            request_defaults=request_defaults,
+        )
+    return len(provider.sent)
+
+
+async def _the_served_turn(_call: Mapping[str, object], served_turn: Callable[[], str]) -> AsyncIterator[object]:
+    yield json.loads(served_turn())
+
+
+async def _usage_logged_before_the_done_events(
+    call: Mapping[str, object], served_turn: Callable[[], str]
+) -> AsyncIterator[object]:
+    import litellm
+    from litellm.responses.streaming_iterator import spawn_logging_task
+    from litellm.types.utils import ModelResponse, Usage
+
+    completed: Final = json.loads(served_turn())
+    usage: Final = completed["response"]["usage"]
+    limiter: Final = litellm.callbacks[0]
+    assert isinstance(limiter, CustomLogger)
+    yield {"type": "response.output_text.delta", "delta": "ok"}
+    _ = spawn_logging_task(
+        asyncio.get_running_loop(),
+        limiter.async_log_success_event(
+            {
+                "litellm_call_id": "managed-turn",
+                "litellm_params": {"litellm_metadata": call["litellm_metadata"]},
+                "standard_logging_object": {"metadata": {"user_api_key_hash": _TPM_KEY}, "hidden_params": {}},
+            },
+            ModelResponse(
+                usage=Usage(
+                    prompt_tokens=usage["input_tokens"],
+                    completion_tokens=usage["output_tokens"],
+                    total_tokens=usage["total_tokens"],
+                )
+            ),
+            None,
+            None,
+        ),
+        task_name="Chat completions stream success log",
+    )
+    yield {"type": "response.output_text.done", "text": "ok"}
+    yield completed
+
+
+async def _relay_managed(
+    websocket: _ClientSocket,
+    first_message: str,
+    user_api_key_dict: "UserAPIKeyAuth",
+    served_turn: Callable[[], str],
+    deployment_params: Mapping[str, object] = MappingProxyType({}),
+    answer: Callable[[Mapping[str, object], Callable[[], str]], AsyncIterator[object]] = _the_served_turn,
+) -> int:
+    from unittest.mock import patch
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+
+    provider_calls: Final[list[object]] = []
+
+    async def provider_answering(*args: object, **kwargs: object) -> AsyncIterator[object]:
+        provider_calls.append(kwargs.get("input"))
+        return answer(kwargs, served_turn)
+
+    with patch("litellm.aresponses", provider_answering):
+        await BaseLLMHTTPHandler().async_responses_websocket(
+            model="anthropic/claude-sonnet-4-5",
+            websocket=websocket,
+            logging_obj=Logging(
+                model="anthropic/claude-sonnet-4-5",
+                messages=[],
+                stream=True,
+                call_type="aresponses",
+                start_time=0,
+                litellm_call_id="socket-open",
+                function_id="test-func",
+            ),
+            responses_api_provider_config=None,
+            user_api_key_dict=user_api_key_dict,
+            litellm_metadata={"model_group": "gpt-4o"},
+            first_message=first_message,
+            **deployment_params,
+        )
+    return len(provider_calls)
+
+
+_Relay: TypeAlias = Callable[[_ClientSocket, str, "UserAPIKeyAuth", Callable[[], str]], Awaitable[int]]
+_RELAYS: Final = pytest.mark.parametrize("relay", [_relay_natively, _relay_managed], ids=["native", "managed"])
+
+
+async def _relay_on_a_tpm_limited_key(
+    monkeypatch: pytest.MonkeyPatch,
+    relay: _Relay,
+    websocket: _ClientSocket,
+    first_message: str,
+    tpm_limit: int,
+    served_turn: Callable[[], str] = partial(_turn_completed, *_SERVED_TURN_USAGE),
+    team_metadata: dict[str, object] | None = None,
+    held_window: tuple[str, str] = ("api_key", _TPM_KEY),
+    closed: bool = False,
+) -> tuple[int, float]:
+    import litellm
+    from litellm.caching.dual_cache import DualCache
+    from litellm.litellm_core_utils.socket_logging import collect_socket_logging
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+        PROXY_MaxParallelRequestsHandler_v3,
+        get_or_create_request_stash,
+    )
+    from litellm.proxy.utils import InternalUsageCache
+    from litellm.redis.stores.rate_limits import RateLimitScope
+
+    limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(DualCache()))
+    monkeypatch.setattr(litellm, "callbacks", [limiter])
+    get_or_create_request_stash().owner_litellm_call_id = "socket-open"
+
+    with collect_socket_logging() as socket_logging:
+        turns_sent: Final = await relay(
+            websocket,
+            first_message,
+            UserAPIKeyAuth(
+                api_key=_TPM_KEY,
+                tpm_limit=tpm_limit,
+                team_id=None if team_metadata is None else _TPM_TEAM,
+                team_metadata=team_metadata,
+            ),
+            served_turn,
+        )
+        _ = await socket_logging.finished()
+        if closed:
+            await socket_logging.give_back_unclaimed()
+
+    held: Final = limiter.rate_limits.local((RateLimitScope(*held_window).counter("tokens"),))[0]
+    return turns_sent, float(held or 0)
+
+
+class _FollowUpClientSocket(_ClientSocket):
+    """A client that continues its completed turn once, sending ``follow_up`` as the next input."""
+
+    def __init__(self, follow_up: list[dict[str, object]]) -> None:
+        super().__init__()
+        self._follow_ups: Final = iter((follow_up,))
+
+    async def receive_text(self) -> str:
+        follow_up: Final = next(self._follow_ups, None)
+        if self.close_code is not None or follow_up is None:
+            raise RuntimeError("WebSocket is not connected")
+        completed: Final = next(frame for frame in reversed(self.sent) if frame.get("type") == "response.completed")
+        return json.dumps(
+            {"type": "response.create", "previous_response_id": completed["response"]["id"], "input": follow_up}
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_bridged_follow_up_names_the_message_without_a_role_by_its_place_in_the_client_s_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "ws-turn-llm", "custom_handler": _TwoOutputTokenTurns()}]
+    )
+    websocket: Final = _FollowUpClientSocket([{"content": "And tomorrow?"}])
+    handler: Final = ManagedResponsesWebSocketHandler(
+        websocket=websocket,
+        model="ws-turn-llm/turns",
+        logging_obj=Logging(
+            model="ws-turn-llm/turns",
+            messages=[],
+            stream=True,
+            call_type="aresponses",
+            start_time=0,
+            litellm_call_id="test-id",
+            function_id="test-func",
+        ),
+        first_message=json.dumps({"type": "response.create", "input": "What is the weather in SF?"}),
+    )
+
+    await handler.run()
+
+    assert [
+        (status, error["param"], str(error["message"]).endswith("Missing required parameter: 'input[0].role'."))
+        for status, error in _errors(websocket)
+    ] == [(400, "input[0].role", True)]
 
 
 _ITPM_350_DEPLOYMENT: Final = {
@@ -2770,6 +3701,53 @@ class TestWebSocketTurnAdmission:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        ("upstream_events", "tokens_held"),
+        [
+            pytest.param((), 500, id="cut_before_any_event"),
+            pytest.param((_TURN_CREATED,), 500, id="cut_after_response_created"),
+            pytest.param((_turn_completed(150, 50),), 200, id="completed"),
+        ],
+    )
+    async def test_native_turn_logged_at_the_close_keeps_its_tpm_reservation_unless_it_reached_its_terminal_event(
+        self, upstream_events: tuple[str, ...], tokens_held: int
+    ) -> None:
+        import websockets.exceptions  # noqa: F401  # backend_to_client reads this lazy submodule
+
+        from litellm.caching.dual_cache import DualCache
+        from litellm.litellm_core_utils.socket_logging import collect_socket_logging
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+            PROXY_MaxParallelRequestsHandler_v3,
+            get_or_create_request_stash,
+        )
+        from litellm.proxy.utils import InternalUsageCache
+        from litellm.redis.stores.rate_limits import RateLimitScope
+        from litellm.responses.streaming_iterator import ResponsesWsTokenLimits, drain_logging_tasks
+
+        limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(DualCache()))
+        get_or_create_request_stash().owner_litellm_call_id = "connection-call"
+        backend_ws: Final = MagicMock()
+        backend_ws.send = AsyncMock()
+        backend_ws.recv = AsyncMock(side_effect=[*upstream_events, Exception("client left")])
+        handler: Final = _make_streaming(
+            websocket=_ClientSocket(),
+            backend_ws=backend_ws,
+            request_data={},
+            logging_obj=_connection_logged_through(limiter, {"user_api_key_hash": _TPM_KEY}),
+            first_message=json.dumps(_FIVE_HUNDRED_TOKEN_FRAME),
+            token_limits=ResponsesWsTokenLimits((limiter,), UserAPIKeyAuth(api_key=_TPM_KEY, tpm_limit=1000), "gpt-4o"),
+        )
+
+        with collect_socket_logging() as socket_logging:
+            await handler.client_to_backend()
+            await handler.backend_to_client()
+            await drain_logging_tasks()
+            await socket_logging.give_back_unclaimed()
+
+        assert limiter.rate_limits.local((RateLimitScope("api_key", _TPM_KEY).counter("tokens"),))[0] == tokens_held
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         ("client_leaves_after", "left_unfinished"),
         [
             pytest.param(1, True, id="client_left_mid_turn"),
@@ -2919,10 +3897,7 @@ class TestWebSocketTurnAdmission:
         await drain_logging_tasks()
 
         assert usage.get_local(_OPENED_ON) == _OTHER_USAGE
-        assert (
-            usage.get_local(_TURNED_ON)
-            == _OTHER_USAGE + first_turn_tokens + 2 * _OUTPUT_TOKENS_PER_TURN
-        )
+        assert usage.get_local(_TURNED_ON) == _OTHER_USAGE + first_turn_tokens + 2 * _OUTPUT_TOKENS_PER_TURN
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2987,10 +3962,7 @@ class TestWebSocketTurnAdmission:
         )
 
         assert usage.get_local(_OPENED_ON) == _OTHER_USAGE
-        assert (
-            usage.get_local(_TURNED_ON)
-            == _OTHER_USAGE + first_turn_tokens + 2 * _OUTPUT_TOKENS_PER_TURN
-        )
+        assert usage.get_local(_TURNED_ON) == _OTHER_USAGE + first_turn_tokens + 2 * _OUTPUT_TOKENS_PER_TURN
 
     @pytest.mark.asyncio
     async def test_managed_relay_sends_the_provider_only_the_metadata_each_turn_carries(
@@ -3061,6 +4033,441 @@ class TestWebSocketTurnAdmission:
             )
 
         assert [frame.get("metadata") for frame in provider.sent] == [client_metadata, client_metadata]
+
+    @pytest.mark.asyncio
+    async def test_native_relay_answers_a_later_turn_a_routing_callback_blocks_with_its_status_and_detail(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        import litellm
+        from litellm import Router
+
+        monkeypatch.setenv("LITELLM_RUST", "false")
+        monkeypatch.setattr(litellm, "callbacks", [_RoutingCheckBlockingEveryLaterTurn()])
+        provider: Final = _ProviderResponsesSocket()
+        first, second, _ = _turn_frames()
+        client: Final = _ClientSocket(second)
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "ws-model",
+                    "litellm_params": {"model": "openai/gpt-5-mini", "api_key": "<API_KEY>"},
+                    "model_info": {"id": "ws-dep"},
+                }
+            ]
+        )
+
+        with patch("websockets.connect", provider.connect):
+            await router._aresponses_websocket(model="ws-model", websocket=client, first_message=first)
+
+        assert _errors(client) == [(403, {"type": "invalid_request_error", "message": "blocked"})]
+        assert [frame.get("input") for frame in provider.sent] == ["one"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("provider_model", ["openai/gpt-6.3-astra", "anthropic/claude-sonnet-5-5"])
+    async def test_routed_relay_checks_frames_against_the_project_cap_of_its_model_group(
+        self, monkeypatch: pytest.MonkeyPatch, provider_model: str
+    ) -> None:
+        from unittest.mock import patch
+
+        provider: Final = _ProviderResponsesSocket()
+        client: Final = _ClientSocket()
+
+        with patch("websockets.connect", provider.connect):
+            await _routed_project_session(
+                monkeypatch,
+                provider_model,
+                {"model_itpm_limit": {"codex-model": 100}},
+                client,
+                json.dumps({"type": "response.create", "input": "long " * 400}),
+            )
+
+        assert provider.sent == []
+        assert [(status, error["type"]) for status, error in _errors(client)] == [(429, "rate_limit_exceeded")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("relay", ["native", "managed"])
+    @pytest.mark.parametrize(
+        ("project_metadata", "answered_turns"),
+        [
+            ({"model_otpm_limit": {"codex-model": 1500}}, 4),
+            ({"model_itpm_limit": {"codex-model": 12}}, 3),
+        ],
+        ids=["output-hold-given-back", "reported-input-charged"],
+    )
+    async def test_relay_settles_each_turns_project_hold_to_the_usage_the_provider_reports(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        relay: str,
+        project_metadata: Mapping[str, Mapping[str, int]],
+        answered_turns: int,
+    ) -> None:
+        later_turn: Final = json.dumps({"type": "response.create", "input": "two"})
+        client: Final = _ClientChainingOnEachReply(*(lambda _answer: later_turn,) * 3)
+
+        await _project_session(
+            monkeypatch, relay, project_metadata, client, json.dumps({"type": "response.create", "input": "one"})
+        )
+
+        assert [frame["type"] for frame in client.sent].count("response.completed") == answered_turns
+        assert [(status, error["type"]) for status, error in _errors(client)] == [(429, "rate_limit_exceeded")] * (
+            4 - answered_turns
+        )
+
+    @staticmethod
+    def _backend_event(kind: str, response_id: str | None, tokens: int = 0, stream_id: str | None = None) -> str:
+        usage: Final = {"input_tokens": tokens, "output_tokens": tokens, "total_tokens": 2 * tokens}
+        return json.dumps(
+            {
+                "type": kind,
+                "response": {"output": [], "usage": usage} | ({} if response_id is None else {"id": response_id}),
+            }
+            | ({} if stream_id is None else {"stream_id": stream_id})
+        )
+
+    @staticmethod
+    async def _settled_turns(client_frames_and_backend_events: Sequence[tuple[str, str]]) -> list[tuple[str, int, int]]:
+        """Replay ``("client", turn name or non-turn frame type)`` and ``("backend", event)`` steps in order and
+        return each quota settlement as ``(turn name, input tokens, output tokens)``. A turn name ending in
+        ``@lane`` is sent with that ``stream_id``, which is empty for a name ending in ``@``."""
+        settled: Final[list[tuple[str, int, int]]] = []
+
+        def settlement(turn: str):
+            async def settle(input_tokens: int, output_tokens: int) -> None:
+                settled.append((turn, input_tokens, output_tokens))
+
+            return settle
+
+        connection_logging: Final = MagicMock()
+        turn_logging: Final = connection_logging.copy_for_new_call.return_value
+        turn_logging.dispatch_success_handlers = AsyncMock()
+        turn_logging.dispatch_failure_handlers = AsyncMock()
+        handler: Final = _make_streaming(
+            websocket=MagicMock(), backend_ws=MagicMock(), logging_obj=connection_logging, request_data={}
+        )
+        for side, value in client_frames_and_backend_events:
+            if side == "backend":
+                await handler._record_backend_event(value)
+            elif value.startswith("turn:"):
+                _, on_a_lane, stream_id = value.partition("@")
+                handler._record_client_frame(
+                    json.dumps(
+                        {"type": "response.create", "input": value} | ({"stream_id": stream_id} if on_a_lane else {})
+                    ),
+                    quota_settlements=(settlement(value),),
+                )
+            else:
+                handler._record_client_frame(json.dumps({"type": value}))
+        return settled
+
+    _SOCKET_ERROR: Final = json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": "bad"}})
+
+    @pytest.mark.asyncio
+    async def test_a_socket_error_or_another_turns_completion_never_settles_a_running_turn(self) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:large"),
+                ("backend", self._backend_event("response.created", "resp_large")),
+                ("client", "not.a.turn"),
+                ("client", "turn:small"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_small")),
+                ("backend", self._backend_event("response.completed", "resp_small", 1)),
+                ("backend", self._backend_event("response.completed", "resp_large", 90)),
+            )
+        )
+
+        assert settled == [("turn:small", 1, 1), ("turn:large", 90, 90)]
+
+    @pytest.mark.asyncio
+    async def test_an_error_during_a_running_turn_is_still_logged_as_a_failure_after_the_turn_completes(self) -> None:
+        connection_logging: Final = MagicMock()
+        turn_logging: Final = connection_logging.copy_for_new_call.return_value
+        turn_logging.dispatch_success_handlers = AsyncMock()
+        turn_logging.dispatch_failure_handlers = AsyncMock()
+        handler: Final = _make_streaming(
+            websocket=MagicMock(), backend_ws=MagicMock(), logging_obj=connection_logging, request_data={}
+        )
+        handler._record_client_frame(json.dumps({"type": "response.create", "input": "hi"}))
+
+        for event in (
+            self._backend_event("response.created", "resp_running"),
+            self._SOCKET_ERROR,
+            self._backend_event("response.completed", "resp_running", 5),
+        ):
+            await handler._record_backend_event(event)
+        await asyncio.sleep(0)
+
+        assert turn_logging.dispatch_failure_handlers.call_count == 1
+        assert turn_logging.dispatch_success_handlers.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_the_error_for_a_frame_that_is_not_a_turn_never_settles_the_turn_sent_after_it(self) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:first"),
+                ("backend", self._backend_event("response.created", "resp_first")),
+                ("backend", self._backend_event("response.completed", "resp_first", 2)),
+                ("client", "not.a.turn"),
+                ("client", "turn:large"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_large")),
+                ("backend", self._backend_event("response.completed", "resp_large", 90)),
+            )
+        )
+
+        assert settled == [("turn:first", 2, 2), ("turn:large", 90, 90)]
+
+    @pytest.mark.asyncio
+    async def test_a_turn_rejected_while_another_runs_keeps_its_estimate_and_the_next_turn_settles_on_its_own_usage(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:running"),
+                ("backend", self._backend_event("response.created", "resp_running")),
+                ("client", "turn:rejected"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.completed", "resp_running", 5)),
+                ("client", "turn:later"),
+                ("backend", self._backend_event("response.created", "resp_later")),
+                ("backend", self._backend_event("response.completed", "resp_later", 7)),
+            )
+        )
+
+        assert settled == [("turn:running", 5, 5), ("turn:later", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_a_turn_rejected_after_the_client_sent_a_buffer_frame_keeps_its_estimate(self) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "content_part_buffer.create"),
+                ("backend", json.dumps({"type": "content_part_buffer.created", "buffer_id": "buf_1"})),
+                ("client", "turn:invalid"),
+                ("backend", self._SOCKET_ERROR),
+                ("client", "turn:valid"),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 7)),
+            )
+        )
+
+        assert settled == [("turn:valid", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_a_queued_turn_still_takes_its_own_response_after_an_error_arrived_while_another_turn_ran(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:running"),
+                ("backend", self._backend_event("response.created", "resp_running")),
+                ("client", "turn:queued"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_queued")),
+                ("backend", self._backend_event("response.completed", "resp_queued", 7)),
+            )
+        )
+
+        assert settled == [("turn:queued", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_an_error_on_one_stream_lane_never_settles_a_turn_on_another_lane(self) -> None:
+        lane_c_error: Final = json.dumps(json.loads(self._SOCKET_ERROR) | {"stream_id": "c"})
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:large@a"),
+                ("client", "turn:small@b"),
+                ("client", "turn:invalid@c"),
+                ("backend", lane_c_error),
+                ("backend", self._backend_event("response.created", "resp_large", stream_id="a")),
+                ("backend", self._backend_event("response.created", "resp_small", stream_id="b")),
+                ("backend", self._backend_event("response.completed", "resp_small", 1, stream_id="b")),
+                ("backend", self._backend_event("response.completed", "resp_large", 90, stream_id="a")),
+            )
+        )
+
+        assert settled == [("turn:invalid@c", 0, 0), ("turn:small@b", 1, 1), ("turn:large@a", 90, 90)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "client_frames",
+        [
+            pytest.param(("turn:rejected-for-its-stream-id@", "turn:valid"), id="rejected-turn-sent-first"),
+            pytest.param(("turn:valid", "turn:rejected-for-its-stream-id@"), id="rejected-turn-sent-second"),
+        ],
+    )
+    async def test_an_error_rejecting_a_turn_for_its_stream_id_never_settles_a_turn_on_the_default_lane(
+        self, client_frames: tuple[str, ...]
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                *(("client", frame) for frame in client_frames),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 90)),
+            )
+        )
+
+        assert settled == [("turn:valid", 90, 90)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("client_frames", "settled_turns"),
+        [
+            pytest.param(("turn:large", "content_part_buffer.append"), [("turn:large", 90, 90)], id="one-turn"),
+            pytest.param(
+                ("turn:large", "content_part_buffer.append", "turn:small"),
+                [("turn:large", 90, 90), ("turn:small", 5, 5)],
+                id="a-second-turn-queued",
+            ),
+        ],
+    )
+    async def test_the_error_for_a_buffer_frame_that_arrives_before_the_turn_starts_never_settles_the_turn(
+        self, client_frames: tuple[str, ...], settled_turns: list[tuple[str, int, int]]
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                *(("client", frame) for frame in client_frames),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_large")),
+                ("backend", self._backend_event("response.completed", "resp_large", 90)),
+                ("backend", self._backend_event("response.created", "resp_small")),
+                ("backend", self._backend_event("response.completed", "resp_small", 5)),
+            )
+        )
+
+        assert settled == settled_turns
+
+    @pytest.mark.asyncio
+    async def test_a_second_error_never_settles_a_turn_sent_while_an_earlier_error_was_still_unexplained(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "content_part_buffer.append"),
+                ("client", "turn:rejected-for-its-stream-id@"),
+                ("backend", self._SOCKET_ERROR),
+                ("client", "turn:valid"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 90)),
+            )
+        )
+
+        assert settled == [("turn:valid", 90, 90)]
+
+    @pytest.mark.asyncio
+    async def test_the_late_error_for_a_turn_held_during_a_running_turn_never_settles_the_turn_sent_after_it(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:long"),
+                ("backend", self._backend_event("response.created", "resp_long")),
+                ("client", "turn:rejected-for-its-stream-id@"),
+                ("client", "content_part_buffer.append"),
+                ("backend", self._SOCKET_ERROR),
+                ("client", "turn:valid"),
+                ("backend", self._backend_event("response.incomplete", "resp_long", 136)),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 12)),
+            )
+        )
+
+        assert settled == [("turn:long", 136, 136), ("turn:valid", 12, 12)]
+
+    @pytest.mark.asyncio
+    async def test_an_invalid_turn_gives_its_estimate_back_while_a_turn_waits_on_a_lane_the_provider_answered_on(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:first@a"),
+                ("backend", self._backend_event("response.created", "resp_first", stream_id="a")),
+                ("backend", self._backend_event("response.completed", "resp_first", 3, stream_id="a")),
+                ("client", "turn:second@a"),
+                ("client", "turn:invalid"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_second", stream_id="a")),
+                ("backend", self._backend_event("response.completed", "resp_second", 9, stream_id="a")),
+            )
+        )
+
+        assert settled == [("turn:first@a", 3, 3), ("turn:invalid", 0, 0), ("turn:second@a", 9, 9)]
+
+    @pytest.mark.asyncio
+    async def test_a_response_event_with_no_id_goes_to_the_turn_and_not_to_a_frame_that_is_not_a_turn(self) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "not.a.turn"),
+                ("client", "turn:only"),
+                ("backend", self._backend_event("response.failed", None, 3)),
+            )
+        )
+
+        assert settled == [("turn:only", 3, 3)]
+
+    @pytest.mark.asyncio
+    async def test_an_invalid_turn_rejected_between_turns_gives_its_estimate_back(self) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:invalid"),
+                ("client", "turn:valid"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 7)),
+            )
+        )
+
+        assert settled == [("turn:invalid", 0, 0), ("turn:valid", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_native_relay_leaves_cached_input_out_of_a_turns_project_input_charge(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        later_turn: Final = json.dumps({"type": "response.create", "input": "two"})
+        client: Final = _ClientChainingOnEachReply(*(lambda _answer: later_turn,) * 3)
+        provider: Final = _ProviderResponsesSocket(lambda: _turn_completed(input_tokens=5, cached_tokens=4))
+
+        with patch("websockets.connect", provider.connect):
+            await _routed_project_session(
+                monkeypatch,
+                "openai/gpt-6.3-astra",
+                {"model_itpm_limit": {"codex-model": 12}},
+                client,
+                json.dumps({"type": "response.create", "input": "one"}),
+            )
+
+        assert [frame["type"] for frame in client.sent].count("response.completed") == 4
+        assert _errors(client) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("relay", ["native", "managed"])
+    async def test_relay_gives_back_the_project_hold_of_a_frame_a_guardrail_blocks(
+        self, monkeypatch: pytest.MonkeyPatch, relay: str
+    ) -> None:
+        from litellm.responses.streaming_iterator import GuardedResponsesWsFrame
+
+        async def block_every_frame(_frame: str) -> GuardedResponsesWsFrame:
+            raise ValueError("blocked by a guardrail")
+
+        five_hundred_token_frame: Final = json.dumps({"type": "response.create", "input": "long " * 400})
+        client: Final = _ClientChainingOnEachReply(lambda _answer: five_hundred_token_frame)
+
+        await _project_session(
+            monkeypatch,
+            relay,
+            {"model_itpm_limit": {"codex-model": 600}},
+            client,
+            five_hundred_token_frame,
+            frame_guard=block_every_frame,
+        )
+
+        assert [status for status, _ in _errors(client)] == [400, 400]
 
     @pytest.mark.asyncio
     @_LATER_TURN_SHAPES
@@ -3186,11 +4593,10 @@ class TestWebSocketTurnAdmission:
         ]
         assert [(refusal["status"], refusal["error"]["type"]) for refusal in refusals] == [(429, "rate_limit_exceeded")]
 
-
     @pytest.mark.asyncio
     @_TURN_REFUSALS
-    async def test_managed_socket_checks_token_limits_before_every_later_turn_and_marks_each_turn(
-        self, monkeypatch: pytest.MonkeyPatch, refusal: Exception, refusal_frame: tuple[int, str]
+    async def test_managed_socket_checks_token_limits_before_every_turn_and_marks_each_turn(
+        self, monkeypatch: pytest.MonkeyPatch, refusal: Exception, refusal_frame: tuple[int, str, str]
     ) -> None:
         import litellm
         from litellm.constants import RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY
@@ -3217,7 +4623,7 @@ class TestWebSocketTurnAdmission:
             return _empty()
 
         monkeypatch.setattr(litellm, "aresponses", fake_aresponses)
-        token_limits: Final = _TokenLimits(refusal, None)
+        token_limits: Final = _TokenLimits(None, refusal, None)
         monkeypatch.setattr(litellm, "callbacks", [token_limits])
         deployment_admission: Final = AsyncMock(return_value={})
         user_api_key_dict: Final = UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000)
@@ -3248,9 +4654,9 @@ class TestWebSocketTurnAdmission:
             (False, True),
         ]
         assert [socket_call_id for _, socket_call_id in answered] == ["socket-open", "socket-open"]
-        assert token_limits.checked == [(user_api_key_dict, "claude-ws"), (user_api_key_dict, "claude-ws")]
+        assert token_limits.checked == [(user_api_key_dict, "claude-ws")] * 3
         assert deployment_admission.await_count == 1
-        assert [(status, error["type"]) for status, error in _errors(websocket)] == [refusal_frame]
+        assert [(status, error["type"], error["message"]) for status, error in _errors(websocket)] == [refusal_frame]
 
     @pytest.mark.asyncio
     @_TURN_REFUSALS
@@ -3259,14 +4665,14 @@ class TestWebSocketTurnAdmission:
         [(True, ["one", "three"], True), (False, ["one", "two", "three"], False)],
         ids=["keyed", "keyless"],
     )
-    async def test_native_socket_checks_token_limits_before_every_later_turn_of_a_keyed_socket(
+    async def test_native_socket_checks_token_limits_before_every_turn_of_a_keyed_socket(
         self,
         monkeypatch: pytest.MonkeyPatch,
         keyed: bool,
         forwarded: list[str],
         refused: bool,
         refusal: Exception,
-        refusal_frame: tuple[int, str],
+        refusal_frame: tuple[int, str, str],
     ) -> None:
         from unittest.mock import patch
 
@@ -3274,7 +4680,7 @@ class TestWebSocketTurnAdmission:
         from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
         from litellm.proxy._types import UserAPIKeyAuth
 
-        token_limits: Final = _TokenLimits(refusal, None)
+        token_limits: Final = _TokenLimits(None, refusal, None)
         monkeypatch.setattr(litellm, "callbacks", [token_limits])
         provider: Final = _ProviderResponsesSocket()
         config: Final = MagicMock(spec=OpenAIResponsesAPIConfig)
@@ -3301,16 +4707,451 @@ class TestWebSocketTurnAdmission:
             )
 
         assert [frame["input"] for frame in provider.sent] == forwarded
-        assert token_limits.checked == ([(user_api_key_dict, "gpt-5.4")] * 2 if keyed else [])
-        assert [(status, error["type"]) for status, error in _errors(websocket)] == ([refusal_frame] if refused else [])
+        assert token_limits.checked == ([(user_api_key_dict, "gpt-5.4")] * 3 if keyed else [])
+        assert [(status, error["type"], error["message"]) for status, error in _errors(websocket)] == (
+            [refusal_frame] if refused else []
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "later_hook_refuses, expected_sent, expected_refunded",
+        [
+            (False, ["reservation-1", "reservation-3"], ["reservation-2"]),
+            (True, ["reservation-1", "reservation-2"], ["reservation-3"]),
+        ],
+        ids=["deployment-refuses", "later-token-limit-refuses"],
+    )
+    async def test_managed_socket_carries_each_turns_tpm_reservation_and_gives_back_a_refused_turns(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        later_hook_refuses: bool,
+        expected_sent: list[str | None],
+        expected_refunded: list[str],
+    ) -> None:
+        import litellm
+        from litellm.litellm_core_utils.core_helpers import as_str_mapping
+        from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+        from litellm.proxy._types import UserAPIKeyAuth
+
+        reservations_sent: Final[list[object]] = []
+
+        async def fake_aresponses(*args: object, **kwargs: object):
+            turn_metadata: Final = as_str_mapping(kwargs.get("litellm_metadata")) or {}
+            reservations_sent.append(turn_metadata.get(SOCKET_TURN_TPM_RESERVATION_ID_KEY))
+
+            async def _empty():
+                return
+                yield
+
+            return _empty()
+
+        monkeypatch.setattr(litellm, "aresponses", fake_aresponses)
+        reservations: Final = _TurnTokenReservations()
+        monkeypatch.setattr(
+            litellm,
+            "callbacks",
+            [reservations, _TokenLimits(None, None, _out_of_tokens())] if later_hook_refuses else [reservations],
+        )
+        first, second, third = _turn_frames()
+        websocket: Final = _ClientSocket(second, third)
+
+        await BaseLLMHTTPHandler().async_responses_websocket(
+            model="anthropic/claude-sonnet-4-5",
+            websocket=websocket,
+            logging_obj=Logging(
+                model="anthropic/claude-sonnet-4-5",
+                messages=[],
+                stream=True,
+                call_type="aresponses",
+                start_time=0,
+                litellm_call_id="socket-open",
+                function_id="test-func",
+            ),
+            responses_api_provider_config=None,
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000),
+            litellm_metadata={"model_group": "claude-ws"},
+            first_message=first,
+            turn_admission=None if later_hook_refuses else _admission_refusing_the_next_turn(),
+        )
+
+        assert reservations_sent == expected_sent
+        assert reservations.refunded == expected_refunded
+        assert [(status, error["type"]) for status, error in _errors(websocket)] == [(429, "rate_limit_exceeded")]
+
+    @pytest.mark.asyncio
+    async def test_native_socket_turn_logs_carry_the_tpm_reservation_its_admission_took(self) -> None:
+        import websockets.exceptions  # noqa: F401  # backend_to_client reads this lazy submodule
+
+        from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.responses.streaming_iterator import ResponsesWsTokenLimits
+        from litellm.types.utils import CallTypes
+
+        logged_reservations: Final[list[tuple[object, object]]] = []
+
+        class RecordingLogging(Logging):
+            def pre_call(
+                self, input: object, api_key: object, model: object = None, additional_args: object = None
+            ) -> None:
+                return None
+
+            async def dispatch_success_handlers(self, result: object = None, **kwargs: object) -> None:
+                logged_reservations.append(
+                    (
+                        self.litellm_params["metadata"].get(SOCKET_TURN_TPM_RESERVATION_ID_KEY),
+                        self.litellm_params["litellm_metadata"].get(SOCKET_TURN_TPM_RESERVATION_ID_KEY),
+                    )
+                )
+
+        connection_logging: Final = RecordingLogging(
+            model="gpt-5.4",
+            messages=[],
+            stream=False,
+            call_type=CallTypes.aresponses_websocket.value,
+            start_time=0,
+            litellm_call_id="socket-open",
+            function_id="socket-open",
+        )
+        connection_logging.litellm_params = {"metadata": {}, "litellm_metadata": {}}
+        first, second, _ = _turn_frames()
+        backend_ws: Final = MagicMock()
+        backend_ws.send = AsyncMock()
+        backend_ws.recv = AsyncMock(side_effect=[_turn_completed(), _turn_completed(), Exception("socket closed")])
+        handler: Final = _make_streaming(
+            websocket=_ClientSocket(second),
+            backend_ws=backend_ws,
+            logging_obj=connection_logging,
+            request_data={},
+            first_message=first,
+            token_limits=ResponsesWsTokenLimits(
+                (_TurnTokenReservations(),), UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000), "gpt-5.4"
+            ),
+        )
+
+        await handler.client_to_backend()
+        await handler.backend_to_client()
+        await asyncio.sleep(0)
+
+        assert logged_reservations == [("reservation-1", "reservation-1"), ("reservation-2", "reservation-2")]
+
+    @pytest.mark.asyncio
+    @_RELAYS
+    async def test_a_first_frame_past_the_key_s_tpm_limit_is_refused_and_holds_none_of_the_key_s_tokens(
+        self, monkeypatch: pytest.MonkeyPatch, relay: _Relay
+    ) -> None:
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import rate_limit_window_size
+
+        websocket: Final = _ClientChainingOnEachReply(lambda _answer: json.dumps(_THREE_HUNDRED_TOKEN_FRAME))
+
+        turns_sent, tokens_held = await _relay_on_a_tpm_limited_key(
+            monkeypatch, relay, websocket, json.dumps(_FIVE_HUNDRED_TOKEN_FRAME), tpm_limit=400
+        )
+
+        assert [(status, error["type"]) for status, error in _errors(websocket)] == [(429, "rate_limit_exceeded")]
+        assert _retry_afters(websocket) == [str(rate_limit_window_size())]
+        assert (turns_sent, tokens_held) == (1, 300)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "frame, refused, outcome",
+        [
+            ({"type": "response.create", **_FOUR_HUNDRED_INPUT_TOKENS, "generate": False}, False, (1, 400)),
+            (
+                {"type": "response.create", "response": {**_FOUR_HUNDRED_INPUT_TOKENS, "generate": False}},
+                False,
+                (1, 400),
+            ),
+            ({"type": "response.create", **_FOUR_HUNDRED_INPUT_TOKENS}, True, (0, 0)),
+        ],
+        ids=["flat-warmup", "nested-warmup", "generating-turn"],
+    )
+    async def test_a_warmup_frame_reserves_its_input_and_no_output_allowance(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        frame: dict[str, object],
+        refused: bool,
+        outcome: tuple[int, float],
+    ) -> None:
+        websocket: Final = _ClientChainingOnEachReply()
+
+        relayed: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            _relay_natively,
+            websocket,
+            json.dumps(frame),
+            tpm_limit=600,
+            served_turn=partial(_turn_completed, 400, 0),
+        )
+
+        assert [(status, error["type"]) for status, error in _errors(websocket)] == (
+            [(429, "rate_limit_exceeded")] if refused else []
+        )
+        assert relayed == outcome
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "frame_cap, defaults, refused, outcome",
+        [
+            ({}, {"fill_missing": {"max_output_tokens": 16}}, False, (1, 400 + 16)),
+            ({"max_output_tokens": 16}, {"overrides": {"max_output_tokens": 500}}, True, (0, 0)),
+        ],
+        ids=["deployment-fills-a-missing-cap", "deployment-overrides-the-frame-cap"],
+    )
+    async def test_a_native_turn_reserves_the_output_cap_the_deployment_defaults_send(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        frame_cap: dict[str, object],
+        defaults: dict[str, dict[str, object]],
+        refused: bool,
+        outcome: tuple[int, float],
+    ) -> None:
+        from types import MappingProxyType
+
+        websocket: Final = _ClientChainingOnEachReply()
+        request_defaults: Final = ResponsesWebSocketRequestDefaults(
+            fill_missing=MappingProxyType(defaults.get("fill_missing", {})),
+            overrides=MappingProxyType(defaults.get("overrides", {})),
+        )
+
+        relayed: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            partial(_relay_natively, request_defaults=request_defaults),
+            websocket,
+            json.dumps({"type": "response.create", **_FOUR_HUNDRED_INPUT_TOKENS, **frame_cap}),
+            tpm_limit=600,
+            served_turn=partial(_turn_completed, 400, 0),
+        )
+
+        assert [(status, error["type"]) for status, error in _errors(websocket)] == (
+            [(429, "rate_limit_exceeded")] if refused else []
+        )
+        assert relayed == outcome
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "frame_cap, deployment_params, refused, outcome",
+        [
+            ({}, {"max_output_tokens": 16}, False, (1, 400 + 16)),
+            ({"max_output_tokens": 16}, {"max_output_tokens": 500}, True, (0, 0)),
+            ({"max_output_tokens": 16}, {"extra_body": {"max_output_tokens": 500}}, True, (0, 0)),
+            (
+                {"max_output_tokens": 16},
+                {"max_output_tokens": 16, "extra_body": {"max_output_tokens": 500}},
+                True,
+                (0, 0),
+            ),
+        ],
+        ids=[
+            "deployment-sets-a-missing-cap",
+            "deployment-replaces-the-frame-cap",
+            "deployment-extra-body-replaces-the-frame-cap",
+            "deployment-extra-body-beats-its-own-top-level-cap",
+        ],
+    )
+    async def test_a_managed_turn_reserves_the_output_cap_the_deployment_sends(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        frame_cap: dict[str, object],
+        deployment_params: dict[str, object],
+        refused: bool,
+        outcome: tuple[int, float],
+    ) -> None:
+        websocket: Final = _ClientChainingOnEachReply()
+
+        relayed: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            partial(_relay_managed, deployment_params=deployment_params),
+            websocket,
+            json.dumps({"type": "response.create", **_FOUR_HUNDRED_INPUT_TOKENS, **frame_cap}),
+            tpm_limit=600,
+            served_turn=partial(_turn_completed, 400, 0),
+        )
+
+        assert [(status, error["type"]) for status, error in _errors(websocket)] == (
+            [(429, "rate_limit_exceeded")] if refused else []
+        )
+        assert relayed == outcome
+
+    @pytest.mark.asyncio
+    @_RELAYS
+    @pytest.mark.parametrize(
+        "chained_turn, refused, turns_sent, tokens_held",
+        [(_chained_on_the_reply, True, 1, 500), (_chained_on_another_sockets_response, False, 2, 1000)],
+        ids=["served-by-this-socket", "unknown-to-this-socket"],
+    )
+    async def test_a_chained_turn_reserves_the_history_of_a_response_this_socket_served(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        relay: _Relay,
+        chained_turn: Callable[[str], str],
+        refused: bool,
+        turns_sent: int,
+        tokens_held: float,
+    ) -> None:
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import rate_limit_window_size
+
+        websocket: Final = _ClientChainingOnEachReply(chained_turn)
+
+        outcome: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch, relay, websocket, json.dumps(_FIVE_HUNDRED_TOKEN_FRAME), tpm_limit=1400
+        )
+
+        assert [(status, error["type"]) for status, error in _errors(websocket)] == (
+            [(429, "rate_limit_exceeded")] if refused else []
+        )
+        assert _retry_afters(websocket) == ([str(rate_limit_window_size())] if refused else [])
+        assert outcome == (turns_sent, tokens_held)
+
+    @pytest.mark.asyncio
+    @_RELAYS
+    @pytest.mark.parametrize(
+        "cached_tokens, refused, outcome",
+        [(1400, False, (2, 500 + 500 + (1500 - 1400 + 100))), (0, True, (1, 500))],
+        ids=["mostly-cached-history", "uncached-history"],
+    )
+    async def test_a_chained_turn_reserves_only_the_history_the_limiter_charged_for(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        relay: _Relay,
+        cached_tokens: int,
+        refused: bool,
+        outcome: tuple[int, float],
+    ) -> None:
+        websocket: Final = _ClientChainingOnEachReply(_chained_on_the_reply)
+
+        relayed: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            relay,
+            websocket,
+            json.dumps(_FIVE_HUNDRED_TOKEN_FRAME),
+            tpm_limit=2000,
+            served_turn=partial(_turn_completed, 1500, 100, cached_tokens=cached_tokens),
+        )
+
+        assert [(status, error["type"]) for status, error in _errors(websocket)] == (
+            [(429, "rate_limit_exceeded")] if refused else []
+        )
+        assert relayed == outcome
+
+    @pytest.mark.asyncio
+    @_RELAYS
+    @pytest.mark.parametrize(
+        "counts_cached_tokens, team_model_held",
+        [(True, 500 + 500 + (1500 + 100)), (False, 500 + 500 + (1500 - 1400 + 100))],
+        ids=["team-counts-cached-tokens", "team-leaves-cached-tokens-out"],
+    )
+    async def test_a_chained_turn_reserves_the_history_the_team_model_limit_charges_for(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        relay: _Relay,
+        counts_cached_tokens: bool,
+        team_model_held: int,
+    ) -> None:
+        websocket: Final = _ClientChainingOnEachReply(_chained_on_the_reply)
+
+        relayed: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            relay,
+            websocket,
+            json.dumps(_FIVE_HUNDRED_TOKEN_FRAME),
+            tpm_limit=100_000,
+            served_turn=partial(_turn_completed, 1500, 100, cached_tokens=1400),
+            team_metadata={
+                "model_tpm_limit": {"gpt-4o": 100_000},
+                "model_tpm_limit_counts_cached_tokens": {"gpt-4o": counts_cached_tokens},
+            },
+            held_window=("model_per_team", f"{_TPM_TEAM}:gpt-4o"),
+        )
+
+        assert _errors(websocket) == []
+        assert relayed == (2, team_model_held)
+
+    @pytest.mark.asyncio
+    @_RELAYS
+    @pytest.mark.parametrize(
+        "cached_tokens, uncached_history",
+        [(None, 600 + 200 - 200), (300, 600 + 200 - 300), (100, 600 + 200 - 200)],
+        ids=["nothing-cached", "instructions-and-history-cached", "part-of-the-instructions-cached"],
+    )
+    async def test_a_chained_turn_that_resends_its_instructions_reserves_them_once(
+        self, monkeypatch: pytest.MonkeyPatch, relay: _Relay, cached_tokens: int | None, uncached_history: int
+    ) -> None:
+        websocket: Final = _ClientChainingOnEachReply(_chained_on_the_reply_resending_its_instructions)
+        served_with_its_instructions: Final = partial(
+            _turn_completed, 600, 200, _TWO_HUNDRED_TOKEN_INSTRUCTIONS, cached_tokens=cached_tokens
+        )
+
+        outcome: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            relay,
+            websocket,
+            json.dumps({**_FIVE_HUNDRED_TOKEN_FRAME, "instructions": _TWO_HUNDRED_TOKEN_INSTRUCTIONS}),
+            tpm_limit=2100,
+            served_turn=served_with_its_instructions,
+        )
+
+        assert _errors(websocket) == []
+        assert outcome == (2, 700 + 700 + uncached_history)
+
+    @pytest.mark.asyncio
+    @_RELAYS
+    async def test_a_turn_whose_provider_fails_before_answering_gives_back_its_tpm_reservation(
+        self, monkeypatch: pytest.MonkeyPatch, relay: _Relay
+    ) -> None:
+        outcome: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            relay,
+            _ClientSocket(),
+            json.dumps(_FIVE_HUNDRED_TOKEN_FRAME),
+            tpm_limit=1000,
+            served_turn=_provider_down,
+        )
+
+        assert outcome == (1, 0)
+
+    @pytest.mark.asyncio
+    @_RELAYS
+    async def test_a_turn_whose_client_leaves_before_its_terminal_event_keeps_its_tpm_reservation_past_the_close(
+        self, monkeypatch: pytest.MonkeyPatch, relay: _Relay
+    ) -> None:
+        outcome: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            relay,
+            _ClientLeavingOnTheFirstEvent(),
+            json.dumps(_FIVE_HUNDRED_TOKEN_FRAME),
+            tpm_limit=1000,
+            served_turn=lambda: _TURN_CREATED,
+            closed=True,
+        )
+
+        assert outcome == (1, 500)
+
+    @pytest.mark.asyncio
+    async def test_a_managed_turn_whose_client_leaves_after_its_usage_log_was_queued_holds_only_its_usage(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        outcome: Final = await _relay_on_a_tpm_limited_key(
+            monkeypatch,
+            partial(_relay_managed, answer=_usage_logged_before_the_done_events),
+            _ClientLeavingAtTheDoneEvents(),
+            json.dumps(_FIVE_HUNDRED_TOKEN_FRAME),
+            tpm_limit=1000,
+            served_turn=partial(_turn_completed, 150, 50),
+            closed=True,
+        )
+
+        assert outcome == (1, 200)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "minute_tokens, forwarded, refusals",
-        [(999, ["one", "two", "three"], []), (1000, ["one"], [(429, "rate_limit_exceeded")] * 2)],
+        [(999, ["one", "two", "three"], []), (1000, [], [(429, "rate_limit_exceeded")] * 3)],
         ids=["below-the-key-tpm-limit", "at-the-key-tpm-limit"],
     )
-    async def test_native_socket_refuses_later_turns_once_the_legacy_limiter_sees_the_key_minute_at_its_tpm_limit(
+    async def test_native_socket_refuses_every_turn_once_the_legacy_limiter_sees_the_key_minute_at_its_tpm_limit(
         self,
         monkeypatch: pytest.MonkeyPatch,
         minute_tokens: int,
@@ -3418,7 +5259,7 @@ class TestWebSocketTurnAdmission:
 
         await handler.client_to_backend()
 
-        assert refund.await_count == 1
+        refund.assert_awaited_once_with(0, 0)
         assert errors_heard_before_refund.result() == 1
         assert [json.loads(call.args[0])["input"] for call in backend_ws.send.await_args_list] == ["one", "three"]
         assert [status for status, _ in _errors(websocket)] == [429]
@@ -3476,7 +5317,7 @@ class TestWebSocketTurnAdmission:
 
         await handler.run()
 
-        assert refund.await_count == 1
+        refund.assert_awaited_once_with(0, 0)
         assert errors_heard_before_refund.result() == 1
         assert [status for status, _ in _errors(websocket)] == [429]
 
@@ -3528,7 +5369,6 @@ class TestWebSocketTurnAdmission:
             (400, "invalid_request_error"),
             (429, "rate_limit_exceeded"),
         ]
-
 
     @pytest.mark.asyncio
     async def test_native_relay_bills_a_refused_turn_and_returns_it_as_the_close_time_failure(self):
@@ -3743,6 +5583,7 @@ class TestWebSocketTurnAdmission:
         assert _errors(websocket) == [(500, {"type": "server_error", "message": "custom check failed"})]
         assert websocket.close_code is None
 
+
 def _deployment_defaults():
     from types import MappingProxyType
 
@@ -3752,6 +5593,80 @@ def _deployment_defaults():
         fill_missing=MappingProxyType({"reasoning": {"effort": "high"}, "service_tier": "priority"}),
         overrides=MappingProxyType({"provider_default": "configured"}),
     )
+
+
+_ASK_FOR_THE_DATE: Final = {"role": "user", "content": "Run date"}
+_DATE_CALL: Final = {"type": "function_call", "id": "fc_date", "call_id": "call_date", "name": "shell", "arguments": "{}"}
+_DATE_CALL_OUTPUT: Final = {"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"}
+_OPENAI_DEADLINE: Final = {
+    "type": "reasoning_deadline",
+    "id": "rd_from_openai",
+    "deadline": "2026-12-16T09:22:30Z",
+    "reason": "activated",
+}
+_OPENAI_TIME_REMINDER: Final = {
+    "type": "current_time_reminder",
+    "id": "ctr_from_openai",
+    "current_time": "2026-12-15T09:22:30Z",
+}
+
+
+def _turn_completed_with(output: tuple[Mapping[str, object], ...]) -> str:
+    return json.dumps(
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_turn",
+                "status": "completed",
+                "output": list(output),
+                "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
+            },
+        }
+    )
+
+
+def _history_resent(*items: Mapping[str, object]) -> Callable[[str], str]:
+    return lambda _completed_id: json.dumps(
+        {"type": "response.create", "model": "astra-persistent", "input": list(items)}
+    )
+
+
+def _timing_items_sent(frame: Mapping[str, object]) -> list[object]:
+    return [item for item in frame["input"] if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
+
+
+async def _relay_on_a_persistent_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    first_input: list[Mapping[str, object]],
+    provider_outputs: tuple[tuple[Mapping[str, object], ...], ...],
+    *later_turns: Callable[[str], str],
+) -> list[dict[str, object]]:
+    from unittest.mock import patch
+
+    from litellm import Router
+
+    monkeypatch.setenv("LITELLM_RUST", "false")
+    provider: Final = _ProviderResponsesSocket(partial(next, iter(tuple(map(_turn_completed_with, provider_outputs)))))
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "astra-persistent",
+                "litellm_params": {
+                    "model": "openai/gpt-6.3-astra",
+                    "api_key": "<API_KEY>",
+                    "reasoning_effort": {"experimental": {"persistent": {"deadline": "24h"}}},
+                },
+            }
+        ]
+    )
+
+    with patch("websockets.connect", provider.connect):
+        await router._aresponses_websocket(
+            model="astra-persistent",
+            websocket=_ClientChainingOnEachReply(*later_turns),
+            first_message=json.dumps({"type": "response.create", "model": "astra-persistent", "input": first_input}),
+        )
+    return provider.sent
 
 
 class TestNativeWebSocketDeploymentDefaults:
@@ -3800,15 +5715,295 @@ class TestNativeWebSocketDeploymentDefaults:
 
         assert dict(defaults.fill_missing) == {"reasoning": {"effort": "xhigh", "summary": "auto"}}
 
+    @pytest.mark.parametrize(
+        ("extra_body", "sends_persistent_setup"),
+        [({}, True), ({"reasoning": {"effort": "low"}}, False)],
+        ids=["persistent-reasoning-effort", "extra-body-reasoning-wins"],
+    )
+    def test_builder_lets_extra_body_reasoning_replace_persistent_reasoning_effort_like_the_http_path(
+        self, extra_body: Mapping[str, object], sends_persistent_setup: bool
+    ):
+        from litellm.responses.main import _build_responses_websocket_request_defaults
+
+        persistent: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+        defaults = _build_responses_websocket_request_defaults(
+            {"model": "gpt-6.3-astra", "reasoning_effort": persistent, "extra_body": extra_body}
+        )
+        turn = defaults.merged_into(
+            {
+                "type": "response.create",
+                "input": [
+                    {"role": "user", "content": "Run date"},
+                    {"type": "function_call", "call_id": "call_date", "name": "shell", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"},
+                ],
+            }
+        )
+
+        assert turn["reasoning"] == (persistent if sends_persistent_setup else extra_body["reasoning"])
+        assert bool(_timing_items_sent(turn)) is sends_persistent_setup
+        assert ({"type": "clock"} in turn.get("tools", [])) is sends_persistent_setup
+
     @pytest.mark.parametrize("reasoning_effort", [5, ["low"], "hgih"])
     def test_builder_forwards_non_enum_reasoning_effort_like_the_http_path(
         self, reasoning_effort: int | list[str] | str
     ):
         from litellm.responses.main import _build_responses_websocket_request_defaults
 
-        defaults = _build_responses_websocket_request_defaults({"model": "gpt-5-pro", "reasoning_effort": reasoning_effort})
+        defaults = _build_responses_websocket_request_defaults(
+            {"model": "gpt-5-pro", "reasoning_effort": reasoning_effort}
+        )
 
         assert dict(defaults.fill_missing) == {"reasoning": {"effort": reasoning_effort}}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("turn", "expected_input_types"),
+        [
+            (
+                {
+                    "input": [
+                        {"role": "user", "content": "Run date"},
+                        {"type": "function_call", "call_id": "call_date", "name": "shell", "arguments": "{}"},
+                        {"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"},
+                    ]
+                },
+                ["message", "reasoning_deadline", "current_time_reminder", "function_call", "function_call_output"],
+            ),
+            (
+                {
+                    "previous_response_id": "resp_stored",
+                    "input": [{"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"}],
+                },
+                ["function_call_output"],
+            ),
+        ],
+        ids=["history-sent-back", "stored-continuation"],
+    )
+    async def test_persistent_deployment_turn_gets_persistent_reasoning_and_the_clock_like_http(
+        self, turn: dict[str, object], expected_input_types: list[str]
+    ):
+        from litellm.responses.main import _build_responses_websocket_request_defaults
+
+        persistent: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+        shell_tool: Final = {"type": "function", "name": "shell", "parameters": {"type": "object"}}
+        handler: Final = _make_streaming(
+            authorized_model="gpt-6.3-astra",
+            request_defaults=_build_responses_websocket_request_defaults(
+                {"model": "gpt-6.3-astra", "reasoning_effort": persistent}
+            ),
+        )
+
+        forwarded: Final = json.loads(
+            await handler._mask_response_create(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-6.3-astra",
+                        "reasoning": {"effort": "low", "summary": "auto"},
+                        "tools": [shell_tool],
+                        **turn,
+                    }
+                )
+            )
+        )
+
+        assert forwarded["reasoning"] == {**persistent, "summary": "auto"}
+        assert forwarded["tools"] == [shell_tool, {"type": "clock"}]
+        assert [item.get("type", "message") for item in forwarded["input"]] == expected_input_types
+
+    @pytest.mark.asyncio
+    async def test_persistent_deployment_turn_without_client_reasoning_gets_the_clock(self):
+        from litellm.responses.main import _build_responses_websocket_request_defaults
+
+        persistent: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+        handler: Final = _make_streaming(
+            authorized_model="gpt-6.3-astra",
+            request_defaults=_build_responses_websocket_request_defaults(
+                {"model": "gpt-6.3-astra", "reasoning_effort": persistent}
+            ),
+        )
+
+        forwarded: Final = json.loads(
+            await handler._mask_response_create(
+                json.dumps({"type": "response.create", "model": "gpt-6.3-astra", "input": "hi"})
+            )
+        )
+
+        assert forwarded == {
+            "type": "response.create",
+            "model": "gpt-6.3-astra",
+            "input": "hi",
+            "reasoning": persistent,
+            "tools": [{"type": "clock"}],
+        }
+
+    @pytest.mark.asyncio
+    async def test_persistent_deployment_leaves_a_client_persistent_turn_as_sent(self):
+        from litellm.responses.main import _build_responses_websocket_request_defaults
+
+        handler: Final = _make_streaming(
+            authorized_model="gpt-6.3-astra",
+            request_defaults=_build_responses_websocket_request_defaults(
+                {"model": "gpt-6.3-astra", "reasoning_effort": {"experimental": {"persistent": {"deadline": "24h"}}}}
+            ),
+        )
+        frame: Final = json.dumps(
+            {
+                "type": "response.create",
+                "model": "gpt-6.3-astra",
+                "input": "hi",
+                "reasoning": {"experimental": {"persistent": {"deadline": "2h"}}},
+            }
+        )
+
+        assert await handler._mask_response_create(frame) is frame
+
+    @pytest.mark.asyncio
+    async def test_persistent_deployment_resends_the_deadline_openai_gave_the_socket(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        sent: Final = await _relay_on_a_persistent_deployment(
+            monkeypatch,
+            [_ASK_FOR_THE_DATE],
+            ((_OPENAI_DEADLINE, _OPENAI_TIME_REMINDER, _DATE_CALL), ()),
+            _history_resent(_ASK_FOR_THE_DATE, _DATE_CALL, _DATE_CALL_OUTPUT),
+        )
+
+        assert [frame["input"] for frame in sent] == [
+            [_ASK_FOR_THE_DATE],
+            [_ASK_FOR_THE_DATE, _OPENAI_DEADLINE, _OPENAI_TIME_REMINDER, _DATE_CALL, _DATE_CALL_OUTPUT],
+        ]
+
+    @pytest.mark.asyncio
+    async def test_persistent_deployment_keeps_the_deadline_it_first_sent_on_the_socket(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        compacted_start: Final = {"role": "user", "content": "Summary of earlier turns: the user asked for the date"}
+
+        first, later = await _relay_on_a_persistent_deployment(
+            monkeypatch,
+            [_ASK_FOR_THE_DATE, _DATE_CALL, _DATE_CALL_OUTPUT],
+            ((_OPENAI_TIME_REMINDER,), ()),
+            _history_resent(compacted_start, _DATE_CALL, _DATE_CALL_OUTPUT),
+        )
+
+        assert [item["type"] for item in _timing_items_sent(first)] == ["reasoning_deadline", "current_time_reminder"]
+        assert _timing_items_sent(later) == _timing_items_sent(first)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "expected_reasoning", "expected_tools"),
+        [
+            ("openai/gpt-6.2-astra", {"effort": "low"}, None),
+            ("openai/gpt-6.3-astra", {"experimental": {"persistent": {"deadline": "24h"}}}, [{"type": "clock"}]),
+        ],
+        ids=["model-without-persistent-reasoning", "model-with-persistent-reasoning"],
+    )
+    async def test_drop_params_persistent_deployment_keeps_the_client_effort_where_the_model_lacks_it(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        model: str,
+        expected_reasoning: dict[str, object],
+        expected_tools: list[dict[str, object]] | None,
+    ):
+        from unittest.mock import patch
+
+        from litellm import Router
+
+        monkeypatch.setenv("LITELLM_RUST", "false")
+        provider: Final = _ProviderResponsesSocket(partial(next, iter((_turn_completed_with(()),))))
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "astra-persistent",
+                    "litellm_params": {
+                        "model": model,
+                        "api_key": "<API_KEY>",
+                        "drop_params": True,
+                        "reasoning_effort": {"experimental": {"persistent": {"deadline": "24h"}}},
+                    },
+                }
+            ]
+        )
+
+        with patch("websockets.connect", provider.connect):
+            await router._aresponses_websocket(
+                model="astra-persistent",
+                websocket=_ClientChainingOnEachReply(),
+                first_message=json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "astra-persistent",
+                        "input": [_ASK_FOR_THE_DATE],
+                        "reasoning": {"effort": "low"},
+                    }
+                ),
+            )
+
+        [sent] = provider.sent
+        assert sent["reasoning"] == expected_reasoning
+        assert sent.get("tools") == expected_tools
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("deployment_effort", "client_fields", "expected_reasoning"),
+        [
+            ({"effort": "high", "mode": "fast"}, {"reasoning": {"effort": "low"}}, {"effort": "low"}),
+            (
+                {"experimental": {"persistent": {"deadline": "24h"}}},
+                {"reasoning": {"effort": "low"}},
+                {"effort": "low"},
+            ),
+            (
+                {"experimental": {"persistent": {"deadline": "24h"}}},
+                {},
+                {"experimental": {"persistent": {"deadline": "24h"}}},
+            ),
+        ],
+        ids=["reasoning-dict-with-client-effort", "persistent-with-client-effort", "persistent-without-client-reasoning"],
+    )
+    async def test_managed_relay_sends_a_backend_that_ignores_persistence_no_clock_or_deadline(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+        deployment_effort: dict[str, object],
+        client_fields: dict[str, object],
+        expected_reasoning: dict[str, object],
+    ):
+        import litellm
+        from litellm import Router
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        monkeypatch.delenv("XAI_API_BASE", raising=False)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        provider: Final = respx_mock.post("https://api.x.ai/v1/responses").mock(side_effect=_provider_turn_stream)
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "grok",
+                    "litellm_params": {
+                        "model": "xai/grok-4.7-latest",
+                        "api_key": "<API_KEY>",
+                        "reasoning_effort": deployment_effort,
+                    },
+                }
+            ]
+        )
+
+        await router._aresponses_websocket(
+            model="grok",
+            websocket=_ClientSocket(),
+            first_message=json.dumps(
+                {"type": "response.create", "model": "grok", "input": [_ASK_FOR_THE_DATE], **client_fields}
+            ),
+        )
+
+        [call] = provider.calls
+        sent: Final = json.loads(call.request.read())
+        assert sent["reasoning"] == expected_reasoning
+        assert sent.get("tools") in (None, [])
+        assert [item.get("type", "message") for item in sent["input"]] == ["message"]
 
     @pytest.mark.asyncio
     async def test_extra_body_type_key_never_replaces_the_frame_type(self):
@@ -3917,6 +6112,72 @@ class TestNativeWebSocketDeploymentDefaults:
         forwarded: Final = json.loads(await handler._mask_response_create(json.dumps(frame)))
 
         assert (forwarded["response"] if nested else forwarded)["input"] == [compaction, user_turn]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", (False, True), ids=("flat", "nested"))
+    async def test_gemini_function_call_is_forwarded_without_its_thought_signature(self, nested: bool):
+        handler: Final = _make_streaming(authorized_model="gpt-6.2-sol", custom_llm_provider="openai")
+        signed_call_id: Final = "call_7__thought__CsEBAXLI2nw"
+        call_fields: Final = {"type": "function_call", "name": "get_weather", "arguments": "{}"}
+        request: Final = {
+            "model": "gpt-6.2-sol",
+            "input": [
+                {
+                    **call_fields,
+                    "id": f"fc_{signed_call_id}",
+                    "call_id": signed_call_id,
+                    "provider_specific_fields": {"thought_signature": "CsEBAXLI2nw"},
+                },
+                {"type": "function_call_output", "call_id": signed_call_id, "output": "18C"},
+            ],
+        }
+        frame: Final = (
+            {"type": "response.create", "response": request} if nested else {"type": "response.create", **request}
+        )
+
+        forwarded: Final = json.loads(await handler._mask_response_create(json.dumps(frame)))
+
+        assert (forwarded["response"] if nested else forwarded)["input"] == [
+            {**call_fields, "id": "fc_call_7", "call_id": "call_7"},
+            {"type": "function_call_output", "call_id": "call_7", "output": "18C"},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", (False, True), ids=("flat", "nested"))
+    async def test_resent_gemini_web_searches_are_left_out_of_the_forwarded_frame(self, nested: bool) -> None:
+        handler: Final = _make_streaming(authorized_model="gpt-6.2-sol", custom_llm_provider="openai")
+        question: Final = {"role": "user", "content": "Find a fruit tree"}
+        follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
+        searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon", "fig"])]
+        request: Final = {"model": "gpt-6.2-sol", "input": [question, *searches, follow_up]}
+        frame: Final = (
+            {"type": "response.create", "response": request} if nested else {"type": "response.create", **request}
+        )
+
+        forwarded: Final = json.loads(await handler._mask_response_create(json.dumps(frame)))
+
+        assert (forwarded["response"] if nested else forwarded)["input"] == [question, follow_up]
+
+    @pytest.mark.asyncio
+    async def test_gemini_function_call_keeps_its_thought_signature_on_a_gemini_deployment(self):
+        handler: Final = _make_streaming(authorized_model="gemini-3.8-flash", custom_llm_provider="openai")
+        signed_call_id: Final = "call_7__thought__CsEBAXLI2nw"
+        signed_input: Final = [
+            {
+                "type": "function_call",
+                "name": "get_weather",
+                "arguments": "{}",
+                "id": f"fc_{signed_call_id}",
+                "call_id": signed_call_id,
+                "provider_specific_fields": {"thought_signature": "CsEBAXLI2nw"},
+            },
+            {"type": "function_call_output", "call_id": signed_call_id, "output": "18C"},
+        ]
+        frame: Final = {"type": "response.create", "model": "gemini-3.8-flash", "input": signed_input}
+
+        forwarded: Final = json.loads(await handler._mask_response_create(json.dumps(frame)))
+
+        assert forwarded["input"] == signed_input
 
     @pytest.mark.asyncio
     async def test_saved_reasoning_item_is_forwarded_without_its_null_fields(self):
@@ -4085,17 +6346,13 @@ class TestNativeWebSocketGuardrails:
             authorized_model="authorized-deployment",
         )
 
-        flat_message = await handler._mask_response_create(
-            json.dumps({"type": "response.create", "input": "hi"})
-        )
+        flat_message = await handler._mask_response_create(json.dumps({"type": "response.create", "input": "hi"}))
         nested_message = await handler._mask_response_create(
             json.dumps({"type": "response.create", "response": {"input": "hi"}})
         )
 
         assert json.loads(flat_message)["model"] == "authorized-deployment"
-        assert (
-            json.loads(nested_message)["response"]["model"] == "authorized-deployment"
-        )
+        assert json.loads(nested_message)["response"]["model"] == "authorized-deployment"
 
     @pytest.mark.asyncio
     async def test_completed_event_with_null_response_passes_through(self):
@@ -4143,9 +6400,7 @@ class TestNativeWebSocketGuardrails:
             def _unmask_pii_text(self, text, pii_tokens):
                 return text
 
-            async def check_pii(
-                self, text, output_parse_pii, presidio_config, request_data
-            ):
+            async def check_pii(self, text, output_parse_pii, presidio_config, request_data):
                 self.check_pii_calls.append(text)
                 return text
 
@@ -4165,21 +6420,11 @@ class TestNativeWebSocketGuardrails:
         logging_obj.dispatch_success_handlers = AsyncMock()
         logging_obj.copy_for_new_call.return_value = logging_obj
 
-        delta_event = json.dumps(
-            {"type": "response.output_text.delta", "delta": "alice@example.com"}
-        )
+        delta_event = json.dumps({"type": "response.output_text.delta", "delta": "alice@example.com"})
         completed_event = json.dumps(
             {
                 "type": "response.completed",
-                "response": {
-                    "output": [
-                        {
-                            "content": [
-                                {"type": "output_text", "text": "alice@example.com"}
-                            ]
-                        }
-                    ]
-                },
+                "response": {"output": [{"content": [{"type": "output_text", "text": "alice@example.com"}]}]},
             }
         )
 
@@ -4218,9 +6463,7 @@ class TestNativeWebSocketGuardrails:
             def _unmask_pii_text(self, text, pii_tokens):
                 return text
 
-            async def check_pii(
-                self, text, output_parse_pii, presidio_config, request_data
-            ):
+            async def check_pii(self, text, output_parse_pii, presidio_config, request_data):
                 self.check_pii_calls.append(text)
                 return text.replace("alice@example.com", "<EMAIL_ADDRESS>")
 
@@ -4241,12 +6484,8 @@ class TestNativeWebSocketGuardrails:
         logging_obj.copy_for_new_call.return_value = logging_obj
 
         done_events = [
-            json.dumps(
-                {"type": "response.output_text.done", "text": "alice@example.com"}
-            ),
-            json.dumps(
-                {"type": "response.refusal.done", "refusal": "alice@example.com"}
-            ),
+            json.dumps({"type": "response.output_text.done", "text": "alice@example.com"}),
+            json.dumps({"type": "response.refusal.done", "refusal": "alice@example.com"}),
             json.dumps(
                 {
                     "type": "response.content_part.done",
@@ -4258,9 +6497,7 @@ class TestNativeWebSocketGuardrails:
                     "type": "response.output_item.done",
                     "item": {
                         "type": "message",
-                        "content": [
-                            {"type": "output_text", "text": "alice@example.com"}
-                        ],
+                        "content": [{"type": "output_text", "text": "alice@example.com"}],
                     },
                 }
             ),
@@ -4268,15 +6505,7 @@ class TestNativeWebSocketGuardrails:
         completed_event = json.dumps(
             {
                 "type": "response.completed",
-                "response": {
-                    "output": [
-                        {
-                            "content": [
-                                {"type": "output_text", "text": "alice@example.com"}
-                            ]
-                        }
-                    ]
-                },
+                "response": {"output": [{"content": [{"type": "output_text", "text": "alice@example.com"}]}]},
             }
         )
 
@@ -4371,7 +6600,9 @@ class TestNativeWebSocketGuardrailMasking:
         )
         handler.logging_obj.copy_for_new_call.return_value = handler.logging_obj
 
-        await handler._forward_guarded_frame(json.dumps({"type": "response.create", "input": "email alice@example.com"}))
+        await handler._forward_guarded_frame(
+            json.dumps({"type": "response.create", "input": "email alice@example.com"})
+        )
 
         assert json.loads(backend_ws.send.await_args.args[0])["input"] == "email <EMAIL_ADDRESS_1>"
         reply = json.dumps({"type": "response.output_text.delta", "delta": "Sent to <EMAIL_ADDRESS_1>"})
@@ -4387,17 +6618,13 @@ class TestNativeWebSocketGuardrailMasking:
         )
 
         masked = await handler._mask_response_create(
-            json.dumps(
-                {"type": "response.create", "input": "email alice@example.com now"}
-            )
+            json.dumps({"type": "response.create", "input": "email alice@example.com now"})
         )
         obj = json.loads(masked)
 
         assert obj["model"] == "auth-model"
         assert obj["input"] == "email <EMAIL_ADDRESS_1> now"
-        assert handler.request_data["metadata"]["pii_tokens"] == {
-            "<EMAIL_ADDRESS_1>": "alice@example.com"
-        }
+        assert handler.request_data["metadata"]["pii_tokens"] == {"<EMAIL_ADDRESS_1>": "alice@example.com"}
 
     @pytest.mark.asyncio
     async def test_mask_response_create_list_content_string(self):
@@ -4472,9 +6699,7 @@ class TestNativeWebSocketGuardrailMasking:
         obj = json.loads(masked)
 
         assert obj["input"][0]["output"] == "tool returned <EMAIL_ADDRESS_1>"
-        assert handler.request_data["metadata"]["pii_tokens"] == {
-            "<EMAIL_ADDRESS_1>": "alice@example.com"
-        }
+        assert handler.request_data["metadata"]["pii_tokens"] == {"<EMAIL_ADDRESS_1>": "alice@example.com"}
 
     @pytest.mark.asyncio
     async def test_mask_response_create_function_call_output_blocks(self):
@@ -4543,9 +6768,7 @@ class TestNativeWebSocketGuardrailMasking:
         obj = json.loads(masked)
 
         assert obj["instructions"] == "reply to <EMAIL_ADDRESS_1>"
-        assert handler.request_data["metadata"]["pii_tokens"] == {
-            "<EMAIL_ADDRESS_1>": "alice@example.com"
-        }
+        assert handler.request_data["metadata"]["pii_tokens"] == {"<EMAIL_ADDRESS_1>": "alice@example.com"}
 
     @pytest.mark.asyncio
     async def test_mask_response_create_nested_instructions(self):
@@ -4566,9 +6789,7 @@ class TestNativeWebSocketGuardrailMasking:
         obj = json.loads(masked)
 
         assert obj["response"]["instructions"] == "email <EMAIL_ADDRESS_1>"
-        assert handler.request_data["metadata"]["pii_tokens"] == {
-            "<EMAIL_ADDRESS_1>": "alice@example.com"
-        }
+        assert handler.request_data["metadata"]["pii_tokens"] == {"<EMAIL_ADDRESS_1>": "alice@example.com"}
 
     @pytest.mark.asyncio
     async def test_mask_response_create_non_create_unchanged(self):
@@ -4584,9 +6805,7 @@ class TestNativeWebSocketGuardrailMasking:
 
     @pytest.mark.asyncio
     async def test_mask_response_create_invalid_json_unchanged(self):
-        handler = _make_streaming(
-            request_data={}, guardrail_callbacks=[_FakeWSGuardrail()]
-        )
+        handler = _make_streaming(request_data={}, guardrail_callbacks=[_FakeWSGuardrail()])
         assert await handler._mask_response_create("not json {{{") == "not json {{{"
 
     @pytest.mark.asyncio
@@ -4647,60 +6866,39 @@ class TestNativeWebSocketGuardrailMasking:
     async def test_unmask_response_event_completed(self, event_type):
         guardrail = _FakeWSGuardrail()
         handler = _make_streaming(
-            request_data={
-                "metadata": {"pii_tokens": {"<EMAIL_ADDRESS_1>": "alice@example.com"}}
-            },
+            request_data={"metadata": {"pii_tokens": {"<EMAIL_ADDRESS_1>": "alice@example.com"}}},
             guardrail_callbacks=[guardrail],
         )
 
         event = json.dumps(
             {
                 "type": event_type,
-                "response": {
-                    "output": [
-                        {
-                            "content": [
-                                {"type": "output_text", "text": "to <EMAIL_ADDRESS_1>"}
-                            ]
-                        }
-                    ]
-                },
+                "response": {"output": [{"content": [{"type": "output_text", "text": "to <EMAIL_ADDRESS_1>"}]}]},
             }
         )
         unmasked = json.loads(handler._unmask_response_event(event))
-        assert (
-            unmasked["response"]["output"][0]["content"][0]["text"]
-            == "to alice@example.com"
-        )
+        assert unmasked["response"]["output"][0]["content"][0]["text"] == "to alice@example.com"
 
     @pytest.mark.asyncio
     async def test_unmask_response_event_delta(self):
         guardrail = _FakeWSGuardrail()
         handler = _make_streaming(
-            request_data={
-                "metadata": {"pii_tokens": {"<EMAIL_ADDRESS_1>": "alice@example.com"}}
-            },
+            request_data={"metadata": {"pii_tokens": {"<EMAIL_ADDRESS_1>": "alice@example.com"}}},
             guardrail_callbacks=[guardrail],
         )
 
-        event = json.dumps(
-            {"type": "response.output_text.delta", "delta": "<EMAIL_ADDRESS_1>"}
-        )
+        event = json.dumps({"type": "response.output_text.delta", "delta": "<EMAIL_ADDRESS_1>"})
         unmasked = json.loads(handler._unmask_response_event(event))
         assert unmasked["delta"] == "alice@example.com"
 
     def test_unmask_response_event_no_tokens_unchanged(self):
         guardrail = _FakeWSGuardrail()
         handler = _make_streaming(request_data={}, guardrail_callbacks=[guardrail])
-        event = json.dumps(
-            {"type": "response.output_text.delta", "delta": "<EMAIL_ADDRESS_1>"}
-        )
+        event = json.dumps({"type": "response.output_text.delta", "delta": "<EMAIL_ADDRESS_1>"})
         assert handler._unmask_response_event(event) == event
 
     def test_unmask_response_event_no_guardrails_unchanged(self):
-        handler = _make_streaming(
-            request_data={"metadata": {"pii_tokens": {"<EMAIL_ADDRESS_1>": "x"}}}
-        )
+        handler = _make_streaming(request_data={"metadata": {"pii_tokens": {"<EMAIL_ADDRESS_1>": "x"}}})
         event = json.dumps({"type": "response.completed", "response": {}})
         assert handler._unmask_response_event(event) == event
 
@@ -4721,9 +6919,7 @@ class TestNativeWebSocketGuardrailMasking:
 
     def test_unmask_response_event_malformed_output_items_unchanged(self):
         handler = _make_streaming(
-            request_data={
-                "metadata": {"pii_tokens": {"<EMAIL_ADDRESS_1>": "alice@example.com"}}
-            },
+            request_data={"metadata": {"pii_tokens": {"<EMAIL_ADDRESS_1>": "alice@example.com"}}},
             guardrail_callbacks=[_FakeWSGuardrail()],
         )
         event = json.dumps(
@@ -4745,17 +6941,13 @@ class TestNativeWebSocketGuardrailMasking:
             request_data={"metadata": {"pii_tokens": {"<EMAIL_ADDRESS_1>": "x"}}},
             guardrail_callbacks=[_FakeWSGuardrail()],
         )
-        event = json.dumps(
-            {"type": "response.in_progress", "delta": "<EMAIL_ADDRESS_1>"}
-        )
+        event = json.dumps({"type": "response.in_progress", "delta": "<EMAIL_ADDRESS_1>"})
         assert handler._unmask_response_event(event) == event
 
     @pytest.mark.asyncio
     async def test_mask_response_completed_event(self):
         guardrail = _FakeWSGuardrail()
-        handler = _make_streaming(
-            request_data={}, output_guardrail_callbacks=[guardrail]
-        )
+        handler = _make_streaming(request_data={}, output_guardrail_callbacks=[guardrail])
 
         event = json.dumps(
             {
@@ -4775,16 +6967,11 @@ class TestNativeWebSocketGuardrailMasking:
             }
         )
         masked = json.loads(await handler._mask_response_completed(event))
-        assert (
-            masked["response"]["output"][0]["content"][0]["text"]
-            == "contact <EMAIL_ADDRESS_1>"
-        )
+        assert masked["response"]["output"][0]["content"][0]["text"] == "contact <EMAIL_ADDRESS_1>"
 
     @pytest.mark.asyncio
     async def test_mask_response_completed_masks_a_refusal_part(self):
-        handler: Final = _make_streaming(
-            request_data={}, output_guardrail_callbacks=[_FakeWSGuardrail()]
-        )
+        handler: Final = _make_streaming(request_data={}, output_guardrail_callbacks=[_FakeWSGuardrail()])
         event: Final = json.dumps(
             {
                 "type": "response.completed",
@@ -4805,17 +6992,12 @@ class TestNativeWebSocketGuardrailMasking:
 
         masked: Final = json.loads(await handler._mask_response_completed(event))
 
-        assert (
-            masked["response"]["output"][0]["content"][0]["refusal"]
-            == "no help for <EMAIL_ADDRESS_1>"
-        )
+        assert masked["response"]["output"][0]["content"][0]["refusal"] == "no help for <EMAIL_ADDRESS_1>"
 
     @pytest.mark.asyncio
     async def test_unmask_response_event_restores_a_refusal_part(self):
         handler: Final = _make_streaming(
-            request_data={
-                "metadata": {"pii_tokens": {"<EMAIL_ADDRESS_1>": "alice@example.com"}}
-            },
+            request_data={"metadata": {"pii_tokens": {"<EMAIL_ADDRESS_1>": "alice@example.com"}}},
             guardrail_callbacks=[_FakeWSGuardrail()],
         )
         event: Final = json.dumps(
@@ -4838,17 +7020,12 @@ class TestNativeWebSocketGuardrailMasking:
 
         unmasked: Final = json.loads(handler._unmask_response_event(event))
 
-        assert (
-            unmasked["response"]["output"][0]["content"][0]["refusal"]
-            == "no help for alice@example.com"
-        )
+        assert unmasked["response"]["output"][0]["content"][0]["refusal"] == "no help for alice@example.com"
 
     @pytest.mark.asyncio
     async def test_mask_response_completed_masks_function_call_arguments(self):
         guardrail = _FakeWSGuardrail()
-        handler = _make_streaming(
-            request_data={}, output_guardrail_callbacks=[guardrail]
-        )
+        handler = _make_streaming(request_data={}, output_guardrail_callbacks=[guardrail])
 
         event = json.dumps(
             {
@@ -4865,17 +7042,12 @@ class TestNativeWebSocketGuardrailMasking:
             }
         )
         masked = json.loads(await handler._mask_response_completed(event))
-        assert (
-            masked["response"]["output"][0]["arguments"]
-            == '{"to": "<EMAIL_ADDRESS_1>"}'
-        )
+        assert masked["response"]["output"][0]["arguments"] == '{"to": "<EMAIL_ADDRESS_1>"}'
 
     @pytest.mark.asyncio
     async def test_mask_response_completed_masks_reasoning_summary(self):
         guardrail = _FakeWSGuardrail()
-        handler = _make_streaming(
-            request_data={}, output_guardrail_callbacks=[guardrail]
-        )
+        handler = _make_streaming(request_data={}, output_guardrail_callbacks=[guardrail])
 
         event = json.dumps(
             {
@@ -4896,43 +7068,30 @@ class TestNativeWebSocketGuardrailMasking:
             }
         )
         masked = json.loads(await handler._mask_response_completed(event))
-        assert (
-            masked["response"]["output"][0]["summary"][0]["text"]
-            == "user is <EMAIL_ADDRESS_1>"
-        )
+        assert masked["response"]["output"][0]["summary"][0]["text"] == "user is <EMAIL_ADDRESS_1>"
 
     @pytest.mark.asyncio
     async def test_mask_response_completed_delta_unchanged(self):
         guardrail = _FakeWSGuardrail()
-        handler = _make_streaming(
-            request_data={}, output_guardrail_callbacks=[guardrail]
-        )
+        handler = _make_streaming(request_data={}, output_guardrail_callbacks=[guardrail])
 
-        event = json.dumps(
-            {"type": "response.output_text.delta", "delta": "alice@example.com"}
-        )
+        event = json.dumps({"type": "response.output_text.delta", "delta": "alice@example.com"})
         assert await handler._mask_response_completed(event) == event
 
     @pytest.mark.asyncio
     async def test_mask_response_completed_no_guardrails_unchanged(self):
         handler = _make_streaming(request_data={})
-        event = json.dumps(
-            {"type": "response.output_text.delta", "delta": "alice@example.com"}
-        )
+        event = json.dumps({"type": "response.output_text.delta", "delta": "alice@example.com"})
         assert await handler._mask_response_completed(event) == event
 
     @pytest.mark.asyncio
     async def test_mask_response_completed_invalid_json_unchanged(self):
-        handler = _make_streaming(
-            request_data={}, output_guardrail_callbacks=[_FakeWSGuardrail()]
-        )
+        handler = _make_streaming(request_data={}, output_guardrail_callbacks=[_FakeWSGuardrail()])
         assert await handler._mask_response_completed("not json {{{") == "not json {{{"
 
     @pytest.mark.asyncio
     async def test_mask_response_completed_malformed_unchanged(self):
-        handler = _make_streaming(
-            request_data={}, output_guardrail_callbacks=[_FakeWSGuardrail()]
-        )
+        handler = _make_streaming(request_data={}, output_guardrail_callbacks=[_FakeWSGuardrail()])
         event = json.dumps(
             {
                 "type": "response.completed",
@@ -4949,9 +7108,7 @@ class TestNativeWebSocketGuardrailMasking:
 
     @pytest.mark.asyncio
     async def test_mask_response_completed_non_dict_response_unchanged(self):
-        handler = _make_streaming(
-            request_data={}, output_guardrail_callbacks=[_FakeWSGuardrail()]
-        )
+        handler = _make_streaming(request_data={}, output_guardrail_callbacks=[_FakeWSGuardrail()])
         event = json.dumps({"type": "response.completed", "response": ["bad"]})
         assert await handler._mask_response_completed(event) == event
 
@@ -4965,9 +7122,7 @@ class TestNativeWebSocketGuardrailMasking:
         websocket = MagicMock()
         websocket.receive_text = AsyncMock(
             side_effect=[
-                json.dumps(
-                    {"type": "response.create", "input": "ping alice@example.com"}
-                ),
+                json.dumps({"type": "response.create", "input": "ping alice@example.com"}),
                 Exception("stop"),
             ]
         )
@@ -4976,9 +7131,7 @@ class TestNativeWebSocketGuardrailMasking:
             websocket=websocket,
             backend_ws=backend_ws,
             request_data={},
-            first_message=json.dumps(
-                {"type": "response.create", "input": "alice@example.com"}
-            ),
+            first_message=json.dumps({"type": "response.create", "input": "alice@example.com"}),
             guardrail_callbacks=[guardrail],
             authorized_model="auth-model",
         )
@@ -4992,9 +7145,7 @@ class TestNativeWebSocketGuardrailMasking:
         second_sent = json.loads(backend_ws.send.await_args_list[1][0][0])
         assert second_sent["model"] == "auth-model"
         assert second_sent["input"] == "ping <EMAIL_ADDRESS_1>"
-        assert handler.request_data["metadata"]["pii_tokens"] == {
-            "<EMAIL_ADDRESS_1>": "alice@example.com"
-        }
+        assert handler.request_data["metadata"]["pii_tokens"] == {"<EMAIL_ADDRESS_1>": "alice@example.com"}
 
     @pytest.mark.parametrize("terminal_type", ["response.completed", "response.incomplete"])
     @pytest.mark.asyncio
@@ -5009,9 +7160,7 @@ class TestNativeWebSocketGuardrailMasking:
         backend_ws = MagicMock()
         backend_ws.recv = AsyncMock(
             side_effect=[
-                json.dumps(
-                    {"type": "response.output_text.delta", "delta": "alice@example.com"}
-                ),
+                json.dumps({"type": "response.output_text.delta", "delta": "alice@example.com"}),
                 json.dumps(
                     {
                         "type": terminal_type,
@@ -5049,10 +7198,7 @@ class TestNativeWebSocketGuardrailMasking:
         websocket.send_text.assert_awaited_once()
         forwarded = json.loads(websocket.send_text.await_args[0][0])
         assert forwarded["type"] == terminal_type
-        assert (
-            forwarded["response"]["output"][0]["content"][0]["text"]
-            == "contact <EMAIL_ADDRESS_1>"
-        )
+        assert forwarded["response"]["output"][0]["content"][0]["text"] == "contact <EMAIL_ADDRESS_1>"
 
     @pytest.mark.asyncio
     async def test_backend_to_client_suppresses_function_call_arguments_done(self):
@@ -5109,10 +7255,7 @@ class TestNativeWebSocketGuardrailMasking:
         sent_payload = websocket.send_text.await_args[0][0]
         forwarded = json.loads(sent_payload)
         assert forwarded["type"] == "response.completed"
-        assert (
-            forwarded["response"]["output"][0]["arguments"]
-            == '{"to": "<EMAIL_ADDRESS_1>"}'
-        )
+        assert forwarded["response"]["output"][0]["arguments"] == '{"to": "<EMAIL_ADDRESS_1>"}'
         assert "alice@example.com" not in sent_payload
 
     @pytest.mark.asyncio
@@ -5238,10 +7381,7 @@ class TestNativeWebSocketGuardrailMasking:
         sent_payload = websocket.send_text.await_args[0][0]
         forwarded = json.loads(sent_payload)
         assert forwarded["type"] == "response.completed"
-        assert (
-            forwarded["response"]["output"][0]["summary"][0]["text"]
-            == "user is <EMAIL_ADDRESS_1>"
-        )
+        assert forwarded["response"]["output"][0]["summary"][0]["text"] == "user is <EMAIL_ADDRESS_1>"
         assert "alice@example.com" not in sent_payload
 
 
@@ -5517,7 +7657,9 @@ class TestResponsesWebSocketCredentials:
             )
 
         sent_types: Final = [json.loads(call.args[0]).get("type") for call in websocket.send_text.await_args_list]
-        assert chat_completions.called, f"the request never reached {api_base}/chat/completions, client saw {sent_types}"
+        assert chat_completions.called, (
+            f"the request never reached {api_base}/chat/completions, client saw {sent_types}"
+        )
         assert chat_completions.calls.last.request.headers["Authorization"] == f"Bearer {expected_key}"
         assert "response.completed" in sent_types
 
@@ -5575,9 +7717,7 @@ class TestNativeWebSocketUrlConstruction:
         from urllib.parse import parse_qs, urlparse
 
         qs = parse_qs(urlparse(captured_urls[0]).query)
-        assert qs.get("model") == [
-            "gpt-4o-mini"
-        ], f"Expected model in URL, got: {captured_urls[0]}"
+        assert qs.get("model") == ["gpt-4o-mini"], f"Expected model in URL, got: {captured_urls[0]}"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -5629,9 +7769,7 @@ class TestNativeWebSocketUrlConstruction:
 
         mock_config = MagicMock(spec=OpenAIResponsesAPIConfig)
         mock_config.supports_native_websocket.return_value = True
-        mock_config.get_websocket_url.return_value = (
-            "wss://custom.example.com/v1/responses?api-version=2024-05-01"
-        )
+        mock_config.get_websocket_url.return_value = "wss://custom.example.com/v1/responses?api-version=2024-05-01"
         mock_config.validate_environment.return_value = {}
 
         mock_logging = MagicMock()
@@ -5656,12 +7794,8 @@ class TestNativeWebSocketUrlConstruction:
         from urllib.parse import parse_qs, urlparse
 
         qs = parse_qs(urlparse(captured_urls[0]).query)
-        assert qs.get("model") == [
-            "gpt-4o"
-        ], f"model missing from URL: {captured_urls[0]}"
-        assert qs.get("api-version") == [
-            "2024-05-01"
-        ], f"existing param lost: {captured_urls[0]}"
+        assert qs.get("model") == ["gpt-4o"], f"model missing from URL: {captured_urls[0]}"
+        assert qs.get("api-version") == ["2024-05-01"], f"existing param lost: {captured_urls[0]}"
 
     @pytest.mark.asyncio
     async def test_ws_passes_litellm_params_to_get_websocket_url(self):
@@ -5670,9 +7804,7 @@ class TestNativeWebSocketUrlConstruction:
 
         mock_config = MagicMock(spec=OpenAIResponsesAPIConfig)
         mock_config.supports_native_websocket.return_value = True
-        mock_config.get_websocket_url.return_value = (
-            "wss://example.openai.azure.com/openai/v1/responses"
-        )
+        mock_config.get_websocket_url.return_value = "wss://example.openai.azure.com/openai/v1/responses"
         mock_config.validate_environment.return_value = {}
 
         mock_logging = MagicMock()
@@ -5728,7 +7860,6 @@ def _wrapped_reasoning_item():
 
 
 class TestNativeWebSocketEncryptedContentAffinity:
-
     @pytest.mark.asyncio
     @pytest.mark.parametrize("nested", [False, True])
     async def test_client_to_backend_restores_wrapped_ids(self, nested: bool):
@@ -5903,7 +8034,9 @@ class TestNativeWebSocketEncryptedContentAffinity:
         backend_ws.recv = AsyncMock(
             side_effect=[
                 json.dumps({"type": "response.output_item.done", "output_index": 0, "item": dict(reasoning_item)}),
-                json.dumps({"type": "response.completed", "response": {"id": "resp_1", "output": [dict(reasoning_item)]}}),
+                json.dumps(
+                    {"type": "response.completed", "response": {"id": "resp_1", "output": [dict(reasoning_item)]}}
+                ),
                 Exception("stop"),
             ]
         )
@@ -6143,7 +8276,9 @@ class TestNativeWebSocketEncryptedContentAffinity:
         handler: Final = _make_streaming(logging_obj=connection_logging, request_data={})
 
         params: Final = {"input": turn_input}
-        frame: Final = {"type": "response.create", "response": params} if nested else {"type": "response.create", **params}
+        frame: Final = (
+            {"type": "response.create", "response": params} if nested else {"type": "response.create", **params}
+        )
 
         handler._record_client_frame(json.dumps(frame))
 

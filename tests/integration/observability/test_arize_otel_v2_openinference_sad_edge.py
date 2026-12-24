@@ -422,7 +422,9 @@ def test_arize_otel_v2_d3_malformed_tool_calls_are_normalized(shape: str, gatewa
             assert error["param"] is None, error
             message: Final = error["message"]
             assert isinstance(message, str), error
-            assert "AttributeError: 'str' object has no attribute 'get'" in message, error
+            assert "Invalid response object" in message, error
+            assert "Traceback" not in message, error
+            assert "received_args" not in message, error
             spans: Final = tuple(_spans(rig.destination.drain()))
             assert all(not any(".tool_calls." in key for key in attributes) for attributes in spans), spans
             readiness: Final = rig.proxy.client.get("/health/readiness")
@@ -476,7 +478,7 @@ def test_arize_otel_v2_d3_malformed_tool_calls_are_normalized(shape: str, gatewa
 
 
 def test_arize_otel_v2_d3_non_dict_tool_call_is_not_a_caller_error(gateway: Gateway, tmp_path: Path) -> None:
-    pytest.skip("BUG: LIT-9125 non-dict tool_calls entry returns HTTP 400 with a server traceback")
+    pytest.skip("BUG: LIT-9125 non-dict tool_calls entry returns HTTP 400")
     marker: Final = "d3-non-dict-call-" + uuid.uuid4().hex
 
     def upstream(request: Request) -> Reply:

@@ -49,7 +49,6 @@ interface MemberModalProps<T extends BaseMember> {
   initialData?: T | null;
   mode: "add" | "edit";
   config: ModalConfig;
-  perToolLimits?: React.ReactNode;
 }
 
 const isEmailish = (value: string): boolean =>
@@ -61,10 +60,17 @@ const memberFieldSchema = z
   .union([z.string(), z.number(), z.null(), z.array(z.string()), modelMaxBudgetSchema])
   .optional();
 
-const buildMemberSchema = (config: ModalConfig, t: TFunction): z.ZodType<MemberFormValues, MemberFormValues> => {
+const buildMemberSchema = (
+  mode: "add" | "edit",
+  config: ModalConfig,
+  t: TFunction,
+): z.ZodType<MemberFormValues, MemberFormValues> => {
   const roleRequired = t("teams.editMembership.errors.roleRequired");
   const shape = {
-    user_email: z.string().refine(isEmailish, t("teams.editMembership.errors.invalidEmail")).nullish(),
+    user_email:
+      mode === "edit"
+        ? z.string().nullish()
+        : z.string().refine(isEmailish, t("teams.editMembership.errors.invalidEmail")).nullish(),
     user_id: z.string().nullish(),
     role: z.string({ error: roleRequired }).min(1, roleRequired),
     ...Object.fromEntries((config.additionalFields ?? []).map((field) => [field.name, memberFieldSchema])),
@@ -83,10 +89,9 @@ const MemberModal = <T extends BaseMember>({
   initialData,
   mode,
   config,
-  perToolLimits,
 }: MemberModalProps<T>) => {
   const { t } = useTranslation();
-  const schema = useMemo(() => buildMemberSchema(config, t), [config, t]);
+  const schema = useMemo(() => buildMemberSchema(mode, config, t), [mode, config, t]);
   const form = useZodForm(schema, { defaultValues: emptyMemberFormValues(config) });
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -228,6 +233,7 @@ const MemberModal = <T extends BaseMember>({
                   <Input
                     {...rest}
                     ref={ref}
+                    readOnly={mode === "edit"}
                     placeholder={codeSamples.teams.memberEmail}
                     value={typeof value === "string" ? value : ""}
                     onChange={(event) => onChange(event.target.value)}
@@ -246,6 +252,7 @@ const MemberModal = <T extends BaseMember>({
                   <Input
                     {...rest}
                     ref={ref}
+                    readOnly={mode === "edit"}
                     placeholder="user_123"
                     value={typeof value === "string" ? value : ""}
                     onChange={(event) => onChange(event.target.value)}
@@ -288,12 +295,7 @@ const MemberModal = <T extends BaseMember>({
               )}
             </FormField>
 
-            {config.additionalFields?.map((field) => (
-              <React.Fragment key={field.name}>
-                {renderField(field, field.name)}
-                {field.name === "budget_duration" && perToolLimits}
-              </React.Fragment>
-            ))}
+            {config.additionalFields?.map((field) => renderField(field, field.name))}
           </FieldGroup>
 
           <div className="mt-6 text-right">

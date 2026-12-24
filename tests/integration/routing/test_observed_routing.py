@@ -625,7 +625,7 @@ def test_health_routing_fallbacks_preserve_error_specific_targets_and_request_co
                             ),
                             "type": "invalid_request_error",
                             "param": None,
-                            "code": "400",
+                            "code": "context_length_exceeded",
                             "provider_specific_fields": {"code": "context_length_exceeded"},
                         }
                     }, non_stream_response.text
@@ -644,7 +644,7 @@ def test_health_routing_fallbacks_preserve_error_specific_targets_and_request_co
                         "id": "response-" + expected_model,
                         "object": "chat.completion",
                         "created": 1,
-                        "model": expected_model,
+                        "model": "primary" if case == "ordered-server-error" else expected_model,
                         "choices": [
                             {
                                 "index": 0,

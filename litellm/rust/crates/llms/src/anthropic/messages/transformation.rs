@@ -18,8 +18,11 @@ use litellm_secret_value::SecretValue;
 use serde_json::{Map, Value, json};
 
 use super::{
-    handler::{shape_anthropic_messages_request_keeping_tool_use_ids, with_sanitized_tool_use_ids},
-    thinking::{drop_unsupported_effort, translate_thinking},
+    handler::{
+        shape_anthropic_messages_request_keeping_tool_use_ids, with_sanitized_tool_use_ids,
+        without_non_string_texts,
+    },
+    thinking::{drop_unsupported_effort, translate_thinking, without_dropped_thinking},
 };
 use crate::anthropic::{
     beta_gated_fields::strip_beta_gated_request, beta_headers::accepted_or_unlisted,
@@ -32,20 +35,19 @@ use crate::{
     Error,
     anthropic::common_utils::{
         ANTHROPIC_API_BASE_ENV, ANTHROPIC_API_KEY_ENV, ANTHROPIC_AUTH_TOKEN_ENV,
-        ANTHROPIC_BASE_URL_ENV, OauthHandling, OauthToken,
-        anthropic_request_errors_on_thinking_binding_mismatch, complete_anthropic_url,
-        drop_non_string_system_texts, drop_non_string_user_texts, drop_raw_non_string_user_texts,
+        ANTHROPIC_BASE_URL_ENV, OauthHandling, OauthToken, complete_anthropic_url,
         drop_unpaired_advisor_blocks, existing_betas, get_api_key, get_auth_header,
-        has_advisor_tool, has_anthropic_credential, is_anthropic_invalid_thinking_block_error,
-        is_anthropic_thinking_binding_mismatch_error, is_anthropic_tool_use_id_pattern_error,
-        is_claude_strict_tools_rejection, is_tool_search_used, map_messages,
-        map_messages_rejecting_emptied, merge_beta_headers, messages_with_renamed_tool_use_ids,
+        has_advisor_tool, has_anthropic_credential, is_anthropic_missing_leading_thinking_error,
+        is_anthropic_thinking_binding_mismatch_error, is_anthropic_thinking_strip_error,
+        is_anthropic_tool_use_id_pattern_error, is_claude_strict_tools_rejection,
+        is_tool_search_used, map_messages, merge_beta_headers, messages_with_renamed_tool_use_ids,
         minted_oauth_environment, optionally_handle_anthropic_oauth,
-        requires_native_compaction_beta, strip_advisor_blocks,
-        strip_encrypted_reasoning_blocks_restoring_redacted_data, strip_raw_advisor_blocks,
+        raw_final_turn_opens_with_claude_thinking, requires_native_compaction_beta,
+        strip_advisor_blocks, strip_encrypted_reasoning_blocks_restoring_redacted_data,
+        strip_invalid_thinking_blocks_from_anthropic_messages_request, strip_raw_advisor_blocks,
         strip_raw_encrypted_reasoning_blocks, strip_raw_unsigned_thinking_blocks,
         strip_thinking_blocks_from_anthropic_messages_request, strip_unsigned_thinking_blocks,
-        tools_without_strict,
+        tools_without_strict, without_clear_thinking_edits,
     },
     base_llm::{
         auth::AuthScheme,
@@ -140,6 +142,14 @@ impl MessagesAuth for AnthropicMessagesConfig {
 }
 
 impl MessagesDialect for AnthropicMessagesConfig {
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        without_dropped_thinking(request, &context.thinking)
+    }
+
     fn shape_request(
         &self,
         request: MessagesRequest,
@@ -202,6 +212,7 @@ impl MessagesDialect for AnthropicMessagesConfig {
             request,
             &existing_betas(&headers),
             context.drops_unsupported_params,
+            context.thinking.capabilities.supports_per_turn_effort,
             BetaProvider::Anthropic,
         );
         Ok((stripped, headers))
@@ -293,24 +304,51 @@ pub fn should_retry_anthropic_messages_on_http_error(
     if drops_rejected_strict_tools {
         return true;
     }
-    let caller_requested_this_error =
-        anthropic_request_errors_on_thinking_binding_mismatch(request_body)
-            && is_anthropic_thinking_binding_mismatch_error(error_text);
-    !caller_requested_this_error
-        && is_anthropic_invalid_thinking_block_error(error_text)
-        && strip_thinking_blocks_from_anthropic_messages_request(request_body.clone())
-            != *request_body
+    let lost_leading_thinking_to_the_strip =
+        is_anthropic_missing_leading_thinking_error(error_text)
+            && request_body.get("thinking").is_some()
+            && (context.caller_final_turn_opens_with_unsigned_thinking
+                || (context.thinking_stripped_by_an_earlier_retry
+                    && context.caller_final_turn_opens_with_thinking))
+            && !raw_final_turn_opens_with_claude_thinking(request_body.get("messages"));
+    let strips_an_invalid_thinking_block = is_anthropic_thinking_strip_error(error_text)
+        && strip_invalid_thinking_blocks_from_anthropic_messages_request(
+            request_body.clone(),
+            error_text,
+            context.thinking_stripped_by_an_earlier_retry,
+        ) != *request_body;
+    let unbound_by_the_strip = context.thinking_stripped_by_an_earlier_retry
+        && is_anthropic_thinking_binding_mismatch_error(error_text);
+    strips_an_invalid_thinking_block || lost_leading_thinking_to_the_strip || unbound_by_the_strip
 }
 
 pub fn transform_anthropic_messages_request_on_http_error(
     status: u16,
     error_text: &str,
     request_body: Value,
+    context: &MessagesTransformContext,
 ) -> RetriedRequest {
     let mut reasons = Vec::new();
-    let mut body = if status == 400 && is_anthropic_invalid_thinking_block_error(error_text) {
+    let thinking_stripped_by_an_earlier_retry = context.thinking_stripped_by_an_earlier_retry;
+    let unbound_by_the_strip = status == 400
+        && thinking_stripped_by_an_earlier_retry
+        && is_anthropic_thinking_binding_mismatch_error(error_text);
+    let rejected_thinking =
+        unbound_by_the_strip || (status == 400 && is_anthropic_thinking_strip_error(error_text));
+    let turns_thinking_off =
+        status == 400 && is_anthropic_missing_leading_thinking_error(error_text);
+    let mut body = if turns_thinking_off {
         reasons.push(RetryReason::ThinkingSignature);
-        strip_thinking_blocks_from_anthropic_messages_request(request_body)
+        strip_thinking_blocks_from_anthropic_messages_request(without_clear_thinking_edits(
+            request_body,
+        ))
+    } else if rejected_thinking {
+        reasons.push(RetryReason::ThinkingSignature);
+        strip_invalid_thinking_blocks_from_anthropic_messages_request(
+            request_body,
+            error_text,
+            thinking_stripped_by_an_earlier_retry,
+        )
     } else {
         request_body
     };
@@ -318,6 +356,7 @@ pub fn transform_anthropic_messages_request_on_http_error(
         .then(|| messages_with_renamed_tool_use_ids(&body))
         .flatten();
     if let (Some(renamed_messages), Value::Object(fields)) = (renamed_messages, &mut body) {
+        reasons.push(RetryReason::ToolUseIdRename);
         fields.insert("messages".to_owned(), Value::Array(renamed_messages));
     }
     let without_strict = if is_claude_strict_tools_rejection(status, error_text) {
@@ -331,7 +370,25 @@ pub fn transform_anthropic_messages_request_on_http_error(
         });
         fields.insert("tools".to_owned(), Value::Array(without_strict.tools));
     }
-    RetriedRequest { reasons, body }
+    let litellm_removed_the_opener = context.caller_final_turn_opens_with_unsigned_thinking
+        || ((thinking_stripped_by_an_earlier_retry || rejected_thinking)
+            && context.caller_final_turn_opens_with_thinking);
+    let last_budgeted_retry = context.final_http_error_retry
+        && (thinking_stripped_by_an_earlier_retry || !rejected_thinking);
+    let loses_leading_thinking_on_the_last_retry = last_budgeted_retry
+        && body.get("thinking").is_some()
+        && litellm_removed_the_opener
+        && !raw_final_turn_opens_with_claude_thinking(body.get("messages"));
+    let body = if loses_leading_thinking_on_the_last_retry {
+        strip_thinking_blocks_from_anthropic_messages_request(without_clear_thinking_edits(body))
+    } else {
+        body
+    };
+    RetriedRequest {
+        reasons,
+        body,
+        recovered_error: None,
+    }
 }
 
 pub fn retry_anthropic_messages_after_http_error(
@@ -346,6 +403,7 @@ pub fn retry_anthropic_messages_after_http_error(
                 status,
                 error_text,
                 request_body.clone(),
+                context,
             )
         },
     )
@@ -411,25 +469,11 @@ pub(crate) fn transform_messages_request(
         .clone()
         .map(map_openai_context_management_to_anthropic);
     let request = if context.drops_unsupported_params {
-        MessagesRequest {
-            params: MessagesOptionalParams {
-                system: request.params.system.and_then(drop_non_string_system_texts),
-                ..request.params
-            },
-            ..request
-        }
+        without_non_string_texts(request)?
     } else {
         request
     };
-    let messages = if context.drops_unsupported_params {
-        map_messages_rejecting_emptied(
-            request.messages,
-            drop_non_string_user_texts,
-            drop_raw_non_string_user_texts,
-        )?
-    } else {
-        request.messages
-    };
+    let messages = request.messages;
     let messages = if has_advisor_tool(request.params.tools.as_deref())
         || continues_message_thread(&request.params)
     {
@@ -518,11 +562,33 @@ fn on_provider(betas: BetaSet, provider: BetaProvider) -> BetaSet {
     betas.iter().filter_map(|beta| beta.on(provider)).collect()
 }
 
+/// Python's `supports_resumption` drop: `resumption` and `server_timeout_minutes` need the
+/// resumption beta, so a host whose beta map has no cell for it would reject them as extra inputs.
+pub(crate) fn without_unserved_resumption(
+    request: MessagesRequest,
+    provider: BetaProvider,
+) -> MessagesRequest {
+    if AnthropicBeta::Resumption20261008.on(provider).is_some() {
+        return request;
+    }
+    MessagesRequest {
+        params: MessagesOptionalParams {
+            resumption: None,
+            server_timeout_minutes: None,
+            ..request.params
+        },
+        ..request
+    }
+}
+
 fn mapped_host_betas(params: &MessagesOptionalParams) -> BetaSet {
-    carries_safeguards(params)
-        .then_some(AnthropicBeta::DangerousToolUse20260903)
-        .into_iter()
-        .collect()
+    [
+        carries_safeguards(params).then_some(AnthropicBeta::DangerousToolUse20260903),
+        carries_resumption(params).then_some(AnthropicBeta::Resumption20261008),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 fn continues_message_thread(params: &MessagesOptionalParams) -> bool {
@@ -610,6 +676,10 @@ fn carries_safeguards(params: &MessagesOptionalParams) -> bool {
     params.safeguards.is_some()
 }
 
+fn carries_resumption(params: &MessagesOptionalParams) -> bool {
+    params.resumption.is_some() || params.server_timeout_minutes.is_some()
+}
+
 /// Python's `messages_carry_output_config` reads any mapping, so a message that did not parse,
 /// such as a system turn sent without content, counts too.
 fn messages_carry_output_config(messages: &[Recognized<Message>]) -> bool {
@@ -638,9 +708,9 @@ fn uses_thinking_block_binding(params: &MessagesOptionalParams) -> bool {
         Some(Recognized::Known(ThinkingConfig::Adaptive(thinking))) => {
             thinking.extra.contains_key("block_binding")
         }
-        Some(Recognized::Known(ThinkingConfig::Disabled(thinking))) => {
-            thinking.extra.contains_key("block_binding")
-        }
+        Some(Recognized::Known(
+            ThinkingConfig::Disabled(thinking) | ThinkingConfig::BetweenTools(thinking),
+        )) => thinking.extra.contains_key("block_binding"),
         Some(Recognized::Unrecognized(Value::Object(thinking))) => {
             thinking.contains_key("block_binding")
         }
@@ -889,6 +959,9 @@ mod tests {
     use super::*;
     use crate::anthropic::common_utils::ENCRYPTED_REASONING_SIGNATURE_PREFIX;
     use crate::base_llm::messages::context::SupportedEffortTiers;
+    use crate::base_llm::messages::final_turn::{
+        final_turn_opens_with_thinking, final_turn_opens_with_unsigned_thinking,
+    };
     use litellm_http::request::header_values;
 
     type Env = &'static [(&'static str, &'static str)];
@@ -1880,12 +1953,17 @@ mod tests {
                         drop_params: true,
                         keeps_display_updates: false,
                         warns_dropped_disabled_thinking: false,
+                        keeps_clear_thinking_edits: false,
                     },
                     drop_params: true,
                     drops_unsupported_params: false,
                     global_drop_params: false,
                     claude_base_model: false,
                     keeps_unsigned_thinking: false,
+                    caller_final_turn_opens_with_thinking: false,
+                    caller_final_turn_opens_with_unsigned_thinking: false,
+                    final_http_error_retry: false,
+                    thinking_stripped_by_an_earlier_retry: false,
                 }
             );
             return;
@@ -2341,6 +2419,47 @@ mod tests {
     }
 
     #[rstest]
+    #[case::resumption(BetaProvider::Anthropic, json!({"resumption": {"type": "enabled"}}), &["resumption-2026-10-08"])]
+    #[case::server_timeout_minutes(BetaProvider::Anthropic, json!({"server_timeout_minutes": 30}), &["resumption-2026-10-08"])]
+    #[case::null_fields(BetaProvider::Anthropic, json!({"resumption": null, "server_timeout_minutes": null}), &[])]
+    #[case::vertex_ai_has_a_null_cell(BetaProvider::VertexAi, json!({"server_timeout_minutes": 30}), &[])]
+    #[case::bedrock_has_a_null_cell(BetaProvider::Bedrock, json!({"resumption": {"type": "enabled"}}), &[])]
+    fn resumption_fields_add_the_resumption_beta_where_the_beta_map_has_a_cell(
+        #[case] provider: BetaProvider,
+        #[case] fields: Value,
+        #[case] expected: &[&str],
+    ) {
+        assert_eq!(
+            provider_feature_betas(&request(fields), provider),
+            betas(expected)
+        );
+    }
+
+    #[rstest]
+    #[case::anthropic(
+        BetaProvider::Anthropic,
+        json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30})
+    )]
+    #[case::vertex_ai(BetaProvider::VertexAi, json!({"resumption": null, "server_timeout_minutes": null}))]
+    #[case::azure_ai(BetaProvider::AzureAi, json!({"resumption": null, "server_timeout_minutes": null}))]
+    fn resumption_fields_stay_only_where_the_beta_map_has_a_cell(
+        #[case] provider: BetaProvider,
+        #[case] expected: Value,
+    ) {
+        let kept = without_unserved_resumption(
+            request(json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30})),
+            provider,
+        );
+        assert_eq!(
+            json!({
+                "resumption": kept.params.resumption,
+                "server_timeout_minutes": kept.params.server_timeout_minutes,
+            }),
+            expected
+        );
+    }
+
+    #[rstest]
     #[case::vertex_ai(
         BetaProvider::VertexAi,
         &["mid-conversation-tool-changes-2026-07-01", "thinking-display-updates-2026-08-18"]
@@ -2582,23 +2701,90 @@ mod tests {
                     &MessagesTransformContext::default(),
                 );
                 let stripped = case["stripped"].as_bool().unwrap();
+                let final_retry = case["final_retry"].as_bool().unwrap_or(false);
                 let transformed = transform_anthropic_messages_request_on_http_error(
                     status,
                     error_text,
                     body.clone(),
+                    &MessagesTransformContext {
+                        final_http_error_retry: final_retry,
+                        ..MessagesTransformContext::default()
+                    },
                 );
                 let expected = if stripped {
+                    let body = if error_text.contains("must start with a thinking block") {
+                        table["fully_stripped_request"].clone()
+                    } else {
+                        let mut stripped = table["stripped_request"].clone();
+                        stripped["thinking"] = case["thinking"].clone();
+                        stripped
+                    };
                     RetriedRequest {
                         reasons: vec![RetryReason::ThinkingSignature],
-                        body: table["stripped_request"].clone(),
+                        body,
+                        recovered_error: None,
                     }
                 } else {
                     RetriedRequest {
                         reasons: Vec::new(),
                         body,
+                        recovered_error: None,
                     }
                 };
                 retried != case["retried"].as_bool().unwrap() || transformed != expected
+            })
+            .map(|case| case["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(mismatched, Vec::<&str>::new());
+    }
+
+    #[rstest]
+    fn the_leading_thinking_retry_matches_the_cases_shared_with_python() {
+        let fixture: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/anthropic_messages_http_error_retry.json"
+        )))
+        .unwrap();
+        let table = &fixture["leading_thinking_retry"];
+        let status = u16::try_from(table["status"].as_u64().unwrap()).unwrap();
+        let cases = table["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        let mismatched: Vec<&str> = cases
+            .iter()
+            .filter(|case| {
+                let mut sent = table["request"].clone();
+                sent["messages"] = case["messages"].clone();
+                let mut body = sent.clone();
+                body["thinking"] = table["thinking"].clone();
+                if let Some(context_management) = case.get("context_management") {
+                    body["context_management"] = context_management.clone();
+                }
+                let mut retried_body = sent;
+                if let Some(kept) = case.get("retried_context_management") {
+                    retried_body["context_management"] = kept.clone();
+                }
+                let caller_messages = serde_json::from_value::<Vec<Recognized<Message>>>(
+                    case["caller_messages"].clone(),
+                )
+                .unwrap();
+                let context = MessagesTransformContext {
+                    caller_final_turn_opens_with_thinking: final_turn_opens_with_thinking(
+                        &caller_messages,
+                    ),
+                    caller_final_turn_opens_with_unsigned_thinking:
+                        final_turn_opens_with_unsigned_thinking(&caller_messages),
+                    ..MessagesTransformContext::default()
+                };
+                retry_anthropic_messages_after_http_error(
+                    status,
+                    case["error_text"].as_str().unwrap(),
+                    &body,
+                    &context,
+                ) != case["retried"].as_bool().unwrap().then(|| RetriedRequest {
+                    reasons: vec![RetryReason::ThinkingSignature],
+                    body: retried_body,
+                    recovered_error: None,
+                })
             })
             .map(|case| case["name"].as_str().unwrap())
             .collect();
@@ -2631,7 +2817,9 @@ mod tests {
                 let mut reasons = Vec::new();
                 let mut expected = if case["stripped"].as_bool().unwrap() {
                     reasons.push(RetryReason::ThinkingSignature);
-                    replay["stripped_request"].clone()
+                    let mut stripped = replay["stripped_request"].clone();
+                    stripped["thinking"] = case["thinking"].clone();
+                    stripped
                 } else {
                     body.clone()
                 };
@@ -2646,17 +2834,159 @@ mod tests {
                 let retried = should_retry_anthropic_messages_on_http_error(
                     status, error_text, &body, &context,
                 );
-                let transformed =
-                    transform_anthropic_messages_request_on_http_error(status, error_text, body);
+                let transformed = transform_anthropic_messages_request_on_http_error(
+                    status,
+                    error_text,
+                    body,
+                    &MessagesTransformContext::default(),
+                );
                 retried != case["retried"].as_bool().unwrap()
                     || transformed
                         != RetriedRequest {
                             reasons,
                             body: expected,
+                            recovered_error: None,
                         }
             })
             .map(|case| case["name"].as_str().unwrap())
             .collect();
         assert_eq!(mismatched, Vec::<&str>::new());
+    }
+
+    fn thinking_then_tool_turn(first: bool, second: bool) -> Value {
+        let opened = |signature: &str, kept: bool, rest: Value| -> Value {
+            let opener = kept
+                .then(|| json!({"type": "thinking", "thinking": "plan", "signature": signature}));
+            Value::Array(opener.into_iter().chain([rest]).collect())
+        };
+        let greeting = opened("first", first, json!({"type": "text", "text": "Hi!"}));
+        let tool_call = opened(
+            "second",
+            second,
+            json!({"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}}),
+        );
+        json!([
+            {"role": "user", "content": "Say hi."},
+            {"role": "assistant", "content": greeting},
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {"role": "assistant", "content": tool_call},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C"}]}
+        ])
+    }
+
+    #[rstest]
+    #[case::the_final_retry_after_a_strip_turns_thinking_off(true, true, 1, false, None)]
+    #[case::an_earlier_retry_keeps_it(false, true, 1, false, Some(json!({"type": "enabled", "budget_tokens": 2048})))]
+    #[case::the_first_strip_stays_targeted_on_the_final_retry(
+        true,
+        false,
+        1,
+        true,
+        Some(json!({"type": "enabled", "budget_tokens": 2048}))
+    )]
+    #[case::the_free_first_strip_of_the_opener_keeps_thinking(
+        true,
+        false,
+        3,
+        false,
+        Some(json!({"type": "enabled", "budget_tokens": 2048}))
+    )]
+    fn only_a_second_thinking_retry_clears_every_block_and_only_the_final_one_turns_thinking_off(
+        #[case] final_retry: bool,
+        #[case] thinking_stripped_by_an_earlier_retry: bool,
+        #[case] rejected_message: usize,
+        #[case] kept_second: bool,
+        #[case] thinking_after: Option<Value>,
+    ) {
+        let body = json!({
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "messages": thinking_then_tool_turn(true, true),
+        });
+
+        let retried = transform_anthropic_messages_request_on_http_error(
+            400,
+            &format!(
+                "messages.{rejected_message}.content.0: Invalid `signature` in `thinking` block"
+            ),
+            body,
+            &MessagesTransformContext {
+                final_http_error_retry: final_retry,
+                thinking_stripped_by_an_earlier_retry,
+                caller_final_turn_opens_with_thinking: true,
+                ..MessagesTransformContext::default()
+            },
+        );
+
+        assert_eq!(
+            (
+                retried.body["messages"].clone(),
+                retried.body.get("thinking").cloned()
+            ),
+            (thinking_then_tool_turn(false, kept_second), thinking_after)
+        );
+    }
+
+    #[rstest]
+    #[case::after_an_earlier_strip_every_block_goes(true, true)]
+    #[case::the_first_rejection_stands(false, false)]
+    fn a_rejection_naming_a_block_without_thinking_is_retried_only_after_an_earlier_strip(
+        #[case] thinking_stripped_by_an_earlier_retry: bool,
+        #[case] retried: bool,
+    ) {
+        let body = json!({
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "messages": thinking_then_tool_turn(false, true),
+        });
+
+        assert_eq!(
+            should_retry_anthropic_messages_on_http_error(
+                400,
+                "messages.2.content.0: Invalid `signature` in `thinking` block",
+                &body,
+                &MessagesTransformContext {
+                    thinking_stripped_by_an_earlier_retry,
+                    caller_final_turn_opens_with_thinking: true,
+                    ..MessagesTransformContext::default()
+                },
+            ),
+            retried
+        );
+    }
+
+    #[rstest]
+    #[case::the_last_retry_turns_thinking_off(true, None)]
+    #[case::an_earlier_retry_keeps_it(false, Some(json!({"type": "enabled", "budget_tokens": 2048})))]
+    fn a_strict_tools_retry_turns_thinking_off_on_the_last_attempt_once_the_tool_turn_lost_its_opener(
+        #[case] final_retry: bool,
+        #[case] thinking_after: Option<Value>,
+    ) {
+        let body = json!({
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "tools": [{"name": "a", "input_schema": {"type": "object"}, "strict": true}],
+            "messages": thinking_then_tool_turn(false, false),
+        });
+
+        let retried = transform_anthropic_messages_request_on_http_error(
+            400,
+            "Too many strict tools (21). The maximum is 20.",
+            body,
+            &MessagesTransformContext {
+                final_http_error_retry: final_retry,
+                thinking_stripped_by_an_earlier_retry: true,
+                caller_final_turn_opens_with_thinking: true,
+                ..MessagesTransformContext::default()
+            },
+        );
+
+        assert_eq!(
+            (
+                retried.body["tools"].clone(),
+                retried.body.get("thinking").cloned()
+            ),
+            (
+                json!([{"name": "a", "input_schema": {"type": "object"}}]),
+                thinking_after
+            )
+        );
     }
 }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter, ValidationError
@@ -19,31 +20,49 @@ SCOPE_RESPONSE_KEY: Final = "litellm.mcp.scope_response"
 _REQUEST: Final = TypeAdapter[dict[str, object]](dict[str, object])
 
 
+# A rejected token is refused at once, so a call still running after this long is a slow tool: commit the response
+# before a load balancer or client drops a connection that has sent nothing.
+FORWARDED_TOKEN_HOLD_SECONDS: Final = 10.0
+
+# The methods whose response is held until the upstream has judged a client-forwarded token.
+HELD_READ_METHODS: Final = frozenset({"prompts/get", "resources/read"})
+FORWARDED_TOKEN_METHODS: Final = HELD_READ_METHODS | {"tools/call"}
+
 LISTING_METHODS: Final = frozenset({"tools/list", "prompts/list", "resources/list", "resources/templates/list"})
 
 
-def _request_method(body: bytes) -> object:
+def request_method(body: bytes) -> str | None:
     try:
-        return _REQUEST.validate_json(body).get("method")
+        method: Final = _REQUEST.validate_json(body).get("method")
     except ValidationError:
         return None
+    return method if isinstance(method, str) else None
 
 
 def is_tool_call_request(body: bytes) -> bool:
-    return _request_method(body) == "tools/call"
+    return request_method(body) == "tools/call"
 
 
 def is_listing_request(body: bytes) -> bool:
-    method: Final = _request_method(body)
-    return isinstance(method, str) and method in LISTING_METHODS
+    return request_method(body) in LISTING_METHODS
 
 
 class OAuthScopeResponse:
-    def __init__(self, send: Send, base_url: str, request_path: str | None, reauthorize_as: str | None = None) -> None:
+    def __init__(
+        self,
+        send: Send,
+        base_url: str,
+        request_path: str | None,
+        reauthorize_as: str | None = None,
+        forwarded_token_server: str | None = None,
+        forwarded_token_hold_seconds: float | None = FORWARDED_TOKEN_HOLD_SECONDS,
+    ) -> None:
         self._send = send
         self._base_url = base_url
         self._request_path = request_path
         self._reauthorize_as = reauthorize_as
+        self._forwarded_token_server = forwarded_token_server
+        self._forwarded_token_hold_seconds = forwarded_token_hold_seconds
         self._ready = asyncio.Event()
         self._lock = asyncio.Lock()
         self._challenge: MCPUpstreamAuthError | None = None
@@ -53,29 +72,69 @@ class OAuthScopeResponse:
     def pending(self) -> bool:
         return not self._ready.is_set()
 
+    @property
+    def awaits_forwarded_token(self) -> bool:
+        return self._forwarded_token_server is not None
+
     def allow(self) -> None:
         self._ready.set()
 
     def deny(self, error: MCPUpstreamAuthError) -> None:
-        if self._is_gateway_challenge(error):
+        if error.client_reauth and error.status_code == 401:
+            self._note_rejected_forwarded_token()
+        elif self._is_gateway_challenge(error):
             self._refuse(error)
 
     @staticmethod
     def _is_gateway_challenge(error: MCPUpstreamAuthError) -> bool:
         if error.status_code == 401:
-            return error.managed_reauth
+            return error.managed_reauth or error.local_challenge
         if error.status_code == 403:
             return error.required_scope is not None
         return False
 
     def deny_reauth(self) -> None:
-        if self._reauthorize_as is not None:
-            self._refuse(MCPUpstreamAuthError(status_code=401, www_authenticate=None, server_name=self._reauthorize_as))
+        self._challenge_as_listing(self._reauthorize_as)
+
+    def _note_rejected_forwarded_token(self) -> None:
+        """Challenge once the request's handler is done: answering sooner cancels it before it logs the failure."""
+        if self.pending and self._forwarded_token_server is not None:
+            self._challenge = self._listing_challenge(self._forwarded_token_server)
+
+    def _challenge_as_listing(self, server_name: str | None) -> None:
+        if server_name is not None:
+            self._refuse(self._listing_challenge(server_name))
+
+    @staticmethod
+    def _listing_challenge(server_name: str) -> MCPUpstreamAuthError:
+        return MCPUpstreamAuthError(
+            status_code=401, www_authenticate=None, server_name=server_name, managed_reauth=True
+        )
 
     def _refuse(self, error: MCPUpstreamAuthError) -> None:
         if self.pending:
-            self._challenge = error
+            self._challenge = (
+                MCPUpstreamAuthError(
+                    status_code=error.status_code,
+                    www_authenticate=error.www_authenticate,
+                    server_name=self._reauthorize_as,
+                    required_scope=error.required_scope,
+                    server_id=error.server_id,
+                    public_detail=error.public_detail,
+                    managed_reauth=error.managed_reauth,
+                )
+                if self._reauthorize_as is not None and error.managed_reauth
+                else error
+            )
             self._ready.set()
+
+    async def _wait_until_ready(self) -> None:
+        if self._forwarded_token_server is None:
+            await self._ready.wait()
+            return
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._ready.wait(), self._forwarded_token_hold_seconds)
+        self.allow()
 
     async def __call__(self, message: Message) -> None:
         async with self._lock:
@@ -85,7 +144,7 @@ class OAuthScopeResponse:
                 if message["type"] == "http.response.start":
                     if message["status"] != 200:
                         self.allow()
-                    await self._ready.wait()
+                    await self._wait_until_ready()
                     if self._challenge is not None:
                         error: Final = self._challenge.to_http_exception(self._base_url, self._request_path)
                         response: Final = JSONResponse(

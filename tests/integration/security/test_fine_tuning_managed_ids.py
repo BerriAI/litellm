@@ -451,7 +451,6 @@ def test_keys_granted_the_retrieve_route_get_default_job_ownership_and_decoded_i
 
 
 def test_owner_retrieve_reaches_the_provider_with_the_decoded_job_id(rig: Rig) -> None:
-    pytest.skip("BUG: a virtual key gets 401 on GET /v1/fine_tuning/jobs/{id}, the route is missing from openai_routes")
     _refused(
         rig.proxy.request("GET", f"/v1/fine_tuning/jobs/{rig.managed_job}", key=rig.intruder),
         rig.wire,

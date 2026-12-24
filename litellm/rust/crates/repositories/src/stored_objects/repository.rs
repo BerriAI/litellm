@@ -5,6 +5,7 @@ use litellm_db::Call;
 
 use super::queries::{self, StoredObjects};
 use crate::Database;
+use crate::database::DefaultSchema;
 
 const FIND_STORED_OBJECTS: Call = Call {
     call_type: "find_stored_objects",
@@ -28,7 +29,11 @@ impl StoredObjectsRepository {
         self.database
             .run(FIND_STORED_OBJECTS, || async {
                 let mut session = self.database.writer_preferred_session().await?;
-                queries::find_stored_objects(session.executor()).await
+                session
+                    .query(DefaultSchema::Public, async |db| {
+                        queries::find_stored_objects(db).await
+                    })
+                    .await
             })
             .await
     }

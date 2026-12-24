@@ -2,7 +2,6 @@
 
 Pins covered:
 - ``data_generator``
-- ``async_assistants_data_generator``
 - ``_get_client_requested_model_for_streaming``
 - ``_restamp_streaming_chunk_model``
 - ``_serialize_streaming_chunk``
@@ -34,8 +33,10 @@ from pydantic import BaseModel, model_serializer
 
 import litellm
 import litellm.proxy.proxy_server as ps
-from litellm.constants import RETURN_RAW_MODEL_NAME_METADATA_KEY
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RETURN_RAW_MODEL_NAME_METADATA_KEY
+from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import create_response
 from litellm.proxy.common_utils.responses_stream_errors import ResponsesStreamErrorState
@@ -49,7 +50,6 @@ from litellm.proxy.proxy_server import (
     _is_positive_int_like,
     _restamp_streaming_chunk_model,
     _serialize_streaming_chunk,
-    async_assistants_data_generator,
     async_data_generator,
     data_generator,
     select_data_generator,
@@ -69,6 +69,7 @@ from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     Delta,
     Function,
+    ModelResponse,
     ModelResponseStream,
     StreamingChoices,
     TextChoices,
@@ -548,96 +549,6 @@ def test_data_generator_fallback_when_dict_raises_exception():
 
 
 # ---------------------------------------------------------------------------
-# async_assistants_data_generator
-# ---------------------------------------------------------------------------
-
-
-class _FakeAssistantsStream:
-    """Mimic the async-context-manager + async-iterable shape of the
-    assistants streaming object (e.g. AssistantEventHandler)."""
-
-    def __init__(self, chunks):
-        self._chunks = chunks
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return False
-
-    def __aiter__(self):
-        async def _gen():
-            for c in self._chunks:
-                yield c
-
-        return _gen()
-
-
-@pytest.mark.asyncio
-async def test_async_assistants_data_generator_yields_sse_and_done(monkeypatch):
-    chunk = _simple_chunk(content="hello")
-
-    async def _passthrough_hook(*, user_api_key_dict, response, data, **kwargs):
-        return response
-
-    monkeypatch.setattr(
-        ps.proxy_logging_obj,
-        "async_post_call_streaming_hook",
-        _passthrough_hook,
-    )
-
-    stream = _FakeAssistantsStream([chunk])
-    out = []
-    async for line in async_assistants_data_generator(
-        response=stream,
-        user_api_key_dict=_user_auth(),
-        request_data={},
-    ):
-        out.append(line)
-
-    assert out[-1] == "data: [DONE]\n\n"
-    body = json.loads(out[0].removeprefix("data: ").rstrip("\n\n"))
-    assert normalize(body) == {
-        "id": "<VOLATILE>",
-        "created": "<VOLATILE>",
-        "model": "gpt-4",
-        "object": "chat.completion.chunk",
-        "choices": [
-            {
-                "index": 0,
-                "delta": {"content": "hello", "role": "assistant"},
-            }
-        ],
-    }
-
-
-@pytest.mark.asyncio
-async def test_async_assistants_data_generator_hook_failure_yields_error_chunk(
-    monkeypatch,
-):
-    async def _boom_hook(*args, **kwargs):
-        raise RuntimeError("hook exploded")
-
-    async def _noop_failure(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(ps.proxy_logging_obj, "async_post_call_streaming_hook", _boom_hook)
-    monkeypatch.setattr(ps.proxy_logging_obj, "post_call_failure_hook", _noop_failure)
-
-    stream = _FakeAssistantsStream([_simple_chunk()])
-    out = []
-    async for line in async_assistants_data_generator(
-        response=stream,
-        user_api_key_dict=_user_auth(),
-        request_data={},
-    ):
-        out.append(line)
-
-    assert any("error" in line for line in out)
-    assert out[-1].startswith('data: {"error":')
-
-
-# ---------------------------------------------------------------------------
 # _get_client_requested_model_for_streaming
 # ---------------------------------------------------------------------------
 
@@ -710,6 +621,20 @@ def test_restamp_streaming_chunk_model_respects_raw_model_name_toggle(return_raw
     expected_model = "gpt-4o-mini" if return_raw_model_name else "auto_router/complexity_router"
     assert new_chunk.model == expected_model
     assert logged is (not return_raw_model_name)
+
+
+@pytest.mark.parametrize("global_opt_out", [False, True])
+def test_restamp_streaming_chunk_model_respects_global_raw_model_name(global_opt_out: bool) -> None:
+    chunk: Final = _simple_chunk(model="provider-model")
+    new_chunk, logged = _restamp_streaming_chunk_model(
+        chunk=chunk,
+        requested_model_from_client="public-alias",
+        request_data={},
+        model_mismatch_logged=False,
+        response_model_settings={"return_raw_model_name": global_opt_out},
+    )
+    assert new_chunk.model == ("provider-model" if global_opt_out else "public-alias")
+    assert logged is (not global_opt_out)
 
 
 def test_restamp_streaming_chunk_model_overrides_model_on_dict():
@@ -895,6 +820,39 @@ def test_restamp_streaming_chunk_model_records_the_client_model_on_the_logging_o
         model_mismatch_logged=False,
     )
     assert logging_obj.client_facing_stream_model == "gpt-4"
+
+
+@pytest.mark.parametrize(
+    "upstream_model, served_model",
+    [("databricks/meta-llama-served", "meta-llama-served"), ("databricks/", "databricks/")],
+)
+def test_global_raw_stream_logs_the_model_the_client_received(upstream_model: str, served_model: str) -> None:
+    import time
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj: Final = Logging(
+        model=upstream_model,
+        messages=[],
+        stream=True,
+        call_type="acompletion",
+        start_time=time.time(),
+        litellm_call_id="test-id",
+        function_id="test-id",
+    )
+    chunk: Final = _simple_chunk(model=upstream_model)
+    set_hidden_param(chunk, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "databricks/")
+
+    sent_chunk, _ = _restamp_streaming_chunk_model(
+        chunk=chunk,
+        requested_model_from_client="public-alias",
+        request_data={"litellm_logging_obj": logging_obj},
+        model_mismatch_logged=False,
+        response_model_settings={"return_raw_model_name": True},
+    )
+    logged_response: Final = logging_obj._with_client_facing_stream_model(ModelResponse(model=upstream_model))
+
+    assert (sent_chunk.model, logged_response.model) == (served_model, served_model)
 
 
 def test_format_fallback_metadata_sse_event():
@@ -1299,9 +1257,36 @@ async def test_async_data_generator_yields_sse_chunks_and_done(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("provider_chunks", "released"), [(0, True), (1, False)], ids=["before_output", "after_output"])
-async def test_async_data_generator_refunds_the_reservation_only_when_the_client_leaves_before_provider_output(
-    monkeypatch: pytest.MonkeyPatch, provider_chunks: int, released: bool
+async def test_async_data_generator_runs_a_per_chunk_hook_assigned_mid_stream_on_the_rest_of_that_stream(monkeypatch):
+    guardrail = CustomGuardrail(guardrail_name="starts-checking-late", default_on=True, event_hook="post_call")
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    ps.ProxyLogging._callback_capabilities_cache.clear()
+    seen: list[str] = []
+
+    async def record_text_so_far(user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+        seen.append(response)
+
+    async def provider_stream() -> AsyncIterator[ModelResponseStream]:
+        yield _simple_chunk(content="one")
+        setattr(guardrail, "async_post_call_streaming_hook", record_text_so_far)
+        yield _simple_chunk(content="two")
+        yield _simple_chunk(content="three")
+
+    sent = [
+        frame
+        async for frame in async_data_generator(
+            response=provider_stream(), user_api_key_dict=_user_auth(), request_data={"model": "gpt-4"}
+        )
+    ]
+    ps.ProxyLogging._callback_capabilities_cache.clear()
+
+    assert (seen, len(sent)) == (["onetwo", "onetwothree"], 4)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_chunks", [0, 1], ids=["before_output", "after_output"])
+async def test_async_data_generator_refunds_the_reservation_when_the_client_leaves_and_nothing_bills_the_stream(
+    monkeypatch: pytest.MonkeyPatch, provider_chunks: int
 ) -> None:
     _patch_logging_flags(monkeypatch)
     waiting_on_provider: Final = asyncio.Event()
@@ -1326,7 +1311,7 @@ async def test_async_data_generator_refunds_the_reservation_only_when_the_client
         await next_frame
 
     assert auth.budget_reservation is not None
-    assert (auth.budget_reservation.get("finalized") is True) is released
+    assert auth.budget_reservation.get("finalized") is True
 
 
 class _PartialBillingRecorder(CustomLogger):
@@ -1711,6 +1696,68 @@ async def test_async_data_generator_emits_fallback_error_metadata_event(monkeypa
     assert metadata_payload["object"] == "chat.completion.chunk"
     assert metadata_payload["model"] == "fallback-model"
     assert isinstance(metadata_payload["created"], int)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("return_raw_model_name", [False, True])
+async def test_responses_stream_keeps_the_upstream_model_on_every_event_when_the_global_opt_out_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    return_raw_model_name: bool,
+) -> None:
+    _patch_logging_flags(monkeypatch)
+    monkeypatch.setitem(ps.general_settings, "expose_fallback_errors_to_caller", True)
+    monkeypatch.setitem(ps.general_settings, "return_raw_model_name", return_raw_model_name)
+    fallback_errors: Final = [
+        {"message": "litellm.RateLimitError: upstream limited request", "type": "RateLimitError", "code": "429"}
+    ]
+    response: Final = ResponsesAPIResponse(
+        id="resp_fallback", created_at=1, model="openai/internal-fallback", output=[]
+    )
+    upstream: Final = _FakeStream(
+        [
+            ResponseCreatedEvent.model_validate(
+                {"type": "response.created", "sequence_number": 0, "response": response}
+            ),
+            ResponseCompletedEvent.model_validate(
+                {"type": "response.completed", "sequence_number": 1, "response": response}
+            ),
+        ],
+        hidden_params={
+            "additional_headers": {
+                "x-litellm-attempted-fallbacks": 1,
+                "x-litellm-model-group": "fallback-model",
+                "x-litellm-fallback-errors": json.dumps(fallback_errors),
+            }
+        },
+    )
+
+    frames: Final = tuple(
+        [
+            frame.decode() if isinstance(frame, bytes) else frame
+            async for frame in async_data_generator(
+                response=upstream,
+                user_api_key_dict=_user_auth(),
+                request_data={"model": "primary-model", "include_fallback_errors": True},
+                responses_stream_errors=True,
+            )
+        ]
+    )
+    payloads: Final = tuple(
+        json.loads(next(line.removeprefix("data: ") for line in frame.splitlines() if line.startswith("data: ")))
+        for frame in frames
+        if frame != "data: [DONE]\n\n"
+    )
+    nested_models: Final = tuple(payload["response"]["model"] for payload in payloads if "response" in payload)
+
+    assert tuple(payload.get("type") for payload in payloads) == (
+        "response.created",
+        "litellm.fallback_metadata",
+        "response.completed",
+    )
+    assert {payload.get("model") for payload in payloads} == {None if return_raw_model_name else "fallback-model"}
+    assert nested_models == (
+        ("openai/internal-fallback",) * 2 if return_raw_model_name else ("fallback-model",) * 2
+    )
 
 
 @pytest.mark.asyncio
@@ -2403,6 +2450,37 @@ async def test_responses_stream_keeps_tool_deltas_and_only_emits_a_valid_termina
         assert payloads[-1]["type"] == "response.completed"
         assert payloads[-1]["sequence_number"] == 2
         assert "error" not in payloads[-1]
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_refused_after_completed_sends_the_refusal_as_an_error_event() -> None:
+    refusal_message: Final = "Violated content safety policy"
+    response: Final = ResponsesAPIResponse(id="resp_refused", created_at=1, model="gpt-6-astra", output=[])
+    created: Final = ResponseCreatedEvent.model_validate(
+        {"type": "response.created", "sequence_number": 0, "response": response}
+    )
+    completed: Final = ResponseCompletedEvent.model_validate(
+        {"type": "response.completed", "sequence_number": 1, "response": response}
+    )
+
+    async def upstream() -> AsyncIterator[BaseModel]:
+        yield created
+        yield completed
+        raise HTTPException(status_code=400, detail={"error": refusal_message})
+
+    frames: Final = [
+        frame.decode() if isinstance(frame, bytes) else frame
+        async for frame in select_data_generator(
+            response=upstream(), user_api_key_dict=_user_auth(), request_data={}, responses_stream_errors=True
+        )
+    ]
+
+    assert [frame.split("\n", 1)[0] for frame in frames[-2:]] == ["event: response.completed", "event: error"]
+    error_event: Final = json.loads(frames[-1].split("data: ", 1)[1])
+    assert error_event["type"] == "error"
+    assert error_event["message"] == refusal_message
+    assert error_event["code"] == "invalid_request_error"
+    assert error_event["sequence_number"] == 2
 
 
 @pytest.mark.asyncio
@@ -3364,118 +3442,6 @@ async def test_async_data_generator_resolves_deployment_once_per_steady_stream(m
 
 
 # ---------------------------------------------------------------------------
-# run_thread: SSE keepalives during the time-to-first-token
-# ---------------------------------------------------------------------------
-
-
-class _SlowAssistantsStream(_FakeAssistantsStream):
-    """The assistants run only contacts the upstream when the stream is entered,
-    and `create_response` buffers that first chunk, so the whole
-    time-to-first-token is spent before a byte can be written."""
-
-    def __init__(self, chunks, delay):
-        super().__init__(chunks)
-        self._delay = delay
-
-    async def __aenter__(self):
-        await asyncio.sleep(self._delay)
-        return self
-
-
-async def _run_thread_streaming(monkeypatch, interval, delay=0.3, fails_with=None):
-    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", interval)
-
-    router = route_entry_points_to_stubs(MagicMock())
-    router.get_model_list.return_value = []
-    if fails_with is None:
-        router.arun_thread = AsyncMock(return_value=_SlowAssistantsStream([_simple_chunk(content="hi")], delay))
-    else:
-
-        async def _fails_after_the_first_ping(**kwargs):
-            await asyncio.sleep(delay)
-            raise fails_with
-
-        router.arun_thread = _fails_after_the_first_ping
-    monkeypatch.setattr(ps, "llm_router", router)
-
-    async def _passthrough_hook(*, user_api_key_dict, response, data, **kwargs):
-        return response
-
-    monkeypatch.setattr(ps.proxy_logging_obj, "async_post_call_streaming_hook", _passthrough_hook)
-
-    async def _add_data(data, **kwargs):
-        return data
-
-    monkeypatch.setattr(ps, "add_litellm_data_to_request", _add_data)
-
-    request = MagicMock()
-    request.body = AsyncMock(return_value=b'{"assistant_id": "asst_1", "stream": true}')
-    request.is_disconnected = AsyncMock(return_value=False)
-
-    return await ps.run_thread(
-        request=request,
-        thread_id="thr_1",
-        fastapi_response=Response(),
-        user_api_key_dict=_user_auth(),
-    )
-
-
-@pytest.mark.asyncio
-async def test_run_thread_pings_while_the_assistants_run_is_still_silent(monkeypatch):
-    """Regression for LIT-5737. A streaming assistants run wrote zero bytes for the
-    whole time-to-first-token, so an idle-timeout hop drops a healthy connection."""
-    response = await _run_thread_streaming(monkeypatch, interval=0.05)
-
-    assert isinstance(response, StreamingResponse)
-    assert response.headers["x-accel-buffering"] == "no"
-    chunks = [chunk async for chunk in response.body_iterator]
-
-    assert chunks[0] == b": ping\n\n"
-    assert chunks.count(b": ping\n\n") >= 3
-    assert chunks[-1] == b"data: [DONE]\n\n"
-
-
-@pytest.mark.asyncio
-async def test_run_thread_audits_a_failure_that_arrives_after_the_first_ping(monkeypatch):
-    """Once a ping is on the wire the run can no longer raise, so the handler's own
-    `except` never runs. The failure still has to reach post_call_failure_hook or it
-    goes unaudited, and it has to reach the client as an SSE frame."""
-    audited = []
-
-    async def _record_failure(*, user_api_key_dict, original_exception, request_data, **kwargs):
-        audited.append(original_exception)
-        return None
-
-    monkeypatch.setattr(ps.proxy_logging_obj, "post_call_failure_hook", _record_failure)
-
-    boom = RuntimeError("upstream died after the wire was already open")
-    response = await _run_thread_streaming(monkeypatch, interval=0.05, fails_with=boom)
-
-    assert isinstance(response, StreamingResponse)
-    chunks = [chunk async for chunk in response.body_iterator]
-
-    assert chunks[0] == b": ping\n\n"
-    # The hook is the only thing that still sees the real exception; the client
-    # gets the sanitized frame, under the 200 the ping already committed.
-    assert audited == [boom]
-    assert b"upstream died after the wire was already open" not in chunks[-2]
-    assert json.loads(chunks[-2].removeprefix(b"data: "))["error"]["code"] == "500"
-    assert chunks[-1] == b"data: [DONE]\n\n"
-
-
-@pytest.mark.asyncio
-async def test_run_thread_stream_is_untouched_while_keepalives_are_unconfigured(monkeypatch):
-    """Off until an operator sets an interval, so the default run is unchanged."""
-    response = await _run_thread_streaming(monkeypatch, interval=None, delay=0.15)
-
-    assert isinstance(response, StreamingResponse)
-    chunks = [chunk async for chunk in response.body_iterator]
-
-    assert not any(chunk.startswith(": ping") for chunk in chunks)
-    assert chunks[-1] == "data: [DONE]\n\n"
-
-
-# ---------------------------------------------------------------------------
 # async_queue_request: SSE keepalives during the time-to-first-token
 # ---------------------------------------------------------------------------
 
@@ -3603,3 +3569,61 @@ async def test_async_data_generator_lets_other_tasks_run_during_a_stream_that_ne
 
     assert "other" in order[:-1], order
     assert order.index("other") >= 3, order
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_raised_before_a_responses_stream_sends_a_frame_streams_the_replacement_text() -> (
+    None
+):
+    async def upstream() -> AsyncIterator[object]:
+        raise ModifyResponseException(
+            message="blocked by policy", model="local-model", request_data={"stream": True}, guardrail_name="g"
+        )
+        yield
+
+    frames: Final = tuple(
+        [
+            frame.decode() if isinstance(frame, bytes) else frame
+            async for frame in select_data_generator(
+                response=upstream(), user_api_key_dict=_user_auth(), request_data={}, responses_stream_errors=True
+            )
+        ]
+    )
+    events: Final = [
+        json.loads(line.removeprefix("data: ")) for line in "".join(frames).splitlines() if line.startswith("data: {")
+    ]
+
+    assert [event["type"] for event in events][-1] == "response.completed"
+    assert "response.failed" not in [event["type"] for event in events]
+    assert [event["delta"] for event in events if event["type"] == "response.output_text.delta"] == [
+        "blocked by policy"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_the_failure_hook_replaced_fails_a_responses_stream_with_the_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ReplacesClientErrors()])
+
+    async def upstream() -> AsyncIterator[object]:
+        raise ModifyResponseException(
+            message="blocked by policy", model="local-model", request_data={"stream": True}, guardrail_name="g"
+        )
+        yield
+
+    frames: Final = "".join(
+        [
+            frame.decode() if isinstance(frame, bytes) else frame
+            async for frame in select_data_generator(
+                response=upstream(), user_api_key_dict=_user_auth(), request_data={}, responses_stream_errors=True
+            )
+        ]
+    )
+    events: Final = [
+        json.loads(line.removeprefix("data: ")) for line in frames.splitlines() if line.startswith("data: {")
+    ]
+
+    assert [event["type"] for event in events] == ["response.failed"], frames
+    assert "Request blocked by policy" in events[0]["response"]["error"]["message"], frames
+    assert "blocked by policy" not in frames.replace("Request blocked by policy", ""), frames

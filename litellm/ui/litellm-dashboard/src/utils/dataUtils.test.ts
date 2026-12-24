@@ -3,7 +3,9 @@
 import "@testing-library/jest-dom/vitest";
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
 import {
+  billedInputPerSecond,
   copyToClipboard,
+  formatInputPerSecondCost,
   formatNumberWithCommas,
   formatPerSecondCost,
   getSpendString,
@@ -161,6 +163,52 @@ describe("dataUtils", () => {
     it("should show sub-cent rates without rounding them to zero", () => {
       expect(formatPerSecondCost(0.015)).toBe("$0.015/s");
       expect(formatPerSecondCost(0.000025)).toBe("$0.000025/s");
+    });
+  });
+
+  describe("formatInputPerSecondCost", () => {
+    it("should keep four significant digits of a rate too small for six decimals", () => {
+      expect(formatInputPerSecondCost(0.0000075)).toBe("$0.0000075/s");
+      expect(formatInputPerSecondCost(0.0000004)).toBe("$0.0000004/s");
+      expect(formatInputPerSecondCost(0.00003083)).toBe("$0.00003083/s");
+    });
+
+    it("should format a rate with more leading zeros than a number can show decimals instead of throwing", () => {
+      expect(formatInputPerSecondCost(1e-98)).toBe(`$0.${"0".repeat(97)}1/s`);
+      expect(formatInputPerSecondCost(1e-120)).toBe("$0.00/s");
+    });
+
+    it("should format a larger rate the way output rates are formatted", () => {
+      expect(formatInputPerSecondCost(0.000075)).toBe(formatPerSecondCost(0.000075));
+      expect(formatInputPerSecondCost(0.141942857)).toBe(formatPerSecondCost(0.141942857));
+      expect(formatInputPerSecondCost(0)).toBe(formatPerSecondCost(0));
+    });
+  });
+
+  describe("billedInputPerSecond", () => {
+    it("should return the input rate when no output rate above zero is billed in its place", () => {
+      expect(billedInputPerSecond(0.000075, undefined, "audio_transcription")).toBe(0.000075);
+      expect(billedInputPerSecond(0.00003083, 0, "audio_transcription")).toBe(0.00003083);
+    });
+
+    it("should return null when a transcription model bills a positive output rate in its place", () => {
+      expect(billedInputPerSecond(0.0001, 0.0001, "audio_transcription")).toBeNull();
+      expect(billedInputPerSecond(0, 0.0000277778, "audio_transcription")).toBeNull();
+    });
+
+    it("should keep the input rate next to an output rate outside transcription", () => {
+      expect(billedInputPerSecond(0.0001, 0.0002, "realtime")).toBe(0.0001);
+      expect(billedInputPerSecond(0.011, 0.011, "chat")).toBe(0.011);
+    });
+
+    it("should return null next to a positive output rate when the mode is unknown", () => {
+      expect(billedInputPerSecond(0.0001, 0.0002, undefined)).toBeNull();
+      expect(billedInputPerSecond(0.0001, 0.0002, null)).toBeNull();
+      expect(billedInputPerSecond(0.0001, undefined, undefined)).toBe(0.0001);
+    });
+
+    it("should return null when the model has no input rate", () => {
+      expect(billedInputPerSecond(undefined, undefined, "audio_transcription")).toBeNull();
     });
   });
 

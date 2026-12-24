@@ -8,6 +8,10 @@ from litellm.a2a_protocol.providers.base import BaseA2AProviderConfig
 from litellm.litellm_core_utils.core_helpers import json_contains
 
 
+def is_bedrock_agentcore(custom_llm_provider: object, model: object) -> bool:
+    return custom_llm_provider == "bedrock" and bool(model) and json_contains(model, "agentcore")
+
+
 class A2AProviderConfigManager:
     """
     Manager for A2A provider configurations.
@@ -40,7 +44,7 @@ class A2AProviderConfigManager:
 
             return PydanticAIProviderConfig()
 
-        if custom_llm_provider == "bedrock" and model and json_contains(model, "agentcore"):
+        if is_bedrock_agentcore(custom_llm_provider, model):
             from litellm.a2a_protocol.providers.bedrock_agentcore.config import (
                 BedrockAgentCoreA2AConfig,
             )

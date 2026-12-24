@@ -6,6 +6,7 @@
 use std::sync::{Arc, Mutex};
 
 use litellm_inference_testing::{http_config, no_secrets, provider_http, resources};
+use litellm_secrets::source::SecretSource;
 use serde_json::Value;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
@@ -13,11 +14,17 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 pub const UNREACHABLE_BASE: &str = "http://127.0.0.1:1";
 
 pub fn audio_transcription_route() -> litellm_inference_transcription::AudioTranscriptionRoute {
+    audio_transcription_route_with(no_secrets())
+}
+
+pub fn audio_transcription_route_with(
+    secrets: Arc<dyn SecretSource>,
+) -> litellm_inference_transcription::AudioTranscriptionRoute {
     let resources = resources();
     litellm_inference_transcription::AudioTranscriptionRoute::new(
         provider_http(&resources, &http_config()),
         resources.auth,
-        no_secrets(),
+        secrets,
     )
 }
 

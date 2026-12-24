@@ -2,6 +2,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from io import BytesIO
 from threading import Lock
 from time import monotonic
@@ -27,6 +28,7 @@ _LOCKS: Final = tuple(Lock() for _ in range(32))
 _BEARER_TOKEN: Final = re.compile(r"[A-Za-z0-9._~+/-]+=*")
 _AUTH_HEADERS: Final = frozenset(SpecialHeaders.litellm_credential_header_names()) | {"host"}
 _HeaderValue = TypeVar("_HeaderValue")
+_EXCHANGE_FAILED: Final = "OAuth client credentials exchange failed to return a valid Bearer access token."
 
 
 class _TokenCache(Protocol):
@@ -75,7 +77,16 @@ def _secure_url(value: str | None) -> bool:
         return False
 
 
-_TokenResult = _TokenResponse | MalformedTokenResponse | TokenEndpointError | TokenTransportError
+class OAuthTokenTimeout(AuthenticationError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _TokenTimeout:
+    pass
+
+
+_TokenResult = _TokenResponse | MalformedTokenResponse | TokenEndpointError | TokenTransportError | _TokenTimeout
 
 
 def _content_encoding(headers: Mapping[str, str]) -> str:
@@ -120,6 +131,8 @@ def _fetch_token(token_url: str, client_id: str, client_secret: str, scope: str 
             if not response.is_success:
                 return TokenEndpointError(status_code=response.status_code, redacted_body="")
             return _parse_token_response(response)
+    except httpx.TimeoutException:
+        return _TokenTimeout()
     except (httpx.RequestError, httpx.InvalidURL, OSError, ValueError):
         return TokenTransportError(detail="OAuth token request failed")
 
@@ -128,10 +141,12 @@ def _require_token(result: _TokenResult, provider: str, model: str) -> _TokenRes
     match result:
         case _TokenResponse():
             return result
+        case _TokenTimeout():
+            raise OAuthTokenTimeout(message=_EXCHANGE_FAILED, llm_provider=provider, model=model)
         case TokenEndpointError(status_code=status):
             message = f"OAuth client credentials token request returned HTTP {status}."
         case MalformedTokenResponse() | TokenTransportError():
-            message = "OAuth client credentials exchange failed to return a valid Bearer access token."
+            message = _EXCHANGE_FAILED
         case _:
             assert_never(result)
     raise AuthenticationError(message=message, llm_provider=provider, model=model)

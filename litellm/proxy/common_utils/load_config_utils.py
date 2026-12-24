@@ -12,6 +12,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.web_identity_session_policy import S3_OBJECT_READ_SESSION_POLICY, WebIdentitySessionPolicy
 from litellm.proxy.common_utils.config_includes import resolve_includes
+from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_provider_in_a_fips_build
 
 if TYPE_CHECKING:
     from litellm.integrations.gcs_bucket.gcs_bucket_base import GCSBucketBase
@@ -36,19 +37,24 @@ class SyncBucketObjectReader(Protocol):
     def __call__(self, object_key: str, /) -> object | None: ...
 
 
-def _parsed_config(object_key: str, file_contents: str) -> object | None:
+class BucketReadErrorLog(Protocol):
+    def __call__(self, msg: str, /, *args: object) -> None: ...
+
+
+def _parsed_config(object_key: str, file_contents: str, log_error: BucketReadErrorLog | None) -> object | None:
     try:
         parsed: Final = _DECODED_YAML.validate_python(yaml.safe_load(file_contents))
     except yaml.YAMLError as e:
-        verbose_proxy_logger.error("Config object %s is not valid YAML: %s", object_key, e)
+        (log_error or verbose_proxy_logger.error)("Config object %s is not valid YAML: %s", object_key, e)
         return None
     return MappingProxyType({}) if parsed is None else parsed
 
 
-def s3_object_reader(bucket_name: str) -> SyncBucketObjectReader:
+def s3_object_reader(bucket_name: str, log_error: BucketReadErrorLog | None = None) -> SyncBucketObjectReader:
     """
     Build one reader for a whole config, so an `include` tree costs one S3 client rather than one per object.
     """
+    compute_sigv4_hmac_in_fips_provider_in_a_fips_build()
     try:
         # v0 rely on boto3 for authentication - allowing boto3 to handle IAM credentials etc
         import boto3
@@ -63,10 +69,10 @@ def s3_object_reader(bucket_name: str) -> SyncBucketObjectReader:
         )
     except ImportError as e:
         # this is most likely if a user is not using the litellm docker container
-        verbose_proxy_logger.error("ImportError: %s", e)
+        (log_error or verbose_proxy_logger.error)("ImportError: %s", e)
         return lambda object_key: None
     except Exception as e:
-        verbose_proxy_logger.error("Error creating the S3 client for bucket %s: %s", bucket_name, e)
+        (log_error or verbose_proxy_logger.error)("Error creating the S3 client for bucket %s: %s", bucket_name, e)
         return lambda object_key: None
 
     def read(object_key: str) -> object | None:
@@ -75,10 +81,12 @@ def s3_object_reader(bucket_name: str) -> SyncBucketObjectReader:
             response: Final = s3_client.get_object(Bucket=bucket_name, Key=object_key)
             file_contents: Final = response["Body"].read().decode("utf-8")
         except Exception as e:  # noqa: BLE001  # any boto3 error must read as a missing object
-            verbose_proxy_logger.error("Error retrieving %s from S3 bucket %s: %s", object_key, bucket_name, e)
+            (log_error or verbose_proxy_logger.error)(
+                "Error retrieving %s from S3 bucket %s: %s", object_key, bucket_name, e
+            )
             return None
 
-        return _parsed_config(object_key, file_contents)
+        return _parsed_config(object_key, file_contents, log_error)
 
     return read
 
@@ -87,7 +95,7 @@ def get_file_contents_from_s3(bucket_name: str, object_key: str) -> object | Non
     return s3_object_reader(bucket_name)(object_key)
 
 
-def gcs_config_bucket(bucket_name: str) -> "GCSBucketBase | None":
+def gcs_config_bucket(bucket_name: str, log_error: BucketReadErrorLog | None = None) -> "GCSBucketBase | None":
     """
     Build a plain GCS client for reading config objects.
 
@@ -99,7 +107,7 @@ def gcs_config_bucket(bucket_name: str) -> "GCSBucketBase | None":
 
         return GCSBucketBase(bucket_name=bucket_name)
     except Exception as e:  # noqa: BLE001  # an unbuildable client must read as an unreadable bucket
-        verbose_proxy_logger.error("Error creating the GCS client for bucket %s: %s", bucket_name, e)
+        (log_error or verbose_proxy_logger.error)("Error creating the GCS client for bucket %s: %s", bucket_name, e)
         return None
 
 
@@ -107,21 +115,24 @@ async def get_config_file_contents_from_gcs(
     bucket_name: str,
     object_key: str,
     gcs_bucket: "GCSBucketBase | None" = None,
+    log_error: BucketReadErrorLog | None = None,
 ) -> object | None:
     try:
-        bucket: Final = gcs_config_bucket(bucket_name) if gcs_bucket is None else gcs_bucket
+        bucket: Final = gcs_config_bucket(bucket_name, log_error) if gcs_bucket is None else gcs_bucket
         if bucket is None:
             return None
-        file_contents: Final = await bucket.download_gcs_object(object_key)
+        file_contents: Final = await bucket.download_gcs_object(object_key, log_error=log_error)
         if file_contents is None:
             raise Exception(f"File contents are None for {object_key}")
         decoded: Final = file_contents.decode("utf-8")
 
     except Exception as e:
-        verbose_proxy_logger.error("Error retrieving %s from GCS bucket %s: %s", object_key, bucket_name, e)
+        (log_error or verbose_proxy_logger.error)(
+            "Error retrieving %s from GCS bucket %s: %s", object_key, bucket_name, e
+        )
         return None
 
-    return _parsed_config(object_key, decoded)
+    return _parsed_config(object_key, decoded, log_error)
 
 
 def resolve_include_object_key(config_object_key: str, include_entry: str) -> str:
@@ -157,24 +168,26 @@ async def resolve_bucket_includes(
     return await resolve_includes(config=config, location=object_key, resolve=resolve, read=read)
 
 
-async def bucket_object_reader(bucket_type: str | None, bucket_name: str) -> BucketObjectReader:
+async def bucket_object_reader(
+    bucket_type: str | None, bucket_name: str, log_error: BucketReadErrorLog | None = None
+) -> BucketObjectReader:
     """
     Build one reader for a whole config, so an `include` tree costs one bucket client rather than one per object.
     """
     if bucket_type != "gcs":
-        read_object: Final = await asyncio.to_thread(s3_object_reader, bucket_name)
+        read_object: Final = await asyncio.to_thread(s3_object_reader, bucket_name, log_error)
 
         async def read_from_s3(object_key: str) -> object | None:
             return await asyncio.to_thread(read_object, object_key)
 
         return read_from_s3
 
-    gcs_bucket: Final = gcs_config_bucket(bucket_name)
+    gcs_bucket: Final = gcs_config_bucket(bucket_name, log_error)
 
     async def read_from_gcs(object_key: str) -> object | None:
         if gcs_bucket is None:
             return None
-        return await get_config_file_contents_from_gcs(bucket_name, object_key, gcs_bucket)
+        return await get_config_file_contents_from_gcs(bucket_name, object_key, gcs_bucket, log_error)
 
     return read_from_gcs
 
@@ -184,8 +197,9 @@ async def get_config_from_bucket(
     bucket_type: str | None,
     bucket_name: str,
     object_key: str,
+    log_error: BucketReadErrorLog | None = None,
 ) -> dict[str, object] | None:
-    read: Final = await bucket_object_reader(bucket_type, bucket_name)
+    read: Final = await bucket_object_reader(bucket_type, bucket_name, log_error)
 
     async def fetch(key: str) -> Mapping[str, object] | None:
         raw: Final = await read(key)

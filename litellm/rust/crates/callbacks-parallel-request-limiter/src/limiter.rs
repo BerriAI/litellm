@@ -93,6 +93,8 @@ pub struct PreCallFacts {
     #[serde(default)]
     pub reuses_request_slot: bool,
     #[serde(default)]
+    pub borrows_request_slot: bool,
+    #[serde(default)]
     pub nested_tool_call: bool,
     #[serde(default)]
     pub prior_response: Option<PriorResponse>,
@@ -276,6 +278,9 @@ pub struct PreCallInputs {
     pub phase: Phase,
     pub call_id: Option<String>,
     pub nested: bool,
+    /// Set by the proxy for a call that continues the request holding the slot, never from the request itself.
+    pub takes_over_request_slot: bool,
+    pub borrows_request_slot: bool,
     pub identity: Option<String>,
     pub policy: PolicyFacts,
     pub metadata: AuthMetadata,
@@ -304,6 +309,22 @@ pub struct PostCallFailureInputs {
     pub combined_is_usage: bool,
     pub provider_billed: bool,
     pub token_rate_limit_type: Value,
+}
+
+/// The smallest token limit a reservation's output floor is sized against: every token window but
+/// the input and output ones, with the team PTU share read as the raw output it allows.
+pub(crate) fn min_tpm_limit(descriptors: &[Descriptor], ceiling: Option<&Ceiling>) -> Option<i64> {
+    descriptors
+        .iter()
+        .filter(|descriptor| !descriptor.is_io())
+        .filter_map(|descriptor| {
+            let limit = descriptor.limits().tokens_per_unit?;
+            Some(match ceiling {
+                Some(ceiling) if descriptor.key == PTU_TEAM => ceiling.raw_output_token_limit(),
+                _ => limit,
+            })
+        })
+        .min()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -585,7 +606,7 @@ impl ParallelRequestLimiter {
     }
 
     pub fn with_monotonic(engine: Engine, monotonic: Now) -> Self {
-        let enqueued = EnqueuedTokens::new(Arc::clone(engine.store()), monotonic);
+        let enqueued = EnqueuedTokens::new(Arc::clone(engine.store()), engine.clock(), monotonic);
         Self {
             manifest: manifest(),
             engine,
@@ -608,6 +629,9 @@ impl ParallelRequestLimiter {
 
     async fn release_stashed(&self, state: &LimiterState, in_logging_callback: bool, ctx: Ctx<'_>) {
         let _guard = state.release.lock().await;
+        if state.defers_release_to_borrowers() {
+            return;
+        }
         let Some(acquisition) = state.stash().parallel_slot.clone() else {
             return;
         };
@@ -780,15 +804,19 @@ impl ParallelRequestLimiter {
         if response.is_over() {
             return Ok(self.refuse(&response, facts));
         }
+        let took_slot = slot_id.is_some();
         {
             let mut stash = state.stash();
             stash.first_pass_admitted = true;
-            if !reuse && !facts.nested_tool_call {
+            if (!reuse || facts.borrows_request_slot) && !facts.nested_tool_call {
                 stash.rate_limit_response = Some(response);
             }
             if let Some(slot_id) = slot_id {
                 stash.parallel_slot = Some(SlotAcquisition { slot_id, gauges });
             }
+        }
+        if took_slot {
+            state.reopens_lending();
         }
         Ok(None)
     }
@@ -1175,26 +1203,25 @@ impl ParallelRequestLimiter {
     }
 
     /// Frees a closed WebSocket's slot and settles its admission reservation by how it closed.
-    /// A socket refused at open, or whose relay failed, relayed nothing and gives back everything.
-    /// One whose turns all finished gives back its token windows but keeps the team PTU estimate,
-    /// since its turns never charge the PTU share. A turn cut before its terminal event charged
-    /// nothing, so its socket keeps every reservation until the windows end. A socket that logs
-    /// as one row under its own call id is settled by that row.
+    /// A socket refused at open, or whose relay failed, relayed nothing, and one whose turns all
+    /// finished already charged each turn's own usage, so each gives back its whole reservation,
+    /// team PTU estimate included. A turn cut before its terminal event charged nothing, so its
+    /// socket keeps every reservation until the windows end. A socket that logs as one row under
+    /// its own call id is settled by that row.
     pub async fn close_socket(&self, state: &LimiterState, close: SocketClose) {
         if close == SocketClose::TurnUnfinished {
             state.stash().mark_reservation_released();
         }
         self.release_on_disconnect(state).await;
         match close {
-            SocketClose::RefusedAtOpen | SocketClose::RelayFailed => {
-                self.refund_socket_reservation(state, true).await;
+            SocketClose::RefusedAtOpen | SocketClose::RelayFailed | SocketClose::TurnsFinished => {
+                self.refund_socket_reservation(state).await;
             }
-            SocketClose::TurnsFinished => self.refund_socket_reservation(state, false).await,
             SocketClose::TurnUnfinished | SocketClose::SettledByItsLog => {}
         }
     }
 
-    async fn refund_socket_reservation(&self, state: &LimiterState, refunds_ptu: bool) {
+    async fn refund_socket_reservation(&self, state: &LimiterState) {
         if !state.stash().owned {
             return;
         }
@@ -1231,7 +1258,7 @@ impl ParallelRequestLimiter {
             } else {
                 Vec::new()
             };
-            let ptu = if refunds_ptu && reserved > 0 {
+            let ptu = if reserved > 0 {
                 self.ptu_failure_ops(&stash, 0, None, stash.ptu_reserved_tokens)
             } else {
                 Vec::new()
@@ -1378,7 +1405,22 @@ impl ParallelRequestLimiter {
 
     pub async fn take_parallel_slot(&self, state: &LimiterState) -> Option<SlotAcquisition> {
         let _guard = state.release.lock().await;
+        if state.defers_release_to_borrowers() {
+            return None;
+        }
         state.stash().parallel_slot.take()
+    }
+
+    /// Ends one borrower's use of the request's slot, freeing the slot when its owner already let go of it.
+    pub async fn return_borrowed_slot(&self, state: &LimiterState) {
+        let _guard = state.release.lock().await;
+        if !state.last_borrower_returns_released_slot() {
+            return;
+        }
+        let Some(acquisition) = state.stash().parallel_slot.take() else {
+            return;
+        };
+        self.engine.release_slots(&acquisition).await;
     }
 
     pub async fn release_for_settlement(
@@ -1982,7 +2024,10 @@ impl ParallelRequestLimiter {
         let requested_model = non_empty(&call.target.model);
         let cap = cap_decision(input, &call)?;
         let nested_tool_call = call.kind.call_type == MCP_TOOL_CALL_TYPE && inputs.nested;
-        let reuses_request_slot = nested_tool_call && state.stash().parallel_slot.is_some();
+        let continues_request =
+            nested_tool_call || (inputs.takes_over_request_slot && inputs.nested);
+        let reuses_request_slot = inputs.borrows_request_slot
+            || (continues_request && state.stash().parallel_slot.is_some());
         let base = PreCallFacts {
             identity: inputs.identity.clone(),
             call_id,
@@ -2067,6 +2112,7 @@ impl ParallelRequestLimiter {
                     requested_model,
                     ptu_ceiling: built.ptu_ceiling.or(inputs.held_ptu_ceiling),
                     reuses_request_slot,
+                    borrows_request_slot: inputs.borrows_request_slot,
                     nested_tool_call,
                     ..base
                 },
@@ -2092,20 +2138,10 @@ impl ParallelRequestLimiter {
         let (descriptors, ceiling) = stash.pre_call.as_ref().map_or((&empty, None), |facts| {
             (&facts.descriptors, facts.ptu_ceiling.as_ref())
         });
-        let tpm_limits: Vec<i64> = descriptors
-            .iter()
-            .filter(|descriptor| !descriptor.is_io())
-            .filter_map(|descriptor| {
-                let limit = descriptor.limits().tokens_per_unit?;
-                Some(match ceiling {
-                    Some(ceiling) if descriptor.key == PTU_TEAM => ceiling.raw_output_token_limit(),
-                    _ => limit,
-                })
-            })
-            .collect();
+        let min_tpm_limit = min_tpm_limit(descriptors, ceiling);
         Plan {
-            reserves: !tpm_limits.is_empty() && self.engine.settings().tpm_reservation_enabled,
-            min_tpm_limit: tpm_limits.iter().min().copied(),
+            reserves: min_tpm_limit.is_some() && self.engine.settings().tpm_reservation_enabled,
+            min_tpm_limit,
             min_otpm_limit: descriptors
                 .iter()
                 .filter(|descriptor| descriptor.is_otpm())
