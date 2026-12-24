@@ -8,7 +8,7 @@ import pytest
 import litellm
 from litellm.llms.bedrock.audio_transcription import BedrockAudioTranscriptionRustDispatch
 from litellm.rust_bridge import configuration
-from litellm.rust_bridge._native import RustBridgeDeclined, RustUpstreamError
+from litellm.rust_bridge._rust import RustBridgeDeclined, RustUpstreamError
 from litellm.rust_bridge.public_call import NativeCall
 from litellm.rust_bridge.transcription.native import NATIVE_ATRANSCRIPTION, NATIVE_TRANSCRIPTION
 from litellm.types.utils import TranscriptionUsageTokensObject

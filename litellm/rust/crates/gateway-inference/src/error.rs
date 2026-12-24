@@ -152,7 +152,7 @@ impl Ended {
         match format {
             ErrorFormat::OpenAi => (*self.error).into_response(),
             ErrorFormat::Anthropic => (
-                self.error.status(),
+                self.error.anthropic_status(),
                 AppendHeaders(self.error.retry_after()),
                 Json(self.error.body(request_id)),
             )
@@ -197,6 +197,14 @@ impl Error {
         }
     }
 
+    /// `anthropic_error_status_code`: the Messages routes answer a model denial 404, as Python does.
+    fn anthropic_status(&self) -> StatusCode {
+        match self {
+            Self::ModelAccess(_) => StatusCode::NOT_FOUND,
+            other => other.status(),
+        }
+    }
+
     /// Whether the proxy raises this error inside the route's handler, where its response carries
     /// the proxy's error headers. A model the caller may not reach and a body that cannot be read
     /// are refused before the handler runs.
@@ -218,7 +226,7 @@ impl Error {
             Self::Ocr(error) => error
                 .upstream_response()
                 .into_iter()
-                .flat_map(|(_, _, headers)| headers.iter())
+                .flat_map(|response| response.headers.iter())
                 .filter_map(|(name, value)| {
                     Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
                 })
@@ -246,7 +254,7 @@ impl Error {
         let Self::Routing(error) = self else {
             return None;
         };
-        let after = error.refused()?.resets_in;
+        let after = error.as_refused()?.resets_in;
         let seconds = after.as_secs() + u64::from(after.subsec_nanos() > 0);
         Some((RETRY_AFTER, HeaderValue::from(seconds)))
     }
@@ -286,10 +294,11 @@ impl Error {
         let parsed = serde_json::from_str::<Value>(&raw).ok();
         let envelope = match parsed {
             Some(Value::Object(object)) if is_anthropic_error(&object) => object,
-            Some(Value::Object(object)) => {
-                envelope(self.status(), provider_message(&object).unwrap_or(&raw))
-            }
-            _ => envelope(self.status(), &raw),
+            Some(Value::Object(object)) => envelope(
+                self.anthropic_status(),
+                provider_message(&object).unwrap_or(&raw),
+            ),
+            _ => envelope(self.anthropic_status(), &raw),
         };
         Value::Object(with_request_id(envelope, request_id))
     }
@@ -320,14 +329,14 @@ impl Error {
 
 /// The message Python's proxy answers a pre-call check's `RateLimitError` with.
 fn rate_limit_refusal(error: &litellm_router_core::Error) -> Option<String> {
-    error.refused()?;
+    error.as_refused()?;
     let failure = error.attempt()?;
     let detail = failure.detail.as_deref()?;
     (failure.kind == FailureKind::RateLimit).then(|| format!("litellm.{}: {detail}", failure.kind))
 }
 
 fn route_status(error: &InferenceError) -> StatusCode {
-    if error.declined().is_some() {
+    if error.as_declined().is_some() {
         return StatusCode::NOT_IMPLEMENTED;
     }
     if let Some((status, _)) = error.upstream_response() {
@@ -357,8 +366,8 @@ fn routing_status(error: &litellm_router_core::Error) -> StatusCode {
 }
 
 fn ocr_status(error: &OcrError) -> StatusCode {
-    if let Some((status, ..)) = error.upstream_response() {
-        return StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    if let Some(response) = error.upstream_response() {
+        return StatusCode::from_u16(response.status).unwrap_or(StatusCode::BAD_GATEWAY);
     }
     if error.is_missing_credential() {
         return StatusCode::UNAUTHORIZED;
@@ -504,6 +513,32 @@ mod tests {
                 .body(request_id)
                 .to_string(),
             expected
+        );
+    }
+
+    #[rstest]
+    fn a_model_denial_answers_404_in_the_anthropic_envelope_and_403_in_the_openai_one() {
+        let denial = || {
+            Error::ModelAccess(AuthzDenial::ModelAccess {
+                list: litellm_gateway_auth_core::DeniedList::Key,
+                model: "claude".into(),
+            })
+        };
+        assert_eq!(
+            (
+                Ended::from(denial())
+                    .response(ErrorFormat::Anthropic, None)
+                    .status(),
+                denial().body(None)["error"]["type"].clone(),
+                Ended::from(denial())
+                    .response(ErrorFormat::OpenAi, None)
+                    .status(),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                json!("not_found_error"),
+                StatusCode::FORBIDDEN
+            )
         );
     }
 

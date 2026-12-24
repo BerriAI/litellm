@@ -6,6 +6,9 @@ Run with: uv run pytest tests/unit/integrations/test_prometheus_cache_metrics.py
 
 import pytest
 from unittest.mock import MagicMock, patch
+from prometheus_client import REGISTRY
+
+from litellm.integrations.prometheus import PrometheusLogger
 from litellm.types.integrations.prometheus import UserAPIKeyLabelValues
 
 
@@ -139,13 +142,8 @@ class TestPrometheusCacheMetrics:
         # Verify cache misses metric was NOT called
         mock_logger.litellm_cache_misses_metric.labels.assert_not_called()
 
-        # Verify provider prompt caching metrics were incremented
-        mock_logger.litellm_provider_cache_read_input_tokens_metric.labels().inc.assert_called_once_with(
-            25
-        )
-        mock_logger.litellm_provider_cache_creation_input_tokens_metric.labels().inc.assert_called_once_with(
-            10
-        )
+        mock_logger.litellm_provider_cache_read_input_tokens_metric.labels().inc.assert_not_called()
+        mock_logger.litellm_provider_cache_creation_input_tokens_metric.labels().inc.assert_not_called()
 
     def test_increment_cache_metrics_on_cache_miss(self, sample_enum_values):
         """Test that cache miss increments the correct metrics"""
@@ -471,3 +469,69 @@ class TestPrometheusCacheMetrics:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def _unregister_all_collectors() -> None:
+    for collector in tuple(REGISTRY._collector_to_names):  # pyright: ignore[reportPrivateUsage]  # prometheus_client has no public reset
+        REGISTRY.unregister(collector)
+
+
+@pytest.fixture
+def prometheus_logger():
+    _unregister_all_collectors()
+    yield PrometheusLogger()
+    _unregister_all_collectors()
+
+
+def _counter_total(logger: PrometheusLogger, name: str) -> float:
+    return sum(
+        sample.value
+        for family in getattr(logger, name).collect()
+        for sample in family.samples
+        if sample.name.endswith("_total")
+    )
+
+
+def _record_request(logger: PrometheusLogger, *, cache_hit: bool) -> None:
+    payload = {
+        "cache_hit": cache_hit,
+        "total_tokens": 100,
+        "prompt_tokens": 80,
+        "completion_tokens": 20,
+        "model_group": "cache-repro",
+        "request_tags": [],
+        "metadata": {
+            "usage_object": {
+                "prompt_tokens": 80,
+                "completion_tokens": 20,
+                "total_tokens": 100,
+                "prompt_tokens_details": {"cached_tokens": 25, "cache_creation_tokens": 10},
+            }
+        },
+    }
+    enum_values = UserAPIKeyLabelValues(model="cache-repro", hashed_api_key="key-hash", team="team")
+    logger._increment_token_detail_metrics(standard_logging_payload=payload, enum_values=enum_values)
+    logger._increment_cache_metrics(standard_logging_payload=payload, enum_values=enum_values)
+
+
+def test_response_cache_hit_does_not_replay_provider_prompt_cache_tokens(prometheus_logger):
+    _record_request(prometheus_logger, cache_hit=False)
+    _record_request(prometheus_logger, cache_hit=True)
+
+    counted = (
+        "litellm_provider_cache_read_input_tokens_metric",
+        "litellm_provider_cache_creation_input_tokens_metric",
+        "litellm_input_cached_tokens_metric",
+        "litellm_input_cache_creation_tokens_metric",
+        "litellm_cache_hits_metric",
+        "litellm_cached_tokens_metric",
+    )
+
+    assert {name: _counter_total(prometheus_logger, name) for name in counted} == {
+        "litellm_provider_cache_read_input_tokens_metric": 25.0,
+        "litellm_provider_cache_creation_input_tokens_metric": 10.0,
+        "litellm_input_cached_tokens_metric": 25.0,
+        "litellm_input_cache_creation_tokens_metric": 10.0,
+        "litellm_cache_hits_metric": 1.0,
+        "litellm_cached_tokens_metric": 100.0,
+    }

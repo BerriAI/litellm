@@ -54,7 +54,7 @@ pub struct HttpSettingsLayer {
 impl HttpSettingsLayer {
     pub fn from_environment(env: &impl Lookup) -> Self {
         let seconds = |name: &str, default: u32| {
-            Duration::from_secs(u64::from(env.parsed::<u32>(name).unwrap_or(default)))
+            Duration::from_secs(u64::from(env.get_parsed::<u32>(name).unwrap_or(default)))
         };
         Self {
             ssl_verify: env.get("SSL_VERIFY").map(|value| SslVerify::parse(&value)),
@@ -64,18 +64,20 @@ impl HttpSettingsLayer {
             ssl_ecdh_curve: env.get("SSL_ECDH_CURVE"),
             chacha20_excluded: None,
             force_ipv4: None,
-            http2: env.enabled("LITELLM_HTTP2"),
-            aiohttp_trust_env: env.enabled("AIOHTTP_TRUST_ENV"),
-            disable_aiohttp_trust_env: env.enabled("DISABLE_AIOHTTP_TRUST_ENV"),
-            disable_aiohttp_transport: env.enabled("DISABLE_AIOHTTP_TRANSPORT"),
+            http2: env.is_enabled("LITELLM_HTTP2"),
+            aiohttp_trust_env: env.is_enabled("AIOHTTP_TRUST_ENV"),
+            disable_aiohttp_trust_env: env.is_enabled("DISABLE_AIOHTTP_TRUST_ENV"),
+            disable_aiohttp_transport: env.is_enabled("DISABLE_AIOHTTP_TRANSPORT"),
             user_agent: env.get("LITELLM_USER_AGENT"),
-            tcp_keepalive: env.enabled("AIOHTTP_SO_KEEPALIVE").map(|_| TcpKeepalive {
-                idle: seconds("AIOHTTP_TCP_KEEPIDLE", 60),
-                interval: seconds("AIOHTTP_TCP_KEEPINTVL", 30),
-                retries: env.parsed("AIOHTTP_TCP_KEEPCNT").unwrap_or(5),
-            }),
+            tcp_keepalive: env
+                .is_enabled("AIOHTTP_SO_KEEPALIVE")
+                .map(|_| TcpKeepalive {
+                    idle: seconds("AIOHTTP_TCP_KEEPIDLE", 60),
+                    interval: seconds("AIOHTTP_TCP_KEEPINTVL", 30),
+                    retries: env.get_parsed("AIOHTTP_TCP_KEEPCNT").unwrap_or(5),
+                }),
             pool_idle_timeout: env
-                .parsed::<u32>("AIOHTTP_KEEPALIVE_TIMEOUT")
+                .get_parsed::<u32>("AIOHTTP_KEEPALIVE_TIMEOUT")
                 .map(|timeout| Duration::from_secs(u64::from(timeout))),
             proxies: Some(EnvironmentProxies::from_environment(env))
                 .filter(|proxies| *proxies != EnvironmentProxies::default()),

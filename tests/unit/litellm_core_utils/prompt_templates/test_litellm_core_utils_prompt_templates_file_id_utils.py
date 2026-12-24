@@ -1,4 +1,6 @@
 import os
+from collections.abc import Mapping
+from typing import Final
 
 import pytest
 
@@ -394,6 +396,32 @@ def test_update_responses_input_with_model_file_ids_decodes_xlitellm_encoded_id(
     assert updated[0]["content"][1]["file_id"] == raw_id
 
 
+@pytest.mark.parametrize(
+    "file_part",
+    [
+        {"type": "input_video_reference", "execution": "server"},
+        {"type": "input_image", "detail": "auto"},
+    ],
+    ids=["video-reference", "image"],
+)
+def test_update_responses_input_with_model_file_ids_decodes_an_encoded_id_in_any_content_part(
+    file_part: Mapping[str, str],
+) -> None:
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+        update_responses_input_with_model_file_ids,
+    )
+
+    raw_id: Final = "file-ExTuCawUqxEMjVFK6xwR9B"
+    encoded_part: Final = {**file_part, "file_id": _xlitellm_encoded(raw_id, "gpt-6.3-astra")}
+    text_part: Final = {"type": "input_text", "text": "Describe it."}
+
+    updated: Final = update_responses_input_with_model_file_ids(
+        [{"role": "user", "content": [text_part, encoded_part]}]
+    )
+
+    assert updated == [{"role": "user", "content": [text_part, {**file_part, "file_id": raw_id}]}]
+
+
 @pytest.mark.parametrize("unusable_file_id", [[1], {"a": 1}])
 def test_update_responses_input_with_model_file_ids_keeps_a_non_string_file_id_as_sent(unusable_file_id):
     from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
@@ -434,3 +462,46 @@ def test_update_messages_xlitellm_decode_does_not_override_mapping():
     updated = update_messages_with_model_file_ids(messages, "model-A", mapping)
 
     assert updated[0]["content"][0]["file"]["file_id"] == "provider-explicit-id"
+
+
+def _managed_vector_store_id(provider_vector_store_id: str) -> str:
+    import base64
+
+    from litellm.llms.base_llm.managed_resources.utils import generate_unified_id_string
+
+    unified_id: Final = generate_unified_id_string(
+        resource_type="vector_store",
+        unified_uuid="553d57b2-89b6-4286-a340-3b0c198f179e",
+        target_model_names=["gpt-6.3-astra"],
+        provider_resource_id=provider_vector_store_id,
+        model_id="model-A",
+    )
+    return base64.urlsafe_b64encode(unified_id.encode()).decode().rstrip("=")
+
+
+@pytest.mark.parametrize("update_kind", ["add", "replace"])
+def test_update_responses_input_decodes_managed_vector_store_ids_in_configuration_update_tools(
+    update_kind: str,
+) -> None:
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+        update_responses_input_with_model_file_ids,
+    )
+
+    user_turn: Final = {"role": "user", "content": "Search the handbook."}
+    function_entry: Final = {"definition": {"type": "function", "name": "lookup", "parameters": {}}}
+    reference_entry: Final = {"reference": {"type": "file_search"}}
+
+    def configuration_update(vector_store_ids: list[str]) -> dict[str, object]:
+        file_search_entry: Final = {
+            "definition": {"type": "file_search", "vector_store_ids": vector_store_ids, "max_num_results": 3}
+        }
+        return {
+            "type": "configuration_update",
+            "tools": {update_kind: [file_search_entry, function_entry, reference_entry]},
+        }
+
+    updated: Final = update_responses_input_with_model_file_ids(
+        [user_turn, configuration_update([_managed_vector_store_id("vs_provider_native"), "vs_already_native"])]
+    )
+
+    assert updated == [user_turn, configuration_update(["vs_provider_native", "vs_already_native"])]

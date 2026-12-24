@@ -15,6 +15,7 @@ import KeyInfoView from "../../../templates/key_info_view";
 import { TagUsage } from "../../types";
 import { storedKeyId } from "../../keyActivityData";
 import { useResetDetailState } from "@/hooks/useUrlTab";
+import type { ColumnDef } from "@tanstack/react-table";
 
 const TOP_KEYS_LIMITS = [5, 10, 25, 50] as const;
 const LIMIT_OPTIONS = TOP_KEYS_LIMITS.map((limit) => ({ value: String(limit), label: String(limit) }));
@@ -47,9 +48,17 @@ interface TopKeyViewProps {
   showTags?: boolean;
   topKeysLimit: number;
   setTopKeysLimit: (limit: number) => void;
+  compact?: boolean;
 }
 
-const TopKeyView: React.FC<TopKeyViewProps> = ({ topKeys, teams, showTags = false, topKeysLimit, setTopKeysLimit }) => {
+const TopKeyView: React.FC<TopKeyViewProps> = ({
+  topKeys,
+  teams,
+  showTags = false,
+  topKeysLimit,
+  setTopKeysLimit,
+  compact = false,
+}) => {
   const { t } = useTranslation();
   const { accessToken } = useAuthorized();
   const resetDetailState = useResetDetailState();
@@ -211,7 +220,25 @@ const TopKeyView: React.FC<TopKeyViewProps> = ({ topKeys, teams, showTags = fals
     cell: (info: any) => <MoneyCell value={info.getValue()} decimals={2} />,
   };
 
-  const columns = showTags ? [...baseColumns, tagsColumn, spendColumn] : [...baseColumns, spendColumn];
+  const compactColumns: ColumnDef<TopKeyItem>[] = [
+    {
+      header: t("usage.topKeys.columns.keyAlias"),
+      accessorKey: "key_alias",
+      meta: QUIET_HEADER,
+      cell: ({ row }) => (
+        <IdCell
+          value={row.original.key_alias || row.original.api_key}
+          variant="plain"
+          className="max-w-[12rem] font-sans text-sm"
+          onClick={canOpenKeyInfo(row.original) ? () => void handleKeyClick(row.original) : undefined}
+          tooltip={canOpenKeyInfo(row.original) ? undefined : t(KEY_NOT_IN_DATABASE_TOOLTIP)}
+        />
+      ),
+    },
+    spendColumn,
+  ];
+  const fullColumns = showTags ? [...baseColumns, tagsColumn, spendColumn] : [...baseColumns, spendColumn];
+  const columns = compact ? compactColumns : fullColumns;
 
   const processedTopKeys = topKeys.map((k) => ({
     ...k,

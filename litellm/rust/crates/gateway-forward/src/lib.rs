@@ -21,15 +21,15 @@ pub use error::Error;
 pub(crate) use error::NotForwarded;
 use forward::Forward;
 pub use input::input_closed;
-pub use rewrite::{ANSWERED_BY_HEADER, PEER_HEADER};
+pub use rewrite::{PEER_HEADER, SERVED_BY_HEADER};
 pub use settings::{Settings, Upstream};
 
-/// Binds the public listener and serves `native` in front of Python until `shutdown` resolves,
+/// Binds the public listener and serves `rust` in front of Python until `shutdown` resolves,
 /// then drains for `settings.shutdown_drain`. `admit` decides, request by request, which of the
 /// two answers.
 pub async fn run<S, A, Admitted, Why>(
     settings: Settings,
-    native: S,
+    rust: S,
     admit: A,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), Error>
@@ -47,7 +47,7 @@ where
         settings.upstream,
         settings.upstream_keepalive,
         settings.shutdown_drain,
-        native,
+        rust,
         admit,
         shutdown,
     )
@@ -55,14 +55,14 @@ where
     Ok(())
 }
 
-/// Serves `native` in front of the Python proxy at `upstream` on `listener` until `shutdown`
+/// Serves `rust` in front of the Python proxy at `upstream` on `listener` until `shutdown`
 /// resolves, then lets open requests and WebSockets finish for up to `drain` before closing
 /// whatever is left. Python shuts down alongside and ends long streams itself, so `drain` only
 /// backstops a Python that never does. Idle client connections are closed after
 /// `upstream_keepalive`, as uvicorn did.
 ///
-/// `admit` sees every request first and either admits it into `native` or refuses it, giving it
-/// back as the client sent it, with why. Python answers every refused request. `native` and
+/// `admit` sees every request first and either admits it into `rust` or refuses it, giving it
+/// back as the client sent it, with why. Python answers every refused request. `rust` and
 /// `admit` are composed here and nowhere else, so no layer a caller builds can wrap a request
 /// Python answers.
 pub async fn serve<S, A, Admitted, Why>(
@@ -70,7 +70,7 @@ pub async fn serve<S, A, Admitted, Why>(
     upstream: Upstream,
     upstream_keepalive: Duration,
     drain: Duration,
-    native: S,
+    rust: S,
     admit: A,
     shutdown: impl Future<Output = ()>,
 ) where
@@ -83,7 +83,7 @@ pub async fn serve<S, A, Admitted, Why>(
     let connections = Connections::default();
     let python = Forward::new(&upstream, upstream_keepalive, connections.clone());
     server::serve(
-        admit::in_front_of(python, native, admit),
+        admit::in_front_of(python, rust, admit),
         listener,
         upstream_keepalive,
         connections,

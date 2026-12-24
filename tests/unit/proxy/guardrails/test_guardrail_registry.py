@@ -1,13 +1,17 @@
 import json
 from collections.abc import Iterable, Iterator
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import ClassVar, Final
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import ValidationError
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy.guardrails.guardrail_registry import (
+    GuardrailChangedMeanwhileError,
+    GuardrailNotFoundError,
     GuardrailRegistry,
     InMemoryGuardrailHandler,
     get_guardrail_initializer_from_hooks,
@@ -1639,6 +1643,7 @@ class TestLoggingOnlyScopeValidation:
 async def test_update_guardrail_in_db_raises_when_row_missing():
     prisma_client = MagicMock()
     prisma_client.db.litellm_guardrailstable.update = AsyncMock(return_value=None)
+    prisma_client.writer_db.litellm_guardrailstable.find_unique = AsyncMock(return_value=None)
 
     with pytest.raises(
         Exception,
@@ -1956,6 +1961,126 @@ async def test_update_guardrail_in_db_encrypts_and_returns_decrypted_row(monkeyp
     assert result["litellm_params"]["api_key"] == "rotated-key"
 
 
+@pytest.mark.asyncio
+async def test_a_conditional_update_answers_with_the_version_it_saved_not_a_later_one() -> None:
+    params: Final = {"guardrail": "litellm_content_filter", "mode": "pre_call"}
+    read_at, persisted, saved_later = (
+        datetime(2026, 1, 1, microsecond=ms * 1000, tzinfo=timezone.utc) for ms in range(3)
+    )
+    prisma_client: Final = MagicMock()
+    table: Final = prisma_client.writer_db.litellm_guardrailstable
+    table.update = AsyncMock(
+        return_value=_Row(guardrail_id="g-1", guardrail_name="g", litellm_params=params, updated_at=persisted)
+    )
+    table.update_many = AsyncMock(return_value=1)
+    table.find_unique = AsyncMock(
+        return_value=_Row(guardrail_id="g-1", guardrail_name="later", litellm_params=params, updated_at=saved_later)
+    )
+
+    result: Final = await GuardrailRegistry().update_guardrail_in_db(
+        guardrail_id="g-1",
+        guardrail=Guardrail(guardrail_name="g", litellm_params=params),
+        prisma_client=prisma_client,
+        expected_updated_at=read_at,
+    )
+
+    assert (result["guardrail_name"], result["updated_at"]) == ("g", persisted)
+
+
+@pytest.mark.asyncio
+async def test_a_conditional_guardrail_update_refuses_a_changed_row() -> None:
+    prisma_client: Final = MagicMock()
+    table: Final = prisma_client.writer_db.litellm_guardrailstable
+    table.update = AsyncMock(return_value=None)
+    table.find_unique = AsyncMock(
+        return_value=_Row(guardrail_id="g-1", updated_at=datetime(2026, 1, 2, tzinfo=timezone.utc))
+    )
+    with pytest.raises(GuardrailChangedMeanwhileError):
+        await GuardrailRegistry().update_guardrail_in_db(
+            guardrail_id="g-1",
+            guardrail=Guardrail(
+                guardrail_name="g", litellm_params=LitellmParams(guardrail="hide-secrets", mode="pre_call")
+            ),
+            prisma_client=prisma_client,
+            expected_updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_conditional_guardrail_update_reports_a_deleted_row_as_not_found() -> None:
+    prisma_client: Final = MagicMock()
+    table: Final = prisma_client.writer_db.litellm_guardrailstable
+    table.update = AsyncMock(return_value=None)
+    table.find_unique = AsyncMock(return_value=None)
+    with pytest.raises(
+        GuardrailNotFoundError,
+        match=r"^Error updating guardrail in DB: Guardrail not found, passed guardrail_id=g-1$",
+    ):
+        await GuardrailRegistry().update_guardrail_in_db(
+            guardrail_id="g-1",
+            guardrail=Guardrail(
+                guardrail_name="g", litellm_params=LitellmParams(guardrail="hide-secrets", mode="pre_call")
+            ),
+            prisma_client=prisma_client,
+            expected_updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conditional", [True, False])
+async def test_a_save_in_the_millisecond_of_the_stored_version_moves_the_version_on(
+    monkeypatch: pytest.MonkeyPatch, conditional: bool
+) -> None:
+    stored_at: Final = datetime(2026, 1, 1, microsecond=5000, tzinfo=timezone.utc)
+    monkeypatch.setattr("litellm.proxy.guardrails.guardrail_registry._version_now", lambda: stored_at)
+    params: Final = {"guardrail": "hide-secrets", "mode": "pre_call"}
+    stored: Final[dict[str, object]] = {"updated_at": stored_at}
+
+    async def _update(where: dict[str, object], data: dict[str, object]) -> _Row | None:
+        wanted: Final = where.get("updated_at")
+        current: Final = stored["updated_at"]
+        assert isinstance(current, datetime)
+        if isinstance(wanted, dict) and not current < wanted["lt"]:
+            return None
+        if isinstance(wanted, datetime) and wanted != current:
+            return None
+        stored["updated_at"] = data["updated_at"]
+        return _Row(guardrail_id="g-1", guardrail_name="g", litellm_params=params, updated_at=data["updated_at"])
+
+    async def _find_unique(where: dict[str, object]) -> _Row:
+        return _Row(guardrail_id="g-1", updated_at=stored["updated_at"])
+
+    prisma_client: Final = MagicMock()
+    for database in (prisma_client.db, prisma_client.writer_db):
+        database.litellm_guardrailstable.update = AsyncMock(side_effect=_update)
+        database.litellm_guardrailstable.find_unique = AsyncMock(side_effect=_find_unique)
+
+    result: Final = await GuardrailRegistry().update_guardrail_in_db(
+        guardrail_id="g-1",
+        guardrail=Guardrail(guardrail_name="g", litellm_params=params),
+        prisma_client=prisma_client,
+        expected_updated_at=stored_at if conditional else None,
+    )
+
+    assert result["updated_at"] == stored_at + timedelta(milliseconds=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("use_writer", "expected_name"), [(False, "replica"), (True, "primary")])
+async def test_a_guardrail_is_read_from_the_primary_only_when_asked(use_writer: bool, expected_name: str) -> None:
+    params: Final = {"guardrail": "hide-secrets", "mode": "pre_call"}
+    prisma_client: Final = MagicMock()
+    for database, name in ((prisma_client.db, "replica"), (prisma_client.writer_db, "primary")):
+        database.litellm_guardrailstable.find_unique = AsyncMock(
+            return_value=_Row(guardrail_id="g-1", guardrail_name=name, litellm_params=params)
+        )
+
+    result: Final = await GuardrailRegistry().get_guardrail_by_id_from_db("g-1", prisma_client, use_writer=use_writer)
+
+    assert result is not None
+    assert result["guardrail_name"] == expected_name
+
+
 def test_encrypt_guardrail_litellm_params_does_not_double_encrypt(monkeypatch):
     from litellm.proxy.guardrails.guardrail_registry import (
         decrypt_guardrail_litellm_params,
@@ -2161,3 +2286,101 @@ class TestToolDescriptionScanNeedsARequestScan:
         finally:
             for cb_list, snapshot in zip(lists, snapshots):
                 cb_list[:] = snapshot
+
+
+@pytest.mark.parametrize(
+    ("registered", "requested", "error"),
+    [
+        (("mounted.Safe",), "mounted.Other", "Register"),
+        (("mounted.Other",), "mounted.Other", "Unable to initialize"),
+        (("missing.Safe",), "missing.Safe", "Unable to initialize"),
+    ],
+)
+def test_db_guardrail_rejects_unregistered_or_unloadable_class(
+    tmp_path: Path, registered: tuple[str, ...], requested: str, error: str
+) -> None:
+    handler: Final = InMemoryGuardrailHandler()
+    marker: Final = tmp_path / "constructed"
+    (tmp_path / "mounted.py").write_text(
+        "from pathlib import Path\n"
+        "class Other:\n"
+        "    def __init__(self, **kwargs):\n"
+        f"        Path({str(marker)!r}).touch()\n"
+    )
+    handler.register_mounted_classes(registered, str(tmp_path / "config.yaml"))
+    guardrail: Final = Guardrail(
+        guardrail_name="order-mask",
+        litellm_params=LitellmParams(guardrail=requested, mode=GuardrailEventHooks.pre_call),
+    )
+    with pytest.raises(ValueError, match=error):
+        handler.initialize_guardrail(guardrail, source="db")
+    assert not marker.exists()
+
+
+def test_mounted_class_registration_accepts_only_dotted_python_names(tmp_path: Path) -> None:
+    handler: Final = InMemoryGuardrailHandler()
+    with pytest.raises(ValueError, match="dotted Python class name"):
+        handler.register_mounted_classes(("mounted/handlers.Mask",), str(tmp_path / "config.yaml"))
+
+
+@pytest.fixture
+def mounted_handler(tmp_path: Path) -> InMemoryGuardrailHandler:
+    (tmp_path / "mounted.py").write_text(
+        "from litellm.integrations.custom_guardrail import CustomGuardrail\nclass Mask(CustomGuardrail):\n    pass\n"
+    )
+    handler: Final = InMemoryGuardrailHandler()
+    handler.register_mounted_classes(("mounted.Mask",), str(tmp_path / "config.yaml"))
+    return handler
+
+
+def test_poll_removes_a_mounted_callback_when_the_saved_class_loses_activation(
+    mounted_handler: InMemoryGuardrailHandler,
+) -> None:
+    from litellm.proxy.guardrails.guardrail_registry import guardrail_from_db_row
+
+    fields: Final = {
+        "guardrail_id": "test-mount",
+        "guardrail_name": "mask",
+        "litellm_params": {"guardrail": "mounted.Mask", "mode": "pre_call"},
+    }
+    activated: Final = guardrail_from_db_row({**fields, "activated_mounted_class": "mounted.Mask"}.items())
+    different_class: Final = guardrail_from_db_row({**fields, "activated_mounted_class": "mounted.Other"}.items())
+    try:
+        assert mounted_handler.sync_guardrail_from_db(activated) is not None
+        assert mounted_handler.sync_guardrail_from_db(different_class) is None
+        assert mounted_handler.get_guardrail_by_id("test-mount") is None
+    finally:
+        mounted_handler.delete_in_memory_guardrail("test-mount")
+
+
+def test_reapplying_an_identical_mounted_guardrail_preserves_callback_order(
+    mounted_handler: InMemoryGuardrailHandler,
+) -> None:
+    import litellm
+
+    names: Final = ("first-mounted-mask", "second-mounted-mask")
+
+    def apply(name: str) -> None:
+        guardrail: Final = Guardrail(
+            guardrail_name=name,
+            litellm_params=LitellmParams(guardrail="mounted.Mask", mode=GuardrailEventHooks.pre_call),
+        )
+        prepared: Final = mounted_handler.prepare_mounted_guardrail(guardrail, guardrail_id=name)
+        assert prepared is not None
+        mounted_handler.install_mounted_guardrail(name, guardrail, prepared)
+
+    try:
+        for name in names:
+            apply(name)
+        apply(names[0])
+        assert (
+            tuple(
+                callback.guardrail_name
+                for callback in litellm.callbacks
+                if isinstance(callback, CustomGuardrail) and callback.guardrail_name in names
+            )
+            == names
+        )
+    finally:
+        for name in names:
+            mounted_handler.delete_in_memory_guardrail(name)
