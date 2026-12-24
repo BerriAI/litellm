@@ -214,3 +214,14 @@ async def test_a_merge_whose_reply_is_lost_keeps_what_other_workers_shared(
     await _succeed(worker, "ours", 2.0)
 
     assert await _shared_samples(redis_server, "latency_normalized") == {"theirs": [1.0], "ours": [2.0]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_a_saved_map_nothing_can_read_is_replaced(redis_server: OwnedRedis, sync_mode: bool) -> None:
+    with Redis(host=redis_server.host, port=redis_server.port) as client:
+        client.set(_LATENCY_KEY, str({"saved": {"latency_normalized": [float("nan")]}}))
+    await _succeed(_worker(redis_server), "new", 1.0, sync_mode)
+    await _succeed(_worker(redis_server), "new", 2.0, sync_mode)
+
+    assert await _shared_samples(redis_server, "latency_normalized") == {"new": [1.0, 2.0]}

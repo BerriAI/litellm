@@ -9,7 +9,7 @@ from math import ceil, isfinite
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from pydantic import Field, TypeAdapter
+from pydantic import Field, TypeAdapter, ValidationError
 
 import litellm
 from litellm import ModelResponse, verbose_logger
@@ -195,7 +195,10 @@ def _script_readable(latency_map: Mapping[str, Mapping[str, object]]) -> Mapping
 
 def _saved_by_an_older_version(shared: object) -> str:
     """Older versions saved the map as a Python repr, which only the cache's own reader can decode."""
-    return json.dumps(_script_readable(_SHARED_LATENCY_MAP.validate_python(shared)))
+    try:
+        return json.dumps(_script_readable(_SHARED_LATENCY_MAP.validate_python(shared)))
+    except ValidationError:
+        return "{}"
 
 
 def _refused_the_script(error: Exception) -> bool:
