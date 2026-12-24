@@ -936,7 +936,7 @@ class _LogRecord(BaseModel):
 
 
 XFF_DISABLED_ADVISORY: Final = "X-Forwarded-For header but use_x_forwarded_for is not enabled"
-XFF_HOPS_UNSET_ADVISORY: Final = "mcp_xff_num_trusted_hops is not set"
+XFF_UNLISTED_HOP_ADVISORY: Final = "Treating an MCP caller as external"
 
 
 def _advisory_records(log: Path, advisory: str = XFF_DISABLED_ADVISORY) -> tuple[_LogRecord, ...]:
@@ -957,20 +957,31 @@ def test_forwarded_header_with_use_x_forwarded_for_off_serves_the_call_and_advis
     assert [record.level for record in records] == ["WARNING"], records
 
 
-@pytest.mark.parametrize(
-    ("hops", "expected_levels"),
-    [pytest.param({}, ["WARNING"], id="unset"), pytest.param({"mcp_xff_num_trusted_hops": 1}, [], id="set")],
-)
-def test_internal_caller_behind_a_trusted_proxy_is_served_and_unset_hop_count_is_advised_once(
-    gateway: Gateway, tmp_path: Path, hops: Mapping[str, JsonValue], expected_levels: list[str]
+def test_internal_first_address_counts_only_when_every_later_hop_is_internal_or_a_trusted_proxy(
+    gateway: Gateway, tmp_path: Path
 ) -> None:
     settings: Final = {
-        "mcp_trusted_proxy_ranges": ["127.0.0.1/32"],
+        "mcp_trusted_proxy_ranges": ["127.0.0.1/32", "104.16.0.0/13"],
         "mcp_internal_ip_ranges": ["10.0.0.0/8"],
-        **hops,
     }
     with _forwarded_ip_rig(gateway, tmp_path, settings, {"JSON_LOGS": "true"}) as rig:
-        for _ in range(2):
-            _assert_rpc_served(_rpc_server_call(rig.candidate.client, rig.key, "10.1.2.3", rig.internal_alias))
-    records: Final = _advisory_records(rig.log, XFF_HOPS_UNSET_ADVISORY)
-    assert [record.level for record in records] == expected_levels, records
+        for known in ("10.1.2.3, 104.16.0.1", "10.1.2.3, 104.16.0.1, 10.0.0.1"):
+            _assert_internal_view(
+                rig.candidate.client, rig.key, known, rig.public, rig.internal, rig.public_peer, rig.internal_peer
+            )
+            _assert_internal_rpc_view(rig, known)
+        assert _advisory_records(rig.log, XFF_UNLISTED_HOP_ADVISORY) == ()
+        for prepended in ("10.1.2.3, 203.0.113.7", "10.1.2.3, 203.0.113.7, 10.0.0.1"):
+            _assert_external_view(
+                rig.candidate.client,
+                rig.key,
+                prepended,
+                "203.0.113.7",
+                rig.public,
+                rig.internal,
+                rig.public_peer,
+                rig.internal_peer,
+            )
+            _assert_external_rpc_view(rig, rig.candidate.client, prepended)
+    records: Final = _advisory_records(rig.log, XFF_UNLISTED_HOP_ADVISORY)
+    assert [record.level for record in records] == ["WARNING"], records

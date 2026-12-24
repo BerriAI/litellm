@@ -146,10 +146,7 @@ class TestMCPClientIPExtraction:
         assert IPAddressUtils.is_internal_ip(result) is False
 
     def test_honours_xff_from_trusted_proxy(self):
-        request = MagicMock(spec=Request)
-        request.client = MagicMock()
-        request.client.host = "10.0.0.5"
-        request.headers = {"x-forwarded-for": "192.168.1.10"}
+        request: Final = _make_request("10.0.0.5", "192.168.1.10")
 
         result = IPAddressUtils.get_mcp_client_ip(
             request,
@@ -191,12 +188,14 @@ class TestMCPClientIPExtraction:
         assert result == "10.0.0.5"
 
 
-def _make_request(client_host, xff):
-    request = MagicMock(spec=Request)
-    request.client = MagicMock()
-    request.client.host = client_host
-    request.headers = {"x-forwarded-for": xff}
-    return request
+def _make_request(client_host: str, *xff_lines: str) -> Request:
+    return Request(
+        {
+            "type": "http",
+            "client": (client_host, 0),
+            "headers": [(b"x-forwarded-for", line.encode()) for line in xff_lines],
+        }
+    )
 
 
 class TestExtractClientIpFromXffHops:
@@ -377,19 +376,6 @@ class TestXffTrustedHopsAccessControl:
 
         assert result == ""
 
-    def test_unset_hops_keeps_legacy_leftmost_behavior(self):
-        request = _make_request("10.0.0.5", "10.0.0.99, 203.0.113.9")
-
-        result = IPAddressUtils.get_mcp_client_ip(
-            request,
-            general_settings={
-                "use_x_forwarded_for": True,
-                "mcp_trusted_proxy_ranges": ["10.0.0.0/8"],
-            },
-        )
-
-        assert result == "10.0.0.99, 203.0.113.9"
-
     @pytest.mark.parametrize("bad_value", [0, -1, "abc", 1.5])
     def test_invalid_hops_config_fails_closed_not_legacy(self, bad_value):
         request = _make_request("10.0.0.5", "10.0.0.99, 203.0.113.9")
@@ -407,45 +393,109 @@ class TestXffTrustedHopsAccessControl:
         assert IPAddressUtils.is_internal_ip(result) is False
 
 
-class TestXffHopsUnsetWarning:
+class TestXffHopsUnset:
+    """With no hop count, an internal first address counts only when every later hop is internal or a trusted proxy."""
+
     @pytest.mark.parametrize(
-        ("client_host", "settings", "expected_ip", "warnings"),
+        ("forwarded", "settings", "expected_ip", "internal"),
         [
-            pytest.param("10.0.0.5", {}, "10.0.0.99, 203.0.113.9", 1, id="hops-unset"),
-            pytest.param("10.0.0.5", {"mcp_xff_num_trusted_hops": 1}, "203.0.113.9", 0, id="hops-set"),
-            pytest.param("203.0.113.5", {}, "203.0.113.5", 0, id="untrusted-peer"),
-            pytest.param("10.0.0.5", {"use_x_forwarded_for": "false"}, "10.0.0.5", 0, id="header-not-used"),
+            pytest.param("10.1.2.3", {}, "10.1.2.3", True, id="internal"),
+            pytest.param("10.1.2.3, 10.0.1.5", {}, "10.1.2.3, 10.0.1.5", True, id="internal-two-private-proxies"),
+            pytest.param("10.1.2.3,", {}, "10.1.2.3,", True, id="internal-trailing-comma"),
+            pytest.param(
+                "10.1.2.3, 104.16.0.1",
+                {"mcp_trusted_proxy_ranges": ["10.99.1.0/24", "104.16.0.0/13"]},
+                "10.1.2.3, 104.16.0.1",
+                True,
+                id="internal-listed-public-proxy",
+            ),
+            pytest.param(
+                "198.51.100.7, 10.99.1.6",
+                {"mcp_internal_ip_ranges": ["198.51.100.0/24"]},
+                "198.51.100.7, 10.99.1.6",
+                True,
+                id="custom-internal-range-listed-private-proxy",
+            ),
+            pytest.param(
+                "198.51.100.7, 10.0.9.5",
+                {"mcp_internal_ip_ranges": ["198.51.100.0/24"]},
+                "10.0.9.5",
+                False,
+                id="custom-internal-range-unlisted-private-proxy",
+            ),
+            pytest.param("203.0.113.9", {}, "203.0.113.9", False, id="external"),
+            pytest.param("203.0.113.9, 10.0.1.5", {}, "203.0.113.9, 10.0.1.5", False, id="external-two-proxies"),
+            pytest.param("10.1.2.3, 203.0.113.9", {}, "203.0.113.9", False, id="external-internal-address-prepended"),
+            pytest.param(
+                "10.1.2.3, 203.0.113.9, 10.0.1.5",
+                {},
+                "203.0.113.9",
+                False,
+                id="external-internal-address-prepended-two-proxies",
+            ),
+            pytest.param(
+                "10.1.2.3, 198.51.100.1, 203.0.113.9", {}, "203.0.113.9", False, id="reports-the-hop-a-proxy-wrote"
+            ),
+            pytest.param("10.1.2.3, 104.16.0.1", {}, "104.16.0.1", False, id="internal-unlisted-public-proxy"),
+            pytest.param("10.1.2.3, unknown", {}, "unknown", False, id="unreadable-hop"),
         ],
     )
-    def test_warns_once_only_when_the_first_address_decides_access(
-        self,
-        caplog: pytest.LogCaptureFixture,
-        client_host: str,
-        settings: dict[str, object],
-        expected_ip: str,
-        warnings: int,
+    def test_internal_first_address_counts_only_when_every_later_hop_is_known(
+        self, forwarded: str, settings: dict[str, object], expected_ip: str, internal: bool
     ) -> None:
-        ip_mod._warn_trusted_hops_unset.cache_clear()
         general_settings: Final = {
             "use_x_forwarded_for": True,
-            "mcp_trusted_proxy_ranges": ["10.0.0.0/8"],
+            "mcp_trusted_proxy_ranges": ["10.99.1.0/24"],
             **settings,
         }
 
-        with caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name):
-            resolved: Final = [
-                IPAddressUtils.get_mcp_client_ip(
-                    _make_request(client_host, "10.0.0.99, 203.0.113.9"), general_settings=general_settings
-                )
-                for _ in range(2)
-            ]
+        resolved: Final = IPAddressUtils.get_mcp_client_ip(
+            _make_request("10.99.1.5", forwarded), general_settings=general_settings
+        )
 
-        assert resolved == [expected_ip, expected_ip]
-        assert [
-            record.levelno
+        assert resolved == expected_ip
+        networks: Final = IPAddressUtils.parse_internal_networks(general_settings.get("mcp_internal_ip_ranges"))
+        assert IPAddressUtils.is_internal_ip(resolved, networks) is internal
+
+    @pytest.mark.parametrize(
+        ("lines", "expected_ip"),
+        [
+            pytest.param(("10.1.2.3", "203.0.113.9"), "203.0.113.9", id="proxy-adds-its-own-line"),
+            pytest.param(("10.1.2.3", "203.0.113.9", "10.0.1.5"), "203.0.113.9", id="two-proxies-add-lines"),
+            pytest.param(("10.1.2.3", "10.0.1.5"), "10.1.2.3", id="every-line-known"),
+            pytest.param(("203.0.113.9", "10.0.1.5"), "203.0.113.9", id="external-first-line"),
+        ],
+    )
+    def test_reads_every_forwarded_header_line(self, lines: tuple[str, ...], expected_ip: str) -> None:
+        general_settings: Final = {"use_x_forwarded_for": True, "mcp_trusted_proxy_ranges": ["10.99.1.0/24"]}
+
+        assert (
+            IPAddressUtils.get_mcp_client_ip(_make_request("10.99.1.5", *lines), general_settings=general_settings)
+            == expected_ip
+        )
+
+    def test_warns_once_per_unlisted_hop_and_never_for_a_known_chain(self, caplog: pytest.LogCaptureFixture) -> None:
+        ip_mod._warn_unlisted_hop.cache_clear()
+        general_settings: Final = {"use_x_forwarded_for": True, "mcp_trusted_proxy_ranges": ["10.99.1.0/24"]}
+
+        with caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name):
+            for forwarded in (
+                "10.1.2.3, 10.0.1.5",
+                "203.0.113.9",
+                "10.1.2.3, 104.16.0.1",
+                "10.1.2.4, 104.16.0.1",
+                "10.1.2.3, 203.0.113.9",
+            ):
+                IPAddressUtils.get_mcp_client_ip(
+                    _make_request("10.99.1.5", forwarded), general_settings=general_settings
+                )
+
+        warnings: Final = [
+            (record.levelno, record.getMessage().split(" later in it")[0].rsplit(" ", 1)[-1])
             for record in caplog.records
-            if "mcp_xff_num_trusted_hops is not set" in record.getMessage()
-        ] == [logging.WARNING] * warnings
+            if "Treating an MCP caller as external" in record.getMessage()
+        ]
+        assert warnings == [(logging.WARNING, "'104.16.0.1'"), (logging.WARNING, "'203.0.113.9'")]
 
 
 class TestXffPresentButDisabledWarning:
@@ -457,11 +507,7 @@ class TestXffPresentButDisabledWarning:
         ip_mod._warned_xff_present_but_disabled = False
 
     def _request_with_xff(self):
-        request = MagicMock(spec=Request)
-        request.client = MagicMock()
-        request.client.host = "10.0.0.7"
-        request.headers = {"x-forwarded-for": "8.8.8.8"}
-        return request
+        return _make_request("10.0.0.7", "8.8.8.8")
 
     def _advisories(self, caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
         return [

@@ -9,7 +9,7 @@ import ipaddress
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import cache
+from functools import lru_cache
 from typing import Any, Final
 from urllib.parse import urlparse
 
@@ -39,12 +39,12 @@ _NUM_TRUSTED_HOPS_ADAPTER: Final = TypeAdapter(int)
 
 @dataclass(frozen=True, slots=True)
 class _HopCountUnset:
-    """mcp_xff_num_trusted_hops is absent: keep the legacy leftmost-XFF path."""
+    """mcp_xff_num_trusted_hops is absent: every hop after an internal first address must be known."""
 
 
 @dataclass(frozen=True, slots=True)
 class _HopCountInvalid:
-    """mcp_xff_num_trusted_hops is present but unusable: fail closed, never legacy."""
+    """mcp_xff_num_trusted_hops is present but unusable: fail closed, never the unset path."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,12 +55,14 @@ class _HopCount:
 _HopCountSetting = _HopCountUnset | _HopCountInvalid | _HopCount
 
 
-@cache
-def _warn_trusted_hops_unset() -> None:
+@lru_cache(maxsize=128)
+def _warn_unlisted_hop(address: str) -> None:
     verbose_proxy_logger.warning(
-        "mcp_xff_num_trusted_hops is not set, so MCP access control uses the first X-Forwarded-For address. "
-        "If your proxy appends to that header instead of replacing it, callers can fake an internal address. "
-        "Set it to the number of proxies in front of LiteLLM that add an address to the header."
+        "Treating an MCP caller as external: X-Forwarded-For starts with an internal address, but %r later in it "
+        "is not in mcp_internal_ip_ranges or mcp_trusted_proxy_ranges. If that is one of your proxies, add it to "
+        "mcp_trusted_proxy_ranges, or set mcp_xff_num_trusted_hops to the number of proxies in front of LiteLLM "
+        "that add an address to the header.",
+        address,
     )
 
 
@@ -266,6 +268,31 @@ class IPAddressUtils:
         return candidate
 
     @staticmethod
+    def _client_ip_without_hop_count(request: Request, general_settings: Mapping[str, Any]) -> str | None:
+        """
+        The client IP when no hop count says which X-Forwarded-For entry a proxy wrote.
+
+        A caller can put any address first, so an internal one only counts when every
+        later hop is internal or a trusted proxy. Otherwise the last unknown hop is returned.
+        """
+        use_xff: Final = general_settings.get("use_x_forwarded_for") is True
+        client_ip: Final = get_request_ip_address(request, use_x_forwarded_for=use_xff)
+        internal: Final = IPAddressUtils.parse_internal_networks(general_settings.get("mcp_internal_ip_ranges"))
+        if not use_xff or not IPAddressUtils.is_internal_ip(client_ip, internal):
+            return client_ip
+        known: Final = [
+            *internal,
+            *IPAddressUtils.parse_trusted_proxy_networks(general_settings.get("mcp_trusted_proxy_ranges")),
+        ]
+        chain: Final = ",".join(request.headers.getlist("x-forwarded-for")).split(",")
+        later_hops: Final = tuple(part.strip() for part in chain[1:] if part.strip())
+        for hop in reversed(later_hops):
+            if not IPAddressUtils.is_trusted_proxy(hop, known):
+                _warn_unlisted_hop(hop)
+                return hop
+        return client_ip
+
+    @staticmethod
     def _resolve_num_trusted_hops(raw_num_trusted_hops: object) -> _HopCountSetting:
         if raw_num_trusted_hops is None:
             return _HopCountUnset()
@@ -275,7 +302,7 @@ class IPAddressUtils:
             verbose_proxy_logger.warning(
                 "Invalid mcp_xff_num_trusted_hops value %r; failing closed for "
                 "MCP client IP resolution. Set it to a positive integer, or "
-                "remove the setting to restore the legacy X-Forwarded-For path",
+                "remove the setting to use the default X-Forwarded-For check",
                 raw_num_trusted_hops,
             )
             return _HopCountInvalid()
@@ -283,8 +310,8 @@ class IPAddressUtils:
             verbose_proxy_logger.warning(
                 "mcp_xff_num_trusted_hops=%s is below the minimum of 1; failing "
                 "closed for MCP client IP resolution. Set it to a positive "
-                "integer, or remove the setting to restore the legacy "
-                "X-Forwarded-For path",
+                "integer, or remove the setting to use the default "
+                "X-Forwarded-For check",
                 num_hops,
             )
             return _HopCountInvalid()
@@ -304,9 +331,11 @@ class IPAddressUtils:
 
         When ``mcp_xff_num_trusted_hops`` is set, the client IP is read that many
         entries from the right of the chain instead of the spoofable leftmost
-        value, defeating append-style X-Forwarded-For forgery. A present-but-invalid
+        value, defeating append-style X-Forwarded-For forgery. When it is unset, an
+        internal leftmost value only counts if every later entry is internal or in
+        ``mcp_trusted_proxy_ranges``. A present-but-invalid
         value (non-integer or below 1) fails closed rather than silently reverting
-        to the legacy path, so a config typo cannot quietly weaken access control.
+        to that default, so a config typo cannot quietly weaken access control.
 
         Args:
             request: FastAPI request object
@@ -380,6 +409,5 @@ class IPAddressUtils:
                         return ""
                     return client_ip
                 case _HopCountUnset():
-                    if use_xff is True:
-                        _warn_trusted_hops_unset()
+                    return IPAddressUtils._client_ip_without_hop_count(request, general_settings)
         return get_request_ip_address(request, use_x_forwarded_for=use_xff is True)
