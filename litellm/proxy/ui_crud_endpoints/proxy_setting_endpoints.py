@@ -308,6 +308,21 @@ class UIThemeAssetUploadResponse(LiteLLMBaseModel):
 _TEAM_ADMIN_FIELD_ENUM: Final = tuple(sorted(SUPPORTED_TEAM_ADMIN_PERMISSIONS))
 
 
+AGENT_INSTRUCTIONS_TEMPLATE_MAX_LENGTH: Final = 4000
+
+
+def normalize_agent_instructions_template(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    if not value.strip():
+        return None
+    if len(value) > AGENT_INSTRUCTIONS_TEMPLATE_MAX_LENGTH:
+        raise ValueError(
+            f"agent_instructions_template must be at most {AGENT_INSTRUCTIONS_TEMPLATE_MAX_LENGTH} characters"
+        )
+    return value
+
+
 def normalize_moyai_url(value: object) -> str | None:
     if value is None:
         return None
@@ -482,6 +497,20 @@ class UISettings(LiteLLMBaseModel):
     def _validate_moyai_url(cls, value: object) -> object:
         return normalize_moyai_url(value)
 
+    agent_instructions_template: str | None = Field(
+        default=None,
+        max_length=AGENT_INSTRUCTIONS_TEMPLATE_MAX_LENGTH,
+        description=(
+            "Custom template for the Agent instructions panel shown after creating a virtual key. "
+            "Supports {{gateway_url}} and {{virtual_key}} placeholders. Leave unset to use the built-in default."
+        ),
+    )
+
+    @field_validator("agent_instructions_template", mode="before")
+    @classmethod
+    def _validate_agent_instructions_template(cls, value: object) -> object:
+        return normalize_agent_instructions_template(value)
+
     team_admin_editable_team_fields: Sequence[str] = Field(
         default=(),
         description=(
@@ -551,6 +580,7 @@ ALLOWED_UI_SETTINGS_FIELDS: Final = {
     "aria_internal_user_access",
     "disable_blog_posts",
     "moyai_url",
+    "agent_instructions_template",
     UI_THEME_IMAGE_UPLOADS_SETTING,
     TEAM_ADMIN_EDITABLE_TEAM_FIELDS_SETTING,
 }

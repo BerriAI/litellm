@@ -5188,6 +5188,84 @@ class TestMoyaiUrlSetting:
         assert persisted["moyai_url"] is None
 
 
+class TestAgentInstructionsTemplateSetting:
+    @pytest.mark.parametrize(
+        "value,expected",
+        [
+            (None, None),
+            ("", None),
+            ("   \n\t  ", None),
+            (
+                "Use Mistral Vibe.\nURL: {{gateway_url}}\nKey: {{virtual_key}}",
+                "Use Mistral Vibe.\nURL: {{gateway_url}}\nKey: {{virtual_key}}",
+            ),
+            ("x" * 4000, "x" * 4000),
+        ],
+    )
+    def test_validator_accepts_and_normalizes(self, value: str | None, expected: str | None) -> None:
+        from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UISettings
+
+        assert UISettings(agent_instructions_template=value).agent_instructions_template == expected
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "x" * 4001,
+            123,
+            ["template"],
+            {"template": "value"},
+        ],
+    )
+    def test_validator_rejects_oversized_and_non_string_values(self, value: object) -> None:
+        from pydantic import ValidationError
+        from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UISettings
+
+        with pytest.raises(ValidationError):
+            UISettings(agent_instructions_template=value)  # type: ignore[arg-type]
+
+    @pytest.mark.asyncio
+    async def test_patch_sets_clears_and_rejects_oversized_template(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from fastapi import HTTPException
+        from litellm.proxy import proxy_server
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import update_ui_settings
+
+        prisma = _ui_settings_prisma()
+        persisted: dict[str, object] = {}
+
+        async def _find_unique(where: dict[str, object]) -> SimpleNamespace:
+            return SimpleNamespace(ui_settings=dict(persisted))
+
+        async def _upsert(where: dict[str, object], data: dict[str, dict[str, str]]) -> None:
+            persisted.clear()
+            persisted.update(json.loads(data["update"]["ui_settings"]))
+
+        prisma.db.litellm_uisettings.find_unique = AsyncMock(side_effect=_find_unique)
+        prisma.db.litellm_uisettings.upsert = AsyncMock(side_effect=_upsert)
+        monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+        monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+        actor = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+        custom = "Use Mistral Vibe:\nexport BASE={{gateway_url}}\nexport KEY={{virtual_key}}"
+        await update_ui_settings({"agent_instructions_template": custom}, actor)
+        assert persisted["agent_instructions_template"] == custom
+
+        await update_ui_settings({"agent_instructions_template": "   "}, actor)
+        assert persisted["agent_instructions_template"] is None
+
+        await update_ui_settings({"agent_instructions_template": custom}, actor)
+        await update_ui_settings({"agent_instructions_template": None}, actor)
+        assert persisted["agent_instructions_template"] is None
+
+        with pytest.raises(HTTPException) as exc_info:
+            await update_ui_settings({"agent_instructions_template": "a" * 4001}, actor)
+        assert exc_info.value.status_code == 422
+
+
 @pytest.mark.parametrize("setting,initial_value,submitted,default", (
     ("usage_default_time_range", None, "today", "month_to_date"),
     ("usage_default_time_range", None, "last_7_days", "month_to_date"),

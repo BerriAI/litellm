@@ -12,6 +12,7 @@ type UISettings = {
   supports_similarity_threshold?: boolean;
   ui_theme_image_uploads_available?: boolean;
   values?: Record<string, unknown> & {
+    agent_instructions_template?: string | null;
     aria_internal_user_access?: AriaInternalUserAccess;
     disable_aria?: boolean;
     disable_blog_posts?: boolean;

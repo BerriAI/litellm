@@ -7049,6 +7049,36 @@
         "updated": "Settings updated successfully. Changes will be applied across all pods within 10 seconds."
       }
     },
+    "agentInstructionsSettings": {
+      "title": "Virtual Key Agent Instructions",
+      "description": "Edit the starter template below to customize what users see when creating a virtual key.",
+      "status": {
+        "default": "Using default",
+        "custom": "Custom template active"
+      },
+      "template": {
+        "label": "Template",
+        "insertVariable": "Insert variable:",
+        "publicNote": "Loaded via /get/ui_settings. Do not include secrets or internal credentials.",
+        "charCount": "{{count}} / {{max}}"
+      },
+      "preview": {
+        "label": "Preview",
+        "show": "Preview",
+        "hide": "Hide preview",
+        "iconsHiddenNote": "Default provider icons hidden when customized"
+      },
+      "actions": {
+        "reset": "Reset to default",
+        "save": "Save changes",
+        "saving": "Saving..."
+      },
+      "managedByConfig": "Managed by your config file. Update agent_instructions_template in config to change this.",
+      "toasts": {
+        "updated": "Agent instructions template updated",
+        "reset": "Agent instructions reset to default"
+      }
+    },
     "userBannerSettings": {
       "title": "User Banner",
       "description": "Publish an announcement to all dashboard users. Markdown is supported; the banner appears below the header on every page until you unpublish it. Users can dismiss it, and it reappears whenever the content changes.",

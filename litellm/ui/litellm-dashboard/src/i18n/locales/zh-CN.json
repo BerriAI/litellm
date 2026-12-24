@@ -6750,6 +6750,36 @@
         "updated": "设置已更新，变更将在 10 秒内应用到所有实例。"
       }
     },
+    "agentInstructionsSettings": {
+      "title": "虚拟密钥 Agent 使用说明",
+      "description": "编辑下方初始模板，自定义用户创建虚拟密钥后看到的说明内容。",
+      "status": {
+        "default": "使用默认模板",
+        "custom": "已启用自定义模板"
+      },
+      "template": {
+        "label": "模板",
+        "insertVariable": "插入变量：",
+        "publicNote": "通过 /get/ui_settings 加载，请勿包含密钥或内部凭据。",
+        "charCount": "{{count}} / {{max}}"
+      },
+      "preview": {
+        "label": "预览",
+        "show": "预览",
+        "hide": "隐藏预览",
+        "iconsHiddenNote": "自定义时隐藏默认提供商图标"
+      },
+      "actions": {
+        "reset": "恢复默认",
+        "save": "保存更改",
+        "saving": "正在保存…"
+      },
+      "managedByConfig": "由配置文件管理。请在配置中更新 agent_instructions_template 以更改此项。",
+      "toasts": {
+        "updated": "Agent 使用说明模板已更新",
+        "reset": "Agent 使用说明已恢复默认"
+      }
+    },
     "userBannerSettings": {
       "title": "用户公告",
       "description": "向所有管理后台用户发布公告，支持 Markdown。公告发布后显示在每页顶部，取消发布后移除。用户可以关闭公告，内容更新后会再次显示。",
