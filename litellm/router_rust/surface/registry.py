@@ -1842,6 +1842,10 @@ class HostRegistry(HostModelInfo):
         """Register vertex credentials for a pass-through deployment (``_initialize_deployment_for_pass_through``)."""
         if deployment.litellm_params.use_in_pass_through is not True or custom_llm_provider != "vertex_ai":
             return
+        from litellm.utils import names_unloaded_credential
+
+        if names_unloaded_credential(deployment.litellm_params.model_dump(exclude_none=True)):
+            return
         credential_name: Final = deployment.litellm_params.litellm_credential_name
         credential_values: Final = (
             CredentialAccessor.get_credential_values(credential_name) if credential_name is not None else {}

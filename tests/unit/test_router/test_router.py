@@ -540,6 +540,53 @@ async def test_a_file_upload_to_a_group_with_an_unloaded_credential_creates_no_p
     assert upload.call_count == 0
 
 
+_STATEFUL_STRATEGIES: Final = (
+    "usage-based-routing",
+    "usage-based-routing-v2",
+    "latency-based-routing",
+    "least-busy",
+    "cost-based-routing",
+)
+
+
+def _credential_pool(*credential_names: str | None) -> list[dict[str, object]]:
+    return [
+        {
+            "model_name": "pool",
+            "litellm_params": {
+                "model": "openai/gpt-5.4-nano",
+                "mock_response": f"served by {name or 'own key'}",
+                **({"litellm_credential_name": name} if name else {"api_key": "sk-own"}),
+            },
+        }
+        for name in credential_names
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", _STATEFUL_STRATEGIES)
+async def test_a_stateful_strategy_serves_a_pool_from_the_sibling_whose_credential_is_loaded(strategy: str) -> None:
+    router: Final = litellm.Router(model_list=_credential_pool("pool-typo-cred", None), routing_strategy=strategy)
+
+    answers: Final = [
+        (await router.acompletion(model="pool", messages=[{"role": "user", "content": "hi"}])).choices[0].message.content
+        for _ in range(6)
+    ]
+
+    assert answers == ["served by own key"] * 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", _STATEFUL_STRATEGIES)
+async def test_a_stateful_strategy_on_a_pool_of_unloaded_credentials_names_one(strategy: str) -> None:
+    router: Final = litellm.Router(
+        model_list=_credential_pool("pool-typo-a", "pool-typo-b"), routing_strategy=strategy
+    )
+
+    with pytest.raises(litellm.BadRequestError, match=r"No credential named 'pool-typo-[ab]' is loaded"):
+        await router.acompletion(model="pool", messages=[{"role": "user", "content": "hi"}])
+
+
 @pytest.mark.asyncio
 async def test_async_router_acreate_file_with_jsonl():
     """

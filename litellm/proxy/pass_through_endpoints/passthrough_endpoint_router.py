@@ -275,7 +275,7 @@ class PassthroughEndpointRouter:
         return next(
             (
                 credentials
-                for deployment in self._pass_through_deployments(include_team_deployments=True)
+                for deployment in reversed(self._pass_through_deployments(include_team_deployments=True))
                 if (credentials := self._resolve_vertex_deployment_credentials(deployment["litellm_params"]))
                 is not None
                 and (credentials.vertex_project, credentials.vertex_location) == (project_id, location)

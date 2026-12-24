@@ -116,6 +116,27 @@ def test_a_vertex_pass_through_deployment_without_project_and_location_is_reject
     )
 
 
+def test_a_vertex_pass_through_deployment_naming_an_unloaded_credential_loads_so_its_calls_refuse(
+    make_core: MakeCore,
+) -> None:
+    core: Final = make_core(
+        model_list=[
+            deployment(
+                "gem",
+                "g",
+                model="vertex_ai/gemini-pro",
+                use_in_pass_through=True,
+                litellm_credential_name="l11100-no-such-credential",
+            )
+        ]
+    )
+
+    assert model_ids(core) == ["g"]
+    found: Final = core.registry().credentials("g", form="with_provider")
+    assert found is not None
+    assert found["litellm_credential_name"] == "l11100-no-such-credential"
+
+
 def test_pass_through_needs_no_registration_for_other_providers(make_core: MakeCore) -> None:
     core: Final = make_core(model_list=[deployment("gpt", "a", use_in_pass_through=True)])
 

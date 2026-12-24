@@ -50,6 +50,7 @@ from litellm.utils import (
     get_model_info_for_call,
     get_valid_models,
     looks_up_model_info_at_runtime,
+    names_unloaded_credential,
     potential_model_names_in_lookup_order,
     provider_lists_served_model_ids,
     resolve_check_provider_endpoint,
@@ -1213,6 +1214,8 @@ def _known_models_from_wildcard(
     routes_to_model: Callable[[str, str], bool],
     rival_patterns: RivalPatterns,
 ) -> tuple[str, ...]:
+    if litellm_params is not None and names_unloaded_credential(litellm_params.model_dump(exclude_none=True)):
+        return ()
     wildcard_model_to_expand: Final = (
         litellm_params.model
         if wildcard_model == "*"

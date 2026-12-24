@@ -546,6 +546,27 @@ def test_a_vertex_project_served_by_a_loaded_deployment_ignores_a_sibling_naming
     assert resolved.vertex_credentials == '{"type": "service_account"}'
 
 
+def test_a_vertex_project_served_by_two_loaded_deployments_uses_the_later_ones_account():
+    CredentialAccessor.upsert_credentials(
+        [
+            _vertex_credential("cred_first", {"vertex_credentials": '{"sa": "first"}'}),
+            _vertex_credential("cred_second", {"vertex_credentials": '{"sa": "second"}'}),
+        ]
+    )
+    target = {"vertex_project": "proj-two", "vertex_location": "us-central1"}
+    llm_router = litellm.Router(
+        model_list=[
+            _vertex_deployment("gemini-pt", "vertex_ai/gemini-3.8-flash", litellm_credential_name="cred_first", **target),
+            _vertex_deployment("gemini-pt", "vertex_ai/gemini-3.8-flash", litellm_credential_name="cred_second", **target),
+        ]
+    )
+
+    resolved = _passthrough_router(llm_router).get_vertex_credentials(project_id="proj-two", location="us-central1")
+
+    assert resolved is not None
+    assert resolved.vertex_credentials == '{"sa": "second"}'
+
+
 def _token_file(tmp_path, monkeypatch, value: str):
     monkeypatch.setenv("LITELLM_OIDC_ALLOWED_CREDENTIAL_DIRS", str(tmp_path))
     token = tmp_path / "token"
