@@ -586,6 +586,11 @@ _CALLER_AWS_KEYS: Final = {
         ),
         pytest.param({"model": _BEDROCK_MODEL, "api_key": "caller-bearer"}, id="bedrock_rerank_ignores_a_bearer"),
         pytest.param({"model": "sagemaker/caller-endpoint", "api_key": "caller-key"}, id="sagemaker_signs_with_aws"),
+        pytest.param(
+            {"model": "caller-endpoint", "custom_llm_provider": "sagemaker", "api_key": "caller-key"},
+            id="declared_provider_decides_the_credential",
+        ),
+        pytest.param({"model": None}, id="no_model"),
         pytest.param({"model": "oci/xai.grok-4", "api_key": "caller-key"}, id="oci_signs_with_its_own_keys"),
         pytest.param({"model": "github_copilot/gpt-5.4-mini", "api_key": "caller-key"}, id="github_copilot_host_token"),
         pytest.param({"model": "vertex_ai/gemini-3.8-flash"}, id="vertex_default_credentials"),
