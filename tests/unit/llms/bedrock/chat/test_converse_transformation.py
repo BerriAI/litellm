@@ -39,12 +39,13 @@ from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConf
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES,
     BedrockError,
+    BedrockModelInfo,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, ContentBlock, ConverseTokenUsageBlock, RequestObject
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponseStream
-from tests.unit.conftest import NativeStructuredOutputKey
+from tests.unit.conftest import NativeStructuredOutputKey, remove_cost_map_field, write_cost_map_field
 
 
 @pytest.mark.parametrize(
@@ -1962,6 +1963,43 @@ def test_bedrock_converse_like_non_stream_posts_to_the_api_base_as_given(
         client=HTTPHandler(),
     )
 
+    assert response.choices[0].message.content == "ok"
+
+
+@pytest.mark.parametrize("model", ["us.openai.gpt-5.6-terra", "us.xai.grok-4.6"])
+@pytest.mark.respx(assert_all_called=True)
+def test_converse_like_sends_a_converse_body_for_models_that_default_to_native_chat_completions(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    assert BedrockModelInfo.get_bedrock_route(model) == "chat_completions", (
+        f"{model} no longer defaults to native Chat Completions, so it does not cover this regression"
+    )
+    route: Final = respx_mock.post("https://some-api-url/models").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model=f"bedrock/converse_like/{model}",
+        messages=[{"role": "user", "content": "Tell me a joke"}],
+        max_tokens=16,
+        api_key="Token",
+        api_base="https://some-api-url/models",
+        client=HTTPHandler(),
+    )
+
+    assert json.loads(route.calls[0].request.content) == {
+        "messages": [{"role": "user", "content": [{"text": "Tell me a joke"}]}],
+        "inferenceConfig": {"maxTokens": 16},
+    }
     assert response.choices[0].message.content == "ok"
 
 
@@ -7420,10 +7458,10 @@ def test_a_model_that_cannot_force_the_json_tool_gets_native_output_without_thin
     tool_choice: Mapping[str, object] | None,
 ) -> None:
     model: Final = "us.anthropic.claude-haiku-5-5"
-    monkeypatch.setitem(litellm.model_cost[model], "supports_forced_tool_use", forced_tool_use)
+    write_cost_map_field(monkeypatch, model, "supports_forced_tool_use", forced_tool_use)
     set_native_structured_output(model, "bedrock" if map_flag else None)
     if map_flag is None:
-        monkeypatch.delitem(litellm.model_cost[model], "supports_bedrock_native_structured_output")
+        remove_cost_map_field(monkeypatch, model, "supports_bedrock_native_structured_output")
 
     _, request = _converse_request_for_json_schema(model, False, thinking_params, model_info=model_info)
 
@@ -12095,6 +12133,13 @@ def test_update_optional_params_with_thinking_tokens_bool_thinking_does_not_cras
         ("us.anthropic.claude-fable-5", None),
         ("us.anthropic.claude-opus-5-5", None),
         ("us.anthropic.claude-sonnet-5-5", {"type": "between_tools"}),
+        ("anthropic.claude-sonnet-5-6", None),
+        ("us.anthropic.claude-sonnet-5-6", None),
+        ("global.anthropic.claude-sonnet-5-6", None),
+        ("in.anthropic.claude-sonnet-5-6", None),
+        ("us-gov.anthropic.claude-sonnet-5-6", None),
+        ("us-gov-east-1/anthropic.claude-sonnet-5-6", None),
+        ("us-gov-west-1/anthropic.claude-sonnet-5-6", None),
         ("us.anthropic.claude-opus-4-8", {"type": "disabled"}),
     ],
 )
@@ -12111,6 +12156,32 @@ def test_disabled_thinking_becomes_between_tools_or_is_omitted_converse(
     )
 
     assert result.get("additionalModelRequestFields", {}).get("thinking") == expected
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "in.anthropic.claude-sonnet-5-6",
+        "us-gov.anthropic.claude-sonnet-5-6",
+        "us-gov-east-1/anthropic.claude-sonnet-5-6",
+        "us-gov-west-1/anthropic.claude-sonnet-5-6",
+    ],
+)
+def test_reasoning_effort_none_never_sends_between_tools_to_regional_sonnet_5_6_converse(
+    local_model_cost_map: None, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonConverseConfig()
+
+    with pytest.raises(litellm.BadRequestError, match="cannot disable thinking"):
+        config.map_openai_params(
+            non_default_params={"reasoning_effort": "none"}, optional_params={}, model=model, drop_params=False
+        )
+
+    dropped: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "none"}, optional_params={}, model=model, drop_params=True
+    )
+    assert "thinking" not in dropped
 
 
 @pytest.mark.parametrize(

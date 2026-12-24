@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import warnings
 from collections.abc import Mapping
 from itertools import chain
@@ -824,8 +825,16 @@ def test_rebuilding_a_dumped_responses_answer_keeps_the_tool_search_call_keys(ex
     assert rebuilt.model_dump()["output"] == [search_call]
 
 
-def test_allowed_tools_tool_choice_echo_survives_every_serialization():
-    choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "get_weather"}]}
+@pytest.mark.parametrize(
+    "tools",
+    [
+        pytest.param([{"type": "function", "name": "get_weather"}], id="objects"),
+        pytest.param(["get_weather"], id="names"),
+        pytest.param([{"type": "function", "name": "get_weather"}, None], id="object-and-null"),
+    ],
+)
+def test_allowed_tools_tool_choice_echo_survives_every_serialization(tools: list[object]) -> None:
+    choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": tools}
     response: Final = ResponsesAPIResponse.model_validate(
         {
             "id": "resp_1",
@@ -839,6 +848,7 @@ def test_allowed_tools_tool_choice_echo_survives_every_serialization():
 
     assert [json.loads(response.model_dump_json())["tool_choice"] for _ in range(2)] == [choice, choice]
     assert json.loads(json.dumps(response.model_dump()))["tool_choice"] == choice
+    assert copy.deepcopy(response).model_dump() == response.model_dump()
 
 
 def test_allowed_tools_tool_choice_validates_when_warnings_are_errors():
