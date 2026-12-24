@@ -1326,3 +1326,13 @@ def test_a_latest_name_served_by_another_hosts_version_of_it_is_not_counted_agai
         model_list=[{"model_name": alias, "litellm_params": {"model": other_hosts_version, "api_key": "k"}}]
     )
     assert latest_alias_counted_models(alias, router, None) == (alias,)
+
+
+@pytest.mark.parametrize("date", ["0813", "260813", "20260813"])
+def test_a_latest_name_served_by_a_compact_dated_snapshot_counts_against_its_cost_map_model(date: str) -> None:
+    snapshot: Final = f"openrouter/{VERSIONED}-{date}"
+    litellm.register_model(
+        {snapshot: {"litellm_provider": "openrouter", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6}}
+    )
+    router: Final = litellm.Router(model_list=[{"model_name": ALIAS, "litellm_params": {"model": snapshot, "api_key": "k"}}])
+    assert latest_alias_counted_models(ALIAS, router, None) == (ALIAS, VERSIONED)

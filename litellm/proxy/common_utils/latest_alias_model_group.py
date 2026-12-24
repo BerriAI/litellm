@@ -119,6 +119,7 @@ _REGION_SEGMENTS: Final = frozenset({"us", "eu", "apac", "au", "jp", "ca", "in",
 
 
 _VERSION_SEPARATOR: Final = re.compile(r"(?<=\d)[.p-](?=\d)")
+_SNAPSHOT_DATE_SUFFIX: Final = re.compile(r"-(?:[0-9]{8}|[0-9]{6}|[0-9]{4})$")
 
 
 def _model_segments(identity: str) -> tuple[str, ...]:
@@ -129,7 +130,10 @@ def _model_segments(identity: str) -> tuple[str, ...]:
     )
     if not segments:
         return ()
-    undated: Final = (*segments[:-1], DATED_SNAPSHOT_SUFFIX.sub("", segments[-1].split("@", 1)[0]))
+    undated: Final = (
+        *segments[:-1],
+        _SNAPSHOT_DATE_SUFFIX.sub("", DATED_SNAPSHOT_SUFFIX.sub("", segments[-1].split("@", 1)[0])),
+    )
     return tuple(_VERSION_SEPARATOR.sub(".", segment) for segment in undated)
 
 
