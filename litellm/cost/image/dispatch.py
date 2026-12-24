@@ -250,7 +250,9 @@ def _rust_volcengine_image_cost(model: str, image_response: ImageResponse, prici
     input_images: Final[object] = (
         None if image_response.usage is None else image_response.usage.model_dump().get("input_images")
     )
-    if rows is None or (input_images is not None and (type(input_images) is not int or input_images < 0)):
+    if rows is None:
+        return None
+    if input_images is not None and (type(input_images) is not int or input_images < 0):
         return None
     own, merged = rows
     fields: Final = tuple(
