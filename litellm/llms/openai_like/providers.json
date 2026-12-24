@@ -230,6 +230,15 @@
       "max_completion_tokens": "max_tokens"
     }
   },
+  "closerouter": {
+    "base_url": "https://api.closerouter.dev/v1",
+    "api_key_env": "CLOSEROUTER_API_KEY",
+    "api_base_env": "CLOSEROUTER_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    }
+  },
   "coralbricks": {
     "base_url": "https://inference.coralbricks.ai/v1",
     "api_key_env": "CORALBRICKS_API_KEY",
