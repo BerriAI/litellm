@@ -639,6 +639,16 @@ def _rates_by_origin(entry: Mapping[str, object]) -> tuple[frozenset[str], froze
     return (rates & registered, rates - registered) if registered else (rates, frozenset())
 
 
+def deployment_rates_by_origin(
+    router_model_id: str | None, custom_pricing: bool | None
+) -> tuple[frozenset[str], frozenset[str]]:
+    """The rate fields under ``router_model_id``, split into those the deployment set and those the catalog set."""
+    entry: Final = (
+        raw_cost_map_entry(router_model_id) if custom_pricing is True and router_model_id is not None else None
+    )
+    return _rates_by_origin(entry) if entry is not None else (frozenset(), frozenset())
+
+
 def foreign_deployment_model_info(
     router_model_id: str | None, custom_pricing: bool | None, request_provider: str | None
 ) -> ModelInfo | None:

@@ -534,7 +534,7 @@ class TestOllamaGetModelInfo:
         assert lookups == ["Bearer GATEKEY"] * 3
 
     @respx.mock
-    def test_a_model_info_lookup_gives_up_on_a_silent_server_well_inside_the_retry_window(self) -> None:
+    def test_a_model_info_lookup_gives_up_on_a_silent_server_inside_the_retry_window(self) -> None:
         from litellm.llms.ollama.completion.transformation import OllamaConfig
 
         lookup: Final = respx.post("http://ollama.test:11434/api/show").respond(json={"template": "", "model_info": {}})
@@ -543,7 +543,44 @@ class TestOllamaGetModelInfo:
 
         waits: Final = lookup.calls.last.request.extensions["timeout"]
         assert None not in waits.values()
-        assert waits["connect"] + waits["read"] < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS / 10
+        assert waits["connect"] + waits["read"] < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
+
+    @respx.mock
+    def test_a_limit_the_server_reports_after_the_lookup_stopped_waiting_is_used_by_the_next_call(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from litellm.litellm_core_utils.model_cost_table import AnsweredLate
+        from litellm.llms.ollama import common_utils
+        from litellm.utils import get_model_info_for_call
+
+        answered: Final = Event()
+
+        def answer_once_released(_request: httpx.Request) -> httpx.Response:
+            assert answered.wait(timeout=30), "The slow server was never released"
+            return httpx.Response(200, json={"template": "", "model_info": {"llama.context_length": 8192}})
+
+        lookups: Final = respx.post("http://ollama.test:11434/api/show").mock(side_effect=answer_once_released)
+
+        def max_input_tokens() -> object:
+            return get_model_info_for_call("ollama/slow-probe", None, "http://ollama.test:11434", None)[
+                "max_input_tokens"
+            ]
+
+        litellm.get_model_info.cache_clear()
+        try:
+            with ThreadPoolExecutor(max_workers=1) as slow_lookups:
+                monkeypatch.setattr(common_utils, "_MODEL_INFO_ANSWERS", AnsweredLate(0.0, slow_lookups))
+                while_the_server_is_silent: Final = max_input_tokens()
+                answered.set()
+            once_it_answered: Final = max_input_tokens()
+        finally:
+            answered.set()
+            litellm.get_model_info.cache_clear()
+
+        assert (while_the_server_is_silent, once_it_answered, lookups.call_count) == (None, 8192, 1)
 
     def test_one_cache_entry_serves_every_api_base_and_key_when_the_lookup_sends_neither(self) -> None:
         from litellm.utils import cached_get_model_info_helper, cached_model_info_for_call

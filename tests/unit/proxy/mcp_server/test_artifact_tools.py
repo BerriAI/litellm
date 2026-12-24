@@ -1132,6 +1132,23 @@ async def test_builtin_artifacts_server_is_discoverable_with_a_database_regardle
 
 
 @pytest.mark.asyncio
+async def test_artifacts_turned_off_in_config_are_not_listed_to_any_caller(prisma, monkeypatch):
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
+    server = global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID)
+    assert server is not None
+
+    assert await artifact_tool_definitions(OWNER_KEY) == ()
+    for caller in (OWNER_KEY, None):
+        page = await global_mcp_server_manager.get_tools_page(server=server, user_api_key_auth=caller)
+        assert page.tools == []
+
+    refused = await _call_gateway_tool("litellm_list_artifacts", {}, OWNER_KEY)
+    assert refused.is_error and "not enabled" in _text(refused)
+
+
+@pytest.mark.asyncio
 async def test_builtin_artifacts_server_allows_scoped_artifacts_only_access(prisma):
     from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID, ARTIFACTS_MCP_NAME
 
