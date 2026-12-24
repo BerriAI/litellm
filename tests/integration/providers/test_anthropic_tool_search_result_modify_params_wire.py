@@ -463,8 +463,8 @@ def test_modify_params_responses_input_sends_an_output_for_an_earlier_function_c
             {"type": "text", "text": "And Paris?"},
         ],
         [
-            {"type": "text", "text": _STRAY_ANSWER},
             {"type": "tool_result", "tool_use_id": call_id("Paris"), "content": "sunny."},
+            {"type": "text", "text": _STRAY_ANSWER},
             {"type": "text", "text": final_text(marker)},
         ],
     ], received[0].body
