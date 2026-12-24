@@ -6130,6 +6130,28 @@ class TestResponsesWSFirstFrameModelAuth:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    @pytest.mark.parametrize(
+        ("key_aliases", "global_aliases"),
+        [({"ws-target": "ws-other"}, {}), ({}, {"ws-target": "ws-other"})],
+        ids=["key-alias", "global-alias"],
+    )
+    async def test_second_hop_onto_a_name_the_aliases_remap_stays_on_the_hop_auth_checked(
+        self, opening: Literal["query", "first_frame"], key_aliases: dict[str, str], global_aliases: dict[str, str]
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening,
+            model="ws-ghost",
+            key_models=["ws-named", "ws-target"],
+            model_group_alias={"ws-ghost": "ws-named", "ws-named": "ws-target"},
+            key_aliases=key_aliases,
+            global_aliases=global_aliases,
+        )
+
+        ws.close.assert_not_awaited()
+        assert routed.await_args.kwargs["data"]["model"] == "ws-named"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
     async def test_socket_on_a_chained_alias_is_refused_when_the_key_cannot_call_the_last_hop(
         self, opening: Literal["query", "first_frame"]
     ):

@@ -2380,7 +2380,11 @@ async def _pre_call_model_group_alias_target(
         user_api_key_dict=user_api_key_dict,
         llm_router=llm_router,
     )
-    return model if target is None else target
+    # The socket's pre-call applies the global and key aliases again to whatever it is handed, while HTTP's pre-call
+    # applies them before this hop only, so a target they would remap stays on the hop auth already checked.
+    if target is None or global_then_key_alias_target(target, user_api_key_dict) != target:
+        return model
+    return target
 
 
 async def _enforce_responses_ws_first_frame_model_auth(
