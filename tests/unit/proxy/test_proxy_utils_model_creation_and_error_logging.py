@@ -5420,7 +5420,10 @@ def test_an_azure_deployment_is_priced_at_its_base_model_like_the_success_path()
     assert lifted["response_cost"] == pytest.approx(expected_cost)
 
 
-def test_a_bedrock_profile_with_no_base_model_is_estimated_at_the_profile_its_lookup_found():
+@pytest.mark.parametrize("logged_as_its_model_group", [False, True], ids=["logged_as_the_arn", "logged_as_the_group"])
+def test_a_bedrock_profile_with_no_base_model_is_estimated_at_the_profile_its_lookup_found(
+    monkeypatch: pytest.MonkeyPatch, logged_as_its_model_group: bool
+) -> None:
     from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
     from litellm.llms.bedrock.application_inference_profile import FOUND_PROFILE_MODELS, FoundationModelFound
     from litellm.proxy.utils import _failure_fields_to_lift
@@ -5433,7 +5436,20 @@ def test_a_bedrock_profile_with_no_base_model_is_estimated_at_the_profile_its_lo
         ),
         ttl=float("inf"),
     )
-    logging_obj = _dispatched_failure_logging_obj(f"converse/{profile}", get_litellm_params())
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "opus-profile",
+                "litellm_params": {"model": f"bedrock/converse/{profile}", "aws_region_name": "us-east-1"},
+                "model_info": {"id": "dep-bedrock-profile"},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    logging_obj = _dispatched_failure_logging_obj(
+        "opus-profile" if logged_as_its_model_group else f"converse/{profile}",
+        get_litellm_params(metadata={"model_group": "opus-profile", "model_info": {"id": "dep-bedrock-profile"}}),
+    )
     logging_obj.model_call_details["custom_llm_provider"] = "bedrock"
 
     lifted = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
