@@ -13,17 +13,33 @@ _EventHooks: TypeAlias = Mapping[str, list[Callable[..., object]]]
 _FORBIDDEN: Final = 403
 _ERROR_TYPE_HEADER: Final = "x-amzn-errortype"
 _INVALID_SIGNATURE: Final = "InvalidSignatureException"
+_SAGEMAKER: Final = "sagemaker"
 _NO_EVENT_HOOKS: Final[_EventHooks] = MappingProxyType({})
 
 
-def rejects_aws_signature(status_code: int, headers: Mapping[str, str]) -> bool:
-    return status_code == _FORBIDDEN and any(
-        name.lower() == _ERROR_TYPE_HEADER and value.startswith(_INVALID_SIGNATURE) for name, value in headers.items()
+def _header(headers: Mapping[str, str], name: str) -> str:
+    return next((value for key, value in headers.items() if key.lower() == name), "")
+
+
+def _signing_service(request_headers: Mapping[str, str]) -> str | None:
+    scope: Final = _header(request_headers, "authorization").partition("Credential=")[2].partition(",")[0].split("/")
+    return scope[3] if len(scope) == 5 else None
+
+
+def rejects_sagemaker_signature(
+    status_code: int, response_headers: Mapping[str, str], request_headers: Mapping[str, str]
+) -> bool:
+    return (
+        status_code == _FORBIDDEN
+        and _header(response_headers, _ERROR_TYPE_HEADER).startswith(_INVALID_SIGNATURE)
+        and _signing_service(request_headers) == _SAGEMAKER
     )
 
 
 def _rejected_on_http11(response: httpx.Response) -> bool:
-    return rejects_aws_signature(response.status_code, response.headers) and response.http_version.startswith("HTTP/1.")
+    return rejects_sagemaker_signature(
+        response.status_code, response.headers, response.request.headers
+    ) and response.http_version.startswith("HTTP/1.")
 
 
 class _AsyncReleasedAfter(httpx.AsyncByteStream):

@@ -7,7 +7,7 @@ import sys
 import typing
 import urllib.request
 import weakref
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from typing import ClassVar, Final
 
 import aiohttp
@@ -20,7 +20,7 @@ from typing_extensions import ReadOnly, Self, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.llms.custom_httpx.aws_signature_rejection import rejects_aws_signature
+from litellm.llms.custom_httpx.aws_signature_rejection import rejects_sagemaker_signature
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -143,8 +143,8 @@ def _abort_unreleased_connection(response: ClientResponse) -> None:
         transport.abort()
 
 
-def _retire_signature_rejected_connection(response: ClientResponse) -> None:
-    if not rejects_aws_signature(response.status, response.headers):
+def _retire_signature_rejected_connection(response: ClientResponse, request_headers: Mapping[str, str]) -> None:
+    if not rejects_sagemaker_signature(response.status, response.headers, request_headers):
         return
     connection: Final = response.connection
     if connection is None:
@@ -533,7 +533,7 @@ class LiteLLMAiohttpTransport(AiohttpTransport):
                 # Re-raise if it's a different RuntimeError
                 raise
 
-        _retire_signature_rejected_connection(response)
+        _retire_signature_rejected_connection(response, request.headers)
         stream: Final = AiohttpResponseStream(response)
         _anchor_transport_to(stream, self)
         return httpx.Response(
