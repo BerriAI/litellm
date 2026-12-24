@@ -8786,7 +8786,7 @@ class ProxyConfig:
                 combined_id_list.append(config_model_id(model))
 
         served_ids: Final = (
-            self._serve_current_config_models(config, reused_ids)
+            await self._serve_current_config_models(config, reused_ids)
             if isinstance(config, _ConfigWithBaseline) and model_list is not None
             else ()
         )
@@ -8815,19 +8815,27 @@ class ProxyConfig:
             llm_router, frozenset(combined_id_list) | kept_config_ids | reused_config_ids
         )
 
-    def _serve_current_config_models(
+    async def _serve_current_config_models(
         self, config: _ConfigWithBaseline, loaded_ids: Sequence[str | None]
     ) -> tuple[str | None, ...]:
         entries: Final = _config_model_entries(config.get("model_list"))
         raw_entries: Final = _aligned_raw_config_model_entries(config)
         loaded_fingerprints: Final = self._explicit_config_model_fingerprints
-        self._explicit_config_model_fingerprints = _fingerprints_by_id(
-            self._served_explicit_id_fingerprints(entries, raw_entries, config.explicit_config_model_fingerprints)
-        )
-        served_ids: Final = tuple(
-            None if loaded_id is None else self._served_config_model_id(entry, raw_entry, loaded_id)
-            for entry, raw_entry, loaded_id in zip(entries, raw_entries, loaded_ids)
-        )
+        with model_cost_registration_batch():
+            self._explicit_config_model_fingerprints = _fingerprints_by_id(
+                [
+                    fingerprint
+                    async for fingerprint in self._served_explicit_id_fingerprints(
+                        entries, raw_entries, config.explicit_config_model_fingerprints
+                    )
+                ]
+            )
+            served_ids: Final = tuple(
+                [
+                    None if loaded_id is None else await self._served_config_model_id(entry, raw_entry, loaded_id)
+                    for entry, raw_entry, loaded_id in zip(entries, raw_entries, loaded_ids)
+                ]
+            )
         self._loaded_config_model_ids = MappingProxyType(
             {
                 key: served_id
@@ -8841,12 +8849,12 @@ class ProxyConfig:
             ProxyStartupEvent.schedule_model_info_refresh()
         return served_ids
 
-    def _served_explicit_id_fingerprints(
+    async def _served_explicit_id_fingerprints(
         self,
         entries: Sequence[object],
         raw_entries: Sequence[object],
         fingerprints: Sequence[tuple[str, str] | None],
-    ) -> Iterator[tuple[str, str]]:
+    ) -> AsyncIterator[tuple[str, str]]:
         served_entry_index: Final = {pair[0]: index for index, pair in enumerate(fingerprints) if pair is not None}
         for index, (entry, raw_entry, fingerprinted) in enumerate(zip(entries, raw_entries, fingerprints)):
             if fingerprinted is None or served_entry_index[fingerprinted[0]] != index:
@@ -8855,30 +8863,39 @@ class ProxyConfig:
             if (loaded_fingerprint := self._explicit_config_model_fingerprints.get(model_id)) is not None:
                 yield (
                     model_id,
-                    self._served_explicit_id_fingerprint(entry, raw_entry, model_id, fingerprint, loaded_fingerprint),
+                    await self._served_explicit_id_fingerprint(
+                        entry, raw_entry, model_id, fingerprint, loaded_fingerprint
+                    ),
                 )
 
-    def _served_explicit_id_fingerprint(
+    async def _served_explicit_id_fingerprint(
         self, entry: object, raw_entry: object, model_id: str, fingerprint: str, loaded_fingerprint: str
     ) -> str:
         if fingerprint == loaded_fingerprint or self._config_entry_edited(raw_entry, model_id):
             return loaded_fingerprint
-        rebuilt: Final = self._rebuild_config_model(entry, raw_entry, served_id=model_id, model_id=model_id)
+        rebuilt: Final = await self._rebuild_config_model(entry, raw_entry, served_id=model_id, model_id=model_id)
         return fingerprint if rebuilt is not None and any(rebuilt.upserted) else loaded_fingerprint
 
     def _config_entry_edited(self, raw_entry: object, model_id: str) -> bool:
         return _raw_fingerprint(raw_entry) != self._loaded_raw_config_model_fingerprints.get(model_id)
 
-    def _served_config_model_id(self, entry: object, raw_entry: object, loaded_id: str) -> str:
+    async def _served_config_model_id(self, entry: object, raw_entry: object, loaded_id: str) -> str:
         current_id: Final = _config_model_id(entry)
         if current_id is None or current_id == loaded_id or llm_router is None:
             return loaded_id
-        rebuilt: Final = self._rebuild_config_model(entry, raw_entry, served_id=loaded_id, model_id=current_id)
+        rebuilt: Final = await self._rebuild_config_model(entry, raw_entry, served_id=loaded_id, model_id=current_id)
         if rebuilt is None or llm_router.registry().deployment(current_id) is None:
             return loaded_id
         return current_id
 
-    def _rebuild_config_model(
+    async def _rebuild_config_model(
+        self, entry: object, raw_entry: object, *, served_id: str, model_id: str
+    ) -> ApplyResult | None:
+        rebuilt: Final = self._apply_config_model_rebuild(entry, raw_entry, served_id=served_id, model_id=model_id)
+        await asyncio.sleep(0)
+        return rebuilt
+
+    def _apply_config_model_rebuild(
         self, entry: object, raw_entry: object, *, served_id: str, model_id: str
     ) -> ApplyResult | None:
         str_keyed_entry: Final = _str_keyed(entry)
@@ -8892,7 +8909,7 @@ class ProxyConfig:
         unresolved: Final = () if served is None else sorted(_unresolved_env_reference_params(raw_entry, model, served))
         if unresolved:
             verbose_proxy_logger.warning(
-                "Config model %s keeps its previous values, since %s no longer resolve to a value",
+                "Config model %s keeps its previous values, since it can no longer resolve %s",
                 model_name,
                 ", ".join(unresolved),
             )

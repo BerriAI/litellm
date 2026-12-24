@@ -19,7 +19,7 @@ import re
 import ssl
 import sys
 import threading
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -67,7 +67,7 @@ from litellm.proxy.proxy_server import (
     validate_deployment_max_agentic_loops,
 )
 from litellm.proxy.utils import evict_config_param
-from litellm.router_api import ApplyResult, RouterSettings
+from litellm.router_api import ApplyResult, RouterRegistry, RouterSettings
 from litellm.rust_bridge import _rust
 from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
@@ -336,6 +336,51 @@ async def test_a_config_model_follows_an_env_var_that_changes_back_across_db_syn
     served: Final = registry.deployment(loaded[0])
     assert served is not None
     assert served.litellm_params.api_version == "2025-04-01-preview"
+
+
+def _served_with_api_version(registry: RouterRegistry, api_version: str) -> int:
+    deployments: Final = (registry.deployment(model_id) for model_id in registry.names(kind="ids"))
+    return sum(1 for deployment in deployments if deployment and deployment.litellm_params.api_version == api_version)
+
+
+async def _rebuilt_counts_until_done(
+    sync: asyncio.Task[frozenset[str] | None], registry: RouterRegistry, api_version: str
+) -> AsyncIterator[int]:
+    while not sync.done():
+        yield _served_with_api_version(registry, api_version)
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_the_db_sync_lets_other_requests_run_between_config_model_rebuilds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models: Final = 8
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        + "".join(
+            f"  - model_name: azure-chat-{index}\n"
+            "    litellm_params:\n"
+            "      model: azure/gpt-chat\n"
+            f"      api_base: https://azure-{index}.invalid\n"
+            "      api_version: os.environ/AZURE_API_VERSION\n"
+            + (f"    model_info:\n      id: own-{index}\n" if index % 2 else "")
+            for index in range(models)
+        )
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-02-01-preview")
+    sync: Final = asyncio.create_task(proxy_config._delete_deployment(db_models=[]))
+    counts: Final = [count async for count in _rebuilt_counts_until_done(sync, registry, "2025-02-01-preview")]
+    await sync
+
+    assert any(0 < count < models for count in counts)
+    assert len(registry.names(kind="ids")) == models
+    assert _served_with_api_version(registry, "2025-02-01-preview") == models
 
 
 @pytest.mark.asyncio
