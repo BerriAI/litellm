@@ -134,13 +134,13 @@ async def test_key_tag_policy_still_limits_which_deployment_embeds_the_text(pref
 
 
 class _AppendHookTagInPlace(CustomLogger):
-    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201  # mirrors the untyped CustomLogger hook signature
         data["metadata"].setdefault("tags", []).append("hook-pool")
         return data
 
 
 class _RouteToHookTag(CustomLogger):
-    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201  # mirrors the untyped CustomLogger hook signature
         return {**data, "metadata": {**data["metadata"], "tags": [*data["metadata"].get("tags", ()), "hook-pool"]}}
 
 
@@ -176,17 +176,17 @@ async def test_a_tag_added_by_a_pre_call_hook_picks_the_deployment_that_embeds_t
 
 
 class _ReplaceTagsWithHookTag(CustomLogger):
-    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201  # mirrors the untyped CustomLogger hook signature
         return {**data, "metadata": {**data["metadata"], "tags": ["hook-pool"]}}
 
 
 class _DropTags(CustomLogger):
-    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201  # mirrors the untyped CustomLogger hook signature
         return {**data, "metadata": {key: value for key, value in data["metadata"].items() if key != "tags"}}
 
 
 class _ClearTagsInPlaceThenAddHookTag(CustomLogger):
-    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201  # mirrors the untyped CustomLogger hook signature
         data["metadata"]["tags"].clear()
         data["metadata"]["tags"].append("hook-pool")
         return data
