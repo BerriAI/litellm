@@ -664,6 +664,7 @@ class AWSEventStreamDecoder:
         self.json_mode = json_mode
         self._current_tool_name: str | None = None
         self._used_nova_grounding = False
+        self._guardrail_intervened = False
         self._thinking_ran = False
         self._thinking_block_index = -1
         self._thinking_content_block_index: int | None = None
@@ -908,8 +909,9 @@ class AWSEventStreamDecoder:
             thinking_ran=self._thinking_ran,
             provider_reasoning_tokens=self._provider_reasoning_tokens,
         )
-        # Bedrock ends a few streams per 1000 with all-zero usage that AWS still meters, so treat it as unreported
-        if not usage.prompt_tokens and not usage.completion_tokens:
+        # Bedrock ends a few streams per 1000 with all-zero usage that AWS still meters, so treat it as unreported,
+        # except a guardrail block, which AWS meters at 0 tokens too
+        if not usage.prompt_tokens and not usage.completion_tokens and not self._guardrail_intervened:
             return UnreportedUsage(
                 prompt_tokens=0, completion_tokens=0, total_tokens=0, server_tool_use=server_tool_use
             )
@@ -960,6 +962,11 @@ class AWSEventStreamDecoder:
                 annotations = self._flush_content_block_annotations()
             elif "stopReason" in chunk_data:
                 finish_reason = map_finish_reason(chunk_data.get("stopReason", "stop"))
+                match chunk_data:
+                    case {"stopReason": "guardrail_intervened"}:
+                        self._guardrail_intervened = True
+                    case dict():
+                        self._guardrail_intervened = False
                 self._provider_reasoning_tokens = AmazonConverseConfig.thinking_tokens_from_additional_fields(
                     chunk_data.get("additionalModelResponseFields")
                 )

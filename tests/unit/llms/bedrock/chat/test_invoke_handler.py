@@ -3132,7 +3132,9 @@ _CONVERSE_ROUTE: Final = (f"bedrock/converse/{_NOVA_STREAM_MODEL}", _converse_ro
 _INVOKE_ROUTE: Final = (f"bedrock/invoke/{_NOVA_STREAM_MODEL}", _invoke_route_body)
 
 
-def _nova_stream_events(grounded: bool, usage: Mapping[str, int] | None) -> tuple[_NovaStreamEvent, ...]:
+def _nova_stream_events(
+    grounded: bool, usage: Mapping[str, int] | None, stop_reason: str = "end_turn"
+) -> tuple[_NovaStreamEvent, ...]:
     grounding_search: Final[tuple[_NovaStreamEvent, ...]] = (
         (
             "contentBlockStart",
@@ -3153,7 +3155,7 @@ def _nova_stream_events(grounded: bool, usage: Mapping[str, int] | None) -> tupl
         ("contentBlockDelta", {"contentBlockIndex": text_index, "delta": {"text": "The capital of France"}}),
         ("contentBlockDelta", {"contentBlockIndex": text_index, "delta": {"text": " is Paris."}}),
         ("contentBlockStop", {"contentBlockIndex": text_index}),
-        ("messageStop", {"stopReason": "end_turn"}),
+        ("messageStop", {"stopReason": stop_reason}),
         *metadata,
     )
 
@@ -3248,6 +3250,23 @@ async def test_a_nova_stream_reporting_usage_keeps_the_bedrock_counts(
     assert (server_tool_use and server_tool_use.web_search_requests) == (1 if grounded else None)
     assert isinstance(final_usage, litellm.Usage)
     assert (final_usage.prompt_tokens, final_usage.completion_tokens) == (usage.prompt_tokens, usage.completion_tokens)
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+async def test_a_guardrail_blocked_nova_stream_keeps_the_zero_usage_bedrock_meters(
+    _aws_test_credentials: None, async_mode: bool
+) -> None:
+    model, stream_body = _CONVERSE_ROUTE
+    stream, chunks = await _nova_stream(
+        model, stream_body(_nova_stream_events(False, _ALL_ZERO_USAGE, stop_reason="guardrail_intervened")), async_mode
+    )
+
+    usage: Final = chunks[-1].usage
+    final_usage: Final = stream.final_usage()
+    assert (usage.prompt_tokens, usage.completion_tokens) == (0, 0)
+    assert isinstance(final_usage, litellm.Usage)
+    assert (final_usage.prompt_tokens, final_usage.completion_tokens) == (0, 0)
 
 
 @pytest.mark.asyncio
