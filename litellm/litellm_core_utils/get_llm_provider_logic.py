@@ -35,6 +35,11 @@ def invalid_provider_routing_hints_message(error: ValidationError) -> str:
     )
 
 
+def _parse_endpoint_url(value: str) -> ParseResult:
+    # Ensure urlparse sees a scheme so it populates hostname / path.
+    return urlparse(value if "://" in value else f"https://{value}")
+
+
 def _endpoint_matches_api_base(endpoint: str, api_base: str) -> bool:
     """
     Match a registered openai-compatible endpoint against a caller-supplied
@@ -43,23 +48,16 @@ def _endpoint_matches_api_base(endpoint: str, api_base: str) -> bool:
     Both inputs may be a bare hostname (``api.perplexity.ai``), host+path
     (``api.deepinfra.com/v1/openai``), or a full URL
     (``https://api.cerebras.ai/v1``). Hostnames must match exactly
-    (case-insensitive), and so must the scheme and effective port, a bare
-    value counting as https. If the registered endpoint has a non-trivial
-    path, the api_base path must start with it on a segment boundary.
+    (case-insensitive); if the registered endpoint has a non-trivial path,
+    the api_base path must start with it on a segment boundary.
 
     The naive ``endpoint in api_base`` shape lets a caller pass
     ``https://attacker.com/api.groq.com/openai/v1`` to coerce the proxy
     into reading the server's GROQ_API_KEY from the environment and
     forwarding it to the attacker's host as a Bearer credential.
     """
-
-    def _parse(value: str):
-        # Ensure urlparse sees a scheme so it populates hostname / path.
-        normalized: Final = value if "://" in value else f"https://{value}"
-        return urlparse(normalized)
-
-    parsed_endpoint: Final = _parse(endpoint)
-    parsed_url: Final = _parse(api_base)
+    parsed_endpoint: Final = _parse_endpoint_url(endpoint)
+    parsed_url: Final = _parse_endpoint_url(api_base)
 
     endpoint_host: Final = (parsed_endpoint.hostname or "").lower()
     url_host: Final = (parsed_url.hostname or "").lower()
@@ -67,16 +65,10 @@ def _endpoint_matches_api_base(endpoint: str, api_base: str) -> bool:
         return False
 
     endpoint_path: Final = parsed_endpoint.path.rstrip("/")
+    if not endpoint_path:
+        return True
     url_path: Final = parsed_url.path.rstrip("/")
-    if endpoint_path and url_path != endpoint_path and not url_path.startswith(endpoint_path + "/"):
-        return False
-
-    url_port: Final = _effective_port(parsed_url)
-    return (
-        url_port is not None
-        and parsed_url.scheme == parsed_endpoint.scheme
-        and url_port == _effective_port(parsed_endpoint)
-    )
+    return url_path == endpoint_path or url_path.startswith(endpoint_path + "/")
 
 
 def _effective_port(parsed: ParseResult) -> int | None:
@@ -85,6 +77,17 @@ def _effective_port(parsed: ParseResult) -> int | None:
     except ValueError:
         return None
     return port if port is not None else _DEFAULT_PORT_BY_SCHEME.get(parsed.scheme)
+
+
+def _shares_endpoint_origin(endpoint: str, api_base: str) -> bool:
+    parsed_endpoint: Final = _parse_endpoint_url(endpoint)
+    parsed_url: Final = _parse_endpoint_url(api_base)
+    url_port: Final = _effective_port(parsed_url)
+    return (
+        url_port is not None
+        and parsed_url.scheme == parsed_endpoint.scheme
+        and url_port == _effective_port(parsed_endpoint)
+    )
 
 
 def is_openai_compatible_endpoint(api_base: str) -> bool:
@@ -341,6 +344,17 @@ def _get_llm_provider(
         if api_base:
             for endpoint in litellm.openai_compatible_endpoints:
                 if _endpoint_matches_api_base(endpoint, api_base):
+                    if not _shares_endpoint_origin(endpoint, api_base):
+                        raise litellm.exceptions.BadRequestError(
+                            message=(
+                                "This api_base reaches a known provider's host on another scheme or port, so LiteLLM "
+                                "will not pick that provider or send its key there. Use the provider's https URL on "
+                                "the default port, or put the provider prefix in the model name."
+                            ),
+                            model=model,
+                            response=None,
+                            llm_provider="",
+                        )
                     if endpoint == "api.perplexity.ai":
                         custom_llm_provider = "perplexity"
                         dynamic_api_key = get_secret_str("PERPLEXITYAI_API_KEY")

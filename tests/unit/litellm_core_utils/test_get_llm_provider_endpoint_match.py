@@ -84,25 +84,6 @@ class TestEndpointMatchesApiBase:
     def test_attacker_smuggling_does_not_match(self, endpoint, api_base):
         assert _endpoint_matches_api_base(endpoint, api_base) is False
 
-    @pytest.mark.parametrize(
-        "endpoint, api_base, matches",
-        [
-            ("api.groq.com/openai/v1", "https://api.groq.com/openai/v1", True),
-            ("api.groq.com/openai/v1", "api.groq.com/openai/v1", True),
-            ("api.groq.com/openai/v1", "https://api.groq.com:443/openai/v1", True),
-            ("https://api.cerebras.ai/v1", "api.cerebras.ai/v1", True),
-            ("https://api.cerebras.ai/v1", "https://api.cerebras.ai:443/v1", True),
-            ("api.groq.com/openai/v1", "http://api.groq.com/openai/v1", False),
-            ("api.groq.com/openai/v1", "http://api.groq.com:443/openai/v1", False),
-            ("api.groq.com/openai/v1", "https://api.groq.com:8443/openai/v1", False),
-            ("https://api.cerebras.ai/v1", "http://api.cerebras.ai/v1", False),
-            ("https://api.cerebras.ai/v1", "https://api.cerebras.ai:8443/v1", False),
-            ("api.groq.com/openai/v1", "https://api.groq.com:abc/openai/v1", False),
-        ],
-    )
-    def test_only_the_endpoint_scheme_and_port_match(self, endpoint, api_base, matches):
-        assert _endpoint_matches_api_base(endpoint, api_base) is matches
-
 
 class TestGetLlmProviderRejectsAttackerSmuggledApiBase:
     """
@@ -267,21 +248,29 @@ def provider_keys_in_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(env_name, _sentinel(env_name))
 
 
+_OTHER_ORIGIN_MESSAGE: Final = "known provider's host on another scheme or port"
+
+
 @pytest.mark.usefixtures("provider_keys_in_env")
-@pytest.mark.parametrize("origin", ["http://{host}", "https://{host}:8443"])
+@pytest.mark.parametrize("origin", ["http://{host}", "https://{host}:8443", "http://{host}:443", "https://{host}:abc"])
 @pytest.mark.parametrize("endpoint", litellm.openai_compatible_endpoints)
-def test_registered_host_on_another_scheme_or_port_is_treated_like_an_unregistered_host(
-    endpoint: str, origin: str
-) -> None:
+def test_registered_host_on_another_scheme_or_port_is_refused(endpoint: str, origin: str) -> None:
     host, path = _host_and_path(endpoint)
 
-    assert _inferred_provider_and_key(origin.format(host=host) + path) == _inferred_provider_and_key(
-        f"https://unregistered.invalid{path}"
-    )
+    with pytest.raises(litellm.BadRequestError, match=_OTHER_ORIGIN_MESSAGE):
+        get_llm_provider(model=_UNLISTED_MODEL, api_base=origin.format(host=host) + path)
 
 
 @pytest.mark.usefixtures("provider_keys_in_env")
-@pytest.mark.parametrize("origin", ["https://{host}", "{host}", "https://{host}:443"])
+def test_openai_model_name_on_a_registered_host_over_http_is_refused() -> None:
+    openai_model: Final = min(litellm.open_ai_chat_completion_models)
+
+    with pytest.raises(litellm.BadRequestError, match=_OTHER_ORIGIN_MESSAGE):
+        get_llm_provider(model=openai_model, api_base="http://api.groq.com/openai/v1")
+
+
+@pytest.mark.usefixtures("provider_keys_in_env")
+@pytest.mark.parametrize("origin", ["https://{host}", "{host}", "https://{host}:443", "HTTPS://{host}"])
 def test_groq_base_on_its_own_origin_attaches_the_env_key(origin: str) -> None:
     host, path = _host_and_path("api.groq.com/openai/v1")
 

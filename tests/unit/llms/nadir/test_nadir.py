@@ -81,9 +81,9 @@ class TestNadirProviderResolution:
         _, provider, dynamic_api_key, _ = get_llm_provider(model="auto", api_base=NADIR_BASE)
         assert (provider, dynamic_api_key) == ("nadir", "sk-server-secret")
 
-    def test_plaintext_endpoint_is_not_inferred_as_nadir(self, monkeypatch):
+    def test_plaintext_endpoint_is_refused(self, monkeypatch):
         monkeypatch.setenv("NADIR_API_KEY", "sk-server-secret")
-        with pytest.raises(litellm.BadRequestError, match="LLM Provider NOT provided"):
+        with pytest.raises(litellm.BadRequestError, match="another scheme or port"):
             get_llm_provider(model="auto", api_base="http://api.getnadir.com/v1")
 
 

@@ -229,12 +229,12 @@ def test_hyperbolic_env_api_key_is_attached_on_the_default_https_origin(
     "api_base",
     ["http://api.hyperbolic.ai/inference/v1", "https://api.hyperbolic.ai:8443/inference/v1"],
 )
-def test_hyperbolic_is_not_inferred_off_the_default_https_origin(
+def test_hyperbolic_off_the_default_https_origin_is_refused(
     monkeypatch: pytest.MonkeyPatch, api_base: str
 ) -> None:
     monkeypatch.setenv("HYPERBOLIC_API_KEY", "env-key")
 
-    with pytest.raises(litellm.BadRequestError, match="LLM Provider NOT provided"):
+    with pytest.raises(litellm.BadRequestError, match="another scheme or port"):
         get_llm_provider(model="glm-5.3-flash", api_base=api_base)
 
 
