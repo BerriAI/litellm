@@ -290,10 +290,12 @@ class TestPassthroughModelAllowlist:
         resources.defer(lambda: client.proxy.delete_key(key))
 
         result = client.anthropic_message(key, ANTHROPIC_PASSTHROUGH_MODEL, f"say hi {unique_marker()}")
-        assert result.status_code == 403, (
-            "a key restricted to gemini-3.8-flash must be denied a claude passthrough call, "
-            f"got {result.status_code}: {result.body[:300]}"
+        assert result.status_code == 404, (
+            "a key restricted to gemini-3.8-flash must be denied a claude passthrough call the way Anthropic "
+            f"answers an unavailable model, got {result.status_code}: {result.body[:300]}"
         )
+        assert '"type":"not_found_error"' in result.body, result.body[:300]
+        assert '"litellm_error_type":"key_model_access_denied"' in result.body, result.body[:300]
 
 
 class TestOpenAIPassthroughPrefix:
