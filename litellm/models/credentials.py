@@ -97,14 +97,11 @@ class ClaudeCodeConnectionResponse(LiteLLMBaseModel):
     connected: bool
 
 
-PerUserConnectionProvider: TypeAlias = Literal["github_copilot", "anthropic"]
-
-
 class ModelGroupPerUserCredential(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     credential_name: str
-    provider: PerUserConnectionProvider
+    provider: Literal["github_copilot"]
 
 
 class UserProviderConnection(LiteLLMBaseModel):

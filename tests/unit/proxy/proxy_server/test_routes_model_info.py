@@ -2351,20 +2351,24 @@ def _serve_per_user_credential_groups(monkeypatch) -> None:
 
 
 def test_model_group_info_names_the_per_user_credential_each_group_runs_on(client, auth_as, monkeypatch):
-    """A client must know before calling a model which personal connection it needs, so each row names the
-    per-user credentials its deployments use, the same names /credentials/user_connections lists."""
+    """A client must know before calling a model which personal Copilot connection it needs and whether a shared
+    deployment answers without one. A Claude Code connection is never usable through the gateway, so it is not listed."""
     _serve_per_user_credential_groups(monkeypatch)
 
     with auth_as(LitellmUserRoles.INTERNAL_USER, user_id="user-a"):
         response: Final = client.get("/model_group/info")
 
     assert response.status_code == 200
-    credentials: Final = {group["model_group"]: group["per_user_credentials"] for group in response.json()["data"]}
+    credentials: Final = {
+        group["model_group"]: (group["per_user_credentials"], group["per_user_credential_required"])
+        for group in response.json()["data"]
+    }
+    seat: Final = [{"credential_name": "copilot-seat", "provider": "github_copilot"}]
     assert credentials == {
-        "copilot-gpt": [{"credential_name": "copilot-seat", "provider": "github_copilot"}],
-        "claude-personal": [{"credential_name": "claude-seat", "provider": "anthropic"}],
-        "mixed": [{"credential_name": "copilot-seat", "provider": "github_copilot"}],
-        "shared": [],
+        "copilot-gpt": (seat, True),
+        "claude-personal": ([], False),
+        "mixed": (seat, False),
+        "shared": ([], False),
     }
 
 
@@ -2375,7 +2379,10 @@ def test_the_public_model_hub_does_not_name_per_user_credentials(client, monkeyp
     response: Final = client.get("/public/model_hub")
 
     assert response.status_code == 200
-    assert [(row["model_group"], row["per_user_credentials"]) for row in response.json()] == [("copilot-gpt", None)]
+    assert [
+        (row["model_group"], row["per_user_credentials"], row["per_user_credential_required"])
+        for row in response.json()
+    ] == [("copilot-gpt", None, None)]
 
 
 @pytest.fixture

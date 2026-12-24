@@ -258,17 +258,14 @@ def _cache_session(cache_key: str, github_token: str, session: GithubCopilotUser
     _SESSION_CACHE.set_cache(cache_key, (github_token, session.token, session.api_base, expires_at), ttl=ttl)
 
 
-class GithubCopilotNotConnectedError(CallerCredentialAuthenticationError):
-    logged_error_class: Final = "CallerCredentialAuthenticationError"
-    prometheus_exception_class_name: Final = "Github_copilot.CallerCredentialAuthenticationError"
-
-    def __init__(self, message: str) -> None:
-        super().__init__(message=message, llm_provider=_LLM_PROVIDER, model="")
-        self.type = GITHUB_COPILOT_NOT_CONNECTED_ERROR_TYPE
+def _not_connected(message: str) -> CallerCredentialAuthenticationError:
+    return CallerCredentialAuthenticationError(
+        message=message, llm_provider=_LLM_PROVIDER, model="", error_type=GITHUB_COPILOT_NOT_CONNECTED_ERROR_TYPE
+    )
 
 
-def _reject_connection(credential_name: str) -> GithubCopilotNotConnectedError:
-    return GithubCopilotNotConnectedError(
+def _reject_connection(credential_name: str) -> CallerCredentialAuthenticationError:
+    return _not_connected(
         f"GitHub rejected the GitHub Copilot connection for credential '{credential_name}'. "
         f"Reconnect GitHub Copilot for credential '{credential_name}' in the LiteLLM UI (LLM Credentials)"
     )
@@ -648,8 +645,8 @@ def _connect_message(credential_name: str, problem: str | None = None) -> str:
     )
 
 
-def _connect_error(credential_name: str, problem: str | None = None) -> GithubCopilotNotConnectedError:
-    return GithubCopilotNotConnectedError(_connect_message(credential_name, problem))
+def _connect_error(credential_name: str, problem: str | None = None) -> CallerCredentialAuthenticationError:
+    return _not_connected(_connect_message(credential_name, problem))
 
 
 def _object_mapping(value: object) -> Mapping[object, object] | None:

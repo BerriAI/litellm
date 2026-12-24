@@ -604,6 +604,29 @@ class TestProxyExceptionAnthropicEnvelope:
         }
         assert is_proxy_model_access_denial(bytes(response.body).decode())
 
+    def test_an_unconnected_copilot_seat_inside_the_handler_keeps_its_type_without_reading_as_a_denial(self) -> None:
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
+        from litellm.litellm_core_utils.error_normalization import is_proxy_model_access_denial
+        from litellm.proxy._types import ProxyException
+
+        response: Final = ep._anthropic_error_json_response(
+            ProxyException(
+                message="User 'dev' has not connected GitHub Copilot for 'copilot-seat'.",
+                type="github_copilot_not_connected",
+                param=None,
+                code=401,
+            ),
+            MagicMock(headers={}),
+        )
+
+        assert response.status_code == 401
+        assert json.loads(response.body)["error"] == {
+            "type": "authentication_error",
+            "message": "User 'dev' has not connected GitHub Copilot for 'copilot-seat'.",
+            "litellm_error_type": "github_copilot_not_connected",
+        }
+        assert not is_proxy_model_access_denial(bytes(response.body).decode())
+
     @pytest.mark.parametrize("code", [0, 102, 204, 304, 600])
     def test_a_failure_inside_the_handler_with_a_code_no_error_response_can_carry_answers_500(self, code: int) -> None:
         import litellm.proxy.anthropic_endpoints.endpoints as ep

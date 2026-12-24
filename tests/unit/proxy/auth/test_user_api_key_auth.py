@@ -1305,10 +1305,17 @@ async def test_a_refused_old_client_is_logged_as_a_failed_request_with_its_calle
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/public/v1/model_hub", "/public/model_hub", "/health/liveliness"])
+@pytest.mark.parametrize("path", ["/public/v1/model_hub", "/public/model_hub", "/health/liveliness", "/my-open"])
 async def test_an_old_client_still_reaches_the_public_routes(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
     monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
-    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", _VSCODE_MINIMUM)
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "general_settings",
+        {
+            **_VSCODE_MINIMUM,
+            "pass_through_endpoints": [{"path": "/my-open", "target": "https://upstream.invalid", "auth": False}],
+        },
+    )
 
     result: Final = await _authenticate_as_client("litellm-vscode/0.1.0", path=path)
 

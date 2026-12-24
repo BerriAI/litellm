@@ -329,6 +329,7 @@ _CLAUDE_MODEL_ROUTES: Final = frozenset(
 _FetchedT = TypeVar("_FetchedT")
 _CLAUDE_MODEL_NORMALIZED: Final = "litellm.claude_model_normalized"
 _GENERAL_SETTINGS_ADAPTER: Final = TypeAdapter(dict[str, object])
+_PASS_THROUGH_ENDPOINTS: Final = TypeAdapter(Sequence[object])
 _KEY_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_HEADERS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 
@@ -2353,11 +2354,21 @@ async def _record_refused_request(
         verbose_proxy_logger.exception("Failed to log the request refused at auth: %s", e)
 
 
+def _serves_without_a_key(request: Request, route: str, general_settings: Mapping[str, object]) -> bool:
+    pass_through_endpoints: Final = general_settings.get("pass_through_endpoints")
+    return RustAuth.is_public_route(route, core.proxy_settings()) or (
+        isinstance(pass_through_endpoints, list)
+        and pass_through_request_is_open(
+            _PASS_THROUGH_ENDPOINTS.validate_python(pass_through_endpoints), route, request, default_auth=True
+        )
+    )
+
+
 def _client_version_refusal(
     request: Request, route: str, general_settings: Mapping[str, object]
 ) -> ProxyException | None:
     configured: Final = general_settings.get(MIN_CLIENT_VERSIONS_SETTING)
-    if not configured or RustAuth.is_public_route(route, core.proxy_settings()):
+    if not configured or _serves_without_a_key(request, route, general_settings):
         return None
     return client_version_refusal(safe_get_request_headers(request).get("user-agent"), configured)
 

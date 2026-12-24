@@ -45044,6 +45044,11 @@ export interface components {
             /** Pass Through Path */
             pass_through_path?: string | null;
             /**
+             * Per User Credential Required
+             * @description Whether every deployment in this group runs on a per-user credential, so a caller with no connection gets an error instead of an answer from a shared deployment. Null where per_user_credentials is null
+             */
+            per_user_credential_required?: boolean | null;
+            /**
              * Per User Credentials
              * @description The per-user credentials this group's deployments run on, matching /credentials/user_connections, so a client can tell which connection the caller needs before calling the model. Null on listings that do not report them, such as the public model hub
              */
@@ -45116,9 +45121,9 @@ export interface components {
             credential_name: string;
             /**
              * Provider
-             * @enum {string}
+             * @constant
              */
-            provider: "github_copilot" | "anthropic";
+            provider: "github_copilot";
         };
         /** ModelInfoDelete */
         ModelInfoDelete: {

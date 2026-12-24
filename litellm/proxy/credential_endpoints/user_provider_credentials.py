@@ -33,7 +33,7 @@ from litellm.constants import (
     USER_PROVIDER_CREDENTIAL_NOT_CONNECTED,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.models.credentials import ClaudeCodeIdentity, PerUserConnectionProvider
+from litellm.models.credentials import ClaudeCodeIdentity
 from litellm.proxy.common_utils.credential_hydration import stored_credential_provider
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
@@ -65,14 +65,6 @@ def is_claude_code_connection(credential: CredentialItem | None) -> bool:
         credential.credential_info  # pyright: ignore[reportUnknownMemberType]  # untyped credential field
     )
     return stored_credential_provider(info.get("custom_llm_provider")) == "anthropic"
-
-
-def per_user_connection_provider(credential: CredentialItem | None) -> PerUserConnectionProvider | None:
-    if is_github_copilot_per_user_credential(credential):
-        return "github_copilot"
-    if is_claude_code_connection(credential):
-        return "anthropic"
-    return None
 
 
 class GithubCopilotUserConnectionPayload(BaseModel):

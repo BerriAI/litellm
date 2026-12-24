@@ -535,6 +535,7 @@ def _pass_through_row(model_group: str, path: str, methods: list[str] | None = N
         "custom_tags": None,
         "custom_metadata": None,
         "per_user_credentials": None,
+        "per_user_credential_required": None,
         "supports_background_chat": False,
         "health_status": None,
         "health_response_time": None,

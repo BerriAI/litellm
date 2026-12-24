@@ -609,10 +609,16 @@ def test_a_typed_seat_failure_keeps_its_metric_and_log_class_names(per_user_cred
     with pytest.raises(CallerCredentialAuthenticationError) as exc:
         require_github_copilot_user_session({"litellm_credential_name": "copilot-cred"})
 
-    assert (PrometheusLogger._get_exception_class_name(exc.value), logged_class_name(exc.value)) == (
+    assert (
+        PrometheusLogger._get_exception_class_name(exc.value),
+        logged_class_name(exc.value),
+        f"{type(exc.value).__module__}.{type(exc.value).__qualname__}",
+    ) == (
         "Github_copilot.CallerCredentialAuthenticationError",
         "CallerCredentialAuthenticationError",
+        "litellm.exceptions.CallerCredentialAuthenticationError",
     )
+    assert exc.value.type == _NOT_CONNECTED_TYPE
 
 
 def test_legacy_connection_without_host_uses_github_com(per_user_credential):
