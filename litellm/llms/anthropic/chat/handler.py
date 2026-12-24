@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Final, Literal, Union, cast
 
 import httpx
 from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 import litellm.litellm_core_utils
@@ -792,6 +793,10 @@ class AnthropicChatCompletion(BaseLLM):
         pass
 
 
+class _TextOffset(TypedDict, total=False):
+    text_offset: ReadOnly[int]
+
+
 class ModelResponseIterator:
     def __init__(
         self,
@@ -835,6 +840,8 @@ class ModelResponseIterator:
         self._withheld_answer_close: str = ""
         self._streamed_answer_keys: frozenset[str] | None = None
         self._held_prose: str = ""
+        self._streamed_text_length: int = 0
+        self._text_offset_sent_for_block: int | None = None
         self._schemaless_input_started: bool = False
 
         # For handling partial JSON chunks from fragmentation
@@ -967,6 +974,7 @@ class ModelResponseIterator:
                         type="thinking",
                         thinking=thinking_content,
                         index=self.thinking_block_index,
+                        **self._written_after_text(),
                     )
                 ]
                 provider_specific_fields["thinking_blocks"] = thinking_blocks
@@ -975,7 +983,11 @@ class ModelResponseIterator:
             if isinstance(signature, str) and signature:
                 thinking_blocks = [
                     ChatCompletionThinkingBlock(
-                        type="thinking", thinking="", signature=signature, index=self.thinking_block_index
+                        type="thinking",
+                        thinking="",
+                        signature=signature,
+                        index=self.thinking_block_index,
+                        **self._written_after_text(),
                     )
                 ]
                 provider_specific_fields["thinking_blocks"] = thinking_blocks
@@ -1006,6 +1018,19 @@ class ModelResponseIterator:
             reasoning_content,
         )
 
+    def _written_after_text(self) -> _TextOffset:
+        """
+        A thinking block is signed over the text written before it, so a block
+        that follows text carries the length of that text as ``text_offset``.
+        Only its first streamed fragment does, since a client that adds up the
+        deltas of a stream adds up their numbers too.
+        """
+        text_before: Final = self._streamed_text_length + len(self._held_prose)
+        if not text_before or self._text_offset_sent_for_block == self.thinking_block_index:
+            return _TextOffset()
+        self._text_offset_sent_for_block = self.thinking_block_index
+        return _TextOffset(text_offset=text_before)
+
     def _handle_redacted_thinking_content(
         self,
         content_block_start: ContentBlockStart,
@@ -1019,6 +1044,7 @@ class ModelResponseIterator:
                 type="redacted_thinking",
                 data=content_block_start["content_block"]["data"],
                 index=self.thinking_block_index,
+                **self._written_after_text(),
             )
         ]
         provider_specific_fields["thinking_blocks"] = thinking_blocks
@@ -1349,6 +1375,7 @@ class ModelResponseIterator:
                 text=text + self._settle_held_prose(tool_use), tool_use=tool_use
             )
             refusal_fields: Final = refusal_params(provider_specific_fields)
+            self._streamed_text_length += len(text)
 
             returned_chunk: Final = ModelResponseStream(
                 choices=[

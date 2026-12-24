@@ -4,7 +4,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence, Set
 from dataclasses import dataclass
 from functools import partial
-from itertools import chain
+from itertools import accumulate, chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, NoReturn, Protocol, cast, runtime_checkable
 
@@ -219,6 +219,34 @@ _NATIVE_OUTPUT_STRING_FORMATS: Final = frozenset(
 NATIVE_OUTPUT_MAX_UNION_PARAMETERS: Final = 16
 NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS: Final = 24
 NATIVE_OUTPUT_MAX_GRAMMAR_BRANCHES: Final = 2048
+
+
+def _text_length_through(written: int, block: Mapping[str, object]) -> int:
+    text: Final = block.get("text")
+    return written + len(text) if block.get("type") == "text" and isinstance(text, str) else written
+
+
+def _written_after_text(
+    thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+    completion_response: Mapping[str, object],
+) -> Iterator[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]:
+    """
+    A thinking block is signed over the text written before it, so a block
+    that follows text carries the length of that text as ``text_offset``.
+    """
+    content: Final = tuple(filter(None, map(as_str_mapping, as_object_list(completion_response.get("content")) or ())))
+    text_before: Final = tuple(
+        written
+        for block, written in zip(content, accumulate(content, _text_length_through, initial=0))
+        if block.get("type") in ("thinking", "redacted_thinking")
+    )
+    for block, written in zip(thinking_blocks, text_before):
+        if not written:
+            yield block
+        elif block["type"] == "thinking":
+            yield {**block, "text_offset": written}
+        else:
+            yield {**block, "text_offset": written}
 
 
 def _iteration_tokens(iteration: Mapping[str, object], field: str) -> int:
@@ -3269,7 +3297,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         return (
             text_content,
             citations,
-            thinking_blocks,
+            thinking_blocks
+            and list(
+                _written_after_text(
+                    thinking_blocks,
+                    cast("Mapping[str, object]", completion_response),  # cast-ok: every block is read as a mapping
+                )
+            ),
             reasoning_content,
             tool_calls,
             web_search_results,
