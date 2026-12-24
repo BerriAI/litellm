@@ -2341,8 +2341,9 @@ async def test_a_bedrock_mantle_grok_answers_the_xai_error_its_admin_chose_to_co
 @pytest.mark.asyncio
 @pytest.mark.parametrize("custom_llm_provider", ["anthropic", "openai", "azure_ai"])
 @pytest.mark.parametrize("denied_status", [401, 403])
+@pytest.mark.parametrize("aws_region", ["us-east-1", "eu-west-1"])
 async def test_a_bedrock_mantle_named_claude_counted_by_another_provider_estimates_when_the_count_is_denied(
-    monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str, denied_status: int
+    monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str, denied_status: int, aws_region: str
 ) -> None:
     import litellm.proxy.proxy_server as proxy_server
 
@@ -2354,6 +2355,7 @@ async def test_a_bedrock_mantle_named_claude_counted_by_another_provider_estimat
             "custom_llm_provider": custom_llm_provider,
             "api_base": api_base,
             "api_key": "gateway-key",
+            "aws_region_name": aws_region,
         },
         "model_info": {"base_model": "bedrock_mantle/anthropic.claude-opus-5", "token_count_framing": 7},
     }
