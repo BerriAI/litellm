@@ -931,3 +931,56 @@ def test_a_proxy_admin_cannot_transfer_or_join_another_keys_call(
     assert not upstream.called
     assert _close_code(client_for(_ADMIN), f"/v1/live/sessions/{token}/attach") == 1008
     assert connector.urls == []
+
+
+_JWT_CALLER: Final = UserAPIKeyAuth(api_key=None, user_id="jwt-user", user_role=LitellmUserRoles.INTERNAL_USER)
+
+
+@pytest.mark.parametrize(
+    ("caller", "reached"),
+    [
+        (_JWT_CALLER, True),
+        (UserAPIKeyAuth(api_key=None, user_id="another-jwt-user", user_role=LitellmUserRoles.INTERNAL_USER), False),
+        (UserAPIKeyAuth(api_key=None, user_role=LitellmUserRoles.INTERNAL_USER), False),
+        (_STRANGER, False),
+    ],
+    ids=["same-jwt-user", "other-jwt-user", "no-identity", "virtual-key"],
+)
+def test_a_caller_with_no_virtual_key_controls_only_the_calls_it_started(
+    client_for: _ClientFor, caller: UserAPIKeyAuth, reached: bool
+) -> None:
+    with respx.mock(assert_all_called=False) as provider:
+        hangup: Final = provider.post(f"{_UPSTREAM}/live_upstream/hangup").mock(return_value=httpx.Response(200))
+        response: Final = client_for(caller).post(f"/v1/live/sessions/{_session_token(_SESSION, _JWT_CALLER)}/hangup")
+
+    assert (response.status_code == 200) is reached, response.text
+    assert hangup.called is reached
+
+
+@pytest.fixture
+def team_only_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    team_models: Final = [  # mutable-ok: Router takes a list of deployments
+        {
+            "model_name": "team-internal-name",
+            "litellm_params": {"model": "openai/gpt-live-1", "api_key": "sk-team"},
+            "model_info": {"id": "deployment-team", "team_id": "team-a", "team_public_model_name": "live-team"},
+        }
+    ]
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=team_models))
+    monkeypatch.setattr(proxy_server, "llm_model_list", team_models)
+
+
+@pytest.mark.parametrize("caller", [_OWNER, _ADMIN], ids=["owner", "proxy-admin"])
+def test_a_call_on_a_team_only_model_can_be_ended_by_its_owner_or_a_proxy_admin(
+    client_for: _ClientFor, team_only_model: None, caller: UserAPIKeyAuth
+) -> None:
+    team_call: Final = _LiveSession(session_id="live_upstream", model="live-team", deployment_id="deployment-team")
+
+    with respx.mock(assert_all_called=False) as provider:
+        hangup: Final = provider.post(f"{_UPSTREAM}/live_upstream/hangup").mock(return_value=httpx.Response(200))
+        response: Final = client_for(caller).post(f"/v1/live/sessions/{_session_token(team_call, _OWNER)}/hangup")
+
+    assert response.status_code == 200, response.text
+    assert hangup.call_count == 1

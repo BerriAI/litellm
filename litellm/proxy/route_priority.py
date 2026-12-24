@@ -2,13 +2,18 @@
 
 import os
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from itertools import chain
-from typing import Final
+from typing import Final, TypeVar
 
 from starlette.routing import BaseRoute, Route
 
-from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
+from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+    LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
+    LITELLM_YIELDS_TO_CONFIGURED_PASS_THROUGH,
+)
+
+_Endpoint = TypeVar("_Endpoint", bound=Callable[..., object])
 
 HOT_ROUTE_PATHS: Final[frozenset[str]] = frozenset(
     (
@@ -34,6 +39,28 @@ def hot_routes_first(routes: Sequence[BaseRoute]) -> list[BaseRoute]:  # mutable
 
 
 BUILTIN_PREFIX_CLAIM: Final[re.Pattern[str]] = re.compile(r"^(/[^{}]+/)\{[A-Za-z_][A-Za-z0-9_]*:path\}$")
+CONFIGURED_SUBPATH: Final[re.Pattern[str]] = re.compile(r"^(/[^{}]+/)\{subpath:path\}$")
+
+
+def yields_to_configured_pass_through(endpoint: _Endpoint) -> _Endpoint:
+    """A built-in route added under a path operators may already forward. A configured pass-through covering its
+    path keeps it, so the new route takes no request that pass-through served before."""
+    setattr(endpoint, LITELLM_YIELDS_TO_CONFIGURED_PASS_THROUGH, True)
+    return endpoint
+
+
+def _yields(route: BaseRoute) -> bool:
+    return getattr(getattr(route, "endpoint", None), LITELLM_YIELDS_TO_CONFIGURED_PASS_THROUGH, False) is True
+
+
+def _subpath_prefix(configured_path: str) -> str | None:
+    match: Final = CONFIGURED_SUBPATH.match(configured_path)
+    return match.group(1) if match else None
+
+
+def _covers(configured_path: str, route: BaseRoute) -> bool:
+    prefix: Final = _subpath_prefix(configured_path)
+    return prefix is not None and _yields(route) and getattr(route, "path", "").startswith(prefix)
 
 
 def _claim_prefix(route: BaseRoute) -> str | None:
@@ -47,7 +74,10 @@ def _prefix_candidates(path: str) -> tuple[str, ...]:
 
 def shadowed_by_builtin_claim(path: str, builtin_routes: Collection[BaseRoute]) -> bool:
     candidates: Final = frozenset(_prefix_candidates(path))
-    return any((prefix := _claim_prefix(route)) is not None and prefix in candidates for route in builtin_routes)
+    return any(
+        ((prefix := _claim_prefix(route)) is not None and prefix in candidates) or _covers(path, route)
+        for route in builtin_routes
+    )
 
 
 def configured_pass_through_routes_first(
@@ -67,6 +97,7 @@ def configured_pass_through_routes_first(
         (index, prefix) for index in range(len(routes) - 1, -1, -1) if (prefix := claim_prefix(index)) is not None
     )
     earliest_claim: Final = {prefix: index for index, prefix in claimed}
+    builtin_indexes: Final = tuple(index for index in range(len(routes)) if id(routes[index]) in builtin_ids)
 
     def hoist_target(index: int) -> int | None:
         configured_path: Final = getattr(routes[index], "path", "")
@@ -75,7 +106,10 @@ def configured_pass_through_routes_first(
             for candidate in _prefix_candidates(configured_path)
             if candidate in earliest_claim
         )
-        target: Final = min(hits) if hits else len(routes)
+        covered: Final = tuple(
+            builtin_index for builtin_index in builtin_indexes if _covers(configured_path, routes[builtin_index])
+        )
+        target: Final = min((*hits, *covered), default=len(routes))
         return target if target < index else None
 
     targets: Final = {index: hoist_target(index) for index in range(len(routes)) if is_configured(routes[index])}

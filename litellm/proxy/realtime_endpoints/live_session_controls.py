@@ -48,6 +48,7 @@ from litellm.proxy.realtime_endpoints.live_endpoints import (
     _unguarded_routing_data,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _usable_session,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
 )
+from litellm.proxy.route_priority import yields_to_configured_pass_through
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.realtime import (
     LiveSessionAcceptRequest,
@@ -131,12 +132,12 @@ def _require_inbound_grant(session_id: str, caller: UserAPIKeyAuth) -> None:
     )
 
 
-def _pinned_router_deployment(session: _LiveSession, caller: UserAPIKeyAuth) -> Mapping[str, object] | None:
+def _pinned_router_deployment(session: _LiveSession, team_id: str | None) -> Mapping[str, object] | None:
     from litellm.proxy.proxy_server import llm_router
 
     if llm_router is None or not session.deployment_id:
         return None
-    deployments: Final = llm_router.registry().deployments(session.model, team_id=caller.team_id) or ()
+    deployments: Final = llm_router.registry().deployments(session.model, team_id=team_id) or ()
     candidates: Final = (as_str_mapping(deployment) for deployment in deployments)
     return next(
         (
@@ -163,7 +164,7 @@ async def _owned_target(
     if needs_model_access:
         await _authorize_session_model(owned.session.model, caller)
     deployment: Final = await _resolved_deployment(
-        _pinned_router_deployment(owned.session, caller) or _sole_deployment(owned.session.model, caller)
+        _pinned_router_deployment(owned.session, owned.team_id) or _sole_deployment(owned.session.model, owned.team_id)
     )
     if deployment is None:
         raise _unknown_session()
@@ -174,19 +175,17 @@ async def _owned_target(
     )
 
 
-def _sole_deployment(model: str, caller: UserAPIKeyAuth) -> Mapping[str, object] | None:
+def _sole_deployment(model: str, team_id: str | None) -> Mapping[str, object] | None:
     """The model group's only deployment. An inbound call's raw id needs one, since only its provider project knows
     the id, and a token whose own deployment was edited away falls back to it."""
     from litellm.proxy.proxy_server import llm_router
 
-    deployments: Final = (
-        () if llm_router is None else llm_router.registry().deployments(model, team_id=caller.team_id) or ()
-    )
+    deployments: Final = () if llm_router is None else llm_router.registry().deployments(model, team_id=team_id) or ()
     return as_str_mapping(deployments[0]) if len(deployments) == 1 else None
 
 
 async def _resolved_inbound_deployment(model: str, caller: UserAPIKeyAuth) -> _ResolvedDeployment:
-    resolved: Final = await _resolved_deployment(_sole_deployment(model, caller))
+    resolved: Final = await _resolved_deployment(_sole_deployment(model, caller.team_id))
     if resolved is None:
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=_INBOUND_NEEDS_ONE_DEPLOYMENT)
     return resolved
@@ -406,6 +405,7 @@ def _fork_session_start(first_message: str, source_model: str) -> Mapping[str, o
     openapi_extra=_ACCEPT_BODY,
 )
 @router.post("/live/sessions/{session_id}/accept", tags=["realtime"], include_in_schema=False)
+@yields_to_configured_pass_through
 async def accept_live_session(
     session_id: str,
     request: Request,
@@ -452,6 +452,7 @@ async def accept_live_session(
     openapi_extra=_REJECT_BODY,
 )
 @router.post("/live/sessions/{session_id}/reject", tags=["realtime"], include_in_schema=False)
+@yields_to_configured_pass_through
 async def reject_live_session(
     session_id: str,
     request: Request,
@@ -470,6 +471,7 @@ async def reject_live_session(
     openapi_extra=_REFER_BODY,
 )
 @router.post("/live/sessions/{session_id}/refer", tags=["realtime"], include_in_schema=False)
+@yields_to_configured_pass_through
 async def refer_live_session(
     session_id: str,
     request: Request,
@@ -486,6 +488,7 @@ async def refer_live_session(
     openapi_extra=_HANGUP_BODY,
 )
 @router.post("/live/sessions/{session_id}/hangup", tags=["realtime"], include_in_schema=False)
+@yields_to_configured_pass_through
 async def hangup_live_session(
     session_id: str,
     request: Request,
@@ -503,6 +506,7 @@ async def hangup_live_session(
     openapi_extra=_FORK_BODY,
 )
 @router.post("/live/sessions/{session_id}/fork", tags=["realtime"], include_in_schema=False)
+@yields_to_configured_pass_through
 async def fork_live_session(
     session_id: str,
     request: Request,
@@ -546,6 +550,7 @@ async def fork_live_session(
 
 @router.get("/v1/live/sessions/{session_id}/content", tags=["realtime"])
 @router.get("/live/sessions/{session_id}/content", tags=["realtime"], include_in_schema=False)
+@yields_to_configured_pass_through
 async def download_live_session_content(
     session_id: str,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
@@ -587,8 +592,8 @@ async def fork_live_session_socket(
     serving: Final = (
         None
         if owned is None
-        else _pinned_router_deployment(owned.session, user_api_key_dict)
-        or _sole_deployment(owned.session.model, user_api_key_dict)
+        else _pinned_router_deployment(owned.session, owned.team_id)
+        or _sole_deployment(owned.session.model, owned.team_id)
     )
     serving_info: Final = None if serving is None else as_str_mapping(serving.get("model_info"))
     serving_id: Final = None if serving_info is None else serving_info.get("id")

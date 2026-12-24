@@ -1,5 +1,5 @@
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -5861,3 +5861,46 @@ def test_an_internal_viewer_learns_nothing_about_a_change_it_cannot_decide(
     with pytest.raises(ProxyException) as refused:
         check()
     assert (refused.value.code, refused.value.param) == ("404", "change_request")
+
+
+@pytest.fixture
+def live_sessions_pass_through() -> Iterator[None]:
+    from fastapi import FastAPI
+
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        InitPassThroughEndpointHelpers,
+        _registered_pass_through_routes,
+    )
+
+    saved: Final = dict(_registered_pass_through_routes)
+    InitPassThroughEndpointHelpers.add_subpath_route(
+        app=FastAPI(),
+        path="/v1/live/sessions",
+        target="https://api.openai.com/v1/live/sessions",
+        custom_headers=None,
+        forward_headers=None,
+        merge_query_params=None,
+        dependencies=None,
+        cost_per_request=None,
+        endpoint_id="operator-live-sessions",
+    )
+    try:
+        yield
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved)
+
+
+@pytest.mark.parametrize("action", ["accept", "reject", "hangup", "refer", "fork", "content"])
+def test_a_pass_through_configured_on_the_live_path_keeps_the_route_checks_its_subpaths_had(
+    live_sessions_pass_through: None, action: str
+) -> None:
+    from litellm.proxy.auth.auth_checks import route_skips_budget_checks
+
+    ordinary: Final = UserAPIKeyAuth(token="ordinary", user_role=LitellmUserRoles.INTERNAL_USER)
+    covered: Final = f"/v1/live/sessions/live_abc/{action}"
+
+    with pytest.raises(ProxyException, match="Only proxy admin can be used"):
+        _check_non_admin_route(covered, ordinary)
+    assert RouteChecks.is_llm_api_route(route=covered) is False
+    assert route_skips_budget_checks(covered) is False

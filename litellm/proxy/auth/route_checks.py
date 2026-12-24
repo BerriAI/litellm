@@ -141,6 +141,18 @@ _UNBILLED_ROUTES: Final[frozenset[str]] = frozenset(
 _LIVE_SESSION_ROUTE_PREFIXES: Final = ("/live/sessions/", "/v1/live/sessions/")
 _UNBILLED_LIVE_SESSION_ACTIONS: Final = frozenset({"hangup", "reject", "refer", "content"})
 _INBOUND_LIVE_SESSION_ACTIONS: Final = frozenset({"accept", "reject"})
+_NATIVE_LIVE_SESSION_CONTROL_ROUTES: Final = frozenset(
+    {
+        "/live/sessions/{session_id}/hangup",
+        "/v1/live/sessions/{session_id}/hangup",
+        "/live/sessions/{session_id}/refer",
+        "/v1/live/sessions/{session_id}/refer",
+        "/live/sessions/{session_id}/fork",
+        "/v1/live/sessions/{session_id}/fork",
+        "/live/sessions/{session_id}/content",
+        "/v1/live/sessions/{session_id}/content",
+    }
+)
 _TOKEN_COUNTING_SEGMENTS: Final[frozenset[str]] = frozenset({"count_tokens", "count-tokens"})
 _TOKEN_COUNTING_ACTION: Final = "countTokens"
 GEMINI_V1_ACTION_ROUTE: Final = re.compile(r"^/v1/models/(.*):(?:countTokens|generateContent|streamGenerateContent)$")
@@ -170,12 +182,26 @@ def is_proxy_credential_pass_through_route(route: str) -> bool:
     return any(route == prefix or route.startswith(prefix + "/") for prefix in _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES)
 
 
-def _live_session_action(route: str) -> str | None:
+def _live_session_route_action(route: str) -> str | None:
     tail: Final = next(
         (route.removeprefix(prefix) for prefix in _LIVE_SESSION_ROUTE_PREFIXES if route.startswith(prefix)), None
     )
     session_id, _, action = ("", "", "") if tail is None else tail.partition("/")
     return action if session_id and action and "/" not in action else None
+
+
+def _served_by_configured_pass_through(route: str) -> bool:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass_through_endpoints imports the auth stack
+        InitPassThroughEndpointHelpers,
+    )
+
+    return InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route)
+
+
+def _live_session_action(route: str) -> str | None:
+    """The Live control a route reaches, unless a configured pass-through outranks the built-in route for it."""
+    action: Final = _live_session_route_action(route)
+    return None if action is None or _served_by_configured_pass_through(route) else action
 
 
 def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object:
@@ -643,9 +669,16 @@ class RouteChecks:
         if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.litellm_native_routes.value):
             return True
 
+        outranked_live_controls: Final[frozenset[str]] = (
+            _NATIVE_LIVE_SESSION_CONTROL_ROUTES
+            if _live_session_route_action(route) is not None and _served_by_configured_pass_through(route)
+            else frozenset()
+        )
         # fuzzy match routes like "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ"
         # Check for routes with placeholders or wildcard patterns
         for openai_route in LiteLLMRoutes.openai_routes.value:
+            if openai_route in outranked_live_controls:
+                continue
             # Replace placeholders with regex pattern
             # placeholders are written as "/threads/{thread_id}"
             if "{" in openai_route:

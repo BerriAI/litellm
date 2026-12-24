@@ -56,6 +56,7 @@ class _OwnedSession:
     session: _LiveSession
     expires_at: int
     retained_until: int | None
+    team_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +73,13 @@ class _AdmittedSession:
     provider_session: Mapping[str, object]
 
 
+def _session_owner(user_api_key_dict: UserAPIKeyAuth) -> str:
+    """The caller a session token belongs to: its virtual key, or for a caller with no key (a JWT) its user."""
+    if user_api_key_dict.token:
+        return user_api_key_dict.token
+    return f"user:{user_api_key_dict.user_id}" if user_api_key_dict.user_id else ""
+
+
 def _session_token(session: _LiveSession, user_api_key_dict: UserAPIKeyAuth, *, stored: bool = False) -> str:
     now: Final = int(time.time())
     return encrypt_value_helper(
@@ -81,7 +89,8 @@ def _session_token(session: _LiveSession, user_api_key_dict: UserAPIKeyAuth, *, 
                 "session_id": session.session_id,
                 "model": session.model,
                 "deployment_id": session.deployment_id,
-                "key": user_api_key_dict.token or "",
+                "key": _session_owner(user_api_key_dict),
+                "team": user_api_key_dict.team_id,
                 "expires_at": now + _LIVE_SESSION_TOKEN_TTL_SECONDS,
                 **({"retained_until": now + _LIVE_SESSION_RETENTION_SECONDS} if stored else {}),
             },
@@ -113,13 +122,17 @@ def _owned_session(
         return None
     if retained_until is not None and not isinstance(retained_until, int):
         return None
+    team_id: Final = payload.get("team") if "team" in payload else user_api_key_dict.team_id
+    if team_id is not None and not isinstance(team_id, str):
+        return None
     token_key: Final = payload.get("key")
-    if not token_key or (token_key != user_api_key_dict.token and not any_owner):
+    if not token_key or (token_key != _session_owner(user_api_key_dict) and not any_owner):
         return None
     return _OwnedSession(
         session=_LiveSession(session_id=session_id, model=model, deployment_id=deployment_id),
         expires_at=expires_at,
         retained_until=retained_until,
+        team_id=team_id,
     )
 
 

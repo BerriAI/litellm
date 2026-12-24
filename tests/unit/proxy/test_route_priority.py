@@ -14,6 +14,7 @@ from litellm.proxy.route_priority import (
     configured_pass_through_routes_first,
     hot_routes_first,
     shadowed_by_builtin_claim,
+    yields_to_configured_pass_through,
 )
 from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 
@@ -270,3 +271,52 @@ def test_shadowed_by_builtin_claim_is_false_for_an_unrelated_prefix():
     builtin: Final = _builtin("/typesafe/{endpoint:path}", "builtin")
 
     assert shadowed_by_builtin_claim("/other/{subpath:path}", (builtin,)) is False
+
+
+def _yielding(path: str, name: str) -> Route:
+    return Route(path, yields_to_configured_pass_through(_endpoint(name)), methods=["GET"])
+
+
+def test_a_configured_catch_all_takes_the_subpaths_of_a_builtin_that_yields_to_it() -> None:
+    fixed: Final = _builtin("/zeta/{session_id}/other", "fixed")
+    yielding: Final = _yielding("/zeta/{session_id}/hangup", "yielding")
+    configured: Final = _configured("/zeta/{subpath:path}", "configured")
+
+    reordered: Final = configured_pass_through_routes_first([fixed, yielding, configured], [fixed, yielding])
+
+    assert _dispatch(reordered, "GET", "/zeta/a/hangup") is configured.endpoint
+    assert _dispatch(reordered, "GET", "/zeta/a/other") is fixed.endpoint
+
+
+def test_a_configured_catch_all_under_a_different_prefix_leaves_a_yielding_builtin_alone() -> None:
+    yielding: Final = _yielding("/zeta/{session_id}/hangup", "yielding")
+    configured: Final = _configured("/omega/{subpath:path}", "configured")
+
+    reordered: Final = configured_pass_through_routes_first([yielding, configured], [yielding])
+
+    assert _dispatch(reordered, "GET", "/zeta/a/hangup") is yielding.endpoint
+
+
+def test_shadowed_by_builtin_claim_is_true_only_over_a_builtin_that_yields() -> None:
+    assert shadowed_by_builtin_claim("/zeta/{subpath:path}", (_yielding("/zeta/{session_id}/hangup", "y"),)) is True
+    assert shadowed_by_builtin_claim("/zeta/{subpath:path}", (_builtin("/zeta/{session_id}/hangup", "b"),)) is False
+
+
+@pytest.mark.parametrize(
+    ("method", "action"),
+    [("POST", "accept"), ("POST", "reject"), ("POST", "refer"), ("POST", "hangup"), ("POST", "fork"), ("GET", "content")],
+)
+def test_a_pass_through_configured_on_the_live_sessions_path_keeps_every_live_control_under_it(
+    method: str, action: str
+) -> None:
+    from litellm.proxy.realtime_endpoints.live_session_controls import router
+
+    builtin: Final = tuple(router.routes)
+    endpoint: Final = _endpoint("configured")
+    setattr(endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+    configured: Final = Route("/v1/live/sessions/{subpath:path}", endpoint, methods=["GET", "POST"])
+
+    reordered: Final = configured_pass_through_routes_first([*builtin, configured], builtin)
+
+    assert _dispatch(reordered, method, f"/v1/live/sessions/live_abc/{action}") is endpoint
+    assert _dispatch(reordered, method, f"/live/sessions/live_abc/{action}") is not endpoint
