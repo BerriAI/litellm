@@ -1957,6 +1957,25 @@ def test_region_pinned_bedrock_converse_rows_carry_their_base_rows_capabilities(
     assert list(chain.from_iterable(_capabilities_missing_from_one_side(prices, key, base) for key, base in rows)) == []
 
 
+def _bedrock_claude_reasoning_and_context_params(model: str) -> Mapping[str, object]:
+    optional_params: Final = litellm.get_optional_params(
+        model=model,
+        custom_llm_provider="bedrock",
+        reasoning_effort="max",
+        context_management={"edits": [{"type": "clear_tool_uses_20250919"}]},
+    )
+    return MappingProxyType(
+        {key: optional_params.get(key) for key in ("thinking", "output_config", "context_management")}
+    )
+
+
+def test_india_sonnet_5_6_profile_maps_reasoning_effort_and_context_management_like_the_us_profile() -> None:
+    india: Final = _bedrock_claude_reasoning_and_context_params("in.anthropic.claude-sonnet-5-6")
+
+    assert india == _bedrock_claude_reasoning_and_context_params("us.anthropic.claude-sonnet-5-6")
+    assert india["output_config"] == {"effort": "max"}
+
+
 def test_vertex_deepseek_maas_rows_leave_room_for_input_in_the_shared_context_window(prices: CostMap) -> None:
     rows: Final = {
         key: row for key, row in prices.items() if row.get("litellm_provider") == "vertex_ai-deepseek_models"
