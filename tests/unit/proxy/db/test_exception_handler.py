@@ -1025,6 +1025,7 @@ _NOT_ACCEPTING_CONNECTIONS: Final = (
     _connector_error("the database system is not yet accepting connections"),
     _connector_error("the database system is not accepting connections"),
     _connector_error("the database system is in recovery mode"),
+    _connector_error('database "litellm" is not currently accepting connections'),
     _localized_error("57P03"),
     _batched_postgres_error("57P03", "the database system is starting up"),
     EngineRequestError(

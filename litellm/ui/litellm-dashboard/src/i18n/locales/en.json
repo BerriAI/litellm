@@ -733,71 +733,91 @@
     "discovery": {
       "title": "Discovered",
       "registered": "Registered",
-      "source": "Source",
-      "all": "All sources",
-      "status": "Status",
-      "listed": "Listed",
-      "missing": "No longer listed",
-      "refresh": "Refresh",
+      "search": "Search agents or accounts",
+      "views": {
+        "all": "All",
+        "unmatched": "Unmatched",
+        "removed": "Removed"
+      },
+      "accounts": "Accounts",
+      "accountsFailed_one": "Accounts, {{count}} failed",
+      "accountsFailed_other": "Accounts, {{count}} failed",
       "sync": "Sync",
-      "next": "Next",
-      "agent": "Agent",
-      "registration": "LiteLLM registration",
-      "revoked": "Access unavailable",
-      "loading": "Loading inventory",
-      "empty": "No agents in this view",
+      "syncAccount": "Sync {{name}}",
+      "pause": "Pause",
+      "resume": "Resume",
       "scanning": "Scanning",
-      "queued": "Eligible at {{time}}",
-      "lastSuccess": "Last success {{time}}",
-      "retry": "Provider retry after {{time}}",
-      "noFreshResults": "No fresh scan results yet.",
-      "unknown": "Unknown. Refresh inventory to check registration.",
-      "staleInventory": "No fresh sources. Showing the last known inventory.",
-      "previous": "Showing previous results for {{source}} ({{state}}).",
-      "missingCoverage_one": "{{count}} no longer listed in fresh results ({{covered}} of {{total}} sources)",
-      "missingCoverage_other": "{{count}} no longer listed in fresh results ({{covered}} of {{total}} sources)",
-      "coverage_one": "{{count}} agent in fresh results ({{covered}} of {{total}} sources)",
-      "coverage_other": "{{count}} agents in fresh results ({{covered}} of {{total}} sources)",
-      "seen": "Observed from {{start}} to {{end}}",
-      "since": "Missing since {{time}}",
-      "retiredSource": "{{name}} (retired)",
-      "registeredAs": "Registered as {{names}}",
+      "off": "Scanning is off",
+      "turnOn": "Turn on",
+      "columns": {
+        "agent": "Agent",
+        "account": "Account",
+        "litellmAgent": "LiteLLM agent",
+        "lastSeen": "Last seen",
+        "actions": "Actions"
+      },
+      "noneFound": "None found",
+      "possible": "Possible",
+      "unchecked": "Couldn't check",
       "versioned": "{{name}} (version {{version}})",
       "listSeparator": ", ",
-      "notRegistered": "No matching registration",
-      "reason": {
-        "lookup_unavailable": "Unknown. Registration lookup unavailable",
-        "unresolved_registration": "Unknown. Could not rule out: {{names}}",
-        "stale_source": "Unknown. Stale source"
+      "add": "Add",
+      "addAgent": "Add {{name}}",
+      "actionsFor": "Actions for {{name}}",
+      "copyId": "Copy ID",
+      "copied": "ID copied",
+      "openAgent": "Open agent",
+      "ago": {
+        "now": "just now",
+        "minutes": "{{count}} min ago",
+        "hours": "{{count}} h ago",
+        "days": "{{count}} d ago"
       },
-      "stale": {
-        "stopped": "Stopped",
+      "status": {
+        "synced": "Synced {{ago}}",
+        "syncing": "Syncing",
         "paused": "Paused",
-        "retired": "Retired",
-        "never_scanned": "Waiting for the first scan",
-        "failed": "Last scan failed",
-        "cancelled": "Last scan cancelled",
-        "overdue": "Scan overdue",
-        "awaiting_resume": "Waiting for a scan after Resume"
+        "neverSynced": "Not synced yet",
+        "cancelled": "Sync cancelled",
+        "throttled": "Rate limited, retrying at {{time}}",
+        "autoPaused": {
+          "limit": "Paused: too many agents",
+          "crash": "Paused: sync keeps crashing"
+        }
       },
       "failure": {
-        "denied": "The cloud denied access",
-        "throttled": "The cloud limited the request rate",
-        "timeout": "The scan timed out",
-        "invalid": "The cloud returned an invalid response",
-        "scope": "The configured account or project was not found or did not match",
-        "limit": "The scan exceeded a size limit",
-        "crash": "The scan stopped unexpectedly",
-        "internal": "The proxy could not complete the scan",
-        "transient": "The cloud was temporarily unavailable"
+        "denied": "Access denied",
+        "throttled": "Rate limited",
+        "timeout": "Sync timed out",
+        "invalid": "Unreadable reply from the cloud",
+        "scope": "Account or project not found",
+        "limit": "Too many agents",
+        "crash": "Sync crashed",
+        "internal": "Gateway error",
+        "transient": "Cloud unavailable"
       },
+      "queued": "Will sync at {{time}}",
       "errors": {
-        "invalid_input": "Invalid request. Refresh to start over.",
-        "scanning_stopped": "Scanning is stopped.",
-        "source_inactive": "This source is not active.",
-        "unknown_source": "Unknown source. Refresh to see all sources.",
-        "inventory_changed": "Inventory changed. Refresh to continue.",
-        "unavailable": "Discovery unavailable. Refresh to retry."
+        "invalid_input": "The gateway rejected the request",
+        "scanning_stopped": "Scanning is off",
+        "source_inactive": "This account is paused",
+        "source_changed": "The account changed. Try again.",
+        "credential": "The saved credential can't be used",
+        "unknown_source": "This account no longer exists",
+        "inventory_changed": "The list changed. Try again.",
+        "unavailable": "Can't reach the gateway"
+      },
+      "revoked": "You no longer have access",
+      "empty": {
+        "noAccounts": "No cloud accounts yet",
+        "noAccountsHint": "Connect one with the API.",
+        "docs": "Read the docs",
+        "noAgents": "No agents found",
+        "allMatched": "Every agent is matched",
+        "noRemoved": "No removed agents",
+        "noMatch": "No matching agents",
+        "scanning": "Scanning your accounts",
+        "scanFailed": "Couldn't scan your accounts"
       }
     },
     "killSwitchConfig": {
@@ -957,7 +977,6 @@
         "issuer": {
           "label": "Trusted Okta Authorization Server",
           "required": "Select a trusted authorization server",
-          "autonomousRequiresCustom": "Choose a custom authorization server for autonomous execution.",
           "placeholder": "Select the gateway's trusted authorization server",
           "noneAvailable": "Add a trusted Okta issuer with an audience, agent_identity_provider: okta and okta_org to the gateway JWT settings.",
           "description": "Choose a custom authorization server for agent access tokens. An org authorization server is for delegated ID-JAG redemption."
@@ -1232,7 +1251,8 @@
       "toasts": {
         "loadFailed": "Failed to load agent information",
         "updated": "Agent updated successfully",
-        "updateFailed": "Failed to update agent"
+        "updateFailed": "Failed to update agent",
+        "updateFailedWithError": "Failed to update agent: {{error}}"
       },
       "notFound": "Agent not found",
       "backToList": "Back to Agents List",
@@ -5368,11 +5388,15 @@
         "unattributed": "Per-router records differ from recorded savings by {{amount}}, for example history from before per-router tracking, so the baseline comparison is unavailable",
         "actualSpend": {
           "label": "Actual auto-router spend",
-          "tooltip": "Auto-routed spend in the range, including classification costs, for complexity and Switchyard routers. Adaptive and quality routers are excluded. Baseline is this spend plus recorded savings."
+          "tooltip": "Auto-routed spend in the range, including classification costs, for complexity and Switchyard routers. Adaptive and quality routers are excluded. Baseline is the spend on compared requests plus recorded savings."
         },
         "llmSpend": "LLM spend",
         "classificationCost": "Classification cost",
         "breakdownUnavailable": "Breakdown unavailable because some usage predates classification-cost tracking.",
+        "comparedSpend": {
+          "label": "Spend on compared requests",
+          "tooltip": "Requests with no savings estimate count toward actual spend but not toward the comparison. Baseline is this spend plus recorded savings."
+        },
         "baselineSpend": "Estimated baseline spend"
       },
       "caching": {
@@ -5398,7 +5422,7 @@
         "loading": "Loading auto-router usage...",
         "forbidden": "Auto-router usage is visible to proxy admin roles only",
         "unavailable": "Auto-router usage is unavailable right now",
-        "savingsNote": "Savings and spend count requests on the selected UTC days. Actual spend covers every request on complexity and Switchyard routers, including LLM classification cost. Baseline is actual spend plus recorded savings, so savings can be zero or negative.",
+        "savingsNote": "Savings and spend count requests on the selected UTC days. Actual spend covers every request on complexity and Switchyard routers, including LLM classification cost. Baseline is the spend on compared requests plus recorded savings, so savings can be zero or negative.",
         "sessionNote": "Session metrics cover every session that overlaps the range, including its turns outside the range."
       },
       "metrics": {
@@ -14158,6 +14182,10 @@
     },
     "connectionStatus": {
       "title": "Connection Status",
+      "signInAfterSave": {
+        "title": "Tools can't be loaded before the server is saved",
+        "description": "Save it, ask a proxy admin to give you access to it, then open it and pick Authorize on the MCP Tools tab."
+      },
       "incomplete": {
         "title": "Complete required fields to test connection",
         "description": "Fill in URL, Transport, and Authentication to test MCP server connection"
@@ -14259,6 +14287,7 @@
         "oauthAuthorized": "OAuth authorization successful! Please click 'Create MCP Server' to save the configuration.",
         "created": "MCP Server created successfully",
         "submittedForReview": "MCP Server submitted for admin review",
+        "askProxyAdmin": "Try another name, or ask a proxy admin to add this server.",
         "submittedForReviewDescription": "Once an admin approves it, the server will appear in your MCP Servers list.",
         "createFailed": "Error creating MCP Server: {{reason}}",
         "submitFailed": "Error submitting MCP Server: {{reason}}"
@@ -14322,9 +14351,9 @@
       }
     },
     "serverEdit": {
+      "roleNotice": "Your roles let you change some of these settings. The others are read only.",
       "toasts": {
         "conflict": "Someone changed a setting you edited. Reopen the server to review the latest settings before saving.",
-        "hiddenValue": "The value of {{names}} is hidden, so this edit cannot keep it. Type the value again before saving.",
         "noChanges": "Nothing to save",
         "browserTokenHeld": "Token held for this browser session. Tools can now be loaded and configured; the token is not saved to LiteLLM.",
         "oauthAuthorized": "OAuth authorization successful! Please click 'Update MCP Server' to save the credentials.",
@@ -14821,7 +14850,8 @@
         "toolSearch": "Tool Search",
         "networkSettings": "Network Settings",
         "submitted": "Submitted MCPs",
-        "liveConnections": "Live Connections"
+        "liveConnections": "Live Connections",
+        "activity": "Activity"
       },
       "searchPlaceholder": "Search by name, alias, URL, or ID",
       "resultCount": "{{shown}} of {{total}} servers",
@@ -14876,6 +14906,8 @@
       "card": {
         "transport": "Transport:",
         "submittedBy": "Submitted by:",
+        "addressHidden": "Address hidden",
+        "addressMayBeCut": "Part of the address may be hidden. Then only a proxy admin can approve.",
         "rejectionReason": "Rejection reason: {{reason}}"
       },
       "errors": {
@@ -14885,6 +14917,7 @@
         "rulesSaved": "Submission rules saved",
         "rulesSaveFailed": "Failed to save submission rules",
         "approved": "MCP server \"{{serverName}}\" approved",
+        "proxyAdminApproves": "A proxy admin has to approve this one. Its name may already be in use, or it has a setting or address your role can't approve.",
         "approveFailed": "Failed to approve MCP server",
         "rejected": "MCP server \"{{serverName}}\" rejected",
         "rejectFailed": "Failed to reject MCP server"
@@ -15849,6 +15882,37 @@
       "changeToEveryone": "Change to everyone",
       "changeToGroups_one": "Change to {{count}} group",
       "changeToGroups_other": "Change to {{count}} groups"
+    },
+    "activityTab": {
+      "title": "Tool calls",
+      "description": "Every MCP tool call made through the gateway. Arguments and results are not shown.",
+      "refresh": "Refresh",
+      "loading": "Loading tool calls...",
+      "empty": "No tool calls to show.",
+      "loadMore": "Load more",
+      "range": {
+        "label": "Time range",
+        "days_one": "Last {{count}} day",
+        "days_other": "Last {{count}} days"
+      },
+      "status": {
+        "all": "All statuses",
+        "success": "Success",
+        "failure": "Failure"
+      },
+      "filters": {
+        "user": "User ID",
+        "server": "Server name or ID",
+        "tool": "Tool name"
+      },
+      "columns": {
+        "time": "Time",
+        "user": "User",
+        "server": "Server",
+        "tool": "Tool",
+        "status": "Status",
+        "error": "Error"
+      }
     }
   },
   "mcpTools": {
@@ -21040,10 +21104,12 @@
       "addSubmit": "Add Credential"
     },
     "userConnectionsPanel": {
-      "disconnected": "GitHub Copilot disconnected",
-      "disconnectFailed": "Failed to disconnect GitHub Copilot",
+      "claudeConnected": "Linked to Claude Code",
+      "claudeConnect": "Run lite credentials connect --claude-code with this credential name in your terminal.",
+      "disconnected": "Account disconnected",
+      "disconnectFailed": "Failed to disconnect account",
       "title": "Your connections",
-      "description": "Credentials that use your own account. Connect once, and your requests to models on that credential use your own access.",
+      "description": "Manage connections for your own account. Claude Code keeps its login on your device.",
       "credential": "Credential",
       "provider": "Provider",
       "status": "Status",
@@ -22529,7 +22595,8 @@
       },
       "tabs": {
         "users": "Users",
-        "defaultSettings": "Default User Settings"
+        "defaultSettings": "Default User Settings",
+        "roles": "Roles"
       },
       "defaultSettingsLoading": "Loading default user settings",
       "deleteModal": {
@@ -22708,6 +22775,16 @@
         "memberRole": "Member Role",
         "submit": "Add to Team",
         "submitting": "Adding..."
+      },
+      "roles": {
+        "title": "Roles",
+        "none": "No roles assigned",
+        "add": "Add Role",
+        "remove": "Remove {{name}}",
+        "unknown": "Not available",
+        "licenseNeeded": "Adding a role needs an enterprise license.",
+        "unsupportedId": "Roles cannot be managed for this user ID.",
+        "name": "Role Name"
       }
     },
     "editView": {
@@ -22751,6 +22828,65 @@
       "actions": {
         "cancel": "Cancel",
         "save": "Save Changes"
+      }
+    },
+    "roles": {
+      "gone": "This role no longer exists.",
+      "intro": "Sets of permissions you give from a user's page. They apply while someone is signed in, never through API keys.",
+      "trusted": "Trusted",
+      "trustedHint": "Trusted permissions give real power over the gateway, so grant them with care.",
+      "loading": "Loading roles",
+      "builtIn": "Built in",
+      "delete": "Delete",
+      "columns": {
+        "role": "Role",
+        "type": "Type",
+        "permissions": "Permissions",
+        "actions": "Actions"
+      },
+      "deleteModal": {
+        "title": "Delete Role",
+        "message": "A role that users still hold cannot be deleted.",
+        "information": "Role Information"
+      },
+      "toasts": {
+        "notDeleted": "Role not deleted",
+        "deleted": "Deleted {{name}}",
+        "saved": "Saved {{name}}"
+      },
+      "create": "Create Role",
+      "edit": "Edit",
+      "licenseNeeded": "Creating a role needs an enterprise license.",
+      "editor": {
+        "createTitle": "Create Role",
+        "editTitle": "Edit Role",
+        "name": "Name",
+        "description": "Description",
+        "permissions": "Permissions",
+        "nameRequired": "Enter a name",
+        "changed": "This role changed while you were editing it. Reloading replaces what you typed with the saved version.",
+        "permissionsRequired": "Choose at least one permission",
+        "reload": "Reload Role",
+        "cancel": "Cancel",
+        "save": "Save",
+        "selected": "{{selected}} of {{total}}"
+      },
+      "title": "Roles",
+      "custom": "Custom",
+      "actions": "Open actions for {{name}}",
+      "view": "View",
+      "newer": "Added by a newer LiteLLM version",
+      "areas": {
+        "servers": "MCP servers",
+        "toolsets": "Toolsets",
+        "submissions": "Submissions",
+        "history": "Logs and history",
+        "guardrails": "Guardrails",
+        "other": "Other"
+      },
+      "empty": {
+        "title": "No roles yet",
+        "body": "Roles you can give to people appear here."
       }
     }
   },

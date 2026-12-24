@@ -6,7 +6,7 @@ from typing import Final
 
 import pytest
 import yaml
-from integration._support.client import Gateway, Scenario, object_value
+from integration._support.client import Gateway, Scenario
 from integration._support.database import write_rows
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
@@ -24,21 +24,31 @@ CODE: Final = "def apply_guardrail(inputs, request_data, input_type):\n    retur
 TEST_CODE: Final[dict[str, JsonValue]] = {"custom_code": CODE, "test_input": {"texts": ["hello"]}}
 
 
+def _proxy(
+    session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory, environment: dict[str, str]
+) -> AbstractContextManager[Gateway]:
+    return owned_proxy(
+        session_gateway,
+        tmp_path_factory.mktemp("proxy"),
+        environment,
+        config=_config_that_may_call_a_local_vendor(tmp_path_factory.mktemp("config")),
+        state=OwnedState.SHARED_WITH_WORKER,
+    )
+
+
 @pytest.fixture(scope="module")
 def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway, ...]]:
-    config: Final = _config_that_may_call_a_local_vendor(tmp_path_factory.mktemp("config"))
-
-    def proxy(name: str) -> AbstractContextManager[Gateway]:
-        return owned_proxy(
-            session_gateway,
-            tmp_path_factory.mktemp(name),
-            ROLES_ON,
-            config=config,
-            state=OwnedState.SHARED_WITH_WORKER,
-        )
-
-    with proxy("first") as first, proxy("second") as second:
+    with (
+        _proxy(session_gateway, tmp_path_factory, ROLES_ON) as first,
+        _proxy(session_gateway, tmp_path_factory, ROLES_ON) as second,
+    ):
         yield first, second
+
+
+@pytest.fixture(scope="module")
+def roles_off(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    with _proxy(session_gateway, tmp_path_factory, {}) as proxy:
+        yield proxy
 
 
 def _config_that_may_call_a_local_vendor(directory: Path) -> Path:
@@ -69,13 +79,14 @@ def _team_guardrail(scenario: Scenario, proxy: Gateway, api_base: str) -> str:
 def _answers(proxy: Gateway, key: str, guardrail: str, **headers: str) -> tuple[int, ...]:
     applied: Final[dict[str, JsonValue]] = {"guardrail_name": guardrail, "text": "hello"}
     return tuple(
-        proxy.request("POST", path, body, key=key, headers=headers).status_code
-        for path, body in (
-            ("/guardrails/test_custom_code", TEST_CODE),
-            ("/apply_guardrail", applied),
-            ("/guardrails/apply_guardrail", applied),
-        )
+        proxy.request("POST", path, applied, key=key, headers=headers).status_code
+        for path in ("/apply_guardrail", "/guardrails/apply_guardrail")
     )
+
+
+def _code_answer(proxy: Gateway, key: str, **headers: str) -> tuple[int, JsonValue]:
+    answer: Final = proxy.request("POST", "/guardrails/test_custom_code", TEST_CODE, key=key, headers=headers)
+    return answer.status_code, answer.json()["error"]
 
 
 def _elsewhere(proxy: Gateway, key: str) -> tuple[int, ...]:
@@ -91,7 +102,7 @@ def _elsewhere(proxy: Gateway, key: str) -> tuple[int, ...]:
 
 
 @pytest.mark.parametrize("user_role", ["internal_user", "proxy_admin_viewer"])
-def test_guardrail_test_opens_the_two_test_routes_until_the_role_is_removed(
+def test_guardrail_test_opens_running_a_saved_guardrail_until_the_role_is_removed(
     scenario: Scenario, two_proxies: tuple[Gateway, ...], user_role: str
 ) -> None:
     first, second = two_proxies
@@ -107,6 +118,7 @@ def test_guardrail_test_opens_the_two_test_routes_until_the_role_is_removed(
         before: Final = _answers(first, key, guardrail)
         limited_before: Final = tuple(_answers(first, each, guardrail) for each in limited)
         elsewhere_before: Final = _elsewhere(first, key)
+        code_before: Final = _code_answer(first, key)
         assert set(before).isdisjoint({200})
 
         write_rows(CREATE_ROLE, (role_id, role_id, ["guardrail.test"], "admin", "admin"))
@@ -114,28 +126,28 @@ def test_guardrail_test_opens_the_two_test_routes_until_the_role_is_removed(
         write_rows(ASSIGN, (user_id, role_id, "admin"))
         scenario.cleanups.callback(write_rows, UNASSIGN, (user_id,))
 
-        assert (_answers(first, key, guardrail), _answers(second, key, guardrail)) == ((200,) * 3, (200,) * 3)
+        assert (_answers(first, key, guardrail), _answers(second, key, guardrail)) == ((200,) * 2, (200,) * 2)
+        assert (_code_answer(first, key), _code_answer(second, key)) == (code_before, code_before)
         assert tuple(_answers(first, each, guardrail) for each in limited) == limited_before
         assert _elsewhere(first, key) == elsewhere_before
 
-        acting: Final = _answers(first, first.key, guardrail, **{"X-LiteLLM-Impersonate-User": user_id})
-        assert acting[:2] == (200, 200)
+        acting: Final = {"X-LiteLLM-Impersonate-User": user_id}
+        assert _answers(first, first.key, guardrail, **acting)[0] == 200
+        assert _code_answer(first, first.key, **acting)[0] == code_before[0]
 
         write_rows(UNASSIGN, (user_id,))
         assert (_answers(second, key, guardrail), _answers(first, key, guardrail)) == (before, before)
 
 
-def test_a_role_changes_nothing_while_roles_are_off(scenario: Scenario, gateway: Gateway) -> None:
-    user_id: Final = scenario.user(user_role="internal_user")
-    key: Final = scenario.key(user_id=user_id)
-    before: Final = gateway.request("POST", "/guardrails/test_custom_code", TEST_CODE, key=key)
-    role_id: Final = f"tester-{uuid.uuid4().hex}"
-    write_rows(CREATE_ROLE, (role_id, role_id, ["guardrail.test"], "admin", "admin"))
-    scenario.cleanups.callback(write_rows, DELETE_ROLE, (role_id,))
-    write_rows(ASSIGN, (user_id, role_id, "admin"))
-    scenario.cleanups.callback(write_rows, UNASSIGN, (user_id,))
-    after: Final = gateway.request("POST", "/guardrails/test_custom_code", TEST_CODE, key=key)
-    assert (after.status_code, object_value(after.json()["error"])["message"]) == (
-        before.status_code,
-        object_value(before.json()["error"])["message"],
-    )
+def test_a_role_changes_nothing_while_roles_are_off(scenario: Scenario, roles_off: Gateway) -> None:
+    with wire_server(lambda _: Reply(body=b'{"action": "NONE"}')) as vendor:
+        guardrail: Final = _team_guardrail(scenario, roles_off, vendor.url)
+        user_id: Final = scenario.user(user_role="internal_user")
+        key: Final = signed_in(roles_off, scenario, user_id)
+        before: Final = _answers(roles_off, key, guardrail)
+        role_id: Final = f"tester-{uuid.uuid4().hex}"
+        write_rows(CREATE_ROLE, (role_id, role_id, ["guardrail.test"], "admin", "admin"))
+        scenario.cleanups.callback(write_rows, DELETE_ROLE, (role_id,))
+        write_rows(ASSIGN, (user_id, role_id, "admin"))
+        scenario.cleanups.callback(write_rows, UNASSIGN, (user_id,))
+        assert _answers(roles_off, key, guardrail) == before == (401, 401)
