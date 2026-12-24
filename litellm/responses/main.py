@@ -962,6 +962,11 @@ def _named_params(function: Callable[..., object]) -> frozenset[str]:
 def _extra_body_after_the_prompt_hook(
     returned_params: Mapping[str, object], request_kwargs: Mapping[str, object]
 ) -> Mapping[str, object] | None:
+    if any(
+        value is not None and as_str_mapping(value) is None
+        for value in (request_kwargs.get("extra_body"), returned_params.get("extra_body"))
+    ):
+        raise ValueError("The prompt manager set an extra_body that is not a JSON object")
     left_in_place: Final = as_str_mapping(request_kwargs.get("extra_body"))
     returned: Final = as_str_mapping(returned_params.get("extra_body"))
     if returned is None or returned is left_in_place:
@@ -984,6 +989,14 @@ def _params_the_prompt_hook_set(
             **({"extra_body": extra_body} if extra_body is not None or callers_extra_body is not None else {}),
         }
     )
+
+
+def _request_extra_body(
+    callers: dict[str, object] | None, prompt_params: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    if "extra_body" not in prompt_params or (callers is not None and as_str_mapping(callers) is None):
+        return callers
+    return as_str_mapping(prompt_params["extra_body"])
 
 
 def _with_prompt_values(callers: Mapping[str, object] | None, prompt_value: object) -> Mapping[str, object] | None:
@@ -2149,9 +2162,7 @@ def responses(
             )
         )
         _record_model_for_the_responses_agentic_loop(litellm_logging_obj, model, request_kwargs)
-        request_extra_body: Final = (
-            as_str_mapping(prompt_params["extra_body"]) if "extra_body" in prompt_params else extra_body
-        )
+        request_extra_body: Final = _request_extra_body(extra_body, prompt_params)
         tool_round_kwargs: Final = {
             **kwargs,
             **{key: value for key, value in prompt_params.items() if key in _PROMPT_FIELDS_THE_TOOL_ROUNDS_CARRY},

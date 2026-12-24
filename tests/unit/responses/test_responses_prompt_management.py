@@ -1113,21 +1113,32 @@ async def test_the_headers_and_timeout_a_prompt_manager_sets_reach_the_provider(
     assert (request.headers.get("x-template"), request.extensions["timeout"]["read"]) == ("on", 7.0)
 
 
+def _writes_a_string_extra_body(params: dict[str, object]) -> dict[str, object]:
+    params["extra_body"] = "not-an-object"
+    return params
+
+
+def _returns_a_string_extra_body(params: dict[str, object]) -> dict[str, object]:
+    return {**params, "extra_body": "not-an-object"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
-@pytest.mark.parametrize("with_prompt_manager", [True, False], ids=["prompt_manager", "no_prompt_manager"])
+@pytest.mark.parametrize(
+    "render",
+    [None, _leaves_extra_body_alone, _adds_a_tier_to_the_callers_extra_body_in_place],
+    ids=["no_prompt_manager", "untouched", "adds_a_key_in_place"],
+)
 @pytest.mark.parametrize("extra_body", ["not-an-object", ["not", "an", "object"]], ids=["string", "list"])
 async def test_an_extra_body_that_is_not_an_object_is_never_sent_without_it(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     extra_body: object,
-    with_prompt_manager: bool,
+    render: _ParamsRender | None,
     is_async: bool,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(
-        litellm, "callbacks", [_TemplatePromptManager(_leaves_extra_body_alone)] if with_prompt_manager else []
-    )
+    monkeypatch.setattr(litellm, "callbacks", [] if render is None else [_TemplatePromptManager(render)])
     upstream: Final = _mock_openai_responses(respx_mock)
     request: Final = {
         "input": "What is the weather in Bogota?",
@@ -1179,3 +1190,29 @@ async def test_the_emulated_file_search_round_carries_what_the_prompt_manager_se
         litellm.responses(**request)
 
     assert [round_kwargs.get("max_output_tokens") for round_kwargs in rounds] == [64]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize(
+    "render", [_writes_a_string_extra_body, _returns_a_string_extra_body], ids=["in_place", "returned"]
+)
+async def test_a_prompt_manager_extra_body_that_is_not_an_object_fails_the_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, render: _ParamsRender, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_TemplatePromptManager(render)])
+    upstream: Final = _mock_openai_responses(respx_mock)
+    request: Final = {
+        "input": "What is the weather in Bogota?",
+        "model": "gpt-4o",
+        "api_key": "<API_KEY>",
+        "prompt_id": "template",
+        "extra_body": {"tier": "caller"},
+        "litellm_logging_obj": _real_logging_obj(),
+    }
+
+    with pytest.raises(litellm.APIConnectionError, match="not a JSON object"):
+        await _send(request, is_async)
+
+    assert upstream.call_count == 0
