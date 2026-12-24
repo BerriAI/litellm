@@ -1,0 +1,154 @@
+from collections.abc import Mapping
+from typing import Final
+
+import httpx
+import pytest
+import respx
+
+import litellm
+from litellm import Router
+
+_OWN_KEY: Final = "sk-deployment-own"
+_MESSAGES: Final = [{"role": "user", "content": "Say ok"}]
+
+
+def _router(name: str, litellm_params: Mapping[str, object]) -> Router:
+    return Router(model_list=[{"model_name": name, "litellm_params": {"model": "*", **litellm_params}}])
+
+
+def _hosts_sent(secret: str) -> frozenset[str]:
+    return frozenset(
+        call.request.url.host
+        for call in respx.calls
+        if secret in str(call.request.url) or any(secret in value for value in call.request.headers.values())
+    )
+
+
+def _answer_unauthorized() -> None:
+    respx.route().mock(return_value=httpx.Response(401, json={"error": {"message": "unauthorized"}}))
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("name", "litellm_params", "requested", "resolved_provider"),
+    [
+        ("openai/*", {"api_key": _OWN_KEY}, "openai/anthropic/claude-haiku-5-5", "anthropic"),
+        ("openai/*", {"api_key": _OWN_KEY}, "openai/claude-haiku-5-5", "anthropic"),
+        ("openai/*", {"extra_headers": {"Authorization": f"Bearer {_OWN_KEY}"}}, "openai/claude-haiku-5-5", "anthropic"),
+        ("team-gateway/*", {"api_key": _OWN_KEY}, "team-gateway/gpt-5.4-mini", "openai"),
+        ("*", {"api_key": _OWN_KEY}, "claude-haiku-5-5", "anthropic"),
+    ],
+    ids=["nested-provider", "inferred-provider", "auth-header", "name-names-no-provider", "bare-catch-all"],
+)
+def test_bare_catch_all_refuses_to_send_its_own_credentials_to_a_provider_it_does_not_target(
+    name: str, litellm_params: Mapping[str, object], requested: str, resolved_provider: str
+) -> None:
+    _answer_unauthorized()
+
+    with pytest.raises(litellm.BadRequestError) as refused:
+        _router(name, litellm_params).completion(model=requested, messages=_MESSAGES, num_retries=0)
+
+    assert _hosts_sent(_OWN_KEY) == frozenset()
+    assert resolved_provider in str(refused.value)
+    assert "custom_llm_provider" in str(refused.value)
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("name", "litellm_params", "requested", "host"),
+    [
+        ("openai/*", {"api_key": _OWN_KEY}, "openai/gpt-5.4-mini", "api.openai.com"),
+        ("cohere/*", {"api_key": _OWN_KEY}, "cohere/command-a-03-2025", "api.cohere.com"),
+        (
+            "team-claude/*",
+            {"api_key": _OWN_KEY, "custom_llm_provider": "anthropic"},
+            "team-claude/claude-haiku-5-5",
+            "api.anthropic.com",
+        ),
+        (
+            "gw/*",
+            {"api_key": _OWN_KEY, "api_base": "http://gateway.test/v1"},
+            "gw/anthropic/claude-haiku-5-5",
+            "gateway.test",
+        ),
+    ],
+    ids=["targeted-provider", "provider-alias", "pinned", "own-api-base"],
+)
+def test_bare_catch_all_sends_its_own_credentials_to_the_provider_it_targets(
+    name: str, litellm_params: Mapping[str, object], requested: str, host: str
+) -> None:
+    _answer_unauthorized()
+
+    with pytest.raises(litellm.AuthenticationError):
+        _router(name, litellm_params).completion(model=requested, messages=_MESSAGES, num_retries=0)
+
+    assert _hosts_sent(_OWN_KEY) == frozenset({host})
+
+
+@respx.mock
+def test_bare_catch_all_without_its_own_key_sends_each_provider_its_env_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env-anthropic")
+    _answer_unauthorized()
+
+    with pytest.raises(litellm.AuthenticationError):
+        _router("*", {}).completion(model="claude-haiku-5-5", messages=_MESSAGES, num_retries=0)
+
+    assert _hosts_sent("sk-env-anthropic") == frozenset({"api.anthropic.com"})
+
+
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint", "request_fields"),
+    [
+        ("acompletion", {"model": "openai/anthropic/claude-haiku-5-5", "messages": _MESSAGES}),
+        ("aresponses", {"model": "openai/anthropic/claude-haiku-5-5", "input": "Say ok"}),
+        ("aembedding", {"model": "openai/cohere/embed-english-v3.0", "input": ["Say ok"]}),
+    ],
+)
+async def test_every_routed_endpoint_refuses_a_bare_catch_all_credential_for_another_provider(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, request_fields: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _answer_unauthorized()
+    router: Final = _router("openai/*", {"api_key": _OWN_KEY})
+
+    with pytest.raises(litellm.BadRequestError):
+        await getattr(router, endpoint)(**request_fields, num_retries=0)
+
+    assert _hosts_sent(_OWN_KEY) == frozenset()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_a_file_upload_fans_out_to_no_bare_catch_all_that_would_send_its_key_to_another_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx.route().mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "file-uploaded",
+                "object": "file",
+                "bytes": 8,
+                "created_at": 1,
+                "filename": "batch.jsonl",
+                "purpose": "batch",
+                "status": "processed",
+            },
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": "sk-picked", "weight": 1}},
+            {"model_name": "openai/*", "litellm_params": {"model": "*", "api_key": _OWN_KEY, "weight": 0}},
+        ]
+    )
+
+    await router.acreate_file(
+        model="openai/anthropic/claude-haiku-5-5", file=("batch.jsonl", b'{"a": 1}\n'), purpose="batch"
+    )
+
+    assert _hosts_sent("sk-picked") == frozenset({"api.openai.com"})
+    assert _hosts_sent(_OWN_KEY) == frozenset()

@@ -129,6 +129,7 @@ from litellm.router_utils.deployment_numbers import (
 )
 from litellm.router_utils.endpoint_eligibility import warn_on_unenforced_endpoint_flag
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import deployment_has_io_token_limits
+from litellm.router_utils.wildcard_credential_scope import own_credentials_refusal
 from litellm.types.router import (
     VALID_LITELLM_ENVIRONMENTS,
     CredentialLiteLLMParams,
@@ -2550,7 +2551,11 @@ class HostRegistry(HostModelInfo):
             for model in (self._core_pattern_router.route(model_id) or ())
             if self._core_deployment_usable_by_team(model, team_id)
         )
-        candidates: Final = team_models or global_models
+        candidates: Final = tuple(
+            model
+            for model in (team_models or global_models)
+            if own_credentials_refusal(model, self._core_get_deployment) is None
+        )
         if not candidates:
             return None
         deployment: Final = Deployment(**candidates[0])  # a pattern router holds stored entry dicts

@@ -64,6 +64,7 @@ from litellm.router_strategy.complexity_router.context_compaction import (
 )
 from litellm.router_utils.dynamic_queue_router import DynamicQueueRouter, bound_request_queue
 from litellm.router_utils.endpoint_eligibility import endpoint_for_call
+from litellm.router_utils.wildcard_credential_scope import own_credentials_refusal
 from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
 from litellm.vector_stores.search_query import store_search_params
 
@@ -1052,6 +1053,9 @@ def attempt_call(
 ) -> AttemptCall:
     """``authenticated`` is the request before a fallback's own params went over it, the only place the
     virtual key's cache controls are read from."""
+    credential_refusal: Final = own_credentials_refusal(deployment, core.configured_deployment)
+    if credential_refusal is not None:
+        raise credential_refusal
     params, merged_request, ignored = with_model_cache_controls(
         as_dict(deployment.get("litellm_params")), request, authenticated
     )
@@ -2860,7 +2864,11 @@ class RustEndpoints:
             batch_upload=is_batch_upload(request),
             batch_api=True,
         )
-        deployments: Final = list(healthy) if isinstance(healthy, Sequence) else [healthy]
+        deployments: Final = [
+            deployment
+            for deployment in (healthy if isinstance(healthy, Sequence) else (healthy,))
+            if own_credentials_refusal(as_dict(deployment), self._core.configured_deployment) is None
+        ]
         routing: Final = await self._target_routing(
             request,
             tuple(target for target in dict.fromkeys(target_model_names) if target != requested),

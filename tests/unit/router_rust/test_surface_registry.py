@@ -692,3 +692,25 @@ def test_a_cost_map_row_whose_mode_is_not_a_string_reports_the_group_one_without
         router.retire()
         for key in rows:
             litellm.model_cost.pop(key, None)
+
+
+@pytest.mark.parametrize(
+    ("requested", "credentials"),
+    [
+        ("openai/anthropic/claude-haiku-5-5", None),
+        ("openai/gpt-5.4-mini", {"api_key": "sk-deployment-own", "custom_llm_provider": "openai"}),
+    ],
+    ids=["another-provider", "the-named-provider"],
+)
+def test_bare_catch_all_credentials_resolve_only_for_the_provider_its_name_names(
+    requested: str, credentials: Mapping[str, str] | None
+) -> None:
+    router: Final = Router(
+        model_list=[{"model_name": "openai/*", "litellm_params": {"model": "*", "api_key": "sk-deployment-own"}}]
+    )
+
+    resolved: Final = router.registry().credentials(requested, form="with_provider")
+
+    assert (
+        resolved if resolved is None else {key: resolved.get(key) for key in ("api_key", "custom_llm_provider")}
+    ) == credentials
