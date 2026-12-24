@@ -342,6 +342,15 @@ def test_a_team_keys_descriptions_come_from_its_own_rows_when_a_model_group_alia
                     "description": "Team SQL helper",
                 },
             },
+            {
+                "model_name": "model_name_team-1_fast",
+                "litellm_params": {"model": "openai/gpt-5.4-nano"},
+                "model_info": {
+                    "team_id": "team-1",
+                    "team_public_model_name": "fast",
+                    "description": "Team row the alias hides",
+                },
+            },
         ],
         model_group_alias={"fast": "in-house-coder"},
     )

@@ -43,7 +43,7 @@ from functools import cache
 from itertools import accumulate, pairwise
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
@@ -616,9 +616,11 @@ _DESCRIPTIONS_LEFT_OUT: Final = (
     "past Codex's %d byte limit"
 )
 _DESCRIPTIONS_OVER_DISCOVERY_LIMIT: Final = (
-    "Codex model catalog left out every configured model_info.description to stay within %d bytes, the most "
-    "Codex 0.174 and newer reads from a catalog it discovers without model_catalog_url"
+    "Codex model catalog left out the %d longest configured model_info.description values to stay within %d bytes, "
+    "the most Codex 0.174 and newer reads from a catalog it discovers without model_catalog_url"
 )
+_Built = TypeVar("_Built")
+_DISCOVERY_SHORTENING_ROUNDS: Final = 3
 
 
 def _describes_any(rows: Sequence[CodexCatalogRow]) -> bool:
@@ -627,6 +629,59 @@ def _describes_any(rows: Sequence[CodexCatalogRow]) -> bool:
 
 def _without_descriptions(rows: Sequence[CodexCatalogRow]) -> tuple[CodexCatalogRow, ...]:
     return tuple(replace(row, description=None) for row in rows)
+
+
+def _without_longest_descriptions(rows: Sequence[CodexCatalogRow], excess: int) -> tuple[CodexCatalogRow, ...] | None:
+    """`rows` minus the fewest longest configured descriptions whose JSON adds up to `excess` bytes, or None
+    when all of them together fall short."""
+    sizes: Final = sorted(
+        ((len(_compact_json(row.description).encode()), index) for index, row in enumerate(rows) if row.description),
+        reverse=True,
+    )
+    totals: Final = accumulate(size for size, _ in sizes)
+    count: Final = next((taken for taken, total in enumerate(totals, start=1) if total >= excess), None)
+    if count is None:
+        return None
+    dropped: Final = frozenset(index for _, index in sizes[:count])
+    return tuple(replace(row, description=None) if index in dropped else row for index, row in enumerate(rows))
+
+
+def _dropped_count(before: Sequence[CodexCatalogRow], after: Sequence[CodexCatalogRow]) -> int:
+    return sum(1 for old, new in zip(before, after, strict=True) if old.description != new.description)
+
+
+def _shortened_to_discovery_limit(
+    rows: Sequence[CodexCatalogRow],
+    built: _Built,
+    build: Callable[[Sequence[CodexCatalogRow]], _Built],
+    json_of: Callable[[_Built], str],
+    rounds_left: int,
+) -> tuple[Sequence[CodexCatalogRow], _Built] | None:
+    """A JSON description's bytes overstate what leaving it out saves when Codex's own text takes its place, so a
+    round that falls short leaves out the longest of the rest, and the last round leaves out all of them."""
+    excess: Final = len(json_of(built).encode()) - CODEX_CATALOG_BYTE_LIMIT
+    if excess <= 0:
+        return rows, built
+    longest: Final = None if rounds_left == 0 else _without_longest_descriptions(rows, excess)
+    if longest is None:
+        return None
+    shortened: Final = longest if rounds_left > 1 else _without_descriptions(rows)
+    return _shortened_to_discovery_limit(shortened, build(shortened), build, json_of, rounds_left - 1)
+
+
+def _fitted_to_discovery_limit(
+    rows: Sequence[CodexCatalogRow],
+    built: _Built,
+    build: Callable[[Sequence[CodexCatalogRow]], _Built],
+    json_of: Callable[[_Built], str],
+) -> _Built:
+    fitted: Final = _shortened_to_discovery_limit(rows, built, build, json_of, _DISCOVERY_SHORTENING_ROUNDS)
+    if fitted is None:
+        return built
+    verbose_proxy_logger.warning(
+        _DESCRIPTIONS_OVER_DISCOVERY_LIMIT, _dropped_count(rows, fitted[0]), CODEX_CATALOG_BYTE_LIMIT
+    )
+    return fitted[1]
 
 
 def codex_catalog_byte_limit(client_version: str | None) -> int | None:
@@ -667,21 +722,26 @@ def codex_models_response_json(
     as a version too old for custom levels. A configured description never costs a model its place: when
     the same rows without their configured descriptions keep a model the catalog leaves out, every configured
     description is left out, while Codex's own text for a model it knows stays. With no byte
-    limit, configured descriptions are left out the same way when they alone push the body past
-    `CODEX_CATALOG_BYTE_LIMIT`, but only for a `client_version` of 0.174 or newer, which applies that limit to a
-    catalog it discovers without `model_catalog_url`. `fit_discovery_limit=False` keeps them for a catalog
-    Codex reads from a `model_catalog_json` file, which no Codex limits.
+    limit, when configured descriptions push the body past `CODEX_CATALOG_BYTE_LIMIT` for a `client_version` of 0.174
+    or newer, which applies that limit to a catalog it discovers without `model_catalog_url`, the longest are left
+    out until it fits, else all of them. `fit_discovery_limit=False` keeps them for a catalog Codex reads from a
+    `model_catalog_json` file, which no Codex limits.
     """
     drivable: Final = tuple(row for row in rows if _codex_can_drive(row.id, row.mode))
     body: Final = _response_body(drivable, stock, instructions, byte_limit, alias_defaults, client_version)
     discovery_limited: Final = fit_discovery_limit and _limits_discovery(client_version)
     if not _describes_any(drivable) or not _may_drop_descriptions(body, byte_limit, discovery_limited):
         return body
+    if byte_limit is None:
+        return _fitted_to_discovery_limit(
+            drivable,
+            body,
+            lambda shortened: _response_body(shortened, stock, instructions, None, alias_defaults, client_version),
+            lambda built: built.json,
+        )
     plain: Final = _response_body(
         _without_descriptions(drivable), stock, instructions, byte_limit, alias_defaults, client_version
     )
-    if byte_limit is None:
-        return _within_discovery_limit(body, plain)
     displaced: Final = frozenset(plain.listed) - frozenset(body.listed)
     if not displaced:
         return body
@@ -703,13 +763,6 @@ def _may_drop_descriptions(body: CodexCatalogBody, byte_limit: int | None, disco
     if byte_limit is not None:
         return bool(body.left_out)
     return discovery_limited and _over_discovery_limit(body.json)
-
-
-def _within_discovery_limit(body: CodexCatalogBody, plain: CodexCatalogBody) -> CodexCatalogBody:
-    if _over_discovery_limit(plain.json):
-        return body
-    verbose_proxy_logger.warning(_DESCRIPTIONS_OVER_DISCOVERY_LIMIT, CODEX_CATALOG_BYTE_LIMIT)
-    return plain
 
 
 def _response_body(
@@ -756,8 +809,8 @@ def merged_codex_catalog(
 ) -> str | None:
     """`upstream_body`'s catalog with the `rows` it lacks added after its own models, cut to the byte limit the way
     `codex_models_response_json` cuts, so a configured description never costs an added model its place, and with
-    no byte limit never alone pushes the catalog past `CODEX_CATALOG_BYTE_LIMIT` for a `client_version` of 0.174 or
-    newer."""
+    no byte limit the longest configured descriptions left out the way it leaves them out for a `client_version` of
+    0.174 or newer."""
     try:
         top: Final = _JSON_OBJECT.validate_json(upstream_body)
         upstream: Final = _JSON_OBJECTS.validate_python(top.get("models"))
@@ -791,15 +844,14 @@ def merged_codex_catalog(
         return merged
     if not _describes_any(added) or not _over_discovery_limit(merged):
         return merged
-    plain: Final = _merged_json(
-        top,
-        upstream,
-        _added_models(_without_descriptions(added), stock, instructions, first_priority, client_version, None),
+    return _fitted_to_discovery_limit(
+        added,
+        merged,
+        lambda shortened: _merged_json(
+            top, upstream, _added_models(shortened, stock, instructions, first_priority, client_version, None)
+        ),
+        str,
     )
-    if _over_discovery_limit(plain):
-        return merged
-    verbose_proxy_logger.warning(_DESCRIPTIONS_OVER_DISCOVERY_LIMIT, CODEX_CATALOG_BYTE_LIMIT)
-    return plain
 
 
 def _merged_json(top: Mapping[str, object], upstream: Sequence[Mapping[str, object]], added: _AddedModels) -> str:

@@ -67,9 +67,9 @@ def configured_descriptions(
     include_all_teams: bool = False,
 ) -> Mapping[str, str]:
     """response_id -> the first non-empty `model_info.description` of an active deployment `team_id` may use,
-    read from the team's own deployments of the entry's public name, else the deployments named by it, else the
-    same two for a `model_group_alias` target, each source tried only when the one before has none. A wildcard route
-    keeps its own description, and the names it expands to have none. Entries with none are omitted."""
+    read the way the router resolves the name, a `model_group_alias` first, then the team's own deployments of the
+    name, else the shared ones, each source tried only when the one before has none. A wildcard route keeps its own
+    description, and the names it expands to have none. Entries with none are omitted."""
     if llm_router is None:
         return MappingProxyType({})
     registry: Final = llm_router.registry()
@@ -117,12 +117,12 @@ def _description(
     include_all_teams: bool,
 ) -> str | None:
     target: Final = resolve_model_group_alias(aliases, lookup_id)
-    sources: Final = (
-        lambda: _team_rows(registry, team_positions, lookup_id, team_id),
-        lambda: tuple(registry.deployments(lookup_id, source="named") or ()),
-        lambda: () if target is None else _team_rows(registry, team_positions, target, team_id),
-        lambda: () if target is None else tuple(registry.deployments(lookup_id, source="alias", team_id=team_id) or ()),
+    shared: Final = (
+        (lambda: tuple(registry.deployments(lookup_id, source="named") or ()))
+        if target is None
+        else (lambda: tuple(registry.deployments(lookup_id, source="alias", team_id=team_id) or ()))
     )
+    sources: Final = (lambda: _team_rows(registry, team_positions, target or lookup_id, team_id), shared)
     found: Final = (_first_description(_usable(registry, source(), team_id, include_all_teams)) for source in sources)
     return next((description for description in found if description is not None), None)
 

@@ -627,16 +627,27 @@ def _rows_just_under_the_discovery_limit() -> tuple[CodexCatalogRow, ...]:
 
 
 _DISCOVERY_LIMITED_VERSIONS: Final = (
-    pytest.param("0.170.0", "d" * 1_000, id="0.170.0_reads_any_size"),
-    pytest.param("0.174.0-alpha.5", "d" * 1_000, id="0.174.0-alpha.5_reads_any_size"),
-    pytest.param("0.174.0-alpha.6", None, id="0.174.0-alpha.6_limits_discovery"),
-    pytest.param("0.174.0", None, id="0.174.0_limits_discovery"),
+    pytest.param("0.170.0", False, id="0.170.0_reads_any_size"),
+    pytest.param("0.174.0-alpha.5", False, id="0.174.0-alpha.5_reads_any_size"),
+    pytest.param("0.174.0-alpha.6", True, id="0.174.0-alpha.6_limits_discovery"),
+    pytest.param("0.174.0", True, id="0.174.0_limits_discovery"),
 )
 
 
-@pytest.mark.parametrize(("client_version", "description"), _DISCOVERY_LIMITED_VERSIONS)
+def _assert_descriptions_fit_what_discovery_reads(body: str, limits_discovery: bool, count: int) -> None:
+    descriptions: Final = _descriptions(body)[-count:]
+    kept: Final = descriptions.count("d" * 1_000)
+    assert kept + descriptions.count(None) == count
+    if not limits_discovery:
+        assert (kept, len(body.encode()) > CODEX_CATALOG_BYTE_LIMIT) == (count, True)
+        return
+    assert len(body.encode()) <= CODEX_CATALOG_BYTE_LIMIT
+    assert 0 < kept < count
+
+
+@pytest.mark.parametrize(("client_version", "limits_discovery"), _DISCOVERY_LIMITED_VERSIONS)
 def test_without_a_byte_limit_descriptions_pass_what_discovery_reads_only_for_a_codex_that_reads_any_size(
-    client_version: str, description: str | None
+    client_version: str, limits_discovery: bool
 ) -> None:
     rows: Final = _rows_just_under_the_discovery_limit()
 
@@ -645,8 +656,34 @@ def test_without_a_byte_limit_descriptions_pass_what_discovery_reads_only_for_a_
     )
 
     assert (len(body.listed), body.left_out) == (len(rows), ())
-    assert (len(body.json.encode()) > CODEX_CATALOG_BYTE_LIMIT) is (description is not None)
-    assert _descriptions(body.json) == [description] * len(rows)
+    _assert_descriptions_fit_what_discovery_reads(body.json, limits_discovery, len(rows))
+
+
+_ONE_OVERSIZED: Final = (
+    *(_row(f"model-{index}", description=f"About model-{index}") for index in range(5)),
+    _row("model-huge", description="d" * CODEX_CATALOG_BYTE_LIMIT),
+)
+
+
+@pytest.mark.parametrize(("client_version", "limits_discovery"), _DISCOVERY_LIMITED_VERSIONS)
+def test_one_oversized_description_is_the_only_one_left_out_for_a_codex_that_limits_discovery(
+    client_version: str, limits_discovery: bool
+) -> None:
+    upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
+    expected: Final = [
+        None if limits_discovery and row.id == "model-huge" else row.description for row in _ONE_OVERSIZED
+    ]
+
+    direct: Final = codex_models_response_json(
+        _ONE_OVERSIZED, stock=_STOCK, instructions=_PROMPT, byte_limit=None, client_version=client_version
+    )
+    merged: Final = merged_codex_catalog(
+        upstream, _ONE_OVERSIZED, stock=_STOCK, instructions=_PROMPT, byte_limit=None, client_version=client_version
+    )
+
+    assert _descriptions(direct.json) == expected
+    assert merged is not None
+    assert _descriptions(merged)[1:] == expected
 
 
 def test_without_a_byte_limit_descriptions_stay_when_the_catalog_fits_what_discovery_reads() -> None:
@@ -659,9 +696,9 @@ def test_without_a_byte_limit_descriptions_stay_when_the_catalog_fits_what_disco
     assert _descriptions(body.json) == ["d" * 1_000] * len(rows)
 
 
-@pytest.mark.parametrize(("client_version", "description"), _DISCOVERY_LIMITED_VERSIONS)
+@pytest.mark.parametrize(("client_version", "limits_discovery"), _DISCOVERY_LIMITED_VERSIONS)
 def test_without_a_byte_limit_merged_descriptions_pass_what_discovery_reads_only_for_a_codex_that_reads_any_size(
-    client_version: str, description: str | None
+    client_version: str, limits_discovery: bool
 ) -> None:
     upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
     rows: Final = _rows_just_under_the_discovery_limit()
@@ -670,10 +707,9 @@ def test_without_a_byte_limit_merged_descriptions_pass_what_discovery_reads_only
         upstream, rows, stock=_STOCK, instructions=_LARGE_PROMPT, byte_limit=None, client_version=client_version
     )
 
-    assert (len(merged.encode()) > CODEX_CATALOG_BYTE_LIMIT) is (description is not None)
-    assert [(entry["slug"], entry.get("description")) for entry in json.loads(merged)["models"][1:]] == [
-        (row.id, description) for row in rows
-    ]
+    assert merged is not None
+    assert [entry["slug"] for entry in json.loads(merged)["models"][1:]] == [row.id for row in rows]
+    _assert_descriptions_fit_what_discovery_reads(merged, limits_discovery, len(rows))
 
 def test_priority_is_listing_order():
     entries = _models(_row("gpt-6-sol"), _row("mystery"), _row("gpt-5.5"))
