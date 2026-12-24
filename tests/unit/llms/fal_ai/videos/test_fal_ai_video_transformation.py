@@ -111,6 +111,55 @@ async def test_mirelo_spend_covers_every_sample(
     assert video._hidden_params["response_cost"] == pytest.approx(0.5 * billed_seconds)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_params", "sent_duration", "billed_seconds"),
+    [
+        ({"seconds": "2.125"}, "2.125", 2.125),
+        ({"seconds": 4.25}, "4.25", 4.25),
+        ({"duration": "2.125"}, "2.125", 2.125),
+        ({"duration": 6.375}, 6.375, 6.375),
+        ({"seconds": "4"}, "4", 4.0),
+        ({"seconds": 4.0}, "4", 4.0),
+        ({"duration": 4}, 4, 4.0),
+    ],
+)
+async def test_fractional_duration_is_sent_and_billed_as_given(
+    monkeypatch: pytest.MonkeyPatch,
+    request_params: dict[str, object],
+    sent_duration: str | float,
+    billed_seconds: float,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    router: Final = litellm.Router(
+        num_retries=0,
+        model_list=[
+            {
+                "model_name": "loop",
+                "litellm_params": {
+                    "model": "fal_ai/minimax/h3-max/text-to-video/loop",
+                    "api_key": "synthetic-fal-key",
+                    "output_cost_per_second": 0.5,
+                },
+            }
+        ],
+    )
+    with respx.mock:
+        upstream: Final = respx.post("https://queue.fal.run/minimax/h3-max/text-to-video/loop").mock(
+            return_value=httpx.Response(200, json={"request_id": "fractional-loop"})
+        )
+        video: Final = await router.avideo_generation(model="loop", prompt="clip", **request_params)
+    assert json.loads(upstream.calls.last.request.content)["duration"] == sent_duration
+    assert video.usage == {"duration_seconds": billed_seconds}
+    assert video._hidden_params["response_cost"] == pytest.approx(0.5 * billed_seconds)
+
+
+def test_integer_duration_models_still_receive_whole_seconds() -> None:
+    mapped: Final = FalAIVideoConfig().map_openai_params({"seconds": "6.5"}, H3_REFERENCE_MODEL, False)
+    assert mapped == {"duration": 6}
+
+
 @pytest.mark.parametrize("drop_params", [False, True])
 @pytest.mark.parametrize(
     "model",
@@ -412,7 +461,7 @@ class TestFalAIVideoTransformation:
         assert mapped["resolution"] == "768P"
         assert mapped["image_url"] == url
         assert "reference_image_urls" not in mapped
-        assert mapped["duration"] == "5"
+        assert mapped["duration"] == "5.5"
 
     def test_map_openai_params_sends_h3_max_turbo_reference_as_image_list(self) -> None:
         url: Final = "https://example.com/image.png"

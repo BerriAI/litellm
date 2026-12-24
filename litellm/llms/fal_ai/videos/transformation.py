@@ -160,9 +160,12 @@ def _duration_value(value: object) -> str | None:
         return None
     number: Final = value.strip().removesuffix("s") if isinstance(value, str) else value
     try:
-        return str(int(float(number)))
-    except (TypeError, ValueError, OverflowError):
+        seconds: Final = float(number)
+    except (TypeError, ValueError):
         return None
+    if not math.isfinite(seconds):
+        return None
+    return str(int(seconds)) if seconds.is_integer() else str(seconds)
 
 
 def _cost_map_entry(model: str) -> Mapping[str, object]:
@@ -490,7 +493,7 @@ class FalAIVideoConfig(BaseVideoConfig):
                 else MappingProxyType({"duration": int(profile.default_duration)})
             )
         return MappingProxyType(
-            {"duration": int(duration) if profile.integer_duration else f"{duration}{profile.duration_suffix}"}
+            {"duration": int(float(duration)) if profile.integer_duration else f"{duration}{profile.duration_suffix}"}
         )
 
     def validate_environment(
