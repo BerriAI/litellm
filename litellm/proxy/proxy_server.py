@@ -614,6 +614,7 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
 from litellm.proxy.common_utils.anthropic_error_payload import (
     anthropic_error_json_response,
     anthropic_internal_server_error_response,
+    anthropic_validation_error_response,
     uses_anthropic_error_envelope,
 )
 from litellm.proxy.common_utils.cache_invalidation_pubsub import publish_cache_invalidation
@@ -2978,6 +2979,8 @@ async def otel_request_validation_exception_handler(request: Request, exc: Reque
     otlp_response: Final = tracing_endpoints.otlp_error_response(request, 422)
     if otlp_response is not None:
         return otlp_response
+    if uses_anthropic_error_envelope(request):
+        return anthropic_validation_error_response(request, public_errors)
     return JSONResponse(status_code=422, content={"detail": public_errors})
 
 

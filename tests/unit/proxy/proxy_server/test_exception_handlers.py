@@ -461,6 +461,7 @@ _ANTHROPIC_VERSION_GATED_PATHS: Final = (
     "/claude_code_gateway/v1/models",
     "/v1/models/claude-haiku-5-5",
     "/models/claude-haiku-5-5",
+    "/v1/models/anthropic.claude-haiku-5-5-v1:0",
     "/v1/skills",
     "/v1/skills/skill_01AbCdEf",
 )
@@ -490,7 +491,17 @@ async def test_an_anthropic_sdk_route_answers_errors_in_the_shape_its_caller_ask
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ("/v1/skillsets", "/v1/model/info", "/v1/chat/completions"))
+@pytest.mark.parametrize(
+    "path",
+    (
+        "/v1/skillsets",
+        "/v1/model/info",
+        "/v1/chat/completions",
+        "/v1/models/gemini-2.5-flash:generateContent",
+        "/v1/models/gemini-2.5-flash:streamGenerateContent",
+        "/models/gemini-2.5-flash:countTokens",
+    ),
+)
 async def test_a_route_outside_the_anthropic_sdk_surface_keeps_the_openai_envelope_with_anthropic_version(
     path: str,
 ) -> None:
@@ -662,6 +673,28 @@ async def test_otel_request_validation_exception_handler_returns_422_detail():
     assert body == {"detail": [{"type": "missing", "loc": ["body", "model"], "msg": "field required"}]}
 
 
+@pytest.mark.asyncio
+async def test_a_bad_query_value_from_an_anthropic_client_answers_the_anthropic_invalid_request_error() -> None:
+    errors: Final = [
+        {"type": "int_parsing", "loc": ["query", "limit"], "msg": "Input should be a valid integer", "input": "abc"}
+    ]
+    request: Final = _make_request(path="/v1/skills", headers=_ANTHROPIC_VERSION)
+
+    anthropic: Final = await otel_request_validation_exception_handler(request, RequestValidationError(errors))
+    openai: Final = await otel_request_validation_exception_handler(
+        _make_request(path="/v1/skills"), RequestValidationError(errors)
+    )
+
+    assert (anthropic.status_code, openai.status_code) == (422, 422)
+    assert json.loads(anthropic.body) == {
+        "type": "error",
+        "error": {"type": "invalid_request_error", "message": "query.limit: Input should be a valid integer"},
+    }
+    assert json.loads(openai.body) == {
+        "detail": [{"type": "int_parsing", "loc": ["query", "limit"], "msg": "Input should be a valid integer"}]
+    }
+
+
 _SUBMITTED_PASSWORD: Final = "hunter2-Sup3rSecret!"
 _PASSWORD_LEAKING_ERRORS: Final = (
     {
@@ -695,6 +728,21 @@ async def test_otel_request_validation_exception_handler_never_echoes_the_submit
 
     assert response.status_code == 422
     assert json.loads(response.body) == {"detail": list(_PUBLIC_ERRORS)}
+    assert _SUBMITTED_PASSWORD.encode() not in response.body
+
+
+@pytest.mark.asyncio
+async def test_a_validation_error_to_an_anthropic_client_never_echoes_the_submitted_body() -> None:
+    request: Final = _make_request(path="/v1/models", headers=_ANTHROPIC_VERSION)
+
+    response: Final = await otel_request_validation_exception_handler(
+        request, RequestValidationError(list(_PASSWORD_LEAKING_ERRORS))
+    )
+
+    assert response.status_code == 422
+    assert json.loads(response.body)["error"]["message"] == (
+        "body.new_password: Field required; body.password: Value error, password cannot be set via /user/new"
+    )
     assert _SUBMITTED_PASSWORD.encode() not in response.body
 
 

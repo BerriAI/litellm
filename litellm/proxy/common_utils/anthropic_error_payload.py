@@ -1,7 +1,7 @@
 """Auth, budget and model-access failures are raised by ``user_api_key_auth`` before the Messages
 handler runs, so the central handlers pick the Anthropic envelope from the request route."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
@@ -18,13 +18,14 @@ from litellm.anthropic_interface.exceptions import (
 )
 from litellm.litellm_core_utils.core_helpers import http_response_status
 from litellm.proxy._types import ModelAccessDeniedProxyException, ProxyException
-from litellm.proxy.auth.auth_utils import get_request_route
+from litellm.proxy.auth.auth_utils import get_request_route, is_google_native_model_route
 from litellm.proxy.common_utils.error_body_call_id import error_body_call_id
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
     openai_error_type_for_status,
     sendable_headers,
 )
+from litellm.proxy.common_utils.validation_error_body import ValidationErrorDetail
 
 ANTHROPIC_MESSAGES_ROUTES: Final[frozenset[str]] = frozenset(
     {
@@ -58,7 +59,7 @@ def uses_anthropic_error_envelope(request: Request) -> bool:
     route: Final = get_request_route(request)
     if route in ANTHROPIC_MESSAGES_ROUTES or route.startswith(ANTHROPIC_PASS_THROUGH_PREFIX):
         return True
-    if "anthropic-version" not in request.headers:
+    if "anthropic-version" not in request.headers or is_google_native_model_route(route):
         return False
     return any(_is_at_or_under(route, root) for root in ANTHROPIC_VERSIONED_ROUTES)
 
@@ -178,6 +179,17 @@ def anthropic_error_json_response(exc: ProxyException, request: Request) -> JSON
 
 def anthropic_handler_error_json_response(exc: ProxyException, request: Request) -> JSONResponse:
     return _anthropic_json_response(exc, request, anthropic_handler_error_content)
+
+
+def anthropic_validation_error_response(request: Request, errors: Sequence[ValidationErrorDetail]) -> JSONResponse:
+    message: Final = "; ".join(f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in errors)
+    content: Final = AnthropicExceptionMapping.transform_to_anthropic_error(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        raw_message=message or "The request is invalid.",
+        request_id=request.headers.get("x-request-id"),
+        error_type="invalid_request_error",
+    )
+    return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, content=content)
 
 
 def anthropic_internal_server_error_response(request: Request) -> JSONResponse:

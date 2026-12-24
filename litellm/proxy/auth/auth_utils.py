@@ -3258,8 +3258,12 @@ _GOOGLE_NATIVE_MODEL_ROUTE: Final = re.compile(
 )
 
 
+def is_google_native_model_route(route: str) -> bool:
+    return _GOOGLE_NATIVE_MODEL_ROUTE.match(route) is not None
+
+
 def google_native_path_model(request: Request, route: str) -> str | None:
-    if _GOOGLE_NATIVE_MODEL_ROUTE.match(route) is None:
+    if not is_google_native_model_route(route):
         return None
     model: Final = (read_request_path_params(request) or {}).get(GOOGLE_NATIVE_MODEL_PATH_PARAM)
     return model if isinstance(model, str) and model else None
