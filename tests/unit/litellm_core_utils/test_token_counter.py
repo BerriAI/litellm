@@ -5324,3 +5324,16 @@ def test_token_counter_never_counts_less_than_the_echoed_reasoning_content(
     both_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_both])
 
     assert both_count >= reasoning_count
+
+
+def test_token_counter_counts_reasoning_content_once_beside_blocks_with_no_thinking_text() -> None:
+    reasoning: Final = "Let me check every single detail carefully before answering the question."
+    with_reasoning: Final = {"role": "assistant", "content": "Done.", "reasoning_content": reasoning}
+    with_redacted: Final = {
+        **with_reasoning,
+        "thinking_blocks": [{"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIw"}],
+    }
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_redacted]) == token_counter_new(
+        model="anthropic/kimi-k3", messages=[with_reasoning]
+    )
