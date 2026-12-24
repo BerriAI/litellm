@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy import chat_endpoints, proxy_server
 from litellm.proxy._types import (
     UI_TEAM_ID,
+    LiteLLM_ObjectPermissionTable,
     LiteLLM_UserTable,
     LitellmUserRoles,
     ProxyException,
@@ -148,6 +149,38 @@ async def test_chat_mcp_rejects_ungranted_server_selection(monkeypatch: pytest.M
     with pytest.raises(HTTPException) as denied:
         await chat_endpoints._registered_toolsets(request, auth, ("ungranted",))
     assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_chat_mcp_tool_call_runs_the_granted_tool_and_returns_its_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.mcp_server import rest_endpoints as mcp
+    from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    async def find(query: str) -> str:
+        return f"found {query}"
+
+    lookup: Final = MCPServer(server_id="lookup", name="lookup", transport=MCPTransport.http, spec_path="/catalog.yaml")
+    monkeypatch.setitem(mcp.global_mcp_server_manager.registry, lookup.server_id, lookup)
+    global_mcp_tool_registry.register_tool(
+        name="lookup-find",
+        description="Find",
+        input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
+        handler=find,
+    )
+    auth: Final = UserAPIKeyAuth(
+        api_key="sk-lookup",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="lookup", mcp_servers=["lookup"]),
+    )
+    request: Final = Request({"type": "http", "method": "POST", "path": "/vercel-ai/chat", "headers": []})
+    try:
+        (toolset,) = await chat_endpoints._registered_toolsets(request, auth, ("lookup",))
+        (tool,) = await toolset.tools()
+        assert await tool.execute(json.dumps({"query": "renewals"})) == "found renewals"
+    finally:
+        global_mcp_tool_registry.unregister_tools_with_prefix("lookup-")
 
 
 def test_a2a_chat_rejects_even_empty_mcp_selection(monkeypatch: pytest.MonkeyPatch) -> None:
