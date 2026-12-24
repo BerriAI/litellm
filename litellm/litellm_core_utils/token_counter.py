@@ -2704,6 +2704,26 @@ def messages_contain_input_audio_content_blocks(messages: object) -> bool:
     return next(_input_audio_blocks(messages), None) is not None
 
 
+_ANTHROPIC_BLOCKS_COUNTED_BELOW_THEIR_BILL: Final = frozenset(
+    {
+        "tool_search_tool_result",
+        "advisor_tool_result",
+        "mcp_tool_listing",
+        "container_upload",
+        "connector_text",
+        "mid_conv_system",
+        "browser_state",
+    }
+)
+
+
+def messages_contain_anthropic_blocks_counted_below_their_bill(messages: object) -> bool:
+    """Whether ``messages`` carries an Anthropic block whose bill holds what the local count cannot see, such as the
+    advice Anthropic decrypts or the prompt it renders around a browser state."""
+    blocks: Final = (block.get("type") for block in _counted_blocks(messages))
+    return any(block_type in _ANTHROPIC_BLOCKS_COUNTED_BELOW_THEIR_BILL for block_type in blocks)
+
+
 def batch_entry_contains_input_audio_content_blocks(entry: Mapping[str, object]) -> bool:
     """True when a batch input row's ``body.messages`` carries an ``input_audio`` block."""
     body: Final = as_str_mapping(entry.get("body"))

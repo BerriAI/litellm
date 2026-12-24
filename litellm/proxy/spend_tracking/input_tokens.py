@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.deployment_pricing import (
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_media_for_tpm
 from litellm.litellm_core_utils.token_counter import (
     deployment_openai_model,
+    messages_contain_anthropic_blocks_counted_below_their_bill,
     messages_contain_input_audio_content_blocks,
     pdf_page_pricing,
     reads_pdf_pages,
@@ -289,8 +290,11 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
                 )
             except ValueError:
                 return _count_text_tokens(model=model, text=messages)
-            # this reservation prices audio tokens at the text rate, so audio keeps the larger serialized reservation
-            if messages_contain_input_audio_content_blocks(messages):
+            # this reservation prices audio at the text rate and counts these Anthropic blocks below their bill, so
+            # both keep the larger serialized reservation they held before the counter could read them
+            if messages_contain_input_audio_content_blocks(
+                messages
+            ) or messages_contain_anthropic_blocks_counted_below_their_bill(messages):
                 return max(counted, _count_text_tokens(model=model, text=messages))
             return counted
         if "prompt" in request_body:
