@@ -566,6 +566,25 @@ async def test_a_dict_fallback_whose_stream_broke_is_tried_again_once_the_next_t
     assert [call.kwargs["model"] for call in host.calls] == ["openai/a", "openai/a", "openai/b", "openai/a"]
 
 
+async def test_a_dict_fallback_whose_stream_keeps_breaking_stops_at_max_fallbacks(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    breaks: Final = chat_stream(error=server_error(), leading_role_chunk=True)
+    host.answer("openai/a", *[breaks] * 8)
+    host.answer("openai/b", *[server_error()] * 8)
+    core = build(make_core, fallbacks=[{"a": [{"model": "a", "max_tokens": 24}, "b"]}])
+    with pytest.raises(litellm.InternalServerError):
+        _ = await collect_texts(await open_stream(core))
+    assert [call.kwargs["model"] for call in host.calls] == [
+        "openai/a",
+        "openai/a",
+        "openai/b",
+        "openai/a",
+        "openai/b",
+        "openai/a",
+    ]
+
+
 async def test_a_dict_fallback_whose_stream_broke_is_tried_again_after_an_overflow_before_a_stream(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:

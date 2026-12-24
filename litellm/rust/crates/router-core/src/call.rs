@@ -144,14 +144,23 @@ impl FallbackChain {
         first.into_iter().chain(last).collect()
     }
 
+    /// The targets the chain tried, without the one that may have cleared unless it is the
+    /// newest: a stream that fails on it again names it as the target it ran as.
     fn attempted_targets(&self) -> Vec<FallbackTarget> {
-        self.attempted
+        let targets: Vec<FallbackTarget> = self
+            .attempted
             .iter()
             .filter_map(|tried| match tried {
                 Tried::Target(target) => Some(target.clone()),
                 Tried::Order(..) | Tried::Failover(..) => None,
             })
-            .filter(|target| self.may_have_cleared.as_ref() != Some(target))
+            .collect();
+        let newest = targets.len().saturating_sub(1);
+        targets
+            .into_iter()
+            .enumerate()
+            .filter(|(at, target)| *at == newest || self.may_have_cleared.as_ref() != Some(target))
+            .map(|(_, target)| target)
             .collect()
     }
 }
