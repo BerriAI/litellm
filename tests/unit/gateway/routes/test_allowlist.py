@@ -149,7 +149,9 @@ def test_appgw_sends_every_gateway_only_llm_api_route_to_the_gateway(route: str)
 
 
 @pytest.mark.parametrize("endpoint", ("mcp", "authorize", "token", "register"))
-@pytest.mark.parametrize("name", (*_MCP_PRESET_NAMES, "openai_docs", "vertex_search", "watsonx_tools", "chat_history"))
+@pytest.mark.parametrize(
+    "name", (*_MCP_PRESET_NAMES, "openai_docs", "vertex_search", "watsonx_tools", "chat_history", "video_tools")
+)
 def test_appgw_routes_every_mcp_server_like_the_other_controllers(name: str, endpoint: str) -> None:
     path: Final = f"/{name}/{endpoint}"
     assert _routed_to_gateway_by_appgw(path) == _routed_to_gateway_by_chart_prefix(path)
