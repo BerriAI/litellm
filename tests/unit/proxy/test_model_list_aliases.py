@@ -527,15 +527,23 @@ async def test_a_key_lists_its_no_default_models_team_s_alias_to_a_model_the_key
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("team_models", [["no-default-models"], ["gpt-4.1"]])
+@pytest.mark.parametrize(
+    ("key_models", "listed"),
+    [
+        (["gpt-4.1-mini"], ["b"]),
+        (["a", "gpt-4.1-mini"], ["b"]),
+        (["a"], []),
+    ],
+)
 async def test_a_team_alias_chat_leaves_at_another_team_alias_is_not_listed(
-    router: Router, team_models: list[str]
+    router: Router, team_models: list[str], key_models: list[str], listed: list[str]
 ) -> None:
     caller: Final = _team_member(
-        models=["gpt-4.1-mini"], team_models=team_models, team_model_aliases={"a": "b", "b": "gpt-4.1-mini"}
+        models=key_models, team_models=team_models, team_model_aliases={"a": "b", "b": "gpt-4.1-mini"}
     )
 
-    assert await _v1_models(caller) == ["b"]
-    assert list(await _model_group_rows(caller)) == ["b"]
+    assert await _v1_models(caller) == listed
+    assert list(await _model_group_rows(caller)) == listed
     with pytest.raises(HTTPException) as retrieval:
         await proxy_server.model_info(model_id="a", user_api_key_dict=caller)
     assert retrieval.value.status_code == 404

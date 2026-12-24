@@ -682,6 +682,7 @@ from litellm.proxy.common_utils.model_listing_utils import (
     label_entries,
     team_alias_lookup,
     unlisted_alias_targets,
+    without_aliases_chat_cannot_finish,
 )
 from litellm.proxy.common_utils.openai_endpoint_utils import (
     remove_sensitive_info_from_deployment,
@@ -21450,7 +21451,10 @@ def _listing_with_aliases_to_unpaused_models(
     lookup_by_name: Final = MappingProxyType(dict(described))
     shown_names: Final = frozenset(name for name, _ in (*listed_entries, *unpaused_public_entries))
     return (
-        *((name, lookup_by_name.get(name, lookup_id)) for name, lookup_id in listed_entries),
+        *(
+            (name, lookup_by_name.get(name, lookup_id))
+            for name, lookup_id in without_aliases_chat_cannot_finish(listed_entries, aliases, deployed)
+        ),
         *(entry for entry in described if entry[0] not in shown_names),
     )
 

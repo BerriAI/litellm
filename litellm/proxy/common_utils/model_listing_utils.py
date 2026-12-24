@@ -356,9 +356,22 @@ def alias_listing_entries(
     lookup_ids: Final = frozenset(lookup_by_response.values())
     retargeted: Final = tuple(
         (response_id, _listed_lookup_id(response_id, lookup_id, layers, lookup_by_response, lookup_ids, deployed))
-        for response_id, lookup_id in entries
+        for response_id, lookup_id in without_aliases_chat_cannot_finish(entries, aliases, deployed)
     )
     return (*retargeted, *_added_alias_entries(entries, aliases, layers, deployed))
+
+
+def without_aliases_chat_cannot_finish(
+    entries: Sequence[tuple[str, str]], aliases: CallerAliases, deployed: Container[str]
+) -> tuple[tuple[str, str], ...]:
+    """`entries` without the names `/chat/completions` leaves at a team alias that has no
+    `deployed` group of its own. It reads the team map once, so such a request has no model to
+    reach, whether or not the key holds the name."""
+    layers: Final = _alias_layers(aliases)
+    team_aliases: Final = alias_map(aliases.team)
+    return tuple(
+        entry for entry in entries if not _stops_at_an_undeployed_team_alias(entry[0], layers, team_aliases, deployed)
+    )
 
 
 def _stops_at_an_undeployed_team_alias(
