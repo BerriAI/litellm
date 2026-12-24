@@ -316,8 +316,8 @@ pub async fn model_group_info(
                     "providers".to_owned(),
                     Value::Array(vec![llm_provider.clone()]),
                 );
-                seed.insert("description".to_owned(), query.description.clone());
                 seed.extend(model_info.clone());
+                seed.insert("description".to_owned(), query.description.clone());
                 seed.insert(
                     "supports_continuation".to_owned(),
                     Value::Bool(
@@ -593,9 +593,65 @@ pub async fn model_listing_info(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use rstest::rstest;
     use serde_json::json;
 
     use super::*;
+
+    /// One deployment whose merged model info carries `description`, keeping the group seed it is
+    /// asked to build.
+    struct SeedRecorder {
+        description: Value,
+        seed: Mutex<Option<Map<String, Value>>>,
+    }
+
+    impl RegistryHost for SeedRecorder {
+        async fn find_model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
+            Ok(match lookup {
+                ModelInfoLookup::GroupDeployment { .. } => json!({
+                    "model_info": {"description": self.description},
+                    "litellm_model": "gpt-4",
+                    "llm_provider": "openai",
+                }),
+                ModelInfoLookup::GroupSeed { info } => {
+                    *self.seed.lock().unwrap() = Some(info.clone());
+                    json!({})
+                }
+                _ => json!({}),
+            })
+        }
+    }
+
+    #[rstest]
+    #[case::number(json!(12345))]
+    #[case::null(Value::Null)]
+    #[case::another_string(json!("A description the query did not choose"))]
+    #[tokio::test]
+    async fn the_group_seed_carries_the_description_the_query_chose(
+        #[case] deployment_description: Value,
+    ) {
+        let host = SeedRecorder {
+            description: deployment_description,
+            seed: Mutex::default(),
+        };
+        let query = GroupInfoQuery {
+            model_group: "reviewer".to_owned(),
+            user_facing_model_group_name: "reviewer".to_owned(),
+            description: json!("Fast default for code review"),
+            deployments: vec![json!({"model_name": "reviewer"})],
+            ..GroupInfoQuery::default()
+        };
+
+        model_group_info(&host, &query).await.unwrap();
+
+        let seed = host.seed.lock().unwrap().take().unwrap();
+        assert_eq!(
+            seed.get("description"),
+            Some(&json!("Fast default for code review"))
+        );
+    }
 
     #[test]
     fn coerce_token_limit_reads_python_ints() {

@@ -2215,6 +2215,55 @@ def test_model_group_info_description_from_model_info():
     assert result.description == "State-of-the-art language model."
 
 
+@pytest.mark.parametrize(
+    ("descriptions", "expected"),
+    [
+        ((12345, "Fast default for code review"), "Fast default for code review"),
+        ((None, 2024, "Fast default for code review"), "Fast default for code review"),
+        ((12345,), None),
+        (({"text": "nested"}, ["listed"]), None),
+    ],
+    ids=["number-then-string", "null-then-number-then-string", "number-only", "mapping-and-list-only"],
+)
+def test_model_group_info_description_is_the_first_string_one(
+    descriptions: tuple[object, ...], expected: str | None
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "reviewer",
+                "litellm_params": {"model": "gpt-4", "api_base": f"https://reviewer-{index}.example/v1"},
+                "model_info": {"description": description},
+            }
+            for index, description in enumerate(descriptions)
+        ]
+    )
+
+    info: Final = router.registry().group("reviewer")
+
+    assert info is not None
+    assert info.description == expected
+
+
+def test_model_group_info_warns_with_the_type_of_a_description_it_ignores(caplog: pytest.LogCaptureFixture) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "reviewer",
+                "litellm_params": {"model": "gpt-4", "api_base": "https://reviewer.example/v1"},
+                "model_info": {"description": 12345},
+            }
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        router.registry().group("reviewer")
+
+    warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "reviewer" in warnings[0] and "int" in warnings[0] and "12345" not in warnings[0]
+
+
 @pytest.mark.parametrize("chat_deployment_first", [True, False])
 def test_model_group_info_lists_batch_for_a_mixed_chat_and_batch_group(chat_deployment_first: bool):
     chat: Final = _azure_sku_deployment(

@@ -467,10 +467,14 @@ class HostModelInfo:
             self._team_deployments_named(team_id, model_group)
         )
         model_list: Final = self._core_get_model_list_of_routed_group(model_group, team_id)
-        description: Final[str | None] = next(
-            (d for d in (_configured_model_info(m).get("description") for m in model_list) if isinstance(d, str)),
-            None,
-        )
+        configured_descriptions: Final = tuple(_configured_model_info(m).get("description") for m in model_list)
+        description: Final[str | None] = next((d for d in configured_descriptions if isinstance(d, str)), None)
+        for ignored in (d for d in configured_descriptions if d is not None and not isinstance(d, str)):
+            verbose_router_logger.warning(
+                "model_info.description of a deployment of %s has type %s, not str, so the model group ignores it",
+                model_group,
+                type(ignored).__name__,
+            )
         # The wildcard check is asked only for a deployment that is not the group's by name.
         pattern_routes: Final = (
             not serves_team_deployments

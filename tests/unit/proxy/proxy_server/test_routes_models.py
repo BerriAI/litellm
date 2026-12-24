@@ -704,6 +704,30 @@ def test_codex_service_tiers_resolved_via_internal_team_key(client, auth_as, pat
     assert (entry["slug"], [tier["id"] for tier in entry["service_tiers"]]) == ("gpt-4-team", ["ultrafast"])
 
 
+@pytest.mark.parametrize("params", [{}, {"scope": "expand"}], ids=["default", "expanded"])
+def test_codex_catalog_lists_a_model_whose_configured_description_is_not_a_string(
+    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, params: Mapping[str, str]
+) -> None:
+    vllm: Final = {"model": "hosted_vllm/qa-local-coder", "api_base": "https://vllm.example/v1"}
+    router: Final = Router(
+        model_list=[
+            {"model_name": "numbered", "litellm_params": vllm, "model_info": {"description": 12345}},
+            {"model_name": "described", "litellm_params": vllm, "model_info": {"description": "A local coder"}},
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+
+    with auth_as():
+        response: Final = client.get("/v1/models", params={**params, "client_version": "0.180.0"})
+
+    assert response.status_code == 200, response.text
+    assert sorted(model["slug"] for model in response.json()["models"]) == ["described", "numbered"]
+
+
 OPENROUTER_BASE: Final = "https://openrouter.ai/api/v1"
 
 
