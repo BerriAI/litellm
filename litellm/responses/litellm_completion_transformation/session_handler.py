@@ -122,6 +122,29 @@ def _custom_tool_names_declared_in(proxy_server_request: Mapping[str, object] | 
     )
 
 
+def _offers_remote_mcp(proxy_server_request: Mapping[str, object] | None) -> bool:
+    tools: Final = as_object_list((proxy_server_request or {}).get("tools")) or ()
+    return any((as_str_mapping(tool) or {}).get("type") == "mcp" for tool in tools)
+
+
+def _with_only_the_newest_thinking_block(message: Message) -> Message:
+    """Claude rejects thinking blocks resent side by side once the remote MCP step between them is gone."""
+    blocks: Final = as_object_list(getattr(message, "thinking_blocks", None)) or ()
+    if len(blocks) < 2 or not message.tool_calls:
+        return message
+    provider_fields: Final = as_str_mapping(getattr(message, "provider_specific_fields", None))
+    return message.model_copy(
+        update={
+            "thinking_blocks": list(blocks[-1:]),
+            **(
+                {"provider_specific_fields": {**provider_fields, "thinking_blocks": list(blocks[-1:])}}
+                if provider_fields is not None and provider_fields.get("thinking_blocks")
+                else {}
+            ),
+        }
+    )
+
+
 def _custom_tool_names_by_turn(
     proxy_server_requests: Sequence[Mapping[str, object] | None],
 ) -> tuple[frozenset[str], ...]:
@@ -952,6 +975,7 @@ class ResponsesSessionHandler:
             _custom_tool_names_declared_in(proxy_server_request_dict)
             if custom_tool_names is None
             else custom_tool_names,
+            _offers_remote_mcp(proxy_server_request_dict),
         )
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
@@ -964,6 +988,7 @@ class ResponsesSessionHandler:
                 replay_tool_search=True,
                 tool_names=tool_names,
                 keep_tool_references=keep_tool_references,
+                request_has_remote_mcp=_offers_remote_mcp(proxy_server_request_dict),
             )
             input_before_blank_tail: Final = without_blank_user_tail(stored_input)
             inference_continues_the_blank_tail: Final = empty_user_turn_text == "" and len(
@@ -994,6 +1019,7 @@ class ResponsesSessionHandler:
         item_cache_control: bool,
         tool_call_provider_fields: bool,
         custom_tool_names: frozenset[str] = frozenset(),
+        request_has_remote_mcp: bool = False,
     ) -> Sequence[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -1015,6 +1041,7 @@ class ResponsesSessionHandler:
                 only_since_compaction=True,
                 replay_tool_search=True,
                 tool_names=tool_names,
+                request_has_remote_mcp=request_has_remote_mcp,
             )
         if not isinstance(stored_response, dict) or not stored_response:
             return ()
@@ -1027,7 +1054,11 @@ class ResponsesSessionHandler:
         )
         for message in chat_completion_messages:
             _normalize_redacted_tool_call_arguments(message, custom_tool_names)
-        return chat_completion_messages
+        return (
+            tuple(map(_with_only_the_newest_thinking_block, chat_completion_messages))
+            if request_has_remote_mcp
+            else chat_completion_messages
+        )
 
     @staticmethod
     async def get_proxy_server_request_from_spend_log(

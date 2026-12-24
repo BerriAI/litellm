@@ -2038,6 +2038,7 @@ class LiteLLMCompletionResponsesConfig:
         route_fills_empty_user_turns: Callable[[], bool] | None = None,
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
+        request_has_remote_mcp: bool | None = None,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2125,7 +2126,11 @@ class LiteLLMCompletionResponsesConfig:
             member_name=member_name,
             keep_tool_references=keep_tool_references,
             use_tool_call_cache=use_tool_call_cache,
-            request_has_remote_mcp=any(tool.get("type") == "mcp" for tool in request_tools or ()),
+            request_has_remote_mcp=(
+                any(tool.get("type") == "mcp" for tool in request_tools or ())
+                if request_has_remote_mcp is None
+                else request_has_remote_mcp
+            ),
         )
         try:
             converted: Final = (
