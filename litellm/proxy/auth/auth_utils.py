@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import math
 import os
 import re
 import sys
@@ -1759,7 +1760,7 @@ def normalize_request_route(route: str) -> str:
 _MAX_REQUEST_SIZE_MB_NUMBER: Final = TypeAdapter[int | float | None](int | Annotated[float, AllowInfNan(False)] | None)
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=1)
 def _max_request_size_mb_or_none(raw: float | str | None) -> int | float | None:
     try:
         limit: Final = _MAX_REQUEST_SIZE_MB_NUMBER.validate_python(raw)
@@ -1769,7 +1770,7 @@ def _max_request_size_mb_or_none(raw: float | str | None) -> int | float | None:
             "no global size limit until it is set to a number of MB."
         )
         return None
-    return limit if limit is not None and limit > 0 else None
+    return limit if limit is not None and 0 < limit * 1024 * 1024 < math.inf else None
 
 
 def _max_request_size_mb_setting(raw: object) -> int | float | None:

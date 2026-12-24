@@ -5202,7 +5202,7 @@ def test_raw_bytes_given_to_an_organization_member_request_model_raise_a_validat
 
 
 @pytest.mark.parametrize("premium_user", [True, False])
-@pytest.mark.parametrize("stored_limit", ["not-a-number", "inf"])
+@pytest.mark.parametrize("stored_limit", ["not-a-number", "inf", "1e303"])
 def test_a_non_numeric_max_request_size_mb_leaves_every_request_served(
     stored_limit: str, premium_user: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -5212,6 +5212,19 @@ def test_a_non_numeric_max_request_size_mb_leaves_every_request_served(
     client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
 
     assert client.get("/get_logo_url").status_code == 200
+
+
+def test_an_unlicensed_proxy_logs_nothing_about_a_non_numeric_max_request_size_mb(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {"max_request_size_mb": "unlicensed-limit-typo"})
+    monkeypatch.setattr(litellm.proxy.proxy_server, "premium_user", False)
+
+    client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+        assert client.get("/get_logo_url").status_code == 200
+
+    assert [record for record in caplog.records if "max_request_size_mb" in record.getMessage()] == []
 
 
 def test_a_quoted_max_request_size_mb_still_refuses_a_larger_request_body(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -7342,7 +7342,9 @@ async def test_a_non_numeric_max_request_size_mb_is_ignored_without_premium():
 
 
 @pytest.mark.asyncio
-async def test_a_non_numeric_max_request_size_mb_is_ignored_with_one_error_that_hides_the_value(caplog):
+async def test_a_non_numeric_max_request_size_mb_is_ignored_with_one_error_that_hides_the_value(
+    caplog: pytest.LogCaptureFixture,
+):
     stored_value: Final = "luna-limit-typo"
     with (
         patch("litellm.proxy.proxy_server.general_settings", {"max_request_size_mb": stored_value}),
@@ -7355,6 +7357,20 @@ async def test_a_non_numeric_max_request_size_mb_is_ignored_with_one_error_that_
     assert len(errors) == 1
     assert stored_value not in errors[0]
 
+
+@pytest.mark.asyncio
+async def test_a_non_numeric_max_request_size_mb_stored_again_after_a_fix_logs_again(
+    caplog: pytest.LogCaptureFixture,
+):
+    with (
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"),
+    ):
+        for stored_limit in ("luna-limit-relapse", "1", "luna-limit-relapse"):
+            with patch("litellm.proxy.proxy_server.general_settings", {"max_request_size_mb": stored_limit}):
+                await check_if_request_size_is_safe(request=_request_with_content_length(1024))
+    errors: Final = [record for record in caplog.records if "max_request_size_mb" in record.getMessage()]
+    assert len(errors) == 2
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stored_limit", ["0", "-1", 0, -1.5])
