@@ -7,25 +7,37 @@ import functools
 import itertools
 import os
 import re
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Final, TypeAlias, TypeVar
 
+from pydantic import TypeAdapter
+
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS
+from litellm.cost.shared.batch_rates import with_batch_rates
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
-from litellm.litellm_core_utils.llm_response_utils.get_api_base import configured_api_base
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import configured_api_base, deployment_server
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
+from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
 from litellm.llms.fireworks_ai.common_utils import FIREROUTER
+from litellm.llms.ollama.common_utils import server_reported_model_info
 from litellm.proxy._types import SpecialModelNames, UserAPIKeyAuth
-from litellm.proxy.common_utils.model_listing_utils import CallerAliases, alias_map, dispatched_model
-from litellm.proxy.common_utils.token_count_settings import cost_map_entry
+from litellm.proxy.auth.auth_checks import model_matches_any_wildcard_pattern_in_list
+from litellm.proxy.common_utils.model_listing_utils import (
+    CallerAliases,
+    TeamModelNameTranslator,
+    alias_map,
+    dispatched_model,
+)
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.responses.main import strip_responses_routing_prefix
 from litellm.router import Router
@@ -36,8 +48,13 @@ from litellm.types.utils import LlmProviders
 from litellm.utils import (
     AZURE_MODEL_PLACEHOLDER,
     ProviderConfigManager,
+    get_catalog_model_info,
+    get_model_info_for_call,
     get_valid_models,
+    looks_up_model_info_at_runtime,
     potential_model_names_in_lookup_order,
+    provider_lists_served_model_ids,
+    resolve_check_provider_endpoint,
 )
 
 LLM_PROVIDER_PREFIXES: Final = frozenset(llm_provider.value for llm_provider in LlmProviders)
@@ -105,16 +122,26 @@ _CREDENTIAL_LITELLM_PARAM_FIELDS = set(CredentialLiteLLMParams.model_fields)
 
 _MODEL_LISTING_POOL: Final = ThreadPoolExecutor(thread_name_prefix="litellm-model-listing")
 
+_MODEL_INFO_LOOKUP_POOL: Final = ThreadPoolExecutor(
+    max_workers=RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS, thread_name_prefix="litellm-model-info-lookup"
+)
+
 _PROVIDERS_LISTED_ONLY_THROUGH_A_DEPLOYMENT: Final = frozenset(
     {LlmProviders.OPENROUTER.value, LlmProviders.HOSTED_VLLM.value, LlmProviders.LITELLM_PROXY.value}
 )
 
 _Listed = TypeVar("_Listed")
+_Row = TypeVar("_Row", bound=Mapping[str, object])
 
 
 async def run_model_listing(listing: Callable[[], _Listed]) -> _Listed:
     context: Final = contextvars.copy_context()
     return await asyncio.get_running_loop().run_in_executor(_MODEL_LISTING_POOL, context.run, listing)
+
+
+async def run_model_info_lookup(lookup: Callable[[], _Listed]) -> _Listed:
+    context: Final = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(_MODEL_INFO_LOOKUP_POOL, context.run, lookup)
 
 
 def _check_wildcard_routing(model: str) -> bool:
@@ -138,32 +165,51 @@ def get_provider_models(provider: str, litellm_params: LiteLLM_Params | None = N
     if provider == "*":
         return get_valid_models(litellm_params=litellm_params)
 
-    if provider in litellm.models_by_provider:
-        provider_models: Final = get_valid_models(custom_llm_provider=provider, litellm_params=litellm_params)
-        return provider_models
+    if provider not in litellm.models_by_provider and _provider_model_info(provider) is None:
+        return None
+    return get_valid_models(
+        check_provider_endpoint=True if provider == LlmProviders.LITELLM_PROXY.value else None,
+        custom_llm_provider=provider,
+        litellm_params=litellm_params,
+    )
 
+
+def _lists_served_model_ids(provider: str, litellm_params: LiteLLM_Params | None) -> bool:
+    return resolve_check_provider_endpoint(None, litellm_params) and provider_lists_served_model_ids(provider)
+
+
+def _routable_served_ids(
+    provider: str, litellm_params: LiteLLM_Params | None, provider_models: Sequence[str]
+) -> Sequence[str]:
+    if not _lists_served_model_ids(provider, litellm_params):
+        return provider_models
+    provider_id_prefix: Final = f"{provider}/"
+    if litellm_params is not None and litellm_params.custom_llm_provider not in (None, provider):
+        return tuple(
+            served_model_id for served_model_id in provider_models if served_model_id.startswith(provider_id_prefix)
+        )
+    return tuple(f"{provider_id_prefix}{served_model_id}" for served_model_id in provider_models)
+
+
+def _provider_model_info(provider: str) -> BaseLLMModelInfo | None:
     try:
         llm_provider: Final = LlmProviders(provider)
     except ValueError:
         return None
-    if ProviderConfigManager.get_provider_model_info(model=None, provider=llm_provider) is None:
-        return None
-    return get_valid_models(
-        check_provider_endpoint=True if llm_provider == LlmProviders.LITELLM_PROXY else None,
-        custom_llm_provider=provider,
-        litellm_params=litellm_params,
-    )
+    return ProviderConfigManager.get_provider_model_info(model=None, provider=llm_provider)
 
 
 def _get_models_from_access_groups(
     model_access_groups: dict[str, list[str]],
     all_models: list[str],
     include_model_access_groups: bool | None = False,
-    proxy_model_list: Sequence[str] | None = None,
+    proxy_model_list: Collection[str] | None = None,
 ) -> list[str]:
     # a grant naming both a deployed model and an access group means both at runtime
     # (_check_model_access_helper unions them), so listings must keep the literal too
-    deployed_model_names: Final = frozenset(proxy_model_list or ())
+    deployed_model_names: Final = (
+        proxy_model_list if isinstance(proxy_model_list, AbstractSet) else frozenset(proxy_model_list or ())
+    )
     kept_models: Final = [
         model
         for model in all_models
@@ -247,15 +293,77 @@ def get_key_models(
     return all_models
 
 
-def _team_uses_configured_name(registry: RouterRegistry, team_id: str | None, name: str, group: str) -> bool:
-    if team_id is None:
-        return False
-    return any(
-        _deployment_team_id(deployment) == team_id
-        and not _model_info_field(deployment, "team_public_model_name")
-        and isinstance(groups := _model_info_field(deployment, "access_groups"), list)
-        and group in groups
-        for deployment in registry.deployments(name, source="named") or ()
+_ACCESS_GROUPS: Final = TypeAdapter(list[object])
+_DEPLOYMENTS_SCANNED_PER_NAMED_LOOKUP: Final = 16
+
+
+def _deployments_named_any_of(registry: RouterRegistry, names: frozenset[str]) -> Iterable[object]:
+    deployments: Final = registry.all()
+    if len(names) * _DEPLOYMENTS_SCANNED_PER_NAMED_LOOKUP >= len(deployments):
+        return deployments
+    return itertools.chain.from_iterable(registry.deployments(name, source="named") or () for name in names)
+
+
+@dataclass(frozen=True, slots=True)
+class _OwnNameGroup:
+    name: str
+    group: str
+    has_public_name: bool
+
+
+def _own_name_groups(deployment: object, team_id: str, team_only_names: frozenset[str]) -> tuple[_OwnNameGroup, ...]:
+    if not is_str_keyed_mapping(deployment):
+        return ()
+    name: Final = deployment.get("model_name")
+    if not isinstance(name, str) or name not in team_only_names or _deployment_team_id(deployment) != team_id:
+        return ()
+    groups: Final = _model_info_field(deployment, "access_groups")
+    if not isinstance(groups, list):
+        return ()
+    has_public_name: Final = bool(_model_info_field(deployment, "team_public_model_name"))
+    return tuple(
+        _OwnNameGroup(name, group, has_public_name)
+        for group in _ACCESS_GROUPS.validate_python(groups)
+        if isinstance(group, str)
+    )
+
+
+def _team_own_name_groups(
+    deployments: Iterable[object], team_id: str | None, team_only_names: frozenset[str]
+) -> frozenset[_OwnNameGroup]:
+    if team_id is None or not team_only_names:
+        return frozenset()
+    return frozenset(
+        itertools.chain.from_iterable(
+            _own_name_groups(deployment, team_id, team_only_names) for deployment in deployments
+        )
+    )
+
+
+def _alias_targets(registry: RouterRegistry, names: frozenset[str]) -> Mapping[str, str]:
+    return MappingProxyType(
+        {
+            alias: target
+            for alias in registry.aliases()
+            if alias in names and (target := registry.resolve(alias, kind="alias")) is not None and "*" not in target
+        }
+    )
+
+
+def _is_listed_alias(item: object) -> bool:
+    return isinstance(item, str) or (is_str_keyed_mapping(item) and item.get("hidden") is not True)
+
+
+def _public_name_alias_targets(registry: RouterRegistry, public_names: AbstractSet[str]) -> Mapping[str, str]:
+    return MappingProxyType(
+        {
+            alias: target
+            for alias, item in registry.aliases().items()
+            if _is_listed_alias(item)
+            and (target := registry.resolve(alias, kind="alias")) is not None
+            and "*" not in target
+            and target in public_names
+        }
     )
 
 
@@ -270,6 +378,15 @@ def team_visible_model_access_groups(
     shared_names: Final = frozenset(registry.names())
     own_team_names: Final = sorted(registry.names(kind="team_public", team_id=team_id)) if team_id is not None else []
     own_team_groups: Final = {name: registry.access_groups(model_name=name, team_id=team_id) for name in own_team_names}
+    access_groups: Final = registry.access_groups()
+    team_only_names: Final = frozenset(itertools.chain.from_iterable(access_groups.values())) - shared_names
+    own_name_groups: Final = _team_own_name_groups(
+        _deployments_named_any_of(registry, team_only_names), team_id, team_only_names
+    )
+    own_configured_names: Final = frozenset((own.name, own.group) for own in own_name_groups if not own.has_public_name)
+    own_alias_target_groups: Final = frozenset((own.name, own.group) for own in own_name_groups)
+    own_alias_targets: Final = _alias_targets(registry, team_only_names)
+    own_public_name_aliases: Final = _public_name_alias_targets(registry, own_team_groups.keys())
     return {
         group: list(
             dict.fromkeys(
@@ -277,13 +394,16 @@ def team_visible_model_access_groups(
                     *(
                         member
                         for member in members
-                        if member in shared_names or _team_uses_configured_name(registry, team_id, member, group)
+                        if member in shared_names
+                        or (member, group) in own_configured_names
+                        or (own_alias_targets.get(member), group) in own_alias_target_groups
                     ),
                     *(name for name in own_team_names if group in own_team_groups[name]),
+                    *(alias for alias, target in own_public_name_aliases.items() if group in own_team_groups[target]),
                 )
             )
         )
-        for group, members in registry.access_groups().items()
+        for group, members in access_groups.items()
     }
 
 
@@ -292,12 +412,16 @@ def get_team_models(
     proxy_model_list: list[str],
     model_access_groups: dict[str, list[str]],
     include_model_access_groups: bool | None = False,
+    deployed_model_names: AbstractSet[str] | None = None,
 ) -> list[str]:
     """
     Returns:
     - List of model name strings
     - Empty list if no models set
     - If model_access_groups is provided, only return models that are in the access groups
+
+    A caller resolving many teams against one ``proxy_model_list`` passes it as a set in
+    ``deployed_model_names`` too, so each team does not rebuild it.
     """
     expands_to_proxy_models: Final = (
         SpecialModelNames.all_team_models.value in team_models
@@ -313,30 +437,312 @@ def get_team_models(
         model_access_groups=model_access_groups,
         all_models=list(dict.fromkeys((*named_models, *expansion))),
         include_model_access_groups=include_model_access_groups,
-        proxy_model_list=proxy_model_list,
+        proxy_model_list=deployed_model_names if deployed_model_names is not None else proxy_model_list,
     )
 
     verbose_proxy_logger.debug("ALL TEAM MODELS - %s", len(all_models))
     return list(dict.fromkeys(all_models))
 
 
-def get_complete_model_list(
+def _resolve_router_alias(model: str, llm_router: Router | None) -> str:
+    if "*" in model:
+        return model
+    resolved: Final = llm_router.registry().resolve(model) if llm_router is not None else None
+    if resolved and resolved != model:
+        return resolved
+    return litellm.model_alias_map.get(model) or model
+
+
+def _expand_wildcard_models(
+    models: Sequence[str],
+    *,
+    return_wildcard_routes: bool | None,
+    llm_router: Router | None,
+    team_id: str | None,
+    expand_wildcard_routes: bool,
+) -> tuple[str, ...]:
+    if not expand_wildcard_routes or not any("*" in model for model in models):
+        return tuple(models)
+    remaining: Final = list(models)
+    expanded: Final = _get_wildcard_models(
+        unique_models=remaining,
+        return_wildcard_routes=return_wildcard_routes,
+        llm_router=llm_router,
+        team_id=team_id,
+        expand_wildcard_routes=expand_wildcard_routes,
+    )
+    return tuple(dict.fromkeys((*remaining, *expanded)))
+
+
+def _lists_only_under_a_known_provider(route: str) -> bool:
+    provider, has_provider, _ = route.partition("*")[0].partition("/")
+    return bool(has_provider) and provider in LLM_PROVIDER_PREFIXES
+
+
+_REGEX_SYNTAX_BESIDES_ANY_CHARACTER: Final = frozenset("^$+?{}[]\\|()")
+
+
+def _pattern_can_match_a_name_starting_with(name_start: str, pattern: str) -> bool:
+    if not _REGEX_SYNTAX_BESIDES_ANY_CHARACTER.isdisjoint(pattern):
+        return True
+    return all(expected in (".", actual) for expected, actual in zip(pattern.partition("*")[0], name_start))
+
+
+def _can_list_a_name_matching(route: str, patterns: Sequence[str]) -> bool:
+    if not _lists_only_under_a_known_provider(route):
+        return True
+    route_start: Final = route.partition("*")[0]
+    return any(_pattern_can_match_a_name_starting_with(route_start, pattern) for pattern in patterns)
+
+
+def _route_deployment_ids(route: str, llm_router: Router | None, team_id: str | None) -> frozenset[object]:
+    deployments: Final = llm_router.registry().deployments(route, team_id=team_id) if llm_router is not None else None
+    return frozenset(_model_info_field(deployment, "id") for deployment in deployments or ())
+
+
+def _team_route_lists_names_the_key_routes_miss(
+    route: str, key_wildcard_patterns: Sequence[str], route_deployment_ids: Callable[[str], frozenset[object]]
+) -> bool:
+    if (
+        "*" in key_wildcard_patterns
+        or route in key_wildcard_patterns
+        or not _can_list_a_name_matching(route, key_wildcard_patterns)
+    ):
+        return False
+    deployment_ids: Final = route_deployment_ids(route)
+    deployment_ids_key_routes_list: Final = frozenset[object]().union(
+        *(route_deployment_ids(pattern) for pattern in key_wildcard_patterns)
+    )
+    return not deployment_ids or not deployment_ids <= deployment_ids_key_routes_list
+
+
+_GRANTS_EVERY_MODEL: Final = frozenset(
+    (SpecialModelNames.all_proxy_models.value, SpecialModelNames.all_team_models.value)
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AvailableModels:
+    names: tuple[str, ...]
+    team_alias_targets: Mapping[str, str] = field(default_factory=lambda: MappingProxyType[str, str]({}))
+
+    def lookup_id_of(self, name: str, alias_lookup_id: Callable[[str], str]) -> str | None:
+        return alias_lookup_id(name) if name in self.team_alias_targets else None
+
+    def described_by_served_models(
+        self, entries: Iterable[tuple[str, str]], alias_lookup_id: Callable[[str], str]
+    ) -> tuple[tuple[str, str], ...]:
+        return tuple((name, self.lookup_id_of(name, alias_lookup_id) or lookup_id) for name, lookup_id in entries)
+
+
+@dataclass(frozen=True, slots=True)
+class ModelListing:
+    names: tuple[str, ...]
+    team_aliases_by_target: Mapping[str, tuple[str, ...]] = field(
+        default_factory=lambda: MappingProxyType[str, tuple[str, ...]]({})
+    )
+
+    def _listed_as(
+        self, name: str, hidden_targets: Container[str], hidden_aliases: Container[str]
+    ) -> tuple[tuple[str, str], ...]:
+        aliases: Final = self.team_aliases_by_target.get(name)
+        if aliases is None:
+            return ((name, name),)
+        if name in hidden_targets:
+            return ()
+        return tuple((alias, name) for alias in aliases if alias not in hidden_aliases)
+
+    def with_team_aliases(
+        self,
+        names: Iterable[str],
+        hidden_targets: Container[str] = frozenset[str](),
+        hidden_aliases: Container[str] = frozenset[str](),
+    ) -> AvailableModels:
+        listed: Final = tuple(
+            itertools.chain.from_iterable(self._listed_as(name, hidden_targets, hidden_aliases) for name in names)
+        )
+        own_names: Final = frozenset(name for name, target in listed if name == target)
+        return AvailableModels(
+            tuple(dict.fromkeys(name for name, _ in listed)),
+            MappingProxyType({name: target for name, target in listed if name not in own_names}),
+        )
+
+
+_NO_ACCESS_GROUPS: Final[Mapping[str, Sequence[str]]] = MappingProxyType({})
+
+
+def _intersect_key_and_team_models(
     key_models: Sequence[str],
     team_models: Sequence[str],
-    proxy_model_list: list[str],
+    proxy_model_list: Sequence[str],
+    team_model_aliases: Mapping[str, object] | None = None,
+    llm_router: Router | None = None,
+    return_wildcard_routes: bool | None = False,
+    team_id: str | None = None,
+    expand_wildcard_routes: bool = True,
+    model_access_groups: Mapping[str, Sequence[str]] | None = None,
+) -> ModelListing:
+    expand: Final = functools.partial(
+        _expand_wildcard_models,
+        return_wildcard_routes=return_wildcard_routes,
+        llm_router=llm_router,
+        team_id=team_id,
+        expand_wildcard_routes=expand_wildcard_routes,
+    )
+    if "*" in team_models or not _GRANTS_EVERY_MODEL.isdisjoint(team_models):
+        return ModelListing(expand(key_models))
+
+    effective_key_models: Final = tuple(
+        model for model in key_models if model != SpecialModelNames.no_default_models.value
+    )
+    effective_team_models: Final = tuple(
+        model for model in team_models if model != SpecialModelNames.no_default_models.value
+    )
+    if not effective_key_models or not (effective_team_models or team_model_aliases):
+        return ModelListing(())
+
+    if not _GRANTS_EVERY_MODEL.isdisjoint(effective_key_models):
+        return ModelListing(expand(effective_team_models))
+
+    team_wildcard_patterns: Final = tuple(model for model in effective_team_models if "*" in model)
+    key_wildcard_patterns: Final = tuple(model for model in effective_key_models if "*" in model)
+
+    expanded_key_models: Final = expand(effective_key_models)
+    route_deployment_ids: Final = functools.cache(
+        functools.partial(_route_deployment_ids, llm_router=llm_router, team_id=team_id)
+    )
+    expanded_team_models: Final = (
+        expand(
+            tuple(
+                model
+                for model in effective_team_models
+                if "*" not in model
+                or _team_route_lists_names_the_key_routes_miss(model, key_wildcard_patterns, route_deployment_ids)
+            )
+            if expand_wildcard_routes
+            else effective_team_models
+        )
+        if key_wildcard_patterns
+        else effective_team_models
+    )
+
+    from litellm.proxy.proxy_server import general_settings_view
+
+    internal_to_public: Final = (
+        TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings_view())
+        if llm_router is not None and any(model.startswith("model_name_") for model in effective_team_models)
+        else {}
+    )
+    team_public_names: Final = tuple(
+        internal_to_public[model] for model in effective_team_models if model in internal_to_public
+    )
+    str_team_aliases: Final = (
+        {alias: target for alias, target in team_model_aliases.items() if isinstance(target, str)}
+        if team_model_aliases
+        else None
+    )
+    base_team_model_set: Final = frozenset((*effective_team_models, *expanded_team_models, *team_public_names))
+    team_alias_names: Final = tuple(str_team_aliases) if str_team_aliases else ()
+    team_model_set: Final = frozenset((*base_team_model_set, *team_alias_names))
+
+    def _owning_team_names(model: str) -> tuple[str, ...]:
+        if llm_router is None or team_id is None or not model.startswith(f"model_name_{team_id}_"):
+            return ()
+        deployment: Final = llm_router.registry().deployments(model, source="first_in_group")
+        if deployment is None or deployment.model_info.team_id != team_id:
+            return ()
+        public_name: Final = deployment.model_info.team_public_model_name
+        legacy_aliases: Final = tuple(alias for alias, target in (str_team_aliases or {}).items() if target == model)
+        return (*((public_name,) if public_name else ()), *legacy_aliases)
+
+    def _allowed_by_team(model: str) -> bool:
+        resolved: Final = _resolve_router_alias(model, llm_router)
+        direct_candidates: Final = tuple(dict.fromkeys((model, resolved)))
+        owning_names: Final = _owning_team_names(model)
+        if any(candidate in team_model_set for candidate in direct_candidates) or any(
+            name in base_team_model_set for name in owning_names
+        ):
+            return True
+        return bool(team_wildcard_patterns) and any(
+            model_matches_any_wildcard_pattern_in_list(model=candidate, allowed_model_list=team_wildcard_patterns)
+            for candidate in (*direct_candidates, *owning_names)
+        )
+
+    deployed_model_names: Final = frozenset(proxy_model_list)
+
+    def _key_access_group_reaches_team(model: str) -> bool:
+        members: Final = () if model in deployed_model_names else (model_access_groups or {}).get(model, ())
+        return any(_allowed_by_team(member) for member in members)
+
+    expanded_key_model_set: Final = frozenset(expanded_key_models)
+
+    def _allowed_by_key(model: str) -> bool:
+        return model in expanded_key_model_set or (
+            bool(key_wildcard_patterns)
+            and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=key_wildcard_patterns)
+        )
+
+    keep_wildcards: Final = bool(return_wildcard_routes)
+    keep_unexpanded_wildcards: Final = keep_wildcards and not expand_wildcard_routes
+    from_key: Final = tuple(
+        model
+        for model in expanded_key_models
+        if ("*" not in model or keep_wildcards) and (_allowed_by_team(model) or _key_access_group_reaches_team(model))
+    )
+    team_router_aliases: Final = tuple(
+        model
+        for model in effective_team_models
+        if (target := _resolve_router_alias(model, llm_router)) != model and _allowed_by_key(target)
+    )
+    from_team: Final = (
+        tuple(
+            model
+            for model in (*expanded_team_models, *team_public_names, *team_alias_names)
+            if ("*" not in model or keep_unexpanded_wildcards)
+            and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=key_wildcard_patterns)
+        )
+        if key_wildcard_patterns
+        else ()
+    )
+
+    listed: Final = tuple(dict.fromkeys((*from_key, *from_team, *team_router_aliases)))
+    listed_names: Final = frozenset(listed)
+    team_aliases_of_dropped_key_models: Final = tuple(
+        (alias, target)
+        for alias, target in (str_team_aliases or {}).items()
+        if alias not in listed_names and target not in listed_names and _allowed_by_key(target)
+    )
+    dropped_key_models: Final = tuple(dict.fromkeys(target for _, target in team_aliases_of_dropped_key_models))
+    return ModelListing(
+        (*listed, *dropped_key_models),
+        MappingProxyType(
+            {
+                model: tuple(alias for alias, target in team_aliases_of_dropped_key_models if target == model)
+                for model in dropped_key_models
+            }
+        ),
+    )
+
+
+def get_complete_model_listing(
+    key_models: Sequence[str],
+    team_models: Sequence[str],
+    proxy_model_list: Sequence[str],
     user_model: str | None,
     infer_model_from_keys: bool | None,
     return_wildcard_routes: bool | None = False,
     llm_router: Router | None = None,
-    model_access_groups: dict[str, list[str]] = {},
+    model_access_groups: Mapping[str, Sequence[str]] = _NO_ACCESS_GROUPS,
     include_model_access_groups: bool | None = False,
     only_model_access_groups: bool | None = False,
     team_id: str | None = None,
     expand_wildcard_routes: bool = True,
-) -> list[str]:
+    team_model_aliases: Mapping[str, object] | None = None,
+) -> ModelListing:
     """Logic for returning complete model list for a given key + team pair"""
 
     """
+    - If both key and team lists are non-empty -> intersect them (both are enforced at call time)
     - If key list is empty -> defer to team list
     - If team list is empty -> defer to proxy model list
 
@@ -350,7 +756,24 @@ def get_complete_model_list(
             if model not in unique_models and model != SpecialModelNames.no_default_models.value:
                 unique_models.append(model)
 
-    if key_models:
+    intersection: Final = (
+        _intersect_key_and_team_models(
+            key_models=key_models,
+            team_models=team_models,
+            proxy_model_list=proxy_model_list,
+            team_model_aliases=team_model_aliases,
+            llm_router=llm_router,
+            return_wildcard_routes=return_wildcard_routes,
+            team_id=team_id,
+            expand_wildcard_routes=expand_wildcard_routes,
+            model_access_groups=model_access_groups,
+        )
+        if key_models and team_models
+        else ModelListing(())
+    )
+    if key_models and team_models:
+        append_unique(intersection.names)
+    elif key_models:
         append_unique(key_models)
     elif team_models:
         append_unique(team_models)
@@ -367,11 +790,16 @@ def get_complete_model_list(
             append_unique(valid_models)
 
     if only_model_access_groups:
-        model_access_groups_to_return: Final[list[str]] = []
-        for model in unique_models:
-            if model in model_access_groups:
-                model_access_groups_to_return.append(model)
-        return model_access_groups_to_return
+        return ModelListing(
+            tuple(
+                model
+                for model in unique_models
+                if model in model_access_groups and model not in intersection.team_aliases_by_target
+            )
+        )
+
+    if key_models and team_models and expand_wildcard_routes:
+        return replace(intersection, names=tuple(unique_models))
 
     all_wildcard_models: Final = _get_wildcard_models(
         unique_models=unique_models,
@@ -381,7 +809,40 @@ def get_complete_model_list(
         expand_wildcard_routes=expand_wildcard_routes,
     )
 
-    return list(dict.fromkeys(unique_models + all_wildcard_models))
+    return replace(intersection, names=tuple(dict.fromkeys(unique_models + all_wildcard_models)))
+
+
+def get_complete_model_list(
+    key_models: Sequence[str],
+    team_models: Sequence[str],
+    proxy_model_list: Sequence[str],
+    user_model: str | None,
+    infer_model_from_keys: bool | None,
+    return_wildcard_routes: bool | None = False,
+    llm_router: Router | None = None,
+    model_access_groups: Mapping[str, Sequence[str]] = _NO_ACCESS_GROUPS,
+    include_model_access_groups: bool | None = False,
+    only_model_access_groups: bool | None = False,
+    team_id: str | None = None,
+    expand_wildcard_routes: bool = True,
+    team_model_aliases: Mapping[str, object] | None = None,
+) -> list[str]:
+    listing: Final = get_complete_model_listing(
+        key_models=key_models,
+        team_models=team_models,
+        proxy_model_list=proxy_model_list,
+        user_model=user_model,
+        infer_model_from_keys=infer_model_from_keys,
+        return_wildcard_routes=return_wildcard_routes,
+        llm_router=llm_router,
+        model_access_groups=model_access_groups,
+        include_model_access_groups=include_model_access_groups,
+        only_model_access_groups=only_model_access_groups,
+        team_id=team_id,
+        expand_wildcard_routes=expand_wildcard_routes,
+        team_model_aliases=team_model_aliases,
+    )
+    return list(listing.with_team_aliases(listing.names).names)
 
 
 def _hydrate_litellm_credential_name(
@@ -634,7 +1095,24 @@ def _ids_routing_through_catch_all(
 
 def _catch_all_catalog(litellm_params: LiteLLM_Params | None) -> Sequence[str]:
     pinned_provider: Final = litellm_params.custom_llm_provider if litellm_params is not None else None
-    return get_provider_models(provider=pinned_provider or "*", litellm_params=litellm_params) or ()
+    catalog_ids: Final = get_provider_models(provider=pinned_provider or "*", litellm_params=litellm_params) or ()
+    if pinned_provider is None or not _lists_served_model_ids(pinned_provider, litellm_params):
+        return catalog_ids
+    provider_id_prefix: Final = f"{pinned_provider}/"
+    return tuple(
+        f"{provider_id_prefix}{served_model_id}" if served_model_id.startswith(provider_id_prefix) else served_model_id
+        for served_model_id in catalog_ids
+    )
+
+
+def _pins_a_catch_all_to_a_live_listing(wildcard_model: str, litellm_params: LiteLLM_Params | None) -> bool:
+    return (
+        wildcard_model != "*"
+        and litellm_params is not None
+        and litellm_params.model == "*"
+        and litellm_params.custom_llm_provider is not None
+        and _lists_served_model_ids(litellm_params.custom_llm_provider, litellm_params)
+    )
 
 
 def _catalog_ids_a_wider_name_matches(
@@ -793,6 +1271,7 @@ def _custom_llm_provider_prefix(wildcard_model: str, litellm_params: LiteLLM_Par
         or not litellm_params.custom_llm_provider
         or "/" in wildcard_model
         or wildcard_model == "*"
+        or _pins_a_catch_all_to_a_live_listing(wildcard_model, litellm_params)
         or "/" in litellm_params.model
         or not _check_wildcard_routing(litellm_params.model)
     ):
@@ -824,7 +1303,8 @@ def _known_models_from_wildcard(
         else _deployment_pattern_naming_listed_ids(wildcard_model, litellm_params)
     )
     wildcard_provider_prefix, has_provider_prefix, wildcard_suffix = wildcard_model_to_expand.partition("/")
-    if not has_provider_prefix and deployment_pattern_naming_listed_ids is None:
+    pins_a_catch_all: Final = _pins_a_catch_all_to_a_live_listing(wildcard_model, litellm_params)
+    if not has_provider_prefix and deployment_pattern_naming_listed_ids is None and not pins_a_catch_all:
         return ()
 
     # Use provider from litellm_params when available, otherwise from wildcard prefix
@@ -844,15 +1324,16 @@ def _known_models_from_wildcard(
         if litellm_params is not None and litellm_params.model == "*"
         else None
     )
-    if routes_through_catch_all is not None and not _names_whole_models(wildcard_model):
+    if routes_through_catch_all is not None and (pins_a_catch_all or not _names_whole_models(wildcard_model)):
         return _ids_routing_through_catch_all(
             wildcard_model, _catch_all_catalog(litellm_params), routes_through_catch_all
         )
 
-    wildcard_models = get_provider_models(provider=provider, litellm_params=litellm_params)
+    provider_models: Final = get_provider_models(provider=provider, litellm_params=litellm_params)
 
-    if wildcard_models is None:
+    if provider_models is None:
         return ()
+    wildcard_models = _routable_served_ids(provider, litellm_params, provider_models)
     if deployment_pattern_naming_listed_ids is not None:
         return _ids_routing_to_catalog_models(
             name_pattern=wildcard_model,
@@ -870,7 +1351,7 @@ def _known_models_from_wildcard(
             for wc_model in wildcard_models
             if wc_model.removeprefix(provider_id_prefix).startswith(model_prefix)
         ]
-        if filtered_wildcard_models:
+        if filtered_wildcard_models or _lists_served_model_ids(provider, litellm_params):
             wildcard_models = filtered_wildcard_models
         else:
             # add model prefix to wildcard models
@@ -1105,9 +1586,72 @@ def routed_model_name(llm_router: Router, listed_name: str) -> str:
     return llm_router.registry().resolve(listed_name, kind="alias") or listed_name
 
 
+def _catalog_entry(model: str, custom_llm_provider: str | None = None) -> Mapping[str, object]:
+    try:
+        return get_catalog_model_info(model, custom_llm_provider)
+    except Exception:  # noqa: BLE001  # the lookup raises bare Exception for unmapped models
+        return MappingProxyType({})
+
+
 def model_info_cost_map_entry(model: str) -> Mapping[str, object]:
     provider, _, _ = model.partition("/")
-    return cost_map_entry(model) or cost_map_entry(model.rsplit("/", 1)[-1], custom_llm_provider=provider)
+    return _catalog_entry(model) or _catalog_entry(model.rsplit("/", 1)[-1], custom_llm_provider=provider)
+
+
+_OLLAMA_PROVIDERS: Final = frozenset({LlmProviders.OLLAMA.value, LlmProviders.OLLAMA_CHAT.value})
+
+
+def deployment_model_info(model: str, litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    """``get_model_info`` for a deployment, asking the server it is served from when the provider has to be asked."""
+    if not looks_up_model_info_at_runtime(model, None):
+        return litellm.get_model_info(model)
+    server: Final = deployment_server(litellm_params)
+    provider: Final = model.partition("/")[0]
+    model_info: Final = with_batch_rates(get_model_info_for_call(model, provider, *server))
+    if provider not in _OLLAMA_PROVIDERS:
+        return model_info
+    reported: Final = server_reported_model_info(model, server.api_base, server.api_key if server.api_base else None)
+    return {**model_info, **{name: value for name, value in reported.items() if model_info.get(name) is None}}
+
+
+def _server_lookup(row: Mapping[str, object]) -> tuple[str, ...]:
+    """The model and server a ``/model/info`` row asks about, or nothing when the cost map alone describes it."""
+    litellm_params: Final = as_str_mapping(row.get("litellm_params")) or {}
+    provider: Final = litellm_params.get("custom_llm_provider")
+    names: Final = (litellm_params.get("model"), (as_str_mapping(row.get("model_info")) or {}).get("base_model"))
+    models: Final = tuple(name if isinstance(name, str) else "" for name in names)
+    if not (
+        any(looks_up_model_info_at_runtime(model, None) for model in models)
+        or looks_up_model_info_at_runtime(None, provider if isinstance(provider, str) else None)
+    ):
+        return ()
+    return (*models, *(part or "" for part in deployment_server(litellm_params)))
+
+
+async def enrich_model_info_rows(
+    rows: Sequence[_Row], enrich: Callable[[_Row], _Listed]
+) -> list[_Listed]:  # mutable-ok: the /model/info handlers hand the list to filters that take a list
+    """``enrich`` for every row, off the event loop since a row can wait on the server its deployment runs on.
+    Rows that ask different servers or models run at once, and rows that ask the same thing share one lookup."""
+    lookups: Final = tuple(map(_server_lookup, rows))
+    groups: Final = tuple(
+        (lookup, tuple(positions))
+        for lookup, positions in itertools.groupby(
+            sorted(range(len(rows)), key=lookups.__getitem__), lookups.__getitem__
+        )
+    )
+
+    def enrich_group(positions: Sequence[int]) -> tuple[tuple[int, _Listed], ...]:
+        return tuple((position, enrich(rows[position])) for position in positions)
+
+    enriched: Final = await asyncio.gather(
+        *(
+            (run_model_info_lookup if lookup else run_model_listing)(functools.partial(enrich_group, positions))
+            for lookup, positions in groups
+        )
+    )
+    by_position: Final = dict(itertools.chain.from_iterable(enriched))
+    return [by_position[position] for position in range(len(rows))]
 
 
 def _get_wildcard_models(

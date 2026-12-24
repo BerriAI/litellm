@@ -40,7 +40,7 @@ interface TeamSSOSettingsProps {
   userRole: string;
 }
 
-const PERMISSION_OPTIONS = [
+const FALLBACK_PERMISSION_OPTIONS = [
   "/key/generate",
   "/key/update",
   "/key/delete",
@@ -105,6 +105,7 @@ const TeamSSOSettings: React.FC<TeamSSOSettingsProps> = ({ accessToken }) => {
   const anchor = useComboboxAnchor();
   const [loading, setLoading] = useState<boolean>(true);
   const [values, setValues] = useState<TeamDefaultSettingsFields>(emptyTeamDefaultSettings);
+  const [permissionOptions, setPermissionOptions] = useState<string[]>(FALLBACK_PERMISSION_OPTIONS);
   const [isEditing, setIsEditing] = useState<boolean>(false);
   const form = useZodForm(teamDefaultSettingsSchema, { defaultValues: emptyTeamDefaultSettings });
   const { control } = form;
@@ -134,6 +135,8 @@ const TeamSSOSettings: React.FC<TeamSSOSettingsProps> = ({ accessToken }) => {
         const data = await getDefaultTeamSettings(accessToken);
         const fetched = teamDefaultSettingsToFields(data.values);
         setValues(fetched);
+        const acceptedPermissions = data.field_schema?.properties?.team_member_permissions?.items?.enum;
+        setPermissionOptions(acceptedPermissions?.length ? acceptedPermissions : FALLBACK_PERMISSION_OPTIONS);
         form.reset(fetched);
       } catch (error) {
         console.error("Error fetching team SSO settings:", error);
@@ -379,7 +382,7 @@ const TeamSSOSettings: React.FC<TeamSSOSettingsProps> = ({ accessToken }) => {
               editContent={
                 <Combobox
                   multiple
-                  items={PERMISSION_OPTIONS}
+                  items={permissionOptions}
                   value={teamMemberPermissions.value || []}
                   onValueChange={(permissions: string[]) => teamMemberPermissions.onChange(permissions)}
                 >

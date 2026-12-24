@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const keyStatusDeleted = "deleted"
@@ -47,6 +48,14 @@ func NewClient(apiBase, apiKey string, insecureSkipVerify bool) *Client {
 		httpClient:         &http.Client{Transport: tr},
 		InsecureSkipVerify: insecureSkipVerify,
 	}
+}
+
+func (c *Client) withTimeout(timeout time.Duration) *Client {
+	bounded := *c
+	httpClient := *c.httpClient
+	httpClient.Timeout = timeout
+	bounded.httpClient = &httpClient
+	return &bounded
 }
 
 // Organization member methods

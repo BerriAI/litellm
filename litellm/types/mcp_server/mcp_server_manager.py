@@ -136,6 +136,20 @@ def resolve_configured_oauth2_flow(
     return None
 
 
+def resolve_test_oauth2_flow(
+    *,
+    oauth2_flow: Literal["client_credentials", "authorization_code"] | None,
+    token_url: str | None,
+    client_id: str | None,
+    client_secret: str | None,
+) -> Literal["client_credentials", "authorization_code"] | None:
+    """The grant a test of an unsaved server signs in with."""
+    flow: Final = oauth2_flow or ("client_credentials" if client_id and client_secret and token_url else None)
+    # client_credentials requires token_url to fetch a token; without it the
+    # incoming auth header would be dropped with nothing to replace it.
+    return None if flow == "client_credentials" and not token_url else flow
+
+
 class MCPOAuthIdentityBinding(LiteLLMBaseModel):
     """Per-server policy binding stored per-user OAuth credentials to the authenticated LiteLLM caller.
 
@@ -209,6 +223,7 @@ class MCPServer(LiteLLMBaseModel):
     authentication_token: str | None = None
     instructions: str | None = None
     mcp_info: MCPInfo | None = None
+    description: str | None = None
     extra_headers: list[str] | None = (
         None  # allow admin to specify which headers to forward from client to the MCP server
     )
@@ -251,10 +266,7 @@ class MCPServer(LiteLLMBaseModel):
     # "client_secret_basic" the credentials go in an HTTP Basic Authorization
     # header (omitted from the body); None defaults to "client_secret_post".
     token_endpoint_auth_method: MCPTokenEndpointAuthMethod | None = None
-    # RFC 8707 resource indicator sent on this server's upstream oauth2 legs (authorize, both
-    # token grants, and the client_credentials fetch). None omits it, which is the default and
-    # today's behavior; "auto" derives the canonical URI from ``url``; any other value is sent
-    # verbatim. Resolved by ``oauth_utils.resolve_upstream_resource``.
+    # RFC 8707 resource for upstream OAuth and RFC 8693. "auto" derives it from the server URL.
     upstream_resource: str | None = None
     # Which upstream header carries the credential LiteLLM resolves for this server (the minted
     # OAuth token, or the static key). None keeps RFC 6750's default, ``Authorization``. An ESB or
@@ -606,3 +618,9 @@ class MCPServer(LiteLLMBaseModel):
         if self.oauth_passthrough is not True:
             return False
         return any(h.lower() == "authorization" for h in self.extra_headers)
+
+
+class BuiltinToolServer(MCPServer):
+    """A gateway-hosted, tools-only server with no upstream connection."""
+
+    model_config = ConfigDict(frozen=True)

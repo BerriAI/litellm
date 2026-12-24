@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import concurrent.futures
 import importlib
 import logging
 import os
@@ -8,7 +9,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Container, Coroutine, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Container, Coroutine, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -153,6 +154,7 @@ from litellm._logging import ALL_LOGGERS  # noqa: E402  # same import-time depen
 from litellm.anthropic_beta_headers_manager import (
     reload_beta_headers_config,  # noqa: E402  # same import-time dependency
 )
+from litellm.cost.row_configs import ROW_CONFIG_TYPES  # noqa: E402  # same import-time dependency
 from litellm.litellm_core_utils.cached_imports import (  # noqa: E402  # same import-time dependency
     clear_cached_imports,
 )
@@ -161,11 +163,19 @@ from litellm.litellm_core_utils.get_model_cost_map import (  # noqa: E402  # sam
 )
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER  # noqa: E402  # same import-time dependency
 from litellm.litellm_core_utils.model_cost_table import publish  # noqa: E402  # same import-time dependency
+from litellm.litellm_core_utils.thread_pool_executor import (  # noqa: E402  # same import-time dependency
+    executor as sync_logging_executor,
+)
 from litellm.litellm_core_utils.prompt_templates import (
     factory as prompt_factory_module,  # noqa: E402  # same import-time dependency
 )
 from litellm.litellm_core_utils.prompt_templates import (  # noqa: E402  # same import-time dependency
     image_handling as image_handling_module,
+)
+from litellm.llms.bedrock.application_inference_profile import (  # noqa: E402  # same import-time dependency
+    FOUND_PROFILE_MODELS,
+    PROFILE_LOOKUPS,
+    PROFILES_REJECTING_BUDGET_THINKING,
 )
 from litellm.llms.custom_httpx.async_client_cleanup import (  # noqa: E402  # same import-time dependency
     close_litellm_async_clients,
@@ -304,7 +314,50 @@ async def _complete_test_logging() -> None:
     await GLOBAL_LOGGING_WORKER.stop()
 
 
+_SYNC_LOGGING_LOCK: Final = threading.Lock()
+_SYNC_LOGGING: Final[set[concurrent.futures.Future[object]]] = set()
+_SYNC_LOGGING_WAIT_SECONDS: Final = 10.0
+_submit_sync_logging: Final = sync_logging_executor.submit
+
+
+def _sync_logging_finished(future: concurrent.futures.Future[object]) -> None:
+    with _SYNC_LOGGING_LOCK:
+        _SYNC_LOGGING.discard(future)
+
+
+def _submit_tracked_sync_logging(
+    fn: Callable[..., object], /, *args: object, **kwargs: object
+) -> concurrent.futures.Future[object]:
+    future: Final = _submit_sync_logging(fn, *args, **kwargs)
+    with _SYNC_LOGGING_LOCK:
+        _SYNC_LOGGING.add(future)
+    future.add_done_callback(_sync_logging_finished)
+    return future
+
+
+sync_logging_executor.submit = _submit_tracked_sync_logging
+
+
+def _unfinished_sync_logging() -> tuple[concurrent.futures.Future[object], ...]:
+    with _SYNC_LOGGING_LOCK:
+        return tuple(_SYNC_LOGGING)
+
+
+def _finish_sync_test_logging() -> None:
+    give_up_at: Final = time.monotonic() + _SYNC_LOGGING_WAIT_SECONDS
+    for unfinished in iter(_unfinished_sync_logging, ()):
+        remaining = give_up_at - time.monotonic()
+        if remaining <= 0 or concurrent.futures.wait(unfinished, timeout=remaining).not_done:
+            return
+
+
 def _flush_completed_test_logging() -> None:
+    _finish_sync_test_logging()
+    _flush_queued_test_logging()
+    _finish_sync_test_logging()
+
+
+def _flush_queued_test_logging() -> None:
     queue: Final = GLOBAL_LOGGING_WORKER._queue
     if queue is None or queue._unfinished_tasks == 0:
         return
@@ -347,6 +400,9 @@ def _flush_client_caches() -> None:
     litellm.in_memory_llm_clients_cache.flush_cache()
     image_handling_module.in_memory_cache.flush_cache()
     image_handling_module.pdf_probe_verdicts.flush_cache()
+    PROFILE_LOOKUPS.flush_cache()
+    FOUND_PROFILE_MODELS.flush_cache()
+    PROFILES_REJECTING_BUDGET_THINKING.flush_cache()
     litellm._redis._FIRST_RESOLUTIONS.clear()
     _reset_aws_auth_caches()
 
@@ -534,6 +590,35 @@ def isolate_model_catalog() -> Iterator[None]:
     litellm.get_model_info.cache_clear()
 
 
+def _config_object_keys(entry: Mapping[str, object], flat_key: str) -> tuple[tuple[dict[str, object], str], ...]:
+    return tuple(
+        (written, key)
+        for row_key, config_type in ROW_CONFIG_TYPES.items()
+        for written in (entry.get(row_key),)
+        if isinstance(written, dict)
+        for key in written
+        if config_type.flat_name(key) == flat_key
+    )
+
+
+def write_cost_map_field(monkeypatch: pytest.MonkeyPatch, model_cost_key: str, flat_key: str, value: object) -> None:
+    """Writes a field on a cost map row, in its flat key and in every config object of the row that carries it."""
+    entry: Final = litellm.model_cost[model_cost_key]
+    monkeypatch.setitem(entry, flat_key, value)
+    for config_object, key in _config_object_keys(entry, flat_key):
+        monkeypatch.setitem(config_object, key, value)
+    litellm.get_model_info.cache_clear()
+
+
+def remove_cost_map_field(monkeypatch: pytest.MonkeyPatch, model_cost_key: str, flat_key: str) -> None:
+    """Removes a field from a cost map row, from its flat key and from every config object of the row that carries it."""
+    entry: Final = litellm.model_cost[model_cost_key]
+    monkeypatch.delitem(entry, flat_key)
+    for config_object, key in _config_object_keys(entry, flat_key):
+        monkeypatch.delitem(config_object, key)
+    litellm.get_model_info.cache_clear()
+
+
 @pytest.fixture
 def local_model_cost_map(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
@@ -565,11 +650,21 @@ def set_native_structured_output(
     local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ) -> Callable[[str, NativeStructuredOutputKey], None]:
     def set_flags(model_cost_key: str, native_key: NativeStructuredOutputKey) -> None:
-        entry: Final = litellm.model_cost[model_cost_key]
-        monkeypatch.setitem(entry, "supports_native_structured_output", native_key == "legacy")
-        monkeypatch.setitem(entry, "supports_bedrock_native_structured_output", native_key in ("bedrock", "default"))
-        monkeypatch.setitem(entry, "supports_bedrock_native_structured_output_by_default", native_key == "default")
-        litellm.get_model_info.cache_clear()
+        write_cost_map_field(monkeypatch, model_cost_key, "supports_native_structured_output", native_key == "legacy")
+        if native_key != "legacy":
+            write_cost_map_field(
+                monkeypatch,
+                model_cost_key,
+                "supports_bedrock_native_structured_output_by_default",
+                native_key in ("bedrock", "default"),
+            )
+            return
+        for flat_key in (
+            "supports_bedrock_native_structured_output_by_default",
+            "bedrock_supports_native_structured_output_by_default_v2",
+        ):
+            if flat_key in litellm.model_cost[model_cost_key]:
+                remove_cost_map_field(monkeypatch, model_cost_key, flat_key)
 
     return set_flags
 

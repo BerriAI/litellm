@@ -162,6 +162,11 @@ describe("TeamSSOSettings", () => {
       team_member_permissions: ["/key/generate", "/key/update"],
       access_group_ids: ["ag-1"],
     },
+    field_schema: {
+      properties: {
+        team_member_permissions: { items: { enum: ["/key/generate", "/key/update", "/key/delete", "/spend/logs"] } },
+      },
+    },
   };
 
   beforeEach(() => {
@@ -465,6 +470,41 @@ describe("TeamSSOSettings", () => {
       });
     });
     expect(screen.getByText("/key/delete")).toBeInTheDocument();
+  });
+
+  it("should offer exactly the permissions the backend accepts", async () => {
+    mockGetDefaultTeamSettings.mockResolvedValue(mockSettingsResponse);
+
+    renderWithProviders(<TeamSSOSettings {...defaultProps} />);
+
+    await userEvent.click(await screen.findByRole("button", { name: /Edit Settings/i }));
+    await userEvent.click(screen.getByRole("combobox", { name: "Team Member Permissions" }));
+
+    const options = await screen.findAllByRole("option", { name: /^\// });
+    expect(options.map((option) => option.textContent)).toEqual(
+      mockSettingsResponse.field_schema.properties.team_member_permissions.items.enum,
+    );
+  });
+
+  it("should still offer and save permissions when the settings response has no permission list", async () => {
+    const { field_schema: _fieldSchema, ...responseWithoutPermissionList } = mockSettingsResponse;
+    mockGetDefaultTeamSettings.mockResolvedValue(responseWithoutPermissionList);
+    mockUpdateDefaultTeamSettings.mockResolvedValue({ settings: responseWithoutPermissionList.values });
+
+    renderWithProviders(<TeamSSOSettings {...defaultProps} />);
+
+    await userEvent.click(await screen.findByRole("button", { name: /Edit Settings/i }));
+    await userEvent.click(screen.getByRole("combobox", { name: "Team Member Permissions" }));
+    await userEvent.click(await screen.findByRole("option", { name: "/key/delete" }));
+    await userEvent.keyboard("{Escape}");
+    await userEvent.click(screen.getByRole("button", { name: /Save Changes/i }));
+
+    await waitFor(() =>
+      expect(mockUpdateDefaultTeamSettings).toHaveBeenCalledWith(
+        "test-token",
+        expect.objectContaining({ team_member_permissions: ["/key/generate", "/key/update", "/key/delete"] }),
+      ),
+    );
   });
 
   // --- Save ---
