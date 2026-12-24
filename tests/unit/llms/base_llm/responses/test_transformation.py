@@ -2695,6 +2695,57 @@ async def test_responses_fallback_charges_the_fixed_margin_once_per_request(
     _assert_exports_sum_to(run.exports, charged, bill.prompt_tokens, bill.completion_tokens)
 
 
+def _cut_then_faked_stream_answer(bill: _ProviderBill) -> Callable[[httpx.Request], httpx.Response]:
+    def upstream(request: httpx.Request) -> httpx.Response:
+        model: Final = json.loads(request.content)["model"]
+        if model in _ONE_CUT:
+            return bill.failed_round(f"openai/{model}", _CUT_REPORTED_USAGE, _cut_stream(model, True))
+        answer: Final = {
+            **_openai_response(model, "completed"),
+            "output": [{
+                "type": "message", "id": "msg_fallback", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": "and lit the lamp.", "annotations": []}],
+            }],
+            "usage": {
+                "input_tokens": _FALLBACK_USAGE[0],
+                "output_tokens": _FALLBACK_USAGE[1],
+                "total_tokens": sum(_FALLBACK_USAGE),
+            },
+        }
+        return bill.charge(f"openai/{model}", _FALLBACK_USAGE, httpx.Response(200, json=answer))
+
+    return upstream
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shares_logging", [False, True], ids=["sdk_logging", "proxy_logging"])
+async def test_responses_fallback_to_a_faked_stream_shows_the_client_the_fixed_margin_once(
+    shares_logging: bool,
+    priced_cut_and_fallback: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    litellm.register_model(
+        {"openai/fallback-model": {
+            "litellm_provider": "openai",
+            "mode": "responses",
+            "input_cost_per_token": _FALLBACK_PRICES[0],
+            "output_cost_per_token": _FALLBACK_PRICES[1],
+            "supports_native_streaming": False,
+        }},
+        persist_across_reloads=False,
+    )
+    litellm.get_model_info.cache_clear()
+    _charge_fixed_margins({"openai": _FIXED_MARGIN}, monkeypatch)
+    bill: Final = _ProviderBill()
+    run: Final = await _cut_then_fall_back(
+        _cut_then_faked_stream_answer(bill), _OPENAI_FALLBACK, 0, shares_logging, respx_mock, monkeypatch
+    )
+
+    charged: Final = bill.cost + _FIXED_MARGIN
+    assert (run.billed["response_cost"], run.client_usage.cost) == (pytest.approx(charged), pytest.approx(charged))
+
+
 def _provider_billed_mcp_cuts(bill: _ProviderBill, cut_models: frozenset[str]) -> Callable[[httpx.Request], httpx.Response]:
     def upstream(request: httpx.Request) -> httpx.Response:
         body: Final = json.loads(request.content)
