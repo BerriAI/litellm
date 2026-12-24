@@ -13101,6 +13101,10 @@ class ProviderConfigManager:
             from litellm.llms.pi.harness.transformation import PiHarnessConfig
 
             return PiHarnessConfig()
+        if harness == _Harness.THRONG:
+            from litellm.llms.throng.harness.transformation import ThrongHarnessConfig
+
+            return ThrongHarnessConfig()
         if harness == _Harness.DEEPAGENTS:
             from litellm.llms.deepagents.harness.transformation import (
                 DeepAgentsHarnessConfig,
