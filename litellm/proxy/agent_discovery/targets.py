@@ -10,6 +10,7 @@ import psycopg
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.proxy.agent_endpoints.agent_fields import SECRET_REFERENCES
 from litellm.types.agents import AgentResponse
 
@@ -41,8 +42,6 @@ _ADDRESSING: Final = (
 )
 # What a call takes from a named credential that decides where it goes, never a key.
 _FROM_CREDENTIAL: Final = frozenset((*_ADDRESSING, *_REDIRECTS, "prompt_id"))
-# The A2A bridge passes these to completion() itself, so a credential never fills them in.
-_ALWAYS_PASSED: Final = frozenset(("model", "api_base"))
 Credentials: TypeAlias = Mapping[str, Mapping[str, object]]
 _NO_CREDENTIALS: Final[Credentials] = MappingProxyType({})
 _MAPPING: Final = TypeAdapter(Mapping[object, object])
@@ -95,10 +94,16 @@ class Target:
         own: Final[Mapping[str, object] | None] = (
             _credential(_MAPPING.validate_python(self.params), known) if provider else {}
         )
-        # completion() takes from a credential only the keys a call lacks, even one holding None. The bridge
-        # leaves custom_llm_provider out of what it passes, so a credential's provider wins.
-        passed: Final = _ALWAYS_PASSED | (self.params.keys() - {"custom_llm_provider"})
-        filled: Final = {key: item for key, item in (own or {}).items() if key not in passed}
+        # completion() takes from a credential every key a call leaves out or sends as None or empty. The bridge
+        # always sends a model and the agent's api_base or card URL, and leaves custom_llm_provider out, so a
+        # credential's provider wins.
+        sent: Final = {
+            **{key: item for key, item in self.params.items() if key != "custom_llm_provider"},
+            "api_base": self.params.get("api_base", self.card_url),
+        }
+        filled: Final = {
+            key: item for key, item in (own or {}).items() if key != "model" and is_blank_credential(sent.get(key))
+        }
         params: Final = {**self.params, **filled}
         # A `responses/` model reads the credential a second time, after completion() has used up some of these
         # keys, so what the agent's own value beat here can still be sent. Search it too.

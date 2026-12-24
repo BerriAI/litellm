@@ -7,15 +7,17 @@ from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum
 from functools import wraps
-from typing import Final, Protocol, TypeAlias
+from typing import Final, Literal, Protocol, TypeAlias
+from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import LiteralString, ParamSpec
 
-from litellm.models.role import HeldRole, RoleAssignment
+from litellm.models.role import HeldRole, RoleAssignment, StoredRole
 from litellm.proxy.db.db_transaction_queue.spend_logs_partition_manager import trusted_sql
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
+_UNIQUE_VIOLATION: Final = "23505"
 _FOREIGN_KEY_VIOLATION: Final = "23503"
 # Longer than Prisma's defaults, because a write here waits its turn on a lock.
 _TRANSACTION_TIMEOUT: Final = timedelta(seconds=10)
@@ -30,6 +32,29 @@ LEFT JOIN "LiteLLM_Role" role ON role.role_id = assignment.role_id
 WHERE assignment.user_id = ANY($1::text[])
 """
 
+_LIST: Final = """
+SELECT role_id, name, description, permissions, version FROM "LiteLLM_Role" ORDER BY name
+"""
+_GET: Final = """
+SELECT role_id, name, description, permissions, version FROM "LiteLLM_Role" WHERE role_id = $1
+"""
+_CREATE: Final = """
+INSERT INTO "LiteLLM_Role" (role_id, name, description, permissions, created_by, updated_by)
+VALUES ($1, $2, $3, $4::text[], $5, $5)
+RETURNING role_id, name, description, permissions, version
+"""
+_UPDATE: Final = """
+UPDATE "LiteLLM_Role"
+SET name = $3, description = $4, permissions = $5::text[], updated_by = $6,
+    updated_at = CURRENT_TIMESTAMP, version = version + 1
+WHERE role_id = $1 AND version = $2::int
+RETURNING role_id, name, description, permissions, version
+"""
+_DELETE: Final = """
+DELETE FROM "LiteLLM_Role"
+WHERE role_id = $1 AND NOT EXISTS (SELECT 1 FROM "LiteLLM_RoleAssignment" WHERE role_id = $1)
+RETURNING role_id, name, description, permissions, version
+"""
 # Roles come from a proxy admin, and so does the sign-up link of someone who holds one, so any other open one ends.
 # A sign-up under way may open the link again if it fails, so it expires at the epoch: a claim only writes while the
 # expiry it read is unchanged, and no server's clock finds the link open. Used links end too.
@@ -59,16 +84,31 @@ SELECT user_role FROM "LiteLLM_UserTable" WHERE user_id = $1
 """
 
 _HELD_ROWS: Final = TypeAdapter(tuple[HeldRole, ...])
+_ROLE_ROWS: Final = TypeAdapter(tuple[StoredRole, ...])
 _ASSIGNMENT_ROWS: Final = TypeAdapter(tuple[RoleAssignment, ...])
 HeldByUser: TypeAlias = Mapping[str, tuple[HeldRole, ...] | ValidationError]
 
 
+# Whoever takes both takes the role's first.
+_ROLE_LOCK: Final = "litellm.role"
 _USER_LOCK: Final = "litellm.role_grant"
+
+
+class RoleWriteRefusal(str, Enum):
+    NOT_FOUND = "not_found"
+    STALE_VERSION = "stale_version"
+    IN_USE = "in_use"
+    NAME_TAKEN = "name_taken"
+
+
+RoleWrite: TypeAlias = StoredRole | RoleWriteRefusal
+NameTaken: TypeAlias = Literal[RoleWriteRefusal.NAME_TAKEN]
 
 
 class AssignOutcome(str, Enum):
     ALREADY_ASSIGNED = "already_assigned"
     USER_NOT_FOUND = "user_not_found"
+    ROLE_NOT_FOUND = "role_not_found"
 
 
 Assignment: TypeAlias = RoleAssignment | AssignOutcome
@@ -133,6 +173,15 @@ async def may_invite_without_admin(transaction: _Transaction, user_id: str) -> b
     return not await transaction.query_raw('SELECT 1 FROM "LiteLLM_RoleAssignment" WHERE user_id = $1 LIMIT 1', user_id)
 
 
+async def _unless_name_taken(write: Awaitable[Sequence[Mapping[str, object]]]) -> tuple[StoredRole, ...] | NameTaken:
+    try:
+        return _ROLE_ROWS.validate_python(await write)
+    except Exception as exc:
+        if PrismaDBExceptionHandler.postgres_sqlstate(exc) == _UNIQUE_VIOLATION:
+            return RoleWriteRefusal.NAME_TAKEN
+        raise
+
+
 async def _give(
     transaction: _Transaction, user_id: str, role_id: str, assigned_by: str, built_in_admins: Sequence[str]
 ) -> Assignment:
@@ -164,6 +213,13 @@ class RoleRepository:
             by_user[row["user_id"]].append(row)
         return {user_id: _parsed(by_user[user_id]) for user_id in user_ids}
 
+    async def list_roles(self) -> tuple[StoredRole, ...]:
+        return _ROLE_ROWS.validate_python(await self._db.query_raw(_LIST))
+
+    async def get(self, role_id: str) -> StoredRole | None:
+        found: Final = _ROLE_ROWS.validate_python(await self._db.query_raw(_GET, role_id))
+        return found[0] if found else None
+
     @asynccontextmanager
     async def _locking_write(self) -> AsyncGenerator[_Transaction, None]:
         async with self._db.tx(max_wait=_TRANSACTION_TIMEOUT, timeout=_TRANSACTION_TIMEOUT) as transaction:
@@ -172,11 +228,49 @@ class RoleRepository:
             )
             yield transaction
 
+    async def create(
+        self, name: str, description: str, permissions: Sequence[str], created_by: str
+    ) -> StoredRole | NameTaken:
+        written: Final = await _unless_name_taken(
+            self._db.query_raw(_CREATE, str(uuid4()), name, description, list(permissions), created_by)
+        )
+        return written if written is RoleWriteRefusal.NAME_TAKEN else written[0]
+
+    async def update(
+        self, role_id: str, version: int, name: str, description: str, permissions: Sequence[str], updated_by: str
+    ) -> RoleWrite:
+        written: Final = await _unless_name_taken(
+            self._db.query_raw(_UPDATE, role_id, version, name, description, list(permissions), updated_by)
+        )
+        if written is RoleWriteRefusal.NAME_TAKEN:
+            return written
+        if written:
+            return written[0]
+        return RoleWriteRefusal.STALE_VERSION if await self.get(role_id) else RoleWriteRefusal.NOT_FOUND
+
+    async def delete(self, role_id: str) -> RoleWrite:
+        async with self._locking_write() as transaction:
+            await _lock(transaction, _ROLE_LOCK, role_id)
+            deleted: Final = await transaction.query_raw(_DELETE, role_id)
+        if deleted:
+            return _ROLE_ROWS.validate_python(deleted)[0]
+        return RoleWriteRefusal.IN_USE if await self.get(role_id) else RoleWriteRefusal.NOT_FOUND
+
     @_reporting_a_missing_user
     async def assign_built_in(
         self, user_id: str, role_id: str, assigned_by: str, built_in_admins: Sequence[str]
     ) -> Assignment:
         async with self._locking_write() as transaction:
+            return await _give(transaction, user_id, role_id, assigned_by, built_in_admins)
+
+    @_reporting_a_missing_user
+    async def assign_custom(
+        self, user_id: str, role_id: str, assigned_by: str, built_in_admins: Sequence[str]
+    ) -> Assignment:
+        async with self._locking_write() as transaction:
+            await _lock(transaction, _ROLE_LOCK, role_id)
+            if not await transaction.query_raw(_GET, role_id):
+                return AssignOutcome.ROLE_NOT_FOUND
             return await _give(transaction, user_id, role_id, assigned_by, built_in_admins)
 
     async def unassign(self, user_id: str, role_id: str) -> RoleAssignment | None:

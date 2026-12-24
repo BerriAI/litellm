@@ -1611,3 +1611,98 @@ async def test_input_passed_beside_the_request_counts_against_the_pinned_deploym
         assert picked["model_info"]["id"] == expected
     finally:
         router.discard()
+
+
+def _mock_deployment(deployment_id: str) -> dict[str, object]:
+    return {
+        "model_name": "g",
+        "litellm_params": {"model": "openai/gpt-4o", "api_key": "<API_KEY>", "mock_response": "ok"},
+        "model_info": {"id": deployment_id},
+    }
+
+
+async def _served_by(router: litellm.Router) -> list[str]:
+    responses: Final = [
+        await router.acompletion(
+            model="g",
+            messages=[{"role": "user", "content": "hi"}],
+            metadata={"user_api_key_hash": "caller-1"},
+        )
+        for _ in range(20)
+    ]
+    return [response._hidden_params["model_id"] for response in responses]
+
+
+COMPLEXITY_ROUTER_OVER_MOCKS: Final = {
+    "model_name": "smart",
+    "litellm_params": {
+        "model": "auto_router/complexity_router",
+        "complexity_router_config": {
+            "tiers": {tier: "g" for tier in ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")},
+            "deployment_affinity": True,
+        },
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_models", [[], [COMPLEXITY_ROUTER_OVER_MOCKS]], ids=["alone", "complexity-router"])
+async def test_caller_affinity_holds_again_after_the_pinned_deployment_is_recreated(
+    other_models: list[dict[str, object]],
+):
+    router: Final = litellm.Router(
+        model_list=[_mock_deployment("a"), _mock_deployment("b"), *other_models],
+        optional_pre_call_checks=["deployment_affinity"],
+    )
+    (pinned,) = set(await _served_by(router))
+
+    router.delete_deployment(id=pinned)
+    router.add_deployment(litellm.types.router.Deployment(**_mock_deployment(f"{pinned}-recreated")))
+
+    served: Final = await _served_by(router)
+    assert set(served) == {served[0]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("registered", "pinned", "served", "kept"),
+    [
+        (("a", "b"), {"model_id": "a"}, "b", {"model_id": "a"}),
+        (("a", "b"), "a", "b", "a"),
+        (("b", "c"), {"model_id": "a"}, "b", {"model_id": "b"}),
+        (("b", "c"), "a", "b", {"model_id": "b"}),
+        (("c",), {"model_id": "a"}, "b", {"model_id": "a"}),
+        ((), {"model_id": "a"}, "b", {"model_id": "a"}),
+    ],
+    ids=[
+        "registered-pin-stays",
+        "registered-legacy-pin-stays",
+        "deleted-pin-is-replaced",
+        "deleted-legacy-pin-is-replaced",
+        "unregistered-deployment-takes-no-pin",
+        "empty-registry-keeps-the-pin",
+    ],
+)
+async def test_a_caller_pin_moves_only_from_a_deleted_deployment_to_a_registered_one(
+    registered: tuple[str, ...], pinned: object, served: str, kept: object
+):
+    pins: Final = memory_pins()
+    callback: Final = DeploymentAffinityCheck(
+        pins=pins,
+        ttl_seconds=60,
+        enable_user_key_affinity=True,
+        enable_responses_api_affinity=False,
+        registered_deployment_ids=lambda model_group: registered if model_group == "g" else (),
+    )
+    cache_key: Final = DeploymentAffinityCheck.get_affinity_cache_key(model_group="g", user_key="caller-1")
+    await pins.set(cache_key, pinned, 60)
+
+    await callback.async_pre_call_deployment_hook(
+        kwargs={
+            "metadata": {"user_api_key_hash": "caller-1", "deployment_model_name": "g"},
+            "model_info": {"id": served},
+        },
+        call_type=None,
+    )
+
+    assert await pins.get(cache_key) == kept
