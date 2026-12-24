@@ -1890,21 +1890,73 @@ def test_get_combined_tool_content_joins_a_same_kind_index_reuse_and_keeps_its_c
     ]
 
 
-def test_get_combined_tool_content_keeps_the_name_when_a_later_delta_changes_the_id_without_a_name() -> None:
+@pytest.mark.parametrize("id_pieces", [("call_", "9f2c"), ("call_", "9f", "2c")])
+def test_get_combined_tool_content_joins_id_pieces_that_arrive_without_a_name_before_the_arguments(
+    id_pieces: tuple[str, ...],
+) -> None:
     processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    first_id, *later_ids = id_pieces
     chunks: Final = [
         _tool_call_delta_chunk(tool_call)
         for tool_call in (
-            {"index": 0, "id": "call_placeholder", "function": {"name": "get_weather", "arguments": ""}},
-            {"index": 0, "id": "call_final", "function": {"arguments": "{}"}},
-            ChatCompletionDeltaToolCall(index=1, id="call_placeholder", function=Function(name="get_weather")),
-            ChatCompletionDeltaToolCall(index=1, id="call_final", function=Function(arguments="{}")),
+            {"index": 0, "id": first_id, "function": {"name": "get_weather", "arguments": ""}},
+            *({"index": 0, "id": piece, "function": {"arguments": ""}} for piece in later_ids),
+            {"index": 0, "function": {"arguments": '{"city": "Paris"}'}},
+            ChatCompletionDeltaToolCall(index=1, id=first_id, function=Function(name="get_weather")),
+            *(ChatCompletionDeltaToolCall(index=1, id=piece, function=Function()) for piece in later_ids),
+            ChatCompletionDeltaToolCall(index=1, function=Function(arguments='{"city": "Paris"}')),
         )
     ]
 
     combined: Final = processor.get_combined_tool_content(chunks)
 
-    assert [(tool_call.id, tool_call.function.name) for tool_call in combined] == [("call_final", "get_weather")] * 2
+    assert [(tool_call.id, tool_call.function.name, tool_call.function.arguments) for tool_call in combined] == [
+        ("call_9f2c", "get_weather", '{"city": "Paris"}')
+    ] * 2
+
+
+@pytest.mark.parametrize("later_name", [None, "get_weather"])
+def test_get_combined_tool_content_keeps_the_latest_id_when_it_changes_after_the_arguments_started(
+    later_name: str | None,
+) -> None:
+    """An upstream that mints a fresh id for each argument fragment of one call keeps one id, never the ids glued."""
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk(tool_call)
+        for tool_call in (
+            {"index": 0, "id": "call_aaa", "function": {"name": "get_weather", "arguments": '{"city"'}},
+            {"index": 0, "id": "call_bbb", "function": {"name": later_name, "arguments": ': "Paris"}'}},
+            {"index": 1, "id": "call_ccc", "custom": {"name": "run_script", "input": "print("}},
+            {"index": 1, "id": "call_ddd", "custom": {"name": later_name and "run_script", "input": "1)"}},
+        )
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [(tool_call.id, tool_call.function.name, tool_call.function.arguments) for tool_call in combined[:1]] == [
+        ("call_bbb", "get_weather", '{"city": "Paris"}')
+    ]
+    assert [(tool_call.id, tool_call.custom.name, tool_call.custom.input) for tool_call in combined[1:]] == [
+        ("call_ddd", "run_script", "print(1)")
+    ]
+
+
+def test_get_combined_tool_content_keeps_the_last_call_when_an_upstream_reuses_an_index_after_its_arguments() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk(tool_call)
+        for tool_call in (
+            {"index": 0, "id": "call_paris", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}},
+            {"index": 0, "id": "call_rome", "function": {"name": "get_local_time", "arguments": '{"city": "Rome"}'}},
+            {"index": 1, "id": "call_script", "custom": {"name": "run_script", "input": "print(1)"}},
+            {"index": 1, "id": "call_query", "custom": {"name": "run_query", "input": "select 1"}},
+        )
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [(tool_call.id, tool_call.function.name) for tool_call in combined[:1]] == [("call_rome", "get_local_time")]
+    assert [(tool_call.id, tool_call.custom.name) for tool_call in combined[1:]] == [("call_query", "run_query")]
 
 
 def test_get_combined_tool_content_keeps_a_call_whose_upstream_sends_a_numeric_id() -> None:
@@ -1953,7 +2005,7 @@ def test_stream_chunk_builder_joins_a_tool_id_and_name_split_across_deltas() -> 
             "openai/gpt-4o",
             tool_calls=(
                 ChatCompletionDeltaToolCall(
-                    id="call_", index=0, type="function", function=Function(name="get_", arguments='{"city":')
+                    id="call_", index=0, type="function", function=Function(name="get_", arguments="")
                 ),
             ),
         ),
@@ -1961,7 +2013,7 @@ def test_stream_chunk_builder_joins_a_tool_id_and_name_split_across_deltas() -> 
             "openai/gpt-4o",
             tool_calls=(
                 ChatCompletionDeltaToolCall(
-                    id="9f2c", index=0, type="function", function=Function(name="weather", arguments=' "SF"}')
+                    id="9f2c", index=0, type="function", function=Function(name="weather", arguments='{"city": "SF"}')
                 ),
             ),
             finish_reason="tool_calls",

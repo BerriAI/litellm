@@ -322,6 +322,7 @@ class _ToolCallAccumulator:
     type: str | None = None
     provider_specific_fields: Mapping[str, object] | None = None
     caller: Mapping[str, object] | None = None
+    arguments_started: bool = False
 
 
 _NamePieces: TypeAlias = dict[tuple[_ToolCallKey, Literal["name", "custom_name"]], list[str]]
@@ -820,24 +821,28 @@ class ChunkProcessor:
 
                     delta_id = _field_of(tool_call, "id")
                     delta_names = tuple(_iter_name_pieces(tool_call))
-                    accumulated_id = tool_call_map[index].id
-                    if delta_id and delta_id != accumulated_id:
-                        if not delta_names:
-                            # An id on a delta without name pieces updates the id of the call in flight
-                            tool_call_map[index] = replace(tool_call_map[index], id=delta_id)
-                        elif _tool_call_kind_switched(name_pieces, index, delta_names):
-                            # A delta of the other tool-call kind reuses the index for a new call
+                    accumulated = tool_call_map[index]
+                    if delta_id and accumulated.id is not None and delta_id != accumulated.id:
+                        # A relay splits an id before the call's arguments start. A differing id after they
+                        # started is a new call reusing the index, or an upstream replacing the id.
+                        if delta_names and (
+                            accumulated.arguments_started or _tool_call_kind_switched(name_pieces, index, delta_names)
+                        ):
                             name_pieces.pop((index, "name"), None)
                             name_pieces.pop((index, "custom_name"), None)
-                            tool_call_map[index] = replace(tool_call_map[index], id=delta_id, type=None, caller=None)
-                        elif isinstance(delta_id, str):
-                            # Any other differing id on a delta with name pieces streams as fragments of the id
-                            joined_id = f"{accumulated_id}{delta_id}" if accumulated_id else delta_id
-                            tool_call_map[index] = replace(tool_call_map[index], id=joined_id)
+                            tool_call_map[index] = replace(
+                                accumulated, id=delta_id, type=None, caller=None, arguments_started=False
+                            )
+                        elif not accumulated.arguments_started and isinstance(delta_id, str):
+                            tool_call_map[index] = replace(accumulated, id=f"{accumulated.id}{delta_id}")
                         else:
-                            tool_call_map[index] = replace(tool_call_map[index], id=delta_id)
+                            tool_call_map[index] = replace(accumulated, id=delta_id)
+                    elif delta_id:
+                        tool_call_map[index] = replace(accumulated, id=delta_id)
                     for name_kind, piece in delta_names:
                         name_pieces.setdefault((index, name_kind), []).append(piece)
+                    if _carries_arguments(tool_call):
+                        tool_call_map[index] = replace(tool_call_map[index], arguments_started=True)
 
                     if isinstance(tool_call, dict):
                         if fragment_type := tool_call.get("type"):
@@ -1728,6 +1733,12 @@ def _field_of(value: object, name: str) -> object:
     if isinstance(value, dict):
         return cast(Mapping[str, object], value).get(name)  # cast-ok: chunk dicts are untyped JSON
     return getattr(value, name, None)
+
+
+def _carries_arguments(tool_call: object) -> bool:
+    return bool(
+        _field_of(_field_of(tool_call, "function"), "arguments") or _field_of(_field_of(tool_call, "custom"), "input")
+    )
 
 
 def _code_execution_caller(caller: object) -> Mapping[str, object] | None:
