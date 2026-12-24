@@ -148,7 +148,7 @@ class PermissionEdit:
 
 
 async def _permissions(
-    db: "PrismaWrapper | RoutingPrismaWrapper", permission_ids: Iterable[str]
+    db: "PrismaWrapper | RoutingPrismaWrapper | PrismaTransaction", permission_ids: Iterable[str]
 ) -> Mapping[str, LiteLLM_ObjectPermissionTable]:
     rows: Final = await query_raw_rows(db, _PERMISSIONS, json.dumps(tuple(permission_ids)))
     return {row.object_permission_id: row for row in map(LiteLLM_ObjectPermissionTable.model_validate, rows)}
