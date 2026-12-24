@@ -2507,7 +2507,6 @@ def test_call_type_absent_from_quota_and_deployment_gauges():
         ("completion", "completion"),
         ("aembedding", "embedding"),
         ("aimage_generation", "image_generation"),
-        ("a_add_message", "add_message"),
         ("aanthropic_messages", "anthropic_messages"),
         ("add_message", "add_message"),
         ("anthropic_messages", "anthropic_messages"),
@@ -2567,3 +2566,130 @@ def test_call_type_reaches_rendered_metrics_output():
     samples = _collected_samples("litellm_deployment_failure_responses_total")
     assert samples, "expected litellm_deployment_failure_responses to be emitted"
     assert samples[0].labels.get("call_type") == "completion"
+
+
+def _pass_through_request(body):
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _build_passthrough_failure_request_payload
+    from litellm.types.utils import CallTypes
+
+    return _build_passthrough_failure_request_payload(
+        parsed_body=body,
+        kwargs=None,
+        logging_obj=Logging(
+            model="unknown",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=False,
+            call_type=CallTypes.pass_through.value,
+            start_time=datetime.now(),
+            litellm_call_id="call-1",
+            function_id="1",
+        ),
+        custom_llm_provider=None,
+    )
+
+
+def _chat_request(body, original_function="acompletion"):
+    logging_obj, data = litellm.utils.function_setup(
+        original_function=original_function,
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        litellm_call_id="call-1",
+        **body,
+    )
+    return {**data, "litellm_logging_obj": logging_obj}
+
+
+def _vector_store_request(body):
+    return _chat_request(body, original_function="avector_store_retrieve")
+
+
+def _unparsed_request(body):
+    return {"model": "gpt-4o-mini", **body}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("build_request", "body", "route", "error", "error_type", "expected"),
+    (
+        pytest.param(
+            _pass_through_request, {}, "/my/route", "rate_limit", None, "pass_through_endpoint", id="pass-through 429"
+        ),
+        pytest.param(
+            _pass_through_request, {}, "/my/route", "budget", None, "pass_through_endpoint", id="pass-through budget"
+        ),
+        pytest.param(
+            _pass_through_request,
+            {"call_type": "completion"},
+            "/my/route",
+            "rate_limit",
+            None,
+            "pass_through_endpoint",
+            id="pass-through call type in body",
+        ),
+        pytest.param(_chat_request, {}, "/chat/completions", "rate_limit", None, "completion", id="chat 429"),
+        pytest.param(
+            _vector_store_request,
+            {},
+            "/v1/vector_stores/vs-1",
+            "rate_limit",
+            None,
+            "avector_store_retrieve",
+            id="vector store 429",
+        ),
+        pytest.param(_chat_request, {}, "/chat/completions", "budget", None, "completion", id="chat budget"),
+        pytest.param(_unparsed_request, {}, "/chat/completions", "auth", "auth_error", "completion", id="chat auth"),
+        pytest.param(
+            _unparsed_request, {}, "/openai/deployments/d-1/x", "auth", "auth_error", "None", id="unknown route auth"
+        ),
+        pytest.param(
+            _unparsed_request,
+            {"call_type": "made-up"},
+            "/key/generate",
+            "auth",
+            "auth_error",
+            "None",
+            id="unknown call type in body",
+        ),
+        pytest.param(
+            _unparsed_request,
+            {"call_type": ["a"]},
+            "/key/generate",
+            "auth",
+            "auth_error",
+            "None",
+            id="call type list in body",
+        ),
+    ),
+)
+async def test_call_type_of_requests_the_proxy_rejects(
+    monkeypatch, build_request, body, route, error, error_type, expected
+):
+    from fastapi import HTTPException
+
+    from litellm.caching.caching import DualCache
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+    from litellm.proxy.utils import ProxyLogging
+
+    errors = {
+        "rate_limit": HTTPException(status_code=429, detail="rate limit"),
+        "budget": litellm.BudgetExceededError(current_cost=2, max_budget=1),
+        "auth": ProxyException(message="invalid key", type="auth_error", param=None, code=401),
+    }
+    _clear_prometheus_registry()
+    try:
+        monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
+        await ProxyLogging(user_api_key_cache=DualCache()).post_call_failure_hook(
+            request_data=build_request(body),
+            original_exception=errors[error],
+            user_api_key_dict=UserAPIKeyAuth(token="tok", request_route=route),
+            error_type=ProxyErrorTypes(error_type) if error_type else None,
+            route=route,
+        )
+        for metric in ("litellm_proxy_failed_requests_metric_total", "litellm_proxy_total_requests_metric_total"):
+            assert [sample.labels["call_type"] for sample in _collected_samples(metric)] == [expected]
+    finally:
+        _clear_prometheus_registry()

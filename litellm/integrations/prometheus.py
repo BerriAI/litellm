@@ -456,6 +456,7 @@ def _sync_names_by_async_call_type() -> Mapping[str, str]:
 
 
 _SYNC_NAME_BY_ASYNC_CALL_TYPE: Final = _sync_names_by_async_call_type()
+_CALL_TYPES: Final = frozenset(str(member.value) for member in CallTypes)
 
 
 def _get_budget_metrics_per_request_timeout() -> float:
@@ -3456,6 +3457,18 @@ class PrometheusLogger(CustomLogger):
         return _SYNC_NAME_BY_ASYNC_CALL_TYPE.get(call_type, call_type)
 
     @staticmethod
+    def _failed_request_call_type(
+        request_data: Mapping[str, object], standard_logging_payload: Mapping[str, object]
+    ) -> str | None:
+        logged_call_type: Final = standard_logging_payload.get("call_type")
+        if isinstance(logged_call_type, str) and logged_call_type and not logged_call_type.startswith("/"):
+            return PrometheusLogger._normalize_call_type(logged_call_type)
+        call_type: Final = request_data.get("call_type")
+        if not isinstance(call_type, str) or call_type not in _CALL_TYPES:
+            return None
+        return PrometheusLogger._normalize_call_type(call_type)
+
+    @staticmethod
     def _google_pass_through_provider(request_data: Mapping[str, object]) -> str | None:
         declared_provider: Final = request_data.get("custom_llm_provider")
         if request_data.get("call_type") != CallTypes.pass_through.value or not isinstance(declared_provider, str):
@@ -3619,7 +3632,7 @@ class PrometheusLogger(CustomLogger):
                 model_id=model_id,
                 api_provider=api_provider,
                 service_tier=service_tier,
-                call_type=self._normalize_call_type(standard_logging_payload.get("call_type")),
+                call_type=self._failed_request_call_type(request_data, standard_logging_payload),
                 stream=(str(request_data.get("stream")) if litellm.prometheus_emit_stream_label else None),
                 custom_metadata_labels=get_custom_labels_from_metadata(
                     metadata=without(logged_metadata, "user_api_key_hash") if status_code == 401 else logged_metadata

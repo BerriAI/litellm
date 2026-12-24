@@ -2471,7 +2471,11 @@ def _failure_fields_to_lift(
     _entries: Final = (
         ("start_time", _model_call_details.get("start_time")),
         ("first_api_call_start_time", _first_handoff),
-        ("call_type", _model_call_details.get("call_type")),
+        (
+            "call_type",
+            _model_call_details.get("call_type")
+            or (_logging_obj.call_type if isinstance(_logging_obj, Logging) else None),
+        ),
         ("combined_usage_object", None if _usage_to_lift is None else _usage_to_lift[0]),
         ("response_cost", None if _usage_to_lift is None else (_usage_to_lift[1] or 0.0)),
         ("standard_logging_object", _model_call_details.get("standard_logging_object")),
