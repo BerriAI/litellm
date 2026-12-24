@@ -4,14 +4,17 @@ A2A Protocol Transformation for LiteLLM
 
 import uuid
 from collections.abc import AsyncIterator, Iterator, Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
+import litellm
 from litellm.llms.azure_ai.common_utils import AZURE_ENTRA_LITELLM_PARAM_KEYS, get_azure_ai_agent_entra_token
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
-from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import Choices, Message, ModelResponse, Usage
 
@@ -131,6 +134,10 @@ class A2AConfig(BaseConfig):
             pass  # Registry not available (not running in proxy context)
 
         return api_base, api_key, headers
+
+    @property
+    def supports_stream_param_in_request_body(self) -> bool:
+        return False
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         """Return list of supported OpenAI parameters"""
@@ -428,3 +435,20 @@ class A2AConfig(BaseConfig):
             message=error_message,
             headers=headers_dict,
         )
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        api_base, api_key, headers = self.resolve_agent_config_from_registry(
+            agent_name=target.model,
+            api_base=target.api_base,
+            api_key=target.api_key,
+            headers=target.headers,
+            optional_params=target.optional_params,
+        )
+        resolved_api_base: Final = api_base or litellm.api_base or get_secret_str("A2A_API_BASE")
+        if resolved_api_base is None:
+            raise Exception(
+                "api_base is required for A2A provider. "
+                "Either provide api_base parameter, set A2A_API_BASE environment variable, "
+                "or register the agent in the proxy with model='a2a/<agent-name>'."
+            )
+        return replace(target, api_base=resolved_api_base, api_key=api_key, headers=headers or litellm.headers)

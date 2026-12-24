@@ -11,6 +11,7 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm.anthropic_beta_headers_manager import get_header_only_betas
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.hidden_params import get_or_create_hidden_params
 from litellm.litellm_core_utils.prompt_templates.image_handling import RemoteMedia, inline_remote_image_urls
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.base_llm.chat.transformation import LiteLLMLoggingObj
@@ -103,11 +104,13 @@ class VertexAIAnthropicConfig(AnthropicConfig):
     def custom_llm_provider(self) -> str | None:
         return "vertex_ai"
 
+    def should_strip_billing_metadata(self) -> bool:
+        """Vertex AI hashes Claude Code's billing block into the cached prompt prefix, so a new
+        conversation would rewrite the cache instead of reading it."""
+        return True
+
     def inlines_remote_media(self, media: RemoteMedia) -> bool:
         return inline_remote_image_urls(media)
-
-    def should_strip_billing_metadata(self) -> bool:
-        return True
 
     def _add_context_management_beta_headers(self, beta_set: set[str], context_management: dict) -> None:
         """
@@ -259,6 +262,9 @@ class VertexAIAnthropicConfig(AnthropicConfig):
             is True
         )
 
+    def forwards_strict_tools(self, model: str) -> bool:
+        return self.uses_native_structured_output(model)
+
     def map_openai_params(
         self,
         non_default_params: Mapping[str, object],
@@ -314,6 +320,7 @@ class VertexAIAnthropicConfig(AnthropicConfig):
             json_mode,
         )
         response.model = model
+        get_or_create_hidden_params(response)["custom_llm_provider"] = self.custom_llm_provider
 
         return response
 

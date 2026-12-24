@@ -6,10 +6,12 @@ a function tool, executes the code the model emits inside a sandbox, and feeds t
 captured stdout back through the typed agentic loop plan.
 """
 
+import hashlib
 import json
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypedDict, runtime_checkable
 
@@ -23,7 +25,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_in_auto_mode,
     allowed_tools_tool_choice_with_builtin_as_function,
 )
-from litellm.litellm_core_utils.core_helpers import require_get
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_get
 from litellm.llms.base_llm.sandbox.transformation import (
     CodeExecutionResult,
     ContainerHandle,
@@ -45,6 +47,7 @@ from litellm.types.llms.openai import (
     ChatCompletionAssistantToolCall,
     ChatCompletionToolMessage,
 )
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.utils import (
     CallTypes,
     ChatCompletionMessageToolCall,
@@ -58,10 +61,11 @@ LITELLM_CODE_EXECUTION_TOOL_NAME: Final = "litellm_code_execution"
 _INTERCEPTION_ACTIVE_KEY: Final = "_code_interpreter_interception_active"
 _SANDBOX_KEY: Final = "_code_interpreter_interception_sandbox_key"
 _SESSION_SCOPED_KEY: Final = "_code_interpreter_interception_session_scoped"
+_SESSION_IDENTITY_KEY: Final = "_code_interpreter_interception_session_identity"
 _CONVERTED_STREAM_KEY: Final = "_code_interpreter_interception_converted_stream"
 _LITELLM_METADATA_KEY: Final = "litellm_metadata"
 _CACHE_TTL_SECONDS: Final = 15 * 60
-_SESSION_SCOPED_PER_IDENTITY_CAP: Final = 10
+_SESSION_SCOPED_PER_WORKER_CAP: Final = 10
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -218,7 +222,7 @@ def _narrow_tool_call(tool_call: Mapping[str, object]) -> CodeExecutionToolCall:
     }
 
 
-def _extract_session_id(kwargs: dict[str, object]) -> str | None:
+def _extract_session_id(kwargs: Mapping[str, object]) -> str | None:
     for meta_key in ("metadata", "litellm_metadata"):
         meta = kwargs.get(meta_key)
         if isinstance(meta, dict):
@@ -229,9 +233,69 @@ def _extract_session_id(kwargs: dict[str, object]) -> str | None:
     return None
 
 
+def _proxy_caller(kwargs: Mapping[str, object]) -> UserAPIKeyAuth | None:
+    slots: Final = (as_str_mapping(kwargs.get(slot)) for slot in ("metadata", "litellm_metadata"))
+    stamped: Final = (slot.get("user_api_key_auth") for slot in slots if slot is not None)
+    return next((auth for auth in stamped if isinstance(auth, UserAPIKeyAuth)), None)
+
+
+def _digest(*parts: str | None) -> str:
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+def _jwt_claim(caller: UserAPIKeyAuth, claim: str) -> str | None:
+    claims: Final = as_str_mapping(caller.jwt_claims)
+    value: Final = None if claims is None else claims.get(claim)
+    return value if isinstance(value, str) else None
+
+
+def _person_identity(caller: UserAPIKeyAuth) -> str:
+    subject: Final = _jwt_claim(caller, "sub")
+    person: Final = (caller.authenticated_user_id, caller.user_email, caller.team_id, caller.org_id, subject)
+    if not any(person):
+        return ""
+    return f"user:{_digest(*person, _jwt_claim(caller, 'iss'))}"
+
+
+def _key_identity(api_key: str | None) -> str:
+    return f"key:{_digest(api_key)}" if api_key else ""
+
+
+def _caller_identity(caller: UserAPIKeyAuth) -> str:
+    if caller.is_session_token and caller.token:
+        return f"login:{_digest(caller.token)}"
+    if caller.api_key and not caller.via_oauth2_introspection:
+        return _key_identity(caller.api_key)
+    return _person_identity(caller) or _key_identity(caller.api_key)
+
+
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _built_by_proxy(kwargs: Mapping[str, object]) -> bool:
+    slots: Final = (as_str_mapping(kwargs.get(slot)) for slot in ("metadata", "litellm_metadata"))
+    return "proxy_server_request" in kwargs or any("user_api_key_hash" in slot for slot in slots if slot is not None)
+
+
 def _extract_identity(kwargs: Mapping[str, object]) -> str:
-    identity: Final = kwargs.get("user_api_key_hash")
-    return identity if isinstance(identity, str) else ""
+    caller: Final = _proxy_caller(kwargs)
+    if caller is not None:
+        return _caller_identity(caller)
+    if _built_by_proxy(kwargs):
+        return ""
+    return _key_identity(_text(kwargs.get("user_api_key_hash")))
+
+
+def _session_sandbox_key(kwargs: Mapping[str, object], identity: str) -> str | None:
+    session_id: Final = _extract_session_id(kwargs)
+    if not session_id:
+        return None
+    if identity:
+        return f"{identity}:{session_id}"
+    if _built_by_proxy(kwargs):
+        return None
+    return session_id
 
 
 def _bridged_from_responses(kwargs: Mapping[str, object], call_type: CallTypes | None) -> bool:
@@ -288,6 +352,7 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
         self.sandbox_tool_name = sandbox_tool_name
         self.sandbox_config = sandbox_config
         self._container_cache: dict[str, _CachedContainer] = {}
+        self._running_containers: tuple[ContainerHandle, ...] = ()
 
     @classmethod
     def from_config_yaml(cls, config: CodeInterpreterInterceptionConfig) -> "CodeInterpreterInterceptionLogger":
@@ -337,13 +402,15 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
             return None
 
         kwargs[_INTERCEPTION_ACTIVE_KEY] = True
-        session_id: Final = _extract_session_id(kwargs)
-        if session_id:
-            identity: Final = _extract_identity(kwargs)
-            kwargs[_SANDBOX_KEY] = f"{identity}:{session_id}" if identity else session_id
-            kwargs[_SESSION_SCOPED_KEY] = True
-        else:
-            kwargs[_SANDBOX_KEY] = uuid.uuid4().hex
+        identity: Final = _extract_identity(kwargs)
+        session_sandbox_key: Final = _session_sandbox_key(kwargs, identity)
+        kwargs.pop(_SESSION_SCOPED_KEY, None)
+        kwargs.pop(_SESSION_IDENTITY_KEY, None)
+        kwargs.update(
+            {_SANDBOX_KEY: session_sandbox_key, _SESSION_SCOPED_KEY: True, _SESSION_IDENTITY_KEY: identity}
+            if session_sandbox_key is not None
+            else {_SANDBOX_KEY: uuid.uuid4().hex}
+        )
         if kwargs.get("stream"):
             kwargs.update(as_converted_stream(kwargs, CODE_INTERPRETER_INTERCEPTION_PREFIX))
             kwargs.pop("stream_options", None)
@@ -381,7 +448,13 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
     def _write_interception_metadata(kwargs: dict[str, object]) -> None:
         existing: Final = kwargs.get(_LITELLM_METADATA_KEY)
         metadata: Final[dict[str, object]] = dict(existing) if isinstance(existing, dict) else {}
-        for key in (_INTERCEPTION_ACTIVE_KEY, _SANDBOX_KEY, _SESSION_SCOPED_KEY, _CONVERTED_STREAM_KEY):
+        for key in (
+            _INTERCEPTION_ACTIVE_KEY,
+            _SANDBOX_KEY,
+            _SESSION_SCOPED_KEY,
+            _SESSION_IDENTITY_KEY,
+            _CONVERTED_STREAM_KEY,
+        ):
             if key in kwargs:
                 metadata[key] = kwargs[key]
         kwargs[_LITELLM_METADATA_KEY] = metadata
@@ -511,7 +584,7 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
         tool_calls: Final = self._agentic_tool_calls(tools)
         sandbox_key: Final = self._extract_sandbox_key(kwargs)
         is_session: Final = bool(kwargs.get(_SESSION_SCOPED_KEY))
-        identity: Final = _extract_identity(kwargs) if is_session else None
+        identity: Final = self._extract_session_identity(kwargs) if is_session else None
         sandbox: Final = await self._acquire_sandbox(cache_key=sandbox_key, identity=identity)
 
         try:
@@ -588,7 +661,7 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
         tool_calls: Final = self._agentic_tool_calls(tools)
         sandbox_key: Final = self._extract_sandbox_key(kwargs)
         is_session: Final = bool(kwargs.get(_SESSION_SCOPED_KEY))
-        identity: Final = _extract_identity(kwargs) if is_session else None
+        identity: Final = self._extract_session_identity(kwargs) if is_session else None
         sandbox: Final = await self._acquire_sandbox(cache_key=sandbox_key, identity=identity)
 
         try:
@@ -653,6 +726,11 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
     def _extract_sandbox_key(kwargs: dict[str, object]) -> str | None:
         sandbox_key: Final = kwargs.get(_SANDBOX_KEY)
         return sandbox_key if isinstance(sandbox_key, str) else None
+
+    @staticmethod
+    def _extract_session_identity(kwargs: dict[str, object]) -> str:
+        identity: Final = kwargs.get(_SESSION_IDENTITY_KEY)
+        return identity if isinstance(identity, str) else ""
 
     async def _build_chat_completion_tool_result(
         self,
@@ -783,11 +861,28 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
             case _SandboxUnavailable(output=output):
                 return _ToolRun(output=output, status="failed")
             case _ReadySandbox(container=container, params=params):
-                match await self._run_tool_call(container=container, params=params, arguments=arguments):
+                with self._running(container):
+                    run: Final = await self._run_tool_call(container=container, params=params, arguments=arguments)
+                match run:
                     case _SandboxUnavailable(output=output):
                         return _ToolRun(output=output, status="failed")
                     case str() as output:
                         return _ToolRun(output=output, status="completed")
+
+    @contextmanager
+    def _running(self, container: ContainerHandle) -> Generator[None]:
+        self._running_containers = (*self._running_containers, container)
+        try:
+            yield
+        finally:
+            index: Final = next(
+                (i for i, running in enumerate(self._running_containers) if running is container),
+                len(self._running_containers),
+            )
+            self._running_containers = self._running_containers[:index] + self._running_containers[index + 1 :]
+
+    def _is_running(self, container: ContainerHandle) -> bool:
+        return any(running is container for running in self._running_containers)
 
     async def _run_tool_call(
         self, container: ContainerHandle, params: SandboxToolParams | None, arguments: str
@@ -833,10 +928,13 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
         return container, params
 
     async def _evict_lru_session_if_over_cap(self, identity: str) -> None:
-        identity_entries: Final = [(k, v) for k, v in self._container_cache.items() if v[3] == identity]
-        if len(identity_entries) < _SESSION_SCOPED_PER_IDENTITY_CAP:
+        session_entries: Final = tuple((k, v) for k, v in self._container_cache.items() if v[3] is not None)
+        if len(session_entries) < _SESSION_SCOPED_PER_WORKER_CAP:
             return
-        lru_key, lru_entry = min(identity_entries, key=lambda item: item[1][2])
+        owners: Final = (*(entry[3] for _, entry in session_entries), identity)
+        largest_share: Final = max(owners.count(owner) for owner in owners)
+        largest_holder_entries: Final = tuple((k, v) for k, v in session_entries if owners.count(v[3]) == largest_share)
+        lru_key, lru_entry = min(largest_holder_entries, key=lambda item: (self._is_running(item[1][0]), item[1][2]))
         self._container_cache.pop(lru_key, None)
         await self._delete_container(container=lru_entry[0], params=lru_entry[1])
 

@@ -27,6 +27,7 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import (
     ChatCompletionAnnotation,
     ImageSVGUsage,
+    LlmProviders,
     Message,
     ModelInfo,
     ModelResponse,
@@ -43,6 +44,9 @@ _IMAGE_TOOL_RATE_FIELDS: Final = (
     "output_cost_per_token",
 )
 _IMAGE_TOOL_RATE_SECTIONS: Final = ("litellm_params", "model_info")
+_REPORTS_ZERO_WEB_SEARCHES: Final = frozenset(
+    {LlmProviders.BEDROCK.value, "bedrock_converse", LlmProviders.BEDROCK_MANTLE.value}
+)
 
 
 def _first_set(values: Iterable[object]) -> object:
@@ -107,6 +111,7 @@ class StandardBuiltInToolCostTracking:
         usage: Usage | None = None,
         custom_llm_provider: str | None = None,
         standard_built_in_tools_params: StandardBuiltInToolsParams | None = None,
+        deployment_row: ModelInfo | None = None,
     ) -> float:
         """
         Get the cost of using built-in tools.
@@ -124,6 +129,7 @@ class StandardBuiltInToolCostTracking:
             model=model,
             custom_llm_provider=custom_llm_provider,
             usage=usage,
+            deployment_row=deployment_row,
         )
 
         image_generation_cost: Final = StandardBuiltInToolCostTracking._handle_image_generation_cost(
@@ -132,7 +138,7 @@ class StandardBuiltInToolCostTracking:
         )
 
         has_web_search: Final = StandardBuiltInToolCostTracking.response_object_includes_web_search_call(
-            response_object=response_object, usage=usage
+            response_object=response_object, usage=usage, custom_llm_provider=custom_llm_provider
         )
         has_file_search: Final = StandardBuiltInToolCostTracking.response_object_includes_file_search_call(
             response_object=response_object
@@ -143,6 +149,7 @@ class StandardBuiltInToolCostTracking:
                 model=model,
                 custom_llm_provider=custom_llm_provider,
                 standard_built_in_tools_params=tool_params,
+                deployment_row=deployment_row,
             )
         web_search_cost: Final = (
             StandardBuiltInToolCostTracking._handle_web_search_cost(
@@ -151,6 +158,7 @@ class StandardBuiltInToolCostTracking:
                 usage=usage,
                 standard_built_in_tools_params=tool_params,
                 response_object=response_object,
+                deployment_row=deployment_row,
             )
             if has_web_search
             else 0.0
@@ -160,6 +168,7 @@ class StandardBuiltInToolCostTracking:
                 model=model,
                 custom_llm_provider=custom_llm_provider,
                 standard_built_in_tools_params=tool_params,
+                deployment_row=deployment_row,
             )
             if has_file_search
             else 0.0
@@ -167,7 +176,11 @@ class StandardBuiltInToolCostTracking:
         return base_cost + web_search_cost + file_search_cost
 
     @staticmethod
-    def _resolve_model_info(model: str, custom_llm_provider: str | None) -> tuple[ModelInfo | None, str | None]:
+    def _resolve_model_info(
+        model: str, custom_llm_provider: str | None, deployment_row: ModelInfo | None = None
+    ) -> tuple[ModelInfo | None, str | None]:
+        if deployment_row is not None:
+            return deployment_row, custom_llm_provider or deployment_row["litellm_provider"]
         direct: Final = StandardBuiltInToolCostTracking._safe_get_model_info(
             model=model, custom_llm_provider=custom_llm_provider
         )
@@ -185,13 +198,14 @@ class StandardBuiltInToolCostTracking:
         model: str,
         custom_llm_provider: str | None,
         usage: Usage | None,
+        deployment_row: ModelInfo | None = None,
     ) -> float:
         from litellm.llms import get_cost_for_google_maps_grounding_request
 
         if usage is None or google_maps_grounding_requests(usage) is None:
             return 0.0
         model_info, resolved_provider = StandardBuiltInToolCostTracking._resolve_model_info(
-            model=model, custom_llm_provider=custom_llm_provider
+            model=model, custom_llm_provider=custom_llm_provider, deployment_row=deployment_row
         )
         if model_info is None or resolved_provider is None:
             return 0.0
@@ -209,6 +223,7 @@ class StandardBuiltInToolCostTracking:
         usage: Usage | None,
         standard_built_in_tools_params: StandardBuiltInToolsParams,
         response_object: object = None,
+        deployment_row: ModelInfo | None = None,
     ) -> float:
         """Handle web search cost calculation."""
         from litellm.llms import get_cost_for_web_search_request
@@ -218,7 +233,7 @@ class StandardBuiltInToolCostTracking:
         # that provider so the cost is routed and priced with the model_info that was actually
         # resolved, instead of feeding a re-resolved model into the original provider's calculator.
         model_info, resolved_provider = StandardBuiltInToolCostTracking._resolve_model_info(
-            model=model, custom_llm_provider=custom_llm_provider
+            model=model, custom_llm_provider=custom_llm_provider, deployment_row=deployment_row
         )
 
         resolved_usage: Final = StandardBuiltInToolCostTracking._usage_with_anthropic_web_search(
@@ -242,17 +257,17 @@ class StandardBuiltInToolCostTracking:
             model_info=model_info,
         )
         return per_call_cost * StandardBuiltInToolCostTracking._billable_web_search_calls(
-            resolved_usage, response_object
+            resolved_usage, response_object, zero_is_reported=resolved_provider in _REPORTS_ZERO_WEB_SEARCHES
         )
 
     @staticmethod
-    def _billable_web_search_calls(usage: Usage | None, response_object: object) -> int:
+    def _billable_web_search_calls(usage: Usage | None, response_object: object, *, zero_is_reported: bool) -> int:
         """
         Providers without their own calculator but whose usage carries server_tool_use.web_search_requests
         (OpenAI-compatible providers that report a per-tool count) are billed that many calls on the per-call path.
         """
         reported: Final = None if usage is None else get_web_search_requests_from_usage(usage)
-        if isinstance(reported, int) and not isinstance(reported, bool) and reported > 0:
+        if isinstance(reported, int) and not isinstance(reported, bool) and reported >= (0 if zero_is_reported else 1):
             return reported
         return StandardBuiltInToolCostTracking._count_web_search_calls(response_object)
 
@@ -471,9 +486,10 @@ class StandardBuiltInToolCostTracking:
         model: str,
         custom_llm_provider: str | None,
         standard_built_in_tools_params: StandardBuiltInToolsParams,
+        deployment_row: ModelInfo | None = None,
     ) -> float:
         """Handle file search cost calculation."""
-        model_info: Final = StandardBuiltInToolCostTracking._safe_get_model_info(
+        model_info: Final = deployment_row or StandardBuiltInToolCostTracking._safe_get_model_info(
             model=model, custom_llm_provider=custom_llm_provider
         )
         file_search_usage: Final[FileSearchTool | None] = standard_built_in_tools_params.get("file_search") or None
@@ -495,12 +511,13 @@ class StandardBuiltInToolCostTracking:
         model: str,
         custom_llm_provider: str | None,
         standard_built_in_tools_params: StandardBuiltInToolsParams,
+        deployment_row: ModelInfo | None = None,
     ) -> float:
         """Handle Azure assistant features cost calculation."""
         if custom_llm_provider != "azure":
             return 0.0
 
-        model_info: Final = StandardBuiltInToolCostTracking._safe_get_model_info(
+        model_info: Final = deployment_row or StandardBuiltInToolCostTracking._safe_get_model_info(
             model=model, custom_llm_provider=custom_llm_provider
         )
 
@@ -651,7 +668,9 @@ class StandardBuiltInToolCostTracking:
         return usage.model_copy(update={"server_tool_use": server_tool_use})
 
     @staticmethod
-    def response_object_includes_web_search_call(response_object: object, usage: Usage | None = None) -> bool:
+    def response_object_includes_web_search_call(
+        response_object: object, usage: Usage | None = None, custom_llm_provider: str | None = None
+    ) -> bool:
         """
         Check if the response object includes a web search call.
 
@@ -666,11 +685,9 @@ class StandardBuiltInToolCostTracking:
             return True
 
         if isinstance(response_object, ModelResponse):
-            # chat completions only include url_citation annotations when a web search call is made
-            has_url_citations: Final = StandardBuiltInToolCostTracking.response_includes_annotation_type(
-                response_object=response_object, annotation_type="url_citation"
-            )
-            if has_url_citations:
+            if StandardBuiltInToolCostTracking.response_reports_web_search_through_annotations(
+                response_object=response_object, custom_llm_provider=custom_llm_provider
+            ):
                 return True
             if usage is not None:
                 # Vertex AI Gemini uses usage.prompt_tokens_details.web_search_requests
@@ -736,6 +753,18 @@ class StandardBuiltInToolCostTracking:
                 response_object=response_object, output_type="file_search_call"
             )
         return False
+
+    @staticmethod
+    def response_reports_web_search_through_annotations(
+        response_object: ModelResponse, custom_llm_provider: object
+    ) -> bool:
+        """``url_citation`` annotations mean a web search ran, except on Bedrock, where Converse also cites the
+        caller's own search results with them."""
+        return custom_llm_provider != LlmProviders.BEDROCK.value and (
+            StandardBuiltInToolCostTracking.response_includes_annotation_type(
+                response_object=response_object, annotation_type="url_citation"
+            )
+        )
 
     @staticmethod
     def response_includes_annotation_type(

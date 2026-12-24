@@ -148,7 +148,8 @@ export const hasNestedParamsSchema = (schema: InputSchema): boolean => {
 function buildArrayItems(items: InputSchemaProperty | InputSchemaProperty[] | undefined): unknown[] {
   if (!items) return [];
   if (Array.isArray(items)) {
-    return items.map((item) => buildDefaultValue(item)).filter((value) => value !== undefined);
+    const seeded = items.map((item) => buildDefaultValue(item));
+    return seeded.includes(undefined) ? [] : seeded;
   }
   const itemDefault = buildDefaultValue(items);
   return itemDefault === undefined ? [] : [itemDefault];
@@ -160,10 +161,9 @@ function buildObjectDefault(prop: InputSchemaProperty, effectiveDefault: unknown
   return {
     ...base,
     ...Object.fromEntries(
-      Object.entries(prop.properties).map(([childKey, childProp]) => [
-        childKey,
-        buildDefaultValue(childProp, base[childKey]),
-      ]),
+      Object.entries(prop.properties)
+        .map(([childKey, childProp]) => [childKey, buildDefaultValue(childProp, base[childKey])] as const)
+        .filter(([, value]) => value !== undefined),
     ),
   };
 }
@@ -197,21 +197,17 @@ function buildDefaultValue(declared: InputSchemaProperty | undefined, overrideDe
   if (prop.type === "array") return buildArrayDefault(prop, effectiveDefault);
   if (effectiveDefault !== undefined) return effectiveDefault;
 
-  switch (prop.type) {
-    case "integer":
-    case "number":
-      return 0;
-    case "boolean":
-      return false;
-    default:
-      return "";
-  }
+  return prop.type === "integer" || prop.type === "number" || prop.type === "boolean" ? undefined : "";
 }
 
 export const initialArgumentValues = (fields: readonly ToolArgumentField[]): unknown[] =>
   fields.map(({ prop }) => {
     const resolved = resolveSchemaProperty(prop);
     if (resolved.type === "string" && resolved.enum && resolved.default === undefined) return null;
+    if (resolved.default === undefined) {
+      if (resolved.type === "boolean") return null;
+      if (resolved.type === "integer" || resolved.type === "number") return "";
+    }
     const defaultValue = buildDefaultValue(resolved);
     if (isJsonField(resolved)) {
       return isBlank(defaultValue) ? "" : JSON.stringify(defaultValue, null, 2);

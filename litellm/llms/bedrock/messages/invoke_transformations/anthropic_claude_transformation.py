@@ -42,6 +42,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_capability_model,
     bedrock_supports_per_turn_control,
     bedrock_supports_per_turn_effort,
+    bedrock_supports_thinking_token_count,
     bedrock_supports_tool_search,
     ensure_bedrock_anthropic_messages_tool_names,
     get_anthropic_beta_from_headers,
@@ -108,7 +109,10 @@ class AmazonAnthropicClaudeMessagesConfig(
         ``_ensure_thinking_for_clear_thinking_context_management`` add thinking back,
         and ``_filter_context_management_for_bedrock_invoke`` strips it before sending."""
 
-    def should_strip_billing_metadata(self) -> bool:
+    def should_strip_malformed_billing_metadata(self) -> bool:
+        return True
+
+    def should_strip_only_leading_billing_metadata(self) -> bool:
         return True
 
     def tools_for_upstream(self, tools: Sequence[object], model: str, drop_params: object) -> Sequence[object]:
@@ -117,15 +121,22 @@ class AmazonAnthropicClaudeMessagesConfig(
     def drops_dangerous_tool_use_beta_without_safeguards(self) -> bool:
         return True
 
+    def adds_interleaved_beta_for_injected_thinking(self) -> bool:
+        return False
+
     def supports_diagnostics(self) -> bool:
         return False
 
     def model_specific_anthropic_betas(self, model: str, litellm_params: GenericLiteLLMParams) -> frozenset[str]:
-        if bedrock_supports_per_turn_control(
-            model, _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None))
-        ):
-            return frozenset({ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01.value})
-        return frozenset()
+        model_info: Final = _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None))
+        return frozenset(
+            beta.value
+            for beta, model_supports_beta in (
+                (ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01, bedrock_supports_per_turn_control),
+                (ANTHROPIC_BETA_HEADER_VALUES.THINKING_TOKEN_COUNT_2026_05_13, bedrock_supports_thinking_token_count),
+            )
+            if model_supports_beta(model, model_info)
+        )
 
     BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS = frozenset(BedrockInvokeAnthropicMessagesRequest.__annotations__.keys())
 
@@ -183,7 +194,9 @@ class AmazonAnthropicClaudeMessagesConfig(
             stream=stream,
         )
 
-    def _remove_ttl_from_cache_control(self, anthropic_messages_request: dict, model: str | None = None) -> None:
+    def _remove_ttl_from_cache_control(
+        self, anthropic_messages_request: Mapping[str, object], model: str | None = None
+    ) -> None:
         """
         Remove unsupported fields from cache_control for Bedrock.
 
@@ -219,8 +232,9 @@ class AmazonAnthropicClaudeMessagesConfig(
                     _sanitize_cache_control(item["cache_control"])
 
         # Process tools
-        if "tools" in anthropic_messages_request:
-            for tool in anthropic_messages_request["tools"]:
+        tools: Final = anthropic_messages_request.get("tools")
+        if isinstance(tools, list):
+            for tool in tools:
                 if isinstance(tool, dict) and "cache_control" in tool:
                     _sanitize_cache_control(tool["cache_control"])
 
@@ -231,8 +245,9 @@ class AmazonAnthropicClaudeMessagesConfig(
                 _process_content_list(system)
 
         # Process messages
-        if "messages" in anthropic_messages_request:
-            for message in anthropic_messages_request["messages"]:
+        messages: Final = anthropic_messages_request.get("messages")
+        if isinstance(messages, list):
+            for message in messages:
                 if isinstance(message, dict) and "content" in message:
                     content = message["content"]
                     if isinstance(content, list):
@@ -580,7 +595,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         )
         beta_set.update(auto_betas)
 
-        if injected_thinking_for_clear_thinking:
+        if injected_thinking_for_clear_thinking and self.adds_interleaved_beta_for_injected_thinking():
             beta_set.add("interleaved-thinking-2025-05-14")
 
         if anthropic_model_info.is_eager_input_streaming_used(tools):
@@ -797,7 +812,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         if isinstance(existing_output_config, dict):
             anthropic_messages_request["output_config"] = dict(existing_output_config)
         apply_bedrock_invoke_structured_output(
-            model=model,
+            model=bedrock_capability_model(model, getattr(litellm_params, "base_model", None)),
             request_body=anthropic_messages_request,
             model_info=_MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
         )
