@@ -581,6 +581,20 @@ def _client_router_config(placement: str, litellm_params: dict[str, str]) -> dic
         return {"search_tools": [{"search_tool_name": "web", "litellm_params": litellm_params}]}
     if placement in ("fallbacks", "context_window_fallbacks", "default_fallbacks"):
         return {placement: [{"gpt-5.4-nano": [litellm_params]}]}
+    if placement == "model_list_fallbacks":
+        return {
+            "model_list": [
+                {
+                    "model_name": "gpt-5.4-nano",
+                    "litellm_params": {
+                        "model": "openai/gpt-5.4-nano",
+                        "fallbacks": [{"gpt-5.4-nano": [litellm_params]}],
+                    },
+                }
+            ]
+        }
+    if placement == "default_litellm_params_fallbacks":
+        return {"default_litellm_params": {"fallbacks": [{"gpt-5.4-nano": [litellm_params]}]}}
     return {"default_litellm_params": litellm_params}
 
 
@@ -795,7 +809,16 @@ def test_checking_a_client_router_configs_credential_name_leaves_its_other_field
 
 @pytest.mark.parametrize(
     "placement",
-    ["model_list", "default_litellm_params", "search_tools", "fallbacks", "context_window_fallbacks", "default_fallbacks"],
+    [
+        "model_list",
+        "default_litellm_params",
+        "search_tools",
+        "fallbacks",
+        "context_window_fallbacks",
+        "default_fallbacks",
+        "model_list_fallbacks",
+        "default_litellm_params_fallbacks",
+    ],
 )
 def test_opting_in_a_client_router_config_does_not_opt_in_naming_a_stored_credential(placement: str) -> None:
     user_config: Final = _client_router_config(
@@ -804,6 +827,24 @@ def test_opting_in_a_client_router_config_does_not_opt_in_naming_a_stored_creden
     with pytest.raises(ValueError, match="litellm_credential_name is not allowed in request body"):
         is_request_body_safe(
             request_body={"model": "user-config-opted-in", "user_config": user_config},
+            general_settings={},
+            llm_router=_credential_router(
+                ("user-config-opted-in", {"configurable_clientside_auth_params": ["user_config"]})
+            ),
+            model="user-config-opted-in",
+            route="/v1/chat/completions",
+        )
+
+
+def test_a_client_router_config_nested_past_the_validation_depth_is_refused() -> None:
+    from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+
+    nested: object = {"litellm_credential_name": "team-b-key"}
+    for _ in range(DEFAULT_MAX_RECURSE_DEPTH + 1):
+        nested = [nested]  # rebind-ok: builds a fixture nested one level per pass
+    with pytest.raises(ValueError, match="user_config nesting exceeds the allowed validation depth"):
+        is_request_body_safe(
+            request_body={"model": "user-config-opted-in", "user_config": {"model_list": nested}},
             general_settings={},
             llm_router=_credential_router(
                 ("user-config-opted-in", {"configurable_clientside_auth_params": ["user_config"]})

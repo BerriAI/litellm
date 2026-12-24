@@ -30,6 +30,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     ADMIN_ONLY_BATCH_LIMIT_METADATA_KEYS,
     AUTHENTICATION_FAILURE_MARKER,
+    DEFAULT_MAX_RECURSE_DEPTH,
     EMPTY_MAPPING,
     INVALID_VIRTUAL_KEY_ERROR_MARKER,
     MINIMUM_CUSTOM_KEY_LENGTH,
@@ -1367,7 +1368,7 @@ def _reject_user_config_credential_names(
     opt_in_groups: Callable[[], _OptInGroups],
     defer_model_checks: bool,
 ) -> None:
-    for user_config_params in _user_config_litellm_params(request_body):
+    for user_config_params in _mappings_within(_coerce_metadata_to_dict(request_body.get("user_config")), 0):
         _check_banned_params(
             _stored_credential_name_only(user_config_params),
             general_settings,
@@ -1377,6 +1378,19 @@ def _reject_user_config_credential_names(
             opt_in_groups=opt_in_groups,
             defer_model_checks=defer_model_checks,
         )
+
+
+def _mappings_within(value: object, depth: int) -> Iterator[Mapping[str, object]]:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        raise ValueError("Rejected Request: user_config nesting exceeds the allowed validation depth.")
+    if isinstance(value, dict):
+        mapping: Final = _REQUEST_BODY.validate_python(value)
+        yield mapping
+        for nested in mapping.values():
+            yield from _mappings_within(nested, depth + 1)
+    elif isinstance(value, list):
+        for item in _LIST_ENTRIES.validate_python(value):
+            yield from _mappings_within(item, depth + 1)
 
 
 def _fallbacks_only(extra_body: Mapping[str, object]) -> Mapping[str, object]:
