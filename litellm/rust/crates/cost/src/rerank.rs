@@ -65,7 +65,10 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &RerankQuery) -> PriceOutco
             return Billed::NotPorted;
         }
         let charge = match provider.as_deref() {
-            Some("jina_ai" | "voyage" | "dashscope") => total_tokens(),
+            // Scaleway's config subclasses Jina AI's, and the two Qwen platforms subclass DashScope's
+            Some(
+                "jina_ai" | "voyage" | "dashscope" | "scaleway" | "qwencloud" | "qwen_ai_platform",
+            ) => total_tokens(),
             Some("deepinfra") if priced(&QUERY) && units.search_units.is_some() => shared(),
             Some("deepinfra") => total_tokens(),
             Some("hosted_vllm") => total_tokens()

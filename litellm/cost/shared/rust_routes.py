@@ -36,7 +36,11 @@ def _header(
 
 
 def price_query(kind: str, header: Mapping[str, object], **facts: object) -> RustReceipt | None:
-    return model_cost_inputs.price_query({"kind": kind, **header, **facts})
+    try:
+        return model_cost_inputs.price_query({"kind": kind, **header, **facts})
+    except (ValueError, TypeError):
+        # facts the typed query cannot hold, such as a negative count, are priced by the Python calculator
+        return None
 
 
 def _split(receipt: RustReceipt | None) -> tuple[float, float] | None:
@@ -149,3 +153,24 @@ def rust_token_kind_cost(
             usage=billed_usage(usage),
         )
     )
+
+
+def rust_video_cost(
+    model: str,
+    custom_llm_provider: str | None,
+    duration_seconds: float,
+    resolution: str | None,
+    video_count: int,
+    billable_input_images: int,
+) -> float | None:
+    if custom_llm_provider is None or duration_seconds < 0:
+        return None
+    receipt: Final = price_query(
+        "video",
+        _header(model, custom_llm_provider),
+        duration=_duration(duration_seconds),
+        resolution=resolution,
+        video_count=video_count,
+        billable_input_images=billable_input_images,
+    )
+    return None if receipt is None else receipt.total

@@ -42,6 +42,13 @@ class ProviderVideoGenerationCostCalculator:
 
         if request.model_info is None and provider_reported_cost is not None:
             return float(provider_reported_cost)
+        rust_priced: Final = (
+            _rust_video_cost(request, duration_seconds, video_resolution)
+            if request.model_info is None and duration_seconds is not None
+            else None
+        )
+        if rust_priced is not None:
+            return rust_priced
         if duration_seconds is not None:
             return video_generation_cost(
                 model=request.model,
@@ -59,6 +66,24 @@ class ProviderVideoGenerationCostCalculator:
             model_info=request.model_info,
             video_resolution=video_resolution,
         ) * _video_count(request.usage)
+
+
+def _rust_video_cost(
+    request: VideoGenerationCostRequest, duration_seconds: float, video_resolution: str | None
+) -> float | None:
+    from litellm.cost.shared.rust_routes import rust_video_cost
+
+    billable_input_images: Final = _video_usage_value(request.usage, "billable_input_image_count")
+    if request.requested_model not in (None, request.model):
+        return None
+    return rust_video_cost(
+        request.model,
+        request.custom_llm_provider,
+        duration_seconds,
+        video_resolution,
+        _video_count(request.usage),
+        billable_input_images if type(billable_input_images) is int and billable_input_images > 0 else 0,
+    )
 
 
 def _video_usage_value(usage: object, field: str) -> object:
