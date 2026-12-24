@@ -124,7 +124,7 @@ _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
 
 class _StreamedServerToolCall(ChatCompletionToolCallChunk):
-    tool_calls_before: int
+    tool_calls_before: ReadOnly[int]
     """How many regular tool calls Claude wrote before this one, since a streamed reply keeps no shared index."""
 
 
