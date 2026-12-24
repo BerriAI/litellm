@@ -133,17 +133,24 @@ async def test_key_tag_policy_still_limits_which_deployment_embeds_the_text(pref
     assert served == {(1.0, 0.0)}
 
 
+class _AppendHookTagInPlace(CustomLogger):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201
+        data["metadata"].setdefault("tags", []).append("hook-pool")
+        return data
+
+
 class _RouteToHookTag(CustomLogger):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201
         return {**data, "metadata": {**data["metadata"], "tags": [*data["metadata"].get("tags", ()), "hook-pool"]}}
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hook", (_RouteToHookTag(), _AppendHookTagInPlace()), ids=("copied", "in-place"))
 @pytest.mark.parametrize("key_tags", (["release"], ["release", "!region:us"], []), ids=("tagged", "policy", "untagged"))
 async def test_a_tag_added_by_a_pre_call_hook_picks_the_deployment_that_embeds_the_text(
-    key_tags: list[str], monkeypatch: pytest.MonkeyPatch
+    key_tags: list[str], hook: CustomLogger, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(litellm, "callbacks", [_RouteToHookTag()])
+    monkeypatch.setattr(litellm, "callbacks", [hook])
     caller: Final = UserAPIKeyAuth(metadata={"tags": key_tags})
     router: Final = Router(
         model_list=[
@@ -178,8 +185,19 @@ class _DropTags(CustomLogger):
         return {**data, "metadata": {key: value for key, value in data["metadata"].items() if key != "tags"}}
 
 
+class _ClearTagsInPlaceThenAddHookTag(CustomLogger):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201
+        data["metadata"]["tags"].clear()
+        data["metadata"]["tags"].append("hook-pool")
+        return data
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hook", (_ReplaceTagsWithHookTag(), _DropTags()), ids=("replaced", "dropped"))
+@pytest.mark.parametrize(
+    "hook",
+    (_ReplaceTagsWithHookTag(), _DropTags(), _ClearTagsInPlaceThenAddHookTag()),
+    ids=("replaced", "dropped", "mutated-in-place"),
+)
 async def test_a_pre_call_hook_that_rewrites_tags_cannot_lift_the_key_exclusion(
     hook: CustomLogger, monkeypatch: pytest.MonkeyPatch
 ) -> None:

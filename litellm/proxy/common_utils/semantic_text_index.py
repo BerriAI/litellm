@@ -100,12 +100,11 @@ def _is_constraint(tag: object, tag_routing_prefix: str) -> bool:
 
 
 def _routing_tags_after_hooks(
-    metadata: Mapping[str, object], spend_tags: object, tag_routing_prefix: str
+    metadata: Mapping[str, object], inherited: tuple[object, ...] | None, tag_routing_prefix: str
 ) -> dict[str, object]:  # mutable-ok: router mutates it
     """Spend tags only label the call. The caller's `&tag` and `!tag` policy and any tag a pre-call hook added route."""
-    if not isinstance(spend_tags, list):
+    if inherited is None:
         return dict(metadata)
-    inherited: Final = _TAGS.validate_python(spend_tags)
     constraints: Final = tuple(tag for tag in inherited if _is_constraint(tag, tag_routing_prefix))
     tags: Final = metadata.get("tags")
     kept: Final = frozenset(inherited)
@@ -129,7 +128,13 @@ def router_embedder(
         if check_model is not None:
             await check_model(embedding_model)
         spend_metadata: Final = embedding_spend_metadata(user_api_key_dict)
-        request: Final = {"model": embedding_model, "input": list(texts), "metadata": dict(spend_metadata)}
+        spend_tags: Final = spend_metadata.get("tags")
+        key_tags: Final = _TAGS.validate_python(spend_tags) if isinstance(spend_tags, list) else None
+        request: Final = {
+            "model": embedding_model,
+            "input": list(texts),
+            "metadata": {**spend_metadata, **({} if key_tags is None else {"tags": list(key_tags)})},
+        }
         processed: Final = _EmbeddingRequest.model_validate(
             await proxy_logging_obj.pre_call_hook(
                 user_api_key_dict=user_api_key_dict, data=request, call_type="aembedding"
@@ -143,7 +148,7 @@ def router_embedder(
             model=processed.model,
             input=list(processed.input),
             metadata=_routing_tags_after_hooks(
-                processed.metadata, spend_metadata.get("tags"), router.settings().tag_routing_prefix or ""
+                processed.metadata, key_tags, router.settings().tag_routing_prefix or ""
             ),
             **routing,
         )
