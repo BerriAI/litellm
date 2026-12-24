@@ -166,11 +166,17 @@ async def may_invite_without_admin(transaction: _Transaction, user_id: str) -> b
     """Whether someone other than a proxy admin may invite the user. ``transaction`` is the one that inserts the invitation."""
     # One at a time per user, so a role and an invitation never miss each other.
     await _lock(transaction, _USER_LOCK, user_id)
-    ready: Final = await transaction.query_raw("""SELECT 1 WHERE to_regclass('"LiteLLM_RoleAssignment"') IS NOT NULL""")
-    if not ready:
+    # Asked first, since a failed read would end the transaction. No row here: no table, or one that holds nothing.
+    stored: Final = await transaction.query_raw(
+        """SELECT has_any_column_privilege(rel, 'SELECT') AS readable
+        FROM to_regclass('"LiteLLM_RoleAssignment"') AS rel WHERE pg_relation_size(rel) > 0"""
+    )
+    if not stored:
         return True
-    # Any assignment counts: one that grants nothing today can grant after an upgrade.
-    return not await transaction.query_raw('SELECT 1 FROM "LiteLLM_RoleAssignment" WHERE user_id = $1 LIMIT 1', user_id)
+    # Unreadable rows may be the user's. Any assignment counts: one that grants nothing today can after an upgrade.
+    return bool(stored[0]["readable"]) and not await transaction.query_raw(
+        'SELECT 1 FROM "LiteLLM_RoleAssignment" WHERE user_id = $1 LIMIT 1', user_id
+    )
 
 
 async def _unless_name_taken(write: Awaitable[Sequence[Mapping[str, object]]]) -> tuple[StoredRole, ...] | NameTaken:

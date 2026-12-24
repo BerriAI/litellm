@@ -32,7 +32,7 @@ def proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) ->
     with owned_proxy(
         session_gateway,
         directory,
-        {"LITELLM_ENABLE_ROLES": "true"},
+        {},
         config=config,
         state=OwnedState.SHARED_WITH_WORKER,
     ) as owned:
@@ -290,20 +290,6 @@ def test_a_key_limited_to_the_route_gets_nothing_from_its_holders_roles(scenario
     added: Final = proxy.request("POST", "/v1/mcp/server", body, key=key)
 
     assert added.status_code == 403, added.text
-    assert _saved(body["server_name"]) == []
-
-
-def test_with_roles_off_a_role_holder_adds_nothing(scenario: Scenario) -> None:
-    gateway: Final = scenario.gateway
-    people: Final = (_person(scenario, CREATE, CONNECTION), scenario.user(user_role="internal_user"))
-    keys: Final = tuple(signed_in(gateway, scenario, person) for person in people)
-    body: Final = _new()
-
-    held, plain = (gateway.request("POST", "/v1/mcp/server", body, key=key) for key in keys)
-
-    assert (held.status_code, held.json()) == (plain.status_code, plain.json())
-    assert held.status_code == 403, held.text
-    assert "only create mcp servers if you are a PROXY_ADMIN" in held.text
     assert _saved(body["server_name"]) == []
 
 

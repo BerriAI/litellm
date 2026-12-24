@@ -72,30 +72,6 @@ def test_read_shows_every_toolset_and_changes_none(scenario: Scenario, two_proxi
     assert [response.status_code for response in writes] == [403, 403, 403]
 
 
-def test_with_roles_off_a_holder_is_answered_like_anyone_else(gateway: Gateway, scenario: Scenario) -> None:
-    toolset_id: Final = _created(gateway, scenario, gateway.key)
-    name: Final = _name()
-
-    def answers(key: str) -> list[tuple[int, object]]:
-        requests: Final = (
-            ("GET", "/v1/mcp/toolset", None),
-            ("GET", f"/v1/mcp/toolset/{toolset_id}", None),
-            ("POST", "/v1/mcp/toolset", {"toolset_name": name, "tools": []}),
-            ("PUT", "/v1/mcp/toolset", {"toolset_id": toolset_id, "description": "changed"}),
-            ("DELETE", f"/v1/mcp/toolset/{toolset_id}", None),
-        )
-        responses: Final = (gateway.request(method, path, body, key=key) for method, path, body in requests)
-        return [(response.status_code, response.json()) for response in responses]
-
-    by_holder: Final = answers(holder(scenario, READ, WRITE))
-
-    assert by_holder == answers(holder(scenario))
-    assert [status for status, _ in by_holder] == [200, 403, 403, 403, 403]
-    assert by_holder[0][1] == []
-    (stored,) = read_rows(STORED, (toolset_id,))
-    assert stored["description"] is None
-
-
 def test_write_without_read_answers_an_edit_with_only_what_was_sent(
     scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
 ) -> None:

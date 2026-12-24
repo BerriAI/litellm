@@ -22,7 +22,6 @@ ADMIN: Final = UserAPIKeyAuth(user_id="root", user_role=LitellmUserRoles.PROXY_A
 
 @pytest.fixture
 def database(monkeypatch: pytest.MonkeyPatch) -> FakeDatabase:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
     fake: Final = FakeDatabase()
     monkeypatch.setattr(proxy_server, "prisma_client", fake)
     monkeypatch.setattr(proxy_server, "premium_user", True)
@@ -189,22 +188,6 @@ def test_no_database_is_a_503(
     monkeypatch.setattr(proxy_server, "prisma_client", None)
 
     assert problem(client.request(method, path, json=body)) == (503, "roles-unavailable")
-
-
-@pytest.mark.parametrize("method, path, body", CALLS)
-def test_the_routes_do_not_exist_while_roles_are_off(
-    client: TestClient,
-    database: FakeDatabase,
-    monkeypatch: pytest.MonkeyPatch,
-    method: str,
-    path: str,
-    body: dict[str, object] | None,
-) -> None:
-    monkeypatch.delenv("LITELLM_ENABLE_ROLES")
-
-    response: Final = client.request(method, path, json=body)
-
-    assert (response.status_code, response.json(), database.assignments) == (404, {"detail": "Not Found"}, {})
 
 
 @pytest.mark.parametrize(

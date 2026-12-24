@@ -23,6 +23,7 @@ const NOTHING = {
   canDecideSubmissions: false,
   canWriteToolsets: false,
   canViewActivity: false,
+  addsByRole: false,
 };
 
 describe("mcpPageAccess", () => {
@@ -31,7 +32,8 @@ describe("mcpPageAccess", () => {
   });
 
   it("offers a proxy admin everything, even before their permissions load", () => {
-    expect(Object.values(mcpPageAccess("Admin", []))).toEqual(Object.keys(NOTHING).map(() => true));
+    const everything = Object.fromEntries(Object.keys(NOTHING).map((action) => [action, action !== "addsByRole"]));
+    expect(mcpPageAccess("Admin", [])).toEqual(everything);
   });
 
   it.each([
@@ -42,9 +44,10 @@ describe("mcpPageAccess", () => {
     ["mcp.toolset.write", "canWriteToolsets"],
     ["mcp.logs.read", "canViewActivity"],
   ])("lets %s open only %s", (permission, action) => {
-    expect(mcpPageAccess("Internal User", [permission], { rolesEnabled: true })).toEqual({
+    expect(mcpPageAccess("Internal User", [permission])).toEqual({
       ...NOTHING,
       [action]: true,
+      addsByRole: action === "canAddServer",
     });
   });
 
@@ -54,12 +57,12 @@ describe("mcpPageAccess", () => {
     ["org_admin", false, true],
     ["Internal User", false, false],
     ["Internal Viewer", true, false],
-  ])("with roles off lets %s (view only: %s) add a server: %s", (role, isViewOnly, canAddServer) => {
+  ])("lets %s without a role (view only: %s) add a server: %s", (role, isViewOnly, canAddServer) => {
     expect(mcpPageAccess(role, [], { isViewOnly }).canAddServer).toBe(canAddServer);
   });
 
   it("keeps the admin viewer's read access and limits creation to the delegated form", () => {
-    const viewer = mcpPageAccess("Admin", ["mcp.server.create"], { isViewOnly: true, rolesEnabled: true });
+    const viewer = mcpPageAccess("Admin", ["mcp.server.create"], { isViewOnly: true });
     expect(viewer.canReadServers).toBe(true);
     expect(viewer.canAddServer).toBe(true);
     expect(groupsForNewServer(viewer).has("proxy_admin")).toBe(false);
@@ -112,9 +115,8 @@ describe("editableGroups", () => {
 
 describe("groupsForNewServer", () => {
   it.each([
-    ["a role that adds servers", { isFullAdmin: false, canAddServer: true }, false],
-    ["someone who submits one for review", { isFullAdmin: false, canAddServer: false }, true],
-    ["a proxy admin", { isFullAdmin: true, canAddServer: true }, true],
+    ["a role that adds servers", { addsByRole: true }, false],
+    ["anyone else", { addsByRole: false }, true],
   ])("answers for %s whether the proxy admin settings are open", (_, access, expected) => {
     const groups = groupsForNewServer(access);
     expect(groups.has("proxy_admin")).toBe(expected);

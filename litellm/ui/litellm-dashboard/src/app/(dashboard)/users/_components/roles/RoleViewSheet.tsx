@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 
 import { Badge } from "@/components/ui/badge";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import type { PermissionOption, Role } from "@/lib/http/rolesPaths";
+import type { PermissionOption, Role } from "@/app/(dashboard)/hooks/roles/types";
 
 import { roleAreas } from "./permissionAreas";
 

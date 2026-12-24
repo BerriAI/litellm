@@ -1,17 +1,16 @@
 import React from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import MCPConnectPicker from "./MCPConnectPicker";
 import { useChatToolDiscovery } from "./useChatToolDiscovery";
-import { fetchMCPServers, getUiSettings, listMCPTools } from "../networking";
+import { fetchMCPServers, listMCPTools } from "../networking";
 import type { MCPServer } from "../mcp_tools/types";
 import { setServerRootPath } from "@/lib/serverRootPath";
 
 vi.mock("../networking", () => ({
   fetchMCPServers: vi.fn(),
   listMCPTools: vi.fn(),
-  getUiSettings: vi.fn(),
   getProxyBaseUrl: () => "",
 }));
 
@@ -31,10 +30,6 @@ const servers = [
     server_name: "no_logo",
   },
 ] as MCPServer[];
-
-beforeEach(() => {
-  vi.mocked(getUiSettings).mockResolvedValue({});
-});
 
 afterEach(() => {
   vi.resetAllMocks();
@@ -186,11 +181,10 @@ describe("selecting chat tools", () => {
   });
 });
 
-describe("chat tools while roles are on", () => {
+describe("chat tools for someone whose role lets them see servers", () => {
   it("lists only the servers the person can call, not the ones a role only lets them see", async () => {
     const callable: MCPServer = { ...servers[2], server_id: "s-callable", server_name: "callable" };
     const seenByRole: MCPServer = { ...servers[2], server_id: "s-seen", server_name: "seen_by_role" };
-    vi.mocked(getUiSettings).mockResolvedValue({ enable_roles: true });
     vi.mocked(fetchMCPServers).mockImplementation(async (_token, _team, connectedAppView) =>
       connectedAppView ? [callable] : [callable, seenByRole],
     );
@@ -199,15 +193,5 @@ describe("chat tools while roles are on", () => {
 
     expect(await screen.findByRole("switch", { name: "callable" })).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole("switch", { name: "seen_by_role" })).not.toBeInTheDocument());
-  });
-
-  it("asks for the same list as before while roles are off", async () => {
-    vi.mocked(fetchMCPServers).mockResolvedValue([lens]);
-
-    render(<ChatTools />);
-
-    expect(await screen.findByText("LiteLLM Lens")).toBeInTheDocument();
-    expect(fetchMCPServers).toHaveBeenCalledTimes(1);
-    expect(fetchMCPServers).toHaveBeenCalledWith("example", undefined, false);
   });
 });

@@ -10,7 +10,6 @@ from fastapi.testclient import TestClient
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.control_plane.proxy.allowlist import NOT_SERVED, Denied, decide
 from litellm.proxy.management.roles.permissions import Permission
 
 MINE: Final = "/management/v1/users/me/permissions"
@@ -43,7 +42,6 @@ class FakeDatabase:
 
 @pytest.fixture
 def signed_in(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[UserAPIKeyAuth]]:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
     caller: Final = [
         UserAPIKeyAuth(user_id="someone", user_role=LitellmUserRoles.INTERNAL_USER, jwt_claims={"sub": "someone"})
     ]
@@ -79,20 +77,3 @@ def test_roles_that_cannot_be_read_add_nothing(
     response: Final = TestClient(proxy_server.app).get(MINE)
 
     assert (response.status_code, response.json()) == (200, {"permissions": []})
-
-
-def test_the_route_does_not_exist_while_roles_are_off(
-    signed_in: list[UserAPIKeyAuth], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    database: Final = FakeDatabase([{"role_id": "mcp-viewer", "permissions": None}])
-    monkeypatch.setattr(proxy_server, "prisma_client", database)
-    monkeypatch.delenv("LITELLM_ENABLE_ROLES")
-
-    response: Final = TestClient(proxy_server.app).get(MINE)
-
-    assert (response.status_code, response.json(), database.reads) == (404, {"detail": "Not Found"}, [])
-
-
-@pytest.mark.parametrize("method", ["GET", "HEAD"])
-def test_the_control_plane_does_not_pass_the_route_on_before_release(method: str) -> None:
-    assert decide(method, MINE) == Denied(MINE, NOT_SERVED)

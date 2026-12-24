@@ -110,10 +110,3 @@ def test_a_delete_waits_for_a_give_that_is_under_way(scenario: Scenario, two_pro
 
     assert outcome == (409, 204), outcome
     assert not _left_behind(role_id)
-
-
-def test_the_custom_role_routes_do_not_exist_while_roles_are_off(gateway: Gateway) -> None:
-    body: Final = {"name": "x", "permissions": ["guardrail.test"], "version": 1}
-    for method, path in (("POST", ROLES), ("PUT", f"{ROLES}/nothing"), ("DELETE", f"{ROLES}/nothing")):
-        response = gateway.request(method, path, body)
-        assert (response.status_code, response.json()) == (404, {"detail": "Not Found"}), (method, path)

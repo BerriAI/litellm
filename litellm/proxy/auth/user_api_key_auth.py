@@ -214,7 +214,6 @@ from litellm.proxy.litellm_pre_call_utils import (
     request_served_model,
 )
 from litellm.proxy.management.roles.authorize import widened_by_roles, with_role_permissions
-from litellm.proxy.management.roles.feature_flag import roles_enabled
 from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.proxy.spend_tracking.carried_budget_state import (
     carry_committed_budget_spend,
@@ -2762,7 +2761,7 @@ async def _impersonate_or_raise(
     result: Final = await impersonate(actor, impersonation, lookup, actor_is_master_key=actor_is_master_key)
     match result:
         case UserAPIKeyAuth():
-            subject: Final = await with_role_permissions(request, result) if roles_enabled() else result
+            subject: Final = await with_role_permissions(request, result)
             if result.user_role != LitellmUserRoles.PROXY_ADMIN:
                 widened_by_roles(RouteChecks.non_proxy_admin_allowed_routes_check, request, subject)(
                     user_obj=await lookup(impersonation.user_id),
@@ -4130,7 +4129,7 @@ async def user_api_key_auth(
         )
 
         settings: Final = _GENERAL_SETTINGS_ADAPTER.validate_python(general_settings)
-        identity: Final = await with_role_permissions(request, authenticated) if roles_enabled() else authenticated
+        identity: Final = await with_role_permissions(request, authenticated)
         request_auth: Final = identity.model_copy() if settings.get("access_group_rules") else identity
         request_auth.budget_reservation = None
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)

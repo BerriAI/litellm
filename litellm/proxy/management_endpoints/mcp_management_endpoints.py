@@ -73,7 +73,6 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_value_helper,
 )
 from litellm.proxy.management.roles.authorize import held, may, role_route
-from litellm.proxy.management.roles.feature_flag import RolesGatedRoute
 from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management_endpoints.sso.id_jag_assertion_capture import (
     id_jag_assertion_capture_gap,
@@ -301,6 +300,7 @@ if MCP_AVAILABLE:
         stamp_admin_oauth_url_trust,
         strip_admin_oauth_url_trust,
     )
+    from litellm.proxy.mcp_server.operations import ServerToolsResponse
     from litellm.proxy.mcp_server.server_resolution import (
         MCPServerTargetCatalog,
         ResolvedMCPServer,
@@ -1930,8 +1930,13 @@ if MCP_AVAILABLE:
         await global_mcp_server_manager.update_server(record)
         await global_mcp_server_manager.reload_servers_from_database()
 
-    # Reviewers who are not proxy admins send the updated_at of the submission they saw. Undocumented until release.
-    SeenUpdatedAt: TypeAlias = Annotated[str | None, Query(include_in_schema=False)]
+    SeenUpdatedAt: TypeAlias = Annotated[
+        str | None,
+        Query(
+            description="The submission's `updated_at` as you reviewed it. Required unless you are a proxy admin, "
+            "and then the call answers 409 if the submission has changed since. Ignored for proxy admins."
+        ),
+    ]
 
     async def _decide_as_reviewer(
         server_id: str,
@@ -1972,7 +1977,8 @@ if MCP_AVAILABLE:
 
     @router.put(
         "/server/{server_id}/approve",
-        description="Approve a pending MCP server submission (admin only). Mirrors PUT /guardrails/{id}/approve.",
+        description="Approve a pending MCP server submission, as a proxy admin or with mcp.submission.decide. "
+        "Mirrors PUT /guardrails/{id}/approve.",
         dependencies=[Depends(user_api_key_auth)],
         response_model=LiteLLM_MCPServerTable,
     )
@@ -2023,7 +2029,8 @@ if MCP_AVAILABLE:
 
     @router.put(
         "/server/{server_id}/reject",
-        description="Reject a pending MCP server submission (admin only). Mirrors PUT /guardrails/{id}/reject.",
+        description="Reject a pending MCP server submission, as a proxy admin or with mcp.submission.decide. "
+        "Mirrors PUT /guardrails/{id}/reject.",
         dependencies=[Depends(user_api_key_auth)],
         response_model=LiteLLM_MCPServerTable,
     )
@@ -2199,7 +2206,6 @@ if MCP_AVAILABLE:
         methods=["GET"],
         description="Everyone's MCP tool calls, newest first, without arguments or results",
         dependencies=[Depends(user_api_key_auth)],
-        route_class_override=RolesGatedRoute,
     )
 
     @role_route(Permission.MCP_SERVER_READ)
@@ -2212,7 +2218,7 @@ if MCP_AVAILABLE:
         include_disabled_tools: Annotated[
             bool, Query(description="Also return the tools the server's allowlist turns off.")
         ] = False,
-    ) -> Mapping[str, object]:
+    ) -> ServerToolsResponse:
         if _is_restricted_virtual_key_request(user_api_key_dict):
             raise HTTPException(status_code=403, detail={"error": "Restricted keys cannot list management tools."})
         is_view_only: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY
@@ -2234,9 +2240,9 @@ if MCP_AVAILABLE:
             )
         from litellm.proxy.mcp_server.rest_endpoints import list_server_tools_for_management
 
-        return {
-            "tools": await list_server_tools_for_management(server, request, user_api_key_dict, include_disabled_tools)
-        }
+        return ServerToolsResponse(
+            tools=await list_server_tools_for_management(server, request, user_api_key_dict, include_disabled_tools)
+        )
 
     router.add_api_route(
         "/server/{server_id}/tools",
@@ -2244,7 +2250,6 @@ if MCP_AVAILABLE:
         methods=["GET"],
         description="The tools a registered server serves, for callers who manage MCP rather than call it",
         dependencies=[Depends(user_api_key_auth)],
-        route_class_override=RolesGatedRoute,
     )
 
     @router.get(

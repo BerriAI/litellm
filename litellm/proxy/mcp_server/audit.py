@@ -8,7 +8,6 @@ from typing import Final
 from litellm.constants import LITELLM_PROXY_ADMIN_NAME
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
 from litellm.proxy._types import AUDIT_ACTIONS, LitellmTableNames, LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.management.roles.feature_flag import roles_enabled
 from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management_helpers.audit_logs import (
     create_object_audit_log,
@@ -122,7 +121,7 @@ def audit_mcp_server(
     action: AUDIT_ACTIONS, caller: UserAPIKeyAuth, changed_by: str | None = None
 ) -> ServerChange | None:
     """Hand this to the database write. None while nothing is recorded, so the write reads nothing extra."""
-    if not (roles_enabled() and is_audit_logging_enabled()):
+    if not is_audit_logging_enabled():
         return None
 
     def record(server_id: str, before: LiteLLM_MCPServerTable | None, after: LiteLLM_MCPServerTable | None) -> None:

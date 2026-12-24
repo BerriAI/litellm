@@ -123,7 +123,7 @@ describe("MCPServerEdit for a role", () => {
       renderFor([permission]);
 
       Object.values(fields()).forEach((element) => expect(element).toBeDisabled());
-      expect(screen.getByText(/Your roles let you change some of these settings/)).toBeInTheDocument();
+      expect(screen.getByText(/Your roles cover some of these settings/)).toBeInTheDocument();
     },
   );
 

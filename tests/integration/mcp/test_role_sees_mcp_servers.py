@@ -19,7 +19,6 @@ CREATE_ROLE: Final = (
     'INSERT INTO "LiteLLM_Role" (role_id, name, permissions, created_by, updated_by) VALUES (%s, %s, %s, %s, %s)'
 )
 DELETE_ROLE: Final = 'DELETE FROM "LiteLLM_Role" WHERE role_id = %s'
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 
 NOTHING: Final = (False, False, 403, 403)
 READS: Final = (True, False, 200, 200)
@@ -59,15 +58,10 @@ BUILT_IN: Final = {
 
 @pytest.fixture(scope="module")
 def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway, ...]]:
-    with (
-        owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("first"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
-        ) as first,
-        owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("second"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
-        ) as second,
-    ):
-        yield first, second
+    with owned_proxy(
+        session_gateway, tmp_path_factory.mktemp("second"), {}, state=OwnedState.SHARED_WITH_WORKER
+    ) as second:
+        yield session_gateway, second
 
 
 def _give(scenario: Scenario, user_id: str, *permissions: str) -> None:
@@ -268,19 +262,6 @@ def test_a_failing_upstream_is_described_in_our_words(scenario: Scenario, two_pr
         assert tools.status_code == 502, tools.text
         assert tools.json()["detail"]["error"].startswith("The MCP server did not list its tools.")
         assert said not in one.text + tools.text
-
-
-def test_a_role_changes_nothing_while_roles_are_off(scenario: Scenario, gateway: Gateway) -> None:
-    user_id: Final = scenario.user(user_role="internal_user")
-    key: Final = signed_in(gateway, scenario, user_id)
-    scenario.cleanups.callback(write_rows, UNASSIGN, (user_id,))
-    with mcp_peer() as peer, gateway.scenario() as servers:
-        server_id: Final = register_mcp(servers, peer, "roleoff" + uuid.uuid4().hex[:8])
-        before: Final = _answers(gateway, key, server_id)
-        write_rows(ASSIGN, (user_id, "mcp-admin", "admin"))
-        assert _answers(gateway, key, server_id) == before
-        assert before[3] == (404, {"detail": "Not Found"})
-        assert "/tools" not in str([path for path in gateway.get("/routes")["routes"] if "v1/mcp/server" in str(path)])
 
 
 def _searches(answer: str, tool: str) -> MCPServer:

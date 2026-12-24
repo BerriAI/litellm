@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
-import type { PermissionOption } from "@/lib/http/rolesPaths";
+import type { PermissionOption } from "@/app/(dashboard)/hooks/roles/types";
 
 import { areaOf, groupByArea } from "./permissionAreas";
 

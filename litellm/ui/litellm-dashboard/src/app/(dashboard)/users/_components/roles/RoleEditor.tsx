@@ -11,7 +11,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { FieldGroup } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { useZodForm } from "@/lib/forms/useZodForm";
-import type { CustomRole, PermissionOption } from "@/lib/http/rolesPaths";
+import type { CustomRole, PermissionOption } from "@/app/(dashboard)/hooks/roles/types";
 import { toast } from "@/lib/toast";
 
 import { PermissionPicker } from "./PermissionPicker";

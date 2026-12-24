@@ -24,7 +24,6 @@ from litellm.proxy.management.roles.exceptions import (
     unknown_permissions,
     user_not_found,
 )
-from litellm.proxy.management.roles.feature_flag import RolesGatedRoute
 from litellm.proxy.management.roles.permissions import (
     BUILT_IN_ROLES,
     PERMISSIONS,
@@ -47,7 +46,7 @@ from litellm.proxy.management_endpoints.management_v1.common import MANAGEMENT_V
 from litellm.proxy.management_helpers.audit_logs import create_object_audit_log
 from litellm.repositories.role_repository import AssignOutcome, RoleRepository, RoleWriteRefusal
 
-router: Final = APIRouter(prefix=MANAGEMENT_V1_PREFIX, tags=["Roles"], route_class=RolesGatedRoute)
+router: Final = APIRouter(prefix=MANAGEMENT_V1_PREFIX, tags=["Roles"])
 _T = TypeVar("_T")
 StoredId: TypeAlias = Annotated[str, Path(pattern=STORABLE)]
 
@@ -268,7 +267,7 @@ async def assign_role(user_id: StoredId, role_id: StoredId, admin: Administrator
 
 @router.delete("/users/{user_id:path}/roles/{role_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def unassign_role(user_id: StoredId, role_id: StoredId, admin: Administrator) -> Response:
-    """Works without a license and for a role this version does not know, so power can always be taken away."""
+    """Take a role from a user. Proxy admins only. Needs no license, so power can always be taken away."""
     removed: Final = await _or_unavailable(admin.store.unassign(user_id, role_id))
     if removed is not None:
         await _audit(admin, "deleted", removed)

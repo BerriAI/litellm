@@ -17,6 +17,7 @@ export function ToolTestPanel({
   result,
   error,
   onClose,
+  viewOnly,
 }: {
   tool: MCPTool;
   onSubmit: (args: Record<string, any>) => void;
@@ -24,6 +25,7 @@ export function ToolTestPanel({
   result: any | null;
   error: Error | null;
   onClose: () => void;
+  viewOnly?: boolean;
 }) {
   const { t } = useTranslation();
   const [viewMode, setViewMode] = React.useState<"formatted" | "json">("formatted");
@@ -134,6 +136,16 @@ export function ToolTestPanel({
       toast.fromError(t("mcpServers.toolTestPanel.toasts.toolNameCopyFailed"));
     }
   };
+
+  if (viewOnly) {
+    return (
+      <div className="space-y-1">
+        <h3 className="font-mono text-sm font-medium">{tool.name}</h3>
+        <p className="text-xs text-muted-foreground">{tool.description}</p>
+        <p className="pt-3 text-sm text-muted-foreground">{t("mcpServers.tools.viewOnly")}</p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4 h-full">

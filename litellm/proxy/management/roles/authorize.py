@@ -16,7 +16,6 @@ from litellm.proxy._types import UI_TEAM_ID, LitellmUserRoles, ProxyException, U
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.db.db_lookup_gate import DBLookupStallTracker, bounded_db_lookup
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
-from litellm.proxy.management.roles.feature_flag import roles_enabled
 from litellm.proxy.management.roles.permissions import (
     BUILT_IN_ROLES,
     Needs,
@@ -98,7 +97,7 @@ async def permissions_from_roles(request: Request, caller: UserAPIKeyAuth) -> fr
     """What the caller's roles grant them, read now from the primary. A read that fails grants nothing."""
     from litellm.proxy.proxy_server import prisma_client
 
-    if not roles_enabled() or prisma_client is None:
+    if prisma_client is None:
         return frozenset()
     if caller.user_id is None or request.scope.get(WITHOUT_ROLES_SCOPE_KEY) or not _is_the_person(caller):
         return frozenset()

@@ -116,11 +116,17 @@ export const editableGroups = (
 export const roleMayApprove = (server: ServerSettings): boolean =>
   !actsAsGateway(server) && !CALLER_TOKEN_AUTH_TYPES.has(server.auth_type ?? "");
 
-export const mcpPageAccess = (
-  role: string | null,
+/** A role can list a server that the holder's own access cannot check, and the health check then answers without it. */
+export const canTestConnection = (
+  serverId: string,
   permissions: Permissions,
-  { isViewOnly = false, rolesEnabled = false } = {},
-) => {
+  checked: readonly { readonly server_id: string }[] = [],
+): boolean =>
+  !hasPermission(permissions, "mcp.server.read") ||
+  hasPermission(permissions, "mcp.server.health.run") ||
+  checked.some((check) => check.server_id === serverId);
+
+export const mcpPageAccess = (role: string | null, permissions: Permissions, { isViewOnly = false } = {}) => {
   const sessionRole = role ?? "";
   const userRole = isViewOnly && isProxyAdminRole(sessionRole) ? "Admin Viewer" : sessionRole;
   const isAdmin = isAdminRole(userRole);
@@ -130,7 +136,8 @@ export const mcpPageAccess = (
     isFullAdmin,
     canViewLiveConnections: isProxyAdminTierRole(userRole),
     canReadServers: isAdmin || hasPermission(permissions, "mcp.server.read"),
-    canAddServer: rolesEnabled ? isFullAdmin || hasPermission(permissions, "mcp.server.create") : isAdmin,
+    canAddServer: isAdmin || hasPermission(permissions, "mcp.server.create"),
+    addsByRole: !isFullAdmin && hasPermission(permissions, "mcp.server.create"),
     canReadSubmissions: isAdmin || hasPermission(permissions, "mcp.submission.read"),
     canDecideSubmissions: isFullAdmin || hasPermission(permissions, "mcp.submission.decide"),
     canWriteToolsets: isProxyAdminRole(userRole) || hasPermission(permissions, "mcp.toolset.write"),
@@ -141,8 +148,5 @@ export const mcpPageAccess = (
 export type McpPageAccess = ReturnType<typeof mcpPageAccess>;
 
 // A submission keeps every choice, since a proxy admin reviews it.
-export const groupsForNewServer = ({
-  isFullAdmin,
-  canAddServer,
-}: Pick<McpPageAccess, "isFullAdmin" | "canAddServer">): ReadonlySet<EditGroup> =>
-  canAddServer && !isFullAdmin ? NEW_SERVER_GROUPS : EVERY_GROUP;
+export const groupsForNewServer = ({ addsByRole }: Pick<McpPageAccess, "addsByRole">): ReadonlySet<EditGroup> =>
+  addsByRole ? NEW_SERVER_GROUPS : EVERY_GROUP;

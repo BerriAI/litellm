@@ -224,7 +224,7 @@ describe("UserInfoView add-to-team form", () => {
       session.userRole = "Admin";
       session.isViewOnly = false;
       session.controlPlane = null;
-      mockGetUiSettings.mockResolvedValue({ values: {}, enable_roles: true });
+      mockGetUiSettings.mockResolvedValue({ values: {} });
       vi.stubGlobal("fetch", async (request: Request) =>
         Response.json(
           new URL(request.url).pathname.endsWith("/users/user-123/roles")
@@ -242,18 +242,16 @@ describe("UserInfoView add-to-team form", () => {
       mockGetUiSettings.mockReset();
     });
 
-    it("is shown to a proxy admin once roles are on", async () => {
+    it("is shown to a proxy admin", async () => {
       render(<UserInfoView {...defaultProps} />);
       expect(await screen.findByRole("button", { name: "Remove MCP Viewer" })).toBeInTheDocument();
     });
 
     it.each([
-      { who: "roles are off", settings: { values: {} }, userRole: "Admin", viewOnly: false, controlPlane: null },
-      { who: "a view-only admin", settings: null, userRole: "Admin", viewOnly: true, controlPlane: null },
-      { who: "an org admin", settings: null, userRole: "org_admin", viewOnly: false, controlPlane: null },
-      { who: "a control plane", settings: null, userRole: "Admin", viewOnly: false, controlPlane: { selected: null } },
-    ])("is not shown when $who", async ({ settings, userRole, viewOnly, controlPlane }) => {
-      if (settings) mockGetUiSettings.mockResolvedValue(settings);
+      { who: "a view-only admin", userRole: "Admin", viewOnly: true, controlPlane: null },
+      { who: "an org admin", userRole: "org_admin", viewOnly: false, controlPlane: null },
+      { who: "a control plane", userRole: "Admin", viewOnly: false, controlPlane: { selected: null } },
+    ])("is not shown when $who", async ({ userRole, viewOnly, controlPlane }) => {
       session.userRole = userRole;
       session.isViewOnly = viewOnly;
       session.controlPlane = controlPlane;
@@ -601,6 +599,7 @@ describe("UserInfoView auto-router usage", () => {
     vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input);
       if (url.includes("/telemetry/")) return Promise.resolve(Response.json({ enabled: false }));
+      if (url.includes("/management/v1/")) return Promise.resolve(Response.json({ roles: [], permissions: [] }));
       return mockFetch(input, init);
     });
   });

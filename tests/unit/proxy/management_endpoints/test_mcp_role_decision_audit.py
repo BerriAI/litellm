@@ -67,7 +67,6 @@ async def test_a_rejection_through_a_role_is_audited_and_published(monkeypatch: 
     monkeypatch.setattr(audit_logs, "create_audit_log_for_update", record)
     monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
     monkeypatch.setattr(litellm, "store_audit_logs", True)
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
     monkeypatch.setattr(
         proxy_server, "prisma_client", SimpleNamespace(db=SimpleNamespace(tx=transaction), writer_db=table)
     )

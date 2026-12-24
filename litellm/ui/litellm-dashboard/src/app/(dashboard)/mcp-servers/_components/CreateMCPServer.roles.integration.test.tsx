@@ -19,7 +19,7 @@ vi.mock("@/components/networking", () => ({
 
 vi.mock("@/lib/toast", () => ({ toast: { success: vi.fn(), fromError: vi.fn() } }));
 
-const modal = (access: { isFullAdmin: boolean; canAddServer: boolean }) => (
+const modal = (access: { addsByRole: boolean; canAddServer: boolean }) => (
   <CreateMCPServer
     userRole="Internal User"
     addsDirectly={access.canAddServer}
@@ -48,7 +48,7 @@ describe("CreateMCPServer for a role", () => {
     { isFullAdmin: false, name: "locks what no role may set on a new server" },
     { isFullAdmin: true, name: "leaves every choice to a proxy admin" },
   ])("$name", async ({ isFullAdmin }) => {
-    renderWithProviders(modal({ isFullAdmin, canAddServer: true }));
+    renderWithProviders(modal({ addsByRole: !isFullAdmin, canAddServer: true }));
 
     expect(screen.getByRole("heading", { name: "Add New MCP Server" })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /Permission Management/ }));
@@ -57,7 +57,7 @@ describe("CreateMCPServer for a role", () => {
   });
 
   it("asks for a review from someone who may not add", () => {
-    renderWithProviders(modal({ isFullAdmin: false, canAddServer: false }));
+    renderWithProviders(modal({ addsByRole: false, canAddServer: false }));
 
     expect(screen.getByRole("heading", { name: /review/i })).toBeInTheDocument();
   });
@@ -65,7 +65,7 @@ describe("CreateMCPServer for a role", () => {
   it("says what to do next when the server refuses the add", async () => {
     const refusal = "Only a proxy admin can do this. No role includes it.";
     vi.mocked(createMCPServer).mockRejectedValue(new ApiError(refusal, 403, { detail: { error: refusal } }));
-    renderWithProviders(modal({ isFullAdmin: false, canAddServer: true }));
+    renderWithProviders(modal({ addsByRole: true, canAddServer: true }));
 
     await selectOption("Transport Type", "Streamable HTTP");
     fireEvent.change(screen.getAllByRole("textbox")[0], { target: { value: "tides" } });
@@ -87,7 +87,7 @@ describe("CreateMCPServer for a role", () => {
     { isFullAdmin: false, sends: false, name: "leaves what was typed for OAuth out of a role's test" },
     { isFullAdmin: true, sends: true, name: "keeps a proxy admin's test as it was" },
   ])("$name after a change of sign-in type", async ({ isFullAdmin, sends }) => {
-    renderWithProviders(modal({ isFullAdmin, canAddServer: true }));
+    renderWithProviders(modal({ addsByRole: !isFullAdmin, canAddServer: true }));
 
     await selectOption("Transport Type", "Streamable HTTP");
     fireEvent.change(await screen.findByPlaceholderText("https://your-mcp-server.com"), {
@@ -116,7 +116,7 @@ describe("CreateMCPServer for a role", () => {
   ])(
     "says when tools of an OAuth server can be loaded to a proxy admin: $isFullAdmin",
     async ({ isFullAdmin, after, asks }) => {
-      renderWithProviders(modal({ isFullAdmin, canAddServer: true }));
+      renderWithProviders(modal({ addsByRole: !isFullAdmin, canAddServer: true }));
 
       await selectOption("Transport Type", "Streamable HTTP");
       fireEvent.change(await screen.findByPlaceholderText("https://your-mcp-server.com"), {
@@ -135,8 +135,8 @@ describe("CreateMCPServer for a role", () => {
     { isFullAdmin: false, notices: 1 },
     { isFullAdmin: true, notices: 0 },
   ])("says which settings are read only when the adder is a proxy admin: $isFullAdmin", ({ isFullAdmin, notices }) => {
-    renderWithProviders(modal({ isFullAdmin, canAddServer: true }));
+    renderWithProviders(modal({ addsByRole: !isFullAdmin, canAddServer: true }));
 
-    expect(screen.queryAllByText(/Your roles let you change some of these settings/)).toHaveLength(notices);
+    expect(screen.queryAllByText(/Your roles cover some of these settings/)).toHaveLength(notices);
   });
 });

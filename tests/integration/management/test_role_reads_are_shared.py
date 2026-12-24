@@ -43,7 +43,7 @@ def proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) ->
     with owned_proxy(
         session_gateway,
         directory,
-        {"LITELLM_ENABLE_ROLES": "true"},
+        {},
         config=_config_with_the_default_pool(directory),
         state=OwnedState.PRIVATE,
     ) as owned:

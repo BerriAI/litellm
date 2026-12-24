@@ -5,22 +5,25 @@ import re
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final, LiteralString
+from urllib.parse import urlsplit, urlunsplit
 
 import psycopg
 import pytest
 import yaml
+from psycopg import sql
 from integration._support.client import Gateway, Scenario, eventually, object_value
-from integration._support.database import read_rows, write_rows
+from integration._support.database import read_rows, scratch_database, write_rows
 from integration._support.mail import Delivery, Mailbox, smtp_sink
-from integration._support.process import OwnedState, owned_proxy
+from integration._support.process import DB_PUSH, OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
 from pydantic import JsonValue
 
 ROLES: Final = "/management/v1/roles"
 MINE: Final = "/management/v1/users/me/permissions"
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 ASSIGN_BY_SQL: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by) VALUES (%s, %s, %s)'
 REFUSAL: Final = "Only a proxy admin may invite a role holder."
 SESSION_WAITING: Final = (
@@ -48,14 +51,14 @@ def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFacto
         owned_proxy(
             session_gateway,
             tmp_path_factory.mktemp("first"),
-            ROLES_ON,
+            {},
             config=config,
             state=OwnedState.SHARED_WITH_WORKER,
         ) as first,
         owned_proxy(
             session_gateway,
             tmp_path_factory.mktemp("second"),
-            ROLES_ON,
+            {},
             config=config,
             state=OwnedState.SHARED_WITH_WORKER,
         ) as second,
@@ -156,7 +159,7 @@ def test_a_proxy_admin_by_custom_auth_manages_roles_whatever_their_user_says(
     user_id: Final = scenario.user(user_role="internal_user")
     scenario.cleanups.callback(write_rows, 'DELETE FROM "LiteLLM_RoleAssignment" WHERE user_id = %s', (user_id,))
 
-    with owned_proxy(gateway, tmp_path, ROLES_ON, config=config, state=OwnedState.SHARED_WITH_WORKER) as proxy:
+    with owned_proxy(gateway, tmp_path, {}, config=config, state=OwnedState.SHARED_WITH_WORKER) as proxy:
         path: Final = f"{_roles_of(user_id)}/mcp-viewer"
         assert proxy.request("PUT", path, key=f"internal_user:{admin}").status_code == 403
         assert proxy.request("PUT", path, key=f"proxy_admin:{admin}").status_code == 204
@@ -370,27 +373,12 @@ def test_a_second_sign_up_under_way_when_the_first_one_fails(
         assert late.result() == status
 
 
-def test_nothing_changes_while_roles_are_off(scenario: Scenario, gateway: Gateway) -> None:
-    organization, org_admin = _organization_with_admin(scenario)
-    invitee: Final = scenario.org_member(organization, "internal_user")
-    scenario.cleanups.callback(write_rows, 'DELETE FROM "LiteLLM_RoleAssignment" WHERE user_id = %s', (invitee,))
-    write_rows(ASSIGN_BY_SQL, (invitee, "mcp-viewer", "admin"))
-
-    for method, path in (
-        ("GET", ROLES),
-        ("GET", _roles_of(invitee)),
-        ("PUT", f"{_roles_of(invitee)}/mcp-viewer"),
-        ("DELETE", f"{_roles_of(invitee)}/mcp-viewer"),
-    ):
-        response = gateway.request(method, path)
-        assert (response.status_code, response.json()) == (404, {"detail": "Not Found"}), (method, path)
-    assert _invite(gateway, scenario, invitee, org_admin)[0] == 200
-    assert "management/v1/roles" not in str(gateway.get("/routes")) + str(gateway.get("/openapi.json")["paths"])
-    assert "/management/v1/users/{user_id}/roles" not in gateway.get("/openapi.json")["paths"]
-
-
 def _mailing_proxy(
-    gateway: Gateway, directory: Path, mailbox: Mailbox, environment: Mapping[str, str]
+    gateway: Gateway,
+    directory: Path,
+    mailbox: Mailbox,
+    environment: Mapping[str, str] = MappingProxyType({}),
+    database_setup: tuple[str, ...] = DB_PUSH,
 ) -> "owned_proxy":
     overrides: Final = {
         **environment,
@@ -399,7 +387,13 @@ def _mailing_proxy(
         "SMTP_TLS": "False",
         "SMTP_SENDER_EMAIL": "welcome@integration.test",
     }
-    return owned_proxy(gateway, directory, overrides, config=_config(directory, callbacks=["smtp_email"]))
+    return owned_proxy(
+        gateway,
+        directory,
+        overrides,
+        config=_config(directory, callbacks=["smtp_email"]),
+        database_setup=database_setup,
+    )
 
 
 def _link(mailbox: Mailbox, recipient: str) -> str:
@@ -416,8 +410,10 @@ def test_a_welcome_mail_for_a_role_holder_links_only_when_a_proxy_admin_sent_it(
     scenario: Scenario, gateway: Gateway, tmp_path: Path
 ) -> None:
     with smtp_sink() as mailbox:
-        with _mailing_proxy(gateway, tmp_path, mailbox, ROLES_ON) as proxy, proxy.scenario() as owned:
+        with _mailing_proxy(gateway, tmp_path, mailbox) as proxy, proxy.scenario() as owned:
             organization, org_admin = _organization_with_admin(owned)
+            # An invitation by the master key leaves the master key a user row, so its mails are made in its name.
+            assert _invite(proxy, owned, owned.user())[0] == 200
             emails: Final = [f"{uuid.uuid4().hex}@integration.test" for _ in range(2)]
             by_admin: Final = owned.user(user_email=emails[0], send_invite_email=True)
             created: Final = proxy.post(
@@ -472,11 +468,13 @@ def _invitations(proxy: Gateway, user_id: str) -> list[str]:
 def _claim(proxy: Gateway, user_id: str, invitation: str) -> Callable[[], int]:
     session: Final = proxy.client.get(f"/onboarding/get_token?invite_link={invitation}").json()["token"]
     claims: Final = json.loads(base64.urlsafe_b64decode(session.split(".")[1] + "=="))
-    return lambda: proxy.client.post(
-        "/onboarding/claim_token",
-        json={"invitation_link": invitation, "user_id": user_id, "password": f"Aa1!{uuid.uuid4().hex}"},
-        headers={"Authorization": f"Bearer {claims['key']}"},
-    ).status_code
+    return lambda: (
+        proxy.client.post(
+            "/onboarding/claim_token",
+            json={"invitation_link": invitation, "user_id": user_id, "password": f"Aa1!{uuid.uuid4().hex}"},
+            headers={"Authorization": f"Bearer {claims['key']}"},
+        ).status_code
+    )
 
 
 def _sign_up(proxy: Gateway, user_id: str, invitation: str) -> int:
@@ -485,7 +483,7 @@ def _sign_up(proxy: Gateway, user_id: str, invitation: str) -> int:
 
 def test_an_org_admins_mail_and_dashboard_share_one_link(gateway: Gateway, tmp_path: Path) -> None:
     with smtp_sink() as mailbox:
-        with _mailing_proxy(gateway, tmp_path, mailbox, ROLES_ON) as proxy, proxy.scenario() as owned:
+        with _mailing_proxy(gateway, tmp_path, mailbox) as proxy, proxy.scenario() as owned:
             organization, org_admin = _organization_with_admin(owned)
             user_id: Final = uuid.uuid4().hex
             email: Final = _add_with_mail(proxy, owned, organization, org_admin, user_id)
@@ -511,7 +509,7 @@ def test_an_org_admins_mail_links_to_a_spent_newest_invitation_as_before(
     gateway: Gateway, tmp_path: Path, spend: LiteralString
 ) -> None:
     with smtp_sink() as mailbox:
-        with _mailing_proxy(gateway, tmp_path, mailbox, ROLES_ON) as proxy, proxy.scenario() as owned:
+        with _mailing_proxy(gateway, tmp_path, mailbox) as proxy, proxy.scenario() as owned:
             organization, org_admin = _organization_with_admin(owned)
             user_id: Final = uuid.uuid4().hex
             email: Final = _add_with_mail(proxy, owned, organization, org_admin, user_id)
@@ -524,7 +522,7 @@ def test_an_org_admins_mail_links_to_a_spent_newest_invitation_as_before(
 
 def test_a_role_given_while_the_mail_is_being_made_is_seen(gateway: Gateway, tmp_path: Path) -> None:
     with smtp_sink() as mailbox:
-        with _mailing_proxy(gateway, tmp_path, mailbox, ROLES_ON) as proxy, proxy.scenario() as owned:
+        with _mailing_proxy(gateway, tmp_path, mailbox) as proxy, proxy.scenario() as owned:
             organization, org_admin = _organization_with_admin(owned)
             with psycopg.connect(proxy.database_url) as holder:
                 user_id: Final = uuid.uuid4().hex
@@ -547,12 +545,76 @@ def test_a_role_given_while_the_mail_is_being_made_is_seen(gateway: Gateway, tmp
             assert _invitations(proxy, user_id) == []
 
 
-def test_the_welcome_mail_is_unchanged_while_roles_are_off(gateway: Gateway, tmp_path: Path) -> None:
+def test_a_proxy_admins_mailed_link_still_signs_up_a_user_given_a_role_afterwards(
+    gateway: Gateway, tmp_path: Path
+) -> None:
     with smtp_sink() as mailbox:
-        with _mailing_proxy(gateway, tmp_path, mailbox, {}) as proxy, proxy.scenario() as owned:
+        with _mailing_proxy(gateway, tmp_path, mailbox) as proxy, proxy.scenario() as owned:
+            # An invitation by the master key leaves the master key a user row.
+            assert _invite(proxy, owned, owned.user())[0] == 200
             email: Final = f"{uuid.uuid4().hex}@integration.test"
             user_id: Final = owned.user(user_email=email, send_invite_email=True)
             link: Final = _link(mailbox, email)
 
-            assert link
-            assert _claimable(proxy, user_id) == [user_id]
+            assert _claimable(proxy, user_id) == ["default_user_id"]
+            assert _give(proxy, owned, user_id) == 204
+            assert _sign_up(proxy, user_id, link) == 200
+
+
+@contextmanager
+def _login_that_cannot_read_assignments(url: str) -> Iterator[str]:
+    parsed: Final = urlsplit(url)
+    name: Final = f"integration_no_roles_{uuid.uuid4().hex}"
+    role: Final = sql.Identifier(name)
+    password: Final = uuid.uuid4().hex
+    with psycopg.connect(url, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(role, sql.Literal(password)))
+        try:
+            for grant in (
+                "GRANT USAGE ON SCHEMA public TO {}",
+                "GRANT ALL ON ALL TABLES IN SCHEMA public TO {}",
+                "GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO {}",
+                'REVOKE ALL ON "LiteLLM_RoleAssignment" FROM {}',
+            ):
+                admin.execute(sql.SQL(grant).format(role))
+            netloc: Final = f"{name}:{password}@{parsed.hostname}:{parsed.port}"
+            yield urlunsplit(parsed._replace(netloc=netloc))
+        finally:
+            admin.execute(sql.SQL("DROP OWNED BY {}").format(role))
+            admin.execute(sql.SQL("DROP ROLE {}").format(role))
+
+
+def test_a_login_that_cannot_read_assignments_refuses_only_when_the_table_holds_something(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with scratch_database("noread") as database, smtp_sink() as mailbox:
+        with _mailing_proxy(gateway, tmp_path, mailbox, {"DATABASE_URL": database}):
+            pass
+        with _login_that_cannot_read_assignments(database) as url:
+            restricted: Final = {"DATABASE_URL": url, "DISABLE_SCHEMA_UPDATE": "true"}
+            with _mailing_proxy(gateway, tmp_path, mailbox, restricted, ()) as proxy, proxy.scenario() as owned:
+                organization, org_admin = _organization_with_admin(owned)
+                invitee, other = (owned.user(organizations=[organization]) for _ in range(2))
+
+                def asked() -> tuple[int, bool]:
+                    email: Final = _add_with_mail(proxy, owned, organization, org_admin, uuid.uuid4().hex)
+                    return _invite(proxy, owned, invitee, org_admin)[0], _link(mailbox, email) != ""
+
+                def run(statement: LiteralString, *values: str) -> None:
+                    with psycopg.connect(database, autocommit=True) as admin:
+                        admin.execute(statement, values)
+
+                never_held: Final = asked()
+                run(ASSIGN_BY_SQL, other, "mcp-viewer", "admin")
+                somebody_holds: Final = asked()
+                run('UPDATE "LiteLLM_RoleAssignment" SET user_id = %s', invitee)
+                invitee_holds: Final = asked()
+                run('DELETE FROM "LiteLLM_RoleAssignment"')
+                deleted: Final = asked()
+                run('VACUUM "LiteLLM_RoleAssignment"')
+                vacuumed: Final = asked()
+                run('ALTER TABLE "LiteLLM_RoleAssignment" RENAME TO "role_assignment_away"')
+                missing: Final = asked()
+
+    assert (never_held, vacuumed, missing) == ((200, True), (200, True), (200, True))
+    assert (somebody_holds, invitee_holds, deleted) == ((403, False), (403, False), (403, False))

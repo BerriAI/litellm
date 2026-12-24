@@ -15,7 +15,6 @@ ASSIGN: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigne
 CREATE_ROLE: Final = (
     'INSERT INTO "LiteLLM_Role" (role_id, name, permissions, created_by, updated_by) VALUES (%s, %s, %s, %s, %s)'
 )
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 ADMIN_ONLY: Final = {"detail": {"error": "Only a proxy admin can do this. No role includes it."}}
 STORED: Final = 'SELECT to_jsonb(s) AS stored FROM "LiteLLM_MCPServerTable" s WHERE server_id = %s'
 
@@ -23,16 +22,11 @@ STORED: Final = 'SELECT to_jsonb(s) AS stored FROM "LiteLLM_MCPServerTable" s WH
 def two_role_proxies(
     session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[tuple[Gateway, Gateway]]:
-    """Two proxies with roles on, so that a change made through one is judged by the other."""
-    with (
-        owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("first"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
-        ) as first,
-        owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("second"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
-        ) as second,
-    ):
-        yield first, second
+    """The shared proxy and a second one, so that a change made through one is judged by the other."""
+    with owned_proxy(
+        session_gateway, tmp_path_factory.mktemp("second"), {}, state=OwnedState.SHARED_WITH_WORKER
+    ) as second:
+        yield session_gateway, second
 
 
 def person(scenario: Scenario, *permissions: str, **fields: str) -> str:

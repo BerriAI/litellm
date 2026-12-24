@@ -11,23 +11,13 @@ import pytest
 from integration._support.client import Gateway, Scenario, eventually
 from integration._support.database import write_rows
 from integration._support.mcp import McpCaller, mcp_peer, register_mcp, tool_names
-from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
 
 ASSIGN: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by) VALUES (%s, %s, %s)'
 UNASSIGN: Final = 'DELETE FROM "LiteLLM_RoleAssignment" WHERE user_id = %s'
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 LOGS: Final = "/v1/mcp/logs"
 MOMENT: Final = datetime(2026, 3, 1, 12, tzinfo=timezone.utc)
 GENERIC: Final = "Something went wrong with this server. A proxy admin can see the details."
-
-
-@pytest.fixture(scope="module")
-def roles_proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
-    with owned_proxy(
-        session_gateway, tmp_path_factory.mktemp("roles"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
-    ) as proxy:
-        yield proxy
 
 
 def _person(gateway: Gateway, scenario: Scenario, role: str | None = None, user_role: str = "internal_user") -> str:
@@ -64,23 +54,23 @@ def _store(scenario: Scenario, server: str, seconds: int, status: str = "success
 
 
 def test_an_auditor_sees_someone_elses_calls_and_never_their_arguments(
-    scenario: Scenario, roles_proxy: Gateway
+    scenario: Scenario, gateway: Gateway
 ) -> None:
-    auditor: Final = _person(roles_proxy, scenario, "mcp-auditor")
+    auditor: Final = _person(gateway, scenario, "mcp-auditor")
     name: Final = "logged" + uuid.uuid4().hex[:8]
-    with mcp_peer() as peer, roles_proxy.scenario() as servers:
+    with mcp_peer() as peer, gateway.scenario() as servers:
         server_id: Final = register_mcp(servers, peer, name)
         caller_id: Final = scenario.user(user_role="internal_user")
         key: Final = scenario.key(user_id=caller_id, object_permission={"mcp_servers": [server_id]})
-        tools: Final = tool_names(roles_proxy, key, server_id)
+        tools: Final = tool_names(gateway, key, server_id)
         canary: Final = 10_000_000 + uuid.uuid4().int % 80_000_000
-        client: Final = McpCaller(roles_proxy, key, "mcp")
+        client: Final = McpCaller(gateway, key, "mcp")
         assert client.call(tools["add"], {"a": canary, "b": 1}).ok
         assert not client.call(tools["fail"], {}).ok
 
         for wanted in (name, server_id):
             page = eventually(  # rebind-ok: one spelling of the server per turn
-                partial(_page, roles_proxy, auditor, {"server": wanted, **_window()}),
+                partial(_page, gateway, auditor, {"server": wanted, **_window()}),
                 lambda found: len(found["calls"]) == 2,
                 seconds=70,
             )
@@ -94,37 +84,28 @@ def test_an_auditor_sees_someone_elses_calls_and_never_their_arguments(
 
         refused: Final = _store(scenario, name, 0, status="failure")
         earlier: Final = {"server": server_id, **_window(end=MOMENT + timedelta(hours=1))}
-        assert [call["request_id"] for call in _page(roles_proxy, auditor, earlier)["calls"]] == [refused]
+        assert [call["request_id"] for call in _page(gateway, auditor, earlier)["calls"]] == [refused]
 
 
-def test_only_admins_and_the_logs_permission_open_the_route(scenario: Scenario, roles_proxy: Gateway) -> None:
+def test_only_admins_and_the_logs_permission_open_the_route(scenario: Scenario, gateway: Gateway) -> None:
     def status(key: str) -> int:
-        return roles_proxy.request("GET", LOGS, params=_window(), key=key).status_code
+        return gateway.request("GET", LOGS, params=_window(), key=key).status_code
 
-    assert status(roles_proxy.key) == 200
-    assert status(_person(roles_proxy, scenario, user_role="proxy_admin_viewer")) == 200
-    assert status(_person(roles_proxy, scenario, "mcp-auditor")) == 200
-    assert status(_person(roles_proxy, scenario, "mcp-viewer")) == 403
-    assert status(_person(roles_proxy, scenario)) == 403
+    assert status(gateway.key) == 200
+    assert status(_person(gateway, scenario, user_role="proxy_admin_viewer")) == 200
+    assert status(_person(gateway, scenario, "mcp-auditor")) == 200
+    assert status(_person(gateway, scenario, "mcp-viewer")) == 403
+    assert status(_person(gateway, scenario)) == 403
     assert status(scenario.key(allowed_routes=["mcp_routes"], user_id=scenario.user(user_role="proxy_admin"))) == 403
 
 
-def test_the_route_does_not_exist_while_roles_are_off(scenario: Scenario, gateway: Gateway) -> None:
-    auditor: Final = _person(gateway, scenario, "mcp-auditor")
-    for key in (auditor, gateway.key):
-        answer: Final = gateway.request("GET", LOGS, params=_window(), key=key)  # rebind-ok: one caller per turn
-        assert (answer.status_code, answer.json()) == (404, {"detail": "Not Found"})
-    assert LOGS not in str(gateway.get("/routes")["routes"])
-    assert LOGS not in gateway.request("GET", "/openapi.json").text
-
-
-def test_pages_neither_skip_nor_repeat_calls_made_at_the_same_moment(scenario: Scenario, roles_proxy: Gateway) -> None:
+def test_pages_neither_skip_nor_repeat_calls_made_at_the_same_moment(scenario: Scenario, gateway: Gateway) -> None:
     server: Final = "paged" + uuid.uuid4().hex[:8]
     stored: Final = {_store(scenario, server, seconds // 100) for seconds in range(250)}
     asked: Final = {"server": server, "page_size": "7", **_window(end=MOMENT + timedelta(hours=1))}
 
     def pages(cursor: str | None = None) -> Iterator[str]:
-        page: Final = _page(roles_proxy, roles_proxy.key, {**asked, **({"cursor": cursor} if cursor else {})})
+        page: Final = _page(gateway, gateway.key, {**asked, **({"cursor": cursor} if cursor else {})})
         yield from (call["request_id"] for call in page["calls"])
         if page["next_cursor"] is not None:
             yield from pages(page["next_cursor"])
@@ -133,7 +114,7 @@ def test_pages_neither_skip_nor_repeat_calls_made_at_the_same_moment(scenario: S
     assert (len(seen), set(seen)) == (250, stored)
 
 
-def test_each_filter_narrows_the_page(scenario: Scenario, roles_proxy: Gateway) -> None:
+def test_each_filter_narrows_the_page(scenario: Scenario, gateway: Gateway) -> None:
     server: Final = "narrowed" + uuid.uuid4().hex[:8]
     failed: Final = _store(scenario, server, 0, status="failure")
     discovery: Final = _store(scenario, server, 2, tool="list")
@@ -143,7 +124,7 @@ def test_each_filter_narrows_the_page(scenario: Scenario, roles_proxy: Gateway) 
     window: Final = _window(end=MOMENT + timedelta(hours=1))
 
     def found(**filters: str) -> list[str]:
-        page: Final = _page(roles_proxy, roles_proxy.key, {"server": server, **window, **filters})
+        page: Final = _page(gateway, gateway.key, {"server": server, **window, **filters})
         return [call["request_id"] for call in page["calls"]]
 
     assert found() == [other, failed]
@@ -158,31 +139,31 @@ def test_each_filter_narrows_the_page(scenario: Scenario, roles_proxy: Gateway) 
 
 
 @pytest.mark.parametrize("asked", [_window(days=32), {**_window(), "cursor": "nonsense"}, _window(days=-1)])
-def test_a_window_or_cursor_that_makes_no_sense_is_refused(roles_proxy: Gateway, asked: dict[str, str]) -> None:
-    assert roles_proxy.request("GET", LOGS, params=asked).status_code == 400
+def test_a_window_or_cursor_that_makes_no_sense_is_refused(gateway: Gateway, asked: dict[str, str]) -> None:
+    assert gateway.request("GET", LOGS, params=asked).status_code == 400
 
 
-def test_an_address_saved_as_a_name_and_a_null_byte_get_no_further(scenario: Scenario, roles_proxy: Gateway) -> None:
+def test_an_address_saved_as_a_name_and_a_null_byte_get_no_further(scenario: Scenario, gateway: Gateway) -> None:
     marker: Final = "zq" + uuid.uuid4().hex
     stored: Final = _store(scenario, f"127.0.0.1:29611/mcp/{marker}", 0, tool="bare")
     asked: Final = {"tool": "bare", **_window(end=MOMENT + timedelta(hours=1))}
-    page: Final = _page(roles_proxy, roles_proxy.key, asked)
+    page: Final = _page(gateway, gateway.key, asked)
     assert [(call["request_id"], call["server_name"]) for call in page["calls"]] == [(stored, None)]
     assert marker not in json.dumps(page)
     for name in ("user_id", "team_id", "server", "tool"):
-        refused = roles_proxy.request("GET", LOGS, params={**asked, name: "a\x00b"})  # rebind-ok: one per field
+        refused = gateway.request("GET", LOGS, params={**asked, name: "a\x00b"})  # rebind-ok: one per field
         assert (name, refused.status_code) == (name, 422)
 
     far: Final = {"start_date": "2026-03-01T00:00:00+23:00", "end_date": "2026-03-01T23:00:00+23:00"}
-    assert roles_proxy.request("GET", LOGS, params=far).status_code == 200
+    assert gateway.request("GET", LOGS, params=far).status_code == 200
     edge: Final = {"start_date": "0001-01-01T00:00:00+23:00", "end_date": "0001-01-01T00:00:00+23:00"}
-    assert roles_proxy.request("GET", LOGS, params=edge).status_code == 400
+    assert gateway.request("GET", LOGS, params=edge).status_code == 400
 
 
-def test_any_spelling_of_a_server_finds_the_calls_stored_under_each(scenario: Scenario, roles_proxy: Gateway) -> None:
+def test_any_spelling_of_a_server_finds_the_calls_stored_under_each(scenario: Scenario, gateway: Gateway) -> None:
     long: Final = "long" + uuid.uuid4().hex[:8]
     short: Final = "short" + uuid.uuid4().hex[:8]
-    with mcp_peer() as peer, roles_proxy.scenario() as servers:
+    with mcp_peer() as peer, gateway.scenario() as servers:
         server_id: Final = register_mcp(servers, peer, short, server_name=long)
         executed: Final = _store(scenario, long, 1)
         write_rows(
@@ -193,5 +174,5 @@ def test_any_spelling_of_a_server_finds_the_calls_stored_under_each(scenario: Sc
         refused: Final = _store(scenario, short, 0, status="failure")
         window: Final = _window(end=MOMENT + timedelta(hours=1))
         for spelling in (server_id, long, short):
-            page = _page(roles_proxy, roles_proxy.key, {"server": spelling, **window})  # rebind-ok: one per turn
+            page = _page(gateway, gateway.key, {"server": spelling, **window})  # rebind-ok: one per turn
             assert [call["request_id"] for call in page["calls"]] == [executed, refused], spelling

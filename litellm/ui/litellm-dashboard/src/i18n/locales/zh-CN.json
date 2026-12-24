@@ -14045,7 +14045,7 @@
       }
     },
     "serverEdit": {
-      "roleNotice": "你的角色允许修改其中部分设置，其他设置为只读。",
+      "roleNotice": "你的角色涵盖其中部分设置，其他设置为只读。",
       "toasts": {
         "conflict": "你编辑的设置已被其他人更改。请重新打开服务器，查看最新设置后再保存。",
         "noChanges": "没有需要保存的更改",
@@ -14488,7 +14488,7 @@
       "description": "任何能访问网关的人都可在没有 LiteLLM 密钥的情况下调用此服务器。调用方的 Authorization 请求头会原样转发至上游，密钥和团队级速率限制及费用追踪不再适用，认证完全由上游负责。如果仍需 LiteLLM 认证，请选择 OAuth 委托。"
     },
     "servers": {
-      "permissionsUnavailable": "无法加载您的权限。您的角色允许的某些操作可能未显示。请重新加载页面重试。",
+      "permissionsUnavailable": "无法加载您的权限。某些操作可能未显示。请重新加载页面重试。",
       "sort": {
         "label": "排序",
         "options": {
@@ -15449,6 +15449,7 @@
       "authRequired": "需要身份认证",
       "authenticateToView": "认证后查看可用工具",
       "authenticateUpstream": "通过上游提供商认证后查看可用工具",
+      "viewOnly": "你可以查看此工具，但不能调用。调用它需要有此服务器的访问权限。",
       "authorize": "授权",
       "searchPlaceholder": "搜索工具…",
       "loading": "正在加载工具…",

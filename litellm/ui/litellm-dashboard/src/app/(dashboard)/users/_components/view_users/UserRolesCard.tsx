@@ -16,7 +16,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import type { AssignedRole } from "@/lib/http/rolesPaths";
+import type { AssignedRole } from "@/app/(dashboard)/hooks/roles/types";
 
 interface AssignedRoleTableProps {
   readonly roles: readonly AssignedRole[];

@@ -5,7 +5,8 @@ import { z } from "zod";
 import i18n from "@/i18n/i18n";
 import { backgroundFetchClient, fetchClient } from "@/lib/http/api";
 import { ApiError } from "@/lib/http/client";
-import type { AssignedRole, RoleFields, RoleList } from "@/lib/http/rolesPaths";
+import type { AssignedRole, Role, RoleFields, RoleList } from "@/app/(dashboard)/hooks/roles/types";
+import type { components } from "@/lib/http/schema";
 import { toast } from "@/lib/toast";
 
 import { createQueryKeys } from "../common/queryKeysFactory";
@@ -18,9 +19,16 @@ interface UserRoleVariables {
 const roleKeys = createQueryKeys("roles");
 const userRoleKeys = createQueryKeys("userRoles");
 
+// A save sends the version back, so a custom role without one is refused here.
+const toRole = ({ built_in, version, ...role }: components["schemas"]["RoleResponse"]): Role => {
+  if (built_in) return { ...role, version, built_in };
+  if (typeof version !== "number") throw new Error(`Role ${role.role_id} has no version`);
+  return { ...role, version, built_in };
+};
+
 const fetchRoles = async (): Promise<RoleList> => {
   const { data } = await backgroundFetchClient.GET("/management/v1/roles");
-  return data ?? { roles: [], permissions: [] };
+  return { permissions: data?.permissions ?? [], roles: (data?.roles ?? []).map(toRole) };
 };
 
 export const useRoles = () => useQuery({ queryKey: roleKeys.lists(), queryFn: fetchRoles });

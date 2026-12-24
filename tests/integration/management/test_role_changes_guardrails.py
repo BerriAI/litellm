@@ -30,22 +30,16 @@ WAITING: Final = (
     "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' "
     "AND strpos(query, 'LiteLLM_GuardrailsTable') > 0"
 )
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 ADMIN_ONLY: Final = {"detail": {"error": "Only a proxy admin can do this. No role includes it."}}
 FILTER: Final = {"guardrail": "litellm_content_filter", "mode": "pre_call"}
 
 
 @pytest.fixture(scope="module")
 def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway, ...]]:
-    with (
-        owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("first"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
-        ) as first,
-        owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("second"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
-        ) as second,
-    ):
-        yield first, second
+    with owned_proxy(
+        session_gateway, tmp_path_factory.mktemp("second"), {}, state=OwnedState.SHARED_WITH_WORKER
+    ) as second:
+        yield session_gateway, second
 
 
 @pytest.fixture(scope="module")
@@ -55,7 +49,7 @@ def every_team_proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPath
     settings: Final = {**shipped.get("general_settings", {}), "team_guardrails_apply_to_all_teams": True}
     config: Final = directory / "config.yaml"
     config.write_text(yaml.safe_dump({**shipped, "general_settings": settings}))
-    with owned_proxy(session_gateway, directory, ROLES_ON, config=config, state=OwnedState.SHARED_WITH_WORKER) as owned:
+    with owned_proxy(session_gateway, directory, {}, config=config, state=OwnedState.SHARED_WITH_WORKER) as owned:
         yield owned
 
 

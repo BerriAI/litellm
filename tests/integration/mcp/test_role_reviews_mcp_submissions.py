@@ -140,17 +140,16 @@ def test_a_key_in_the_path_is_a_proxy_admins_to_approve(
     assert opaque not in f"{waiting}{approve}{rejected}"
 
 
-def test_a_view_only_admin_without_a_role_gets_the_answer_of_a_proxy_without_roles(
-    gateway: Gateway, scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
+def test_a_view_only_admins_role_only_adds_to_what_they_see(
+    scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
 ) -> None:
     first, second = two_proxies
     server_id: Final = _submitted(first, scenario)
     viewer: Final = holder(scenario, user_role="proxy_admin_viewer")
     with_role: Final = holder(scenario, READ, user_role="proxy_admin_viewer")
 
-    today: Final = _listed(gateway, viewer, server_id)
+    today: Final = _listed(second, viewer, server_id)
 
-    assert _listed(second, viewer, server_id) == today
     widened: Final = _listed(second, with_role, server_id)
     assert {name: widened[name] for name, value in today.items() if value not in (None, "", [], {})} == {
         name: value for name, value in today.items() if value not in (None, "", [], {})

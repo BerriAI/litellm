@@ -21,7 +21,6 @@ ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key="l
 
 @pytest.fixture
 def store(monkeypatch: pytest.MonkeyPatch) -> FakeDatabase:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
     fake: Final = FakeDatabase()
     monkeypatch.setattr(proxy_server, "prisma_client", fake)
     monkeypatch.setattr(proxy_server, "premium_user", True)

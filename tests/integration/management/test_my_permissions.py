@@ -15,20 +15,14 @@ CREATE_ROLE: Final = (
     'INSERT INTO "LiteLLM_Role" (role_id, name, permissions, created_by, updated_by) VALUES (%s, %s, %s, %s, %s)'
 )
 DELETE_ROLE: Final = 'DELETE FROM "LiteLLM_Role" WHERE role_id = %s'
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 
 
 @pytest.fixture(scope="module")
 def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway, ...]]:
-    with (
-        owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("first"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
-        ) as first,
-        owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("second"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
-        ) as second,
-    ):
-        yield first, second
+    with owned_proxy(
+        session_gateway, tmp_path_factory.mktemp("second"), {}, state=OwnedState.SHARED_WITH_WORKER
+    ) as second:
+        yield session_gateway, second
 
 
 def _mine(proxy: Gateway, key: str) -> tuple[int, object]:
@@ -56,10 +50,3 @@ def test_a_role_given_or_taken_away_shows_in_the_next_call_on_every_proxy(
     write_rows(UNASSIGN, (user_id,))
     nothing: Final = (200, {"permissions": []})
     assert (_mine(second, key), _mine(first, key)) == (nothing, nothing)
-
-
-def test_the_route_does_not_exist_while_roles_are_off(scenario: Scenario, gateway: Gateway) -> None:
-    key: Final = scenario.key(user_id=scenario.user(user_role="internal_user"))
-    assert _mine(gateway, key) == (404, {"detail": "Not Found"})
-    assert MINE not in str(gateway.get("/routes"))
-    assert MINE not in gateway.get("/openapi.json")["paths"]
