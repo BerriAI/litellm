@@ -14456,3 +14456,74 @@ def test_a_turn_goes_back_to_anthropic_with_thinking_and_text_where_claude_wrote
 
     assert [block.get("text_offset") for block in thinking_blocks or []] == expected_offsets
     assert replayed[1]["content"] == list(written)
+
+
+_SCRIPT_WRITTEN: Final = (
+    {
+        "type": "server_tool_use",
+        "id": "srvtoolu_write",
+        "name": "text_editor_code_execution",
+        "input": {"command": "create", "path": "/tmp/calc.py", "file_text": "print(37 * 91 + 12)\n"},
+    },
+    {
+        "type": "text_editor_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_write",
+        "content": {"type": "text_editor_code_execution_create_result", "is_file_update": False},
+    },
+)
+_SCRIPT_RUN: Final = (
+    {"type": "server_tool_use", "id": "srvtoolu_run", "name": "bash_code_execution", "input": {"command": "ls"}},
+    {
+        "type": "bash_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_run",
+        "content": {
+            "type": "bash_code_execution_result",
+            "stdout": "calc.py\n",
+            "stderr": "",
+            "return_code": 0,
+            "content": [],
+        },
+    },
+)
+
+
+@pytest.mark.parametrize(
+    ("written", "expected_positions"),
+    [
+        pytest.param(
+            (
+                _THINKING_BEFORE_TEXT,
+                {"type": "text", "text": "Creating it. "},
+                *_SCRIPT_WRITTEN,
+                {"type": "text", "text": "Running it. "},
+                *_SCRIPT_RUN,
+                _THINKING_AFTER_TEXT,
+                _INVENTORY_CALL,
+            ),
+            [
+                {"id": "srvtoolu_write", "text_offset": len("Creating it. "), "thinking_offset": 1},
+                {"id": "srvtoolu_run", "text_offset": len("Creating it. Running it. "), "thinking_offset": 1},
+            ],
+            id="steps-between-texts",
+        ),
+        pytest.param(
+            (*_SCRIPT_WRITTEN, *_SCRIPT_RUN, _REDACTED_AFTER_TEXT, _THINKING_AFTER_TEXT, _INVENTORY_CALL),
+            [
+                {"id": "srvtoolu_write", "text_offset": 0, "thinking_offset": 0},
+                {"id": "srvtoolu_run", "text_offset": 0, "thinking_offset": 0},
+            ],
+            id="steps-before-thinking",
+        ),
+        pytest.param(
+            (_THINKING_BEFORE_TEXT, _SCRIPT_RUN[0], _INVENTORY_CALL),
+            None,
+            id="step-without-result",
+        ),
+    ],
+)
+def test_a_parsed_turn_records_where_claude_ran_each_code_execution_step(
+    written: tuple[dict[str, object], ...], expected_positions: list[dict[str, object]] | None
+) -> None:
+    message: Final = _parsed_assistant_message(copy.deepcopy(list(written)), "tool_use")
+
+    assert message.provider_specific_fields.get("code_execution_positions") == expected_positions

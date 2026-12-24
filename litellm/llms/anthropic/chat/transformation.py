@@ -97,11 +97,14 @@ from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, BaseConfig
 from litellm.types.llms.anthropic import (
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
+    ANTHROPIC_CODE_EXECUTION_RESULT_TYPES,
     ANTHROPIC_HOSTED_TOOLS,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
+    CODE_EXECUTION_POSITIONS_FIELD,
     FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
     AllAnthropicPassThroughMessageValues,
     AllAnthropicToolsValues,
+    AnthropicCodeExecutionPosition,
     AnthropicCodeExecutionTool,
     AnthropicComputerTool,
     AnthropicHostedTools,
@@ -256,6 +259,24 @@ def _written_after_text(
             yield {**block, "text_offset": written}
         else:
             yield {**block, "text_offset": written}
+
+
+def _is_thinking_block(block: Mapping[str, object]) -> bool:
+    return block.get("type") in ("thinking", "redacted_thinking")
+
+
+def _code_execution_positions(completion_response: Mapping[str, object]) -> tuple[AnthropicCodeExecutionPosition, ...]:
+    content: Final = tuple(filter(None, map(as_str_mapping, as_object_list(completion_response.get("content")) or ())))
+    finished_ids: Final = frozenset(
+        block.get("tool_use_id") for block in content if block.get("type") in ANTHROPIC_CODE_EXECUTION_RESULT_TYPES
+    )
+    text_before: Final = accumulate(content, _text_length_through, initial=0)
+    thinking_before: Final = accumulate((int(_is_thinking_block(block)) for block in content), initial=0)
+    return tuple(
+        AnthropicCodeExecutionPosition(id=str(block["id"]), text_offset=text, thinking_offset=thinking)
+        for block, text, thinking in zip(content, text_before, thinking_before)
+        if block.get("type") == "server_tool_use" and block.get("id") in finished_ids
+    )
 
 
 def _iteration_tokens(iteration: Mapping[str, object], field: str) -> int:
@@ -3877,6 +3898,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
         if tool_results is not None:
             provider_specific_fields["tool_results"] = tool_results
+
+        code_execution_positions: Final = _code_execution_positions(completion_response)
+        if code_execution_positions:
+            provider_specific_fields[CODE_EXECUTION_POSITIONS_FIELD] = list(code_execution_positions)
 
         container: Final = completion_response.get("container")
         container_fields: Final[Mapping[str, object] | None] = container if isinstance(container, dict) else None

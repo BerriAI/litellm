@@ -52,6 +52,9 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
 from litellm.types.llms.anthropic import (
+    ANTHROPIC_CODE_EXECUTION_RESULT_TYPES,
+    CODE_EXECUTION_POSITIONS_FIELD,
+    AnthropicCodeExecutionPosition,
     ContentBlockDelta,
     ContentBlockStart,
     ContentBlockStop,
@@ -1147,6 +1150,8 @@ class ModelResponseIterator:
         self._current_server_tool_name: str = ""
         self._server_tool_calls: tuple[ChatCompletionToolCallChunk, ...] = ()
         self._container_id: object = None
+        self._server_tool_use_starts: Mapping[str, AnthropicCodeExecutionPosition] = MappingProxyType({})
+        self._code_execution_positions: tuple[AnthropicCodeExecutionPosition, ...] = ()
 
     @property
     def accumulated_json(self) -> str:
@@ -1367,6 +1372,13 @@ class ModelResponseIterator:
             tool_name=tool_name,
         )
 
+    def _code_execution_positions_after(self, result: Mapping[str, object]) -> Mapping[str, object]:
+        started: Final = self._server_tool_use_starts.get(str(result.get("tool_use_id")))
+        if result.get("type") not in ANTHROPIC_CODE_EXECUTION_RESULT_TYPES or started is None:
+            return {}
+        self._code_execution_positions = (*self._code_execution_positions, started)
+        return {CODE_EXECUTION_POSITIONS_FIELD: list(self._code_execution_positions)}
+
     def _build_code_interpreter_results(self) -> list[OutputCodeInterpreterCall]:
         """Convert accumulated tool_results to OutputCodeInterpreterCall objects.
 
@@ -1474,6 +1486,16 @@ class ModelResponseIterator:
                     if content_block_start["content_block"]["type"] == "server_tool_use":
                         self._current_server_tool_id = content_block_start["content_block"]["id"]
                         self._current_server_tool_name = _stream_tool_name
+                        self._server_tool_use_starts = MappingProxyType(
+                            {
+                                **self._server_tool_use_starts,
+                                self._current_server_tool_id: AnthropicCodeExecutionPosition(
+                                    id=self._current_server_tool_id,
+                                    text_offset=self._streamed_text_length + len(self._held_prose),
+                                    thinking_offset=self.thinking_block_index + 1,
+                                ),
+                            }
+                        )
                         tool_input: Final = content_block_start["content_block"].get("input", {})
                         self._server_tool_inputs[self._current_server_tool_id] = tool_input
                         if _stream_tool_name in HOSTED_WEB_TOOL_NAMES:
@@ -1533,6 +1555,9 @@ class ModelResponseIterator:
                     else:
                         self.tool_results.append(content_block_start["content_block"])
                         provider_specific_fields["tool_results"] = self.tool_results
+                        provider_specific_fields.update(
+                            self._code_execution_positions_after(content_block_start["content_block"])
+                        )
                         if content_type != "tool_search_tool_result":
                             # Convert to provider-neutral code_interpreter_results
                             provider_specific_fields["code_interpreter_results"] = (

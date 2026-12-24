@@ -6107,9 +6107,12 @@ def _anthropic_stream_events(written: tuple[dict[str, object], ...]) -> tuple[di
             case {"type": "text", "text": text}:
                 start = {"type": "text", "text": ""}
                 deltas = ({"type": "text_delta", "text": text},)
-            case {"type": "tool_use", "input": tool_input}:
+            case {"type": "tool_use" | "server_tool_use", "input": tool_input}:
                 start = {**block, "input": {}}
                 deltas = ({"type": "input_json_delta", "partial_json": json.dumps(tool_input)},)
+            case {"type": str() as block_type} if block_type.endswith("_tool_result"):
+                start = block
+                deltas = ()
             case _:
                 raise AssertionError(block)
         return (
@@ -6172,3 +6175,58 @@ def test_streamed_thinking_written_before_all_text_carries_no_text_offset():
 
     assert [block for block in streamed_blocks if "text_offset" in block] == []
     assert assistant.thinking_blocks == [written[0], written[1]]
+
+
+_SCRIPT_RUN_BETWEEN_TEXTS: Final = (
+    {"type": "thinking", "thinking": "Write a script, then run it.", "signature": "sig-plan"},
+    {"type": "text", "text": "Creating it. "},
+    {
+        "type": "server_tool_use",
+        "id": "srvtoolu_write",
+        "name": "text_editor_code_execution",
+        "input": {"command": "create", "path": "/tmp/calc.py", "file_text": "print(37 * 91 + 12)\n"},
+    },
+    {
+        "type": "text_editor_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_write",
+        "content": {"type": "text_editor_code_execution_create_result", "is_file_update": False},
+    },
+    {"type": "text", "text": "Running it. "},
+    {
+        "type": "server_tool_use",
+        "id": "srvtoolu_run",
+        "name": "bash_code_execution",
+        "input": {"command": "python3 /tmp/calc.py"},
+    },
+    {
+        "type": "bash_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_run",
+        "content": {
+            "type": "bash_code_execution_result",
+            "stdout": "3379\n",
+            "stderr": "",
+            "return_code": 0,
+            "content": [],
+        },
+    },
+    {"type": "thinking", "thinking": "3379 looks right.", "signature": "sig-check"},
+    {"type": "tool_use", "id": "toolu_inventory", "name": "get_inventory", "input": {"sku": "SKU-3379"}},
+)
+
+
+@pytest.mark.parametrize("json_mode", [pytest.param(False, id="text-streamed"), pytest.param(True, id="text-held")])
+def test_a_streamed_turn_records_where_claude_ran_each_code_execution_step(json_mode: bool):
+    iterator: Final = ModelResponseIterator(
+        streaming_response=MagicMock(),
+        sync_stream=True,
+        json_mode=json_mode,
+        response_format_schema=response_format_schema(_STREAMED_RISK_SCHEMA) if json_mode else None,
+    )
+    chunks: Final = [iterator.chunk_parser(event) for event in _anthropic_stream_events(_SCRIPT_RUN_BETWEEN_TEXTS)]
+
+    assistant: Final = litellm.stream_chunk_builder(chunks=chunks, messages=[]).choices[0].message
+
+    assert assistant.provider_specific_fields["code_execution_positions"] == [
+        {"id": "srvtoolu_write", "text_offset": len("Creating it. "), "thinking_offset": 1},
+        {"id": "srvtoolu_run", "text_offset": len("Creating it. Running it. "), "thinking_offset": 1},
+    ]

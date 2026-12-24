@@ -889,3 +889,268 @@ def test_a_user_follow_up_after_a_text_answer_with_thinking_between_its_text_rep
         second_thinking,
         {"type": "text", "text": answer},
     ]
+
+
+def _thinking(signature: str, thinking: str = "") -> dict[str, object]:
+    return {"type": "thinking", "thinking": thinking, "signature": signature}
+
+
+def _text(text: str) -> dict[str, object]:
+    return {"type": "text", "text": text}
+
+
+def _bash(step: str, command: str) -> dict[str, object]:
+    return {
+        "type": "server_tool_use",
+        "id": f"srvtoolu_{step}",
+        "name": "bash_code_execution",
+        "input": {"command": command},
+    }
+
+
+def _bash_result(step: str, stdout: str, stderr: str = "", return_code: int = 0) -> dict[str, object]:
+    return {
+        "type": "bash_code_execution_tool_result",
+        "tool_use_id": f"srvtoolu_{step}",
+        "content": {
+            "type": "bash_code_execution_result",
+            "stdout": stdout,
+            "stderr": stderr,
+            "return_code": return_code,
+            "content": [],
+        },
+    }
+
+
+def _editor_create(step: str) -> dict[str, object]:
+    return {
+        "type": "server_tool_use",
+        "id": f"srvtoolu_{step}",
+        "name": "text_editor_code_execution",
+        "input": {"command": "create", "path": "/tmp/calc.py", "file_text": "print(37 * 91 + 12)\n"},
+    }
+
+
+def _editor_created(step: str) -> dict[str, object]:
+    return {
+        "type": "text_editor_code_execution_tool_result",
+        "tool_use_id": f"srvtoolu_{step}",
+        "content": {"type": "text_editor_code_execution_create_result", "is_file_update": False},
+    }
+
+
+_INVENTORY_LOOKUP: Final = {
+    "type": "tool_use",
+    "id": "toolu_inventory",
+    "name": "get_inventory",
+    "input": {"sku": "SKU-3379"},
+}
+_CODE_EXECUTION_TOOLS: Final = [
+    {"type": "code_execution_20250825", "name": "code_execution"},
+    {
+        "type": "function",
+        "name": "get_inventory",
+        "parameters": {"type": "object", "properties": {"sku": {"type": "string"}}, "required": ["sku"]},
+    },
+]
+_CALCULATION: Final = {"role": "user", "content": "Compute 37 * 91 + 12 with code, then look up SKU-<result>."}
+_CLAUDE_CODE_EXECUTION_TURNS: Final = (
+    pytest.param(
+        (
+            _thinking("sig-plan"),
+            _bash("calc", "echo $((37 * 91 + 12))"),
+            _bash_result("calc", "3379\n"),
+            _thinking("sig-check"),
+            _INVENTORY_LOOKUP,
+        ),
+        id="thinking-code-thinking-call",
+    ),
+    pytest.param(
+        (
+            _bash("calc", "echo $((37 * 91 + 12))"),
+            _bash_result("calc", "3379\n"),
+            _thinking("sig-check"),
+            _INVENTORY_LOOKUP,
+        ),
+        id="code-thinking-call",
+    ),
+    pytest.param(
+        (
+            _thinking("sig-opening"),
+            _thinking("sig-plan"),
+            _text("Let me compute it. "),
+            _bash("calc", "echo $((37 * 91 + 12))"),
+            _bash_result("calc", "3379\n"),
+            _thinking("sig-check"),
+            _INVENTORY_LOOKUP,
+        ),
+        id="two-thinking-text-code-thinking-call",
+    ),
+    pytest.param(
+        (
+            _text("Let me compute it. "),
+            _bash("calc", "echo $((37 * 91 + 12))"),
+            _bash_result("calc", "3379\n"),
+            _thinking("sig-check"),
+            _text("Now the lookup."),
+            _INVENTORY_LOOKUP,
+        ),
+        id="text-code-thinking-text-call",
+    ),
+    pytest.param(
+        (
+            _editor_create("write"),
+            _editor_created("write"),
+            _bash("run", "python3 /tmp/calc.py"),
+            _bash_result("run", "3379\n"),
+            _thinking("sig-check"),
+            _thinking("sig-plan-lookup"),
+            _INVENTORY_LOOKUP,
+        ),
+        id="editor-bash-two-thinking-call",
+    ),
+    pytest.param(
+        (
+            _thinking("sig-plan", "Write a script, then run it."),
+            _text("Creating the script. "),
+            _editor_create("write"),
+            _editor_created("write"),
+            _text("Running it. "),
+            _bash("run", "python3 /tmp/calc.py"),
+            _bash_result("run", "3379\n"),
+            _thinking("sig-check", "3379 looks right."),
+            _text("Looking up SKU-3379."),
+            _INVENTORY_LOOKUP,
+        ),
+        id="thinking-text-editor-text-bash-thinking-text-call",
+    ),
+    pytest.param(
+        (
+            _thinking("sig-plan"),
+            _bash("calc", "python3 -c 'print(37 * 91 + x)'"),
+            _bash_result("calc", "", "NameError: name 'x' is not defined\n", 1),
+            _thinking("sig-retry"),
+            _INVENTORY_LOOKUP,
+        ),
+        id="failing-bash-run",
+    ),
+    pytest.param(
+        (
+            _thinking("sig-plan"),
+            _bash("calc", "echo $((37 * 91 + 12))"),
+            {
+                "type": "bash_code_execution_tool_result",
+                "tool_use_id": "srvtoolu_calc",
+                "content": {"type": "bash_code_execution_tool_result_error", "error_code": "unavailable"},
+            },
+            _thinking("sig-by-hand"),
+            _INVENTORY_LOOKUP,
+        ),
+        id="code-execution-error",
+    ),
+)
+
+
+class _ScriptedClaudeTurn:
+    def __init__(self, written: Sequence[Mapping[str, object]]) -> None:
+        self._written: Final = written
+        self.request_bodies: tuple[Mapping[str, object], ...] = ()
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.request_bodies = (*self.request_bodies, json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_code_execution",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-6",
+                "content": list(self._written),
+                "container": {"id": "container_calc", "expires_at": "2026-12-24T00:00:00Z"},
+                "stop_reason": "tool_use",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 40, "output_tokens": 30},
+            },
+            request=request,
+        )
+
+
+async def _claude_turn_then_follow_up(server: _ScriptedClaudeTurn) -> Sequence[object]:
+    request: Final = {
+        "model": "anthropic/claude-opus-5-6",
+        "api_key": "anthropic-test-key",
+        "tools": _CODE_EXECUTION_TOOLS,
+        "reasoning": {"effort": "high"},
+        "include": ["reasoning.encrypted_content"],
+        "store": False,
+        "client": AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+    }
+    first: Final = await litellm.aresponses(input=[_CALCULATION], **request)
+    await litellm.aresponses(
+        input=[
+            _CALCULATION,
+            *(item.model_dump(exclude_none=True) for item in first.output),
+            {"type": "function_call_output", "call_id": "toolu_inventory", "output": "42 units"},
+        ],
+        **request,
+    )
+    return first.output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("written", _CLAUDE_CODE_EXECUTION_TURNS)
+async def test_a_claude_turn_with_code_execution_goes_back_to_anthropic_in_the_order_claude_wrote_it(
+    written: tuple[dict[str, object], ...],
+) -> None:
+    server: Final = _ScriptedClaudeTurn(written)
+
+    await _claude_turn_then_follow_up(server)
+
+    follow_up: Final = server.request_bodies[1]["messages"]
+    assert isinstance(follow_up, list)
+    assert follow_up[1] == {"role": "assistant", "content": list(written)}, json.dumps(follow_up[1])
+
+
+@pytest.mark.asyncio
+async def test_a_claude_turn_with_code_execution_and_no_thinking_keeps_its_output() -> None:
+    server: Final = _ScriptedClaudeTurn(
+        (
+            _text("Let me compute it. "),
+            _bash("calc", "echo $((37 * 91 + 12))"),
+            _bash_result("calc", "3379\n"),
+            _text("It is 3379."),
+            _INVENTORY_LOOKUP,
+        )
+    )
+
+    output: Final = await _claude_turn_then_follow_up(server)
+
+    assert [getattr(item, "type", None) for item in output] == ["message", "code_interpreter_call", "function_call"]
+    assert server.request_bodies[1]["messages"][1] == {
+        "role": "assistant",
+        "content": [_text("Let me compute it. It is 3379."), _INVENTORY_LOOKUP],
+    }
+
+
+def _bridged_reasoning_item(model: str, written: Sequence[Mapping[str, object]]) -> Sequence[object]:
+    reasoning_item: Final = {
+        "type": "reasoning",
+        "id": "rs_code_execution",
+        "summary": [],
+        "encrypted_content": json.dumps(list(written)),
+    }
+    return LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model, input=[_CALCULATION, reasoning_item, _FOLLOW_UP], responses_api_request={}
+    )["messages"]
+
+
+def test_a_reasoning_item_with_code_execution_steps_replays_like_its_thinking_alone_off_anthropic() -> None:
+    plan: Final = _thinking("sig-plan", "Run it first.")
+    check: Final = _thinking("sig-check", "3379 looks right.")
+    model: Final = "bedrock/converse/us.anthropic.claude-opus-5-6-v1:0"
+
+    with_code_steps: Final = _bridged_reasoning_item(
+        model, (plan, _bash("calc", "echo 3379"), _bash_result("calc", "3379\n"), check)
+    )
+
+    assert with_code_steps == _bridged_reasoning_item(model, (plan, check))
