@@ -665,10 +665,7 @@ def _is_cut_data_url(value: object) -> bool:
     return isinstance(value, str) and value.startswith("data:") and LITELLM_TRUNCATED_PAYLOAD_FIELD in value
 
 
-def _holds_cut_data_url(proxy_server_request: Mapping[str, object] | None) -> bool:
-    """Whether a file or image this turn sent was stored cut, so resending it would send broken data."""
-    if proxy_server_request is None:
-        return False
+def _holds_cut_data_url(proxy_server_request: Mapping[str, object]) -> bool:
     levels: Final = accumulate(
         repeat(None, DEFAULT_MAX_RECURSE_DEPTH),
         lambda level, _: tuple(chain.from_iterable(map(_nested_values, level))),
@@ -871,7 +868,7 @@ class ResponsesSessionHandler:
             litellm_session_id=None if referenced_turn is None else referenced_turn.get("session_id"),
             instructions=_latest_replayable_instructions(proxy_server_requests),
             replays_redacted_turns=any(map(_is_redacted_request, proxy_server_requests[start.index : replayed_turns])),
-            replays_cut_data_urls=any(map(_holds_cut_data_url, replayed_requests)),
+            replays_cut_data_urls=any(map(_holds_cut_data_url, filter(None, replayed_requests))),
             replayed_replies=_replies_through(start, replayed_turns),
             previous_response_ids=(
                 tuple(
