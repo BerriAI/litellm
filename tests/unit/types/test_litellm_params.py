@@ -260,6 +260,7 @@ AGENTIC_LOOP_STATE_NAMES: Final = (
     "_code_interpreter_interception_active",
     "_code_interpreter_interception_sandbox_key",
     "_code_interpreter_interception_session_scoped",
+    "_code_interpreter_interception_session_identity",
     "_code_interpreter_interception_converted_stream",
     "_code_interpreter_interception_stream_options",
     "_websearch_interception_emit_native_blocks",

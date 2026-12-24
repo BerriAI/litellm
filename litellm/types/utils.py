@@ -234,6 +234,8 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_embedding_dimensions: ReadOnly[bool | None]
     supports_audio_output: bool | None
     supports_pdf_input: bool | None
+    gemini_supports_global_media_resolution: ReadOnly[bool | None]
+    gemini_supports_media_resolution: ReadOnly[bool | None]
     supports_part_media_resolution: ReadOnly[bool | None]
     supports_media_in_tool_response: ReadOnly[bool | None]
     supports_speech_metadata: ReadOnly[bool | None]
@@ -254,6 +256,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     thinking_on_by_default: ReadOnly[bool | None]
     supports_tool_search: bool | None
     supports_per_turn_control: ReadOnly[bool | None]
+    supports_thinking_token_count: ReadOnly[bool | None]
     supports_per_turn_effort: ReadOnly[bool | None]
     supports_logprobs: ReadOnly[bool | None]
     supports_server_side_fallback: ReadOnly[bool | None]
@@ -4477,11 +4480,14 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_bedrock_native_structured_output_by_default",
         "bedrock_supports_native_structured_output_by_default_v2",
         "supports_per_turn_control",
+        "supports_thinking_token_count",
         "supports_per_turn_effort",
         "supports_logprobs",
         "supports_server_side_fallback",
         "supports_pdf_input",
         "supports_continuation",
+        "gemini_supports_media_resolution",
+        "gemini_supports_global_media_resolution",
         "reasoning_modes",
         "reasoning_contexts",
         "supports_persistent_reasoning",

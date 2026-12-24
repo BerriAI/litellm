@@ -136,7 +136,9 @@ async def _completion_answer(sync_call: bool, stream: bool, reply: Mapping[str, 
         "stream": stream,
     }
     if sync_call:
-        sync_answer: Final = litellm.completion(**call_args, client=HTTPHandler(client=httpx.Client(transport=transport)))
+        sync_answer: Final = litellm.completion(
+            **call_args, client=HTTPHandler(client=httpx.Client(transport=transport))
+        )
         return list(sync_answer) if stream else sync_answer
     async_answer: Final = await litellm.acompletion(**call_args, client=AsyncHTTPHandler(transport=transport))
     return [chunk async for chunk in async_answer] if stream else async_answer
@@ -4689,6 +4691,70 @@ def _assemble_stream(events: tuple[dict, ...]) -> litellm.ModelResponse:
     return litellm.stream_chunk_builder(chunks=chunks, messages=[{"role": "user", "content": "hi"}])
 
 
+_STREAMED_WEB_SEARCH: Final = (
+    {"type": "server_tool_use", "id": "srvtoolu_01Search", "name": "web_search", "input": {}},
+    '{"query": "current Python version"}',
+)
+_STREAMED_SAVE_NOTE: Final = (
+    {"type": "tool_use", "id": "toolu_01Note", "name": "save_note", "input": {}},
+    '{"text": "started research"}',
+)
+
+
+def _streamed_tool_block(index: int, block: dict[str, object], partial_json: str) -> tuple[dict[str, object], ...]:
+    return (
+        {"type": "content_block_start", "index": index, "content_block": block},
+        {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "input_json_delta", "partial_json": partial_json},
+        },
+        {"type": "content_block_stop", "index": index},
+    )
+
+
+@pytest.mark.parametrize(
+    "written_order",
+    [
+        pytest.param((_STREAMED_WEB_SEARCH, _STREAMED_SAVE_NOTE), id="search_then_tool_call"),
+        pytest.param((_STREAMED_SAVE_NOTE, _STREAMED_WEB_SEARCH), id="tool_call_then_search"),
+    ],
+)
+def test_streamed_unrun_web_search_is_replayed_in_the_order_claude_wrote_it(
+    written_order: tuple[tuple[dict[str, object], str], ...],
+) -> None:
+    """Later signed thinking is bound to the order Claude wrote the two calls in, and a streamed
+    reply has no index shared by a server call and a regular tool call to recover it from."""
+    events: Final = (
+        {"type": "message_start", "message": {"id": "msg_01", "role": "assistant", "content": [], "usage": {}}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Both at once."}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "signed"}},
+        {"type": "content_block_stop", "index": 0},
+        *chain.from_iterable(
+            _streamed_tool_block(index, block, partial_json)
+            for index, (block, partial_json) in enumerate(written_order, start=1)
+        ),
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 9}},
+    )
+    reply: Final = _assemble_stream(events).choices[0].message.model_dump()
+
+    replayed: Final = anthropic_messages_pt(
+        messages=[
+            {"role": "user", "content": "Save a note, and search for the current Python version."},
+            reply,
+            {"role": "tool", "tool_call_id": "toolu_01Note", "content": "saved"},
+        ],
+        model="claude-opus-5-6",
+        llm_provider="anthropic",
+    )
+
+    assert [(block["type"], block.get("id")) for block in replayed[1]["content"]] == [
+        ("thinking", None),
+        *((block["type"], block["id"]) for block, _ in written_order),
+    ]
+
+
 def test_streamed_refusal_stop_details_reach_the_assembled_message():
     stop_details: Final = ANTHROPIC_DOCS_REFUSAL_MESSAGE["stop_details"]
     assembled: Final = _assemble_stream(_message_stream_events("refusal", stop_details))
@@ -5550,7 +5616,11 @@ def test_anthropic_chat_keeps_sending_unsigned_thinking_after_a_rejection_that_d
 
     for _ in range(2):
         litellm.completion(
-            model="anthropic/kimi-prod", messages=tool_round, tools=[_BASH_TOOL], api_base=gateway_base, api_key="sk-test"
+            model="anthropic/kimi-prod",
+            messages=tool_round,
+            tools=[_BASH_TOOL],
+            api_base=gateway_base,
+            api_key="sk-test",
         )
 
     assert [_sent_assistant_block_types(call.request) for call in route.calls] == [
@@ -5949,11 +6019,7 @@ async def test_a_request_claude_rejects_for_tool_use_ids_and_then_for_strict_too
         sent: Final = (body["messages"][1]["content"][0]["id"], body["tools"][0].get("strict"))
         requests_sent.append(sent)
         rejection: Final = (
-            _TOOL_USE_ID_REJECTION
-            if "." in sent[0]
-            else _CLAUDE_STRICT_TOOL_REJECTIONS[0]
-            if sent[1] is True
-            else None
+            _TOOL_USE_ID_REJECTION if "." in sent[0] else _CLAUDE_STRICT_TOOL_REJECTIONS[0] if sent[1] is True else None
         )
         if rejection is None:
             return httpx.Response(200, json=_STRICT_TOOL_REPLY)
