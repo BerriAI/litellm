@@ -674,6 +674,14 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   };
 
   useEffect(() => {
+    if (!selectedCreateKeyTeam || filterTeam(selectedCreateKeyTeam)) return;
+    setSelectedCreateKeyTeam(null);
+    setSelectedProjectId(null);
+    form.setValue("team_id", null);
+    form.setValue("project_id", null);
+  }, [selectedCreateKeyTeam, filterTeam, form]);
+
+  useEffect(() => {
     if (!ownerLimitedToTeamMembers) return;
     const owner = form.getValues("user_id");
     if (owner != null && !isTeamMemberOwner(owner, selectedCreateKeyTeam, userID)) {

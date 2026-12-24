@@ -1,6 +1,6 @@
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, renderWithProviders, screen, testQueryClient, waitFor } from "../../../tests/test-utils";
+import { act, fireEvent, renderWithProviders, screen, testQueryClient, waitFor } from "../../../tests/test-utils";
 import type { Team } from "../key_team_helpers/key_list";
 import { keyCreateCall, keyCreateServiceAccountCall, modelAvailableCall, userFilterUICall } from "../networking";
 import { toast } from "@/lib/toast";
@@ -689,6 +689,7 @@ describe("CreateKey", () => {
     });
 
     it("offers projects for a selected team outside the parent's team page", async () => {
+      state.uiSettings = { enable_projects_ui: true };
       state.authorized = { ...state.authorized, userRole: "Internal User" };
       state.teams = [
         {
@@ -714,6 +715,7 @@ describe("CreateKey", () => {
     });
 
     it("offers a proxy admin projects outside the parent's team page", async () => {
+      state.uiSettings = { enable_projects_ui: true };
       state.projects = [{ project_id: "project-remote", project_alias: "Remote Project", team_id: "team-remote" }];
       await openModal({ teams: [] });
       await userEvent.click(await screen.findByLabelText("Project"));
@@ -725,6 +727,7 @@ describe("CreateKey", () => {
     });
 
     it("does not select an ineligible team through a project", async () => {
+      state.uiSettings = { enable_projects_ui: true };
       state.authorized = { ...state.authorized, userRole: "Internal User" };
       state.teams = [
         {
@@ -983,6 +986,36 @@ describe("CreateKey", () => {
 
       await waitFor(() => expect(vi.mocked(keyCreateServiceAccountCall)).toHaveBeenCalled());
       expect(vi.mocked(keyCreateServiceAccountCall).mock.calls[0][1]).toMatchObject({ team_id: "service-team" });
+    });
+
+    it("drops a prefilled team the caller does not administer once member ownership loads", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      const memberTeam = {
+        team_id: "team-member",
+        team_alias: "Member Team",
+        models: [],
+        members_with_roles: [{ user_id: state.authorized.userId, user_email: null, role: "user" }],
+        team_member_permissions: ["/key/generate"],
+      };
+      const adminTeam = {
+        team_id: "team-admin",
+        team_alias: "Admin Team",
+        models: [],
+        members_with_roles: [{ user_id: state.authorized.userId, user_email: null, role: "admin" }],
+      };
+      state.teams = [memberTeam, adminTeam];
+      const props = {
+        teams: state.teams as Team[],
+        autoOpenCreate: true,
+        prefillData: { owned_by: "another_user", team_id: memberTeam.team_id },
+      };
+      const view = renderCreateKey(props);
+      expect(await screen.findByLabelText("Team")).toHaveValue("Member Team");
+
+      state.uiSettings = { team_admin_editable_team_fields: ["create_member_keys"] };
+      view.rerender(<CreateKey team={null} data={[]} addKey={vi.fn()} {...props} />);
+
+      await waitFor(() => expect(screen.getByLabelText(/^Team/)).toHaveValue(""));
     });
 
     it.each(["initial team", "deep link"])("ignores an ineligible team supplied through %s", async (source) => {
