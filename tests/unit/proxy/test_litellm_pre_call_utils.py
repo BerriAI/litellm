@@ -1473,6 +1473,23 @@ def test_initial_snapshot_refresh_clears_a_previous_guardrail_checkpoint() -> No
     assert proxy_request == {"body": {"messages": [{"role": "user", "content": "new request"}]}}
 
 
+def test_body_snapshot_leaves_out_the_session_a_parent_call_passes_on() -> None:
+    from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    request: Final = {"model": "gpt-5.4-mini", "litellm_session_id": "trace-1"}
+    proxy_request: Final = {"body": None}
+    data: Final = {
+        **request,
+        **sent_session_kwargs({"litellm_session_id": "session-1"}),
+        "proxy_server_request": proxy_request,
+    }
+
+    refresh_proxy_server_request_body_snapshot(data)
+
+    assert proxy_request == {"body": request}
+
+
 def test_body_snapshot_excludes_team_callback_credentials() -> None:
     from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
     from litellm.types.litellm_params import TRUSTED_CALLBACK_VARS_FIELD
