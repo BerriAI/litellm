@@ -17,6 +17,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     AZURE_SPEECH_CUSTOM_LLM_PROVIDER,
     BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS,
+    JWT_SESSION_KEY_PREFIX,
     USAGE_ONLY_SETTLEMENT_KEY,
 )
 from litellm.interactions.background_cost_polling import rebuild_logging_obj
@@ -27,6 +28,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues, PassThroughEndpointLoggingTypedDict
+from litellm.proxy.request_auth_context import logging_for, organization_log_destination
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     SETTLES_BACKGROUND_RESPONSE_KWARG,
     BackgroundResponseSettlement,
@@ -222,7 +224,7 @@ async def proxy_creator_logging_wiring(
     from .pass_through_endpoints import resolve_team_callback_wiring
 
     key_hash: Final = context.metadata.get("user_api_key")
-    if not isinstance(key_hash, str):
+    if not isinstance(key_hash, str) or key_hash.startswith(f"{JWT_SESSION_KEY_PREFIX}-"):
         return None
     try:
         creator_key: Final = await asyncio.wait_for(
@@ -234,7 +236,8 @@ async def proxy_creator_logging_wiring(
     except Exception as e:  # noqa: BLE001  # an unresolved creator key bills spend only instead of failing the bill
         verbose_proxy_logger.warning("Could not load the key that created a background response: %s", e)
         return None
-    return resolve_team_callback_wiring(creator_key, proxy_config, "background response creator bill")
+    key_and_team_only: Final = creator_key.model_copy(update={"organization_metadata": None})
+    return resolve_team_callback_wiring(key_and_team_only, proxy_config, "background response creator bill")
 
 
 async def complete_despite_cancellation(work: Coroutine[object, object, None]) -> None:
@@ -628,7 +631,8 @@ class PassThroughEndpointLogging:
         self, creator: BackgroundResponseCreator, response_body: Mapping[str, object]
     ) -> bool:
         try:
-            return await self._bill_background_response_creator(creator, response_body)
+            with logging_for(await organization_log_destination(creator.context.metadata.get("user_api_key_org_id"))):
+                return await self._bill_background_response_creator(creator, response_body)
         except Exception:  # noqa: BLE001  # a failed creator bill is retried, so it must not fail the read or the poll
             verbose_proxy_logger.exception(
                 "Could not bill background response %s to the key that created it", creator.response_id

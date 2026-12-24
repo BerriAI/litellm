@@ -4,7 +4,7 @@ import logging
 import sys
 from collections import UserString
 from types import ModuleType, SimpleNamespace
-from typing import Final
+from typing import Final, Literal
 from unittest.mock import patch
 
 import pytest
@@ -25,6 +25,7 @@ from litellm.proxy.common_utils.callback_utils import (
     get_remaining_tokens_and_requests_from_request_data,
     initialize_callbacks_on_proxy,
     key_logging_entries,
+    new_s3_destination_error,
     normalize_callback_names,
     process_callback,
     sanitize_openai_provider_metadata,
@@ -34,6 +35,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helpe
 from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.integrations.s3_v2 import S3_DESTINATION_CALLBACK_VARS
 from litellm.types.utils import CredentialItem
 
 
@@ -1067,3 +1069,63 @@ def test_key_logging_entries_leaves_an_entry_with_a_non_string_credential_name_a
     entry: Final = {"callback_name": "arize", "litellm_credential_name": 5, "callback_vars": {}}
 
     assert key_logging_entries({"logging": [entry]}) == (entry,)
+
+
+def _metadata_with_callback_vars(field: str, **callback_vars: str) -> dict[str, object]:
+    entry: Final = {"callback_name": "langfuse", "callback_vars": callback_vars}
+    return {"cost_center": "cc-1", field: [entry] if field == "logging" else entry}
+
+
+@pytest.mark.parametrize("field", ["logging", "callback_settings"])
+@pytest.mark.parametrize("name", sorted(S3_DESTINATION_CALLBACK_VARS))
+def test_s3_destination_fields_can_only_be_saved_on_a_key_or_team_that_has_them(
+    monkeypatch: pytest.MonkeyPatch, field: Literal["logging", "callback_settings"], name: str
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "s3-destination-test-salt")
+    sent: Final = _metadata_with_callback_vars(field, langfuse_secret_key="value", **{name: "value"})
+    stored: Final = encrypt_callback_vars(sent)
+    assert stored != sent
+    for unchanged in (sent, stored):
+        assert new_s3_destination_error(field, unchanged, stored) is None
+    for before in (None, {"cost_center": "cc-1"}, _metadata_with_callback_vars(field, **{name: "another"})):
+        error = new_s3_destination_error(field, sent, before)
+        assert error is not None and name in error
+
+
+@pytest.mark.parametrize("field", ["logging", "callback_settings"])
+def test_a_key_or_team_that_has_s3_destination_fields_can_change_everything_else(
+    field: Literal["logging", "callback_settings"],
+) -> None:
+    stored: Final = _metadata_with_callback_vars(field, langfuse_host="a", s3_bucket_name="stored", s3_path="logs")
+    for kept in ({"s3_bucket_name": "stored", "s3_path": "logs"}, {"s3_bucket_name": "stored"}):
+        sent = _metadata_with_callback_vars(field, langfuse_host="b", **kept)
+        assert new_s3_destination_error(field, sent, stored) is None
+    moved: Final = _metadata_with_callback_vars(field, langfuse_host="a", s3_bucket_name="stored", s3_path="other")
+    error: Final = new_s3_destination_error(field, moved, stored)
+    assert error is not None and "s3_path" in error
+
+
+def test_a_logging_list_that_has_s3_destination_fields_can_get_another_entry() -> None:
+    s3: Final = {"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "stored"}}
+    langfuse: Final = {"callback_name": "langfuse", "callback_vars": {"langfuse_host": "a"}}
+    another: Final = {"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "another"}}
+    assert new_s3_destination_error("logging", {"logging": [langfuse, s3]}, {"logging": [s3]}) is None
+    error: Final = new_s3_destination_error("logging", {"logging": [s3, another]}, {"logging": [s3]})
+    assert error is not None and "s3_bucket_name" in error
+
+
+@pytest.mark.parametrize("field", ["logging", "callback_settings"])
+@pytest.mark.parametrize("before", [None, {"s3_bucket_name": "stored"}])
+def test_a_key_or_team_can_save_an_entry_without_s3_destination_fields(
+    field: Literal["logging", "callback_settings"], before: dict[str, str] | None
+) -> None:
+    stored: Final = None if before is None else _metadata_with_callback_vars(field, **before)
+    assert new_s3_destination_error(field, _metadata_with_callback_vars(field, langfuse_host="a"), stored) is None
+    assert new_s3_destination_error(field, {}, stored) is None
+    assert new_s3_destination_error(field, {field: 5}, stored) is None
+
+
+def test_s3_destination_fields_are_found_in_logging_sent_as_json_text() -> None:
+    sent: Final = {"logging": json.dumps([{"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "a"}}])}
+    error: Final = new_s3_destination_error("logging", sent, None)
+    assert error is not None and "s3_bucket_name" in error

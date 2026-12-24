@@ -219,6 +219,17 @@
     "api_key_env": "COGNITION_API_KEY",
     "api_base_env": "COGNITION_API_BASE"
   },
+  "coreweave": {
+    "base_url": "https://api.inference.wandb.ai/v1",
+    "api_key_env": ["FORGE_API_KEY", "COREWEAVE_API_KEY"],
+    "api_base_env": "COREWEAVE_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true
+    },
+    "param_mappings": {
+      "max_completion_tokens": "max_tokens"
+    }
+  },
   "coralbricks": {
     "base_url": "https://inference.coralbricks.ai/v1",
     "api_key_env": "CORALBRICKS_API_KEY",
@@ -348,6 +359,38 @@
       "/v1/chat/completions",
       "/v1/responses",
       "/v1/messages"
+    ]
+  },
+  "oathbreaker": {
+    "base_url": "https://oathbreaker.ai/v1",
+    "api_key_env": "OATHBREAKER_API_KEY",
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_tool_choice": true,
+      "supports_reasoning": true,
+      "supports_adaptive_thinking": true,
+      "supports_legacy_thinking": true
+    },
+    "unsupported_params": [
+      "frequency_penalty",
+      "presence_penalty",
+      "logit_bias",
+      "logprobs",
+      "top_logprobs",
+      "n",
+      "stop",
+      "functions",
+      "function_call",
+      "modalities",
+      "audio",
+      "prediction",
+      "web_search_options",
+      "service_tier",
+      "safety_identifier",
+      "prompt_cache_key",
+      "prompt_cache_retention",
+      "store"
     ]
   },
   "refuseless": {

@@ -77,7 +77,7 @@ describe("Discovered source", () => {
     ["throttled", "The cloud limited the request rate"],
     ["timeout", "The scan timed out"],
     ["invalid", "The cloud returned an invalid response"],
-    ["scope", "The response did not match the configured account or project"],
+    ["scope", "The configured account or project was not found or did not match"],
     ["limit", "The scan exceeded a size limit"],
     ["crash", "The scan stopped unexpectedly"],
     ["internal", "The proxy could not complete the scan"],

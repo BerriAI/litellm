@@ -1323,6 +1323,40 @@ async def test_the_team_provider_deployment_carries_the_team_public_model_name()
     assert (deployment.deployment_id, deployment.public_model_name) == ("team-a-openai", "openai/*")
 
 
+def _openai_deployment(model_name: str, api_key: str, access_groups: tuple[str, ...] = ()) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": api_key},
+        "model_info": {"access_groups": list(access_groups)},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key_models",
+    [["model-A"], ["model-A", "model-B"]],
+)
+async def test_model_less_credentials_follow_the_keys_own_models_whatever_its_team_lists(key_models: list[str]):
+    router: Final = Router(
+        model_list=[_openai_deployment("model-A", "model-a-key"), _openai_deployment("model-B", "model-b-key")]
+    )
+    caller: Final = UserAPIKeyAuth(
+        api_key="test-key", user_id="test-user", team_id="team-a", models=key_models, team_models=["model-B"]
+    )
+
+    credentials: Final = await model_less_provider_credentials(router, caller, "openai")
+
+    assert credentials is not None and credentials["api_key"] == "model-a-key"
+
+
+@pytest.mark.asyncio
+async def test_a_key_without_models_in_an_access_group_team_keeps_the_environment_credentials():
+    router: Final = Router(model_list=[_openai_deployment("group-model", "group-key", access_groups=("my-group",))])
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="test-user", team_id="team-a", team_models=["my-group"])
+
+    assert await model_less_provider_credentials(router, caller, "openai") is None
+
+
 @pytest.mark.asyncio
 async def test_a_key_with_only_an_accessible_non_team_deployment_has_no_team_provider_deployment():
     router: Final = Router(

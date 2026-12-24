@@ -1487,6 +1487,19 @@ def test_azure_realtime_specialized_models_follow_openai_modes(prices: dict, mod
     assert set(openai.get("supported_endpoints", ())) <= set(azure.get("supported_endpoints", ()))
 
 
+def test_elevenlabs_rows_list_realtime_only_for_speech_to_text(prices: dict) -> None:
+    realtime_modes: Final = {
+        name: entry["mode"]
+        for name, entry in prices.items()
+        if name.startswith("elevenlabs/") and "/v1/realtime" in entry.get("supported_endpoints", ())
+    }
+
+    assert realtime_modes
+    assert set(realtime_modes.values()) == {"audio_transcription"}, (
+        "released proxies health check every elevenlabs row listing /v1/realtime on the speech-to-text socket"
+    )
+
+
 _DATED_SNAPSHOT: Final = re.compile(r"(?P<alias>.+)-\d{4}-\d{2}-\d{2}")
 
 
@@ -1794,6 +1807,32 @@ def test_azure_ai_claude_rows_priced_for_web_search_say_they_support_it(path: Pa
     assert priced_rows
     unflagged: Final = tuple(key for key, row in priced_rows.items() if row.get("supports_web_search") is not True)
     assert unflagged == (), unflagged
+
+
+_ANTHROPIC_BILLED_PROVIDERS: Final = ("anthropic", "anthropic_google_cloud")
+_CLAUDE_PLATFORM_PREFIX: Final = "bedrock/claude_platform/"
+
+
+def _anthropic_billing_group(key: str, row: dict[str, JsonValue]) -> str | None:
+    if key.startswith(_CLAUDE_PLATFORM_PREFIX):
+        return _CLAUDE_PLATFORM_PREFIX
+    return next((provider for provider in _ANTHROPIC_BILLED_PROVIDERS if row.get("litellm_provider") == provider), None)
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_anthropic_rows_that_support_web_search_price_it(path: Path) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    web_search_rows: Final = {
+        key: row
+        for key, row in prices.items()
+        if isinstance(row, dict)
+        and row.get("supports_web_search") is True
+        and _anthropic_billing_group(key, row) is not None
+    }
+    groups: Final = frozenset(_anthropic_billing_group(key, row) for key, row in web_search_rows.items())
+    assert groups == {*_ANTHROPIC_BILLED_PROVIDERS, _CLAUDE_PLATFORM_PREFIX}, groups
+    unpriced: Final = tuple(key for key, row in web_search_rows.items() if not row.get("search_context_cost_per_query"))
+    assert unpriced == (), unpriced
 
 
 @pytest.mark.parametrize(

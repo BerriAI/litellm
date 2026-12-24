@@ -3555,3 +3555,16 @@ def test_a_sync_cache_hit_returns_the_same_body_and_keeps_the_recorded_model_pre
     assert prefixed.model_dump() == unprefixed.model_dump()
     assert prefixed._hidden_params.get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM) == "databricks/"
     assert LITELLM_MODEL_PREFIX_HIDDEN_PARAM not in unprefixed._hidden_params
+
+
+def test_responses_cache_key_differs_when_only_the_storage_routing_key_differs():
+    cache: Final = Cache()
+
+    def key_for(routing_key: str) -> str:
+        return cache.get_cache_key(
+            model="gpt-4.1-mini", input="hi", store=True, storage_routing={"routing_key": routing_key}
+        )
+
+    assert key_for("tenant-a") == key_for("tenant-a")
+    assert key_for("tenant-a") != key_for("tenant-b")
+    assert key_for("tenant-a") != cache.get_cache_key(model="gpt-4.1-mini", input="hi", store=True)

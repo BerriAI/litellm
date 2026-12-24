@@ -6,7 +6,9 @@
 
 use std::sync::LazyLock;
 
+use litellm_python_compat::safe_json::DEFAULT_MAX_DEPTH;
 use regex::Regex;
+use serde_json::Value;
 
 use crate::ErrorInformation;
 
@@ -408,6 +410,50 @@ fn by_proxy_type(proxy_type: &str) -> Option<NormalizedError> {
     })
 }
 
+static RELAYED_EXCEPTION_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:(?:litellm\.\w+: )+\w+Exception - )+\{")
+        .expect("the relayed exception prefix compiles")
+});
+
+/// `is_proxy_model_access_denial`: `text`, an upstream's error body or a LiteLLM exception message
+/// quoting one, has a LiteLLM proxy's model-access denial as its `error.litellm_error_type`, also
+/// when other proxies relayed that body inside their own exception message. Free text such as a
+/// model name the provider echoed back is never read as the type.
+pub fn is_proxy_model_access_denial(text: &str) -> bool {
+    let body = if text.starts_with('{') {
+        Some(text)
+    } else {
+        relayed_body(text)
+    };
+    body.is_some_and(|body| carries_model_access_denial(body, DEFAULT_MAX_DEPTH))
+}
+
+fn relayed_body(message: &str) -> Option<&str> {
+    RELAYED_EXCEPTION_PREFIX
+        .find(message)
+        .map(|prefix| &message[prefix.end() - 1..])
+}
+
+fn carries_model_access_denial(body: &str, hops_left: usize) -> bool {
+    let Some(Ok(Value::Object(envelope))) = serde_json::Deserializer::from_str(body)
+        .into_iter::<Value>()
+        .next()
+    else {
+        return false;
+    };
+    let Some(Value::Object(error)) = envelope.get("error") else {
+        return false;
+    };
+    match (error.get("litellm_error_type"), error.get("message")) {
+        (Some(Value::String(proxy_type)), _) => {
+            by_proxy_type(proxy_type) == Some(NormalizedError::ModelAccessDenied)
+        }
+        (_, Some(Value::String(message))) if hops_left > 0 => relayed_body(message)
+            .is_some_and(|relayed| carries_model_access_denial(relayed, hops_left - 1)),
+        _ => false,
+    }
+}
+
 /// `_STATUS_CODE_MAP`, else `UNCLASSIFIED`.
 fn by_status(status: &str) -> NormalizedError {
     use NormalizedError as N;
@@ -718,6 +764,27 @@ mod tests {
         #[case] expected: NormalizedError,
     ) {
         assert_eq!(exception.normalized_error(), expected);
+    }
+
+    const ANTHROPIC_ROUTE_DENIAL: &str = r#"litellm.NotFoundError: AnthropicException - {"type":"error","error":{"type":"not_found_error","message":"denied","litellm_error_type":"key_model_access_denied"}}"#;
+
+    #[rstest]
+    #[case::raised_by_the_anthropic_provider("", true)]
+    #[case::relayed_through_the_openai_provider("litellm.NotFoundError: OpenAIException - ", true)]
+    #[case::relayed_through_the_azure_ai_provider(
+        "litellm.NotFoundError: Azure_aiException - ",
+        true
+    )]
+    #[case::quoted_inside_a_provider_message(
+        "litellm.NotFoundError: OpenAIException - The model `",
+        false
+    )]
+    fn a_model_denial_is_read_through_every_exception_prefix_a_proxy_adds(
+        #[case] outer_prefix: &str,
+        #[case] expected: bool,
+    ) {
+        let message = format!("{outer_prefix}{ANTHROPIC_ROUTE_DENIAL}");
+        assert_eq!(is_proxy_model_access_denial(&message), expected);
     }
 
     #[rstest]

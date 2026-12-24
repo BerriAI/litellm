@@ -1,4 +1,4 @@
-import { AUTH_TYPE, TRANSPORT, type MCPServer } from "@/components/mcp_tools/types";
+import { AUTH_TYPE, MCP_OAUTH2_FLOW_M2M, TRANSPORT, type MCPServer } from "@/components/mcp_tools/types";
 import { hasPermission, type PermissionName, type Permissions } from "@/utils/permissions";
 import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
 
@@ -34,7 +34,7 @@ export const canDecideSubmission = (
   userId: string | null,
 ): boolean => {
   if (isFullAdmin) return true;
-  const submittedByAnotherUser = !!submitted_by && submitted_by !== userId;
+  const submittedByAnotherUser = !!submitted_by && userId !== null && submitted_by !== userId;
   return canDecideSubmissions && approval_status === "pending_review" && submittedByAnotherUser;
 };
 
@@ -74,16 +74,34 @@ export const groupOfField = (name: string): EditGroup => FIELD_GROUP.get(name.sp
 
 export const groupOfInfo = (key: string): EditGroup => INFO_GROUP.get(key) ?? "proxy_admin";
 
-export const editableGroups = (managesEverything: boolean, permissions: Permissions): ReadonlySet<EditGroup> =>
+type ServerSettings = Partial<Pick<MCPServer, "transport" | "auth_type" | "oauth2_flow">>;
+
+// Mirrors the server's rule: such a server acts with the gateway's own power, so only a proxy admin edits its connection.
+const actsAsGateway = ({ transport, auth_type, oauth2_flow }: ServerSettings): boolean =>
+  PROXY_ADMIN_TRANSPORTS.has(transport ?? "") ||
+  PROXY_ADMIN_AUTH_TYPES.has(auth_type ?? "") ||
+  oauth2_flow === MCP_OAUTH2_FLOW_M2M;
+
+export const editableGroups = (
+  managesEverything: boolean,
+  permissions: Permissions,
+  server: ServerSettings = {},
+): ReadonlySet<EditGroup> =>
   managesEverything
     ? EVERY_GROUP
     : new Set(
-        GROUP_PERMISSIONS.filter(([, names]) => names.every((name) => hasPermission(permissions, name))).map(
-          ([group]) => group,
-        ),
+        GROUP_PERMISSIONS.filter(
+          ([group, names]) =>
+            names.every((name) => hasPermission(permissions, name)) &&
+            !(group === "connection" && actsAsGateway(server)),
+        ).map(([group]) => group),
       );
 
-export const mcpPageAccess = (role: string | null, permissions: Permissions, isViewOnly = false) => {
+export const mcpPageAccess = (
+  role: string | null,
+  permissions: Permissions,
+  { isViewOnly = false, rolesEnabled = false } = {},
+) => {
   const sessionRole = role ?? "";
   const userRole = isViewOnly && isProxyAdminRole(sessionRole) ? "Admin Viewer" : sessionRole;
   const isAdmin = isAdminRole(userRole);
@@ -93,7 +111,7 @@ export const mcpPageAccess = (role: string | null, permissions: Permissions, isV
     isFullAdmin,
     canViewLiveConnections: isProxyAdminTierRole(userRole),
     canReadServers: isAdmin || hasPermission(permissions, "mcp.server.read"),
-    canAddServer: isFullAdmin || hasPermission(permissions, "mcp.server.create"),
+    canAddServer: rolesEnabled ? isFullAdmin || hasPermission(permissions, "mcp.server.create") : isAdmin,
     canReadSubmissions: isAdmin || hasPermission(permissions, "mcp.submission.read"),
     canDecideSubmissions: isFullAdmin || hasPermission(permissions, "mcp.submission.decide"),
     canWriteToolsets: isProxyAdminRole(userRole) || hasPermission(permissions, "mcp.toolset.write"),

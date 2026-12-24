@@ -5,6 +5,7 @@ const shown = [
   "unknown_source",
   "scanning_stopped",
   "source_inactive",
+  "source_changed",
   "inventory_changed",
   "unavailable",
 ] as const;

@@ -1343,6 +1343,52 @@ def test_a_sibling_box_questions_flag_reaches_the_shared_key_only_as_true(
         _restore_model_cost_entries(model_keys)
 
 
+@pytest.mark.parametrize(
+    ("catalog_flag", "sibling_flag", "shared_flag"),
+    ((True, False, True), (None, True, True)),
+    ids=("false-keeps-catalog-true", "true-reaches-shared"),
+)
+def test_a_sibling_thinking_binding_flag_reaches_the_shared_key_only_as_true(
+    catalog_flag: bool | None, sibling_flag: bool, shared_flag: bool
+) -> None:
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+    backend_model: Final = "anthropic/binding-isolation-check"
+    catalog_row: Final = {
+        "litellm_provider": "anthropic",
+        "mode": "chat",
+        **({} if catalog_flag is None else {"supports_thinking_block_binding": catalog_flag}),
+    }
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("unflagged-id", "sibling-id", backend_model)
+    }
+    litellm.model_cost[backend_model] = catalog_row
+    publish(litellm.model_cost)
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "binding-isolation",
+                    "litellm_params": {"model": backend_model},
+                    "model_info": {"id": "unflagged-id"},
+                },
+                {
+                    "model_name": "binding-isolation",
+                    "litellm_params": {"model": backend_model},
+                    "model_info": {"id": "sibling-id", "supports_thinking_block_binding": sibling_flag},
+                },
+            ],
+        )
+
+        assert (
+            AnthropicModelInfo.supports_model_capability(backend_model, "supports_thinking_block_binding", "anthropic")
+            is shared_flag
+        )
+        assert litellm.model_cost["sibling-id"]["supports_thinking_block_binding"] is sibling_flag
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
 def _box_flag_deployment(
     backend_model: str, model_id: str, flag: bool | None, custom_llm_provider: str | None = None
 ) -> DeploymentTypedDict:
@@ -3492,7 +3538,7 @@ def test_custom_pricing_field_denylist_covers_all_builtin_pricing_fields():
 
     from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfoBase
 
-    pricing_markers = ("cost", "price", "uplift", "vector_size", "tiered_pricing")
+    pricing_markers = ("cost", "price", "uplift", "multiplier", "vector_size", "tiered_pricing")
     builtin_pricing_fields = {
         name for name in typing.get_type_hints(ModelInfoBase) if any(marker in name for marker in pricing_markers)
     }
@@ -3503,6 +3549,84 @@ def test_custom_pricing_field_denylist_covers_all_builtin_pricing_fields():
         "ModelInfoBase pricing fields missing from CustomPricingLiteLLMParams; "
         f"these would leak into shared backend keys: {uncovered}"
     )
+
+
+@pytest.mark.parametrize(
+    "own_pricing",
+    [
+        pytest.param({}, id="discount-only"),
+        pytest.param({"input_cost_per_token": 4e-6}, id="with-input-rate"),
+        pytest.param({"input_cost_per_token_priority": 9e-6}, id="with-priority-rate"),
+        pytest.param({"regional_processing_uplift_multiplier_eu": 1.1}, id="with-uplift"),
+    ],
+)
+@pytest.mark.parametrize("window, discount", [("2h", 0.75), ("8h", 0.5)])
+@pytest.mark.parametrize("discounted_first", [True, False], ids=["discounted-first", "discounted-last"])
+@pytest.mark.asyncio
+async def test_background_window_discount_stays_on_the_deployment_that_set_it(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    discounted_first: bool,
+    window: str,
+    discount: float,
+    own_pricing: Mapping[str, float],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    backend_model: Final = "openai/window-discount-shared"
+    deployments: Final = {
+        "window-discounted": {f"background_completion_window_discount_multiplier_{window}": discount, **own_pricing},
+        "window-plain": {},
+    }
+    saved_entries: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_model, *deployments)}
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "resp_window",
+                "object": "response",
+                "created_at": 1,
+                "status": "completed",
+                "model": "window-discount-shared",
+                "output": [],
+                "usage": {"input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100},
+            },
+        )
+    )
+    try:
+        litellm.model_cost[backend_model] = {
+            "litellm_provider": "openai",
+            "mode": "responses",
+            "input_cost_per_token": 4e-6,
+            "output_cost_per_token": 8e-6,
+        }
+        publish(litellm.model_cost)
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": name,
+                    "litellm_params": {"model": backend_model, "api_key": "<API_KEY>"},
+                    "model_info": {"id": name, **deployments[name]},
+                }
+                for name in sorted(deployments, reverse=not discounted_first)
+            ]
+        )
+        request: Final = {
+            "input": "hi",
+            "background": True,
+            "background_options": {"completion_window": window},
+        }
+
+        plain: Final = await router.aresponses(model="window-plain", **request)
+        sdk: Final = await litellm.aresponses(model=backend_model, api_key="<API_KEY>", **request)
+        discounted: Final = await router.aresponses(model="window-discounted", **request)
+
+        standard_cost: Final = 1000 * 4e-6 + 100 * 8e-6
+        assert plain._hidden_params["response_cost"] == pytest.approx(standard_cost)
+        assert sdk._hidden_params["response_cost"] == pytest.approx(standard_cost)
+        assert discounted._hidden_params["response_cost"] == pytest.approx(standard_cost * discount)
+    finally:
+        _restore_model_cost_entries(saved_entries)
 
 
 def test_tiered_pricing_override_isolated_from_sibling_via_model_info_lookup():
@@ -4381,7 +4505,10 @@ def test_a_custom_priced_chat_pin_request_leaves_its_unpinned_sibling_on_respons
     assert (chat_route.call_count, responses_route.call_count) == (1, 1)
 
 
-def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("provider", ["openai", "azure_ai"])
+def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
     """A deployment that names its provider twice, in ``custom_llm_provider`` and in the model, registers
     under its own key, so its ``max_input_tokens`` override stays off the row its siblings read."""
     _register_routing_test_row(monkeypatch, "responses")
@@ -4392,8 +4519,8 @@ def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(monke
             {
                 "model_name": "small-window",
                 "litellm_params": {
-                    "model": "openai/routing-test-model",
-                    "custom_llm_provider": "openai",
+                    "model": f"{provider}/routing-test-model",
+                    "custom_llm_provider": provider,
                     "api_key": "sk-test",
                 },
                 "model_info": {"id": "small-window-id", "max_input_tokens": 10},
@@ -4402,6 +4529,53 @@ def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(monke
     )
 
     assert litellm.model_cost["routing-test-model"] == shared_before
+
+
+def test_a_served_id_deployments_window_stays_off_the_wildcard_request_for_that_id() -> None:
+    """An OpenAI-compatible server's own ``openai/`` id is what ``openai/*`` lists and routes, so a separate
+    deployment of that id capping its window keeps the cap to itself."""
+    catalog_window: Final = 1000
+    litellm.register_model(
+        {
+            "routing-test-model": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "max_input_tokens": catalog_window,
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 2e-06,
+            }
+        }
+    )
+    served_id: Final = "openai/openai/routing-test-model"
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "<API_KEY>"},
+                "model_info": {"id": "wildcard-id"},
+            },
+            {
+                "model_name": "small-window",
+                "litellm_params": {"model": served_id, "api_key": "<API_KEY>"},
+                "model_info": {"id": "small-window-id", "max_input_tokens": 10},
+            },
+        ]
+    )
+
+    assert litellm.get_model_info(served_id)["max_input_tokens"] == catalog_window
+    assert (
+        router.get_router_model_info(id="wildcard-id", deployment=None, received_model_name=served_id)[
+            "max_input_tokens"
+        ]
+        == catalog_window
+    )
+    assert (
+        router.get_router_model_info(id="small-window-id", deployment=None, received_model_name="small-window")[
+            "max_input_tokens"
+        ]
+        == 10
+    )
 
 
 @pytest.mark.parametrize("pins", [("chat", "responses"), ("responses", "chat")], ids=["chat first", "responses first"])

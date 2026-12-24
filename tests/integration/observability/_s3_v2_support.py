@@ -82,9 +82,14 @@ class RecordingS3Sink:
 
 
 def s3_config(
-    path: Path, sink_url: str, extra: Mapping[str, JsonValue], settings: Mapping[str, JsonValue] | None = None
+    path: Path,
+    sink_url: str,
+    extra: Mapping[str, JsonValue],
+    settings: Mapping[str, JsonValue] | None = None,
+    general_settings: Mapping[str, JsonValue] | None = None,
 ) -> Path:
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config["general_settings"].update(general_settings or {})
     config["litellm_settings"].update(
         {
             "callbacks": ["s3_v2"],

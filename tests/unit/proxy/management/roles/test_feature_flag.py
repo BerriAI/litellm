@@ -53,6 +53,7 @@ def test_ui_settings_mention_roles_only_while_they_are_on(
         "values",
         "field_schema",
         "source",
+        "enable_change_requests",
         "supports_similarity_threshold",
         "ui_theme_image_uploads_available",
     ]

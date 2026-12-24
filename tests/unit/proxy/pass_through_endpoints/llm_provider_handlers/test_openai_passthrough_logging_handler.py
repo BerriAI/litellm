@@ -4562,6 +4562,10 @@ class TestOpenAIPassthroughBackgroundResponseCreatorBilling:
                         }
                     ]
                 },
+                org_id="org-the-key-is-in-now",
+                organization_metadata={
+                    "logging": [{"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "its-bucket"}}]
+                },
             ),
         )
         monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
@@ -4592,6 +4596,34 @@ class TestOpenAIPassthroughBackgroundResponseCreatorBilling:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        ("logged_key", "wired_callbacks"),
+        [
+            pytest.param("jwt-session-alice", None, id="jwt_session_reads_no_key"),
+            pytest.param("cli-session-alice", ["langfuse"], id="cli_session_still_reads_its_key"),
+        ],
+    )
+    async def test_the_proxy_wiring_reads_no_creator_key_for_a_jwt_session(
+        self, monkeypatch, logged_key: str, wired_callbacks: list[str] | None
+    ):
+        key_cache: Final = UserApiKeyCache()
+        key_cache.set_cache(
+            AuthObject.virtual_key(logged_key),
+            UserAPIKeyAuth(
+                token=logged_key,
+                metadata={"logging": [{"callback_name": "langfuse", "callback_type": "success", "callback_vars": {}}]},
+            ),
+        )
+        monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+        monkeypatch.setattr(proxy_server, "user_api_key_cache", key_cache)
+
+        wiring: Final = await proxy_creator_logging_wiring(
+            _creator_context({**CREATOR_METADATA, "user_api_key": logged_key})
+        )
+
+        assert (None if wiring is None else wiring.success_callbacks) == wired_callbacks
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         "key_cache",
         [pytest.param(_StalledKeyCache(), id="stalled"), pytest.param(_DeadlineKeyCache(), id="past_deadline")],
     )
@@ -4609,6 +4641,25 @@ class TestOpenAIPassthroughBackgroundResponseCreatorBilling:
 
         assert resolving in done
         assert isinstance(resolving.exception(), (TimeoutError, asyncio.TimeoutError))
+
+    @pytest.mark.asyncio
+    async def test_the_first_read_bills_the_creator_even_when_the_lookup_of_its_organization_hangs(
+        self, monkeypatch, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), _CreatorTable(), _ScriptedFetch(), polls=False
+        )
+        monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+        monkeypatch.setattr(proxy_server, "user_api_key_cache", _StalledKeyCache())
+        creator: Final = {**CREATOR_METADATA, "user_api_key_org_id": "org-creator"}
+        await _background_create(passthrough_logging, logging_obj=_identified_logging_obj(CREATE_CALL_ID, creator))
+
+        await asyncio.wait_for(_finished_read(passthrough_logging), timeout=10)
+        (bill,) = rows.billed()
+        _assert_billed_to_the_creator(bill, rows.spend_rows()[0], await _reader_paid_spend())
+        await asyncio.wait_for(_finished_read(passthrough_logging), timeout=10)
+        assert rows.billed() == (bill,)
 
     @pytest.mark.asyncio
     async def test_the_creator_bill_ends_when_the_response_completed(self, local_model_cost_map):

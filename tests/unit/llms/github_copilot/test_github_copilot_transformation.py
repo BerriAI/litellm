@@ -16,6 +16,10 @@ from litellm import ModelResponse, completion
 from litellm.exceptions import AuthenticationError
 from litellm.llms.github_copilot.chat.transformation import GithubCopilotConfig
 from litellm.llms.github_copilot.common_utils import (
+    API_VERSION,
+    EDITOR_PLUGIN_VERSION,
+    USER_AGENT,
+    VSCODE_CHAT_INTEGRATION_ID,
     GetAccessTokenError,
 )
 from litellm.types.llms.openai import AllMessageValues
@@ -1238,7 +1242,10 @@ def _shared_login_chat_request_headers(
 
 @pytest.mark.parametrize(
     ("environment_variable", "header"),
-    (*_CLIENT_HEADER_SETTINGS, ("GITHUB_COPILOT_USER_AGENT", "user-agent")),
+    (
+        *(setting for setting in _CLIENT_HEADER_SETTINGS if setting[0] != "GITHUB_COPILOT_API_VERSION"),
+        ("GITHUB_COPILOT_USER_AGENT", "user-agent"),
+    ),
 )
 def test_chat_sends_the_client_header_the_operator_configured_exactly_once(
     monkeypatch: pytest.MonkeyPatch,
@@ -1313,6 +1320,46 @@ def test_chat_ignores_whitespace_around_a_configured_client_header(
     sent: Final = _shared_login_chat_request_headers(monkeypatch, tmp_path, respx_mock)
 
     assert sent.get_list("x-github-api-version") == sent_values, sent
+
+
+@pytest.mark.parametrize("configured", ("2022-11-28", "2025-03-31", "2025-4-1", "banana"))
+def test_chat_sends_the_default_api_version_when_the_configured_one_is_older_or_not_a_date(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, respx_mock: respx.MockRouter, configured: str
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_API_VERSION", configured)
+
+    sent: Final = _shared_login_chat_request_headers(monkeypatch, tmp_path, respx_mock)
+
+    assert sent.get_list("x-github-api-version") == [API_VERSION], sent
+
+
+@pytest.mark.parametrize(
+    ("environment_variable", "header", "default"),
+    (
+        ("GITHUB_COPILOT_INTEGRATION_ID", "copilot-integration-id", VSCODE_CHAT_INTEGRATION_ID),
+        ("GITHUB_COPILOT_EDITOR_VERSION", "editor-version", "vscode/1.95.0"),
+        ("GITHUB_COPILOT_EDITOR_PLUGIN_VERSION", "editor-plugin-version", EDITOR_PLUGIN_VERSION),
+        ("GITHUB_COPILOT_USER_AGENT", "user-agent", USER_AGENT),
+        ("GITHUB_COPILOT_OPENAI_INTENT", "openai-intent", "conversation-panel"),
+        ("GITHUB_COPILOT_API_VERSION", "x-github-api-version", API_VERSION),
+        ("GITHUB_COPILOT_USER_AGENT_LIBRARY_VERSION", "x-vscode-user-agent-library-version", "electron-fetch"),
+    ),
+)
+@pytest.mark.parametrize("configured", ("vscod\u00e9/1.95", "2026-06-01\r\nx-injected: 1", "tab\tseparated"))
+def test_chat_sends_the_default_client_header_when_the_configured_one_cannot_go_in_a_header(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    environment_variable: str,
+    header: str,
+    default: str,
+    configured: str,
+) -> None:
+    monkeypatch.setenv(environment_variable, configured)
+
+    sent: Final = _shared_login_chat_request_headers(monkeypatch, tmp_path, respx_mock)
+
+    assert (sent.get_list(header), "x-injected" in sent) == ([default], False), sent
 
 
 def _config_signed_in_through(

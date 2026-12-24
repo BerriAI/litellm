@@ -927,3 +927,22 @@ def test_main_cost_map_helpers_keep_their_side_effects(monkeypatch: pytest.Monke
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     with pytest.warns(DeprecationWarning, match="ignored"):
         asyncio.run(refetch_model_cost_map(url="http://127.0.0.1:9/unused.json", sleep=asyncio.sleep))
+
+
+def test_catalog_model_info_is_built_once_per_model_across_a_listing_wider_than_the_default_lru_cache():
+    from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+
+    models: Final = tuple(
+        name for name, entry in litellm.model_cost.items() if entry.get("litellm_provider") == "openai"
+    )[: DEFAULT_MAX_LRU_CACHE_SIZE + 1]
+    assert len(models) == DEFAULT_MAX_LRU_CACHE_SIZE + 1
+    litellm.utils.get_catalog_model_info.cache_clear()
+
+    def list_models() -> tuple[object, ...]:
+        return tuple(litellm.utils.get_catalog_model_info(model, "openai") for model in models)
+
+    first_listing: Final = list_models()
+    built_by_first_listing: Final = litellm.utils.get_catalog_model_info.cache_info().misses
+
+    assert list_models() == first_listing
+    assert litellm.utils.get_catalog_model_info.cache_info().misses == built_by_first_listing

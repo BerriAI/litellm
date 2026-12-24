@@ -582,9 +582,22 @@ class LiteLLMRoutes(enum.Enum):
 
     agent_change_routes = (
         "/v1/change_requests",
+        "/v1/change_requests/agents",
         "/v1/change_requests/{change_id}",
         "/v1/change_requests/{change_id}/withdraw",
         "/v1/change_requests/{change_id}/decide",
+        "/v1/agents/{agent_id}/rollback",
+    )
+
+    # Cloud agent discovery — control-plane. Separate from agent_management_routes, which
+    # keys limited to llm_api_routes can reach.
+    agent_discovery_routes = (
+        "/v1/agents/discovery/sources",
+        "/v1/agents/discovery/sources/{source_id}",
+        "/v1/agents/discovery/sources/{source_id}/sync",
+        "/v1/agents/discovery/stop",
+        "/v1/agents/discovery/resume",
+        "/v1/agents/discovery/inventory",
     )
 
     # Backwards-compat union — virtual keys may be configured with
@@ -603,6 +616,7 @@ class LiteLLMRoutes(enum.Enum):
         "/models/{model_name:path}:countTokens",
         "/models/{model_name:path}:generateContent",
         "/models/{model_name:path}:streamGenerateContent",
+        "/v1beta/decisions",
         # Google Interactions API
         "/interactions",
         "/v1beta/interactions",
@@ -794,6 +808,7 @@ class LiteLLMRoutes(enum.Enum):
         + mcp_management_routes
         + list(agent_management_routes)
         + list(agent_change_routes)
+        + list(agent_discovery_routes)
         + list(skill_hub_routes)
     )
 
@@ -1061,6 +1076,7 @@ class LiteLLMRoutes(enum.Enum):
         # inside agent_endpoints/endpoints.py
         *agent_management_routes,
         *agent_change_routes,
+        *agent_discovery_routes,
         *skill_hub_routes,
     ]  # routes that manage their own allowed/disallowed logic
 
@@ -3541,6 +3557,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "(see GitHub issue #12905)."
         ),
     )
+    enable_change_requests: bool = Field(
+        default=False,
+        description="Let team members propose changes to their team's agents, for a proxy admin to approve or reject. Admins can also restore an earlier version of an agent. Turn it on only after every server runs a version that has it.",
+    )
     agent_access_default_deny: bool = Field(
         False,
         description=(
@@ -3973,6 +3993,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     tool_choice: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     drop_params: bool | None = Field(default=None, validation_alias=AliasChoices("drop_params", "best_effort"))
     additional_drop_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
+    allowed_openai_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     system: Any | None = None
     thinking: JsonValue = None
     reasoning_effort: JsonValue = None

@@ -60,9 +60,6 @@ def test_a_role_sees_what_the_guardrail_is_and_no_setting_of_it() -> None:
             "guardrail": "generic_guardrail_api",
             "mode": "pre_call",
             "default_on": True,
-            "api_base": "[hidden]",
-            "api_key": "[hidden]",
-            "headers": "[hidden]",
         },
         "guardrail_info": {
             "description": "Checks for personal data",
@@ -72,56 +69,54 @@ def test_a_role_sees_what_the_guardrail_is_and_no_setting_of_it() -> None:
     }
 
 
-def test_a_default_on_that_is_not_a_flag_is_left_out_of_a_typed_answer() -> None:
+def test_a_default_on_that_is_not_a_flag_is_left_out() -> None:
     unchecked: Final = {**STORED, "litellm_params": {"mode": "pre_call", "default_on": "hidden-marker"}}
 
-    assert guardrail_for_role(unchecked, omit_hidden=True)["litellm_params"] == {"mode": "pre_call"}
-    assert guardrail_for_role(unchecked)["litellm_params"] == {"mode": "pre_call", "default_on": "[hidden]"}
+    assert guardrail_for_role(unchecked)["litellm_params"] == {"mode": "pre_call"}
 
 
-def test_a_reviewer_also_sees_the_address() -> None:
-    seen: Final = guardrail_for_role(STORED, reviewing=True)["litellm_params"]
-    assert seen["api_base"] == "https://guard.example.com?[hidden]"
-    assert (seen["api_key"], seen["headers"]) == ("[hidden]", "[hidden]")
+def test_a_reviewer_also_sees_an_address_with_nothing_to_hide() -> None:
+    plain: Final = {
+        **STORED,
+        "litellm_params": {"api_base": "https://guard.example.com/v1", "api_key": "hidden-marker"},
+    }
+
+    assert guardrail_for_role(plain, reviewing=True)["litellm_params"] == {"api_base": "https://guard.example.com/v1"}
 
 
 @pytest.mark.parametrize(
-    "stored, shown",
-    [
-        ("https://guard.example.com/v1/check", "https://guard.example.com/v1/check"),
-        ("http://guard.example.com:8080/v1?token=marker&x=1#marker", "http://guard.example.com:8080/v1?[hidden]"),
-        ("https://user:marker@guard.example.com/v1", "https://guard.example.com/v1"),
-        ("https://user:mar/ker@guard.example.com/v1", "[hidden]"),
-        ("https://[::1]:9000/v1", "https://[::1]:9000/v1"),
-        ("guard.example.com?token=marker", "[hidden]"),
-        ("https://[marker", "[hidden]"),
-        ({"marker": 1}, "[hidden]"),
-    ],
+    "stored",
+    ["https://guard.example.com/v1/check", "http://guard.example.com:8080/v1", "https://[::1]:9000/v1"],
 )
-def test_a_reviewer_sees_the_host_and_path_and_no_part_that_can_carry_a_key(stored: object, shown: str) -> None:
+def test_a_reviewer_sees_an_address_that_holds_no_key(stored: str) -> None:
     seen: Final = guardrail_for_role({"litellm_params": {"api_base": stored}}, reviewing=True)
-    assert seen["litellm_params"] == {"api_base": shown}
+    assert seen["litellm_params"] == {"api_base": stored}
+
+
+UNSHOWN_ADDRESSES: Final = (
+    "http://guard.example.com:8080/v1?token=marker&x=1",
+    "https://guard.example.com/v1#marker",
+    "https://user:marker@guard.example.com/v1",
+    "https://user:mar/ker@guard.example.com/v1",
+    "guard.example.com?token=marker",
+    "https://[marker",
+    {"marker": 1},
+)
+
+
+@pytest.mark.parametrize("stored", UNSHOWN_ADDRESSES)
+def test_an_address_that_may_hold_a_key_is_left_out_and_takes_an_admin_to_approve(stored: object) -> None:
+    params: Final = {"guardrail": "generic_guardrail_api", "api_base": stored}
+
+    assert "api_base" not in guardrail_for_role({"litellm_params": params}, reviewing=True)["litellm_params"]
+    asked: Final = {"in_team": False, "approving": True}
+    assert decide_needs(params, "someone", "reviewer", **asked) == NeedsProxyAdmin()
 
 
 @pytest.mark.parametrize("stored", [True, False, "true", "false", "yes", 1, 0])
-def test_a_typed_answer_reads_default_on_as_the_gateway_does(stored: object) -> None:
-    seen: Final = guardrail_for_role({"litellm_params": {"default_on": stored}}, omit_hidden=True)
+def test_an_answer_reads_default_on_as_the_gateway_does(stored: object) -> None:
+    seen: Final = guardrail_for_role({"litellm_params": {"default_on": stored}})
     assert seen["litellm_params"] == {"default_on": BaseLitellmParams.model_validate({"default_on": stored}).default_on}
-
-
-def test_hidden_settings_can_be_left_out_for_an_answer_with_typed_settings() -> None:
-    stored: Final = {
-        "guardrail_name": "pii",
-        "litellm_params": {
-            "guardrail": "presidio",
-            "mode": "pre_call",
-            "default_on": "yes please",
-            "mcp_block_behavior": "raise",
-        },
-    }
-    seen: Final = guardrail_for_role(stored, omit_hidden=True)["litellm_params"]
-    assert seen == {"guardrail": "presidio", "mode": "pre_call"}
-    assert BaseLitellmParams.model_validate(seen).mcp_block_behavior is None
 
 
 def test_a_row_with_no_settings_has_none() -> None:
@@ -134,16 +129,11 @@ def test_a_row_with_no_settings_has_none() -> None:
     params=st.dictionaries(st.text(), st.text(min_size=1).map("zq{}".format)),
     info=st.dictionaries(st.text(), st.text(min_size=1).map("zq{}".format)),
     reviewing=st.booleans(),
-    omit_hidden=st.booleans(),
 )
-def test_no_unnamed_setting_is_ever_shown(
-    params: dict[str, str], info: dict[str, str], reviewing: bool, omit_hidden: bool
-) -> None:
-    seen: Final = guardrail_for_role(
-        {"litellm_params": params, "guardrail_info": info}, reviewing=reviewing, omit_hidden=omit_hidden
-    )
+def test_no_unnamed_setting_is_ever_shown(params: dict[str, str], info: dict[str, str], reviewing: bool) -> None:
+    seen: Final = guardrail_for_role({"litellm_params": params, "guardrail_info": info}, reviewing=reviewing)
     shown: Final = {"guardrail", "mode", "default_on"} | ({"api_base"} if reviewing else set())
-    assert all(value == "[hidden]" for name, value in seen["litellm_params"].items() if name not in shown)
+    assert seen["litellm_params"].keys() <= shown
     assert all(name in {"description", "params", "team_guardrail"} for name in seen["guardrail_info"])
 
 
@@ -543,9 +533,59 @@ def _every_setting_of(kind: str) -> dict[str, object]:
 def test_no_view_of_any_guardrail_type_tells_a_credential(kind: str) -> None:
     info: Final = {"description": "d", "api_key": SECRET, "submitted_by_email": SECRET}
     guardrail: Final = {"litellm_params": _every_setting_of(kind), "guardrail_info": info, "api_key": SECRET}
-    for omit_hidden in (False, True):
-        assert SECRET not in repr(guardrail_for_role(guardrail, omit_hidden=omit_hidden))
+    assert SECRET not in repr(guardrail_for_role(guardrail))
     reviewed: Final = guardrail_for_role(guardrail, reviewing=True)["litellm_params"]
     assert isinstance(reviewed, dict)
     assert {name for name, value in reviewed.items() if value == SECRET} == set()
-    assert reviewed["api_base"] == "[hidden]"  # text that is not an address could be anything
+    assert "api_base" not in reviewed  # text that is not an address could be anything
+
+
+_SENT_VALUES: Final = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(),
+    st.sampled_from(["", "fail_open", "fail_closed", "pre_call", "https://guard.example.com", "zqvalue"]),
+    st.lists(st.just("x-custom-auth"), max_size=2),
+    st.dictionaries(st.just("name"), st.just("zqvalue"), max_size=1),
+)
+_SETTING_NAMES: Final = sorted({*LitellmParams.model_fields, "extra_headers", "zqunknown"})
+
+
+@settings(deadline=None, max_examples=500)
+@given(extra=st.dictionaries(st.sampled_from(_SETTING_NAMES), _SENT_VALUES, max_size=4))
+def test_a_role_approves_only_what_it_was_shown(extra: dict[str, object]) -> None:
+    params: Final = {**REMOTE, **extra}
+    if decide_needs(params, "someone", "reviewer", in_team=False, approving=True) != APPROVE:
+        return
+    seen: Final = guardrail_for_role({"litellm_params": params}, reviewing=True)["litellm_params"]
+    in_force: Final = {
+        name
+        for name, value in params.items()
+        if value is not None
+        and (name not in LitellmParams.model_fields or value != LitellmParams.model_fields[name].get_default())
+    }
+    assert in_force <= {*seen, "api_key"}
+
+
+@pytest.mark.parametrize(
+    "name", sorted({*LitellmParams.model_fields, "zqunknown"} - {*REMOTE, "api_key", "mode", "default_on"})
+)
+def test_any_one_setting_a_reviewer_is_not_shown_takes_an_admin_to_approve(name: str) -> None:
+    params: Final = {**REMOTE, name: ["zqvalue"]}
+    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=True) == ADMIN
+    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=False) == APPROVE
+
+
+def test_a_setting_left_at_its_default_and_the_submitters_key_do_not_need_an_admin() -> None:
+    defaults: Final = {name: field.get_default() for name, field in LitellmParams.model_fields.items()}
+    params: Final = {**defaults, **REMOTE, "mode": "pre_call", "api_key": "zqvalue"}
+    assert decide_needs(params, "someone", "reviewer", in_team=False, approving=True) == APPROVE
+
+
+@pytest.mark.parametrize("name", ["submitted_by_user_id", "note", "zqunknown"])
+def test_a_role_writes_no_info_it_is_not_shown(name: str) -> None:
+    def needs(info: dict[str, object]) -> Needs:
+        return patch_needs({}, info, FILTER, "active", renames=False)
+
+    assert needs({name: "zqvalue"}) == ADMIN
+    assert needs({"description": "d", "params": [], "team_guardrail": True}) == UPDATE

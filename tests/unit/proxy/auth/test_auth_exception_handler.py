@@ -2,7 +2,9 @@ import asyncio
 import copy
 import json
 import sys
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -35,6 +37,7 @@ from litellm.constants import INVALID_VIRTUAL_KEY_ERROR_MARKER
 from litellm.exceptions import BudgetExceededError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import (
+    LiteLLM_OrganizationTable,
     ModelAccessDeniedProxyException,
     ProxyErrorTypes,
     ProxyException,
@@ -47,7 +50,10 @@ from litellm.proxy.auth.auth_exception_handler import (
 )
 from litellm.proxy.auth.auth_utils import is_invalid_virtual_key_error
 from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded, bounded_db_lookup
+from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.db.log_db_metrics import log_db_metrics
 from litellm.proxy.db.request_error_tracking import RequestErrorAccumulator
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.utils import PrismaClient, dequeue_spend_logs
@@ -94,6 +100,51 @@ async def test_handle_authentication_error_db_unavailable_connectivity(db_error)
         )
         assert result.key_name == "failed-to-connect-to-db"
         assert result.token == "failed-to-connect-to-db"
+
+
+async def _timed_out_in_a_span() -> None:
+    async with db_span("_get_team_db_check", "LiteLLM_TeamTable"):
+        await bounded_db_lookup(asyncio.Event().wait(), name="team", deadline_seconds=0.01)
+
+
+@log_db_metrics
+async def _timed_out_in_a_decorated_read() -> None:
+    await bounded_db_lookup(asyncio.Event().wait(), name="user", deadline_seconds=0.01)
+
+
+async def _timed_out_again_after_a_swallowed_timeout() -> None:
+    with suppress(DBLookupDeadlineExceeded):
+        await _timed_out_in_a_decorated_read()
+    await _timed_out_in_a_decorated_read()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "read",
+    [
+        pytest.param(_timed_out_in_a_span, id="db_span"),
+        pytest.param(_timed_out_in_a_decorated_read, id="log_db_metrics"),
+        pytest.param(_timed_out_again_after_a_swallowed_timeout, id="second-read-of-one-request"),
+    ],
+)
+async def test_a_lookup_timeout_let_through_as_db_unavailable_is_counted_once_as_get_key_object(
+    read: Callable[[], Awaitable[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    failure_hook: Final = AsyncMock()
+    monkeypatch.setattr(proxy_server.proxy_logging_obj.service_logging_obj, "async_service_failure_hook", failure_hook)
+    monkeypatch.setattr(proxy_server, "general_settings", {"allow_requests_on_db_unavailable": True})
+    with pytest.raises(DBLookupDeadlineExceeded) as timed_out:
+        await read()
+
+    admitted: Final = await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
+        timed_out.value, MagicMock(), {}, "/test", None, "test-key"
+    )
+    await asyncio.sleep(0)
+
+    assert admitted.user_id == DB_UNAVAILABLE_FALLBACK_USER_ID
+    assert [event.kwargs["call_type"] for event in failure_hook.await_args_list] == ["get_key_object"]
 
 
 @pytest.mark.asyncio
@@ -1570,6 +1621,7 @@ def _denied_jwt_exception() -> ModelAccessDeniedHTTPException:
         "Allowed models=['internal-models']",
         status_code=status.HTTP_403_FORBIDDEN,
         detail=_DENIED_CLIENT_MESSAGE,
+        error_type=ProxyErrorTypes.key_model_access_denied,
     )
 
 
@@ -1609,18 +1661,19 @@ async def test_handle_authentication_error_keeps_internal_message_on_model_acces
     assert [r for r in caplog.records if r.levelname == "WARNING" and "internal-models" in r.getMessage()] == []
 
 
-def test_as_proxy_exception_keeps_jwt_scope_denial_message_shape():
+def test_as_proxy_exception_keeps_jwt_scope_denial_message_shape_and_types_it_as_a_model_denial():
     detail = {"error": _DENIED_CLIENT_MESSAGE}
     denial = ModelAccessDeniedHTTPException(
         internal_message="model=gpt-5.6 not allowed. Allowed_models=['internal-models']",
         status_code=status.HTTP_403_FORBIDDEN,
         detail=detail,
+        error_type=ProxyErrorTypes.key_model_access_denied,
     )
     plain = _as_proxy_exception(HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail))
 
     converted = _as_proxy_exception(denial)
 
-    assert converted.to_dict() == plain.to_dict()
+    assert converted.to_dict() == {**plain.to_dict(), "type": ProxyErrorTypes.key_model_access_denied}
     assert converted.internal_message == denial.internal_message
 
 
@@ -1636,3 +1689,125 @@ def test_auth_failure_error_body_carries_a_json_null_param(auth_failure: Excepti
 
     assert body["error"]["type"] == ProxyErrorTypes.auth_error.value
     assert body["error"]["param"] is None
+
+
+_ORG_S3_ENTRY: Final = {"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "org-logs"}}
+
+
+class _OrgCache:
+    """The auth cache, answering every organization read with ``answer`` and counting them."""
+
+    def __init__(self, answer: Callable[[], Awaitable[object]]) -> None:
+        self.answer: Final = answer
+        self.reads = 0
+
+    async def async_get_cache(self, *args: object, **kwargs: object) -> object:
+        self.reads += 1
+        return await self.answer()
+
+    async def async_set_cache(self, *args: object, **kwargs: object) -> None:
+        return None
+
+
+async def _refuse(
+    monkeypatch: pytest.MonkeyPatch,
+    identity: UserAPIKeyAuth | None,
+    cache: _OrgCache,
+    general_settings: Mapping[str, object] = MappingProxyType({}),
+) -> tuple[ProxyException, UserAPIKeyAuth]:
+    """The error a refused caller gets, and the identity its refusal is logged with."""
+    hook: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj.post_call_failure_hook", hook)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", dict(general_settings))
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock(name="a database no test may read"))
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+    denied: Final = ProxyException(message="refused", type=ProxyErrorTypes.expired_key, param=None, code=401)
+    with pytest.raises(ProxyException) as raised:
+        await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
+            denied, MagicMock(), {"model": "gpt-4o"}, "/v1/chat/completions", None, "sk-raw", resolved_identity=identity
+        )
+    return raised.value, hook.await_args.kwargs["user_api_key_dict"]
+
+
+def _org(metadata: dict[str, object] | None) -> LiteLLM_OrganizationTable:
+    return LiteLLM_OrganizationTable(
+        organization_id="org-1",
+        organization_alias="The org",
+        budget_id="budget-1",
+        models=[],
+        created_by="admin",
+        updated_by="admin",
+        metadata=metadata,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_is_logged_with_the_s3_destination_of_the_organization_its_team_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metadata: Final = {"cost_center": "cc-1", "logging": [_ORG_S3_ENTRY]}
+    identity: Final = UserAPIKeyAuth(api_key="hashed", team_id="team-1", org_id="org-1")
+    _, logged = await _refuse(monkeypatch, identity, _OrgCache(AsyncMock(return_value=_org(metadata))))
+    assert (logged.org_id, logged.organization_metadata, logged.organization_alias) == ("org-1", metadata, None)
+    assert identity.organization_metadata is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [None, {}, {"cost_center": "cc-1"}, {"logging": {"level": "debug"}}])
+async def test_a_refusal_is_logged_as_before_when_the_organization_has_no_s3_destination(
+    monkeypatch: pytest.MonkeyPatch, metadata: dict[str, object] | None
+) -> None:
+    identity: Final = UserAPIKeyAuth(api_key="hashed", team_id="team-1", org_id="org-1")
+    _, logged = await _refuse(monkeypatch, identity, _OrgCache(AsyncMock(return_value=_org(metadata))))
+    assert (logged.org_id, logged.organization_metadata, logged.organization_alias) == ("org-1", None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "identity",
+    [
+        None,
+        UserAPIKeyAuth(api_key="hashed", team_id="team-without-an-org"),
+        UserAPIKeyAuth(api_key="hashed", org_id="org-1", organization_metadata={"logging": [_ORG_S3_ENTRY]}),
+    ],
+    ids=["unknown key", "no organization", "settings already loaded"],
+)
+async def test_a_refusal_looks_up_no_organization_it_does_not_need(
+    monkeypatch: pytest.MonkeyPatch, identity: UserAPIKeyAuth | None
+) -> None:
+    cache: Final = _OrgCache(AsyncMock(return_value=_org({"logging": [_ORG_S3_ENTRY]})))
+    _, logged = await _refuse(monkeypatch, identity, cache)
+    assert cache.reads == 0
+    assert logged.organization_metadata == (identity.organization_metadata if identity is not None else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["slow", "failed"])
+async def test_an_organization_lookup_never_changes_or_holds_up_a_refusal(
+    monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    async def unusable() -> object:
+        if problem == "failed":
+            raise ClientNotConnectedError()
+        return await asyncio.sleep(600)
+
+    identity: Final = UserAPIKeyAuth(api_key="hashed", team_id="team-1", org_id="org-1")
+    refused, logged = await asyncio.wait_for(_refuse(monkeypatch, identity, _OrgCache(unusable)), timeout=30)
+    assert (refused.message, refused.code, refused.type) == ("refused", "401", ProxyErrorTypes.expired_key)
+    assert logged.organization_metadata is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runs_common_checks", [False, True])
+async def test_a_refusal_under_custom_auth_loads_the_organization_only_when_an_answered_request_does(
+    monkeypatch: pytest.MonkeyPatch, runs_common_checks: bool
+) -> None:
+    metadata: Final = {"logging": [_ORG_S3_ENTRY]}
+    cache: Final = _OrgCache(AsyncMock(return_value=_org(metadata)))
+    identity: Final = UserAPIKeyAuth(api_key="hashed", org_id="org-1")
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_custom_auth", AsyncMock(name="the operator's own auth"))
+    _, logged = await _refuse(
+        monkeypatch, identity, cache, general_settings={"custom_auth_run_common_checks": runs_common_checks}
+    )
+    assert (cache.reads > 0) is runs_common_checks
+    assert logged.organization_metadata == (metadata if runs_common_checks else None)

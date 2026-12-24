@@ -14,6 +14,12 @@ vi.mock("./add_agent_form", () => ({
   default: () => <div data-testid="add-agent-form" />,
 }));
 
+vi.mock("./AgentChanges", () => ({
+  default: ({ onDeployed }: { onDeployed: (agentId: string) => void }) => (
+    <button onClick={() => onDeployed("agent-1")}>Deploy</button>
+  ),
+}));
+
 vi.mock("./agent_info", () => ({
   default: () => <div data-testid="agent-info" />,
 }));
@@ -290,5 +296,17 @@ describe("AgentsPanel", () => {
     await act(async () => {
       resolveRefetch({ agents });
     });
+  });
+
+  it("closes the page of an agent once a change to it is deployed", async () => {
+    vi.mocked(networking.getAgentsList).mockResolvedValue({
+      agents: [{ agent_id: "agent-1", agent_name: "Invoice reader", litellm_params: {} }],
+    } as never);
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" proposerId="sam" />);
+    await userEvent.click(await screen.findByText("agent-1"));
+
+    await userEvent.click(screen.getByRole("button", { name: "Deploy" }));
+
+    expect(screen.queryByTestId("agent-info")).not.toBeInTheDocument();
   });
 });

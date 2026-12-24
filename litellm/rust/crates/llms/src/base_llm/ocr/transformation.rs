@@ -1,5 +1,5 @@
 use serde::{
-    Serialize,
+    Deserialize, Serialize,
     de::{DeserializeOwned, IntoDeserializer},
 };
 use serde_json::{Map, Value};
@@ -191,6 +191,31 @@ pub fn response_format(optional_params: &CallArguments) -> Result<OcrResponseFor
 
 pub fn drops_unsupported_params(optional_params: &CallArguments) -> bool {
     optional_params.get(DROP_PARAMS_PARAM) == Some(&Value::Bool(true))
+}
+
+pub fn drop_if_invalid<T>(
+    arguments: &CallArguments,
+    parsed: Result<Option<T>, Error>,
+) -> Result<Option<T>, Error> {
+    match parsed {
+        Err(_) if drops_unsupported_params(arguments) => Ok(None),
+        parsed => parsed,
+    }
+}
+
+pub fn optional_param<T: DeserializeOwned>(
+    arguments: &CallArguments,
+    name: &str,
+    reason: &'static str,
+) -> Result<Option<T>, Error> {
+    let parsed =
+        Option::<T>::deserialize(arguments.get(name).unwrap_or(&Value::Null)).map_err(|_| {
+            Error::UnsupportedParam {
+                param: name.to_owned(),
+                reason,
+            }
+        });
+    drop_if_invalid(arguments, parsed)
 }
 
 #[derive(Debug)]

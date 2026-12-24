@@ -51,6 +51,7 @@ from litellm.proxy.common_utils.callback_config_validation import (
     InvalidLoggingMetadata,
     org_s3_logging_entry,
     string_keyed,
+    usable_org_s3_entry,
 )
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
@@ -785,6 +786,15 @@ def _validate_org_logging_metadata(
         raise HTTPException(status_code=status_code, detail={"error": entry.message})
 
 
+def _require_proxy_admin_for_s3_destination(caller: UserAPIKeyAuth, *, stored: object, saved: object) -> None:
+    if caller.user_role == LitellmUserRoles.PROXY_ADMIN or usable_org_s3_entry(stored) == usable_org_s3_entry(saved):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={"error": "Only a proxy admin can change an organization's S3 logging destination"},
+    )
+
+
 @router.patch(
     "/organization/update",
     tags=["organization management"],
@@ -854,6 +864,11 @@ async def update_organization(
     if existing_organization_row is None:
         raise ValueError(f"Organization not found for organization_id={data.organization_id}")
     _validate_org_logging_metadata(data.metadata, stored=existing_organization_row.metadata)
+    _require_proxy_admin_for_s3_destination(
+        user_api_key_dict,
+        stored=existing_organization_row.metadata,
+        saved=update_dictionary({**string_keyed(existing_organization_row.metadata)}, data.metadata or {}),
+    )
 
     reassigned_budget_id: Final = data.budget_id if data.budget_id != existing_organization_row.budget_id else None
     if reassigned_budget_id is not None:
@@ -1030,6 +1045,7 @@ async def update_organization_v2(
                 "error": "object_permission cannot be an empty object; send null to clear it, or a non-empty object to set grants"
             },
         )
+
     await verify_org_access(
         organization_id=organization_id,
         user_api_key_dict=user_api_key_dict,
@@ -1045,6 +1061,11 @@ async def update_organization_v2(
             detail={"error": f"Organization not found for organization_id={organization_id}"},
         )
     _validate_org_logging_metadata(data.metadata, stored=existing_organization_row.metadata, status_code=422)
+    _require_proxy_admin_for_s3_destination(
+        user_api_key_dict,
+        stored=existing_organization_row.metadata,
+        saved=data.metadata if "metadata" in data.model_fields_set else existing_organization_row.metadata,
+    )
 
     field_values: Final = _STR_OBJECT_DICT_ADAPTER.validate_python(data.model_dump())
     present_fields: Final = data.model_fields_set

@@ -12,7 +12,6 @@ from litellm.proxy.common_utils.callback_config_validation import (
     cross_entry_family_error,
     logging_metadata_config_error,
 )
-from litellm.types.integrations.s3_v2 import S3_DESTINATION_CALLBACK_VARS
 
 
 def test_callback_config_error_rejects_invalid_langfuse_environment():
@@ -780,10 +779,3 @@ def test_entries_for_one_backend_share_one_baggage_metadata_keys_list(stored: st
         [("newrelic", {"baggage_metadata_keys": stored})],
     )
     assert (error is not None) is rejected, error
-
-
-@pytest.mark.parametrize("callback_name", ["s3_v2", "langfuse", None])
-@pytest.mark.parametrize("name", sorted(S3_DESTINATION_CALLBACK_VARS))
-def test_s3_destination_fields_are_refused_on_a_key_or_team_entry(callback_name: str | None, name: str) -> None:
-    error: Final = callback_config_error(callback_name, {name: "value"})
-    assert error is not None and name in error

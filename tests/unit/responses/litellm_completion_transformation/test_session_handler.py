@@ -218,6 +218,7 @@ async def test_e2e_cold_storage_successful_retrieval():
             "request_id": "chatcmpl-test-123",
             "session_id": "session-456",
             "metadata": '{"cold_storage_object_key": "s3://test-bucket/requests/session_456_req1.json"}',
+            "organization_id": "org-of-the-stored-row",
             "proxy_server_request": '{"litellm_truncated": true}',  # Truncated payload
             "response": {
                 "id": "chatcmpl-test-123",
@@ -264,7 +265,7 @@ async def test_e2e_cold_storage_successful_retrieval():
 
         # Verify cold storage was called with correct object key
         mock_cold_storage.get_proxy_server_request_from_cold_storage_with_object_key.assert_called_once_with(
-            object_key="s3://test-bucket/requests/session_456_req1.json"
+            object_key="s3://test-bucket/requests/session_456_req1.json", organization_id="org-of-the-stored-row"
         )
 
         # Verify result structure
@@ -3193,7 +3194,7 @@ async def test_previous_response_replays_from_a_resend_kept_in_cold_storage_over
         respx.mock,
     ):
         cold_storage.get_proxy_server_request_from_cold_storage_with_object_key = AsyncMock(
-            side_effect=lambda object_key: cold_objects[object_key]
+            side_effect=lambda object_key, organization_id: cold_objects[object_key]
         )
         route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
         await litellm.aresponses(

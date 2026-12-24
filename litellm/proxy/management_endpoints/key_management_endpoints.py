@@ -117,6 +117,7 @@ from litellm.proxy.common_utils.callback_utils import (
     decrypted_callback_metadata,
     decrypted_logging_entries,
     encrypt_callback_vars,
+    new_s3_destination_error,
 )
 from litellm.proxy.common_utils.config_sync_pubsub import (
     coordination_redis_cache,
@@ -309,6 +310,7 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
 
 _RepositoryModelT = TypeVar("_RepositoryModelT", bound=BaseModel)
+_KeyRowT = TypeVar("_KeyRowT")
 
 
 class _UserRowLike(Protocol):
@@ -1056,13 +1058,13 @@ def _caller_may_generate_key(
     )
 
 
-def raise_on_invalid_key_logging_config(metadata: Mapping[str, object] | None) -> None:
+def raise_on_invalid_key_logging_config(metadata: Mapping[str, object] | None, stored: object = None) -> None:
     """Key-level logging writes go through key metadata, not /team/callback.
 
     Without this the same New Relic config the team endpoint rejects would be
     accepted here and then silently ignored or misrouted at request time.
     """
-    error: Final = logging_metadata_config_error(metadata)
+    error: Final = logging_metadata_config_error(metadata) or new_s3_destination_error("logging", metadata, stored)
     if error is not None:
         raise HTTPException(status_code=400, detail={"error": error})
 
@@ -1074,9 +1076,9 @@ def raise_on_invalid_key_expiry_alert_days(metadata: Mapping[str, object] | None
         raise HTTPException(status_code=400, detail={"error": error})
 
 
-def raise_on_invalid_key_metadata(metadata: Mapping[str, object] | None) -> None:
+def raise_on_invalid_key_metadata(metadata: Mapping[str, object] | None, stored: object = None) -> None:
     """Every key metadata check that rejects a write: logging config and expiry alert days."""
-    raise_on_invalid_key_logging_config(metadata)
+    raise_on_invalid_key_logging_config(metadata, stored)
     raise_on_invalid_key_expiry_alert_days(metadata)
     error: Final = lens_logging_metadata_error(metadata)
     if error is not None:
@@ -3247,12 +3249,12 @@ def prepare_metadata_fields(
     """
     Check LiteLLM_ManagementEndpoint_MetadataFields (proxy/_types.py) for fields that are allowed to be updated
     """
-    raise_on_invalid_key_metadata(non_default_values.get("metadata"))
+    raise_on_invalid_key_metadata(non_default_values.get("metadata"), existing_metadata)
 
     if "metadata" not in non_default_values:  # allow user to set metadata to none
         non_default_values["metadata"] = existing_metadata.copy()
 
-    casted_metadata: Final = cast(dict, non_default_values["metadata"])
+    casted_metadata: Final = cast(dict[str, object], non_default_values["metadata"])
 
     # Reserved metadata fields are immutable once set. Preserve the existing value
     # when omitted, reject any explicit attempt to change it (including null).
@@ -8753,6 +8755,34 @@ def _validate_sort_params(
     ]
 
 
+async def _find_keys_page(
+    table: TableActions[_KeyRowT],
+    *,
+    sort_by: str | None,
+    where: Mapping[str, object],
+    skip: int,
+    take: int,
+    order: Mapping[str, object] | Sequence[Mapping[str, object]],
+    include: Mapping[str, object] | None = None,
+) -> Sequence[_KeyRowT]:
+    """Sorting by ``user_id`` counts both NULL and empty owners as ownerless and pages them last."""
+    if sort_by != "user_id":
+        return await table.find_many(where=where, skip=skip, take=take, order=order, include=include)
+    owned_where: Final = {"AND": [where, {"user_id": {"not": ""}}]}  # SQL `<> ''` also drops NULL
+    owned: Final = await table.find_many(where=owned_where, skip=skip, take=take, order=order, include=include)
+    if len(owned) == take:
+        return owned
+    owned_count: Final = await table.count(where=owned_where)
+    ownerless: Final = await table.find_many(
+        where={"AND": [where, {"OR": [{"user_id": None}, {"user_id": ""}]}]},
+        skip=max(skip - owned_count, 0),
+        take=take - len(owned),
+        order={"token": "asc"},
+        include=include,
+    )
+    return (*owned, *ownerless)
+
+
 def _build_expires_where_clause(expires_filter: str, now: datetime) -> dict[str, object]:
     if expires_filter == "expired":
         return {"AND": [{"expires": {"not": None}}, {"expires": {"lt": now}}]}
@@ -9001,7 +9031,9 @@ async def list_key_helper(
 
     # Fetch keys with pagination
     if use_deleted_table:
-        keys = await DeletedVerificationTokenRepository(prisma_client).table.find_many(
+        keys = await _find_keys_page(
+            DeletedVerificationTokenRepository(prisma_client).table,
+            sort_by=sort_by,
             where=where,
             skip=skip,
             take=size,
@@ -9015,7 +9047,9 @@ async def list_key_helper(
             ),
         )
     else:
-        keys = await VerificationTokenRepository(prisma_client).table.find_many(
+        keys = await _find_keys_page(
+            VerificationTokenRepository(prisma_client).table,
+            sort_by=sort_by,
             where=where,
             skip=skip,
             take=size,

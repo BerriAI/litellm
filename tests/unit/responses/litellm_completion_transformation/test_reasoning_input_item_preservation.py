@@ -184,16 +184,12 @@ class TestEncryptedReasoningRoundTrip:
         item = {
             "type": "reasoning",
             "id": "rs_1",
-            "encrypted_content": json.dumps(
-                [{"type": "thinking", "thinking": "hidden", "signature": "sig-one"}]
-            ),
+            "encrypted_content": json.dumps([{"type": "thinking", "thinking": "hidden", "signature": "sig-one"}]),
         }
         messages = _transform_item(item)
         assert len(messages) == 1
         assert messages[0]["content"] is None
-        assert messages[0]["thinking_blocks"] == [
-            {"type": "thinking", "thinking": "hidden", "signature": "sig-one"}
-        ]
+        assert messages[0]["thinking_blocks"] == [{"type": "thinking", "thinking": "hidden", "signature": "sig-one"}]
 
     def test_unsigned_blocks_dropped(self):
         """Blocks without a signature or redacted payload are not replayed."""
@@ -235,33 +231,61 @@ class TestEncryptedReasoningRoundTrip:
         )
         assert len(messages) == 1
         assert messages[0]["reasoning_content"] == "look it up"
-        assert messages[0]["thinking_blocks"] == [
-            {"type": "thinking", "thinking": "hidden", "signature": "sig-one"}
-        ]
+        assert messages[0]["thinking_blocks"] == [{"type": "thinking", "thinking": "hidden", "signature": "sig-one"}]
         assert len(messages[0]["tool_calls"]) == 1
 
-    def test_tool_call_turn_with_several_blocks_replays_only_the_newest(self) -> None:
-        blocks: Final = [
-            {"type": "thinking", "thinking": "", "signature": "sig-before-call-1"},
-            {"type": "thinking", "thinking": "", "signature": "sig-before-call-2"},
+    @pytest.mark.parametrize(
+        "text_items",
+        [
+            pytest.param([], id="without_text"),
+            pytest.param(
+                [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "Checking the weather.", "annotations": []}],
+                    }
+                ],
+                id="with_output_text",
+            ),
+        ],
+    )
+    def test_client_tool_call_steps_replay_every_block_in_order(self, text_items: list[dict[str, object]]) -> None:
+        step_blocks: Final = [
+            [
+                {"type": "thinking", "thinking": "", "signature": f"sig-step-{step}-block-{position}"}
+                for position in range(2)
+            ]
+            for step in range(2)
         ]
         messages: Final = _transform_input(
             [
-                {"role": "user", "content": "What is the weather in Lisbon?"},
-                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
-                {
-                    "type": "function_call",
-                    "call_id": "call_1",
-                    "name": "get_weather",
-                    "arguments": '{"city": "Lisbon"}',
-                },
-                {"type": "function_call_output", "call_id": "call_1", "output": "22 C, sunny"},
+                {"role": "user", "content": "What is the weather in Lisbon and Porto?"},
+                *chain.from_iterable(
+                    [
+                        {
+                            "type": "reasoning",
+                            "id": f"rs_{step}",
+                            "summary": [],
+                            "encrypted_content": json.dumps(blocks),
+                        },
+                        *text_items,
+                        {
+                            "type": "function_call",
+                            "call_id": f"call_{step}",
+                            "name": "get_weather",
+                            "arguments": '{"city": "Lisbon"}',
+                        },
+                        {"type": "function_call_output", "call_id": f"call_{step}", "output": "22 C, sunny"},
+                    ]
+                    for step, blocks in enumerate(step_blocks)
+                ),
             ]
         )
         assistants: Final = [message for message in messages if message["role"] == "assistant"]
-        assert len(assistants) == 1
-        assert assistants[0]["thinking_blocks"] == [blocks[-1]]
-        assert len(assistants[0]["tool_calls"]) == 1
+        assert [message["thinking_blocks"] for message in assistants] == step_blocks
+        assert [len(message["tool_calls"]) for message in assistants] == [1, 1]
 
     def test_merge_keeps_only_the_newest_block(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
@@ -290,7 +314,38 @@ class TestEncryptedReasoningRoundTrip:
             pytest.param(
                 [{"type": "text", "text": "Searching my tools."}], "srvtoolu_01Search", ["b"], id="list_content"
             ),
-            pytest.param(None, "toolu_01Weather", ["b"], id="client_tool_call"),
+            pytest.param(None, "toolu_01Weather", ["a", "b"], id="client_tool_call"),
+            pytest.param("Checking the weather.", "toolu_01Weather", ["a", "b"], id="client_tool_call_with_text"),
+            pytest.param(
+                [{"type": "text", "text": "Checking the weather."}],
+                "toolu_01Weather",
+                ["a", "b"],
+                id="client_tool_call_with_text_parts",
+            ),
+            pytest.param(
+                'Hosted web search: {"id":"ws_1","status":"completed","type":"web_search_call"}',
+                "toolu_01Weather",
+                ["b"],
+                id="client_tool_call_after_hosted_search",
+            ),
+            pytest.param(
+                [
+                    {"type": "text", "text": "Checking the weather."},
+                    {
+                        "type": "text",
+                        "text": 'Hosted web search: {"id":"ws_1","status":"completed","type":"web_search_call"}',
+                    },
+                ],
+                "toolu_01Weather",
+                ["b"],
+                id="client_tool_call_after_text_and_hosted_search",
+            ),
+            pytest.param(
+                [{"type": "image_url", "image_url": {"url": "https://example.com/map.png"}}],
+                "toolu_01Weather",
+                ["b"],
+                id="client_tool_call_with_non_text_part",
+            ),
         ],
     )
     def test_turn_with_server_tool_calls_keeps_every_block_the_factory_can_place(
@@ -673,3 +728,164 @@ async def test_a_signed_dangling_reasoning_item_reaches_anthropic_as_thinking_al
     wire_messages: Final = server.request_body["messages"]
     assert isinstance(wire_messages, list)
     assert [m["content"] for m in wire_messages if m["role"] == "assistant"] == [[signed_thinking]]
+
+
+def test_a_turn_with_thinking_after_text_goes_back_to_anthropic_in_the_order_it_was_written() -> None:
+    plan: Final = "I will check Linz first. "
+    first_thinking: Final = {"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-over-nothing"}
+    second_thinking: Final = {"type": "thinking", "thinking": "Linz or Graz? Linz.", "signature": "sig-over-the-plan"}
+    turn: Final = litellm.ModelResponse(
+        choices=[
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": plan + "Checking Linz now.",
+                    "thinking_blocks": [first_thinking, {**second_thinking, "text_offset": len(plan)}],
+                    "reasoning_content": "Which warehouse first?Linz or Graz? Linz.",
+                    "tool_calls": [
+                        {
+                            "id": "toolu_linz",
+                            "type": "function",
+                            "function": {"name": "get_inventory", "arguments": '{"warehouse": "Linz"}'},
+                        }
+                    ],
+                },
+            }
+        ]
+    )
+
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Check a warehouse", responses_api_request={}, chat_completion_response=turn
+    ).output
+    follow_up: Final = [
+        {"role": "user", "content": "Check a warehouse"},
+        *(item.model_dump(exclude_none=True) for item in output),
+        {"type": "function_call_output", "call_id": "toolu_linz", "output": "42 units"},
+    ]
+    replayed: Final = litellm.AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=_transform_input(follow_up),
+        optional_params={"thinking": {"type": "adaptive"}},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert [item.type for item in output] == ["reasoning", "message", "reasoning", "message", "function_call"]
+    assert replayed[1]["content"] == [
+        first_thinking,
+        {"type": "text", "text": plan},
+        second_thinking,
+        {"type": "text", "text": "Checking Linz now."},
+        {"type": "tool_use", "id": "toolu_linz", "name": "get_inventory", "input": {"warehouse": "Linz"}},
+    ]
+
+
+def test_two_thinking_blocks_before_the_text_both_go_back_when_thinking_follows_that_text() -> None:
+    plan: Final = "I will check Linz first. "
+    opening_thinking: Final = {"type": "thinking", "thinking": "A warehouse question.", "signature": "sig-opening"}
+    first_thinking: Final = {"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-over-nothing"}
+    second_thinking: Final = {"type": "thinking", "thinking": "Linz or Graz? Linz.", "signature": "sig-over-the-plan"}
+    turn: Final = litellm.ModelResponse(
+        choices=[
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": plan + "Checking Linz now.",
+                    "thinking_blocks": [
+                        opening_thinking,
+                        first_thinking,
+                        {**second_thinking, "text_offset": len(plan)},
+                    ],
+                    "reasoning_content": "A warehouse question.Which warehouse first?Linz or Graz? Linz.",
+                    "tool_calls": [
+                        {
+                            "id": "toolu_linz",
+                            "type": "function",
+                            "function": {"name": "get_inventory", "arguments": '{"warehouse": "Linz"}'},
+                        }
+                    ],
+                },
+            }
+        ]
+    )
+
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Check a warehouse", responses_api_request={}, chat_completion_response=turn
+    ).output
+    replayed: Final = litellm.AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=_transform_input(
+            [
+                {"role": "user", "content": "Check a warehouse"},
+                *(item.model_dump(exclude_none=True) for item in output),
+                {"type": "function_call_output", "call_id": "toolu_linz", "output": "42 units"},
+            ]
+        ),
+        optional_params={"thinking": {"type": "adaptive"}},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert replayed[1]["content"] == [
+        opening_thinking,
+        first_thinking,
+        {"type": "text", "text": plan},
+        second_thinking,
+        {"type": "text", "text": "Checking Linz now."},
+        {"type": "tool_use", "id": "toolu_linz", "name": "get_inventory", "input": {"warehouse": "Linz"}},
+    ]
+
+
+def test_a_user_follow_up_after_a_text_answer_with_thinking_between_its_text_replays_both_blocks_in_order() -> None:
+    impression: Final = "Linz looks stronger at first glance. "
+    answer: Final = "I would pick Linz."
+    first_thinking: Final = {"type": "thinking", "thinking": "Linz or Graz?", "signature": "sig-over-nothing"}
+    second_thinking: Final = {
+        "type": "thinking",
+        "thinking": "Transport links and labour cost favour Linz.",
+        "signature": "sig-over-the-impression",
+    }
+    turn: Final = litellm.ModelResponse(
+        choices=[
+            {
+                "finish_reason": "stop",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": impression + answer,
+                    "thinking_blocks": [first_thinking, {**second_thinking, "text_offset": len(impression)}],
+                    "reasoning_content": "Linz or Graz?Transport links and labour cost favour Linz.",
+                },
+            }
+        ]
+    )
+
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Linz or Graz?", responses_api_request={}, chat_completion_response=turn
+    ).output
+    replayed: Final = litellm.AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=_transform_input(
+            [
+                {"role": "user", "content": "Linz or Graz?"},
+                *(item.model_dump(exclude_none=True) for item in output),
+                {"role": "user", "content": "Which city did you pick, in one word?"},
+            ]
+        ),
+        optional_params={"thinking": {"type": "adaptive"}},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert [item.type for item in output] == ["reasoning", "message", "reasoning", "message"]
+    assert [message["role"] for message in replayed] == ["user", "assistant", "user"]
+    assert replayed[1]["content"] == [
+        first_thinking,
+        {"type": "text", "text": impression},
+        second_thinking,
+        {"type": "text", "text": answer},
+    ]

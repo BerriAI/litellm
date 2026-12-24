@@ -174,7 +174,7 @@ pub fn model_access_groups(
     if let Some(target) = registry.alias_of(model) {
         match registry.routing_group_named(target) {
             Some(group) => stripped_rows += routing_group_rows(registry, group, None).len(),
-            None => rows.extend(all_deployments(registry, target, None).unwrap_or_default()),
+            None => rows.extend(all_deployments(registry, target, team_id).unwrap_or_default()),
         }
     }
     if let Some(group) = registry.routing_group_named(model) {
@@ -866,6 +866,34 @@ mod tests {
         assert_eq!(
             resolved.unwrap().unwrap().deployments[0].params.model,
             "openai/gpt-4o"
+        );
+    }
+
+    #[rstest]
+    #[case::a_team_whose_own_deployment_lacks_the_tag(Some("team-x"), &["other-tag"])]
+    #[case::a_team_whose_own_deployment_has_the_tag(Some("team-y"), &["my-tag"])]
+    #[case::no_team(None, &["my-tag", "other-tag"])]
+    fn an_alias_has_the_access_groups_its_target_has_for_the_same_team(
+        #[case] team_id: Option<&str>,
+        #[case] expected: &[&str],
+    ) {
+        let specs: Vec<DeploymentSpec> = serde_json::from_value(json!([
+            {"model_name": "dup-name", "litellm_params": {"model": "openai/x"}, "model_info": {"id": "x", "access_groups": ["other-tag"], "team_id": "team-x"}},
+            {"model_name": "dup-name", "litellm_params": {"model": "openai/y"}, "model_info": {"id": "y", "access_groups": ["my-tag"], "team_id": "team-y"}},
+        ]))
+        .unwrap();
+        let aliases = BTreeMap::from([("dup-alias".to_owned(), "dup-name".to_owned())]);
+        let registry = Registry::build(specs, aliases, Vec::new()).unwrap();
+
+        let by_alias = model_access_groups(&registry, "dup-alias", team_id);
+
+        assert_eq!(
+            by_alias,
+            model_access_groups(&registry, "dup-name", team_id)
+        );
+        assert_eq!(
+            by_alias.iter().map(String::as_str).collect::<Vec<_>>(),
+            expected
         );
     }
 

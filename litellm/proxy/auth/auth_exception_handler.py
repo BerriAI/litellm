@@ -34,6 +34,7 @@ from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
 from litellm.proxy.common_utils.customer_budget_headers import customer_budget_headers
 from litellm.proxy.common_utils.openai_error_payload import openai_error_param
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.request_auth_context import with_log_destination
 from litellm.rust_bridge._rust import auth_database_unavailable_caller
 from litellm.types.services import ServiceTypes
 
@@ -53,6 +54,22 @@ else:
     Span = Any
 
 
+async def _with_org_s3_destination(identity: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    """A key whose team names its organization is refused before that organization's settings are loaded.
+
+    Only an organization with its own S3 destination gets them here, so every other refusal is logged as it was, and
+    so is one under custom auth that never loads them for an answered request either.
+    """
+    from litellm.proxy.auth.user_api_key_auth import custom_auth_skips_common_checks
+
+    if custom_auth_skips_common_checks():
+        return identity
+    resolved: Final = await with_log_destination(identity)
+    if resolved is None:
+        return identity
+    return identity.model_copy(update={"organization_metadata": resolved.organization_metadata})
+
+
 def _as_proxy_exception(e: Exception, general_settings: Mapping[str, object] = EMPTY_MAPPING) -> ProxyException:
     """Convert an authentication failure into the ProxyException the client receives."""
     if isinstance(e, litellm.BudgetExceededError):
@@ -67,7 +84,7 @@ def _as_proxy_exception(e: Exception, general_settings: Mapping[str, object] = E
         return ModelAccessDeniedProxyException(
             message=str(e.detail),
             internal_message=e.internal_message,
-            type=ProxyErrorTypes.auth_error,
+            type=e.error_type,
             param=None,
             code=e.status_code,
         )
@@ -281,7 +298,11 @@ class UserAPIKeyAuthExceptionHandler:
             # is labeled — a fresh UserAPIKeyAuth here would drop everything auth had
             # already looked up (e.g. an expired key whose team/user is known). Copy
             # so the handler is side-effect-free for the caller's identity object.
-            user_api_key_dict = resolved_identity.model_copy() if resolved_identity is not None else UserAPIKeyAuth()
+            user_api_key_dict = (
+                await _with_org_s3_destination(resolved_identity.model_copy())
+                if resolved_identity is not None
+                else UserAPIKeyAuth()
+            )
             user_api_key_dict.parent_otel_span = parent_otel_span
             user_api_key_dict.request_route = normalize_request_route(route)
             user_api_key_dict.api_key = user_api_key_dict.api_key or UserAPIKeyAuth(api_key=api_key).api_key

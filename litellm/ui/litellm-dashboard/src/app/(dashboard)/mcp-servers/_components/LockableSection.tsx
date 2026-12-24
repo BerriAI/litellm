@@ -19,36 +19,53 @@ interface LockableSectionProps {
 
 const ignore = (event: SyntheticEvent) => event.stopPropagation();
 
-const refuseFocus = (event: SyntheticEvent) => (event.target as HTMLElement).blur();
+// Links and tooltips change nothing, so the keyboard keeps reaching them.
+const READ_ONLY = 'a[href], [data-slot="tooltip-trigger"]';
+
+const refuseFocus = (event: SyntheticEvent) => {
+  const target = event.target as HTMLElement;
+  if (!target.closest(READ_ONLY)) target.blur();
+};
 
 // `disabled` does not reach controls drawn as other elements, such as switches, and these can mount late.
 const disableCustomControls = (section: HTMLElement | null) => {
   if (!section) return;
+  const before = new Map<Element, string>();
   const disable = () =>
-    section.querySelectorAll('[tabindex]:not([tabindex="-1"])').forEach((control) => {
-      control.setAttribute("tabindex", "-1");
+    section.querySelectorAll("[tabindex]").forEach((control) => {
+      if (control.closest(READ_ONLY)) return;
+      const tabIndex = control.getAttribute("tabindex") ?? "-1";
+      if (!before.has(control)) before.set(control, tabIndex);
+      if (tabIndex !== "-1") control.setAttribute("tabindex", "-1");
       if (control.hasAttribute("role")) control.setAttribute("aria-disabled", "true");
     });
   disable();
   const observer = new MutationObserver(disable);
   observer.observe(section, { subtree: true, childList: true, attributeFilter: ["tabindex"] });
-  return () => observer.disconnect();
+  return () => {
+    observer.disconnect();
+    before.forEach((tabIndex, control) => {
+      control.setAttribute("tabindex", tabIndex);
+      control.removeAttribute("aria-disabled");
+    });
+  };
 };
 
 export const LockableSection = ({ group, className, children }: LockableSectionProps) => {
-  const canEdit = useCanEdit(group);
-  if (canEdit) return className === undefined ? <>{children}</> : <div className={className}>{children}</div>;
+  const editable = useContext(EditableGroupsContext);
+  const canEdit = editable.has(group);
+  // One element whether locked or not, so a change of lock keeps what the fields inside hold.
   // Not `inert`, which would also hide the values from screen readers.
   return (
     <fieldset
-      disabled
-      ref={disableCustomControls}
-      className={cn("min-w-0 opacity-60", className)}
-      onClickCapture={ignore}
-      onChangeCapture={ignore}
-      onFocusCapture={refuseFocus}
+      disabled={!canEdit}
+      ref={canEdit ? undefined : disableCustomControls}
+      className={canEdit ? className ?? "contents" : cn("min-w-0 opacity-60", className)}
+      onClickCapture={canEdit ? undefined : ignore}
+      onChangeCapture={canEdit ? undefined : ignore}
+      onFocusCapture={canEdit ? undefined : refuseFocus}
     >
-      <EditableGroupsProvider value={EVERY_GROUP}>{children}</EditableGroupsProvider>
+      <EditableGroupsProvider value={canEdit ? editable : EVERY_GROUP}>{children}</EditableGroupsProvider>
     </fieldset>
   );
 };
