@@ -6494,6 +6494,22 @@ class TestHostedWebSearchReplay:
             {"type": "find_in_page", "pattern": "Saturday departures"},
         ]
 
+    @pytest.mark.parametrize("search_id", (["ws_1"], {"id": "ws_1"}), ids=("list-id", "dict-id"))
+    def test_rejects_a_pending_search_whose_id_is_not_a_string(self, search_id: object) -> None:
+        with pytest.raises(
+            litellm.BadRequestError, match=re.escape("input[1].id: Input should be a valid string")
+        ) as error:
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[
+                    {"role": "user", "content": "Search for the latest release"},
+                    {"type": "web_search_call", "id": search_id, "status": "in_progress"},
+                    {"role": "user", "content": "Which query did you use?"},
+                ],
+                responses_api_request={},
+            )
+
+        assert error.value.param == "input[1].id"
+
     def test_replays_a_partial_search_whose_action_is_an_sdk_object(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=[

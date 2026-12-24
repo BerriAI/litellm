@@ -972,7 +972,13 @@ def _without_superseded_hosted_searches(
         search_id for search_id in finished_ids if search_id not in resent_result_search_ids
     )
     return tuple(
-        item for item in input_items if not (_is_unrun_hosted_search(item) and item.get("id") in superseded_ids)
+        item
+        for item in input_items
+        if not (
+            _is_unrun_hosted_search(item)
+            and isinstance(pending_id := item.get("id"), str)
+            and pending_id in superseded_ids
+        )
     )
 
 
