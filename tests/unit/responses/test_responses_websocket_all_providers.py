@@ -405,6 +405,59 @@ class TestManagedWebSocketHandlerIntegration:
         ]
 
     @pytest.mark.asyncio
+    async def test_managed_socket_bills_each_turn_under_the_end_user_its_frame_guard_admitted(self, monkeypatch):
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+
+        import litellm
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.responses.streaming_iterator import GuardedResponsesWsFrame, ManagedResponsesWebSocketHandler
+
+        async def guard(frame: str) -> GuardedResponsesWsFrame:
+            end_user = json.loads(frame).get("user")
+            return GuardedResponsesWsFrame(
+                frame=frame, turn_metadata={"user_api_key_end_user_id": end_user} if end_user else {}
+            )
+
+        async def empty_stream():
+            return
+            yield {}
+
+        aresponses: Final = AsyncMock(side_effect=lambda **kwargs: empty_stream())
+        monkeypatch.setattr(litellm, "aresponses", aresponses)
+        websocket: Final = MagicMock()
+        websocket.send_text = AsyncMock()
+        handler: Final = ManagedResponsesWebSocketHandler(
+            websocket=websocket,
+            model="anthropic/claude-sonnet-4-5",
+            logging_obj=Logging(
+                model="anthropic/claude-sonnet-4-5",
+                messages=[],
+                stream=True,
+                call_type="aresponses",
+                start_time=0,
+                litellm_call_id="test-id",
+                function_id="test-func",
+            ),
+            litellm_metadata={"user_api_key_hash": "k1", "user_api_key_end_user_id": None},
+            frame_guard=guard,
+        )
+
+        for user in ("eu-1", None, "eu-2"):
+            await handler._process_response_create(
+                json.dumps({"type": "response.create", "input": "hi", **({"user": user} if user else {})})
+            )
+
+        assert [call.kwargs["litellm_metadata"]["user_api_key_end_user_id"] for call in aresponses.await_args_list] == [
+            "eu-1",
+            None,
+            "eu-2",
+        ]
+        assert [call.kwargs["litellm_metadata"]["user_api_key_hash"] for call in aresponses.await_args_list] == [
+            "k1"
+        ] * 3
+
+    @pytest.mark.asyncio
     async def test_managed_socket_reports_a_turn_s_client_error_with_its_openai_type_code_and_param(self, monkeypatch):
         import json
         from unittest.mock import AsyncMock, MagicMock
@@ -2327,6 +2380,52 @@ class TestWebSocketProjectQuotaEnforcement:
             [{"guardrail_name": "turn", "guardrail_cost": pytest.approx(0.2)}],
             [{"guardrail_name": "turn", "guardrail_cost": pytest.approx(0.5)}],
         ]
+
+    @pytest.mark.asyncio
+    async def test_native_handler_bills_each_turn_under_the_end_user_its_frame_guard_admitted(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from litellm.responses.streaming_iterator import GuardedResponsesWsFrame, ResponsesWebSocketStreaming
+
+        def connection_logging():
+            logging_obj = MagicMock()
+            logging_obj.litellm_params = {"metadata": {"user_api_key_end_user_id": None, "user_api_key_hash": "k1"}}
+            logging_obj.model_call_details = {}
+            logging_obj.copy_for_new_call.side_effect = lambda **_: connection_logging()
+            return logging_obj
+
+        async def guard(frame: str) -> GuardedResponsesWsFrame:
+            end_user = json.loads(frame).get("user")
+            return GuardedResponsesWsFrame(
+                frame=frame, turn_metadata={"user_api_key_end_user_id": end_user} if end_user else {}
+            )
+
+        frames = [
+            json.dumps({"type": "response.create", "input": "hi", **({"user": user} if user else {})})
+            for user in ("eu-1", None, "eu-2")
+        ]
+        mock_backend_ws = MagicMock()
+        mock_backend_ws.send = AsyncMock()
+        mock_websocket = MagicMock()
+        mock_websocket.send_text = AsyncMock()
+        mock_websocket.receive_text = AsyncMock(side_effect=[*frames[1:], RuntimeError("client closed")])
+
+        handler = ResponsesWebSocketStreaming(
+            websocket=mock_websocket,
+            backend_ws=mock_backend_ws,
+            logging_obj=connection_logging(),
+            first_message=frames[0],
+            frame_guard=guard,
+        )
+        await handler.client_to_backend()
+
+        assert [
+            (
+                turn.logging_obj.litellm_params["metadata"]["user_api_key_end_user_id"],
+                turn.logging_obj.litellm_params["metadata"]["user_api_key_hash"],
+            )
+            for turn in handler._open_turns
+        ] == [("eu-1", "k1"), (None, "k1"), ("eu-2", "k1")]
 
     @pytest.mark.asyncio
     async def test_native_handler_relays_an_audio_buffer_first_frame_unguarded_and_opens_no_turn(self):

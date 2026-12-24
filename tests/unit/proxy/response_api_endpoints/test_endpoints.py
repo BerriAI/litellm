@@ -3332,6 +3332,66 @@ class TestResponsesWSFirstFrameModelAuth:
         assert [record.exc_info is not None for record in recorder.records] == [logged_traceback]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("socket_end_user", "virtual_key", "billed_as"),
+        [(None, True, "eu-frame"), ("eu-query", True, "eu-frame"), ("eu-query", False, None)],
+    )
+    async def test_endpoint_lets_frames_name_their_end_user_where_an_http_body_would(
+        self, socket_end_user: str | None, virtual_key: bool, billed_as: str | None
+    ) -> None:
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
+
+        ws = MagicMock()
+        ws.headers = {}
+        ws.query_params = {"user": socket_end_user} if socket_end_user else {}
+        ws.scope = {"headers": []}
+        ws.url = "ws://testserver/v1/responses"
+        ws.accept = AsyncMock()
+        ws.receive_text = AsyncMock(return_value=json.dumps({"type": "response.create", "input": "hi"}))
+        ws.close = AsyncMock()
+        processor = MagicMock()
+        processor.common_processing_pre_call_logic = AsyncMock(
+            return_value=({"model": "gpt-4o-mini", "litellm_metadata": {}}, MagicMock())
+        )
+        admitted_as = []
+        socket_auth = UserAPIKeyAuth(api_key="sk-socket", end_user_id=socket_end_user)
+        socket_auth.via_virtual_key = virtual_key
+
+        async def turn_auth_for_end_user(request, socket_auth, end_user_id, model):
+            admitted_as.append(end_user_id)
+            return socket_auth.model_copy(update={"end_user_id": end_user_id})
+
+        async def fake_llm_call():
+            return None
+
+        with (
+            patch(  # test-quality-ok: the pre-call processor needs a live proxy; the guard it hands to routing is under test
+                "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+                return_value=processor,
+            ),
+            patch(  # test-quality-ok: the end-user admission needs a live end-user table and has its own tests
+                "litellm.proxy.response_api_endpoints.endpoints._turn_auth_for_end_user",
+                side_effect=turn_auth_for_end_user,
+            ),
+            patch(  # test-quality-ok: routing is the seam where the socket's frame guard becomes observable
+                "litellm.proxy.route_llm_request.route_request",
+                new_callable=AsyncMock,
+                return_value=fake_llm_call(),
+            ) as mock_route_request,
+        ):
+            await responses_websocket_endpoint(
+                websocket=ws,
+                model="gpt-4o-mini",
+                user_api_key_dict=socket_auth,
+            )
+            guard = mock_route_request.await_args.kwargs["data"]["responses_ws_frame_guard"]
+            guarded = await guard(json.dumps({"type": "response.create", "input": "hi", "user": "eu-frame"}))
+
+        assert admitted_as == ([billed_as] if billed_as else [])
+        assert guarded.turn_metadata.get("user_api_key_end_user_id") == billed_as
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize("query_model", [None, "gpt-4o-mini"])
     async def test_endpoint_routes_on_first_frame_input_and_previous_response_id(
@@ -3523,6 +3583,233 @@ class TestResponsesWSFirstFrameModelAuth:
             if outcome == "refused"
             else {}
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("outcome", ["answered", "refused by the deployment", "refused by its end user"])
+    async def test_frame_guard_admits_and_bills_a_turn_as_the_end_user_its_frame_names(
+        self, nested: bool, outcome: str
+    ) -> None:
+        from unittest.mock import create_autospec
+
+        import litellm
+        from litellm.exceptions import RateLimitError
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+        from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.responses.streaming_iterator import ResponsesWsFrameRejection, drain_logging_tasks
+
+        admissions = []
+        caps = {"gpt-4o-mini": {"budget_limit": 1.0, "time_period": "1d"}}
+
+        async def turn_end_user_auth(socket_auth: UserAPIKeyAuth, end_user_id: str, model: object) -> UserAPIKeyAuth:
+            admissions.append((socket_auth.token, socket_auth.budget_reservation, end_user_id, model))
+            if outcome == "refused by its end user":
+                raise litellm.BudgetExceededError(
+                    current_cost=2.0, max_budget=1.0, message=f"End User={end_user_id} over budget"
+                )
+            return socket_auth.model_copy(
+                update={"end_user_id": end_user_id, "end_user_max_budget": 1.0, "end_user_model_max_budget": caps}
+            )
+
+        guardrail_buckets = []
+
+        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
+            guardrail_buckets.append(dict(data["litellm_metadata"]))
+            return data
+
+        proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+        proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=pre_call_hook)
+        spend_writer = create_autospec(DBSpendUpdateWriter, instance=True)
+        guard = _responses_ws_frame_guard(
+            {"model": "gpt-4o-mini", "litellm_metadata": {"user_api_key_end_user_id": None}},
+            UserAPIKeyAuth(token="socket-key-hash", budget_reservation={"reserved_cost": 0.5, "entries": []}),
+            proxy_logging_obj,
+            lambda records, refusal: None,
+            turn_end_user_auth=turn_end_user_auth,
+        )
+        body = {"input": "hi", "user": "eu-frame"}
+        frame = json.dumps({"type": "response.create", **({"response": body} if nested else body)})
+
+        with patch.object(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: spend_writer)]):
+            if outcome == "refused by its end user":
+                with pytest.raises(ResponsesWsFrameRejection, match="End User=eu-frame over budget"):
+                    await guard(frame)
+            else:
+                guarded = await guard(frame)
+                if outcome == "refused by the deployment":
+                    await guarded.bill_refusal(RateLimitError(message="crossed tpm", llm_provider="", model=""))
+            await drain_logging_tasks(timeout=1)
+
+        assert admissions == [("socket-key-hash", None, "eu-frame", "gpt-4o-mini")]
+        if outcome == "answered":
+            spend_writer.update_database.assert_not_awaited()
+            assert dict(guarded.turn_metadata) == {
+                "user_api_key_end_user_id": "eu-frame",
+                "user_api_end_user_max_budget": 1.0,
+                "user_api_key_end_user_model_max_budget": caps,
+            }
+            assert guardrail_buckets[0]["user_api_key_end_user_id"] == "eu-frame"
+            return
+        spend_writer.update_database.assert_awaited_once()
+        write = spend_writer.update_database.await_args.kwargs
+        assert write["end_user_id"] == "eu-frame"
+        assert _spend_log_row(write)["end_user"] == "eu-frame"
+        assert [bucket["user_api_key_end_user_id"] for bucket in guardrail_buckets] == (
+            [] if outcome == "refused by its end user" else ["eu-frame"]
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("auth_mode", "end_user_checks_run"),
+        [
+            ("virtual key", True),
+            ("custom auth", False),
+            ("custom auth with post checks", False),
+            ("custom auth with common checks", True),
+        ],
+    )
+    @pytest.mark.parametrize("validate_end_user_id_in_db", [False, True])
+    async def test_turn_auth_admits_a_frame_s_end_user_as_http_admits_a_body_s(
+        self, rust_auth_stores, validate_end_user_id_in_db: bool, auth_mode: str, end_user_checks_run: bool
+    ) -> None:
+        from starlette.requests import Request
+
+        import litellm
+        from litellm.proxy._types import LiteLLM_BudgetTable, UserAPIKeyAuth
+        from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+        from litellm.proxy.response_api_endpoints.endpoints import _turn_auth_for_end_user
+
+        caps = {"gpt-4o-mini": {"budget_limit": 5.0, "time_period": "1d"}}
+        for end_user_id, spend, models in (
+            ("eu-within", 0.5, []),
+            ("eu-over", 2.0, []),
+            ("eu-other-models", 0.0, ["claude-only"]),
+        ):
+            rust_auth_stores.end_user.rows[end_user_id] = {
+                "user_id": end_user_id,
+                "spend": spend,
+                "blocked": False,
+                "models": models,
+                "budget_id": "eu-budget",
+                "litellm_budget_table": LiteLLM_BudgetTable(
+                    budget_id="eu-budget", max_budget=1.0, model_max_budget=caps
+                ).model_dump(),
+            }
+        request = Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": []})
+        over_budget_key = UserAPIKeyAuth(
+            token="socket-key-hash", key_name="socket", spend=10.0, max_budget=1.0, end_user_max_budget=99.0
+        )
+
+        with (
+            patch.object(litellm, "validate_end_user_id_in_db", validate_end_user_id_in_db),
+            patch.object(
+                litellm, "enable_post_custom_auth_checks", auth_mode == "custom auth with post checks", create=True
+            ),
+            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
+            patch("litellm.proxy.proxy_server.master_key", "sk-test"),
+            patch(
+                "litellm.proxy.proxy_server.user_custom_auth", None if auth_mode == "virtual key" else AsyncMock()
+            ),
+            patch(
+                "litellm.proxy.proxy_server.general_settings",
+                {"custom_auth_run_common_checks": auth_mode == "custom auth with common checks"},
+            ),
+        ):
+            admitted = await _turn_auth_for_end_user(request, over_budget_key, "eu-within", "gpt-4o-mini")
+            unknown = await _turn_auth_for_end_user(request, over_budget_key, "eu-unknown", "gpt-4o-mini")
+            if end_user_checks_run:
+                with pytest.raises(litellm.BudgetExceededError, match="End User=eu-over over budget"):
+                    await _turn_auth_for_end_user(request, over_budget_key, "eu-over", "gpt-4o-mini")
+            else:
+                assert (
+                    await _turn_auth_for_end_user(request, over_budget_key, "eu-over", "gpt-4o-mini")
+                ).end_user_id == "eu-over"
+            if auth_mode in ("virtual key", "custom auth with common checks"):
+                with pytest.raises(Exception, match="not in the allowed models"):
+                    await _turn_auth_for_end_user(request, over_budget_key, "eu-other-models", "gpt-4o-mini")
+
+        assert (admitted.end_user_id, admitted.end_user_model_max_budget) == ("eu-within", caps)
+        assert admitted.end_user_max_budget is None
+        assert (admitted.token, admitted.spend, admitted.max_budget) == ("socket-key-hash", 10.0, 1.0)
+        assert over_budget_key.end_user_id is None
+        assert (unknown is over_budget_key) is validate_end_user_id_in_db
+        assert unknown.end_user_id == (None if validate_end_user_id_in_db else "eu-unknown")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("socket_end_user", "frame_fields", "billed_as"),
+        [
+            (None, {"user": "eu-frame"}, "eu-frame"),
+            ("eu-query", {"user": "eu-frame"}, "eu-frame"),
+            ("eu-query", {"user": "eu-query"}, None),
+            (None, {}, None),
+            (None, {"metadata": {"user_id": "eu-metadata"}}, "eu-metadata"),
+            (None, {"safety_identifier": "eu-safety"}, "eu-safety"),
+        ],
+    )
+    async def test_frame_guard_reads_a_turn_s_end_user_as_http_reads_a_body_s(
+        self, socket_end_user: str | None, frame_fields: dict[str, object], billed_as: str | None
+    ) -> None:
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+
+        admitted_as = []
+
+        async def turn_end_user_auth(socket_auth: UserAPIKeyAuth, end_user_id: str, model: object) -> UserAPIKeyAuth:
+            admitted_as.append(end_user_id)
+            return socket_auth.model_copy(update={"end_user_id": end_user_id})
+
+        proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+        proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+        guard = _responses_ws_frame_guard(
+            {"model": "gpt-4o-mini", "litellm_metadata": {"user_api_key_end_user_id": socket_end_user}},
+            UserAPIKeyAuth(api_key="sk-socket", end_user_id=socket_end_user),
+            proxy_logging_obj,
+            lambda records, refusal: None,
+            turn_end_user_auth=turn_end_user_auth,
+        )
+
+        guarded = await guard(json.dumps({"type": "response.create", "input": "hi", **frame_fields}))
+
+        assert admitted_as == ([] if billed_as is None else [billed_as])
+        assert guarded.turn_metadata.get("user_api_key_end_user_id") == billed_as
+        guardrail_auth = proxy_logging_obj.pre_call_hook.await_args.kwargs["user_api_key_dict"]
+        assert guardrail_auth.end_user_id == (billed_as or socket_end_user)
+
+    @pytest.mark.parametrize(
+        ("headers", "socket_end_user", "virtual_key", "jwt_claims", "query_end_user", "frames_may_name"),
+        [
+            ([], None, True, None, None, True),
+            ([], "eu-query", True, None, "eu-query", True),
+            ([], "eu-bound", True, None, None, False),
+            ([], "eu-bound", False, None, "eu-bound", False),
+            ([], "eu-bound", True, {"sub": "caller"}, "eu-bound", False),
+            ([(b"x-litellm-end-user-id", b"eu-header")], None, True, None, None, False),
+            ([(b"x-litellm-end-user-id", b"eu-header")], "eu-header", True, None, "eu-header", False),
+        ],
+    )
+    def test_socket_frames_name_their_end_user_only_where_an_http_body_would(
+        self,
+        headers: list[tuple[bytes, bytes]],
+        socket_end_user: str | None,
+        virtual_key: bool,
+        jwt_claims: dict[str, object] | None,
+        query_end_user: str | None,
+        frames_may_name: bool,
+    ) -> None:
+        from starlette.requests import Request
+
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.response_api_endpoints.endpoints import _frames_may_name_end_user
+
+        request = Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": headers})
+        socket_auth = UserAPIKeyAuth(end_user_id=socket_end_user, jwt_claims=jwt_claims)
+        socket_auth.via_virtual_key = virtual_key
+
+        assert _frames_may_name_end_user(request, socket_auth, query_end_user) is frames_may_name
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

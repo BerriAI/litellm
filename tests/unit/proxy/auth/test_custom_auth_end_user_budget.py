@@ -205,7 +205,7 @@ async def test_custom_auth_token_budget_still_loads_and_caches_unrestricted_end_
     """
     from unittest.mock import MagicMock
 
-    from litellm.proxy.auth.user_api_key_auth import _lookup_end_user_and_apply_budget
+    from litellm.proxy.auth.user_api_key_auth import lookup_end_user_and_apply_budget
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.redis.stores.auth_cache import AuthObject
 
@@ -213,7 +213,7 @@ async def test_custom_auth_token_budget_still_loads_and_caches_unrestricted_end_
     mock_prisma = MagicMock()
     cache = UserApiKeyCache()
 
-    _, end_user_object = await _lookup_end_user_and_apply_budget(
+    _, end_user_object = await lookup_end_user_and_apply_budget(
         valid_token=UserAPIKeyAuth(
             token="test_token",
             end_user_id="customer-1",
@@ -239,7 +239,7 @@ async def test_custom_auth_key_default_end_user_budget_reaches_the_token_for_a_n
     brand-new end user, ahead of the proxy-wide default, from the very first request."""
     from unittest.mock import MagicMock
 
-    from litellm.proxy.auth.user_api_key_auth import _lookup_end_user_and_apply_budget
+    from litellm.proxy.auth.user_api_key_auth import lookup_end_user_and_apply_budget
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
     monkeypatch.setattr(litellm, "max_end_user_budget_id", "global-eu-budget")
@@ -249,7 +249,7 @@ async def test_custom_auth_key_default_end_user_budget_reaches_the_token_for_a_n
         rust_auth_stores.budget.rows[budget_id] = {"budget_id": budget_id, "max_budget": max_budget}
     mock_prisma = MagicMock()
 
-    valid_token, end_user_object = await _lookup_end_user_and_apply_budget(
+    valid_token, end_user_object = await lookup_end_user_and_apply_budget(
         valid_token=UserAPIKeyAuth(
             token="test_token",
             end_user_id="customer-new",
@@ -274,7 +274,7 @@ async def test_custom_auth_cap_stays_below_the_key_default_end_user_budget(
     budget keeps its cap: the key default never loosens what custom auth set."""
     from unittest.mock import MagicMock
 
-    from litellm.proxy.auth.user_api_key_auth import _lookup_end_user_and_apply_budget
+    from litellm.proxy.auth.user_api_key_auth import lookup_end_user_and_apply_budget
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
     monkeypatch.setattr(litellm, "max_end_user_budget_id", None)
@@ -282,7 +282,7 @@ async def test_custom_auth_cap_stays_below_the_key_default_end_user_budget(
     rust_auth_stores.budget.rows["svc-a-budget"] = {"budget_id": "svc-a-budget", "max_budget": 0.5}
     mock_prisma = MagicMock()
 
-    valid_token, _ = await _lookup_end_user_and_apply_budget(
+    valid_token, _ = await lookup_end_user_and_apply_budget(
         valid_token=UserAPIKeyAuth(
             token="test_token",
             end_user_id="customer-new",
@@ -307,7 +307,7 @@ async def test_custom_auth_proxy_wide_default_end_user_budget_reaches_an_uncappe
     proxy-wide default budget's cap, the same way the virtual-key path already applies it."""
     from unittest.mock import MagicMock
 
-    from litellm.proxy.auth.user_api_key_auth import _lookup_end_user_and_apply_budget
+    from litellm.proxy.auth.user_api_key_auth import lookup_end_user_and_apply_budget
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
     monkeypatch.setattr(litellm, "max_end_user_budget_id", "global-eu-budget")
@@ -315,7 +315,7 @@ async def test_custom_auth_proxy_wide_default_end_user_budget_reaches_an_uncappe
     rust_auth_stores.budget.rows["global-eu-budget"] = {"budget_id": "global-eu-budget", "max_budget": 100.0}
     mock_prisma = MagicMock()
 
-    valid_token, end_user_object = await _lookup_end_user_and_apply_budget(
+    valid_token, end_user_object = await lookup_end_user_and_apply_budget(
         valid_token=UserAPIKeyAuth(token="test_token", end_user_id="customer-new"),
         route="/v1/chat/completions",
         parent_otel_span=None,
