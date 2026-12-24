@@ -2,6 +2,7 @@ import json
 import logging
 import re
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from itertools import chain
 from types import MappingProxyType
 from typing import Final
@@ -21,6 +22,7 @@ from litellm.proxy.management_helpers.copied_cache_read_prices import (
     CopiedCacheReadPrice,
     copied_cache_read_prices,
     loaded_catalog_row,
+    runtime_billed_prices,
     warn_on_copied_cache_read_prices,
 )
 from litellm.proxy.management_helpers.model_runtime_pricing import runtime_pricing
@@ -562,6 +564,35 @@ def test_the_production_lookup_names_a_price_an_earlier_cost_map_listed() -> Non
 
     assert price != catalog[key][FLAT_FIELD]
     assert tuple((copied.cost_map_key, copied.source) for copied in named) == ((key, "earlier_cost_map"),)
+
+
+def test_a_copy_of_a_long_context_names_price_still_matches_after_the_loaded_cost_map_changes_it() -> None:
+    unchanged: Final = (
+        (key, rate)
+        for key, rate in _openai_catalog_models_with_a_long_context_cache_read_rate()
+        if LISTED_SHORT_PROMPT_CACHE_READ_PRICES.get(key, frozenset()) <= frozenset((rate,))
+    )
+    found: Final = next(unchanged, None)
+    if found is None:
+        pytest.skip("every openai long-context model listed more than one short-prompt cache read price")
+    key, todays_price = found
+    deployment: Final = Deployment(
+        model_name="copy-before-a-price-change",
+        litellm_params=LiteLLM_Params(model=f"openai/{key}", cache_read_input_token_cost=todays_price),
+        model_info=ModelInfo(id="dep-before-change", db_model=True),
+    )
+
+    def after_a_price_change(listed: Deployment) -> CatalogRow | None:
+        row: Final = loaded_catalog_row(listed)
+        moved: Final = MappingProxyType({**row.entry, FLAT_FIELD: todays_price * 3}) if row is not None else None
+        return None if row is None or moved is None else replace(row, entry=moved)
+
+    named: Final = copied_cache_read_prices((deployment,), after_a_price_change, runtime_billed_prices)
+
+    assert tuple((copied.source, copied.listed_by) for copied in named) == (("earlier_cost_map", key),)
+    assert named[0].rates[0] == CacheReadRate(
+        kind="short_prompt", label=FLAT_FIELD, listed=todays_price * 3, still_billed=None
+    )
 
 
 def _resolved_row(model: str) -> CatalogRow | None:
