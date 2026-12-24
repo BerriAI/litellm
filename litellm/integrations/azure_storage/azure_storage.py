@@ -382,8 +382,8 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         `CustomBatchLogger.flush_queue` keep them for the next flush. A flush stops after a few failed uploads in a
         row and a failed log waits twice as long before each retry, up to five minutes, so an outage costs a few
         requests per flush. New logs are tried before retried ones, and only the newest logs are held, so memory
-        stays bounded. With an account key every log was always tried at least once, so there the flush goes on
-        while more logs are untried than can be held. A failed
+        stays bounded. With an account key every log was always tried once in its first flush, so there only
+        retries are held back. A failed
         Entra ID sign-in is asked for once and fails the whole batch"""
         if not self.log_queue:
             verbose_logger.exception("Datadog: log_queue does not exist")
@@ -408,7 +408,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         )
         attempts: Final[list[AzureStorageLogQueueItem | None]] = []  # mutable-ok: uploads stop early, one at a time
         for item in due:
-            if self._flush_stops(attempts[-_MAX_FAILED_UPLOADS_IN_A_ROW:], untried=len(due) - len(attempts)):
+            if self._flush_stops(attempts[-_MAX_FAILED_UPLOADS_IN_A_ROW:], item):
                 break
             attempts.append(await self._upload_or_keep(item))
         failed: Final = tuple(item for item in attempts if item is not None)
@@ -426,10 +426,12 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             f"{len(failed)} uploads failed, {len(batch) - len(attempts) + len(retried)} logs stay queued"
         )
 
-    def _flush_stops(self, last_attempts: Sequence[AzureStorageLogQueueItem | None], untried: int) -> bool:
+    def _flush_stops(
+        self, last_attempts: Sequence[AzureStorageLogQueueItem | None], item: AzureStorageLogQueueItem
+    ) -> bool:
         storage_is_failing: Final = len(last_attempts) == _MAX_FAILED_UPLOADS_IN_A_ROW and None not in last_attempts
-        untried_logs_fit: Final = untried <= _MAX_LOGS_HELD_FOR_RETRY
-        return storage_is_failing and (untried_logs_fit or not self.azure_storage_account_key)
+        was_tried_before: Final = item.first_failed_at is not None
+        return storage_is_failing and (was_tried_before or not self.azure_storage_account_key)
 
     def _hold(self, batch_size: int, held: Sequence[AzureStorageLogQueueItem]) -> None:
         self.log_queue[:batch_size] = held[-_MAX_LOGS_HELD_FOR_RETRY:]
