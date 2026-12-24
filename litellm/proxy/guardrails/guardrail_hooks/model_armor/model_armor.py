@@ -826,9 +826,11 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if not isinstance(raw_input, list):
             return
 
-        # Replace only the trailing consecutive user message items in place so
-        # non-user items (e.g. function_call_output) are never reordered, and
-        # preserve non-text content parts (e.g. input_image, input_file).
+        # Match get_last_user_message(): walk backward over user items until a
+        # non-user role message is reached, skipping non-role items (e.g.
+        # function_call_output) so earlier scanned user text is never left
+        # unmasked. Keep every non-user item in its original order and preserve
+        # non-text content parts (e.g. input_image, input_file).
         trailing_user_indices: list[int] = []
         last_user_item: dict[str, object] | None = None
         for idx in range(len(raw_input) - 1, -1, -1):
@@ -837,13 +839,13 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 trailing_user_indices.append(idx)
                 if last_user_item is None:
                     last_user_item = item
-            elif last_user_item is not None or (isinstance(item, dict) and "role" in item):
+            elif isinstance(item, dict) and "role" in item:
                 break
         if not trailing_user_indices or last_user_item is None:
             return
 
-        insert_at = min(trailing_user_indices)
-        tail_after = raw_input[max(trailing_user_indices) + 1 :]
+        replace_idx = trailing_user_indices[0]
+        remove_indices = set(trailing_user_indices[1:])
         preserved_non_text_parts: list[object] = []
         for idx in reversed(trailing_user_indices):
             content = raw_input[idx].get("content")
@@ -857,7 +859,11 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             replacement["content"] = [{"type": "input_text", "text": sanitized_content}, *preserved_non_text_parts]
         else:
             replacement["content"] = sanitized_content
-        data["input"] = [*raw_input[:insert_at], replacement, *tail_after]
+        data["input"] = [
+            replacement if idx == replace_idx else item
+            for idx, item in enumerate(raw_input)
+            if idx not in remove_indices
+        ]
 
     @log_guardrail_information
     async def async_pre_call_hook(

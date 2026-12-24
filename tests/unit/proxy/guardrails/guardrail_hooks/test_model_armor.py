@@ -6920,3 +6920,52 @@ async def test_responses_api_prefers_input_over_messages_and_scans_input_file():
             )
     assert exc_info.value.status_code == 400
     assert mock_post.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_responses_api_masks_user_items_split_by_non_role_item():
+    """When a non-role item (e.g. function_call_output) sits between user messages,
+    get_last_user_message scans both user turns; masking must not leave the earlier
+    user turn unmasked."""
+    guardrail = _make_guardrail(mask_request_content=True)
+    request_data = {
+        "model": "gpt-4o-mini",
+        "input": [
+            {"role": "assistant", "content": "earlier"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "my card is 4111-1111-1111-1111"},
+                    {"type": "input_image", "image_url": "https://example.com/a.png"},
+                ],
+            },
+            {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+            {"role": "user", "content": "continue"},
+        ],
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    with patch.object(
+        guardrail.async_handler,
+        "post",
+        _armor_post_mock(_MODEL_ARMOR_DEIDENTIFIED),
+    ):
+        result = await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=MagicMock(spec=DualCache),
+            data=request_data,
+            call_type="aresponses",
+        )
+
+    assert isinstance(result, dict)
+    assert result["input"] == [
+        {"role": "assistant", "content": "earlier"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "my card is [REDACTED]"},
+                {"type": "input_image", "image_url": "https://example.com/a.png"},
+            ],
+        },
+    ]
