@@ -36,6 +36,61 @@ async def test_a_blank_request_credential_keeps_the_deployments_own(key: str, bl
     assert metadata_of(call.kwargs)["model_info"]["id"] == "a"
 
 
+_BEDROCK_MODEL: Final = "bedrock/us.anthropic.claude-haiku-5-5"
+_AWS_FIELDS: Final = (
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "aws_region_name",
+    "aws_role_name",
+    "aws_profile_name",
+    "aws_web_identity_token",
+    "aws_bedrock_runtime_endpoint",
+)
+
+
+@pytest.mark.parametrize("blank", [None, ""])
+@pytest.mark.parametrize("key", _AWS_FIELDS)
+@pytest.mark.asyncio
+async def test_a_blank_request_aws_field_keeps_the_deployments_own(key: str, blank: str | None) -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(
+        host, model_list=[_deployment(model=_BEDROCK_MODEL, **{key: _CONFIGURED})], num_retries=0
+    )
+
+    await complete(core, **{key: blank})
+
+    (call,) = host.calls_to("acompletion")
+    assert call.kwargs[key] == _CONFIGURED
+    assert metadata_of(call.kwargs)["model_info"]["id"] == "a"
+
+
+@pytest.mark.asyncio
+async def test_a_real_request_aws_key_still_replaces_the_deployments_own() -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(
+        host, model_list=[_deployment(model=_BEDROCK_MODEL, aws_access_key_id=_CONFIGURED)], num_retries=0
+    )
+
+    await complete(core, aws_access_key_id="caller-key")
+
+    (call,) = host.calls_to("acompletion")
+    assert call.kwargs["aws_access_key_id"] == "caller-key"
+
+
+@pytest.mark.asyncio
+async def test_a_null_request_aws_key_keeps_the_deployments_own_when_listing_batches() -> None:
+    host: Final = _BatchListHost()
+    core: Final = rust_core(
+        host, model_list=[_deployment(model=_BEDROCK_MODEL, aws_access_key_id=_CONFIGURED)], num_retries=0
+    )
+
+    await core.alist_batches(model="a", aws_access_key_id=None)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+
+    (listed,) = host.listed
+    assert listed["aws_access_key_id"] == _CONFIGURED
+
+
 @pytest.mark.parametrize("blank", [None, ""])
 @pytest.mark.parametrize(("configured", "sent"), [("api_base", "base_url"), ("base_url", "api_base")])
 @pytest.mark.asyncio

@@ -17,6 +17,7 @@ from typing import Final, cast  # noqa: TID251  # narrows the untyped request di
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
+from litellm.types.router import CredentialLiteLLMParams
 from litellm.types.utils import LlmProviders, server_owned_wif_litellm_params
 
 clientside_credential_keys: Final = ["api_key", "api_base", "base_url"]
@@ -93,7 +94,13 @@ def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
     return any(not is_blank_credential(request_kwargs.get(key)) for key in clientside_credential_keys)
 
 
-CONFIGURABLE_CREDENTIAL_KEYS: Final = (*clientside_credential_keys, "litellm_credential_name", "organization")
+_AWS_CREDENTIAL_KEYS: Final = tuple(field for field in CredentialLiteLLMParams.model_fields if field.startswith("aws_"))
+CONFIGURABLE_CREDENTIAL_KEYS: Final = (
+    *clientside_credential_keys,
+    "litellm_credential_name",
+    "organization",
+    *_AWS_CREDENTIAL_KEYS,
+)
 _ENDPOINT_KEYS: Final = ("api_base", "base_url")
 
 
