@@ -788,11 +788,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_background_evaluation_is_exempt_from_the_callers_token_limits() {
+    #[rstest]
+    #[case::shadow_eval_judge("shadow_eval_judge")]
+    #[case::autorouter_classifier("autorouter_classifier")]
+    #[case::background_response_cost_poll("background_response_cost_poll")]
+    fn a_background_evaluation_is_exempt_from_the_callers_token_limits(#[case] origin: &str) {
         let call = LoggedCall {
             call_type: Some("acompletion".to_owned()),
-            origin: json!("shadow_eval_judge"),
+            origin: json!(origin),
             combined: LoggedObject::Usage {
                 usage: chat(json!({"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7})),
             },
