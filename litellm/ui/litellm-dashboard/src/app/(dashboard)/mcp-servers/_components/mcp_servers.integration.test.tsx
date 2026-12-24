@@ -659,6 +659,34 @@ describe("MCPServers with roles", () => {
   });
 });
 
+describe("MCPServers submissions with roles", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    window.sessionStorage.clear();
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
+    vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
+    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.mocked(networking.getUiSettings).mockResolvedValue({});
+  });
+
+  it.each([
+    { permissions: ["mcp.server.read", "mcp.submission.read"], offered: true },
+    { permissions: ["mcp.server.read"], offered: false },
+  ])("offers the Submitted tab to someone holding $permissions: $offered", async ({ permissions, offered }) => {
+    stubPermissions(() => jsonResponse({ permissions }));
+
+    renderPage("", { userRole: "Internal User" });
+    await screen.findByText("Alpha");
+    await waitFor(() => expect(permissionRequests()).toHaveLength(1));
+
+    await waitFor(() => expect(screen.queryAllByRole("tab", { name: "Submitted MCPs" })).toHaveLength(Number(offered)));
+  });
+});
+
 describe("MCPServers activity tab", () => {
   beforeEach(() => {
     vi.clearAllMocks();

@@ -306,6 +306,11 @@ pub(crate) struct Registration {
 }
 
 impl Registration {
+    /// Whether the host mints a key for this mapping, as it does when the user owns none to reuse.
+    pub(crate) fn mints_key(&self) -> bool {
+        self.existing.is_none()
+    }
+
     pub(crate) fn row(&self) -> KeyMappingRow<'_> {
         KeyMappingRow {
             claim_field: &self.pending.claim_field,

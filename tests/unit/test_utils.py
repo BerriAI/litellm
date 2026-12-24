@@ -1355,6 +1355,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_bedrock_tool_cache_point": {"type": "boolean"},
             "supports_openai_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_thinking_cache_preservation": {"type": "boolean"},
+            "supports_thinking_block_binding": {"type": "boolean"},
             "supports_prompt_caching": {"type": "boolean"},
             "supports_response_schema": {"type": "boolean"},
             "supports_system_messages": {"type": "boolean"},
@@ -1534,6 +1535,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_native_structured_output": {"type": "boolean"},
             "supports_bedrock_native_structured_output": {"type": "boolean"},
             "supports_bedrock_native_structured_output_by_default": {"type": "boolean"},
+            "bedrock_supports_native_structured_output_by_default_v2": {"type": "boolean"},
             "use_openai_responses_path": {"type": "boolean"},
             "off_peak_pricing": {
                 "type": "object",
