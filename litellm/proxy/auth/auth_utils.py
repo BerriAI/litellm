@@ -1568,7 +1568,7 @@ def reject_user_config_deployments_on_proxy_credentials(
 ) -> None:
     """Raise ``ValueError`` for a request-body ``user_config`` deployment or search tool that carries no credential
     of its own. Runs after the caller is authenticated, since it may read the proxy's secrets."""
-    deployments: Final = _user_config_deployments(request_body)
+    deployments: Final = _user_config_deployments(request_body, route)
     if not deployments:
         return
     call_types: Final = _route_call_types(route)
@@ -1641,7 +1641,7 @@ def _proxy_credential_refusal(
         credential for credential in accepted if not _outranked_by_proxy_env(credential, proxy_holds)
     )
     remedy: Final = (
-        f"Set {', or '.join(' and '.join(credential.fields) for credential in sendable)} in its litellm_params."
+        f"Set {', or '.join(dict.fromkeys(' and '.join(credential.fields) for credential in sendable))} in its litellm_params."
         if sendable
         else f"The proxy's own {name} credentials outrank any it could send."
     )
@@ -1677,7 +1677,9 @@ def _runs_on_the_callers_server(
     )
 
 
-def _user_config_deployments(request_body: Mapping[str, object]) -> tuple[_UserConfigDeployment, ...]:
+def _user_config_deployments(
+    request_body: Mapping[str, object], route: str | None
+) -> tuple[_UserConfigDeployment, ...]:
     user_config: Final = _coerce_metadata_to_dict(request_body.get("user_config"))
     if user_config is None:
         return ()
@@ -1687,7 +1689,7 @@ def _user_config_deployments(request_body: Mapping[str, object]) -> tuple[_UserC
         for key, value in (_coerce_metadata_to_dict(user_config.get("default_litellm_params")) or {}).items()
         if value is not None
     }
-    reachable: Final = cache(partial(_reachable_model_groups, request_body, user_config))
+    reachable: Final = cache(partial(_reachable_model_groups, request_body, user_config, route))
     model_deployments: Final = tuple(
         _model_deployment(
             f"model_list[{position}]",
@@ -1711,12 +1713,13 @@ def _litellm_params(entry: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _reachable_model_groups(
-    request_body: Mapping[str, object], user_config: Mapping[str, object]
+    request_body: Mapping[str, object], user_config: Mapping[str, object], route: str | None
 ) -> frozenset[str] | None:
-    """The model groups a ``user_config`` request names: the requested one, its aliases, and every fallback the
-    request or the config names, or None when the request names no model."""
-    requested: Final = request_body.get("model")
-    if not isinstance(requested, str) or not requested:
+    """The model groups a ``user_config`` request names: the requested one, from its body or its route, its aliases,
+    and every fallback the request or the config names, or None when the request names no model."""
+    body_model: Final = request_body.get("model")
+    requested: Final = body_model if isinstance(body_model, str) and body_model else _route_model(route)
+    if requested is None:
         return None
     edges: Final = _fallback_edges(user_config)
     defaults: Final = tuple(
@@ -1726,6 +1729,10 @@ def _reachable_model_groups(
     aliases: Final = _alias_targets(user_config)
     hops: Final = accumulate(repeat(None), lambda reached, _: _with_next_hop(reached, edges, aliases), initial=seeds)
     return next(reached for reached, following in pairwise(hops) if reached == following)
+
+
+def _route_model(route: str | None) -> str | None:
+    return _model_from_route_path(route) if route else None
 
 
 def _with_next_hop(

@@ -8648,3 +8648,17 @@ def test_a_catch_all_deployment_an_alias_sends_to_another_provider_is_refused(
         reject_user_config_deployments_on_proxy_credentials(
             request_body, "/v1/chat/completions", proxy_holds=_reads_the_proxy_env_now
         )
+
+
+def test_a_catch_all_deployment_takes_the_model_from_a_google_route(proxy_holds_no_self_hosted_keys: None) -> None:
+    check: Final = partial(reject_user_config_deployments_on_proxy_credentials, _catch_all(), proxy_holds=_reads_the_proxy_env_now)
+
+    check("/v1beta/models/gemini/gemini-3.8-flash:generateContent")
+    with pytest.raises(ValueError, match="carries no vertex_ai credential of its own"):
+        check("/v1beta/models/vertex_ai/gemini-3.8-flash:streamGenerateContent")
+
+
+def test_a_refusal_lists_each_credential_once(proxy_holds_no_self_hosted_keys: None) -> None:
+    with pytest.raises(ValueError, match="carries no azure credential of its own") as refused:
+        _check_user_config(_one_deployment({"model": "azure/gpt-5.4-mini", "api_base": "https://caller.openai.azure.com"}))
+    assert str(refused.value).count("azure_ad_token") == 1
