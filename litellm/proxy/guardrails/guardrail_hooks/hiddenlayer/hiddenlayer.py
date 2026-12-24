@@ -12,7 +12,12 @@ import requests
 from fastapi import HTTPException
 from httpx import HTTPStatusError
 from requests.auth import HTTPBasicAuth
-from typing_extensions import ReadOnly, TypedDict, Unpack
+from typing_extensions import (
+    ReadOnly,
+    TypedDict,
+    TypeIs,  # noqa: TID251  # TypeIs reaches typing only on 3.13
+    Unpack,
+)
 
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_guardrail import (
@@ -157,28 +162,38 @@ def _header_value(headers: Mapping[str, str], key: str, default: str) -> str:
     return headers.get(key, default)
 
 
-def _is_image_part(item: object) -> bool:
-    """Whether a structured-message content part carries an image rather than text."""
+def _is_mapping(
+    value: object,
+) -> TypeIs[Mapping[object, object]]:  # guard-ok: isinstance decides it, keys and values stay object
+    return isinstance(value, Mapping)
 
-    if not isinstance(item, Mapping):
-        return False
 
-    part: Final[Mapping[object, object]] = item
-    return part.get("type") == "image_url"
+def _scannable_part(item: object) -> object | None:
+    if not _is_mapping(item):
+        return item
+    if item.get("type") == "image_url":
+        return None
+
+    file: Final = item.get("file")
+    if item.get("type") != "file" or not _is_mapping(file):
+        return item
+    return {**item, "file": {key: value for key, value in file.items() if key != "file_data"}}
 
 
 def _scannable_text(content: object) -> str:
     """Flatten a structured message's content into the single string the v1 detection endpoint takes.
 
-    Image parts are dropped: the endpoint accepts one string, so an image would only reach it as
-    its stringified source (a base64 blob or a URL), which is not text the scanner can evaluate.
+    Image parts and a file's encoded bytes are dropped: the endpoint accepts one string, so they would only
+    reach it as a stringified base64 blob or URL, which is not text the scanner can evaluate. A file part keeps
+    its filename and file id, which are text the client chose.
     """
 
     if not isinstance(content, list):
         return str(content or "")
 
     parts: Final[Sequence[object]] = content
-    text_parts: Final = [item for item in parts if not _is_image_part(item)]
+    scanned: Final = (_scannable_part(item) for item in parts)
+    text_parts: Final = [part for part in scanned if part is not None]
     return str(text_parts or "")
 
 

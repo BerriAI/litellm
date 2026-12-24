@@ -541,7 +541,7 @@ def _supplemental_provider_params(kwargs: Mapping[str, object], model: str) -> _
 
 
 PROVIDERS_WITHOUT_DOCUMENT_INPUT: Final = frozenset({"ollama", "ollama_chat"})
-PROVIDERS_DROPPING_UNDECLARED_PDF_INPUT: Final = frozenset({"azure_ai"})
+PROVIDERS_DROPPING_UNDECLARED_PDF_INPUT: Final = frozenset({"azure_ai", "fireworks_ai"})
 
 
 def _cost_map_pdf_input_support(model: str, custom_llm_provider: str) -> bool | None:

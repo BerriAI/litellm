@@ -21,6 +21,8 @@ from litellm.constants import (
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_IMAGE_PLACEHOLDER,
+    TOOL_RESULT_MEDIA_BOUNDARY,
+    TOOL_RESULT_MEDIA_PLACEHOLDER,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
@@ -43,6 +45,7 @@ from litellm.llms.anthropic.messages.adapters.transformation import (
 from litellm.llms.anthropic.messages.native.mid_conversation_system import (
     CONVERTED_SYSTEM_NOTE,
 )
+from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.anthropic import (
     AnthopicMessagesAssistantMessageParam,
@@ -5424,23 +5427,54 @@ def _base64_pdf_block():
     }
 
 
-def test_tool_result_single_document_kept_as_pdf_data_url():
-    adapter = LiteLLMAnthropicMessagesAdapter()
-    translated = adapter.translate_anthropic_messages_to_openai(
-        messages=[
+def test_tool_result_pdf_document_reaches_openai_compatible_providers_as_file_part():
+    request_messages: Final = _run_chat_completions_pipeline(
+        [
             _anthropic_tool_use_turn("toolu_01"),
             _anthropic_tool_result_turn({"toolu_01": [_base64_pdf_block()]}),
         ]
     )
 
-    tool_messages = [m for m in translated if m.get("role") == "tool"]
-    assert len(tool_messages) == 1
-    assert tool_messages[0]["content"] == [
+    assert request_messages[1:] == [
+        {"role": "tool", "tool_call_id": "toolu_01", "content": TOOL_RESULT_MEDIA_PLACEHOLDER},
         {
-            "type": "image_url",
-            "image_url": {"url": f"data:application/pdf;base64,{TOOL_RESULT_PDF_B64}"},
-        }
+            "role": "user",
+            "content": [
+                {"type": "text", "text": TOOL_RESULT_MEDIA_BOUNDARY},
+                {
+                    "type": "file",
+                    "file": {
+                        "filename": "document.pdf",
+                        "file_data": f"data:application/pdf;base64,{TOOL_RESULT_PDF_B64}",
+                    },
+                },
+            ],
+        },
     ]
+
+
+def test_tool_result_text_document_reaches_foundry_inside_the_tool_turn():
+    text_b64: Final = base64.b64encode(b"PELICAN-42 lives in notes.txt").decode()
+    translated: Final = LiteLLMAnthropicMessagesAdapter().translate_anthropic_messages_to_openai(
+        messages=[
+            _anthropic_tool_use_turn("toolu_01"),
+            _anthropic_tool_result_turn(
+                {
+                    "toolu_01": [
+                        {"type": "text", "text": "Read notes.txt"},
+                        {"type": "document", "source": {"type": "base64", "media_type": "text/plain", "data": text_b64}},
+                    ]
+                }
+            ),
+        ]
+    )
+
+    request: Final = AzureAIStudioConfig().transform_request(
+        model="gpt-5.4-mini", messages=translated, optional_params={}, litellm_params={}, headers={}
+    )
+
+    assert [message["role"] for message in request["messages"]] == ["assistant", "tool"]
+    assert text_b64 in json.dumps(request["messages"][1]["content"])
 
 
 def test_tool_result_text_and_document_reach_bedrock_converse_tool_result():

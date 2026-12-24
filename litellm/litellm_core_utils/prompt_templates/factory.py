@@ -1668,6 +1668,12 @@ def _gemini_media_format(fields: Mapping[str, object]) -> str | None:
     return hint if isinstance(hint, str) else None
 
 
+def gemini_file_detail(part: Mapping[str, object]) -> str | None:
+    file: Final = {**part, **(as_str_mapping(part.get("file")) or {})}
+    detail: Final = file.get("resolution") or file.get("detail")
+    return detail if isinstance(detail, str) else None
+
+
 def _gemini_media_processing(fields: Mapping[str, object]) -> str | None:
     processing: Final = fields.get("processing")
     return processing.upper() if isinstance(processing, str) and processing else None
@@ -1752,11 +1758,10 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
     if source is None:
         return None
     file_format: Final = _gemini_media_format(file)
-    file_detail: Final = file.get("resolution") or file.get("detail")
     return GeminiMediaSource(
         url=_gemini_inline_url(source, file_format) if source == file_data else source,
         format=file_format,
-        detail=file_detail if isinstance(file_detail, str) else None,
+        detail=gemini_file_detail(content),
         video_metadata=as_str_mapping(file.get("video_metadata")),
         inline_in_tool_result=source == file_data,
         document_metadata=as_str_mapping(file.get("document_metadata")),

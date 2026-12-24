@@ -502,6 +502,51 @@ class TestHiddenlayerGuardrail:
         assert result is not None
 
     @pytest.mark.asyncio
+    async def test_apply_guardrail_request_scans_a_tool_result_pdf_filename_without_its_bytes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("HIDDENLAYER_API_BASE", "https://my.hiddenlayer")
+        guardrail = HiddenlayerGuardrail(guardrail_name="hiddenlayer", event_hook="pre_call", default_on=True)
+        pdf_data_url = "data:application/pdf;base64,JVBERi0xLjQKJcfsj6IKMSAwIG9iago="
+        tool_content = [
+            {"type": "text", "text": "Read the attached invoice"},
+            {"type": "file", "file": {"filename": "document.pdf", "file_data": pdf_data_url}},
+        ]
+        inputs = GenericGuardrailAPIInputs(
+            texts=["Read the attached invoice"],
+            structured_messages=[{"role": "tool", "tool_call_id": "toolu_1", "content": tool_content}],
+            model="gpt-5.4-mini",
+        )
+        logging_obj = LiteLLMLoggingObj(
+            model="gpt-5.4-mini",
+            messages=[],
+            stream=False,
+            call_type="completion",
+            litellm_call_id="test-call-id",
+            function_id="test-function-id",
+            start_time=None,
+        )
+        mock_response = MagicMock()
+        mock_response.json.return_value = {}
+        mock_response.raise_for_status = MagicMock()
+
+        with patch.object(guardrail._http_client, "post", return_value=mock_response) as mock_post:
+            await guardrail.apply_guardrail(
+                inputs=inputs,
+                request_data={"proxy_server_request": {"headers": {}}},
+                input_type="request",
+                logging_obj=logging_obj,
+            )
+
+        sent_content = mock_post.call_args.kwargs["json"]["input"]["messages"][0]["content"]
+        assert sent_content == str(
+            [
+                {"type": "text", "text": "Read the attached invoice"},
+                {"type": "file", "file": {"filename": "document.pdf"}},
+            ]
+        )
+
+    @pytest.mark.asyncio
     async def test_apply_guardrail_redact_with_image_content(self, monkeypatch: pytest.MonkeyPatch):
         """Test that REDACT action with multimodal content extracts text properly into inputs['texts']."""
         monkeypatch.setenv("HIDDENLAYER_API_BASE", "https://my.hiddenlayer")

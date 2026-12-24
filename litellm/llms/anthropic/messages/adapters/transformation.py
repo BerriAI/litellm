@@ -167,6 +167,7 @@ from openai.types.chat.chat_completion_chunk import Choice as OpenAIStreamingCho
 
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     anthropic_inline_document,
+    is_pdf_file_part,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
@@ -1960,14 +1961,24 @@ class LiteLLMAnthropicMessagesAdapter:
             case "text":
                 text: Final = tool_result_text_part(block)
                 return None if text is None else ChatCompletionTextObject(type="text", text=text)
-            case "image" | "document":
+            case "image":
                 return self._source_image_url_part(block.get("source"))
+            case "document":
+                return self._tool_result_document_part(block)
             case "tool_reference":
                 return ChatCompletionToolReferenceObject(
                     type="tool_reference", tool_name=str(block.get("tool_name") or "")
                 )
             case _:
                 return None
+
+    def _tool_result_document_part(
+        self, document: Mapping[str, object]
+    ) -> ChatCompletionFileObject | ChatCompletionImageObject | None:
+        part: Final = self._translate_anthropic_document_to_openai(document)
+        if part is None or part["type"] == "image_url" or is_pdf_file_part(part):
+            return part
+        return self._source_image_url_part(document.get("source"))
 
     def _translate_anthropic_document_to_openai(
         self, document: Mapping[str, object]
