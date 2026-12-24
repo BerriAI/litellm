@@ -523,6 +523,22 @@ async def test_a_dict_fallbacks_chain_starts_over_after_its_last_groups_stream_b
     ]
 
 
+async def test_a_dict_fallback_whose_stream_broke_with_a_server_error_is_tried_again_after_an_overflow(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    overflows: Final = chat_stream(error=context_window(), leading_role_chunk=True)
+    host.answer("openai/a", overflows)
+    host.answer("openai/b", overflows, overflows)
+    host.answer("openai/c", chat_stream(error=server_error(), leading_role_chunk=True), chat_stream("C"))
+    core = build(
+        make_core,
+        fallbacks=[{"a": [{"model": "b", "max_tokens": 24}, {"model": "c", "max_tokens": 24}]}],
+        model_list=[*GROUPS_AB, deployment("c", "c")],
+    )
+    assert await collect_texts(await open_stream(core)) == "C"
+    assert [call.kwargs["model"] for call in host.calls] == ["openai/a", "openai/b", "openai/c", "openai/b", "openai/c"]
+
+
 async def test_a_mid_stream_context_window_error_after_content_is_raised(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:

@@ -228,14 +228,18 @@ impl StreamOrigin {
         tried
     }
 
-    /// What a take-over never tries again after a failure that may have cleared: the dict target
-    /// the stream ran as, and the requested group.
+    /// What a take-over never tries again after a failure that may have cleared: the requested
+    /// group, and the dict target of that group the stream ran as, which `may_have_cleared`
+    /// cannot name.
     fn tried_after_a_passing_failure(&self, request: &RouterRequest) -> Vec<Tried> {
         let ran_as = self
             .walked
             .attempted_targets
             .last()
-            .filter(|target| matches!(target, FallbackTarget::Params(_)))
+            .filter(|target| {
+                matches!(target, FallbackTarget::Params(_))
+                    && target.model() == Some(request.model.as_str())
+            })
             .cloned()
             .map(Tried::Target);
         let requested = (request.model != self.target.group)

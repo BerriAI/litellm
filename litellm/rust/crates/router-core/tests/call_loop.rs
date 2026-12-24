@@ -4229,6 +4229,10 @@ async fn stream_after(
     "fallbacks": [{"primary": ["backup", "other"]}],
 }))]
 #[case::groups_chained(json!({"fallbacks": [{"primary": ["backup"]}, {"backup": ["other"]}]}))]
+#[case::dict_targets(json!({"fallbacks": [{"primary": [
+    {"model": "backup", "max_tokens": 24},
+    {"model": "other", "max_tokens": 24},
+]}]}))]
 #[tokio::test]
 async fn a_fallback_whose_stream_broke_with_a_server_error_is_tried_again_after_an_overflow(
     config: RouterConfig,
