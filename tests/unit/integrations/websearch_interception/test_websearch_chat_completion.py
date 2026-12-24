@@ -8,7 +8,7 @@ litellm.acompletion() for transparent server-side web search execution.
 import datetime
 import json
 from collections.abc import Mapping
-from typing import Final
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -16,11 +16,15 @@ import pytest
 import respx
 
 import litellm
+from litellm.caching.dual_cache import DualCache
 from litellm.integrations.websearch_interception.handler import (
     WebSearchInterceptionLogger,
 )
 from litellm.integrations.websearch_interception.tools import get_litellm_web_search_tool_openai
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_hooks.tool_permission import ToolPermissionGuardrail
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypes, LlmProviders, ModelResponse
 
 from .conftest import FINAL_ANSWER, offered_tool_names, request_bodies
@@ -485,7 +489,10 @@ async def test_execute_chat_completion_agentic_loop_keeps_an_allowed_tools_choic
         (
             {
                 "type": "allowed_tools",
-                "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "get_time"}}]},
+                "allowed_tools": {
+                    "mode": "required",
+                    "tools": [{"type": "function", "function": {"name": "get_time"}}],
+                },
             },
             {
                 "type": "allowed_tools",
@@ -628,9 +635,7 @@ async def test_anthropic_chat_last_follow_up_blocks_tool_calls_when_search_was_t
     monkeypatch, anthropic_model, perplexity_search
 ):
     """Claude can call a tool it saw earlier in the history even when the request offers none, so the call is blocked."""
-    monkeypatch.setattr(
-        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["anthropic"])]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["anthropic"])])
 
     response = await litellm.acompletion(
         max_agentic_loops=1,
@@ -650,9 +655,7 @@ async def test_openai_chat_turn_at_the_cap_ends_with_the_model_answer(
     monkeypatch, openai_chat_model, perplexity_search
 ):
     """reasoning_effort none keeps the request on /v1/chat/completions, where the loop runs inside the OpenAI handler."""
-    monkeypatch.setattr(
-        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
 
     response = await litellm.acompletion(
         max_agentic_loops=2,
@@ -675,9 +678,7 @@ async def test_openai_chat_turn_at_the_cap_ends_with_the_model_answer(
 async def test_openai_chat_bridged_to_responses_at_the_cap_ends_with_the_model_answer(
     monkeypatch, openai_responses_model, perplexity_search
 ):
-    monkeypatch.setattr(
-        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
 
     response = await litellm.acompletion(
         max_agentic_loops=2,
@@ -699,9 +700,7 @@ async def test_openai_chat_bridged_to_responses_at_the_cap_ends_with_the_model_a
 async def test_openai_chat_last_follow_up_sends_no_tools_when_search_was_the_only_one(
     monkeypatch, openai_chat_model, perplexity_search
 ):
-    monkeypatch.setattr(
-        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
 
     response = await litellm.acompletion(
         max_agentic_loops=1,
@@ -882,6 +881,55 @@ async def test_bedrock_claude_chat_does_not_search_when_the_deployment_drops_web
     assert response.choices[0].message.content == FINAL_ANSWER
     assert "toolConfig" not in request_bodies(claude)[0]
     assert bedrock_search_interception.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_disallowed_action", ["block", "rewrite"])
+@pytest.mark.parametrize(
+    ("rules", "default_action", "searches"),
+    [
+        ([{"id": "no_search", "tool_type": "^web_search$", "decision": "deny"}], "allow", 0),
+        ([{"id": "own_function", "tool_name": "^get_weather$", "decision": "allow"}], "deny", 0),
+        ([{"id": "search", "tool_type": "^web_search$", "decision": "allow"}], "deny", 1),
+    ],
+    ids=["denied by rule", "denied by default", "allowed by rule"],
+)
+async def test_web_search_options_only_search_when_the_tool_permission_guardrail_allows_web_search(
+    rules: list[dict[str, str]],
+    default_action: Literal["allow", "deny"],
+    searches: int,
+    on_disallowed_action: Literal["block", "rewrite"],
+    bedrock_search_interception: respx.Route,
+    respx_mock: respx.MockRouter,
+):
+    claude: Final = _claude_on_bedrock(respx_mock, _CONVERSE_CLAUDE, searches=bool(searches))
+    guardrail: Final = ToolPermissionGuardrail(
+        guardrail_name="tools",
+        rules=rules,
+        default_action=default_action,
+        on_disallowed_action=on_disallowed_action,
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+    )
+    request: Final = await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(),
+        cache=DualCache(),
+        data={
+            "model": _CONVERSE_CLAUDE,
+            "messages": NEWS_QUESTION,
+            "web_search_options": {},
+            "drop_params": True,
+            "metadata": {},
+        },
+        call_type="acompletion",
+    )
+
+    assert request["web_search_options"] == {}
+    response: Final = await litellm.acompletion(**request, aws_region_name="us-east-1")
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert bedrock_search_interception.call_count == searches
+    assert ("toolConfig" in request_bodies(claude)[0]) is bool(searches)
 
 
 @pytest.mark.asyncio

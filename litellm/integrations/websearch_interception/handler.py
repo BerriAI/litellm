@@ -23,6 +23,7 @@ from litellm._internal_context import billed_separately
 from litellm._logging import verbose_logger
 from litellm.anthropic_interface import messages as anthropic_messages
 from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
+from litellm.integrations.custom_guardrail import web_search_was_denied
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.websearch_interception.tools import (
     get_litellm_web_search_tool,
@@ -566,7 +567,11 @@ def _searches_through_web_search_options_on_the_responses_api(
 def _needs_interception_to_search_through_web_search_options(
     kwargs: Mapping[str, object], custom_llm_provider: str
 ) -> bool:
-    if _deployment_drops_web_search_options(kwargs) or _hands_the_request_to_another_model(kwargs):
+    if (
+        _deployment_drops_web_search_options(kwargs)
+        or _hands_the_request_to_another_model(kwargs)
+        or web_search_was_denied(kwargs)
+    ):
         return False
     model: Final = _optional_str(kwargs.get("model"))
     if (
