@@ -62,15 +62,25 @@ def stub_message(message: dict, key: str) -> dict[str, object]:
     if isinstance(content, list):
         content = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
 
-    return {**message, "content": stub_text(content, key)}
-
-
-def stub_text(content: str, key: str) -> str:
     line_count: Final = content.count("\n") + 1
     content_type: Final = detect_content_type(content)
-    return (
+
+    stub_content: Final = (
         f"[Compressed: {key} — {line_count} lines, {content_type}. "
         f"Use litellm_content_retrieve tool to get full content.]"
+    )
+
+    return {**message, "content": stub_content}
+
+
+def stub_tool_result_text(content: str, key: str) -> str:
+    """
+    Stub for a tool result the model already read, worded so it does not take the stub for what the tool returned.
+    """
+    line_count: Final = content.count("\n") + 1
+    return (
+        f"[Compressed after you read it: this tool result had {line_count} lines. "
+        f'Call litellm_content_retrieve with key "{key}" to read it again.]'
     )
 
 

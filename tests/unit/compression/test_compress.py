@@ -7,6 +7,7 @@ the two agree on what "never compress this" means.
 """
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from typing import Final
 
@@ -26,6 +27,12 @@ from tests.unit.conftest import write_cost_map_field
 
 _COMPRESSED_STUB_KEY: Final = TypeAdapter(str)
 _TOOL_RESULT_BLOCKS: Final = TypeAdapter(list[dict[str, object]])
+
+
+def _stub_key(tool_result_stub: object) -> str:
+    match: Final = re.search(r'key "([^"]+)"', _COMPRESSED_STUB_KEY.validate_python(tool_result_stub))
+    assert match is not None, tool_result_stub
+    return match.group(1)
 
 def test_protects_system_last_user_and_last_assistant():
     messages = [
@@ -272,8 +279,8 @@ def test_a_tool_exchange_left_out_of_the_budget_keeps_its_calls_with_retrievable
     )
 
     weather_stub, time_stub, kept_reminder = result["messages"][2]["content"]
-    weather_key: Final = weather_stub["content"].split()[1]
-    time_key: Final = time_stub["content"].split()[1]
+    weather_key: Final = _stub_key(weather_stub["content"])
+    time_key: Final = _stub_key(time_stub["content"])
     retrievable_keys: Final = result["tools"][0]["input_schema"]["properties"]["key"]["enum"]
     assert result["messages"][1] == tool_calls
     assert (weather_stub["tool_use_id"], time_stub["tool_use_id"]) == ("toolu_weather", "toolu_time")
@@ -460,9 +467,7 @@ def test_a_stubbed_tool_result_and_a_stubbed_message_naming_the_same_file_read_b
 
     result: Final = _compress_anthropic(messages, trigger=1000, target=100)
 
-    result_key: Final = _COMPRESSED_STUB_KEY.validate_python(
-        _TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"]
-    ).split()[1]
+    result_key: Final = _stub_key(_TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"])
     notes_key: Final = _COMPRESSED_STUB_KEY.validate_python(result["messages"][4]["content"]).split()[1]
     assert result_key != notes_key
     assert (result["cache"][result_key], result["cache"][notes_key]) == (

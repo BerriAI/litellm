@@ -16,7 +16,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm.compression.message_stubbing import (
     extract_key,
     stub_message,
-    stub_text,
+    stub_tool_result_text,
     truncate_message,
 )
 from litellm.compression.retrieval_tool import build_retrieval_tool
@@ -538,7 +538,7 @@ def _stubbable_result_text(block: Mapping[str, object], index: int) -> str | Non
     if block.get("type") != "tool_result":
         return None
     text: Final = _readable_text(block.get("content", ""))
-    if text is None or len(stub_text(text, f"message_{index}")) >= len(text):
+    if text is None or len(stub_tool_result_text(text, f"message_{index}")) >= len(text):
         return None
     return text
 
@@ -561,7 +561,7 @@ def _stub_tool_results(
         for position, text in results.items()
     }
     stubbed_blocks: Final = [
-        {**block, "content": stub_text(results[position], keys[position])} if position in keys else block
+        {**block, "content": stub_tool_result_text(results[position], keys[position])} if position in keys else block
         for position, block in enumerate(blocks)
     ]
     return {**message, "content": stubbed_blocks}, {keys[position]: results[position] for position in keys}
