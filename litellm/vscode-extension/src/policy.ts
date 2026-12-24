@@ -63,7 +63,7 @@ export const POWERSHELL_SCRIPT = [
   "else { @{ state = 'error'; message = $_.Exception.Message } | ConvertTo-Json -Compress }",
   "}",
 ].join(" ");
-export const POWERSHELL_ARGS: readonly string[] = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", POWERSHELL_SCRIPT];
+export const POWERSHELL_ARGS: readonly string[] = ["-NoProfile", "-NonInteractive", "-Command", POWERSHELL_SCRIPT];
 export const HIDE_MODELS_NOTE =
   "litellm.hideModelsOutsideGateway is set. An extension cannot hide VS Code's built-in models, so hide them through your GitHub Copilot or VS Code policy";
 
@@ -158,6 +158,27 @@ const field = <T>(
     : { value: undefined, problem: `${key} must be ${expected}, not ${String(JSON.stringify(value)).slice(0, MAX_SHOWN_VALUE)}` };
 };
 
+const POLICY_KEY_PREFIX = "litellm.";
+
+export const withinOneEdit = (left: string, right: string): boolean => {
+  if (Math.abs(left.length - right.length) > 1) {
+    return false;
+  }
+  const [shorter, longer] = left.length <= right.length ? [left, right] : [right, left];
+  const firstDifference = [...shorter].findIndex((character, index) => character !== longer[index]);
+  if (firstDifference === -1) {
+    return true;
+  }
+  return shorter.length === longer.length
+    ? shorter.slice(firstDifference + 1) === longer.slice(firstDifference + 1)
+    : shorter.slice(firstDifference) === longer.slice(firstDifference + 1);
+};
+
+export const knownKeyLike = (key: string): string | undefined =>
+  [...KNOWN_KEYS].find(
+    (known) => known.toLowerCase() === key.toLowerCase() || (key.toLowerCase().startsWith(POLICY_KEY_PREFIX) && withinOneEdit(known, key)),
+  );
+
 const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
 const isNonEmptyString = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
 const isGatewayUrl = (value: unknown): value is string => typeof value === "string" && gatewayRoot(value) !== undefined;
@@ -178,9 +199,12 @@ export const parsePolicy = (text: string): PolicyLoad => {
   const connectCopilotSeat = field(document, POLICY_KEYS.connectCopilotSeat, isBoolean, "true or false");
   const hideModels = field(document, POLICY_KEYS.hideModelsOutsideGateway, isBoolean, "true or false");
   const organization = field(document, POLICY_KEYS.organization, isNonEmptyString, "a non-empty string");
-  const unknownKeys = Object.keys(document)
-    .filter((key) => !KNOWN_KEYS.has(key))
-    .map((key) => `${key} is not a LiteLLM policy key, ignoring it`);
+  const unknown = Object.keys(document).filter((key) => !KNOWN_KEYS.has(key));
+  const lookalikes = unknown.flatMap((key) => {
+    const meant = knownKeyLike(key);
+    return meant === undefined ? [] : [`${key} is not a LiteLLM policy key but looks like ${meant}`];
+  });
+  const unknownKeys = unknown.filter((key) => knownKeyLike(key) === undefined).map((key) => `${key} is not a LiteLLM policy key, ignoring it`);
   const lockWithoutGateway =
     lockConnection.value === true && gatewayUrl.value === undefined && gatewayUrl.problem === undefined
       ? [`${POLICY_KEYS.lockConnection} is true but ${POLICY_KEYS.gatewayUrl} is missing`]
@@ -190,6 +214,7 @@ export const parsePolicy = (text: string): PolicyLoad => {
       .map((parsed) => parsed.problem)
       .filter((problem): problem is string => problem !== undefined),
     ...lockWithoutGateway,
+    ...lookalikes,
   ];
   if (problems.length > 0) {
     return { kind: "broken", reason: problems.join(" and ") };

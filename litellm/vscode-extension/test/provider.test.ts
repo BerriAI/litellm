@@ -436,7 +436,9 @@ describe("provideLanguageModelChatResponse", () => {
     const client = fakeGateway(modelGroups, () => gatewayError(401, "expired_key", "Authentication Error - Expired Key"));
     const sessions = new FakeSessions("old", "still-rejected");
     const { provider, errors } = harness({ gateway: client, sessions });
-    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow("You were signed out of LiteLLM. Your chat is kept");
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(
+      "You were signed out of LiteLLM: Authentication Error - Expired Key. Your chat is kept",
+    );
     expect(client.streamRequests).toHaveLength(2);
     expect(errors).toEqual([expect.objectContaining({ action: { label: "Sign in again", command: Commands.signIn } })]);
   });
@@ -766,20 +768,26 @@ describe("a session the gateway no longer accepts", () => {
     expect(client.streamRequests).toHaveLength(1);
   });
 
-  it("signs a deleted SSO user out once the renewal is refused too", async () => {
-    const client = fakeGateway(modelGroups, () => gatewayError(401, "auth_error", "Authentication Error, user 'u-1' no longer exists."));
+  it("signs a deleted SSO user out with the gateway's reason once the credential check is rejected too, without renewing", async () => {
+    const deleted = "Authentication Error, user 'u-1' no longer exists.";
+    const client = fakeGateway(
+      { kind: "http_error", status: 401, body: JSON.stringify({ error: { message: deleted, type: "auth_error", param: null, code: "401" } }) },
+      () => gatewayError(401, "auth_error", deleted),
+    );
     const sessions = new FakeSessions("access-deleted");
     const { provider, errors } = harness({ gateway: client, sessions });
-    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow("You were signed out of LiteLLM. Your chat is kept");
-    expect(sessions.renewals).toEqual(["access-deleted"]);
-    expect(errors).toEqual([SIGNED_OUT_NOTICE]);
+    const shown = "You were signed out of LiteLLM: Authentication Error, user 'u-1' no longer exists. Your chat is kept";
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(shown);
+    expect(sessions.renewals).toEqual([]);
+    expect(sessions.ended).toEqual(["access-deleted"]);
+    expect(errors).toEqual([{ message: shown, action: { label: "Sign in again", command: Commands.signIn } }]);
     expect(client.streamRequests).toHaveLength(1);
   });
 
-  it("renews an SSO session after any non-Copilot 401 and keeps it when the retried call goes through", async () => {
+  it("renews an expired SSO session and keeps it when the retried call goes through", async () => {
     const client = fakeGateway(modelGroups, (config) =>
       config.apiKey === "old"
-        ? gatewayError(401, "auth_error", "Authentication Error")
+        ? gatewayError(401, "expired_key", "Authentication Error - Expired Key")
         : streamOf(
             (async function* () {
               yield chunk({ content: "still signed in" });
@@ -796,8 +804,8 @@ describe("a session the gateway no longer accepts", () => {
     expect(errors).toEqual([]);
   });
 
-  it("renews an SSO session after a generic 401 on model listing and lists with the renewed token", async () => {
-    const body = JSON.stringify({ error: { message: "Authentication Error", type: "auth_error", param: null, code: "401" } });
+  it("renews an expired SSO session on model listing and lists with the renewed token", async () => {
+    const body = JSON.stringify({ error: { message: "Authentication Error - Expired Key", type: "expired_key", param: null, code: "401" } });
     const listCalls: string[] = [];
     const client: GatewayClient = {
       async listModelGroups(config) {
@@ -1268,7 +1276,9 @@ describe("a 401 auth_error that is not about the credential", () => {
     await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(ENFORCE_USER);
     expect(sessions.ended).toEqual([]);
     expect(errors).toEqual([]);
-    expect(client.listCalls).toEqual([{ baseUrl: SESSION_ROOT, apiKey: mode === "sso" ? "renewed" : "token" }]);
+    expect(client.listCalls).toEqual([{ baseUrl: SESSION_ROOT, apiKey: "token" }]);
+    expect(sessions.renewals).toEqual([]);
+    expect(client.streamRequests).toHaveLength(1);
   });
 
   it.each(["sso", "key"] as const)("clears the %s session when the probe is rejected by the gateway's own auth check too", async (mode) => {
@@ -1279,8 +1289,11 @@ describe("a 401 auth_error that is not about the credential", () => {
     };
     const sessions = new FakeSessions("token", "renewed", mode);
     const { provider, errors } = harness({ gateway: gatewayWithProbe(probeRejected), sessions });
-    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(mode === "key" ? /Your LiteLLM key was rejected/ : /You were signed out/);
-    expect(sessions.ended).toEqual([mode === "sso" ? "renewed" : "token"]);
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(
+      mode === "key" ? /Your LiteLLM key was rejected/ : /You were signed out of LiteLLM: Authentication Error, Key is blocked\. Your chat is kept/,
+    );
+    expect(sessions.ended).toEqual(["token"]);
+    expect(sessions.renewals).toEqual([]);
     expect(errors).toHaveLength(1);
   });
 
@@ -1313,5 +1326,30 @@ describe("a chat on a Copilot seat GitHub stopped accepting", () => {
     const { provider, errors } = harness({ gateway: client, sessions: new FakeSessions("sso") });
     await expect(collect(provider, copilotModel()).run).rejects.toThrow("copilot-gpt-5 runs on a GitHub Copilot seat that GitHub no longer accepts");
     expect(errors.map((notice) => notice.action)).toEqual([{ label: "Reconnect Copilot seat", command: Commands.reconnectCopilotSeat, args: ["copilot-seat"] }]);
+  });
+});
+
+describe("a blocked team", () => {
+  const blockedTeam = "Authentication Error, Team=team-payments is blocked. Update via `/team/unblock` if you're an admin.";
+  const blockedBody = JSON.stringify({ error: { message: blockedTeam, type: "auth_error", param: null, code: "401" } });
+
+  it("signs an SSO session out with the gateway's reason, so signing in again can pick another team", async () => {
+    const client = fakeGateway({ kind: "http_error", status: 401, body: blockedBody }, () => gatewayError(401, "auth_error", blockedTeam));
+    const sessions = new FakeSessions("sso-token");
+    const { provider, errors } = harness({ gateway: client, sessions });
+    const shown =
+      "You were signed out of LiteLLM: Authentication Error, Team=team-payments is blocked. Update via `/team/unblock` if you're an admin. Your chat is kept";
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(shown);
+    expect(sessions.ended).toEqual(["sso-token"]);
+    expect(errors.map((notice) => notice.message)).toEqual([shown]);
+  });
+
+  it("gives the same reason when model listing is the call that finds the blocked team", async () => {
+    const sessions = new FakeSessions("sso-token");
+    const { provider, errors } = harness({ gateway: fakeGateway({ kind: "http_error", status: 401, body: blockedBody }), sessions });
+    expect(await provider.provideLanguageModelChatInformation(prepare(undefined), token())).toEqual([]);
+    expect(errors.map((notice) => notice.message)).toEqual([
+      "You were signed out of LiteLLM: Authentication Error, Team=team-payments is blocked. Update via `/team/unblock` if you're an admin. Your chat is kept",
+    ]);
   });
 });

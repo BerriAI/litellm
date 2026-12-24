@@ -14,6 +14,7 @@ import {
   readRegistryPolicy,
   policyLogLines,
   sessionRouteRefusal,
+  withinOneEdit,
   type PolicyLoad,
   type CommandResult,
   type RunCommand,
@@ -58,7 +59,7 @@ describe("readRegistryPolicy", () => {
     };
     const read = await readRegistryPolicy(run, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
     expect(calls).toEqual([
-      ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", POWERSHELL_SCRIPT],
+      ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-NonInteractive", "-Command", POWERSHELL_SCRIPT],
     ]);
     expect(POWERSHELL_SCRIPT).toContain("'HKLM:\\SOFTWARE\\Policies\\LiteLLM\\VSCode'");
     expect(POWERSHELL_SCRIPT).not.toContain('"');
@@ -342,5 +343,42 @@ describe("a locked connection", () => {
     );
     expect(effectiveSettings(lockedToKey, { ...user, signIn: "sso" }, "/p").signIn).toBe("key");
     expect(effectiveSettings({ kind: "absent" }, user, "/p").signIn).toBe("key");
+  });
+});
+
+describe("a policy key that looks like a known one", () => {
+  it("fails closed on a known key with the wrong case or one edit away, naming the key it looks like", () => {
+    const cases: readonly (readonly [string, string])[] = [
+      ["litellm.lockconnection", "litellm.lockConnection"],
+      ["LITELLM.GATEWAYURL", "litellm.gatewayUrl"],
+      ["litellm.lockConection", "litellm.lockConnection"],
+      ["litellm.gatewayUrls", "litellm.gatewayUrl"],
+      ["litellm.signin", "litellm.signIn"],
+      ["litellm.signOn", "litellm.signIn"],
+    ];
+    cases.forEach(([key, meant]) =>
+      expect(parsePolicy(JSON.stringify({ "litellm.gatewayUrl": "https://litellm.corp.example.com", [key]: true }))).toEqual({
+        kind: "broken",
+        reason: `${key} is not a LiteLLM policy key but looks like ${meant}`,
+      }),
+    );
+  });
+
+  it("only logs other unknown keys", () => {
+    ["litellm.telemetry", "company.lockConnection", "litellm.lock"].forEach((key) =>
+      expect(parsePolicy(JSON.stringify({ [key]: true }))).toEqual({
+        kind: "loaded",
+        policy: expect.anything(),
+        warnings: [`${key} is not a LiteLLM policy key, ignoring it`],
+      }),
+    );
+  });
+
+  it("counts one insertion, deletion, or substitution as one edit", () => {
+    expect(withinOneEdit("lockConnection", "lockConection")).toBe(true);
+    expect(withinOneEdit("lockConnection", "lockConnections")).toBe(true);
+    expect(withinOneEdit("lockConnection", "lockConnectiom")).toBe(true);
+    expect(withinOneEdit("lockConnection", "lokConectio")).toBe(false);
+    expect(withinOneEdit("signIn", "signOut")).toBe(false);
   });
 });

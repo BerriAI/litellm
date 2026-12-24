@@ -4,7 +4,9 @@ import { GITHUB_COPILOT_PROVIDER, hasUnconnectedCopilotSeat, type CopilotApi } f
 import {
   SIGNED_OUT_NOTICE,
   classifyHttpFailure,
+  isExpiredSession,
   keyRejectedNotice,
+  sessionEndedNotice,
   renewalUnavailableNotice,
   classifyThrown,
   copilotFallbackIn,
@@ -85,6 +87,8 @@ export interface ProviderDeps {
   readonly onDidChangeInputs: (listener: (change: InputChange) => void) => Subscription;
   readonly ready: () => Promise<void>;
 }
+
+type CredentialProbe = { readonly kind: "accepted" } | { readonly kind: "unreachable" } | { readonly kind: "rejected"; readonly reason: string | undefined };
 
 interface Rejection {
   readonly root: string;
@@ -175,7 +179,12 @@ const sessionRejection = (result: ModelGroupsResult): Extract<GatewayFailure, { 
 const isSessionRejection = (result: ModelGroupsResult): boolean => sessionRejection(result) !== undefined;
 
 const signedOutNotice = (mode: StoredSession["kind"], reason: string | undefined): FailureNotice =>
-  mode === "key" ? keyRejectedNotice(reason) : SIGNED_OUT_NOTICE;
+  mode === "key" ? keyRejectedNotice(reason) : sessionEndedNotice(reason);
+
+const isExpiredListing = (result: ModelGroupsResult): boolean => {
+  const rejection = sessionRejection(result);
+  return rejection !== undefined && rejection.cause === "expired_key";
+};
 
 const budgetThatBlocked = (error: unknown): NamedBudget | undefined => {
   const failure = classifyThrown(error);
@@ -316,7 +325,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       this.deps.sessions,
       root,
       (apiKey) => withAbortSignal(token, (signal) => this.deps.gateway.listModelGroups({ baseUrl: root, apiKey }, signal)),
-      isSessionRejection,
+      isExpiredListing,
     );
     if (called.kind === "renewal_unavailable") {
       throw new Error(renewalUnavailableNotice(root).message);
@@ -372,7 +381,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       this.deps.sessions,
       route.gatewayRoot,
       (apiKey, mode) => this.openWith({ baseUrl: route.gatewayRoot, apiKey }, mode === "sso" ? sessionParams : params, signal),
-      (opening) => opening.kind === "rejected" && classifyThrown(opening.error)?.kind === "signed_out",
+      (opening) => opening.kind === "rejected" && isExpiredSession(classifyThrown(opening.error)),
     );
     if (called.kind !== "done") {
       return called;
@@ -462,26 +471,27 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     if (failure.kind !== "signed_out") {
       return this.surface(model, failure);
     }
-    if (failure.cause === "auth_error") {
-      const probe = await this.probeCredential(route.gatewayRoot, credential.apiKey);
-      switch (probe) {
-        case "accepted":
-          return error;
-        case "unreachable":
-          return this.surface(model, { kind: "unreachable", reason: "the credential check could not reach the gateway" });
-        case "rejected":
-          break;
-      }
+    if (failure.cause !== "auth_error") {
+      return new Error((await this.rejectSession(route.gatewayRoot, credential, failure.reason)).message);
     }
-    return new Error((await this.rejectSession(route.gatewayRoot, credential, failure.reason)).message);
+    const probe = await this.probeCredential(route.gatewayRoot, credential.apiKey);
+    switch (probe.kind) {
+      case "accepted":
+        return error;
+      case "unreachable":
+        return this.surface(model, { kind: "unreachable", reason: "the credential check could not reach the gateway" });
+      case "rejected":
+        return new Error((await this.rejectSession(route.gatewayRoot, credential, probe.reason ?? failure.reason)).message);
+    }
   }
 
-  private async probeCredential(root: string, apiKey: string): Promise<"accepted" | "rejected" | "unreachable"> {
+  private async probeCredential(root: string, apiKey: string): Promise<CredentialProbe> {
     const result = await this.deps.gateway.listModelGroups({ baseUrl: root, apiKey }, new AbortController().signal);
     if (result.kind === "unreachable") {
-      return "unreachable";
+      return { kind: "unreachable" };
     }
-    return isSessionRejection(result) ? "rejected" : "accepted";
+    const rejection = sessionRejection(result);
+    return rejection === undefined ? { kind: "accepted" } : { kind: "rejected", reason: rejection.reason };
   }
 
   private async rejectSession(root: string, credential: UsedCredential, reason: string | undefined): Promise<FailureNotice> {
