@@ -427,7 +427,7 @@ def test_a_session_of_left_out_tool_calls_stays_within_its_target() -> None:
     assert result["compressed_tokens"] <= 10_000
 
 
-def test_without_retrieval_left_out_content_becomes_an_excerpt_and_no_retrieval_tool_is_offered() -> None:
+def test_without_retrieval_a_left_out_tool_exchange_goes_whole_and_messages_become_excerpts() -> None:
     log: Final = "Disk usage climbed past 90 percent.\n" * 300
     notes: Final = "Here is my packing list:\n" + "socks, shirts, chargers\n" * 300
     tool_call, tool_result = _tool_exchange("toolu_1", "read_log", log)
@@ -450,12 +450,8 @@ def test_without_retrieval_left_out_content_becomes_an_excerpt_and_no_retrieval_
         retrieval_available=False,
     )
 
-    sent_result: Final = _COMPRESSED_STUB_KEY.validate_python(
-        _TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"]
-    )
     sent_notes: Final = _COMPRESSED_STUB_KEY.validate_python(result["messages"][4]["content"])
-    assert result["messages"][1] == tool_call
-    assert sent_result.startswith("Disk usage climbed past 90 percent.") and len(sent_result) < len(log)
+    assert result["messages"][1:3] == [tool_call, tool_result]
     assert sent_notes.startswith("Here is my packing list:") and len(sent_notes) < len(notes)
     assert (result["cache"], result["tools"]) == ({}, [])
 

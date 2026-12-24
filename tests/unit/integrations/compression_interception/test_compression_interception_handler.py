@@ -873,7 +873,7 @@ _LONG_SESSION: Final = (
 )
 
 
-async def _left_out_weather_result(deployment: Mapping[str, object]) -> tuple[str, bool]:
+async def _left_out_weather_result(deployment: Mapping[str, object]) -> tuple[object, bool]:
     logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
     sent: Final = await logger.async_pre_call_deployment_hook(
         kwargs={**deployment, "messages": list(_LONG_SESSION)},
@@ -883,8 +883,8 @@ async def _left_out_weather_result(deployment: Mapping[str, object]) -> tuple[st
     forwarded: Final = _MESSAGES.validate_python(sent["messages"])
     offered_tools: Final = _MESSAGES.validate_python(sent.get("tools", []))
     assert forwarded[1] == _LONG_SESSION[1]
+    assert forwarded[4] != _LONG_SESSION[4]
     sent_result: Final = _MESSAGES.validate_python(forwarded[2]["content"])[0]["content"]
-    assert isinstance(sent_result, str) and len(sent_result) < len(_WEATHER_REPORT)
     return sent_result, any(tool.get("name") == "litellm_content_retrieve" for tool in offered_tools)
 
 
@@ -919,5 +919,4 @@ async def test_a_left_out_tool_result_is_stubbed_only_where_the_proxy_can_answer
     sent_result, offers_retrieval = await _left_out_weather_result(deployment)
 
     assert offers_retrieval is retrieval_offered
-    assert ("litellm_content_retrieve" in sent_result) is retrieval_offered
-    assert sent_result.startswith("Wind gusts reach 47 km/h") is not retrieval_offered
+    assert (sent_result != _WEATHER_REPORT) is retrieval_offered

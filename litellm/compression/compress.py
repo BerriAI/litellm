@@ -17,7 +17,6 @@ from litellm.compression.message_stubbing import (
     stub_message,
     stub_tool_result_text,
     truncate_message,
-    truncate_text,
 )
 from litellm.compression.retrieval_tool import build_retrieval_tool
 from litellm.compression.scoring.bm25 import bm25_score_messages
@@ -566,32 +565,19 @@ def _stub_tool_results(
     return {**message, "content": stubbed_blocks}, {keys[position]: results[position] for position in keys}
 
 
-def _excerpt_tool_results(message: Mapping[str, object]) -> Mapping[str, object]:
-    try:
-        blocks: Final = _MAPPING_LIST.validate_python(message.get("content"))
-    except ValidationError:
-        return message
-    return {**message, "content": [_excerpt_tool_result(block) for block in blocks]}
-
-
-def _excerpt_tool_result(block: Mapping[str, object]) -> Mapping[str, object]:
-    text: Final = _readable_text(block.get("content", "")) if block.get("type") == "tool_result" else None
-    return block if text is None else {**block, "content": truncate_text(text, 0)}
-
-
 def _left_out_tool_results(
     message: Mapping[str, object], index: int, retrieval_available: bool
 ) -> Mapping[str, object]:
     if retrieval_available:
         return _stub_tool_results(message, index=index, taken_keys=frozenset())[0]
-    return _excerpt_tool_results(message)
+    return message
 
 
 def _tool_exchange_costs(
     messages: Sequence[Mapping[str, object]], span: AbstractSet[int], model: str, retrieval_available: bool
 ) -> tuple[int, int]:
     """Tokens a tool exchange costs kept whole, and what it still costs left out, since the call stays and only
-    its results shrink."""
+    results the model can read back become stubs."""
     call_index, result_index = sorted(span)
     call_tokens: Final = token_counter(model=model, messages=[dict(messages[call_index])])
     whole_result: Final = token_counter(model=model, messages=[dict(messages[result_index])])
@@ -611,7 +597,7 @@ def _left_out_message(
     taken_keys: AbstractSet[str],
 ) -> tuple[Mapping[str, object], Mapping[str, str]]:
     if in_tool_exchange and not retrieval_available:
-        return _excerpt_tool_results(message), {}
+        return message, {}
     if in_tool_exchange:
         return _stub_tool_results(message, index=index, taken_keys=taken_keys)
     if not retrieval_available:
@@ -669,8 +655,9 @@ def compress(
         thinking_block_binding: The deployment's own
             ``supports_thinking_block_binding`` flag, which wins over the cost map.
         retrieval_available: Whether something will answer ``litellm_content_retrieve``
-            for the stubs. Pass ``False`` when nothing will, so content left out of the
-            budget is cut to a short excerpt instead and no retrieval tool is returned.
+            for the stubs. Pass ``False`` when nothing will, so a tool exchange left out of
+            the budget is sent whole, a left-out message is cut to a short excerpt, and no
+            retrieval tool is returned.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
