@@ -14355,9 +14355,7 @@ def _listed_model_info(
 
 
 def _row_listed_as(row: "ModelInfoResponse", response_id: str) -> "ModelInfoResponse":
-    listed: Final = copy.deepcopy(row)
-    listed["id"] = response_id
-    return listed
+    return {**copy.deepcopy(row), "id": response_id}
 
 
 def _listed_rows(
