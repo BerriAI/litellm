@@ -174,11 +174,15 @@ def _response_carries_usage(completion_response: object) -> bool:
 _SPEECH_PRICE_FIELDS: Final = frozenset({"input_cost_per_character", "input_cost_per_token", "output_cost_per_token"})
 
 
-def _service_tier_dropped_before_sending(
-    litellm_logging_obj: LitellmLoggingObject | None, router_model_id: str | None
+def _bedrock_dropped_the_service_tier(
+    litellm_logging_obj: LitellmLoggingObject | None, completion_response: object
 ) -> bool:
-    dropped: Final[object] = getattr(litellm_logging_obj, "service_tier_dropped_before_sending", None)
-    return callable(dropped) and dropped(router_model_id) is True
+    """Attempts racing for the fastest response share one logging object, so only a Bedrock response reads its flag."""
+    hidden_params: Final = as_str_mapping(getattr(completion_response, "_hidden_params", None)) or {}
+    answering_provider: Final = hidden_params.get("custom_llm_provider")
+    return getattr(
+        litellm_logging_obj, "service_tier_dropped_before_sending", False
+    ) is True and answering_provider in (None, "bedrock")
 
 
 def _cost_request(
@@ -225,7 +229,7 @@ def _cost_request(
             requested=(
                 optional_params.get("service_tier")
                 if optional_params is not None
-                and not _service_tier_dropped_before_sending(litellm_logging_obj, router_model_id)
+                and not _bedrock_dropped_the_service_tier(litellm_logging_obj, completion_response)
                 else None
             ),
             served=served_service_tier(completion_response, cost_per_token_usage_object),

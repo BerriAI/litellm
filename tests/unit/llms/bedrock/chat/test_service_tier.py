@@ -509,7 +509,6 @@ def test_completion_bills_the_requested_service_tier_when_a_bedrock_attempt_shar
                 messages=[{"role": "user", "content": "Hello!"}],
                 service_tier="priority",
                 client=openai.OpenAI(api_key="test-key", http_client=transport),
-                model_info={"id": "openai-deployment"},
                 **request_params,
             )._hidden_params["response_cost"]
 
@@ -546,7 +545,6 @@ def test_completion_bills_the_requested_service_tier_when_a_bedrock_attempt_shar
                 api_key="test-bearer",
                 aws_region_name="us-east-1",
                 client=HTTPHandler(client=transport),
-                model_info={"id": "bedrock-deployment"},
                 litellm_logging_obj=shared_logging,
             )
 
