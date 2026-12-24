@@ -902,3 +902,59 @@ def test_a_lookup_answered_after_its_caller_stopped_waiting_replaces_the_failure
             answered.set()
 
     assert (while_unanswered, cached("slow"), cached("slow"), sent) == ((None, None), 4096, 4096, ["slow"])
+
+
+def test_a_lookup_that_fails_after_its_caller_stopped_waiting_is_not_asked_again_inside_the_retry_pause() -> None:
+    answered: Final = Event()
+    sent: Final = list[str]()
+
+    def ask(server: str) -> FailedLookup[None]:
+        sent.append(server)
+        assert answered.wait(timeout=30), "Lookup was not released"
+        return FailedLookup(None)
+
+    with ThreadPoolExecutor(max_workers=1) as slow_lookups:
+        lookups: Final = AnsweredLate[FailedLookup[None]](0.0, slow_lookups)
+
+        def limit(server: str) -> FailedLookup[None]:
+            try:
+                return lookups.result(server, lambda: ask(server))
+            except LookupUnanswered:
+                return FailedLookup(None)
+
+        cached: Final = VersionCached(limit)
+        try:
+            while_unanswered: Final = cached("slow")
+        finally:
+            answered.set()
+
+    assert (while_unanswered, cached("slow"), sent) == (None, None, ["slow"])
+
+
+def test_a_lookup_sent_before_the_cache_was_cleared_does_not_answer_a_call_made_after_it() -> None:
+    answered: Final = Event()
+    limits: Final = iter((4096, 8192))
+    sent: Final = list[int]()
+
+    def ask() -> int:
+        limit: Final = next(limits)
+        sent.append(limit)
+        assert answered.wait(timeout=30), "Lookup was not released"
+        return limit
+
+    with ThreadPoolExecutor(max_workers=1) as slow_lookups:
+        lookups: Final = AnsweredLate[int](0.0, slow_lookups)
+        try:
+            with pytest.raises(LookupUnanswered):
+                lookups.result("slow", ask)
+            VersionCached(ask).cache_clear()
+        finally:
+            answered.set()
+        slow_lookups.submit(lambda: None).result(timeout=30)
+        try:
+            after_the_clear: Final = lookups.result("slow", ask)
+        except LookupUnanswered:
+            after_the_clear = None  # rebind-ok: the second lookup may not have answered yet
+
+    assert after_the_clear in (None, 8192)
+    assert sent == [4096, 8192]

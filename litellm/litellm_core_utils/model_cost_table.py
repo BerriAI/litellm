@@ -7,8 +7,7 @@ import time
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Mapping
-from concurrent.futures import Executor, Future, ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeoutError
+from concurrent.futures import Executor, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from functools import lru_cache
@@ -20,6 +19,7 @@ from pydantic import TypeAdapter
 from litellm.constants import (
     DEFAULT_MAX_LRU_CACHE_SIZE,
     FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS,
+    RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
     RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS,
 )
 
@@ -266,6 +266,7 @@ class LookupUnanswered(Exception):
 
 
 _LATE_ANSWERS: Final = _Writes()
+_CACHE_CLEARS: Final = _Writes()
 _LATE_ANSWER_POOL: Final = ThreadPoolExecutor(
     max_workers=RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS, thread_name_prefix="litellm-late-model-info"
 )
@@ -273,32 +274,48 @@ _LATE_ANSWER_POOL: Final = ThreadPoolExecutor(
 
 class AnsweredLate(Generic[R]):
     """Runs one lookup per key on ``executor`` and returns its result when that arrives within ``wait_seconds``.
-    A slower lookup raises ``LookupUnanswered`` and keeps running. Its result answers the key's next call, and
-    ``VersionCached`` stops serving the failures it remembers once that result has arrived."""
+    A slower lookup raises ``LookupUnanswered`` and keeps running. When it then succeeds, its result answers the
+    key's next call and ``VersionCached`` stops serving the failures it remembers. A ``VersionCached.cache_clear``
+    drops every lookup sent before it."""
 
-    __slots__ = ("_executor", "_lock", "_sent", "_wait_seconds")
+    __slots__ = ("_executor", "_lock", "_maxsize", "_sent", "_wait_seconds")
 
-    def __init__(self, wait_seconds: float, executor: Executor = _LATE_ANSWER_POOL) -> None:
+    def __init__(
+        self,
+        wait_seconds: float,
+        executor: Executor = _LATE_ANSWER_POOL,
+        maxsize: int = RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
+    ) -> None:
         self._wait_seconds: Final = wait_seconds
         self._executor: Final = executor
+        self._maxsize: Final = maxsize
         self._lock: Final = threading.Lock()
-        self._sent: Final = dict[Hashable, Future[R]]()
+        self._sent: Final = OrderedDict[Hashable, Future[R]]()
 
     def result(self, key: Hashable, send: Callable[[], R]) -> R:
+        current: Final = (_CACHE_CLEARS.count, key)
         with self._lock:
-            sent: Final = self._sent.get(key) or self._executor.submit(send)
-            self._sent[key] = sent
-        try:
-            return sent.result(timeout=self._wait_seconds)
-        except FutureTimeoutError:
-            if sent.done():
-                raise
-            sent.add_done_callback(lambda _answered: _LATE_ANSWERS.record())
-            raise LookupUnanswered from None
-        finally:
-            with self._lock:
-                if sent.done() and self._sent.get(key) is sent:
-                    del self._sent[key]
+            sent: Final = self._sent.get(current) or self._executor.submit(send)
+            self._sent[current] = sent
+            if len(self._sent) > self._maxsize:
+                self._sent.popitem(last=False)
+        wait((sent,), timeout=self._wait_seconds)
+        if not sent.done():
+            sent.add_done_callback(lambda answered: self._answered_late(current, answered))
+            raise LookupUnanswered
+        self._forget(current, sent)
+        return sent.result()
+
+    def _answered_late(self, key: Hashable, answered: Future[R]) -> None:
+        if answered.exception() is None and not isinstance(answered.result(), FailedLookup):
+            _LATE_ANSWERS.record()
+        else:
+            self._forget(key, answered)
+
+    def _forget(self, key: Hashable, sent: Future[R]) -> None:
+        with self._lock:
+            if self._sent.get(key) is sent:
+                del self._sent[key]
 
 
 class VersionCached(Generic[P, R]):
@@ -354,6 +371,7 @@ class VersionCached(Generic[P, R]):
 
         def cache_clear() -> None:
             clears.record()
+            _CACHE_CLEARS.record()
             lasting.cache_clear()
             failures.clear()
 
