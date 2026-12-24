@@ -1930,3 +1930,140 @@ def test_okta_registration_exercises_real_jwt_issuer_opt_in_without_stubbing(mon
     assert not_opted_resp.status_code == 400, not_opted_resp.text
     assert "agent_identity_provider: okta first" in not_opted_resp.text
     database.db.litellm_agentstable.create.assert_not_called()
+
+
+@pytest.mark.parametrize("provider", ["okta", "microsoft_entra"])
+@pytest.mark.parametrize(
+    ("kind", "active", "fails"),
+    [
+        ("omit", True, False),
+        ("omit", False, False),
+        ("unchanged", True, False),
+        ("changed", True, True),
+        ("unchanged", False, True),
+    ],
+)
+def test_removed_issuer_allows_unchanged_agent_edits_but_refuses_binding_changes(
+    monkeypatch: pytest.MonkeyPatch, provider: str, kind: str, active: bool, fails: bool
+) -> None:
+    from tests.unit.proxy.agent_endpoints.test_managed_identity import (
+        BINDING,
+        OKTA_IDENTITY,
+        _okta_agent,
+        managed_agent,
+    )
+
+    monkeypatch.setattr(agent_endpoints, "_okta_agent_issuers", lambda: ())
+    monkeypatch.setattr(agent_endpoints, "_trusted_agent_issuers", lambda: ())
+    base: Final = _okta_agent("acme") if provider == "okta" else managed_agent()
+    assert base.identity is not None
+    existing: Final = (
+        base if active else base.model_copy(update={"identity": base.identity.model_copy(update={"active": False})})
+    )
+    payload: Final = (
+        OKTA_IDENTITY
+        if provider == "okta"
+        else BINDING.model_dump(exclude={"agent_id", "issuer", "revision", "last_authenticated_at", "active"})
+    )
+    body: PatchAgentRequest = (
+        {"agent_name": "renamed"}
+        if kind == "omit"
+        else {
+            "agent_name": "renamed",
+            "identity": payload if kind == "unchanged" else {**payload, "required_scopes": ("extra:scope",)},
+        }
+    )
+    if fails:
+        with pytest.raises(HTTPException) as exc:
+            agent_endpoints._validate_managed_identity_request(body, existing)
+        assert exc.value.status_code == 400
+    else:
+        assert agent_endpoints._validate_managed_identity_request(body, existing) is (kind == "unchanged")
+
+
+def test_removed_entra_issuer_allows_delegated_rename_but_refuses_mode_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.proxy.agent_endpoints.test_managed_identity import managed_agent
+
+    monkeypatch.setattr(agent_endpoints, "_trusted_agent_issuers", lambda: ())
+    monkeypatch.delenv("MICROSOFT_TENANT", raising=False)
+    monkeypatch.delenv("MICROSOFT_CLIENT_ID", raising=False)
+    delegated: Final = managed_agent().model_copy(update={"execution_mode": "delegated"})
+    assert agent_endpoints._validate_managed_identity_request({"agent_name": "renamed"}, delegated) is False
+    with pytest.raises(HTTPException) as exc:
+        agent_endpoints._validate_managed_identity_request(
+            {"agent_name": "renamed", "execution_mode": "delegated"}, managed_agent()
+        )
+    assert exc.value.status_code == 400
+
+
+def _opt_in_org_issuer(monkeypatch: pytest.MonkeyPatch, *, opted_in: bool) -> str:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth
+
+    issuer: Final = "https://acme.okta.example"
+    config: Final = (
+        JWTIssuerConfig(issuer=issuer, audience="api", agent_identity_provider="okta", okta_org="acme")
+        if opted_in
+        else JWTIssuerConfig(issuer=issuer, audience="api")
+    )
+    monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth(issuers=[config]))
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_jwt_auth": True})
+    return issuer
+
+
+def test_an_untrusted_org_issuer_is_still_named_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    issuer: Final = _opt_in_org_issuer(monkeypatch, opted_in=False)
+    database: Final = MagicMock()
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    body: Final = {
+        "agent_name": "okta-agent",
+        "agent_card_params": {},
+        "identity": {"provider": "okta", "issuer": issuer, "client_id": "0oa1"},
+    }
+
+    response: Final = client.post("/v1/agents", json=body)
+
+    assert response.status_code == 400, response.text
+    assert "agent_identity_provider: okta first" in response.json()["detail"]
+    database.db.litellm_agentstable.create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("method", "path"), [("POST", "/v1/agents"), ("PUT", "/v1/agents/agent-123"), ("PATCH", "/v1/agents/agent-123")]
+)
+def test_agent_routes_refuse_an_autonomous_okta_agent_on_the_org_issuer(
+    monkeypatch: pytest.MonkeyPatch, method: str, path: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from tests.unit.proxy.agent_endpoints.test_agent_registry import _stored_agent_row
+
+    issuer: Final = _opt_in_org_issuer(monkeypatch, opted_in=True)
+    row: Final = _stored_agent_row({})
+    table: Final = _AgentPersistence(row)
+    table.create = AsyncMock()
+    database: Final = SimpleNamespace(
+        litellm_agentstable=table,
+        litellm_retiredagentidentity=SimpleNamespace(find_unique=AsyncMock(return_value=None)),
+        litellm_verificationtoken=SimpleNamespace(find_many=AsyncMock(return_value=[])),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
+    body: Final = {
+        "agent_name": "okta-agent",
+        "agent_card_params": _sample_agent_card_params(),
+        "identity": {"provider": "okta", "issuer": issuer, "client_id": "0oa1"},
+    }
+
+    response: Final = client.request(method, path, json=body)
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == (
+        "Autonomous mode requires a custom Okta authorization server issuer "
+        "(https://<org>/oauth2/<id>). Use one, or set execution_mode to "
+        "delegated (on behalf of a user) or both"
+    )
+    assert table.row == row
+    table.create.assert_not_awaited()

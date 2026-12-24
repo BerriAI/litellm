@@ -206,6 +206,10 @@ def base_model_pricing_provider(base_model: str, custom_llm_provider: str | None
     no rates for it (e.g. chatgpt/ subscription rows) but the base model's own row does"""
     if custom_llm_provider is None or _declares_rates(cost_map_model_info(base_model, custom_llm_provider)):
         return None
+    return base_model_own_pricing_provider(base_model)
+
+
+def base_model_own_pricing_provider(base_model: str) -> str | None:
     own_model_info: Final = cost_map_model_info(base_model, None)
     if own_model_info is None or not _declares_rates(own_model_info):
         return None
@@ -636,6 +640,16 @@ def _rates_by_origin(entry: Mapping[str, object]) -> tuple[frozenset[str], froze
     registered: Final = entry.registered_fields if isinstance(entry, AliasedCostEntry) else frozenset[str]()
     rates: Final = frozenset(field for field, value in entry.items() if value is not None and _is_rate_field(field))
     return (rates & registered, rates - registered) if registered else (rates, frozenset())
+
+
+def deployment_rates_by_origin(
+    router_model_id: str | None, custom_pricing: bool | None
+) -> tuple[frozenset[str], frozenset[str]]:
+    """The rate fields under ``router_model_id``, split into those the deployment set and those the catalog set."""
+    entry: Final = (
+        raw_cost_map_entry(router_model_id) if custom_pricing is True and router_model_id is not None else None
+    )
+    return _rates_by_origin(entry) if entry is not None else (frozenset(), frozenset())
 
 
 def foreign_deployment_model_info(

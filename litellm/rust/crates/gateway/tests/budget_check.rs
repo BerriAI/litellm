@@ -26,9 +26,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 const KEY: &str = "sk-budgeted";
 const PRICED: &str = "anthropic/claude-haiku-5-5";
 const UNKNOWN: &str = "anthropic/claude-unlisted-9";
-/// The bundled cost map's row for this model has token prices but no `search_context_cost_per_query`
-/// (checked 2026-11-28), so the route prices a call to it only while the call searches nothing.
-const NO_SEARCH_PRICE: &str = "anthropic/claude-haiku-4-5-20251001";
+/// A row with token prices but no `search_context_cost_per_query`, installed into the gateway's
+/// cost map, so the route prices a call to it only while the call searches nothing.
+const NO_SEARCH_PRICE: &str = "anthropic/claude-gateway-no-search-price";
 
 /// Who answered a request: Python, over the reason `admit` gave, or the Rust app.
 #[derive(Debug, PartialEq)]
@@ -91,6 +91,20 @@ impl Gateway {
         let state = AppState::build(&config, &Environment::default())
             .await
             .unwrap();
+        if model == NO_SEARCH_PRICE {
+            let row = json!({group: {
+                "litellm_provider": "anthropic", "mode": "chat",
+                "input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06
+            }});
+            state.inference.install(
+                litellm_model_catalog::CostMap::read(
+                    row.to_string().as_bytes(),
+                    None,
+                    litellm_model_catalog::IntegrityLimits::UNCHECKED,
+                )
+                .unwrap(),
+            );
+        }
         let admit = Arc::new(Admit::new(
             &config,
             &state,

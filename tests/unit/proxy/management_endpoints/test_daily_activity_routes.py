@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
-from typing import Final
+from typing import Final, override
 from unittest.mock import AsyncMock
 
 import httpx
@@ -545,6 +545,9 @@ class _PrismaTable:
     async def find_unique(self, *, where: Mapping[str, object], **kwargs: object) -> object | None:
         return next((row for row in self._rows if _matches(row, where)), None)
 
+    async def group_by(self, *, by: Sequence[str], **kwargs: object) -> tuple[Mapping[str, object], ...]:
+        return tuple({column: getattr(row, column) for column in by} for row in self._rows)
+
 
 class _FailingPrismaTable:
     def __init__(self, failure: Exception) -> None:
@@ -615,7 +618,12 @@ def _prisma_client(**table_overrides: object) -> object:
             )
         ),
     )
-    db: Final = SimpleNamespace(**{**vars(default_tables), **table_overrides})
+    tables: Final = {**vars(default_tables), **table_overrides}
+
+    async def query_raw(sql: str, *params: object) -> tuple[Mapping[str, object], ...]:
+        raise RuntimeError(f"relation in {sql!r} does not exist on this connection's search_path")
+
+    db: Final = SimpleNamespace(**tables, query_raw=query_raw)
     return SimpleNamespace(db=db, writer_db=db)
 
 
@@ -1294,6 +1302,53 @@ def test_entity_routes_keep_spend_and_blank_the_alias_when_the_alias_lookup_hits
     assert failed.json()["metadata"] == healthy.json()["metadata"]
     assert healthy_metadata and set(map(str, healthy_metadata)) == {str(alias)}
     assert failed_metadata and set(map(str, failed_metadata)) == {str({})}
+
+
+def test_admin_gets_team_aliases_without_reading_whole_team_rows_when_the_team_filter_is_omitted() -> None:
+    class _WholeRowReadsFail(_PrismaTable):
+        @override
+        async def find_many(self, *, where: Mapping[str, object] | None = None, **kwargs: object) -> tuple[object, ...]:
+            if not where:
+                raise AssertionError("read every whole team row")
+            return await super().find_many(where=where, **kwargs)
+
+    teams: Final = tuple(
+        LiteLLM_TeamTable(team_id=team_id, team_alias=alias)
+        for team_id, alias in (("team-a", "Team A"), ("team-b", None))
+    )
+    with _daily_activity_test_client(
+        _FakeRepository(_seeded_activity()), _prisma_client(litellm_teamtable=_WholeRowReadsFail(teams))
+    ) as client:
+        response: Final = client.get("/team/daily/activity/aggregated", params=_DATE_PARAMS)
+
+    assert response.status_code == 200, response.text
+    entities: Final = tuple(
+        chain.from_iterable(result["breakdown"]["entities"].items() for result in response.json()["results"])
+    )
+    assert entities, response.text
+    assert {team_id: entity["metadata"] for team_id, entity in entities} == {
+        team_id: {"team_alias": alias}
+        for team_id, alias in (("team-a", "Team A"), ("team-b", None))
+        if team_id in dict(entities)
+    }, response.text
+
+
+def test_admin_gets_team_aliases_when_unqualified_sql_cannot_see_the_team_table() -> None:
+    teams: Final = (
+        LiteLLM_TeamTable(team_id="team-a", team_alias="Team A"),
+        LiteLLM_TeamTable(team_id="team-b", team_alias=None),
+    )
+    with _daily_activity_test_client(
+        _FakeRepository(_seeded_activity()), _prisma_client(litellm_teamtable=_PrismaTable(teams))
+    ) as client:
+        response: Final = client.get("/team/daily/activity/aggregated", params=_DATE_PARAMS)
+
+    assert response.status_code == 200, response.text
+    entities: Final = chain.from_iterable(
+        result["breakdown"]["entities"].items() for result in response.json()["results"]
+    )
+    aliases: Final = {team_id: entity["metadata"] for team_id, entity in entities}
+    assert aliases == {"team-a": {"team_alias": "Team A"}, "team-b": {"team_alias": None}}, response.text
 
 
 @_ENTITY_ALIAS_LOOKUPS
