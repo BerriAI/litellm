@@ -3,8 +3,9 @@ Handler for transforming responses api requests to litellm.completion requests
 """
 
 import sys
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cache, partial
 from types import MappingProxyType
 from typing import Final
 
@@ -15,10 +16,11 @@ import litellm
 from litellm.caching.caching import responses_input_message_count, with_caller_message_count
 from litellm.exceptions import UnknownPreviousResponseError, UnresolvablePreviousResponseError
 from litellm.litellm_core_utils.allowed_tools_tool_choice import unenforced_allowed_tools_tool_choice
-from litellm.litellm_core_utils.core_helpers import attribute_or_none, drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, drops_unsupported_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.model_param_helper import embeds_thought_signature_in_tool_call_id
 from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message, is_present_non_string
+from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.responses.additional_tools import HoistedAdditionalTools, hoist_additional_tools
 from litellm.responses.bridge_check import str_keyed_mapping
 from litellm.responses.litellm_completion_transformation.client_tool_search import bridge_client_tool_search
@@ -135,6 +137,32 @@ def _invalid_previous_response_id(
     )
 
 
+_THINKING_PARAMS: Final = ("thinking", "reasoning_effort")
+
+
+def _thinking_params(completion_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    extra_body: Final = as_str_mapping(completion_kwargs.get("extra_body")) or {}
+    return MappingProxyType(
+        {
+            name: value
+            for name in _THINKING_PARAMS
+            if (value := completion_kwargs.get(name, extra_body.get(name))) is not None
+        }
+    )
+
+
+def _request_thinks(completion_kwargs: Mapping[str, object]) -> Callable[[], bool]:
+    provider: Final = completion_kwargs.get("custom_llm_provider")
+    return cache(
+        partial(
+            AnthropicModelInfo.will_think,
+            str(completion_kwargs.get("model") or ""),
+            provider if isinstance(provider, str) else "",
+            _thinking_params(completion_kwargs),
+        )
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _BridgedRequest:
     input: str | ResponseInputParam
@@ -151,6 +179,7 @@ def _bridged_reply(
     litellm_metadata: object,
     tool_call_provider_fields: bool,
     summarizes_into_compaction: bool,
+    request_thinks: Callable[[], bool],
     earlier_searches: Sequence[Mapping[str, object]] = (),
 ) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
     if isinstance(completion_response, ModelResponse):
@@ -163,6 +192,7 @@ def _bridged_reply(
             request_input=request_input,
             responses_api_request=responses_api_request,
             earlier_searches=earlier_searches,
+            request_thinks=request_thinks,
         )
     if isinstance(completion_response, litellm.CustomStreamWrapper):
         return LiteLLMCompletionStreamingIterator(
@@ -177,6 +207,7 @@ def _bridged_reply(
                 CompactionSummaryStream(llm_provider=custom_llm_provider) if summarizes_into_compaction else None
             ),
             earlier_searches=earlier_searches,
+            request_thinks=request_thinks,
         )
     raise ValueError(f"Unexpected response type: {type(completion_response)}")
 
@@ -311,14 +342,15 @@ class LiteLLMCompletionTransformationHandler:
                 previous_response_client_ids or (previous_response_id,), model, custom_llm_provider
             )
         _log_full_tool_names(request_kwargs, echoed_request, bridged_input)
+        completion_kwargs: Final[Mapping[str, object]] = {
+            **request_kwargs,
+            **litellm_completion_request,
+            **with_caller_message_count(request_kwargs, responses_input_message_count(input)),
+            "_skip_responses_api_bridge": True,
+        }
         with error_param_named_as_a_responses_field(request_kwargs, bridged_request):
             litellm_completion_response: Final[ModelResponse | litellm.CustomStreamWrapper] = litellm.completion(
-                **{
-                    **request_kwargs,
-                    **litellm_completion_request,
-                    **with_caller_message_count(request_kwargs, responses_input_message_count(input)),
-                    "_skip_responses_api_bridge": True,
-                },
+                **completion_kwargs
             )
         return _bridged_reply(
             litellm_completion_response,
@@ -329,6 +361,7 @@ class LiteLLMCompletionTransformationHandler:
             litellm_metadata=request_kwargs.get("litellm_metadata"),
             tool_call_provider_fields=not embeds_thought_signature_in_tool_call_id(request_kwargs),
             summarizes_into_compaction=summarizes,
+            request_thinks=_request_thinks(completion_kwargs),
         )
 
     async def _async_response_api_handler_after_earlier_searches(
@@ -435,5 +468,6 @@ class LiteLLMCompletionTransformationHandler:
             litellm_metadata=request_kwargs.get("litellm_metadata"),
             tool_call_provider_fields=not embeds_thought_signature_in_tool_call_id(request_kwargs),
             summarizes_into_compaction=summarizes_into_compaction,
+            request_thinks=_request_thinks(completion_kwargs),
             earlier_searches=hosted_searches_sent(completion_request.get("messages")) if previous_response_id else (),
         )

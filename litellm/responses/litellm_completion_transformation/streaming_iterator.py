@@ -1,6 +1,6 @@
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from itertools import filterfalse
 from types import MappingProxyType
 from typing import Final, Protocol, cast
@@ -36,6 +36,7 @@ from litellm.responses.litellm_completion_transformation.code_execution_steps im
     blocks_in_written_order,
     code_execution_positions,
     code_execution_steps,
+    thinking_not_requested,
 )
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_output_item
 from litellm.responses.litellm_completion_transformation.compaction_trigger import CompactionSummaryStream
@@ -233,8 +234,10 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         tool_call_provider_fields: bool = False,
         compaction_summary: CompactionSummaryStream | None = None,
         earlier_searches: Sequence[Mapping[str, object]] = (),
+        request_thinks: Callable[[], bool] = thinking_not_requested,
     ):
         self.model: str = model
+        self._request_thinks: Final = request_thinks
         self.earlier_searches: Final = earlier_searches
         self.async_stream_cleanup = AsyncStreamCleanup()  # pyright: ignore[reportGeneralTypeIssues]  # the parent __init__ that sets it never runs
         self.litellm_custom_stream_wrapper: litellm.CustomStreamWrapper = litellm_custom_stream_wrapper
@@ -1285,7 +1288,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             self._open_reasoning_code_steps = (*self._open_reasoning_code_steps, step_id)
             self._record_streamed_code_steps((step_id,))
             return
-        if self.sent_content_part_added_event and thinking_offset > 0:
+        if self.sent_content_part_added_event and (thinking_offset > 0 or self._request_thinks()):
             self._close_open_message()
             self._unplaced_code_steps = (step_id,)
             self._unplaced_code_steps_follow_text = True
@@ -2184,6 +2187,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 ),
                 responses_api_request=self.responses_api_request,
                 earlier_searches=self.earlier_searches,
+                request_thinks=self._request_thinks,
             )
         )
         partial: Final = self._with_encoded_response_id(
@@ -2209,6 +2213,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     chat_completion_response=self._split_where_the_stream_split(litellm_model_response),
                     responses_api_request=self.responses_api_request,
                     earlier_searches=self.earlier_searches,
+                    request_thinks=self._request_thinks,
                 )
             )
 

@@ -3365,3 +3365,151 @@ async def test_a_cached_claude_turn_replayed_as_one_chunk_completes_with_the_ite
         if item.type != "code_interpreter_call"
     ]
     assert [item.type for item in completed if item.type != "code_interpreter_call"] == ["reasoning", "message"]
+
+
+class _ScriptedClaudeStream:
+    def __init__(self, written: tuple[dict[str, object], ...]) -> None:
+        self._written: Final = written
+        self.request_bodies: tuple[dict[str, object], ...] = ()
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        self.request_bodies = (*self.request_bodies, body)
+        if body.get("stream"):
+            events: Final = _claude_stream_events(self._written)
+            return httpx.Response(
+                200,
+                content="".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode(),
+                headers={"content-type": "text/event-stream"},
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_follow_up",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-6",
+                "content": [_written_text("42 in stock.")],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 60, "output_tokens": 5},
+            },
+            request=request,
+        )
+
+
+async def _streamed_claude_turn(
+    server: _ScriptedClaudeStream, model: str, reasoning: dict[str, object] | None
+) -> tuple[list[BaseLiteLLMOpenAIResponseObject], dict[str, object]]:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    request: Final = {
+        "model": model,
+        "api_key": "anthropic-test-key",
+        "tools": _CODE_EXECUTION_REQUEST["tools"],
+        **({} if reasoning is None else {"reasoning": reasoning}),
+        "store": False,
+        "client": AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+    }
+    stream: Final = await litellm.aresponses(
+        input=[{"role": "user", "content": "Compute 37 * 91 + 12 with code, then look up SKU-<result>."}],
+        stream=True,
+        **request,
+    )
+    return [event async for event in stream], request
+
+
+_SCRIPT_RUN_BETWEEN_TEXTS_BEFORE_THINKING: Final = (
+    _written_text("Creating the script. "),
+    *_script_created("write"),
+    _written_text("Running it. "),
+    _bash_run("run", "python3 /tmp/calc.py"),
+    _bash_run_result("run", "3379\n"),
+    _signed_thinking("sig-check"),
+    _signed_thinking("sig-plan-lookup"),
+    _STREAMED_INVENTORY_LOOKUP,
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "reasoning", "written"),
+    [
+        pytest.param(
+            "anthropic/claude-opus-5-6",
+            {"effort": "high"},
+            _SCRIPT_RUN_BETWEEN_TEXTS_BEFORE_THINKING,
+            id="reasoning-effort-set",
+        ),
+        pytest.param(
+            "anthropic/claude-fable-5-2",
+            None,
+            _SCRIPT_RUN_BETWEEN_TEXTS_BEFORE_THINKING,
+            id="model-thinks-by-default",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            {"effort": "high"},
+            (
+                _written_text("Let me compute it. "),
+                _bash_run("calc", "echo $((37 * 91 + 12))"),
+                _bash_run_result("calc", "3379\n"),
+                _written_text("It is 3379."),
+                _STREAMED_INVENTORY_LOOKUP,
+            ),
+            id="reasoning-effort-set-and-no-thinking-written",
+        ),
+    ],
+)
+async def test_a_streamed_code_step_between_texts_of_a_turn_asked_to_think_goes_back_where_claude_wrote_it(
+    model: str, reasoning: dict[str, object] | None, written: tuple[dict[str, object], ...]
+) -> None:
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+    assert reasoning is not None or AnthropicModelInfo.will_think(model.removeprefix("anthropic/"), "anthropic", {}), (
+        f"the cost map no longer marks {model} as thinking by default"
+    )
+    server: Final = _ScriptedClaudeStream(written)
+
+    events, request = await _streamed_claude_turn(server, model, reasoning)
+
+    done_items: Final = sorted(
+        ((event.output_index, event.item) for event in events if event.type == "response.output_item.done"),
+        key=lambda done: done[0],
+    )
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    assert [(item.id, item.type, getattr(item, "encrypted_content", None)) for _, item in done_items] == [
+        (item.id, item.type, getattr(item, "encrypted_content", None))
+        for item in completed
+        if item.type != "code_interpreter_call"
+    ]
+    await litellm.aresponses(
+        input=[
+            {"role": "user", "content": "Compute 37 * 91 + 12 with code, then look up SKU-<result>."},
+            *(item.model_dump(exclude_none=True) for item in completed),
+            {"type": "function_call_output", "call_id": "toolu_inventory", "output": "42 units"},
+        ],
+        **request,
+    )
+    assert server.request_bodies[1]["messages"][1] == {"role": "assistant", "content": list(written)}
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_code_execution_turn_of_a_request_that_does_not_think_keeps_one_message() -> None:
+    server: Final = _ScriptedClaudeStream(
+        (
+            _written_text("Let me compute it. "),
+            _bash_run("calc", "echo $((37 * 91 + 12))"),
+            _bash_run_result("calc", "3379\n"),
+            _written_text("It is 3379."),
+        )
+    )
+
+    events, _ = await _streamed_claude_turn(server, "anthropic/claude-sonnet-4-6", None)
+
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    assert [
+        (item.type, [part.text for part in item.content] if item.type == "message" else item.id) for item in completed
+    ] == [("message", ["Let me compute it. It is 3379."]), ("code_interpreter_call", "srvtoolu_calc")]
+    assert [event.item.type for event in events if event.type == "response.output_item.done"] == ["message"]

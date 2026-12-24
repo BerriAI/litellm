@@ -16,16 +16,19 @@ JSON array of thinking blocks on the response side.
 import json
 from collections.abc import Mapping, Sequence
 from itertools import chain
+from types import MappingProxyType
 from typing import Final
 
 import httpx
 import pytest
 
 import litellm
+from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
+from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.utils import Message
 
 
@@ -954,6 +957,7 @@ _CODE_EXECUTION_TOOLS: Final = [
     },
 ]
 _CALCULATION: Final = {"role": "user", "content": "Compute 37 * 91 + 12 with code, then look up SKU-<result>."}
+_HIGH_EFFORT: Final = MappingProxyType({"effort": "high"})
 _CLAUDE_CODE_EXECUTION_TURNS: Final = (
     pytest.param(
         (
@@ -1052,8 +1056,9 @@ _CLAUDE_CODE_EXECUTION_TURNS: Final = (
 
 
 class _ScriptedClaudeTurn:
-    def __init__(self, written: Sequence[Mapping[str, object]]) -> None:
+    def __init__(self, written: Sequence[Mapping[str, object]], stop_reason: str = "tool_use") -> None:
         self._written: Final = written
+        self._stop_reason: Final = stop_reason
         self.request_bodies: tuple[Mapping[str, object], ...] = ()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -1067,7 +1072,7 @@ class _ScriptedClaudeTurn:
                 "model": "claude-opus-5-6",
                 "content": list(self._written),
                 "container": {"id": "container_calc", "expires_at": "2026-12-24T00:00:00Z"},
-                "stop_reason": "tool_use",
+                "stop_reason": self._stop_reason,
                 "stop_sequence": None,
                 "usage": {"input_tokens": 40, "output_tokens": 30},
             },
@@ -1075,12 +1080,16 @@ class _ScriptedClaudeTurn:
         )
 
 
-async def _claude_turn_then_follow_up(server: _ScriptedClaudeTurn) -> Sequence[object]:
+async def _claude_turn_then_follow_up(
+    server: _ScriptedClaudeTurn,
+    model: str = "anthropic/claude-opus-5-6",
+    reasoning: Mapping[str, object] | None = _HIGH_EFFORT,
+) -> Sequence[object]:
     request: Final = {
-        "model": "anthropic/claude-opus-5-6",
+        "model": model,
         "api_key": "anthropic-test-key",
         "tools": _CODE_EXECUTION_TOOLS,
-        "reasoning": {"effort": "high"},
+        **({} if reasoning is None else {"reasoning": reasoning}),
         "include": ["reasoning.encrypted_content"],
         "store": False,
         "client": AsyncHTTPHandler(transport=httpx.MockTransport(server)),
@@ -1111,25 +1120,100 @@ async def test_a_claude_turn_with_code_execution_goes_back_to_anthropic_in_the_o
     assert follow_up[1] == {"role": "assistant", "content": list(written)}, json.dumps(follow_up[1])
 
 
+_CODE_RUN_BETWEEN_TEXTS_BEFORE_THINKING: Final = (
+    _text("Creating the script. "),
+    _editor_create("write"),
+    _editor_created("write"),
+    _text("Running it. "),
+    _bash("run", "python3 /tmp/calc.py"),
+    _bash_result("run", "3379\n"),
+    _thinking("sig-check"),
+    _thinking("sig-plan-lookup"),
+    _INVENTORY_LOOKUP,
+)
+
+
 @pytest.mark.asyncio
-async def test_a_claude_turn_with_code_execution_and_no_thinking_keeps_its_output() -> None:
+@pytest.mark.parametrize(
+    ("model", "reasoning", "written"),
+    [
+        pytest.param(
+            "anthropic/claude-opus-5-6",
+            _HIGH_EFFORT,
+            _CODE_RUN_BETWEEN_TEXTS_BEFORE_THINKING,
+            id="reasoning-effort-set",
+        ),
+        pytest.param(
+            "anthropic/claude-fable-5-2",
+            None,
+            _CODE_RUN_BETWEEN_TEXTS_BEFORE_THINKING,
+            id="model-thinks-by-default",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            _HIGH_EFFORT,
+            (
+                _text("Let me compute it. "),
+                _bash("calc", "echo $((37 * 91 + 12))"),
+                _bash_result("calc", "3379\n"),
+                _text("It is 3379."),
+                _INVENTORY_LOOKUP,
+            ),
+            id="reasoning-effort-set-and-no-thinking-written",
+        ),
+    ],
+)
+async def test_a_code_step_between_texts_of_a_turn_asked_to_think_goes_back_where_claude_wrote_it(
+    model: str, reasoning: Mapping[str, object] | None, written: tuple[dict[str, object], ...]
+) -> None:
+    assert reasoning is not None or AnthropicModelInfo.will_think(model.removeprefix("anthropic/"), "anthropic", {}), (
+        f"the cost map no longer marks {model} as thinking by default"
+    )
+    server: Final = _ScriptedClaudeTurn(written)
+
+    await _claude_turn_then_follow_up(server, model, reasoning)
+
+    assert server.request_bodies[1]["messages"][1] == {"role": "assistant", "content": list(written)}, json.dumps(
+        server.request_bodies[1]["messages"][1]
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_code_execution_turn_of_a_request_that_does_not_think_keeps_the_output_it_had() -> None:
     server: Final = _ScriptedClaudeTurn(
         (
             _text("Let me compute it. "),
             _bash("calc", "echo $((37 * 91 + 12))"),
             _bash_result("calc", "3379\n"),
             _text("It is 3379."),
-            _INVENTORY_LOOKUP,
-        )
+        ),
+        stop_reason="end_turn",
     )
 
-    output: Final = await _claude_turn_then_follow_up(server)
+    output: Final = await _claude_turn_then_follow_up(server, "anthropic/claude-sonnet-4-6", None)
 
-    assert [getattr(item, "type", None) for item in output] == ["message", "code_interpreter_call", "function_call"]
-    assert server.request_bodies[1]["messages"][1] == {
-        "role": "assistant",
-        "content": [_text("Let me compute it. It is 3379."), _INVENTORY_LOOKUP],
-    }
+    message_id: Final = getattr(output[0], "id", "")
+    assert message_id.startswith("msg_")
+    assert [item.model_dump() for item in output] == [
+        {
+            "id": message_id,
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "phase": None,
+            "content": [{"type": "output_text", "text": "Let me compute it. It is 3379.", "annotations": []}],
+        },
+        {
+            "id": "srvtoolu_calc",
+            "type": "code_interpreter_call",
+            "status": "completed",
+            "code": "echo $((37 * 91 + 12))",
+            "container_id": ResponsesAPIRequestUtils.build_container_id(
+                custom_llm_provider="anthropic", model_id=None, container_id="container_calc"
+            ),
+            "outputs": [{"type": "logs", "logs": "3379\n"}],
+        },
+    ]
 
 
 def _bridged_reasoning_item(model: str, written: Sequence[Mapping[str, object]]) -> Sequence[object]:
