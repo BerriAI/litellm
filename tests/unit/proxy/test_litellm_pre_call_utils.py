@@ -837,6 +837,29 @@ def test_metadata_string_nested_too_deep_answers_400_at_the_auth_tag_strip(field
     assert exc_info.value.message == f"Invalid '{field}': nested deeper than 1024 levels"
 
 
+def _stdlib_parser_out_of_stack(_text: str) -> object:
+    raise RecursionError("maximum recursion depth exceeded while decoding a JSON object from a unicode string")
+
+
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_metadata_string_within_the_limit_that_the_stdlib_parser_cannot_decode_is_refused_without_naming_the_limit(
+    field, monkeypatch
+):
+    """Before Python 3.12 ``json.loads`` runs out of stack at about 994 levels, under the 1024-level limit. Whether
+    it does depends on the stack depth at the call, so the string is refused wherever that happens: a string the
+    tag strip skipped could still decode later, with its system tags and banned fields intact."""
+    within_limit: Final = '{"a":' * 1000 + "1" + "}" * 1000
+    monkeypatch.setattr(json, "loads", _stdlib_parser_out_of_stack)
+
+    with pytest.raises(ProxyException) as refused:
+        strip_caller_system_tags({"model": "gpt-4o", "input": "hi", field: within_limit})
+
+    assert (refused.value.code, refused.value.message) == (
+        "400",
+        f"Invalid '{field}': nested too deep for this Python version to decode",
+    )
+
+
 @pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
 def test_client_set_user_api_key_fields_are_dropped_from_a_metadata_json_string(field):
     data: Final[dict[str, object]] = {field: json.dumps({"user_api_key_team_id": "forged", "kept": 1})}
