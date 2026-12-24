@@ -1957,6 +1957,104 @@ async fn a_context_window_error_takes_its_own_chain_only_when_the_group_matches(
     assert_eq!(response.deployment_id, expected);
 }
 
+#[rstest]
+#[case::context_window_sentinel_blocks_every_chain(
+    FailureKind::ContextWindowExceeded,
+    json!({"context_window_fallbacks": [{"__no_fallback__": []}]}),
+    Err(FailureKind::ContextWindowExceeded)
+)]
+#[case::content_policy_sentinel_blocks_every_chain(
+    FailureKind::ContentPolicyViolation,
+    json!({"content_policy_fallbacks": [{"__no_fallback__": []}]}),
+    Err(FailureKind::ContentPolicyViolation)
+)]
+#[case::a_matched_chain_wins_over_the_sentinel(
+    FailureKind::ContextWindowExceeded,
+    json!({"context_window_fallbacks": [{"__no_fallback__": []}, {"primary": ["context"]}]}),
+    Ok("c1")
+)]
+#[case::a_star_chain_wins_over_the_sentinel(
+    FailureKind::ContextWindowExceeded,
+    json!({"context_window_fallbacks": [{"__no_fallback__": []}, {"*": ["context"]}]}),
+    Ok("c1")
+)]
+#[case::a_non_empty_sentinel_entry_is_an_ordinary_unmatched_rule(
+    FailureKind::ContextWindowExceeded,
+    json!({"context_window_fallbacks": [{"__no_fallback__": ["context"]}]}),
+    Ok("p2")
+)]
+#[case::the_sentinel_does_not_block_a_generic_error(
+    FailureKind::InternalServer,
+    json!({
+        "context_window_fallbacks": [{"__no_fallback__": []}],
+        "content_policy_fallbacks": [{"__no_fallback__": []}],
+    }),
+    Ok("p2")
+)]
+#[tokio::test]
+async fn an_explicit_no_fallback_entry_opts_the_error_class_out_of_fallbacks(
+    #[case] kind: FailureKind,
+    #[case] error_specific: Value,
+    #[case] expected: Result<&str, FailureKind>,
+) {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![failure(kind, 400)]));
+    let mut dynamic = json!({"fallbacks": [{"primary": ["backup"]}]});
+    dynamic
+        .as_object_mut()
+        .unwrap()
+        .extend(error_specific.as_object().unwrap().clone());
+    let router = router(tiers(true), dynamic, host.clone());
+    let outcome = router.call(Op::from("acompletion"), request()).await;
+    assert_eq!(
+        outcome
+            .as_ref()
+            .map(|response| response.deployment_id.as_str())
+            .map_err(|error| match error {
+                Error::Attempt { failure, .. } => failure.kind,
+                other => panic!("unexpected error {other:?}"),
+            }),
+        expected
+    );
+    if expected.is_err() {
+        assert_eq!(host.selected(), ["p1"]);
+    }
+}
+
+#[rstest]
+#[case::with_the_sentinel_the_walk_ends_at_the_rejection(true, Err(FailureKind::ContentPolicyViolation), vec!["p1", "b1"])]
+#[case::without_it_the_walk_continues(false, Ok("c1"), vec!["p1", "b1", "c1"])]
+#[tokio::test]
+async fn a_no_fallback_rejection_on_a_fallback_hop_ends_the_walk(
+    #[case] sentinel: bool,
+    #[case] expected: Result<&str, FailureKind>,
+    #[case] selected: Vec<&str>,
+) {
+    let host = Arc::new(ScriptedHost::scripted(vec![
+        ("primary", vec![server_error()]),
+        (
+            "backup",
+            vec![failure(FailureKind::ContentPolicyViolation, 400)],
+        ),
+    ]));
+    let mut dynamic = json!({"fallbacks": [{"primary": ["backup", "context"]}]});
+    if sentinel {
+        dynamic["content_policy_fallbacks"] = json!([{"__no_fallback__": []}]);
+    }
+    let router = router(tiers(false), dynamic, host.clone());
+    let outcome = router.call(Op::from("acompletion"), request()).await;
+    assert_eq!(
+        outcome
+            .as_ref()
+            .map(|response| response.deployment_id.as_str())
+            .map_err(|error| match error {
+                Error::Attempt { failure, .. } => failure.kind,
+                other => panic!("unexpected error {other:?}"),
+            }),
+        expected
+    );
+    assert_eq!(host.selected(), selected);
+}
+
 /// A 100 token prompt for `primary`, whose only deployment has a 50 token window.
 #[rstest]
 #[case::by_its_own_chain(json!({"context_window_fallbacks": [{"primary": ["context"]}]}), Ok("c1"))]
