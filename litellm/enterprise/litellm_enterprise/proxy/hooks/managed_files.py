@@ -574,8 +574,18 @@ def _creator_team_routing(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, obj
     return MappingProxyType({} if team_id is None else {"litellm_metadata": {"user_api_key_team_id": team_id}})
 
 
-async def _cancel_at_provider(provider_batch_id: str, custom_llm_provider: str, settings: Mapping[str, object]) -> None:
-    await acancel_batch(
+_FINISHED_BATCH_STATUSES: Final = frozenset({"completed", "finalizing"})
+
+
+def _finished_before_the_cancel(answer: object) -> str | None:
+    status: Final[object] = getattr(answer, "status", None)
+    return f"the provider already finished the batch ({status})" if status in _FINISHED_BATCH_STATUSES else None
+
+
+async def _cancel_at_provider(
+    provider_batch_id: str, custom_llm_provider: str, settings: Mapping[str, object]
+) -> LiteLLMBatch:
+    return await acancel_batch(
         batch_id=provider_batch_id,
         model=None,
         custom_llm_provider=custom_llm_provider,
@@ -594,8 +604,9 @@ async def _cancel_model_batch(batch: _ModelBatch, data: Mapping[str, object]) ->
     custom_llm_provider: Final = None if credentials is None else credentials.get("custom_llm_provider")
     if credentials is None or not isinstance(custom_llm_provider, str):
         return f"no deployment for model {batch.model}"
-    await _cancel_at_provider(batch.provider_batch_id, custom_llm_provider, {**data, **credentials})
-    return None
+    return _finished_before_the_cancel(
+        await _cancel_at_provider(batch.provider_batch_id, custom_llm_provider, {**data, **credentials})
+    )
 
 
 async def _send_cancel(
@@ -603,25 +614,28 @@ async def _send_cancel(
 ) -> str | None:
     match batch:
         case _DeploymentBatch():
-            await batch.llm_router.acancel_batch(
-                model=batch.deployment_id,
-                batch_id=batch.provider_batch_id,
-                **_request_settings(data),
-                **_creator_team_routing(user_api_key_dict),
+            return _finished_before_the_cancel(
+                await batch.llm_router.acancel_batch(
+                    model=batch.deployment_id,
+                    batch_id=batch.provider_batch_id,
+                    **_request_settings(data),
+                    **_creator_team_routing(user_api_key_dict),
+                )
             )
         case _ModelBatch():
             return await _cancel_model_batch(batch, data)
         case _ProviderBatch():
-            await _cancel_at_provider(
-                batch.provider_batch_id,
-                batch.custom_llm_provider,
-                await _provider_credentials(llm_router, user_api_key_dict, batch.custom_llm_provider, data),
+            return _finished_before_the_cancel(
+                await _cancel_at_provider(
+                    batch.provider_batch_id,
+                    batch.custom_llm_provider,
+                    await _provider_credentials(llm_router, user_api_key_dict, batch.custom_llm_provider, data),
+                )
             )
         case _UnroutableBatch():
             return "no deployment or provider to send the cancel to"
         case _:
             assert_never(batch)
-    return None
 
 
 def _aws_response_field(error: Exception, section: str, field: str) -> object:

@@ -5985,6 +5985,15 @@ _BATCH_DEPLOYMENT_ID: Final = "batch-deployment-123"
 _UNSAVED_BATCH_DB_ERROR: Final = "simulated DB write failure on LiteLLM_ManagedObjectTable"
 
 
+_ENV_OPENAI_KEY: Final = "env-openai-key-placeholder"
+_REQUEST_OPENAI_KEY: Final = "request-openai-key-placeholder"
+_STORED_OPENAI_KEY: Final = "stored-openai-key-placeholder"
+_TEAM_OPENAI_KEY: Final = "team-openai-key-placeholder"
+_TEAM_B_OPENAI_KEY: Final = "team-b-openai-key-placeholder"
+_DEPLOYMENT_OPENAI_KEY: Final = "deployment-openai-key-placeholder"
+_OTHER_DEPLOYMENT_OPENAI_KEY: Final = "other-deployment-openai-key-placeholder"
+
+
 def _two_deployment_batch_router():
     from litellm import Router
 
@@ -5992,12 +6001,12 @@ def _two_deployment_batch_router():
         model_list=[
             {
                 "model_name": "gpt-4o-team-alias",
-                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test-key", "api_base": _OPENAI_API_BASE},
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": _DEPLOYMENT_OPENAI_KEY, "api_base": _OPENAI_API_BASE},
                 "model_info": {"id": _BATCH_DEPLOYMENT_ID},
             },
             {
                 "model_name": "other-batch-model",
-                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-other-key", "api_base": _OTHER_API_BASE},
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": _OTHER_DEPLOYMENT_OPENAI_KEY, "api_base": _OTHER_API_BASE},
                 "model_info": {"id": "other-deployment-456"},
             },
         ],
@@ -6202,7 +6211,7 @@ async def test_post_call_batch_create_sends_a_failing_provider_cancel_exactly_tw
     async def _no_pause(_: float) -> None:
         return None
 
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-key")
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
     cancel_route: Final = _provider_batch_cancel_route(504)
 
     await _client_error_of_unsaved_batch_create(
@@ -6224,10 +6233,10 @@ async def test_post_call_batch_create_cancels_a_provider_only_batch_with_the_sto
     import litellm
     from litellm.types.utils import CredentialItem
 
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-key")
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
     cancel_route: Final = _provider_batch_cancel_route(200)
     stored: Final = CredentialItem(
-        credential_name="stored-openai", credential_info={}, credential_values={"api_key": "sk-stored-key"}
+        credential_name="stored-openai", credential_info={}, credential_values={"api_key": _STORED_OPENAI_KEY}
     )
 
     with patch.object(litellm, "credential_list", [stored]):
@@ -6241,7 +6250,7 @@ async def test_post_call_batch_create_cancels_a_provider_only_batch_with_the_sto
     assert client_error.message == (
         "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request."
     )
-    assert [call.request.headers["authorization"] for call in cancel_route.calls] == ["Bearer sk-stored-key"]
+    assert [call.request.headers["authorization"] for call in cancel_route.calls] == [f"Bearer {_STORED_OPENAI_KEY}"]
 
 
 @pytest.mark.asyncio
@@ -6253,7 +6262,7 @@ async def test_post_call_batch_create_sends_the_cancel_once_more_after_a_dropped
     async def _no_pause(_: float) -> None:
         return None
 
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-key")
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
     cancel_route: Final = respx.post(f"{_OPENAI_API_BASE}/batches/{RAW_PROVIDER_BATCH_ID}/cancel").mock(
         side_effect=[httpx.ConnectError("connection dropped"), _cancel_answer(200)]
     )
@@ -6269,6 +6278,21 @@ async def test_post_call_batch_create_sends_the_cancel_once_more_after_a_dropped
         2,
         "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_create_does_not_ask_for_a_retry_when_the_batch_finished_before_the_cancel():
+    finished: Final = {**_cancel_answer(200).json(), "status": "completed"}
+    cancel_route: Final = respx.post(f"{_OPENAI_API_BASE}/batches/{RAW_PROVIDER_BATCH_ID}/cancel").respond(200, json=finished)
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        _two_deployment_batch_router(), RAW_PROVIDER_BATCH_ID, _MANAGED_INPUT_FILE_BATCH
+    )
+
+    assert cancel_route.call_count == 1
+    assert (client_error.message, client_error.headers.get("x-should-retry")) == (_NOT_CANCELLED_FOR_A_USER, "false")
 
 
 class _RouterWhoseCancelAnswers:
@@ -6373,7 +6397,7 @@ async def test_post_call_batch_create_cancels_an_encoded_provider_batch_id_on_th
         )
 
     assert cancel_route.call_count == 1
-    assert cancel_route.calls.last.request.headers["authorization"] == "Bearer sk-test-key"
+    assert cancel_route.calls.last.request.headers["authorization"] == f"Bearer {_DEPLOYMENT_OPENAI_KEY}"
     assert client_error.message == (
         "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request."
     )
@@ -6384,7 +6408,7 @@ def _team_openai_router() -> Router:
         model_list=[
             {
                 "model_name": "team-a-openai",
-                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-team-key", "api_base": _OTHER_API_BASE},
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": _TEAM_OPENAI_KEY, "api_base": _OTHER_API_BASE},
                 "model_info": {"id": "team-a-openai-deployment", "team_id": "team_a"},
             },
         ],
@@ -6396,9 +6420,9 @@ def _team_openai_router() -> Router:
 @pytest.mark.parametrize(
     ("llm_router", "request_credentials", "api_base", "authorization"),
     [
-        (None, {"api_key": "sk-request-key", "api_base": _OPENAI_API_BASE}, _OPENAI_API_BASE, "Bearer sk-request-key"),
-        (_team_openai_router(), {}, _OTHER_API_BASE, "Bearer sk-team-key"),
-        (None, {"api_base": _OTHER_API_BASE}, _OTHER_API_BASE, "Bearer sk-env-key"),
+        (None, {"api_key": _REQUEST_OPENAI_KEY, "api_base": _OPENAI_API_BASE}, _OPENAI_API_BASE, f"Bearer {_REQUEST_OPENAI_KEY}"),
+        (_team_openai_router(), {}, _OTHER_API_BASE, f"Bearer {_TEAM_OPENAI_KEY}"),
+        (None, {"api_base": _OTHER_API_BASE}, _OTHER_API_BASE, f"Bearer {_ENV_OPENAI_KEY}"),
     ],
     ids=["request-credentials", "team-deployment-credentials", "request-api-base-with-env-key"],
 )
@@ -6410,7 +6434,7 @@ async def test_post_call_batch_create_cancels_a_provider_only_batch_with_the_cre
     authorization: str,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-key")
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
     cancel_route: Final = _provider_batch_cancel_route(200, api_base=api_base)
 
     client_error: Final = await _client_error_of_unsaved_batch_create(
@@ -6432,7 +6456,7 @@ def _router_with_another_teams_openai_deployment() -> Router:
         model_list=[
             {
                 "model_name": "team-b-openai",
-                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-team-b-key", "api_base": _OTHER_API_BASE},
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": _TEAM_B_OPENAI_KEY, "api_base": _OTHER_API_BASE},
                 "model_info": {"id": "team-b-openai-deployment", "team_id": "team_b"},
             },
         ],
@@ -6450,11 +6474,11 @@ async def test_post_call_batch_create_cancels_a_provider_only_batch_at_its_provi
         _router_with_another_teams_openai_deployment(),
         RAW_PROVIDER_BATCH_ID,
         {BATCH_CREATE_PROVIDER_HIDDEN_PARAM: "openai", "model_id": "team-b-openai-deployment"},
-        {**_BATCH_CREATE_REQUEST, "api_key": "sk-request-key", "api_base": _OPENAI_API_BASE},
+        {**_BATCH_CREATE_REQUEST, "api_key": _REQUEST_OPENAI_KEY, "api_base": _OPENAI_API_BASE},
         )
 
     assert (provider_cancel.call_count, deployment_cancel.call_count) == (1, 0)
-    assert provider_cancel.calls.last.request.headers["authorization"] == "Bearer sk-request-key"
+    assert provider_cancel.calls.last.request.headers["authorization"] == f"Bearer {_REQUEST_OPENAI_KEY}"
     assert client_error.message == (
         "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request."
     )
@@ -6510,7 +6534,7 @@ _REQUEST_OPENAI_SETTINGS: Final = MappingProxyType(
 async def test_post_call_batch_create_cancels_in_the_organization_and_project_the_create_used(
     batch_id: str, hidden_params: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
 ):
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-key")
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
     cancel_route: Final = _provider_batch_cancel_route(200)
 
     client_error: Final = await _client_error_of_unsaved_batch_create(
@@ -6577,7 +6601,7 @@ async def test_post_call_batch_create_save_failure_logs_no_failed_call_and_alert
                 "litellm_call_id": "batch-create-call",
             },
             original_exception=raised.value,
-            user_api_key_dict=UserAPIKeyAuth(request_route="/v1/batches", api_key="sk-test-key"),
+            user_api_key_dict=UserAPIKeyAuth(request_route="/v1/batches", api_key=_DEPLOYMENT_OPENAI_KEY),
         )
         await asyncio.sleep(0)
 

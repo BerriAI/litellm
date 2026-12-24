@@ -32,6 +32,7 @@ cannot drift without a test failure.
 import base64
 import json
 import logging
+import os
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -1525,7 +1526,7 @@ async def test_create__provider_fallback_cancels_the_provider_batch_when_its_row
         await call_create(harness, user=TEAM_A_KEY)
 
     assert cancel_route.call_count == 1
-    assert cancel_route.calls.last.request.headers["authorization"] == "Bearer sk-env-openai"
+    assert cancel_route.calls.last.request.headers["authorization"] == f"Bearer {os.environ['OPENAI_API_KEY']}"
     assert (exc.value.code, exc.value.message) == (
         "500",
         "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
@@ -1566,7 +1567,7 @@ async def test_create__model_routed_batch_is_cancelled_on_its_model_when_its_row
         await call_create(harness)
 
     assert cancel_route.call_count == 1
-    assert cancel_route.calls.last.request.headers["authorization"] == "Bearer sk-vllm"
+    assert cancel_route.calls.last.request.headers["authorization"] == f"Bearer {CREDS['my-vllm']['api_key']}"
     assert (exc.value.code, exc.value.message) == (
         "500",
         "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
