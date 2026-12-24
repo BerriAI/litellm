@@ -84,6 +84,7 @@ from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
     declared_provider,
+    inferred_provider,
     is_registered_custom_provider,
     resolve_model_and_provider_for_metadata,
 )
@@ -520,8 +521,9 @@ def _inherited_unset_prices(
         and field not in superseded
         and not (sets_flat_input and _discounts_an_own_cache_rate(field, resolved, backend_entry))
         and not (
-            _discounts_an_own_cache_rate(flat_batch_field(field), resolved, backend_entry)
-            and carries_half_of_its_real_time_rate(backend_entry, flat_batch_field(field))
+            field == flat_batch_field(field)
+            and _discounts_an_own_cache_rate(field, resolved, backend_entry)
+            and carries_half_of_its_real_time_rate(backend_entry, field)
         )
     }
 
@@ -768,6 +770,18 @@ def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object
         model_cost_table.changed_in_place()
 
 
+_BEDROCK_PROVIDERS: Final = frozenset({LlmProviders.BEDROCK.value, LlmProviders.BEDROCK_MANTLE.value})
+
+
+def _without_bedrock_native_output_flag(
+    shared_model_info: Mapping[str, object], model: str, custom_llm_provider: str | None
+) -> Mapping[str, object]:
+    provider: Final = custom_llm_provider or inferred_provider(model)
+    if provider in _BEDROCK_PROVIDERS and "supports_native_structured_output" in shared_model_info:
+        return without(shared_model_info, "supports_native_structured_output")
+    return shared_model_info
+
+
 def register_deployment_in_model_cost(
     host: "PythonHost",
     *,
@@ -805,7 +819,9 @@ def register_deployment_in_model_cost(
     shared_model_info: Final = _shared_backend_model_info_for_keys(
         catalog=catalog,
         backend_keys=_catalog_backend_keys(model, custom_llm_provider, backend_keys),
-        shared_model_info=shared_backend_model_info(registered),
+        shared_model_info=_without_bedrock_native_output_flag(
+            shared_backend_model_info(registered), model, custom_llm_provider
+        ),
     )
     register_model(
         model_cost={key: keep_registered_mode(key, shared_model_info) for key in backend_keys},

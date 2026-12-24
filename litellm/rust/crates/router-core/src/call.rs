@@ -112,6 +112,9 @@ struct FallbackChain {
     /// The order tier the chain's latest hop serves, of whichever group walked it, unset when
     /// that hop is a fallback group.
     last_hop_tier: Option<(String, i64)>,
+    /// The target a stream failed on for a reason that may have cleared: the walk does not fall
+    /// back to it, and a stream the walk opens may.
+    may_have_cleared: Option<FallbackTarget>,
 }
 
 impl FallbackChain {
@@ -130,6 +133,7 @@ impl FallbackChain {
                 Tried::Target(target) => Some(target.clone()),
                 Tried::Order(..) | Tried::Failover(..) => None,
             })
+            .filter(|target| self.may_have_cleared.as_ref() != Some(target))
             .collect()
     }
 }

@@ -3,7 +3,8 @@ import re
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import accumulate, chain, islice
+from itertools import accumulate, chain, islice, repeat
+from operator import sub
 from types import MappingProxyType, UnionType
 from typing import (
     Annotated,
@@ -432,6 +433,9 @@ class JsonNestedTooDeep:
     reason: str = f"nested deeper than {MAX_JSON_NESTING} levels"
 
 
+NESTED_TOO_DEEP_FOR_THIS_PYTHON: Final = "nested too deep for this Python version to decode"
+
+
 def _is_json_container(value: object) -> bool:
     return isinstance(value, (dict, list))
 
@@ -453,18 +457,36 @@ def _nested_deeper_than_limit(value: object) -> bool:
     return all(levels)
 
 
+_NESTING_STEP_PLUS_ONE: Final = bytes(2 if byte in b"[{" else 0 for byte in range(256))
+_NOT_A_JSON_BRACKET: Final = bytes(byte for byte in range(256) if byte not in b"[]{}")
+
+
+def _text_nests_deeper_than_limit(text: str) -> bool:
+    """Reads the depth off the brackets outside strings, which costs far less than walking the decoded value."""
+    if text.count("[") + text.count("{") <= MAX_JSON_NESTING:
+        return False
+    outside_strings: Final = "".join(text.replace("\\\\", "").replace('\\"', "").split('"')[::2])
+    steps_plus_one: Final = outside_strings.encode(errors="ignore").translate(
+        _NESTING_STEP_PLUS_ONE, _NOT_A_JSON_BRACKET
+    )
+    return max(accumulate(map(sub, steps_plus_one, repeat(1))), default=0) > MAX_JSON_NESTING
+
+
 def decode_json_within_nesting_limit(text: str | bytes) -> DecodedJson | UndecodableJson | JsonNestedTooDeep:
     """``json.loads`` has no depth limit, so JSON nested past ``meteorjson``'s limit would otherwise reach code that
     walks it recursively, the native bridge included, whose stack overflow kills the worker."""
     try:
         decoded: Final = _DECODED_JSON.validate_python(json.loads(text))
     except RecursionError:
+        if isinstance(text, str) and not _text_nests_deeper_than_limit(text):
+            return JsonNestedTooDeep(reason=NESTED_TOO_DEEP_FOR_THIS_PYTHON)
         return JsonNestedTooDeep()
     except (TypeError, ValueError) as e:
         return UndecodableJson(str(e))
-    if _nested_deeper_than_limit(decoded):
-        return JsonNestedTooDeep()
-    return DecodedJson(decoded)
+    too_deep: Final = (
+        _text_nests_deeper_than_limit(text) if isinstance(text, str) else _nested_deeper_than_limit(decoded)
+    )
+    return JsonNestedTooDeep() if too_deep else DecodedJson(decoded)
 
 
 def _decode_encodable_json_within_nesting_limit(text: str) -> DecodedJson | UndecodableJson | JsonNestedTooDeep:

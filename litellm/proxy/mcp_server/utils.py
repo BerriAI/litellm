@@ -184,14 +184,14 @@ def sanitize_mcp_alias_for_header(alias: str) -> str:
     return sanitized.strip("_")
 
 
-def _header_keys_for_identifier(identifier: str) -> tuple[str, ...]:
+def header_keys_for_identifier(identifier: str) -> tuple[str, ...]:
     lowered: Final = identifier.lower()
     sanitized: Final = sanitize_mcp_alias_for_header(identifier)
     return (lowered,) if not sanitized or sanitized == lowered else (lowered, sanitized)
 
 
 def _matching_header_key(normalized_headers: Mapping[str, object], identifier: str) -> str | None:
-    return next((key for key in _header_keys_for_identifier(identifier) if key in normalized_headers), None)
+    return next((key for key in header_keys_for_identifier(identifier) if key in normalized_headers), None)
 
 
 def lookup_mcp_server_auth_in_headers(

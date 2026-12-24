@@ -1,6 +1,7 @@
 import base64
 import json
 import uuid
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock
@@ -10,6 +11,7 @@ import pytest
 
 import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.utils import bedrock_native_output_default
 
 
 ONE_PIXEL_PNG = base64.b64decode(
@@ -267,10 +269,16 @@ def _json_tool_message(request: httpx.Request) -> httpx.Response:
 
 @pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize(
-    "model", ("bedrock_mantle/anthropic.claude-opus-5-5", "bedrock/mantle/anthropic.claude-opus-5-5")
+    "model",
+    (
+        "bedrock_mantle/anthropic.claude-opus-5-5",
+        "bedrock_mantle/claude-opus-latest",
+        "bedrock_mantle/anthropic.claude-fable-5-1",
+        "bedrock_mantle/us-gov-west-1/anthropic.claude-fable-5-1",
+    ),
 )
-def test_mantle_claude_that_cannot_force_a_tool_keeps_json_schema_on_the_json_tool(model: str) -> None:
-    respond: Final = MagicMock(wraps=_json_tool_message)
+def test_mantle_claude_that_cannot_force_a_tool_sends_json_schema_natively(model: str) -> None:
+    respond: Final = MagicMock(wraps=_text_answer)
 
     response: Final = litellm.completion(
         **{**_json_schema_stream_kwargs(model), "stream": False},
@@ -279,9 +287,181 @@ def test_mantle_claude_that_cannot_force_a_tool_keeps_json_schema_on_the_json_to
 
     sent: Final = tuple(json.loads(call.args[0].content) for call in respond.call_args_list)
     assert json.loads(response.choices[0].message.content) == RISK_ANSWER
-    assert [
-        (body.get("output_config", {}).get("format"), [tool["name"] for tool in body["tools"]]) for body in sent
-    ] == [(None, ["json_tool_call"])]
+    assert [("format" in body.get("output_config", {}), "tools" in body) for body in sent] == [(True, False)]
+
+
+def _text_answer(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "anthropic.claude-opus-5-5",
+            "content": [{"type": "text", "text": json.dumps(RISK_ANSWER)}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 9},
+        },
+    )
+
+
+def _sent_mantle_body(
+    model: str, respond: Callable[[httpx.Request], httpx.Response], **request: object
+) -> dict[str, object]:
+    sent: Final = MagicMock(wraps=respond)
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "Assess the risk"}],
+        aws_access_key_id="AKIAEXAMPLE",
+        aws_secret_access_key="fake-secret",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(sent))),
+        **request,
+    )
+    return json.loads(sent.call_args.args[0].content)
+
+
+RISK_SCHEMA: Final = _json_schema_stream_kwargs("")["response_format"]["json_schema"]["schema"]
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    "request_shape",
+    (
+        {"response_format": {"type": "json_schema", "json_schema": {"name": "Risk", "schema": RISK_SCHEMA}}},
+        {"output_config": {"format": {"type": "json_schema", "schema": RISK_SCHEMA}}},
+    ),
+    ids=("response_format", "raw_output_config"),
+)
+def test_every_mantle_claude_row_routes_structured_output_the_way_the_row_says(
+    request_shape: dict[str, object],
+) -> None:
+    flags: Final = {
+        key: bedrock_native_output_default(row)
+        for key, row in litellm.model_cost.items()
+        if key.startswith(("bedrock/mantle/", "bedrock_mantle/")) and "anthropic.claude" in key
+    }
+    routed: Final = {
+        key: "format" in _sent_mantle_body(key, _text_answer, **request_shape).get("output_config", {})
+        for key, flag in flags.items()
+        if isinstance(flag, bool)
+    }
+
+    assert any(key.startswith("bedrock_mantle/us-gov-west-1/") for key in routed)
+    assert {key: native for key, native in routed.items() if native is not flags[key]} == {}
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_both_mantle_routes_send_a_claude_json_schema_the_same_way() -> None:
+    models: Final = tuple(
+        key.removeprefix("bedrock/mantle/")
+        for key in litellm.model_cost
+        if key.startswith("bedrock/mantle/anthropic.claude")
+        and f"bedrock_{key.removeprefix('bedrock/')}" in litellm.model_cost
+    )
+    request: Final = {
+        "response_format": {"type": "json_schema", "json_schema": {"name": "Risk", "schema": RISK_SCHEMA}}
+    }
+    sends_natively: Final = {
+        model: tuple(
+            "format" in _sent_mantle_body(f"{route}{model}", _text_answer, **request).get("output_config", {})
+            for route in ("bedrock_mantle/", "bedrock/mantle/")
+        )
+        for model in models
+    }
+
+    assert "anthropic.claude-opus-5-5" in sends_natively
+    assert {model: routes for model, routes in sends_natively.items() if routes[0] is not routes[1]} == {}
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_mantle_chat_routes_a_claude_json_schema_like_the_bare_bedrock_row() -> None:
+    from litellm.llms.bedrock.common_utils import bedrock_chat_uses_native_structured_output
+
+    mantle_rows: Final = tuple(
+        key
+        for key in litellm.model_cost
+        if key.startswith(("bedrock_mantle/anthropic.claude", "bedrock/mantle/anthropic.claude"))
+        and isinstance(bedrock_native_output_default(litellm.model_cost.get(key.rsplit("/", 1)[1], {})), bool)
+    )
+    request: Final = {
+        "response_format": {"type": "json_schema", "json_schema": {"name": "Risk", "schema": RISK_SCHEMA}}
+    }
+    disagreements: Final = {
+        key: native
+        for key in mantle_rows
+        if (native := "format" in _sent_mantle_body(key, _text_answer, **request).get("output_config", {}))
+        is not bedrock_chat_uses_native_structured_output(key.rsplit("/", 1)[1])
+    }
+
+    assert {"bedrock_mantle/anthropic.claude-opus-5", "bedrock/mantle/anthropic.claude-opus-4-7"} <= set(mantle_rows)
+    assert disagreements == {}
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    "model", ("bedrock_mantle/anthropic.claude-opus-4-8", "bedrock/mantle/anthropic.claude-haiku-4-5")
+)
+def test_mantle_deployment_that_opts_out_of_native_output_keeps_the_json_tool(model: str) -> None:
+    respond: Final = MagicMock(wraps=_json_tool_message)
+
+    response: Final = litellm.completion(
+        **{**_json_schema_stream_kwargs(model), "stream": False},
+        model_info={"supports_native_structured_output": False},
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+    )
+
+    body: Final = json.loads(respond.call_args.args[0].content)
+    assert json.loads(response.choices[0].message.content) == RISK_ANSWER
+    assert (body.get("output_config", {}).get("format"), [tool["name"] for tool in body["tools"]]) == (
+        None,
+        ["json_tool_call"],
+    )
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_mantle_uses_native_output_only_for_schemas_within_the_property_limit() -> None:
+    from litellm.llms.bedrock_mantle.chat.claude_transformation import BedrockMantleClaudeChatConfig
+
+    model: Final = "anthropic.claude-haiku-4-5"
+    config: Final = BedrockMantleClaudeChatConfig()
+
+    def transform(size: int) -> dict[str, object]:
+        response_format: Final = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "result",
+                "schema": {
+                    "type": "object",
+                    "properties": {f"field_{index:03d}": {"type": "string"} for index in range(size)},
+                    "required": [f"field_{index:03d}" for index in range(size)],
+                    "additionalProperties": False,
+                },
+            },
+        }
+        optional_params: Final = config.map_openai_params(
+            non_default_params={"response_format": response_format},
+            optional_params={},
+            model=model,
+            drop_params=False,
+        )
+        return config.transform_request(
+            model=model,
+            messages=[{"role": "user", "content": "Return a JSON object."}],
+            optional_params=optional_params,
+            litellm_params={},
+            headers={},
+        )
+
+    requests: Final = tuple(transform(size) for size in (2, 120))
+    assert requests[0]["output_config"]["format"]["type"] == "json_schema"
+    assert "output_format" not in requests[0]
+    assert "tools" not in requests[0]
+    assert "field_000" not in json.dumps(requests[0]["messages"])
+    assert "format" not in requests[1].get("output_config", {})
+    assert requests[1]["tool_choice"] == {"type": "tool", "name": "json_tool_call"}
+    assert requests[1]["tools"][0]["name"] == "json_tool_call"
 
 
 def test_mantle_claude_default_max_tokens_comes_from_the_mantle_row(local_model_cost_map):
