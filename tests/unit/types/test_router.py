@@ -135,7 +135,9 @@ def test_invalid_pricing_is_rejected():
     ],
 )
 def test_drop_params_coerces_flags_and_keeps_unresolved_strings(value, expected):
-    assert GenericLiteLLMParams(drop_params=value).drop_params == expected
+    canonical = GenericLiteLLMParams(drop_params=value)
+    assert canonical.drop_params == expected
+    assert GenericLiteLLMParams(best_effort=value).model_dump() == canonical.model_dump()
 
 
 @pytest.mark.parametrize("value", [2, 2.5, [], {}])
@@ -258,6 +260,14 @@ def test_model_info_rejects_offset_aware_access_window_times():
             id="x",
             access_windows=[{"start": "22:00+05:00", "end": "06:00", "timezone": "UTC", "team_ids": ["t"]}],
         )
+
+
+@pytest.mark.parametrize("params_class", [GenericLiteLLMParams, LiteLLM_Params])
+def test_a_numeric_workspace_id_is_kept_as_a_string(params_class: type[GenericLiteLLMParams]):
+    params: Final = params_class(model="bedrock/claude_platform/claude-sonnet-4-5", workspace_id=123)
+
+    assert params.workspace_id == "123"
+    assert params.model_dump(exclude_none=True)["workspace_id"] == "123"
 
 
 def test_credential_litellm_params_declares_every_anthropic_wif_field():

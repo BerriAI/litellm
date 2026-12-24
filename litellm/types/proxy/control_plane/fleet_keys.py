@@ -19,9 +19,11 @@ class FleetKeyLimits(BaseModel):
 
 
 class FleetKeyPut(FleetKeyLimits, ModelTargets):
+    expected_revision: str | None = Field(default=None, description="Reject the update if the fleet revision changed.")
+
     @model_validator(mode="after")
     def validate_managed_fields(self) -> "FleetKeyPut":
-        if self.model_fields_set == {"dataplanes"}:
+        if self.model_fields_set <= {"dataplanes", "expected_revision"}:
             raise ValueError("At least one managed field is required.")
         return self
 
@@ -77,3 +79,13 @@ class RegionalFleetKey(FleetKeyLimits):
 
 class RegionalFleetKeySelector(BaseModel, frozen=True):
     key_id: str = Field(min_length=1)
+
+
+class RegionalFleetKeyRef(BaseModel, frozen=True):
+    key_id: str
+    key_alias: str | None
+
+
+class RegionalFleetKeyPage(BaseModel, frozen=True):
+    keys: tuple[RegionalFleetKeyRef, ...]
+    next_after: str | None

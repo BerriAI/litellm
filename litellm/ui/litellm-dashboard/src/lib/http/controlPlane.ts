@@ -58,6 +58,8 @@ export class ControlPlaneError extends Error {
   constructor(
     public readonly status: number,
     message: string,
+    public readonly problemType?: string,
+    public readonly conflicts: readonly Schema["ModelAdoptionConflict"][] = [],
   ) {
     super(`${status}: ${message}`);
   }
@@ -69,6 +71,10 @@ export const hasDataplane = (principal: ControlPlanePrincipal, id: string) =>
   principal.dataplanes === null || principal.dataplanes.includes(id);
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
+
+function isDataplaneConflict(value: unknown): value is Schema["ModelAdoptionConflict"] {
+  return isRecord(value) && typeof value.dataplane_id === "string" && typeof value.reason === "string";
+}
 
 export function controlPlaneApi(prefix: string, accessToken?: string, onSessionExpired?: () => void) {
   if (prefix !== "" && !safePrefix(prefix)) throw new Error("The control plane API prefix is not a same-origin path.");
@@ -94,7 +100,14 @@ export function controlPlaneApi(prefix: string, accessToken?: string, onSessionE
       }
       const error: unknown = await response.json().catch(() => null);
       const detail = isRecord(error) && typeof error.detail === "string" ? error.detail : response.statusText;
-      throw new ControlPlaneError(response.status, detail || "Request failed");
+      const problemType = isRecord(error) && typeof error.type === "string" ? error.type : undefined;
+      const conflicts: unknown = isRecord(error) ? error.conflicts : undefined;
+      throw new ControlPlaneError(
+        response.status,
+        detail || "Request failed",
+        problemType,
+        Array.isArray(conflicts) ? conflicts.filter(isDataplaneConflict) : [],
+      );
     }
     return response.status === 204 ? (undefined as T) : response.json();
   }
@@ -111,6 +124,13 @@ export function controlPlaneApi(prefix: string, accessToken?: string, onSessionE
     modelStatus: (id: string) => request<Schema["FleetModelStatus"]>(`/fleet/models/${segment(id)}/status`),
     saveModel: (id: string, data: Schema["FleetModelPut"]) =>
       request<Schema["ManagedFleetModel"]>(`/fleet/models/${segment(id)}`, "PUT", data),
+    defineModel: (id: string, data: Schema["FleetModelPut"]) =>
+      request<Schema["ManagedFleetModel"]>(
+        `/fleet/models/${segment(id)}`,
+        "PUT",
+        data,
+        new URLSearchParams({ create_only: "true" }),
+      ),
     adoptModel: (data: Schema["FleetModelAdoption"]) =>
       request<Schema["ManagedFleetModel"]>("/fleet/models/adopt", "POST", data),
     deleteModel: (id: string) => request<Schema["FleetModelStatus"]>(`/fleet/models/${segment(id)}`, "DELETE"),

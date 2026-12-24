@@ -144,7 +144,8 @@ pub(crate) struct SelectInputs {
 
 /// `simple_shuffle`: weighted by `_router_weights[group]`, else `weight`, else `rpm`, else
 /// `tpm`, each normalized by its maximum, else uniform. A metric is read only when every set
-/// before it weighed nothing, and a non-numeric one fails the pick then (`_metric_weight`).
+/// before it weighed nothing, and a non-numeric one fails the pick then (`_metric_weight`). A
+/// negative, infinite or NaN metric weighs nothing.
 pub fn simple_shuffle(
     deployments: &[Arc<Deployment>],
     model_group: &str,
@@ -166,7 +167,15 @@ pub fn simple_shuffle(
     let metric_sets = ["weight", "rpm", "tpm"].into_iter().map(|metric| {
         deployments
             .iter()
-            .map(|d| d.metric_weight(metric))
+            .map(|d| {
+                d.metric_weight(metric).map(|weight| {
+                    if weight.is_finite() {
+                        weight.max(0.0)
+                    } else {
+                        0.0
+                    }
+                })
+            })
             .collect::<Option<Vec<_>>>()
             .ok_or(Error::NonNumericWeight { metric })
     });
@@ -369,6 +378,7 @@ impl<H: RouterHost> Call<'_, H> {
         let caller = Caller {
             team_id: request.team_id.as_deref(),
             proxy_admin: request.proxy_admin,
+            key_models: &request.key_models,
             allowed_models: &request.allowed_models,
             endpoint,
             requested: inputs.requested.as_deref().unwrap_or(name),
@@ -977,6 +987,22 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(picked.id, expected);
+    }
+
+    #[rstest]
+    #[case::negative_weight(json!({"model": "openai/a", "weight": -1}), json!({"model": "openai/b", "weight": 1}))]
+    #[case::negative_rpm(json!({"model": "openai/a", "rpm": -5}), json!({"model": "openai/b", "rpm": 1}))]
+    #[case::negative_tpm(json!({"model": "openai/a", "tpm": -5}), json!({"model": "openai/b", "tpm": 1}))]
+    fn shuffle_never_picks_a_negative_metric_over_a_positive_one(
+        #[case] negative: serde_json::Value,
+        #[case] positive: serde_json::Value,
+        #[values(0.0, 0.5, 0.99)] draw: f64,
+    ) {
+        let deployments = [deployment("a", negative), deployment("b", positive)];
+        let picked = simple_shuffle(&deployments, "g", None, &Fixed(draw))
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked.id, "b");
     }
 
     #[rstest]

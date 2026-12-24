@@ -19,11 +19,13 @@ import AccessGroupSelector from "../common_components/AccessGroupSelector";
 import BudgetDurationDropdown from "../common_components/budget_duration_dropdown";
 import { mapInternalToDisplayNames } from "../callback_info_helpers";
 import KeyLifecycleSettings from "../common_components/KeyLifecycleSettings";
+import ModelAliasManager from "../common_components/ModelAliasManager";
 import PassThroughRoutesSelector from "../common_components/PassThroughRoutesSelector";
 import OrganizationDropdown from "../common_components/OrganizationDropdown";
 import RouterSettingsAccordion, { RouterSettingsAccordionRef } from "../common_components/RouterSettingsAccordion";
 import { routerSettingsEditorValue, routerSettingsUpdate } from "../common_components/routerSettingsPayload";
 import { estimateTooltips, withNormalizedEstimates } from "./estimatedOutputTokens";
+import { keyAliasesUpdate, storedKeyAliases } from "./keyAliasesPayload";
 import {
   currentValuePlaceholder,
   keyTypeFromRoutes,
@@ -158,6 +160,8 @@ function KeyEditSession({
   const [budgetFallbacks, setBudgetFallbacks] = useState<Record<string, string[]>>(
     keyData.budget_fallbacks && typeof keyData.budget_fallbacks === "object" ? keyData.budget_fallbacks : {},
   );
+  const [storedAliases] = useState(() => storedKeyAliases(keyData.aliases));
+  const [modelAliases, setModelAliases] = useState(storedAliases);
   const modelBudget = useModelMaxBudgetField(keyData.token, keyData.model_max_budget);
   const storedEndUserBudgetIdValue = storedEndUserBudgetId(keyData.metadata);
   const [endUserBudgetId, setEndUserBudgetId] = useState<string | null>(storedEndUserBudgetIdValue || null);
@@ -324,6 +328,11 @@ function KeyEditSession({
         values.budget_fallbacks = {};
       }
 
+      const aliasesUpdate = keyAliasesUpdate(modelAliases, storedAliases);
+      if (aliasesUpdate !== undefined) {
+        values.aliases = aliasesUpdate;
+      }
+
       modelBudget.applyTo(values);
 
       const endUserBudgetUpdate = endUserBudgetIdUpdate(endUserBudgetId, storedEndUserBudgetIdValue);
@@ -348,6 +357,7 @@ function KeyEditSession({
           ...Object.keys(form.formState.dirtyFields),
           ...(budgetLimitsUnchanged ? [] : ["budget_limits"]),
           ...(modelLimitsEdited ? ["model_tpm_limit", "model_rpm_limit"] : []),
+          ...(aliasesUpdate === undefined ? [] : ["aliases"]),
         ],
       );
     } finally {
@@ -445,6 +455,29 @@ function KeyEditSession({
               />
             )}
           </FormField>
+
+          {!editingMemberKeyAsTeamAdmin && (
+            <Field>
+              <FieldLabel>
+                {labelWithHint(
+                  t("keyDetail.keyEditView.fields.modelAliases"),
+                  t("keyDetail.keyEditView.fields.modelAliasesHint"),
+                )}
+              </FieldLabel>
+              <div
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && event.target instanceof HTMLInputElement) event.preventDefault();
+                }}
+              >
+                <ModelAliasManager
+                  accessToken={accessToken || ""}
+                  initialModelAliases={modelAliases}
+                  onAliasUpdate={setModelAliases}
+                  showExampleConfig={false}
+                />
+              </div>
+            </Field>
+          )}
 
           <Field>
             <FieldLabel htmlFor={keyTypeFieldId}>{t("keyDetail.keyEditView.fields.keyType")}</FieldLabel>

@@ -1969,6 +1969,56 @@ def test_session_header_classifier_survives_non_string_header_keys():
     assert _is_session_header_trace(session, session, {"headers": {7: "numeric key"}}) is False
 
 
+def test_tags_header_reaches_the_trace_ahead_of_the_request_tags_without_repeating_an_object_tag():
+    logger, exporter = _steering_logger()
+    now: Final = datetime.datetime.now()
+
+    logger.log_event_on_langfuse(
+        kwargs={
+            "call_type": "completion",
+            "litellm_params": {
+                "metadata": {"tags": ["team:a"]},
+                "proxy_server_request": {"headers": {"langfuse_tags": '["org:x", "agent:y", {"env": "prod"}]'}},
+            },
+            "standard_logging_object": {"request_tags": ["team:a", {"env": "prod"}, "User-Agent: curl"], "metadata": {}},
+            "messages": [{"role": "user", "content": "the-input"}],
+            "optional_params": {},
+        },
+        response_obj=litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "the-output"}}]),
+        start_time=now,
+        end_time=now,
+    )
+
+    assert list(_trace_params(_exported_span(logger, exporter))["tags"]) == [
+        "org:x",
+        "agent:y",
+        '{"env": "prod"}',
+        "team:a",
+        "User-Agent: curl",
+    ]
+
+
+def test_request_tags_reach_the_trace_as_sent_when_no_tags_header_is_present():
+    assert LangFuseLogger._get_langfuse_tags({"request_tags": ["x", "x", {"env": "prod"}]}) == [
+        "x",
+        "x",
+        {"env": "prod"},
+    ]
+
+
+def test_tags_header_leaves_the_request_tags_the_next_router_attempt_reuses():
+    request_metadata: Final = {"tags": ["team:a"]}
+    litellm_params: Final = {
+        "metadata": request_metadata,
+        "proxy_server_request": {"headers": {"langfuse_tags": "org:x,agent:y", "langfuse_session_id": "s-1"}},
+    }
+
+    logged: Final = LangFuseLogger.add_metadata_from_header(litellm_params, request_metadata)
+
+    assert logged["tags"] == "org:x,agent:y"
+    assert litellm_params["metadata"] == {"tags": ["team:a"], "session_id": "s-1"}
+
+
 def test_mask_input_header_false_keeps_the_prompt():
     rig = _steering_logger()
 

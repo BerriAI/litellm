@@ -1040,9 +1040,9 @@ class ProxyInitializationHelpers:
 
     @staticmethod
     def _prometheus_callback_configured(litellm_settings: Mapping[str, object] | None) -> bool:
-        from litellm.proxy.prometheus_cleanup import prometheus_callback_configured
+        from litellm.proxy.prometheus_cleanup import prometheus_scrape_configured
 
-        return prometheus_callback_configured(litellm_settings)
+        return prometheus_scrape_configured(litellm_settings)
 
     @staticmethod
     def maybe_setup_prometheus_multiproc_dir(
@@ -1055,7 +1055,13 @@ class ProxyInitializationHelpers:
         with prometheus configured as a callback in config.yaml, or the separate metrics server (always, since
         callbacks may also be enabled from the DB after startup).
         """
-        from litellm.proxy.prometheus_cleanup import configured_directory, prepare_shared_directory, wipe_directory
+        from litellm.proxy.prometheus_cleanup import (
+            configured_directory,
+            forget_directory_when_only_pushed,
+            metrics_only_pushed,
+            prepare_shared_directory,
+            wipe_directory,
+        )
 
         configured_dir: Final = configured_directory(os.environ)
         if prometheus_metrics_port is None and (
@@ -1063,6 +1069,16 @@ class ProxyInitializationHelpers:
         ):
             if configured_dir:
                 wipe_directory(configured_dir)
+            forget_directory_when_only_pushed(litellm_settings, os.environ)
+            return None
+        if metrics_only_pushed(litellm_settings):
+            if configured_dir:
+                wipe_directory(configured_dir)
+            forget_directory_when_only_pushed(litellm_settings, os.environ)
+            print_startup_warning(
+                "\033[1;33mLiteLLM: --prometheus_metrics_port is ignored because prometheus_metrics_export_mode is "
+                "otlp, so metrics are pushed over OTLP and none are served for a scrape.\033[0m"
+            )
             return None
         directory: Final = prepare_shared_directory(os.environ)
         if directory is not None:
@@ -1203,7 +1219,7 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     type=int,
     help="Set timeout in seconds for completion calls",
 )
-@click.option("--drop_params", is_flag=True, help="Drop any unmapped params")
+@click.option("--drop_params", "--best_effort", is_flag=True, help="Drop any unmapped params")
 @click.option(
     "--add_function_to_prompt",
     is_flag=True,

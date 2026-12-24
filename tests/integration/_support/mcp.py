@@ -36,6 +36,7 @@ ARTIFACTS_SERVER_ID: Final = "a7f1c3d2-8e4b-4a9e-9c2f-3b5d7e1f4a8c"
 ARTIFACT_TOOL_NAMES: Final = frozenset(
     {
         "litellm_publish_artifact",
+        "litellm_publish_files",
         "litellm_list_artifacts",
         "litellm_delete_artifact",
         "litellm_find_artifacts",

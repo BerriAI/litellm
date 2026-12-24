@@ -22,18 +22,22 @@ from pydantic import TypeAdapter
 
 import litellm
 import litellm.proxy.proxy_server as ps
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.proxy.auth.authorization import OwnedRows
 from litellm.proxy.auth.authorization_dependencies import get_log_team_lookup, load_permitted_log_team_ids
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.spend_tracking.spend_management_endpoints import global_spend_reset
 from litellm.proxy.utils import hash_token_if_needed
+from litellm.redis.stores.cache_invalidation import PythonCaches
 from tests.unit.proxy.db.fake_prisma_engine import (
     ReadTargetOf,
     statement_timeout_error,
     statement_timeout_reads,
 )
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
+from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 
@@ -828,6 +832,12 @@ MODEL_LIST = [
 @pytest.fixture
 def client():
     return TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def spend_reconciliation_flag_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Spend reconciliation and prompt cache alerts are behind this flag; the tests of them run with it on."""
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
 
 
 @pytest.fixture(autouse=True)
@@ -4153,6 +4163,7 @@ class TestSpendLogsPayload:
                 side_effect=_signal_insert,
             ) as mock_client,
             patch.object(litellm.proxy.proxy_server, "prisma_client"),
+            patch.dict(litellm.proxy.proxy_server.general_settings, {"use_spend_logs_ledger": True}),
         ):
             response = await litellm.acompletion(
                 model="gpt-4o",
@@ -8931,6 +8942,28 @@ def test_capture_rate_is_admin_only(client, monkeypatch):
     assert response.status_code == 403
 
 
+def test_capture_rate_is_404_naming_the_flag_while_the_flag_is_off(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION")
+    prisma = MagicMock()
+    prisma.db.query_raw = AsyncMock(return_value=[])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    app.dependency_overrides[ps.user_api_key_auth] = _admin_auth
+    try:
+        response = client.get("/spend/capture_rate", params={"start_date": "2026-09-17", "end_date": "2026-09-23"})
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+    assert response.status_code == 404, response.text
+    assert response.json() == {
+        "detail": (
+            "This feature is experimental and disabled. Set LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION=true to enable it."
+        )
+    }
+    prisma.db.query_raw.assert_not_awaited()
+
+
 def test_capture_rate_without_the_admin_key_is_503(client, monkeypatch):
     prisma = MagicMock()
     prisma.db.query_raw = AsyncMock(return_value=[])
@@ -8946,6 +8979,35 @@ def test_capture_rate_without_the_admin_key_is_503(client, monkeypatch):
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
     assert response.status_code == 503
     assert "OPENAI_ADMIN_KEY" in response.json()["detail"]
+
+
+def test_capture_rate_for_anthropic_without_its_admin_key_is_503_and_reads_the_configured_workspaces(
+    client, monkeypatch
+):
+    from litellm.proxy.spend_tracking.spend_capture_rate import ProviderBillingCredentialMissing
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr(
+        ps, "general_settings", {"spend_capture_rate_check": {"anthropic_workspace_ids": ["wrkspc_prod"]}}
+    )
+    seen = {}
+
+    async def fake_report(prisma_client, **kwargs):
+        seen.update(kwargs)
+        return ProviderBillingCredentialMissing("anthropic", "ANTHROPIC_ADMIN_KEY")
+
+    monkeypatch.setattr(spend_management_endpoints, "capture_rate_report", fake_report)
+    app.dependency_overrides[ps.user_api_key_auth] = _admin_auth
+    try:
+        response = client.get(
+            "/spend/capture_rate?provider=anthropic&start_date=2026-09-17&end_date=2026-09-23",
+            headers={"Authorization": "Bearer sk-test"},
+        )
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+    assert response.status_code == 503, response.text
+    assert "ANTHROPIC_ADMIN_KEY" in response.json()["detail"]
+    assert (seen["provider"], tuple(seen["anthropic_workspace_ids"])) == ("anthropic", ("wrkspc_prod",))
 
 
 def test_capture_rate_rejects_a_reversed_range(client, monkeypatch):
@@ -8977,6 +9039,7 @@ def test_capture_rate_rejects_a_range_over_the_maximum(client, monkeypatch):
         threshold,
         upper_threshold=None,
         openai_project_ids=(),
+        anthropic_workspace_ids=(),
         bedrock_scope=None,
         azure_scope=None,
         gcp_scope=None,
@@ -9342,32 +9405,45 @@ def _reset_prisma(db: _ResetDb) -> SimpleNamespace:
     return SimpleNamespace(db=db, tx=tx)
 
 
-def _committed_spend(monkeypatch: pytest.MonkeyPatch, twins: Sequence[str]) -> FakeSpendCounters:
-    spend: Final = FakeSpendCounters(redis=None, memory=dict.fromkeys(twins, 7.0))
+def _stored_spend(monkeypatch: pytest.MonkeyPatch, counters: Sequence[str]) -> FakeSpendCounters:
+    spend: Final = FakeSpendCounters(redis=None, memory=dict.fromkeys(counters, 7.0))
     monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_store", spend.store())
     return spend
 
 
+_RESET_LIVE_COUNTERS: Final = ("spend:key:hashed", "spend:team:t1")
+_RESET_FLOOR_MARKERS: Final = tuple(f"spend_db_floor:{counter}" for counter in _RESET_LIVE_COUNTERS)
+
+
+def _exhausted_floors() -> InMemoryCache:
+    floors: Final = InMemoryCache()
+    for marker in _RESET_FLOOR_MARKERS:
+        floors.set_cache(key=marker, value=7.0, ttl=60)
+    return floors
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("registered_callbacks", "twin_after"),
-    [
-        ([MagicMock(spec=PrometheusLogger)], None),
-        ([], 7.0),
-    ],
-)
-async def test_global_spend_reset_drops_the_committed_key_and_team_spend_the_gauges_read(
-    monkeypatch, registered_callbacks, twin_after
+@pytest.mark.parametrize("registered_callbacks", [[MagicMock(spec=PrometheusLogger)], []])
+async def test_global_spend_reset_zeroes_the_key_and_team_counters_and_drops_every_workers_floor(
+    monkeypatch, registered_callbacks
 ):
+    untouched: Final = ("spend:user:u1", "spend:key:hashed:window:1d")
     twins: Final = ("spend:committed:key:hashed", "spend:committed:team:t1")
-    spend: Final = _committed_spend(monkeypatch, twins)
+    spend: Final = _stored_spend(monkeypatch, (*_RESET_LIVE_COUNTERS, *twins, *untouched))
+    own_floors: Final = _exhausted_floors()
+    other_worker_floors: Final = _exhausted_floors()
+    invalidation, _ = channel(Worker(UserApiKeyCache(), PythonCaches(copies=(other_worker_floors,))))
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config.cache_invalidation", invalidation)
+    monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_cache", SimpleNamespace(in_memory_cache=own_floors))
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _reset_prisma(_ResetDb()))
     monkeypatch.setattr(litellm, "callbacks", registered_callbacks)
 
     response: Final = await global_spend_reset()
 
     assert response["status"] == "success"
-    assert [spend.memory.get(twin) for twin in twins] == [twin_after, twin_after]
+    assert spend.memory == {**dict.fromkeys(_RESET_LIVE_COUNTERS, 0.0), **dict.fromkeys(untouched, 7.0)}
+    assert [own_floors.get_cache(key=marker) for marker in _RESET_FLOOR_MARKERS] == [None, None]
+    assert [other_worker_floors.get_cache(key=marker) for marker in _RESET_FLOOR_MARKERS] == [None, None]
 
 
 class _PagedResetDb(_ResetDb):
@@ -9385,25 +9461,26 @@ class _PagedResetDb(_ResetDb):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("token_count", [999, 1000, 1001, 2500])
-async def test_global_spend_reset_drops_every_key_twin_reading_the_keys_in_bounded_pages(monkeypatch, token_count):
+async def test_global_spend_reset_zeroes_every_key_counter_reading_the_keys_in_bounded_pages(monkeypatch, token_count):
     db: Final = _PagedResetDb(token_count)
+    live: Final = tuple(f"spend:key:token-{index}" for index in range(token_count))
     twins: Final = tuple(f"spend:committed:key:token-{index}" for index in range(token_count))
-    spend: Final = _committed_spend(monkeypatch, twins)
+    spend: Final = _stored_spend(monkeypatch, (*live, *twins))
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _reset_prisma(db))
     monkeypatch.setattr(litellm, "callbacks", [MagicMock(spec=PrometheusLogger)])
 
     response: Final = await global_spend_reset()
 
     assert response["status"] == "success"
-    assert spend.memory == {}
+    assert spend.memory == dict.fromkeys(live, 0.0)
     assert db.largest_page <= 1000
 
 
 @pytest.mark.asyncio
-async def test_global_spend_reset_still_succeeds_when_listing_the_committed_counters_fails(monkeypatch):
+async def test_global_spend_reset_still_succeeds_when_listing_the_counters_fails(monkeypatch):
     db: Final = _ResetDb()
     db.query_raw = AsyncMock(side_effect=ConnectionError("db unreachable"))
-    _committed_spend(monkeypatch, ("spend:committed:team:t1",))
+    _stored_spend(monkeypatch, ("spend:committed:team:t1",))
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _reset_prisma(db))
     monkeypatch.setattr(litellm, "callbacks", [MagicMock(spec=PrometheusLogger)])
 

@@ -3,11 +3,12 @@ Constants for Copilot integration
 """
 
 import os
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from typing import Final
 from uuid import uuid4
 
 import httpx
+from openai import Omit
 
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
@@ -112,8 +113,25 @@ def get_copilot_default_headers(
     }
 
 
+def with_caller_headers(
+    defaults: Mapping[str, str], *caller_headers: Mapping[str, object] | None
+) -> dict[str, object]:  # mutable-ok: callers pin the session identity into the returned dict
+    """Later mappings win. Names match case-insensitively and keep the first spelling seen, so a default
+    and its override can never both reach the wire. An `Omit` keeps the caller's spelling, because the
+    OpenAI SDK only drops a header whose name matches exactly."""
+    merged: Final = dict[str, object](defaults)
+    names: Final = {name.lower(): name for name in defaults}
+    for overrides in caller_headers:
+        for name, value in (overrides or {}).items():
+            if isinstance(value, Omit):
+                _ = merged.pop(names.get(name.lower(), name), None)
+                names[name.lower()] = name
+            merged[names.setdefault(name.lower(), name)] = value
+    return merged
+
+
 def pin_session_authorization(
-    headers: MutableMapping[str, str],  # mutable-ok: the helper fixes caller-owned headers in place
+    headers: MutableMapping[str, str] | MutableMapping[str, object],  # mutable-ok: fixes caller-owned headers in place
     session_token: str,
     integration_id: str | None = None,
 ) -> None:

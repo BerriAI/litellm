@@ -269,7 +269,7 @@ class TestVertexAIBatchPassthroughHandler:
                 mock_managed_files_hook.store_unified_object_id.assert_called_once()
 
     @pytest.mark.parametrize(
-        "kwargs,expected_user_id,expected_team_id",
+        "kwargs,expected_user_id,expected_team_id,expected_end_user_id",
         [
             (
                 {
@@ -277,13 +277,15 @@ class TestVertexAIBatchPassthroughHandler:
                         "metadata": {
                             "user_api_key_user_id": "real-user-123",
                             "user_api_key_team_id": "team-456",
+                            "user_api_key_end_user_id": "customer-789",
                         }
                     }
                 },
                 "real-user-123",
                 "team-456",
+                "customer-789",
             ),
-            ({}, "default-user", None),
+            ({}, "default-user", None, None),
         ],
     )
     def test_store_batch_managed_object_propagates_user_identity_from_metadata(
@@ -293,6 +295,7 @@ class TestVertexAIBatchPassthroughHandler:
         kwargs,
         expected_user_id,
         expected_team_id,
+        expected_end_user_id,
     ):
         """The fabricated UserAPIKeyAuth must inherit user_id/team_id from the
         request's litellm_params.metadata, not the (always-empty) top-level
@@ -319,6 +322,7 @@ class TestVertexAIBatchPassthroughHandler:
             call_kwargs = mock_managed_files_hook.store_unified_object_id.call_args[1]
             assert call_kwargs["user_api_key_dict"].user_id == expected_user_id
             assert call_kwargs["user_api_key_dict"].team_id == expected_team_id
+            assert call_kwargs["user_api_key_dict"].end_user_id == expected_end_user_id
 
     def _store_with_metadata(self, mock_logging_obj, mock_managed_files_hook, metadata):
         with (

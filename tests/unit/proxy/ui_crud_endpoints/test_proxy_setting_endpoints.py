@@ -6,9 +6,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+
 from litellm.caching.caching import Cache
-
-
 from litellm.proxy._types import DefaultInternalUserParams, LitellmUserRoles
 from litellm.proxy.proxy_server import app
 from litellm.types.caching import LiteLLMCacheType
@@ -55,6 +54,124 @@ async def test_unrelated_settings_patch_keeps_the_admins_latest_privacy_choice(m
 
 
 @pytest.mark.asyncio
+async def test_admin_can_enable_artifacts_without_storing_models_in_the_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.artifacts.service import load_artifact_settings
+    from litellm.proxy.config_resolvers import SettingsStore
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import update_ui_settings
+
+    prisma: Final = _ui_settings_prisma()
+    prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
+    prisma.db.litellm_uisettings.upsert = AsyncMock()
+    settings: Final = SettingsStore("general_settings")
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    with pytest.raises(HTTPException) as denied:
+        await update_ui_settings({"artifacts_enabled": True}, UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER))
+    assert denied.value.status_code == 403
+    assert load_artifact_settings(settings) is None
+
+    await update_ui_settings({"artifacts_enabled": True}, admin)
+
+    stored: Final = json.loads(prisma.db.litellm_uisettings.upsert.await_args.kwargs["data"]["create"]["ui_settings"])
+    assert stored == {"artifacts_enabled": True}
+    assert load_artifact_settings(settings) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "panel_settings",
+    [
+        {"disable_model_add_for_internal_users": True},
+        {"enabled_ui_pages_internal_users": ["api-keys"]},
+        {"team_admin_editable_team_fields": ["max_budget"]},
+    ],
+)
+async def test_admin_can_save_admin_settings_panels_without_storing_models_in_the_database(
+    monkeypatch: pytest.MonkeyPatch, panel_settings: dict[str, object]
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.config_resolvers import SettingsStore
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import update_ui_settings
+
+    prisma: Final = _ui_settings_prisma()
+    prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
+    prisma.db.litellm_uisettings.upsert = AsyncMock()
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "general_settings", SettingsStore("general_settings"))
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+
+    response: Final = await update_ui_settings(panel_settings, UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN))
+
+    assert response["settings"] == panel_settings
+    stored: Final = json.loads(prisma.db.litellm_uisettings.upsert.await_args.kwargs["data"]["create"]["ui_settings"])
+    assert stored == panel_settings
+
+
+@pytest.mark.asyncio
+async def test_artifact_domain_updates_are_admin_only_private_and_cannot_override_yaml(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.config_resolvers import SettingsStore
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import get_ui_settings, update_ui_settings
+
+    prisma: Final = _ui_settings_prisma()
+    row: Final = SimpleNamespace(ui_settings={"artifacts_enabled": True})
+    table: Final = prisma.db.litellm_uisettings
+    table.find_unique = AsyncMock(return_value=row)
+    table.upsert = AsyncMock()
+    settings: Final = SettingsStore("general_settings")
+    settings.load_yaml({"artifact_settings": {"allowed_link_domains": []}})
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    reader: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER)
+    destinations: Final[dict[str, object]] = {
+        "artifact_allowed_image_domains": ["Images.Example.org", "images.example.org"],
+        "artifact_allowed_data_origins": ["https://data.example.org"],
+    }
+    with pytest.raises(HTTPException) as denied:
+        await update_ui_settings(destinations, reader)
+    assert denied.value.status_code == 403
+    with pytest.raises(HTTPException) as locked:
+        await update_ui_settings({"artifact_allowed_link_domains": ["*"], **destinations}, admin)
+    assert locked.value.status_code == 409
+    with pytest.raises(HTTPException) as invalid:
+        await update_ui_settings({"artifact_allowed_image_domains": ["*"]}, admin)
+    assert invalid.value.status_code == 422
+    table.upsert.assert_not_awaited()
+
+    await update_ui_settings(destinations, admin)
+    row.ui_settings = json.loads(table.upsert.await_args.kwargs["data"]["create"]["ui_settings"])
+    assert row.ui_settings == {
+        "artifacts_enabled": True,
+        "artifact_allowed_image_domains": ["images.example.org"],
+        "artifact_allowed_data_origins": ["https://data.example.org"],
+    }
+    assert not destinations.keys() & (await get_ui_settings()).values.keys()
+    settings.load_yaml({"artifact_settings": {"allowed_data_origins": []}})
+    with pytest.raises(HTTPException) as locked_data:
+        await update_ui_settings(destinations, admin)
+    assert locked_data.value.status_code == 409
+    table.upsert.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_sso_settings_without_prisma_reports_database_not_connected(monkeypatch: pytest.MonkeyPatch) -> None:
     import runpy
     import sys
@@ -88,9 +205,11 @@ async def test_model_creation_policy_uses_refreshed_settings_with_config_precede
 ) -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
+
     from litellm.proxy import proxy_server
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
-        model_creation_disabled_for_internal_users, sync_ui_settings_to_general_settings,
+        model_creation_disabled_for_internal_users,
+        sync_ui_settings_to_general_settings,
     )
 
     setting: Final = "disable_model_add_for_internal_users"
@@ -114,9 +233,11 @@ async def test_model_creation_policy_uses_refreshed_settings_with_config_precede
 async def test_model_creation_policy_refresh_retains_last_value_on_failure_and_clears_deleted_flag() -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
+
     from litellm.proxy import proxy_server
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
-        model_creation_disabled_for_internal_users, sync_ui_settings_to_general_settings,
+        model_creation_disabled_for_internal_users,
+        sync_ui_settings_to_general_settings,
     )
 
     prisma: Final = MagicMock()
@@ -139,10 +260,13 @@ async def test_model_creation_policy_patch_applies_after_successful_persistence(
 ) -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
+
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
-        apply_runtime_general_settings_flags, model_creation_disabled_for_internal_users, update_ui_settings,
+        apply_runtime_general_settings_flags,
+        model_creation_disabled_for_internal_users,
+        update_ui_settings,
     )
 
     setting: Final = "disable_model_add_for_internal_users"
@@ -1785,6 +1909,39 @@ class TestProxySettingEndpoints:
         assert data["source"]["require_auth_for_public_ai_hub"] == "db"
         assert data["values"]["allow_lens_self_opt_out"] is bool(stored_opt_out)
         assert data["source"]["allow_lens_self_opt_out"] == ("default" if stored_opt_out is None else "db")
+
+    @pytest.mark.parametrize(
+        "configured,value,source",
+        [({"disable_blog_posts": True}, True, "config"), ({}, False, "default")],
+    )
+    def test_get_ui_settings_without_a_database_answers_from_config(
+        self, monkeypatch: pytest.MonkeyPatch, configured: dict[str, bool], value: bool, source: str
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setattr(proxy_server, "prisma_client", None)
+        monkeypatch.setattr(proxy_server, "database_url_configured", False)
+        proxy_server.proxy_config.settings.load_yaml(configured)
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 200, response.text
+        assert response.json()["values"]["disable_blog_posts"] is value
+        assert response.json()["source"]["disable_blog_posts"] == source
+
+    def test_get_ui_settings_fails_while_the_configured_database_is_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setattr(proxy_server, "prisma_client", None)
+        monkeypatch.setattr(proxy_server, "database_url_configured", True)
+        proxy_server.proxy_config.settings.load_yaml({"disable_blog_posts": False})
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 500
+        assert response.json()["detail"] == {"error": "Database not connected. Please connect a database."}
 
     def test_get_ui_settings_schema_description_preserved_with_extensions(
         self, mock_auth, monkeypatch
@@ -3489,6 +3646,43 @@ def test_update_internal_user_settings_without_teams_skips_team_lookup(mock_prox
     assert mock_proxy_config["save_call_count"]() == 1
 
 
+def test_update_internal_user_settings_keeps_max_parallel_requests(mock_proxy_config, mock_auth, monkeypatch):
+    import litellm
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    monkeypatch.setattr(litellm, "default_internal_user_params", {})
+
+    saved = client.patch("/update/internal_user_settings", json={"max_parallel_requests": 5})
+
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["settings"]["max_parallel_requests"] == 5
+    assert litellm.default_internal_user_params["max_parallel_requests"] == 5
+    assert client.get("/get/internal_user_settings").json()["values"]["max_parallel_requests"] == 5
+
+
+@pytest.mark.parametrize("limit", [-1, 2_147_483_648, 1.5, "unlimited"])
+def test_get_internal_user_settings_with_invalid_stored_parallel_limit(
+    mock_proxy_config, mock_auth, limit: float | str
+) -> None:
+    params: Final = mock_proxy_config["config"]["litellm_settings"]["default_internal_user_params"]
+    params["max_parallel_requests"] = limit
+
+    response: Final = client.get("/get/internal_user_settings")
+
+    assert response.status_code == 200, response.text
+    values: Final = response.json()["values"]
+    assert values["max_parallel_requests"] is None
+    assert values["max_budget"] == params["max_budget"]
+
+
+@pytest.mark.parametrize("limit", [-1, 2_147_483_648])
+def test_update_internal_user_settings_rejects_out_of_range_parallel_limit(mock_proxy_config, mock_auth, limit: int):
+    resp = client.patch("/update/internal_user_settings", json={"max_parallel_requests": limit})
+
+    assert resp.status_code == 422, resp.text
+    assert mock_proxy_config["save_call_count"]() == 0
+
+
 @pytest.fixture
 def mock_organization_lookup(monkeypatch):
     """Back /update/default_team_settings with a fake organization table.
@@ -4141,6 +4335,46 @@ class TestPtuCostAttributionUISetting:
         assert response.status_code == 200
         assert response.json()["values"]["enable_ptu_cost_attribution"] is True
         assert response.json()["source"]["enable_ptu_cost_attribution"] == "config"
+
+    @pytest.mark.parametrize(
+        ("enabled_env_var", "values", "sources"),
+        [
+            (
+                None,
+                {"enable_spend_reconciliation": False, "enable_prompt_cache_alerts": False},
+                {"enable_spend_reconciliation": "default", "enable_prompt_cache_alerts": "default"},
+            ),
+            (
+                "LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION",
+                {"enable_spend_reconciliation": True, "enable_prompt_cache_alerts": False},
+                {"enable_spend_reconciliation": "config", "enable_prompt_cache_alerts": "default"},
+            ),
+            (
+                "LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS",
+                {"enable_spend_reconciliation": False, "enable_prompt_cache_alerts": True},
+                {"enable_spend_reconciliation": "default", "enable_prompt_cache_alerts": "config"},
+            ),
+        ],
+    )
+    def test_each_experimental_cost_feature_follows_only_its_own_env_var(
+        self,
+        mock_auth: None,
+        monkeypatch: pytest.MonkeyPatch,
+        enabled_env_var: str | None,
+        values: dict[str, bool],
+        sources: dict[str, str],
+    ) -> None:
+        monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", raising=False)
+        monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS", raising=False)
+        if enabled_env_var is not None:
+            monkeypatch.setenv(enabled_env_var, "true")
+        self._mock_prisma(monkeypatch)
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 200, response.text
+        assert {key: response.json()["values"][key] for key in values} == values
+        assert {key: response.json()["source"][key] for key in sources} == sources
 
     def test_reported_config_when_secret_manager_enables_the_flag(
         self, mock_auth: None, monkeypatch: pytest.MonkeyPatch
@@ -4799,8 +5033,8 @@ class TestSyncUiSettingsToGeneralSettings:
         from litellm.proxy import proxy_server
         from litellm.proxy.config_resolvers import SettingsStore
         from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
-            TEAM_ADMIN_EDITABLE_TEAM_FIELDS_SETTING,
             _RUNTIME_GENERAL_SETTINGS_FLAGS,
+            TEAM_ADMIN_EDITABLE_TEAM_FIELDS_SETTING,
             apply_runtime_general_settings_flags,
         )
 
@@ -4864,6 +5098,7 @@ class TestMoyaiUrlSetting:
     )
     def test_moyai_url_validator_rejects(self, value):
         from pydantic import ValidationError
+
         from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UISettings
 
         with pytest.raises(ValidationError):
@@ -4878,6 +5113,7 @@ class TestMoyaiUrlSetting:
     async def test_moyai_url_patch_sets_and_clears(self, monkeypatch):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
+
         from litellm.proxy import proxy_server
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import update_ui_settings
@@ -4909,10 +5145,14 @@ class TestMoyaiUrlSetting:
     ("usage_default_time_range", None, "last_30_days", "month_to_date"),
     ("usage_default_time_range", "last_7_days", "month_to_date", "month_to_date"),
     ("usage_default_time_range", None, "year_to_date", "month_to_date"),
+    ("show_agents_and_mcp_on_public_ai_hub", None, True, False),
+    ("show_agents_and_mcp_on_public_ai_hub", True, False, False),
     ("disable_aria", None, False, False),
     ("disable_aria", None, True, False),
     ("disable_aria", False, True, False),
     ("disable_aria", True, False, False),
+    ("disable_blog_posts", None, True, False),
+    ("disable_blog_posts", True, False, False),
     ("aria_internal_user_access", None, "none", "own_usage"),
     ("aria_internal_user_access", None, "own_usage", "own_usage"),
     ("aria_internal_user_access", "none", "own_and_team_usage", "own_usage"),
@@ -4923,6 +5163,7 @@ def test_ui_setting_round_trips_without_overwriting_other_settings(
 ) -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
+
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -4954,16 +5195,21 @@ def test_ui_setting_round_trips_without_overwriting_other_settings(
         assert fetched.json()["values"]["disable_custom_api_keys"] is True
         assert fetched.json()["source"][setting] == "db"
         assert "disable_aria" not in proxy_server.general_settings
+        assert setting not in proxy_server.general_settings
     finally:
         app.dependency_overrides.clear()
 
 
 @pytest.mark.parametrize("submitted", ["invalid", None, 7])
-@pytest.mark.parametrize("setting", ("usage_default_time_range", "disable_aria", "aria_internal_user_access"))
+@pytest.mark.parametrize("setting", (
+    "usage_default_time_range", "disable_aria", "disable_blog_posts", "aria_internal_user_access",
+    "show_agents_and_mcp_on_public_ai_hub",
+))
 def test_ui_setting_rejects_invalid_values_without_writing(
     mock_auth: None, monkeypatch: pytest.MonkeyPatch, submitted: object, setting: str,
 ) -> None:
     from unittest.mock import AsyncMock
+
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -4984,11 +5230,15 @@ def test_ui_setting_rejects_invalid_values_without_writing(
 
 
 @pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY])
-@pytest.mark.parametrize("setting,value", (("usage_default_time_range", "month_to_date"), ("disable_aria", True), ("aria_internal_user_access", "none")))
+@pytest.mark.parametrize("setting,value", (
+    ("usage_default_time_range", "month_to_date"), ("disable_aria", True), ("aria_internal_user_access", "none"),
+    ("show_agents_and_mcp_on_public_ai_hub", True),
+))
 def test_ui_setting_cannot_be_changed_by_non_admins(
     mock_auth: None, monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, setting: str, value: str | bool,
 ) -> None:
     from unittest.mock import AsyncMock
+
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -5007,17 +5257,21 @@ def test_ui_setting_cannot_be_changed_by_non_admins(
         app.dependency_overrides.clear()
 
 
-@pytest.mark.parametrize("setting,stored,configured", (
-    ("usage_default_time_range", "today", "month_to_date"),
-    ("disable_aria", False, True),
-    ("disable_aria", True, False),
-    ("aria_internal_user_access", "own_and_team_usage", "none"),
+@pytest.mark.parametrize("setting,stored,configured,expected", (
+    ("usage_default_time_range", "today", "month_to_date", "month_to_date"),
+    ("show_agents_and_mcp_on_public_ai_hub", False, "true", True),
+    ("show_agents_and_mcp_on_public_ai_hub", True, "false", False),
+    ("disable_aria", False, True, True),
+    ("disable_aria", True, False, False),
+    ("disable_blog_posts", False, True, True),
+    ("aria_internal_user_access", "own_and_team_usage", "none", "none"),
 ))
 def test_ui_setting_reports_config_precedence(
-    mock_auth: None, monkeypatch: pytest.MonkeyPatch, setting: str, stored: str | bool, configured: str | bool,
+    mock_auth: None, monkeypatch: pytest.MonkeyPatch, setting: str, stored: str | bool, configured: str | bool, expected: str | bool,
 ) -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
+
     from litellm.proxy import proxy_server
     from litellm.proxy.config_resolvers import SettingsStore
 
@@ -5031,7 +5285,7 @@ def test_ui_setting_reports_config_precedence(
     monkeypatch.setattr(proxy_server.proxy_config, "settings", settings)
     response: Final = client.get("/get/ui_settings")
     assert response.status_code == 200, response.text
-    assert response.json()["values"][setting] == configured
+    assert response.json()["values"][setting] == expected
     assert response.json()["source"][setting] == "config"
 
 

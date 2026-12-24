@@ -90,6 +90,7 @@ mod serde_impls {
     use std::fmt;
 
     use serde::de::{self, Deserialize, Deserializer, Visitor};
+    use serde::ser::{Serialize, Serializer};
 
     use super::{Multiplier, UnitPrice};
 
@@ -131,6 +132,18 @@ mod serde_impls {
         let number = deserializer.deserialize_any(expected)?;
         new(number)
             .ok_or_else(|| de::Error::invalid_value(de::Unexpected::Float(number), &expected))
+    }
+
+    impl Serialize for UnitPrice {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_f64(self.0)
+        }
+    }
+
+    impl Serialize for Multiplier {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_f64(self.0)
+        }
     }
 
     impl<'de> Deserialize<'de> for UnitPrice {

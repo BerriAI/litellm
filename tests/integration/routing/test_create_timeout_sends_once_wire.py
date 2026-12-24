@@ -97,3 +97,29 @@ def test_a_batch_create_that_fails_after_the_send_is_sent_upstream_once(gateway:
             },
         )
         _assert_sent_once_with_the_notice(response, _posts_to(wire, "/v1/batches"))
+
+
+@pytest.mark.parametrize("failure", FAILURES_AFTER_THE_SEND)
+def test_a_video_create_that_fails_after_the_send_is_sent_upstream_once(gateway: Gateway, failure: Failure) -> None:
+    with gateway.scenario() as scenario, _failing_upstream(failure) as wire:
+        model: Final = scenario.model(api_base=wire.url + "/v1", model="openai/sora-2", num_retries=2)
+        response: Final = gateway.client.post(
+            "/v1/videos",
+            headers={"Authorization": f"Bearer {gateway.key}", "x-litellm-timeout": str(CALLER_TIMEOUT_SECONDS)},
+            json={"model": model, "prompt": "a cat on a skateboard"},
+        )
+        _assert_sent_once_with_the_notice(response, _posts_to(wire, "/v1/videos"))
+
+
+@pytest.mark.parametrize("failure", FAILURES_AFTER_THE_SEND)
+def test_a_container_create_that_fails_after_the_send_is_sent_upstream_once(
+    gateway: Gateway, failure: Failure
+) -> None:
+    with gateway.scenario() as scenario, _failing_upstream(failure) as wire:
+        model: Final = scenario.model(api_base=wire.url + "/v1", num_retries=2)
+        response: Final = gateway.client.post(
+            "/v1/containers",
+            headers={"Authorization": f"Bearer {gateway.key}", "x-litellm-timeout": str(CALLER_TIMEOUT_SECONDS)},
+            json={"model": model, "name": "scratch"},
+        )
+        _assert_sent_once_with_the_notice(response, _posts_to(wire, "/v1/containers"))

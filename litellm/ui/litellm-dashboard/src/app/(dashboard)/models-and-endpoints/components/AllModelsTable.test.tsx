@@ -60,6 +60,7 @@ const baseProps = {
   userRole: "Admin",
   userID: "alice",
   isViewOnly: false,
+  premiumUser: true,
   onModelIdClick: vi.fn(),
   onTeamIdClick: vi.fn(),
   onDeleteClick: vi.fn(),
@@ -251,6 +252,48 @@ describe("AllModelsTable", () => {
       />,
     );
     expect(screen.getByText("Defined in config")).toBeInTheDocument();
+  });
+
+  describe("creator of a DB model whose audit fields are absent", () => {
+    const withoutAuditFields = makeModel({
+      model_info: { created_by: undefined, created_at: undefined } as ModelData["model_info"],
+    });
+
+    const showCreatedByColumn = async () => {
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("button", { name: /columns/i }));
+      await user.click(await screen.findByRole("menuitemcheckbox", { name: /^created by$/i }));
+      await user.keyboard("{Escape}");
+    };
+
+    it("says the creator is an Enterprise feature on an unlicensed proxy", async () => {
+      render(<AllModelsTable {...baseProps} premiumUser={false} data={[withoutAuditFields]} />);
+      await showCreatedByColumn();
+
+      expect(screen.getByText("Enterprise feature")).toBeInTheDocument();
+      expect(screen.queryByText("Unknown")).not.toBeInTheDocument();
+      expect(screen.queryByText("Unknown date")).not.toBeInTheDocument();
+    });
+
+    it("shows the creator the proxy returned even when the session still says unlicensed", async () => {
+      const withCreator = makeModel({
+        model_info: { created_by: "admin@example.com", created_at: undefined } as ModelData["model_info"],
+      });
+      render(<AllModelsTable {...baseProps} premiumUser={false} data={[withCreator]} />);
+      await showCreatedByColumn();
+
+      expect(screen.getByText("admin@example.com")).toBeInTheDocument();
+      expect(screen.queryByText("Enterprise feature")).not.toBeInTheDocument();
+    });
+
+    it("still reads as unknown on a licensed proxy", async () => {
+      render(<AllModelsTable {...baseProps} data={[withoutAuditFields]} />);
+      await showCreatedByColumn();
+
+      expect(screen.getByText("Unknown")).toBeInTheDocument();
+      expect(screen.getByText("Unknown date")).toBeInTheDocument();
+      expect(screen.queryByText("Enterprise feature")).not.toBeInTheDocument();
+    });
   });
 
   it("renders input and output costs and a dash when both are missing", () => {

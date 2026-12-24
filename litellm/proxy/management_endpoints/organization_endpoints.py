@@ -27,12 +27,14 @@ from typing import (
 
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import ConfigDict, TypeAdapter
+from fastapi.exceptions import RequestValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.models.budget import CUSTOMER_ONLY_BUDGET_FIELDS
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
@@ -422,7 +424,13 @@ async def new_organization(
     - soft_budget: *Optional[float]* - [Not Implemented Yet] Get a slack alert when this soft budget is reached. Don't block requests.
     - model_max_budget: *Optional[dict]* - Max budget for a specific model
     - budget_duration: *Optional[str]* - Frequency of reseting org budget
-    - metadata: *Optional[dict]* - Metadata for organization, store information for organization. Example metadata - {"extra_info": "some info"}
+    - metadata: *Optional[dict]* - Set `max_budget_alert_emails` to a map such as
+      `{"50": ["finance@example.com"], "100": ["ops@example.com"]}` to email these recipients
+      when combined organization spend reaches each percentage of a positive max_budget.
+      Enable `email` in `general_settings.alerting` and configure an email provider.
+      LiteLLM queues one alert per recipient and threshold in each organization budget period.
+      Removing an address from a threshold cancels pending retries for that address.
+      New recipients only receive alerts for future crossings.
     - blocked: *bool* - Flag indicating if the org is blocked or not - will stop all calls from keys with this org_id.
     - tags: *Optional[List[str]]* - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
     - organization_id: *Optional[str]* - The organization id of the team. Default is None. Create via `/organization/new`.
@@ -498,6 +506,7 @@ async def new_organization(
             status_code=400,
             detail={"error": f"soft_budget must be a non-negative finite number. Received: {data.soft_budget}"},
         )
+    validate_budget_duration(data.budget_duration)
 
     user_object_correct_type: LiteLLM_UserTable | None = None
 
@@ -721,8 +730,11 @@ async def _set_object_permission(
             existing_mcp_tool_permissions=None,
             prisma_client=prisma_client,
         )
+        permission_fields: Final = data.object_permission.model_dump(exclude_none=True)
+        if data.object_permission.mcp_tool_permissions is not None:
+            permission_fields["mcp_tool_permissions"] = safe_dumps(data.object_permission.mcp_tool_permissions)
         created_object_permission: Final = await _table(ObjectPermissionRepository(prisma_client)).create(
-            data=data.object_permission.model_dump(exclude_none=True),
+            data=permission_fields,
         )
         del data.object_permission
         return created_object_permission.object_permission_id
@@ -741,6 +753,14 @@ async def _require_assignable_budget(
         )
     if await validate_scalar_budget_attachment(prisma_client, budget_id) is None:
         raise HTTPException(status_code=400, detail={"error": f"Budget not found for budget_id={budget_id}"})
+
+
+def _parse_organization_update(payload: dict[str, object]) -> LiteLLM_OrganizationTableUpdate:
+    flattened: Final = handle_nested_budget_structure_in_organization_update_request(payload)
+    try:
+        return LiteLLM_OrganizationTableUpdate.model_validate(flattened)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors(include_input=False, include_context=False)) from exc
 
 
 @router.patch(
@@ -772,12 +792,8 @@ async def update_organization(
             },
         )
 
-    # Transform UI payload to expected format
     raw_data: Final = _STR_OBJECT_DICT_ADAPTER.validate_python(await request.json())
-    raw_data_with_flat_budget_fields: Final = handle_nested_budget_structure_in_organization_update_request(raw_data)
-
-    # Create validated data model
-    data: Final = LiteLLM_OrganizationTableUpdate(**raw_data_with_flat_budget_fields)
+    data: Final = _parse_organization_update(raw_data)
 
     # Validate budget values are not negative
     if data.max_budget is not None and (not math.isfinite(data.max_budget) or data.max_budget < 0):
@@ -1421,7 +1437,7 @@ async def organization_member_add(
         "organization_id": "45e3e396-ee08-4a61-a88e-16b3ce7e0849",
         "member": {
             "role": "internal_user",
-            "user_id": "krrish247652@berri.ai"
+            "user_id": "alice@example.com"
         },
         "max_budget_in_organization": 100.0
     }'

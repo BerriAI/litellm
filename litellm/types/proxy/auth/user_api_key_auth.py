@@ -437,6 +437,10 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         )
 
 
+class MCPUnsignedCaller(UserAPIKeyAuth):
+    """An MCP request admitted without a LiteLLM sign-in. Every such admission must return this type."""
+
+
 COMMITTED_BUDGET_SPEND_PARAM: Final = "committed_budget_spend"
 
 

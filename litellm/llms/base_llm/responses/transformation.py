@@ -168,6 +168,14 @@ class BaseResponsesAPIConfig(ABC):
     ) -> dict[str, str]:
         return {}
 
+    def pin_provider_owned_headers(
+        self,
+        headers: dict[str, object],  # mutable-ok: legacy HTTP handler methods require a dict of headers
+        litellm_params: GenericLiteLLMParams | None,
+    ) -> dict[str, object]:  # mutable-ok: legacy HTTP handler methods require a dict of headers
+        """Runs after caller extra_headers are merged, so a provider can keep headers the caller must not replace."""
+        return headers
+
     @abstractmethod
     def get_complete_url(
         self,

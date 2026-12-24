@@ -278,6 +278,17 @@ def test_foundry_provider_exposes_optional_entra_credentials() -> None:
     }
 
 
+def test_claude_subscription_form_requires_a_masked_token_and_has_no_custom_base() -> None:
+    app: Final = FastAPI()
+    app.include_router(router)
+    response: Final = TestClient(app).get("/public/providers/fields")
+    assert response.status_code == 200
+    entry: Final = next(p for p in response.json() if p["litellm_provider"] == "claude_subscription")
+    assert entry["provider_display_name"] == "Claude Subscription"
+    (field,) = entry["credential_fields"]
+    assert (field["key"], field["field_type"], field["required"]) == ("api_key", "password", True)
+
+
 def test_anthropic_provider_fields_support_byok():
     """
     The Anthropic provider form must allow BYOK:
@@ -1460,15 +1471,10 @@ def test_clean_display_name_passthrough_when_no_suffix():
     assert _clean_display_name("") == ""
 
 
-@pytest.mark.parametrize(
-    "strict,explicit,expected_listed",
-    ((True, True, True), (True, False, False), (False, True, True), (False, False, True)),
-)
+@pytest.mark.parametrize("explicit", (True, False))
 @pytest.mark.parametrize("stored_public", (None, False, True))
 def test_public_mcp_hub_derives_publication_metadata_without_mutating_registry(
-    strict: bool,
     explicit: bool,
-    expected_listed: bool,
     stored_public: bool | None,
 ) -> None:
     from litellm.proxy._types import MCPTransport
@@ -1509,7 +1515,6 @@ def test_public_mcp_hub_derives_publication_metadata_without_mutating_registry(
 
     with (
         patch("litellm.public_mcp_servers", [server.server_id] if explicit else []),
-        patch("litellm.public_mcp_hub_strict_whitelist", strict),
         patch(
             "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager",
             manager,
@@ -1519,8 +1524,8 @@ def test_public_mcp_hub_derives_publication_metadata_without_mutating_registry(
 
     assert response.status_code == 200
     data: Final = response.json()
-    assert [item["server_id"] for item in data] == ([server.server_id] if expected_listed else [])
-    if expected_listed:
+    assert [item["server_id"] for item in data] == ([server.server_id] if explicit else [])
+    if explicit:
         assert data[0]["mcp_info"] == {
             **({"description": "Preserve custom metadata"} if stored_public is not None else {}),
             "is_public": True,

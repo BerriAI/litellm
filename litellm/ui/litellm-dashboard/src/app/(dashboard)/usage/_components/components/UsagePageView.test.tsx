@@ -1,4 +1,8 @@
 import { useAgents } from "@/app/(dashboard)/hooks/agents/useAgents";
+import {
+  usePromptCacheAlertsEnabled,
+  useSpendReconciliationEnabled,
+} from "@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
@@ -42,9 +46,7 @@ const overview = () => within(screen.getByRole("tabpanel", { name: "Overview" })
 
 // The Total Requests stat cell: its label, the count, and the "N ok / N failed" line beneath it.
 const totalRequestsCell = (): HTMLElement => {
-  const cell = overview().getByText("Total Requests").parentElement?.parentElement;
-  expect(cell).toBeTruthy();
-  return cell as HTMLElement;
+  return overview().getByRole("group", { name: "Total Requests" });
 };
 
 const modelActivity = (label: string): ModelActivityData => ({
@@ -252,6 +254,11 @@ vi.mock("@/components/EntityUsageExport", () => ({
 
 vi.mock("@/components/liteadmin/LiteAdmin", () => ({
   AriaUsageTrigger: () => <a href="/aria">Ask Aria</a>,
+}));
+
+vi.mock("@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures", () => ({
+  useSpendReconciliationEnabled: vi.fn(() => true),
+  usePromptCacheAlertsEnabled: vi.fn(() => true),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/agents/useAgents", () => ({
@@ -833,7 +840,8 @@ describe("UsagePage", () => {
     expect(overview().queryByText(/Client errors \(4xx\)/)).not.toBeInTheDocument();
     expect(overview().queryByRole("button", { name: /Failed Requests/ })).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("tab", { name: "Errors" }));
+    await user.click(screen.getByRole("button", { name: "More" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Errors" }));
     const errorsTab = within(await screen.findByTestId("usage-errors-tab"));
     expect(await errorsTab.findByText("10.0%")).toBeInTheDocument();
     expect(errorsTab.getByRole("list", { name: "Failed requests by status code" })).toHaveTextContent("429");
@@ -865,6 +873,58 @@ describe("UsagePage", () => {
     expect(screen.getByText("Top models")).toBeInTheDocument();
     expect(screen.getByText("Top Virtual Keys")).toBeInTheDocument();
     expect(screen.getByText("Top Users by Spend")).toBeInTheDocument();
+  });
+
+  it("keeps summary metric selection and the usage trend in sync", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<UsagePage {...defaultProps} />);
+    const tokenMetric = await overview().findByRole("button", { name: /^Total Tokens/ });
+    const trendControls = within(overview().getByRole("group", { name: "Usage trend controls" }));
+
+    await user.click(tokenMetric);
+    expect(tokenMetric).toHaveAttribute("aria-pressed", "true");
+    expect(trendControls.getByRole("radio", { name: "Tokens" })).toBeChecked();
+    expect(overview().getByText("Daily tokens by model (top 8, rest grouped as Other)")).toBeInTheDocument();
+
+    await user.click(trendControls.getByRole("radio", { name: "Requests" }));
+    expect(overview().getByRole("button", { name: /^Total Requests/ })).toHaveAttribute("aria-pressed", "true");
+    expect(tokenMetric).toHaveAttribute("aria-pressed", "false");
+    expect(overview().getByText("Daily requests by model (top 8, rest grouped as Other)")).toBeInTheDocument();
+  });
+
+  it("opens failure analytics from the request health summary without losing the selected dates", async () => {
+    const user = userEvent.setup();
+    const updates: UrlUpdateEvent[] = [];
+    renderWithProviders(<UsagePage {...defaultProps} />, {
+      searchParams: "?from=2025-01-01&to=2025-01-02",
+      onUrlUpdate: (event) => updates.push(event),
+    });
+
+    await user.click(await overview().findByRole("button", { name: /Investigate 909 failed requests/ }));
+    expect(await screen.findByTestId("usage-errors-tab")).toBeInTheDocument();
+    await waitFor(() => expect(updates.at(-1)?.queryString).toContain("tab=errors"));
+    expect(updates.at(-1)?.queryString).toContain("from=2025-01-01");
+    expect(updates.at(-1)?.queryString).toContain("to=2025-01-02");
+  });
+
+  it.each(["?user=user-001", "?view=my-usage"])(
+    "does not offer deployment failure analytics in a user scope %s",
+    async (searchParams) => {
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams });
+      await waitFor(() => expect(totalRequestsCell()).toHaveTextContent("50 failed"));
+      expect(overview().queryByRole("button", { name: /Investigate .* failed requests/ })).not.toBeInTheDocument();
+    },
+  );
+
+  it.each([
+    ["View all models", "Model Activity"],
+    ["View all virtual keys", "Key Activity"],
+    ["View all users", "User Activity"],
+  ])("opens the relevant detail tab from %s", async (action, tab) => {
+    const user = userEvent.setup();
+    renderWithProviders(<UsagePage {...defaultProps} />);
+    await user.click(await overview().findByRole("button", { name: action }));
+    expect(screen.getByRole("tab", { name: tab })).toHaveAttribute("aria-selected", "true");
   });
 
   it("places Top Users by Spend directly below Top Virtual Keys", async () => {
@@ -1428,15 +1488,16 @@ describe("UsagePage", () => {
   });
 
   describe("MCP Server Activity tab", () => {
-    it("should render MCP Server Activity tab", async () => {
+    it("should render MCP Server Activity in the More menu", async () => {
+      const user = userEvent.setup();
       renderWithProviders(<UsagePage {...defaultProps} />);
 
       await waitFor(() => {
         expect(mockUserDailyActivityAggregatedCall).toHaveBeenCalled();
       });
 
-      // The tab list should contain MCP Server Activity
-      expect(screen.getByText("MCP Server Activity")).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "More" }));
+      expect(await screen.findByRole("menuitem", { name: "MCP Server Activity" })).toBeInTheDocument();
     });
   });
 
@@ -1701,19 +1762,72 @@ describe("UsagePage", () => {
   });
 
   describe("tab navigation in global view", () => {
-    it("should render all expected tabs", async () => {
+    it("should render primary tabs inline and group secondary tabs under More", async () => {
+      const user = userEvent.setup();
       renderWithProviders(<UsagePage {...defaultProps} />);
 
       await waitFor(() => {
         expect(mockUserDailyActivityAggregatedCall).toHaveBeenCalled();
       });
 
-      expect(screen.getByText("Overview")).toBeInTheDocument();
-      expect(screen.getByText("Model Activity")).toBeInTheDocument();
-      expect(screen.getByText("Key Activity")).toBeInTheDocument();
-      expect(screen.getByText("User Activity")).toBeInTheDocument();
-      expect(screen.getByText("MCP Server Activity")).toBeInTheDocument();
-      expect(screen.getByText("Endpoint Activity")).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: "Overview" })).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: "Model Activity" })).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: /Prompt Caching/ })).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: "Key Activity" })).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: "User Activity" })).toBeInTheDocument();
+      expect(screen.queryByRole("tab", { name: "MCP Server Activity" })).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "More" }));
+      expect(await screen.findByRole("menuitem", { name: "MCP Server Activity" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Endpoint Activity" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Errors" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Provider Cost Reconciliation Beta" })).toBeInTheDocument();
+    });
+
+    it.each([
+      { reconciliation: false, promptCaching: false },
+      { reconciliation: true, promptCaching: false },
+      { reconciliation: false, promptCaching: true },
+    ])("shows each experimental cost view only under its own flag: %j", async ({ reconciliation, promptCaching }) => {
+      vi.mocked(useSpendReconciliationEnabled).mockReturnValue(reconciliation);
+      vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(promptCaching);
+      const user = userEvent.setup();
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?tab=reconciliation" });
+
+      expect(await screen.findByRole("tab", { name: "Overview" })).toHaveAttribute(
+        "aria-selected",
+        String(!reconciliation),
+      );
+      expect(screen.queryAllByRole("tab", { name: /Prompt Caching/ })).toHaveLength(promptCaching ? 1 : 0);
+      await user.click(screen.getByRole("button", { name: /More|Provider Cost Reconciliation/ }));
+      expect(await screen.findByRole("menuitem", { name: "Errors" })).toBeInTheDocument();
+      expect(screen.queryAllByRole("menuitem", { name: /Provider Cost Reconciliation/ })).toHaveLength(
+        reconciliation ? 1 : 0,
+      );
+      vi.mocked(useSpendReconciliationEnabled).mockReturnValue(true);
+      vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(true);
+    });
+
+    it.each([{ promptCaching: true }, { promptCaching: false }])(
+      "shows the low cache hit banner on Overview only under the prompt cache flag: %j",
+      async ({ promptCaching }) => {
+        vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(promptCaching);
+        renderWithProviders(<UsagePage {...defaultProps} />);
+
+        expect(await screen.findByText("Top Virtual Keys")).toBeInTheDocument();
+        expect(screen.queryAllByText(/Prompt caching alert: 1 model/)).toHaveLength(promptCaching ? 1 : 0);
+        vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(true);
+      },
+    );
+
+    it("does not render the Wrapped banner on Usage", async () => {
+      renderWithProviders(<UsagePage {...defaultProps} />);
+
+      await waitFor(() => {
+        expect(mockUserDailyActivityAggregatedCall).toHaveBeenCalled();
+      });
+
+      expect(screen.queryByRole("button", { name: /Open Wrapped/i })).not.toBeInTheDocument();
     });
   });
   describe("client scope wiring", () => {
@@ -1983,13 +2097,17 @@ describe("UsagePage", () => {
       });
     });
 
-    it.each([
-      ["users", "User Activity"],
-      ["errors", "Errors"],
-    ])("restores the %s tab from the URL", async (tab, label) => {
-      renderAt(`?tab=${tab}`);
+    it("restores a primary tab from the URL", async () => {
+      renderAt("?tab=users");
 
-      expect(await screen.findByRole("tab", { name: label })).toHaveAttribute("aria-selected", "true");
+      expect(await screen.findByRole("tab", { name: "User Activity" })).toHaveAttribute("aria-selected", "true");
+    });
+
+    it("restores an overflow tab from the URL and shows its label on the More trigger", async () => {
+      renderAt("?tab=errors");
+
+      expect(await screen.findByRole("button", { name: "Errors" })).toBeInTheDocument();
+      expect(await screen.findByTestId("usage-errors-tab")).toBeInTheDocument();
     });
 
     it("renders User Agent Activity from the URL and writes selected tags back", async () => {
@@ -2158,6 +2276,20 @@ describe("UsagePage", () => {
       renderAt("?view=team");
 
       expect(await screen.findByRole("button", { name: "Copy Share Link" })).toBeInTheDocument();
+    });
+
+    it("opens team usage from the Overview without losing the selected dates", async () => {
+      const { lastQuery } = renderAt("?range=30d");
+      fireEvent.click(await screen.findByRole("button", { name: "View all teams" }));
+      await waitFor(() => expect(lastQuery()).toBe("?range=30d&view=team"));
+      expect(screen.getByTestId("entity-usage")).toHaveAttribute("data-entity-type", "team");
+    });
+
+    it("does not fetch deployment-wide team spend for a user-filtered Overview", async () => {
+      renderAt("?user=user-001");
+      await waitFor(() => expect(mockUserDailyActivityAggregatedCall).toHaveBeenCalled());
+      expect(screen.queryByRole("button", { name: "View all teams" })).not.toBeInTheDocument();
+      expect(mockDailyActivityAggregatedCall).not.toHaveBeenCalledWith("team", expect.anything());
     });
   });
 });

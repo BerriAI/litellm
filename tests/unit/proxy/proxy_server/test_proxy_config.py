@@ -42,8 +42,9 @@ from litellm.integrations.lens.config import is_lens_tracing_enabled
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.proxy._types import CommonProxyErrors, ConfigGeneralSettings
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
-from litellm.proxy.common_utils.fips import enforce_fips_mode
 from litellm.proxy.config_resolvers.settings_store import SettingsStore
+from litellm.proxy.guardrails.guardrail_helpers import loaded_guardrail_names
+from litellm.proxy.guardrails.init_guardrails import GuardrailInitializationError
 from litellm.proxy.litellm_pre_call_utils import should_auto_drop_params_for_agentic_cli
 from litellm.proxy.proxy_server import (
     ProxyConfig,
@@ -60,8 +61,10 @@ from litellm.proxy.proxy_server import (
 )
 from litellm.proxy.utils import evict_config_param
 from litellm.router_api import ApplyResult, RouterSettings
+from litellm.rust_bridge import _rust
 from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.types.utils import CredentialItem
+from tests.unit.proxy.conftest import start_as_fips_build
 
 from .conftest import normalize
 
@@ -343,6 +346,29 @@ async def test_proxy_config_loads_a_single_string_callback_setting_like_a_one_it
     await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
 
     assert getattr(litellm, key) == ["langfuse"]
+
+
+@pytest.mark.asyncio
+async def test_proxy_config_reports_and_drops_an_unknown_audit_log_callback_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "audit_log_callbacks", [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    config_file: Final = tmp_path / "callbacks.yaml"
+    config_file.write_text("model_list: []\nlitellm_settings:\n  audit_log_callbacks: [s3_V2, s3_v2, nope]\n")
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+        await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    assert litellm.audit_log_callbacks == ["s3_v2"]
+    errors: Final = tuple(
+        record.getMessage() for record in caplog.records if "audit_log_callbacks" in record.getMessage()
+    )
+    assert len(errors) == 2, errors
+    assert "'s3_V2'" in errors[0] and "'nope'" in errors[1]
+    assert all("s3_v2" in error for error in errors)
 
 
 # ---------------------------------------------------------------------------
@@ -2079,14 +2105,15 @@ general_settings:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "fips_mode, rsa_offered",
-    [("true", False), ('"true"', False), ("false", True)],
-    ids=["fips-mode", "fips-mode-from-a-string", "standard-mode"],
+    "fips_build, fips_mode, rsa_offered",
+    [(True, "false", False), (False, "true", True)],
+    ids=["fips-build-with-fips_mode-false-left-in-the-config", "standard-build-with-fips_mode-true-left-in-the-config"],
 )
-async def test_ProxyConfig_get_config_reads_secrets_without_rsa_key_exchange_in_fips_mode(
-    tmp_path, monkeypatch, fips_mode: str, rsa_offered: bool
+async def test_ProxyConfig_get_config_reads_secrets_without_rsa_key_exchange_in_a_fips_build(
+    tmp_path, monkeypatch, fips_build: bool, fips_mode: str, rsa_offered: bool
 ):
-    """Secret reads during get_config run before enforce_fips_mode, so fips_mode already excludes RSA key exchange."""
+    """Secret reads during get_config run before enforce_fips_mode, so a FIPS build already excludes RSA key exchange.
+    A fips_mode setting left in the config changes nothing."""
     default_cipher_list: Final = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     default_cipher_list.set_ciphers(DEFAULT_SSL_CIPHERS)
     if not any(cipher["kea"] == "kx-rsa" for cipher in default_cipher_list.get_ciphers()):
@@ -2097,11 +2124,12 @@ async def test_ProxyConfig_get_config_reads_secrets_without_rsa_key_exchange_in_
     (tmp_path / "tls_recording_secret_manager.py").write_text(TLS_RECORDING_SECRET_MANAGER_MODULE)
     rsa_offer_log: Final = tmp_path / "rsa_offers.log"
     monkeypatch.setenv("RSA_OFFER_LOG", str(rsa_offer_log))
+    monkeypatch.setattr(_rust, "fips_build", lambda: fips_build)
 
     try:
         cfg = await ProxyConfig().get_config(config_file_path=config_file_path)
     finally:
-        enforce_fips_mode({})
+        start_as_fips_build(monkeypatch, False)
 
     assert {
         "reads": set(rsa_offer_log.read_text().splitlines()),
@@ -3113,7 +3141,13 @@ async def test_load_config_yaml_deny_by_default_is_boolean(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "setting", ["vector_store_deny_by_default", "search_tool_deny_by_default", "claude_code_marketplace_auth_required"]
+    "setting",
+    [
+        "vector_store_deny_by_default",
+        "search_tool_deny_by_default",
+        "claude_code_marketplace_auth_required",
+        "fail_startup_on_invalid_guardrail",
+    ],
 )
 @pytest.mark.parametrize("yaml_value", ["", "enabled"], ids=["null", "string"])
 async def test_load_config_rejects_non_boolean_deny_by_default(
@@ -3127,6 +3161,98 @@ async def test_load_config_rejects_non_boolean_deny_by_default(
 
     with pytest.raises(ValidationError, match=setting):
         await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+
+_PANW_GUARDRAIL_WITHOUT_API_KEY_YAML: Final = (
+    "model_list: []\n"
+    "guardrails:\n"
+    "  - guardrail_name: panw-airs\n"
+    "    litellm_params:\n"
+    "      guardrail: panw_prisma_airs\n"
+    "      mode: pre_call\n"
+    "      api_key: os.environ/PANW_PRISMA_AIRS_API_KEY\n"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "setting_value", ["true", "os.environ/STRICT_GUARDRAIL_STARTUP"], ids=["yaml_bool", "env_reference"]
+)
+async def test_load_config_refuses_to_start_when_a_configured_guardrail_fails_to_initialize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting_value: str
+):
+    config_file: Final = tmp_path / "guardrails.yaml"
+    config_file.write_text(
+        _PANW_GUARDRAIL_WITHOUT_API_KEY_YAML
+        + f"general_settings:\n  fail_startup_on_invalid_guardrail: {setting_value}\n"
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.delenv("PANW_PRISMA_AIRS_API_KEY", raising=False)
+    monkeypatch.setenv("STRICT_GUARDRAIL_STARTUP", "true")
+
+    with pytest.raises(GuardrailInitializationError, match="'panw-airs'") as refused:
+        await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    cause: Final = refused.value.__cause__
+    assert isinstance(cause, ValueError), f"the guardrail's own error must be chained, got {cause!r}"
+    assert str(cause) in str(refused.value), "the startup error must say why the guardrail failed"
+
+
+@pytest.mark.asyncio
+async def test_load_config_refuses_to_start_when_a_guardrail_setting_has_the_wrong_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    config_file: Final = tmp_path / "guardrails.yaml"
+    config_file.write_text(
+        "model_list: []\n"
+        "guardrails:\n"
+        "  - guardrail_name: topic-check\n"
+        "    litellm_params:\n"
+        "      guardrail: decision_model\n"
+        "      mode: pre_call\n"
+        "      decision_model: decision-model\n"
+        "      checks:\n"
+        "        - name: off-topic\n"
+        "          instructions: Flag requests that are not about billing.\n"
+        "      streaming_end_of_stream_only: 'yes'\n"
+        "general_settings:\n"
+        "  fail_startup_on_invalid_guardrail: true\n"
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+
+    with pytest.raises(GuardrailInitializationError, match="'topic-check'") as refused:
+        await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    assert isinstance(refused.value.__cause__, TypeError), f"got {refused.value.__cause__!r}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "general_settings_yaml",
+    [
+        "",
+        "general_settings:\n  fail_startup_on_invalid_guardrail: false\n",
+        "general_settings:\n  fail_startup_on_invalid_guardrail: 'false'\n",
+    ],
+    ids=["unset", "false", "quoted_false"],
+)
+async def test_load_config_starts_without_a_guardrail_that_fails_to_initialize_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, general_settings_yaml: str
+):
+    config_file: Final = tmp_path / "guardrails.yaml"
+    config_file.write_text(_PANW_GUARDRAIL_WITHOUT_API_KEY_YAML + general_settings_yaml)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.delenv("PANW_PRISMA_AIRS_API_KEY", raising=False)
+
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    assert "panw-airs" not in loaded_guardrail_names()
 
 
 @pytest.mark.asyncio
@@ -6839,21 +6965,33 @@ class SigV4RecordingSecretManager(CustomSecretManager):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "fips_mode, env, sign_module",
+    "fips_build, fips_mode, env, sign_module",
     [
-        ("true", None, "litellm.proxy.common_utils.fips_sigv4"),
-        ("false", None, "botocore.auth"),
-        ("false", "true", "litellm.proxy.common_utils.fips_sigv4"),
-        ("os.environ/LITELLM_FIPS_MODE", "true", "litellm.proxy.common_utils.fips_sigv4"),
-        ("false", "false", "botocore.auth"),
+        (True, "false", "false", "litellm.proxy.common_utils.fips_sigv4"),
+        (True, "os.environ/LITELLM_FIPS_MODE", None, "litellm.proxy.common_utils.fips_sigv4"),
+        (False, "true", "true", "botocore.auth"),
+        (False, "os.environ/LITELLM_FIPS_MODE", "true", "botocore.auth"),
     ],
-    ids=["fips-mode", "standard-mode", "env-var-on", "config-references-the-env-var", "env-var-off"],
+    ids=[
+        "fips-build-with-fips_mode-false-left-in-the-config-and-environment",
+        "fips-build-with-a-reference-to-an-unset-variable",
+        "standard-build-with-fips_mode-true-left-in-the-config-and-environment",
+        "standard-build-with-a-reference-to-the-old-variable",
+    ],
 )
-async def test_ProxyConfig_get_config_reads_secrets_with_the_provider_sigv4_hmac_in_fips_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fips_mode: str, env: str | None, sign_module: str
+async def test_ProxyConfig_get_config_reads_secrets_with_the_provider_sigv4_hmac_in_a_fips_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fips_build: bool,
+    fips_mode: str,
+    env: str | None,
+    sign_module: str,
 ) -> None:
-    if env is not None:
+    if env is None:
+        monkeypatch.delenv("LITELLM_FIPS_MODE", raising=False)
+    else:
         monkeypatch.setenv("LITELLM_FIPS_MODE", env)
+    monkeypatch.setattr(_rust, "fips_build", lambda: fips_build)
     config_file_path: Final = _write_vault_backed_config(
         tmp_path,
         monkeypatch,
@@ -6869,7 +7007,6 @@ async def test_ProxyConfig_get_config_reads_secrets_with_the_provider_sigv4_hmac
     try:
         await ProxyConfig().get_config(config_file_path=config_file_path)
     finally:
-        monkeypatch.delenv("LITELLM_FIPS_MODE", raising=False)
-        enforce_fips_mode({})
+        start_as_fips_build(monkeypatch, False)
 
     assert set(sign_log.read_text().splitlines()) == {f"MY_PROVIDER_KEY {sign_module}"}

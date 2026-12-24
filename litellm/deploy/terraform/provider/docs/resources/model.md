@@ -145,7 +145,6 @@ The following arguments are supported:
   * `ocr`
   * `search`
   * `video_generation`
-  * `evaluation`
   * `decisions`
   * `extraction`
 
@@ -164,9 +163,13 @@ The following arguments are supported:
 
 * `merge_reasoning_content_in_choices` - (Optional) boolean. When set to `true`, merges reasoning content into the model's choices.
 
-* `input_cost_per_million_tokens` - (Optional) float. Cost per million input tokens. The provider converts this to a per-token cost sent to the API.
+* `input_cost_per_million_tokens` - (Optional) float. Cost per million input tokens. The provider converts this to a per-token cost (`input_cost_per_token`) sent to the API and reads it back for drift detection. Supports explicit `0`.
 
-* `output_cost_per_million_tokens` - (Optional) float. Cost per million output tokens. The provider converts this to a per-token cost sent to the API.
+* `output_cost_per_million_tokens` - (Optional) float. Cost per million output tokens. The provider converts this to a per-token cost (`output_cost_per_token`) sent to the API and reads it back for drift detection. Supports explicit `0`.
+
+* `cache_read_input_cost_per_million_tokens` - (Optional) float. Cost per million cache-read input tokens. The provider converts this to a per-token cost (`cache_read_input_token_cost`) sent to the API and reads it back for drift detection. Supports explicit `0`.
+
+* `cache_creation_input_cost_per_million_tokens` - (Optional) float. Cost per million cache-creation input tokens. The provider converts this to a per-token cost (`cache_creation_input_token_cost`) sent to the API and reads it back for drift detection. Supports explicit `0`.
 
 * `input_cost_per_pixel` - (Optional) float. Cost applied per input pixel for models that charge by image size.
 

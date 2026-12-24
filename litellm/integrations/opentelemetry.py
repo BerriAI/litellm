@@ -1,3 +1,4 @@
+import json
 import os
 import threading
 from collections import OrderedDict
@@ -30,7 +31,7 @@ from litellm.integrations.opentelemetry_utils.gen_ai_semconv import (
     OTELSemconvCategory,
     parse_semconv_opt_in,
 )
-from litellm.integrations.otel.mappers.utils import drop_none
+from litellm.integrations.otel.mappers.utils import MessageToolCall, drop_none
 from litellm.integrations.otel.model.baggage import promoted_metadata
 from litellm.integrations.otel.model.db_endpoint import db_span_attributes
 from litellm.integrations.otel.model.metadata import flatten_metadata
@@ -38,7 +39,16 @@ from litellm.integrations.otel.model.semconv import LiteLLM, Metric
 from litellm.integrations.otel.model.utils import as_str
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
 from litellm.integrations.otel.routing import routed_model_name, routing_decision_attributes
-from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_attributes, spread, subscript
+from litellm.litellm_core_utils.batch_utils import defers_batch_cost
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    has_attributes,
+    iter_items,
+    json_contains,
+    require_attributes,
+    spread,
+    subscript,
+)
 from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
@@ -77,7 +87,9 @@ if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
     from opentelemetry.trace import SpanKind as _SpanKind
     from opentelemetry.trace import Tracer as _Tracer
+    from opentelemetry.util.types import AnyValue as _AnyValue
 
+    from litellm.integrations.otel.mappers.base import AttributeMap as _AttributeMap
     from litellm.proxy._types import (
         ManagementEndpointLoggingPayload as _ManagementEndpointLoggingPayload,
     )
@@ -123,14 +135,6 @@ class _StartSpanKwargs(_StartSpanRequiredKwargs, total=False):
     kind: "_SpanKind"
 
 
-class _UsageCompletionTokensView(TypedDict, total=False):
-    completion_tokens: int
-
-
-class _ResponseWithUsageView(TypedDict, total=False):
-    usage: "_UsageCompletionTokensView | None"
-
-
 class _FailurePayloadView(TypedDict, total=False):
     error_information: ReadOnly[StandardLoggingPayloadErrorInformation | None]
     error_str: ReadOnly[str | None]
@@ -154,6 +158,8 @@ def _text_as_stored_on_span(span: Span, key: str, text: str) -> str:
 # Cap on credential-scoped providers held at once; each one owns an exporter thread.
 _MAX_DYNAMIC_TRACER_PROVIDERS: Final = 256
 
+_A2A_MESSAGE_CALL_TYPES: Final = frozenset({"send_message", "asend_message", "asend_message_streaming"})
+
 
 class _SupportsGet(Protocol):
     def get(self, key: str, /) -> object: ...
@@ -167,16 +173,43 @@ class _SupportsGetWithDefault(Protocol):
     def get(self, key: str, default: object = None, /) -> object: ...
 
 
+@dataclass(frozen=True, slots=True)
+class _AttributeReads:
+    source: object
+
+    def get(self, key: str, default: object = None, /) -> object:
+        return getattr(self.source, key, default)
+
+
+def _readable(value: object) -> _SupportsGetWithDefault:
+    return value if has_attributes(value, _SupportsGetWithDefault, "get") else _AttributeReads(value)
+
+
+def _token_count(count: object) -> int | float:
+    return count if isinstance(count, int | float) else 0
+
+
+def _usage_count(usage: object, chat_key: str, responses_key: str) -> object:
+    usage_fields: Final = _readable(usage)
+    count: Final = usage_fields.get(chat_key)
+    return usage_fields.get(responses_key) if count is None else count
+
+
 def _response_field(response_obj: object, key: str) -> object:
-    if not response_obj:
+    return _readable(response_obj).get(key)
+
+
+def _a2a_task_state(call_type: object, response_obj: object) -> str | None:
+    if call_type not in _A2A_MESSAGE_CALL_TYPES:
         return None
-    return require_attributes(response_obj, _SupportsGet, "get").get(key)
+    result: Final = as_str_mapping(_response_field(response_obj, "result"))
+    status: Final = as_str_mapping(result.get("status")) if result is not None else None
+    state: Final = status.get("state") if status is not None else None
+    return state if isinstance(state, str) else None
 
 
 def _response_view(response_obj: object) -> _SupportsGet | None:
-    if response_obj is None:
-        return None
-    return require_attributes(response_obj, _SupportsGet, "get")
+    return None if response_obj is None else _readable(response_obj)
 
 
 def _semconv_response_model(
@@ -1892,21 +1925,34 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         common_attrs = self._filter_metric_attributes(common_attrs)
 
+        usage_is_replayed: Final = is_unbilled_non_inference_call_from_params(
+            kwargs.get("call_type"), params, response_obj
+        )
+
         if self._operation_duration_histogram:
             self._operation_duration_histogram.record(duration_s, attributes=common_attrs)
             if (
                 self._token_usage_histogram
                 and response_obj
-                and not is_unbilled_non_inference_call_from_params(kwargs.get("call_type"), params, response_obj)
-                and (usage := response_obj.get("usage"))
+                and not usage_is_replayed
+                and (usage := _response_field(response_obj, "usage"))
             ):
                 in_attrs: Final = {**common_attrs, TOKEN_TYPE_ATTRIBUTE: "input"}
                 out_attrs: Final = {**common_attrs, TOKEN_TYPE_ATTRIBUTE: "output"}
-                self._token_usage_histogram.record(usage.get("prompt_tokens", 0), attributes=in_attrs)
-                self._token_usage_histogram.record(usage.get("completion_tokens", 0), attributes=out_attrs)
+                self._token_usage_histogram.record(
+                    _token_count(_usage_count(usage, "prompt_tokens", "input_tokens")), attributes=in_attrs
+                )
+                self._token_usage_histogram.record(
+                    _token_count(_usage_count(usage, "completion_tokens", "output_tokens")), attributes=out_attrs
+                )
 
         cost: Final = kwargs.get("response_cost")
-        if self._cost_histogram and cost:
+        cost_is_not_this_calls: Final = (
+            usage_is_replayed
+            or defers_batch_cost(kwargs, response_obj)  # pyright: ignore[reportUnknownArgumentType]  # _record_metrics takes the untyped callback kwargs
+            or kwargs.get("response_price_is_known") is False  # pyright: ignore[reportUnknownMemberType]  # the untyped callback kwargs again
+        )
+        if self._cost_histogram and cost is not None and not cost_is_not_this_calls:
             self._cost_histogram.record(cost, attributes=common_attrs)
 
         # Record latency metrics (TTFT, TPOT, and Total Generation Time)
@@ -1961,7 +2007,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
     def _record_time_per_output_token_metric(
         self,
         kwargs: dict,
-        response_obj: "_ResponseWithUsageView | None",
+        response_obj: object,
         end_time: datetime,
         duration_s: float,
         common_attrs: dict,
@@ -1980,12 +2026,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         ):
             return
 
-        # Get completion tokens from response_obj
-        completion_tokens = None
-        if response_obj and (usage := response_obj.get("usage")):
-            completion_tokens = usage.get("completion_tokens")
-
-        if completion_tokens is None or completion_tokens <= 0:
+        usage: Final = _response_field(response_obj, "usage")
+        completion_tokens: Final = _usage_count(usage, "completion_tokens", "output_tokens") if usage else None
+        if not isinstance(completion_tokens, int | float) or completion_tokens <= 0:
             return
 
         # Calculate generation time
@@ -2110,11 +2153,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         parent_ctx: Final = span.get_span_context()
         provider: Final = _provider_label((kwargs.get("litellm_params") or {}).get("custom_llm_provider"))
+        choices: Final = tuple(iter_items(_response_field(response_obj, "choices") or ()))
 
         if self._gen_ai_semconv_latest_experimental:
             self._emit_inference_details_event(
                 kwargs=kwargs,
-                response_obj=response_obj,
+                choices=choices,
                 provider=provider,
                 otel_logger=otel_logger,
                 parent_ctx=parent_ctx,
@@ -2151,36 +2195,47 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             otel_logger.emit(log_record)
 
         # per-choice events
-        for idx, choice in enumerate(response_obj.get("choices", [])):
-            attrs = {
-                "event_name": "gen_ai.content.completion",
-                "gen_ai.system": provider,
-                "index": idx,
-                "finish_reason": choice.get("finish_reason"),
-            }
-            body_msg = choice.get("message", {})
-            capture_event_content = self._capture_in_event()
-            if capture_event_content and body_msg.get("content"):
-                attrs["message.content"] = body_msg["content"]
-            body = {
-                "index": idx,
-                "finish_reason": choice.get("finish_reason"),
-                "message": {"role": body_msg.get("role", "assistant")},
-            }
-            if capture_event_content and body_msg.get("content"):
-                body["message"]["content"] = body_msg["content"]
-
-            log_record = SdkLogRecord(
-                timestamp=self._to_ns(datetime.now()),
-                trace_id=parent_ctx.trace_id,
-                span_id=parent_ctx.span_id,
-                trace_flags=parent_ctx.trace_flags,
-                severity_number=SeverityNumber.INFO,
-                severity_text="INFO",
-                body=body,
-                attributes=drop_none(attrs),
+        for idx, choice in enumerate(choices):
+            body, attributes = self._completion_event(idx, choice, provider)
+            otel_logger.emit(
+                SdkLogRecord(
+                    timestamp=self._to_ns(datetime.now()),
+                    trace_id=parent_ctx.trace_id,
+                    span_id=parent_ctx.span_id,
+                    trace_flags=parent_ctx.trace_flags,
+                    severity_number=SeverityNumber.INFO,
+                    severity_text="INFO",
+                    body=body,
+                    attributes=attributes,
+                )
             )
-            otel_logger.emit(log_record)
+
+    def _completion_event(
+        self, idx: int, choice: object, provider: str | None
+    ) -> "tuple[Mapping[str, _AnyValue], _AttributeMap]":
+        choice_fields: Final = _readable(choice)
+        finish_reason: Final = as_str(choice_fields.get("finish_reason"))
+        message_fields: Final = _readable(choice_fields.get("message") or {})
+        raw_content: Final = message_fields.get("content")
+        content: Final = (
+            self._cast_as_primitive_value_type(raw_content) if raw_content and self._capture_in_event() else None
+        )
+        message: Final[Mapping[str, _AnyValue]] = {
+            "role": as_str(message_fields.get("role", "assistant")),
+            **({"content": content} if content else {}),
+        }
+        return (
+            {"index": idx, "finish_reason": finish_reason, "message": message},
+            drop_none(
+                {
+                    "event_name": "gen_ai.content.completion",
+                    "gen_ai.system": provider,
+                    "index": idx,
+                    "finish_reason": finish_reason,
+                    **({"message.content": content} if content else {}),
+                }
+            ),
+        )
 
     @staticmethod
     def _resolve_guardrail_context(
@@ -2531,6 +2586,23 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     value=traceback_text,
                 )
 
+            provider_specific_fields: Final = error_information.get("provider_specific_fields")
+            if provider_specific_fields:
+                from litellm.litellm_core_utils.provider_error_fields import (
+                    redact_prompt_fields_from_provider_error,
+                )
+
+                safe_provider_fields: Final = (
+                    provider_specific_fields
+                    if self._capture_in_span()
+                    else redact_prompt_fields_from_provider_error(provider_specific_fields)
+                )
+                self.safe_set_attribute(
+                    span=span,
+                    key=ErrorAttributes.ERROR_PROVIDER_SPECIFIC_FIELDS,
+                    value=json.dumps(safe_provider_fields, default=str),
+                )
+
         except Exception as e:
             verbose_logger.exception("OpenTelemetry: Error recording exception on span: %s", str(e))
             return None
@@ -2786,6 +2858,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     value=response_id,
                 )
 
+            a2a_task_state: Final = _a2a_task_state(
+                _OPAQUE_VALUE.validate_python(standard_logging_payload["call_type"]), response_obj
+            )
+            if a2a_task_state:
+                self.safe_set_attribute(span=span, key="a2a.task.state", value=a2a_task_state)
+
             litellm_call_id: Final = standard_logging_payload.get("litellm_call_id")
             if litellm_call_id:
                 self.safe_set_attribute(
@@ -2815,25 +2893,24 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
             usage: Final = _billed_usage(response_obj, kwargs.get("call_type"), litellm_params)
             if usage:
-                usage_fields: Final = require_attributes(usage, _SupportsGet, "get")
                 self.safe_set_attribute(
                     span=span,
                     key=SpanAttributes.GEN_AI_USAGE_TOTAL_TOKENS.value,
-                    value=usage_fields.get("total_tokens"),
+                    value=_readable(usage).get("total_tokens"),
                 )
 
                 # The number of tokens used in the LLM response (completion).
                 self.safe_set_attribute(
                     span=span,
                     key=SpanAttributes.GEN_AI_USAGE_OUTPUT_TOKENS.value,
-                    value=usage_fields.get("completion_tokens"),
+                    value=_usage_count(usage, "completion_tokens", "output_tokens"),
                 )
 
                 # The number of tokens used in the LLM prompt.
                 self.safe_set_attribute(
                     span=span,
                     key=SpanAttributes.GEN_AI_USAGE_INPUT_TOKENS.value,
-                    value=usage_fields.get("prompt_tokens"),
+                    value=_usage_count(usage, "prompt_tokens", "input_tokens"),
                 )
 
                 ########################################################################
@@ -2847,7 +2924,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 tools: Final = optional_params["tools"]
                 self.set_tools_attributes(span, tools)
 
-            if kwargs.get("messages"):
+            if kwargs.get("messages") and standard_logging_payload["call_type"] not in _A2A_MESSAGE_CALL_TYPES:
                 transformed_messages = self._transform_messages_to_otel_semantic_conventions(kwargs.get("messages"))
                 self.safe_set_attribute(
                     span=span,
@@ -3055,7 +3132,11 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     else:
                         parts.append({"type": "text", "content": str(part)})
 
-            transformed_msg = {"role": role, "parts": parts}
+            tool_call_parts = tuple(
+                OpenTelemetry._tool_call_part(tool_call) for tool_call in tool_calls_with_server_tool_calls(msg)
+            )
+
+            transformed_msg = {"role": role, "parts": [*parts, *tool_call_parts]}
             if json_contains(msg, "id"):
                 transformed_msg["id"] = subscript(msg, "id")
             if server_tool_calls := anthropic_server_tool_call_params(msg):
@@ -3067,6 +3148,19 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             transformed.append(transformed_msg)
 
         return transformed
+
+    @staticmethod
+    def _tool_call_part(tool_call: object) -> Mapping[str, object]:
+        fields: Final = require_attributes(tool_call, _SupportsGet, "get")
+        function: Final = fields.get("function")
+        target: Final = require_attributes(function or fields.get("custom") or {}, _SupportsGet, "get")
+        arguments: Final = target.get("arguments") if function else target.get("input")
+        return MessageToolCall(
+            id=as_str(fields.get("id")),
+            type=as_str(fields.get("type")) or "function",
+            name=as_str(target.get("name")),
+            arguments=arguments if isinstance(arguments, str) or arguments is None else safe_dumps(arguments),
+        ).to_semconv_part()
 
     def _transform_choices_to_otel_semantic_conventions(self, choices: Iterable[object]) -> list[dict]:
         """
