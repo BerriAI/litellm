@@ -1958,7 +1958,7 @@ def test_region_pinned_bedrock_converse_rows_carry_their_base_rows_capabilities(
     assert list(chain.from_iterable(_capabilities_missing_from_one_side(prices, key, base) for key, base in rows)) == []
 
 
-def _bedrock_claude_thinking_fields_sent_to_aws(model: str) -> Mapping[str, object]:
+def _bedrock_claude_fields_sent_to_aws(model: str) -> Mapping[str, object]:
     optional_params: Final = litellm.get_optional_params(
         model=model,
         custom_llm_provider="bedrock",
@@ -1976,14 +1976,16 @@ def _bedrock_claude_thinking_fields_sent_to_aws(model: str) -> Mapping[str, obje
     )
     converse_fields: Final = body.get("additionalModelRequestFields")
     fields: Final = converse_fields if isinstance(converse_fields, dict) else body
-    return MappingProxyType({key: fields.get(key) for key in ("thinking", "output_config")})
+    return MappingProxyType({key: fields.get(key) for key in ("thinking", "output_config", "context_management")})
 
 
-def test_india_sonnet_5_6_profile_sends_aws_the_reasoning_effort_the_us_profile_sends() -> None:
-    india: Final = _bedrock_claude_thinking_fields_sent_to_aws("in.anthropic.claude-sonnet-5-6")
+def test_india_sonnet_5_6_profile_sends_aws_its_reasoning_effort_and_context_management() -> None:
+    india: Final = _bedrock_claude_fields_sent_to_aws("in.anthropic.claude-sonnet-5-6")
+    us: Final = _bedrock_claude_fields_sent_to_aws("us.anthropic.claude-sonnet-5-6")
 
-    assert india == _bedrock_claude_thinking_fields_sent_to_aws("us.anthropic.claude-sonnet-5-6")
+    assert (india["thinking"], india["output_config"]) == (us["thinking"], us["output_config"])
     assert india["output_config"] == {"effort": "max"}
+    assert india["context_management"] == {"edits": [{"type": "clear_tool_uses_20250919"}]}
 
 
 def test_vertex_deepseek_maas_rows_leave_room_for_input_in_the_shared_context_window(prices: CostMap) -> None:
