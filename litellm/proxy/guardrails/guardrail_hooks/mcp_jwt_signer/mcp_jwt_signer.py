@@ -1006,29 +1006,26 @@ def _policy_tool_models_for_server(
 def _models_attached_to_caller(
     models: Sequence[str], user_api_key_dict: UserAPIKeyAuth, selection_data: Mapping[str, object]
 ) -> tuple[str, ...]:
-    """Those of ``models`` an attachment whose team, key and tag scope admits the caller is scoped to. One
-    pass over the attachments, so the policy resolver only runs for models that can enable the signer
-    for this caller instead of once per tool-scoped attachment of every other team."""
+    """Those of ``models`` an attachment whose team, key and tag scope admits the caller is scoped to, so the
+    policies are only resolved for models that can enable the signer for this caller."""
     from litellm.proxy.litellm_pre_call_utils import policy_match_context
-    from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
-    from litellm.proxy.policy_engine.policy_matcher import PolicyMatcher
+    from litellm.rust_bridge.policy_engine import current_policy_engine
 
-    wanted: Final = frozenset(models)
-    if not wanted:
+    if not models:
         return ()
-    scoped: Final = itertools.chain.from_iterable(
-        ((attachment.to_policy_scope(), model) for model in wanted.intersection(attachment.models or ()))
-        for attachment in get_attachment_registry().get_all_attachments()
-    )
-    admitted: Final = frozenset(
+    engine: Final = current_policy_engine()
+    attached: Final = frozenset(itertools.chain.from_iterable(a.models or () for a in engine.attachments))
+    return tuple(
         model
-        for scope, model in scoped
-        if PolicyMatcher.scope_matches(
-            scope=scope,
-            context=policy_match_context({**selection_data, "model": model}, "metadata", user_api_key_dict),
+        for model in models
+        if model in attached
+        and any(
+            model in (attachment.models or ())
+            for attachment in engine.attachments_in_scope(
+                policy_match_context({**selection_data, "model": model}, "metadata", user_api_key_dict)
+            )
         )
     )
-    return tuple(model for model in models if model in admitted)
 
 
 async def inject_mcp_jwt_headers_for_upstream(
