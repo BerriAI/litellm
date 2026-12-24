@@ -505,6 +505,7 @@ from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.messages.dispatch import messages_target
 from litellm.proxy._lazy_features import attach_lazy_features, reserve_lazy_slot
 from litellm.proxy._types import *
+from litellm.proxy.agent_discovery.flag import resource_discovery_enabled
 from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver, resolve_agent_access_group_ceiling
 from litellm.proxy.agent_endpoints.change_request_routes import router as change_request_router
 from litellm.proxy.alerting_endpoints.alerts import router as alerts_router
@@ -2379,10 +2380,16 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         if telemetry_start is not None:
             telemetry_start.add_done_callback(_log_telemetry_start_failure)
         startup_callbacks: Final = tuple(litellm.logging_callback_manager.get_all_callbacks())
+        discovery: asyncio.Task[None] | None = None  # rebind-ok: set only when discovery starts
         try:
             async with AsyncExitStack() as admin_mcp_stack:
                 try:
                     await admin_mcp_stack.enter_async_context(admin_mcp_lifespan(app))
+                    if resource_discovery_enabled():
+                        from litellm.proxy.agent_discovery.startup import lifespan as discovery_lifespan
+
+                        started: Final = discovery_lifespan(app, lambda: prisma_client)
+                        discovery = await admin_mcp_stack.enter_async_context(started)  # rebind-ok: started here
                     await setup_proxy_callbacks(app, startup_callbacks)
                     gc.freeze()
                     verbose_proxy_logger.warning("gc.freeze pinned %d startup objects", gc.get_freeze_count())
@@ -2398,6 +2405,8 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                     # Shutdown event - stop starting scheduled jobs; the ones already running keep the drain window
                     if scheduler is not None:
                         pause_scheduled_jobs(scheduler)
+                    if discovery is not None:
+                        discovery.cancel()
 
                     # Shutdown event - drain in-flight requests before tearing down dependencies
                     # so SIGTERM (rolling update, scale-down, liveness kill) doesn't drop them.

@@ -9,12 +9,14 @@ from fastapi.testclient import TestClient
 from typing_extensions import override
 
 from litellm.proxy import proxy_server
+from litellm.proxy.agent_discovery.api import DiscoveryRoute
 from litellm.proxy.agent_endpoints.change_request_route import ChangeRequestGatedRoute
 from litellm.proxy.common_utils.switched_route import SwitchedRoute
 from litellm.proxy.control_plane.proxy.allowlist import mounted_dataplane_routes
 from litellm.proxy.management.roles.feature_flag import RolesGatedRoute
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import SafeRouteAdder
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
+from tests.unit.proxy.agent_endpoints.discovery_switch import switch_discovery
 
 _PATH: Final = "/v1/behind_a_switch"
 _THIRD_SWITCH: Final = "A_THIRD_FEATURE"
@@ -40,6 +42,7 @@ _SWITCHED: Final = (
     (_ThirdFeatureRoute, _env_switch(_THIRD_SWITCH)),
     (ChangeRequestGatedRoute, switch_change_requests),
     (RolesGatedRoute, _env_switch("LITELLM_ENABLE_ROLES")),
+    (DiscoveryRoute, switch_discovery),
 )
 _UNLISTED: Final = tuple((route, turn) for route, turn in _SWITCHED if not route.listed)
 

@@ -2463,6 +2463,1104 @@
       }
     }
   },
+  "agent_discovery": {
+    "components": {
+      "schemas": {
+        "DiscoveredAgent": {
+          "properties": {
+            "external_id": {
+              "title": "External Id",
+              "type": "string"
+            },
+            "first_seen": {
+              "format": "date-time",
+              "title": "First Seen",
+              "type": "string"
+            },
+            "last_seen": {
+              "format": "date-time",
+              "title": "Last Seen",
+              "type": "string"
+            },
+            "missing_since": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Missing Since"
+            },
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "registration": {
+              "$ref": "#/components/schemas/Registration"
+            },
+            "source_id": {
+              "format": "uuid",
+              "title": "Source Id",
+              "type": "string"
+            },
+            "version": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          "required": [
+            "source_id",
+            "external_id",
+            "name",
+            "version",
+            "first_seen",
+            "last_seen",
+            "missing_since",
+            "registration"
+          ],
+          "title": "DiscoveredAgent",
+          "type": "object"
+        },
+        "DiscoveryCommand": {
+          "additionalProperties": false,
+          "description": "An optional empty object. The URL identifies the command and its target.",
+          "properties": {},
+          "title": "DiscoveryCommand",
+          "type": "object"
+        },
+        "DiscoveryInventory": {
+          "properties": {
+            "configured": {
+              "title": "Configured",
+              "type": "integer"
+            },
+            "count": {
+              "title": "Count",
+              "type": "integer"
+            },
+            "covered": {
+              "title": "Covered",
+              "type": "integer"
+            },
+            "next": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Next"
+            },
+            "rows": {
+              "items": {
+                "$ref": "#/components/schemas/DiscoveredAgent"
+              },
+              "title": "Rows",
+              "type": "array"
+            },
+            "snapshot": {
+              "title": "Snapshot",
+              "type": "string"
+            },
+            "sources": {
+              "items": {
+                "$ref": "#/components/schemas/DiscoverySourceHealth"
+              },
+              "title": "Sources",
+              "type": "array"
+            },
+            "stopped": {
+              "title": "Stopped",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "stopped",
+            "sources",
+            "rows",
+            "snapshot",
+            "covered",
+            "configured",
+            "count",
+            "next"
+          ],
+          "title": "DiscoveryInventory",
+          "type": "object"
+        },
+        "DiscoverySource": {
+          "additionalProperties": false,
+          "properties": {
+            "account": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,61}[A-Za-z0-9]$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Account"
+            },
+            "credential_name": {
+              "pattern": "^[^\\x00]*[^\\s\\x00][^\\x00]*$",
+              "title": "Credential Name",
+              "type": "string"
+            },
+            "interval_seconds": {
+              "default": 300,
+              "maximum": 604800.0,
+              "minimum": 60.0,
+              "title": "Interval Seconds",
+              "type": "integer"
+            },
+            "name": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[^\\x00]*[^\\s\\x00][^\\x00]*$",
+              "title": "Name",
+              "type": "string"
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            },
+            "project_number": {
+              "anyOf": [
+                {
+                  "pattern": "^[1-9][0-9]{0,19}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Number"
+            },
+            "provider": {
+              "enum": [
+                "aws_agentcore",
+                "azure_foundry",
+                "vertex_ai"
+              ],
+              "title": "Provider",
+              "type": "string"
+            },
+            "region": {
+              "anyOf": [
+                {
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Region"
+            }
+          },
+          "required": [
+            "provider",
+            "credential_name",
+            "name"
+          ],
+          "title": "DiscoverySource",
+          "type": "object"
+        },
+        "DiscoverySourceEdit": {
+          "additionalProperties": false,
+          "properties": {
+            "credential_name": {
+              "anyOf": [
+                {
+                  "pattern": "^[^\\x00]*[^\\s\\x00][^\\x00]*$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Credential Name"
+            },
+            "interval_seconds": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Interval Seconds"
+            },
+            "name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Name"
+            },
+            "revision": {
+              "minimum": 1.0,
+              "title": "Revision",
+              "type": "integer"
+            },
+            "state": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "active",
+                    "paused",
+                    "retired"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "State"
+            }
+          },
+          "required": [
+            "revision"
+          ],
+          "title": "DiscoverySourceEdit",
+          "type": "object"
+        },
+        "DiscoverySourceHealth": {
+          "description": "A source as every route returns it.",
+          "properties": {
+            "account": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Account"
+            },
+            "attempted": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Attempted"
+            },
+            "credential_name": {
+              "title": "Credential Name",
+              "type": "string"
+            },
+            "due": {
+              "format": "date-time",
+              "title": "Due",
+              "type": "string"
+            },
+            "eligible": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Eligible"
+            },
+            "error": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "denied",
+                    "throttled",
+                    "timeout",
+                    "invalid",
+                    "scope",
+                    "limit",
+                    "crash",
+                    "internal",
+                    "transient"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Error"
+            },
+            "interval_seconds": {
+              "default": 300,
+              "title": "Interval Seconds",
+              "type": "integer"
+            },
+            "inventory_revision": {
+              "title": "Inventory Revision",
+              "type": "integer"
+            },
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            },
+            "project_number": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Number"
+            },
+            "provider": {
+              "enum": [
+                "aws_agentcore",
+                "azure_foundry",
+                "vertex_ai"
+              ],
+              "title": "Provider",
+              "type": "string"
+            },
+            "region": {
+              "anyOf": [
+                {
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Region"
+            },
+            "result": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "succeeded",
+                    "failed",
+                    "cancelled"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Result"
+            },
+            "retry_after": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Retry After"
+            },
+            "revision": {
+              "title": "Revision",
+              "type": "integer"
+            },
+            "scanning": {
+              "title": "Scanning",
+              "type": "boolean"
+            },
+            "scope": {
+              "title": "Scope",
+              "type": "string"
+            },
+            "source_id": {
+              "format": "uuid",
+              "title": "Source Id",
+              "type": "string"
+            },
+            "stale": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "stopped",
+                    "paused",
+                    "retired",
+                    "never_scanned",
+                    "failed",
+                    "cancelled",
+                    "overdue",
+                    "awaiting_resume"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Stale"
+            },
+            "state": {
+              "enum": [
+                "active",
+                "paused",
+                "retired"
+              ],
+              "title": "State",
+              "type": "string"
+            },
+            "successful_finish": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Successful Finish"
+            }
+          },
+          "required": [
+            "provider",
+            "credential_name",
+            "name",
+            "source_id",
+            "scope",
+            "revision",
+            "inventory_revision",
+            "state",
+            "due",
+            "attempted",
+            "successful_finish",
+            "result",
+            "error",
+            "eligible",
+            "retry_after",
+            "scanning",
+            "stale"
+          ],
+          "title": "DiscoverySourceHealth",
+          "type": "object"
+        },
+        "DiscoveryStatus": {
+          "properties": {
+            "sources": {
+              "items": {
+                "$ref": "#/components/schemas/DiscoverySourceHealth"
+              },
+              "title": "Sources",
+              "type": "array"
+            },
+            "stopped": {
+              "title": "Stopped",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "stopped",
+            "sources"
+          ],
+          "title": "DiscoveryStatus",
+          "type": "object"
+        },
+        "DiscoverySwitch": {
+          "additionalProperties": false,
+          "properties": {
+            "actor": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Actor"
+            },
+            "resumed_at": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Resumed At"
+            },
+            "stopped": {
+              "title": "Stopped",
+              "type": "boolean"
+            },
+            "stopped_at": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Stopped At"
+            }
+          },
+          "required": [
+            "stopped"
+          ],
+          "title": "DiscoverySwitch",
+          "type": "object"
+        },
+        "DiscoverySyncQueued": {
+          "properties": {
+            "eligible": {
+              "format": "date-time",
+              "title": "Eligible",
+              "type": "string"
+            }
+          },
+          "required": [
+            "eligible"
+          ],
+          "title": "DiscoverySyncQueued",
+          "type": "object"
+        },
+        "RegisteredAgent": {
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "version": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          "required": [
+            "name",
+            "version"
+          ],
+          "title": "RegisteredAgent",
+          "type": "object"
+        },
+        "Registration": {
+          "description": "Which LiteLLM agents call a listed cloud agent. `agents` also names those that could not be ruled out.",
+          "properties": {
+            "agents": {
+              "items": {
+                "$ref": "#/components/schemas/RegisteredAgent"
+              },
+              "title": "Agents",
+              "type": "array"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "lookup_unavailable",
+                    "unresolved_registration",
+                    "stale_source"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reason"
+            },
+            "status": {
+              "enum": [
+                "registered",
+                "not_registered",
+                "unknown"
+              ],
+              "title": "Status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "agents",
+            "reason"
+          ],
+          "title": "Registration",
+          "type": "object"
+        }
+      }
+    },
+    "paths": {
+      "/v1/agents/discovery/inventory": {
+        "get": {
+          "description": "Read up to 100 agents and their registration matches from a consistent inventory snapshot.",
+          "operationId": "read_inventory_v1_agents_discovery_inventory_get",
+          "parameters": [
+            {
+              "in": "query",
+              "name": "source_id",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Source Id"
+              }
+            },
+            {
+              "in": "query",
+              "name": "state",
+              "required": false,
+              "schema": {
+                "default": "listed",
+                "enum": [
+                  "listed",
+                  "missing"
+                ],
+                "title": "State",
+                "type": "string"
+              }
+            },
+            {
+              "in": "query",
+              "name": "cursor",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "maxLength": 8192,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Cursor"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/DiscoveryInventory"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "400": {
+              "description": "Invalid discovery input"
+            },
+            "409": {
+              "description": "Conflicting discovery state"
+            },
+            "4XX": {
+              "description": "Authentication required, access denied or resource unavailable"
+            },
+            "503": {
+              "description": "Discovery storage unavailable"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Read Inventory",
+          "tags": [
+            "agent_discovery"
+          ]
+        }
+      },
+      "/v1/agents/discovery/resume": {
+        "post": {
+          "description": "Resume scheduling eligible sources while respecting outstanding provider waits.",
+          "operationId": "resume_v1_agents_discovery_resume_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DiscoveryCommand"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Command"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/DiscoverySwitch"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "400": {
+              "description": "Invalid discovery input"
+            },
+            "409": {
+              "description": "Conflicting discovery state"
+            },
+            "4XX": {
+              "description": "Authentication required, access denied or resource unavailable"
+            },
+            "503": {
+              "description": "Discovery storage unavailable"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Resume",
+          "tags": [
+            "agent_discovery"
+          ]
+        }
+      },
+      "/v1/agents/discovery/sources": {
+        "get": {
+          "description": "List the sources, scan results and provider waits.",
+          "operationId": "sources_v1_agents_discovery_sources_get",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/DiscoveryStatus"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "400": {
+              "description": "Invalid discovery input"
+            },
+            "409": {
+              "description": "Conflicting discovery state"
+            },
+            "4XX": {
+              "description": "Authentication required, access denied or resource unavailable"
+            },
+            "503": {
+              "description": "Discovery storage unavailable"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Sources",
+          "tags": [
+            "agent_discovery"
+          ]
+        },
+        "post": {
+          "description": "Schedule the first inventory scan for a cloud scope and deployment identity.",
+          "operationId": "add_source_v1_agents_discovery_sources_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoverySource"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "201": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/DiscoverySourceHealth"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "400": {
+              "description": "Invalid discovery input"
+            },
+            "409": {
+              "description": "Conflicting discovery state"
+            },
+            "4XX": {
+              "description": "Authentication required, access denied or resource unavailable"
+            },
+            "503": {
+              "description": "Discovery storage unavailable"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Add Source",
+          "tags": [
+            "agent_discovery"
+          ]
+        }
+      },
+      "/v1/agents/discovery/sources/{source_id}": {
+        "patch": {
+          "description": "Edit or retire a source at the expected revision, preserving its last inventory.",
+          "operationId": "update_source_v1_agents_discovery_sources__source_id__patch",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "source_id",
+              "required": true,
+              "schema": {
+                "format": "uuid",
+                "title": "Source Id",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoverySourceEdit"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/DiscoverySourceHealth"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "400": {
+              "description": "Invalid discovery input"
+            },
+            "409": {
+              "description": "Conflicting discovery state"
+            },
+            "4XX": {
+              "description": "Authentication required, access denied or resource unavailable"
+            },
+            "503": {
+              "description": "Discovery storage unavailable"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Update Source",
+          "tags": [
+            "agent_discovery"
+          ]
+        }
+      },
+      "/v1/agents/discovery/sources/{source_id}/sync": {
+        "post": {
+          "description": "Queue one scan and return its earliest eligible time. Repeated requests coalesce.",
+          "operationId": "queue_v1_agents_discovery_sources__source_id__sync_post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "source_id",
+              "required": true,
+              "schema": {
+                "format": "uuid",
+                "title": "Source Id",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DiscoveryCommand"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Command"
+                }
+              }
+            }
+          },
+          "responses": {
+            "202": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/DiscoverySyncQueued"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "400": {
+              "description": "Invalid discovery input"
+            },
+            "409": {
+              "description": "Conflicting discovery state"
+            },
+            "4XX": {
+              "description": "Authentication required, access denied or resource unavailable"
+            },
+            "503": {
+              "description": "Discovery storage unavailable"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Queue",
+          "tags": [
+            "agent_discovery"
+          ]
+        }
+      },
+      "/v1/agents/discovery/stop": {
+        "post": {
+          "description": "Stop scanning on all replicas.",
+          "operationId": "halt_v1_agents_discovery_stop_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DiscoveryCommand"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Command"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/DiscoverySwitch"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "400": {
+              "description": "Invalid discovery input"
+            },
+            "409": {
+              "description": "Conflicting discovery state"
+            },
+            "4XX": {
+              "description": "Authentication required, access denied or resource unavailable"
+            },
+            "503": {
+              "description": "Discovery storage unavailable"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Halt",
+          "tags": [
+            "agent_discovery"
+          ]
+        }
+      }
+    }
+  },
   "agents": {
     "components": {
       "schemas": {
@@ -4333,6 +5431,610 @@
           "title": "DailySpendMetadata",
           "type": "object"
         },
+        "DiscoveredAgent": {
+          "properties": {
+            "external_id": {
+              "title": "External Id",
+              "type": "string"
+            },
+            "first_seen": {
+              "format": "date-time",
+              "title": "First Seen",
+              "type": "string"
+            },
+            "last_seen": {
+              "format": "date-time",
+              "title": "Last Seen",
+              "type": "string"
+            },
+            "missing_since": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Missing Since"
+            },
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "registration": {
+              "$ref": "#/components/schemas/Registration"
+            },
+            "source_id": {
+              "format": "uuid",
+              "title": "Source Id",
+              "type": "string"
+            },
+            "version": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          "required": [
+            "source_id",
+            "external_id",
+            "name",
+            "version",
+            "first_seen",
+            "last_seen",
+            "missing_since",
+            "registration"
+          ],
+          "title": "DiscoveredAgent",
+          "type": "object"
+        },
+        "DiscoveryCommand": {
+          "additionalProperties": false,
+          "description": "An optional empty object. The URL identifies the command and its target.",
+          "properties": {},
+          "title": "DiscoveryCommand",
+          "type": "object"
+        },
+        "DiscoveryInventory": {
+          "properties": {
+            "configured": {
+              "title": "Configured",
+              "type": "integer"
+            },
+            "count": {
+              "title": "Count",
+              "type": "integer"
+            },
+            "covered": {
+              "title": "Covered",
+              "type": "integer"
+            },
+            "next": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Next"
+            },
+            "rows": {
+              "items": {
+                "$ref": "#/components/schemas/DiscoveredAgent"
+              },
+              "title": "Rows",
+              "type": "array"
+            },
+            "snapshot": {
+              "title": "Snapshot",
+              "type": "string"
+            },
+            "sources": {
+              "items": {
+                "$ref": "#/components/schemas/DiscoverySourceHealth"
+              },
+              "title": "Sources",
+              "type": "array"
+            },
+            "stopped": {
+              "title": "Stopped",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "stopped",
+            "sources",
+            "rows",
+            "snapshot",
+            "covered",
+            "configured",
+            "count",
+            "next"
+          ],
+          "title": "DiscoveryInventory",
+          "type": "object"
+        },
+        "DiscoverySource": {
+          "additionalProperties": false,
+          "properties": {
+            "account": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,61}[A-Za-z0-9]$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Account"
+            },
+            "credential_name": {
+              "pattern": "^[^\\x00]*[^\\s\\x00][^\\x00]*$",
+              "title": "Credential Name",
+              "type": "string"
+            },
+            "interval_seconds": {
+              "default": 300,
+              "maximum": 604800.0,
+              "minimum": 60.0,
+              "title": "Interval Seconds",
+              "type": "integer"
+            },
+            "name": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[^\\x00]*[^\\s\\x00][^\\x00]*$",
+              "title": "Name",
+              "type": "string"
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            },
+            "project_number": {
+              "anyOf": [
+                {
+                  "pattern": "^[1-9][0-9]{0,19}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Number"
+            },
+            "provider": {
+              "enum": [
+                "aws_agentcore",
+                "azure_foundry",
+                "vertex_ai"
+              ],
+              "title": "Provider",
+              "type": "string"
+            },
+            "region": {
+              "anyOf": [
+                {
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Region"
+            }
+          },
+          "required": [
+            "provider",
+            "credential_name",
+            "name"
+          ],
+          "title": "DiscoverySource",
+          "type": "object"
+        },
+        "DiscoverySourceEdit": {
+          "additionalProperties": false,
+          "properties": {
+            "credential_name": {
+              "anyOf": [
+                {
+                  "pattern": "^[^\\x00]*[^\\s\\x00][^\\x00]*$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Credential Name"
+            },
+            "interval_seconds": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Interval Seconds"
+            },
+            "name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Name"
+            },
+            "revision": {
+              "minimum": 1.0,
+              "title": "Revision",
+              "type": "integer"
+            },
+            "state": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "active",
+                    "paused",
+                    "retired"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "State"
+            }
+          },
+          "required": [
+            "revision"
+          ],
+          "title": "DiscoverySourceEdit",
+          "type": "object"
+        },
+        "DiscoverySourceHealth": {
+          "description": "A source as every route returns it.",
+          "properties": {
+            "account": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Account"
+            },
+            "attempted": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Attempted"
+            },
+            "credential_name": {
+              "title": "Credential Name",
+              "type": "string"
+            },
+            "due": {
+              "format": "date-time",
+              "title": "Due",
+              "type": "string"
+            },
+            "eligible": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Eligible"
+            },
+            "error": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "denied",
+                    "throttled",
+                    "timeout",
+                    "invalid",
+                    "scope",
+                    "limit",
+                    "crash",
+                    "internal",
+                    "transient"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Error"
+            },
+            "interval_seconds": {
+              "default": 300,
+              "title": "Interval Seconds",
+              "type": "integer"
+            },
+            "inventory_revision": {
+              "title": "Inventory Revision",
+              "type": "integer"
+            },
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            },
+            "project_number": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Number"
+            },
+            "provider": {
+              "enum": [
+                "aws_agentcore",
+                "azure_foundry",
+                "vertex_ai"
+              ],
+              "title": "Provider",
+              "type": "string"
+            },
+            "region": {
+              "anyOf": [
+                {
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Region"
+            },
+            "result": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "succeeded",
+                    "failed",
+                    "cancelled"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Result"
+            },
+            "retry_after": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Retry After"
+            },
+            "revision": {
+              "title": "Revision",
+              "type": "integer"
+            },
+            "scanning": {
+              "title": "Scanning",
+              "type": "boolean"
+            },
+            "scope": {
+              "title": "Scope",
+              "type": "string"
+            },
+            "source_id": {
+              "format": "uuid",
+              "title": "Source Id",
+              "type": "string"
+            },
+            "stale": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "stopped",
+                    "paused",
+                    "retired",
+                    "never_scanned",
+                    "failed",
+                    "cancelled",
+                    "overdue",
+                    "awaiting_resume"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Stale"
+            },
+            "state": {
+              "enum": [
+                "active",
+                "paused",
+                "retired"
+              ],
+              "title": "State",
+              "type": "string"
+            },
+            "successful_finish": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Successful Finish"
+            }
+          },
+          "required": [
+            "provider",
+            "credential_name",
+            "name",
+            "source_id",
+            "scope",
+            "revision",
+            "inventory_revision",
+            "state",
+            "due",
+            "attempted",
+            "successful_finish",
+            "result",
+            "error",
+            "eligible",
+            "retry_after",
+            "scanning",
+            "stale"
+          ],
+          "title": "DiscoverySourceHealth",
+          "type": "object"
+        },
+        "DiscoveryStatus": {
+          "properties": {
+            "sources": {
+              "items": {
+                "$ref": "#/components/schemas/DiscoverySourceHealth"
+              },
+              "title": "Sources",
+              "type": "array"
+            },
+            "stopped": {
+              "title": "Stopped",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "stopped",
+            "sources"
+          ],
+          "title": "DiscoveryStatus",
+          "type": "object"
+        },
+        "DiscoverySwitch": {
+          "additionalProperties": false,
+          "properties": {
+            "actor": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Actor"
+            },
+            "resumed_at": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Resumed At"
+            },
+            "stopped": {
+              "title": "Stopped",
+              "type": "boolean"
+            },
+            "stopped_at": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Stopped At"
+            }
+          },
+          "required": [
+            "stopped"
+          ],
+          "title": "DiscoverySwitch",
+          "type": "object"
+        },
+        "DiscoverySyncQueued": {
+          "properties": {
+            "eligible": {
+              "format": "date-time",
+              "title": "Eligible",
+              "type": "string"
+            }
+          },
+          "required": [
+            "eligible"
+          ],
+          "title": "DiscoverySyncQueued",
+          "type": "object"
+        },
         "EntraIdentityConfig": {
           "additionalProperties": false,
           "properties": {
@@ -5157,6 +6859,75 @@
             }
           },
           "title": "PatchAgentRequest",
+          "type": "object"
+        },
+        "RegisteredAgent": {
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "version": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          "required": [
+            "name",
+            "version"
+          ],
+          "title": "RegisteredAgent",
+          "type": "object"
+        },
+        "Registration": {
+          "description": "Which LiteLLM agents call a listed cloud agent. `agents` also names those that could not be ruled out.",
+          "properties": {
+            "agents": {
+              "items": {
+                "$ref": "#/components/schemas/RegisteredAgent"
+              },
+              "title": "Agents",
+              "type": "array"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "lookup_unavailable",
+                    "unresolved_registration",
+                    "stale_source"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reason"
+            },
+            "status": {
+              "enum": [
+                "registered",
+                "not_registered",
+                "unknown"
+              ],
+              "title": "Status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "agents",
+            "reason"
+          ],
+          "title": "Registration",
           "type": "object"
         },
         "SpendAnalyticsPaginatedResponse": {
@@ -6556,6 +8327,423 @@
             }
           ],
           "summary": "Create Agent",
+          "tags": [
+            "agents"
+          ]
+        }
+      },
+      "/v1/agents/discovery/inventory": {
+        "get": {
+          "description": "Read up to 100 agents and their registration matches from a consistent inventory snapshot.",
+          "operationId": "read_inventory_v1_agents_discovery_inventory_get_2",
+          "parameters": [
+            {
+              "in": "query",
+              "name": "source_id",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Source Id"
+              }
+            },
+            {
+              "in": "query",
+              "name": "state",
+              "required": false,
+              "schema": {
+                "default": "listed",
+                "enum": [
+                  "listed",
+                  "missing"
+                ],
+                "title": "State",
+                "type": "string"
+              }
+            },
+            {
+              "in": "query",
+              "name": "cursor",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "maxLength": 8192,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Cursor"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/DiscoveryInventory"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "400": {
+              "description": "Invalid discovery input"
+            },
+            "409": {
+              "description": "Conflicting discovery state"
+            },
+            "4XX": {
+              "description": "Authentication required, access denied or resource unavailable"
+            },
+            "503": {
+              "description": "Discovery storage unavailable"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Read Inventory",
+          "tags": [
+            "agents"
+          ]
+        }
+      },
+      "/v1/agents/discovery/resume": {
+        "post": {
+          "description": "Resume scheduling eligible sources while respecting outstanding provider waits.",
+          "operationId": "resume_v1_agents_discovery_resume_post_2",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DiscoveryCommand"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Command"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/DiscoverySwitch"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "400": {
+              "description": "Invalid discovery input"
+            },
+            "409": {
+              "description": "Conflicting discovery state"
+            },
+            "4XX": {
+              "description": "Authentication required, access denied or resource unavailable"
+            },
+            "503": {
+              "description": "Discovery storage unavailable"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Resume",
+          "tags": [
+            "agents"
+          ]
+        }
+      },
+      "/v1/agents/discovery/sources": {
+        "get": {
+          "description": "List the sources, scan results and provider waits.",
+          "operationId": "sources_v1_agents_discovery_sources_get_2",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/DiscoveryStatus"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "400": {
+              "description": "Invalid discovery input"
+            },
+            "409": {
+              "description": "Conflicting discovery state"
+            },
+            "4XX": {
+              "description": "Authentication required, access denied or resource unavailable"
+            },
+            "503": {
+              "description": "Discovery storage unavailable"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Sources",
+          "tags": [
+            "agents"
+          ]
+        },
+        "post": {
+          "description": "Schedule the first inventory scan for a cloud scope and deployment identity.",
+          "operationId": "add_source_v1_agents_discovery_sources_post_2",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoverySource"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "201": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/DiscoverySourceHealth"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "400": {
+              "description": "Invalid discovery input"
+            },
+            "409": {
+              "description": "Conflicting discovery state"
+            },
+            "4XX": {
+              "description": "Authentication required, access denied or resource unavailable"
+            },
+            "503": {
+              "description": "Discovery storage unavailable"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Add Source",
+          "tags": [
+            "agents"
+          ]
+        }
+      },
+      "/v1/agents/discovery/sources/{source_id}": {
+        "patch": {
+          "description": "Edit or retire a source at the expected revision, preserving its last inventory.",
+          "operationId": "update_source_v1_agents_discovery_sources__source_id__patch_2",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "source_id",
+              "required": true,
+              "schema": {
+                "format": "uuid",
+                "title": "Source Id",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoverySourceEdit"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/DiscoverySourceHealth"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "400": {
+              "description": "Invalid discovery input"
+            },
+            "409": {
+              "description": "Conflicting discovery state"
+            },
+            "4XX": {
+              "description": "Authentication required, access denied or resource unavailable"
+            },
+            "503": {
+              "description": "Discovery storage unavailable"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Update Source",
+          "tags": [
+            "agents"
+          ]
+        }
+      },
+      "/v1/agents/discovery/sources/{source_id}/sync": {
+        "post": {
+          "description": "Queue one scan and return its earliest eligible time. Repeated requests coalesce.",
+          "operationId": "queue_v1_agents_discovery_sources__source_id__sync_post_2",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "source_id",
+              "required": true,
+              "schema": {
+                "format": "uuid",
+                "title": "Source Id",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DiscoveryCommand"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Command"
+                }
+              }
+            }
+          },
+          "responses": {
+            "202": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/DiscoverySyncQueued"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "400": {
+              "description": "Invalid discovery input"
+            },
+            "409": {
+              "description": "Conflicting discovery state"
+            },
+            "4XX": {
+              "description": "Authentication required, access denied or resource unavailable"
+            },
+            "503": {
+              "description": "Discovery storage unavailable"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Queue",
+          "tags": [
+            "agents"
+          ]
+        }
+      },
+      "/v1/agents/discovery/stop": {
+        "post": {
+          "description": "Stop scanning on all replicas.",
+          "operationId": "halt_v1_agents_discovery_stop_post_2",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DiscoveryCommand"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Command"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/DiscoverySwitch"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "400": {
+              "description": "Invalid discovery input"
+            },
+            "409": {
+              "description": "Conflicting discovery state"
+            },
+            "4XX": {
+              "description": "Authentication required, access denied or resource unavailable"
+            },
+            "503": {
+              "description": "Discovery storage unavailable"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Halt",
           "tags": [
             "agents"
           ]

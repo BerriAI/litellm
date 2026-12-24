@@ -9,16 +9,17 @@ import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict
-from starlette.routing import Match
 from starlette.types import Scope
+from typing_extensions import override
 
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.switched_route import SwitchedRoute
 
 from .contracts import DiscoverySource
 from .database import Store
+from .flag import resource_discovery_enabled
 from .health import DiscoverySourceHealth, DiscoveryStatus, health
 from .inventory import DiscoveryInventory, inventory
 from .records import Conflict, DiscoverySwitch, Unavailable, Unconfigured
@@ -53,14 +54,15 @@ def _running_store(scope: Scope) -> Store | None:
     return store if isinstance(store, Store) else None
 
 
-class DiscoveryRoute(APIRoute):
+class DiscoveryRoute(SwitchedRoute):
     """A route that does not exist while discovery is off, and that answers every refusal with a code."""
 
-    def matches(self, scope: Scope) -> tuple[Match, Scope]:
-        match, child = super().matches(scope)
-        if match is not Match.NONE and _running_store(scope) is None:
-            return Match.NONE, {}
-        return match, child
+    listed = True
+
+    @property
+    @override
+    def switched_off(self) -> bool:
+        return not resource_discovery_enabled()
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[object, object, Response]]:
         handler: Final = super().get_route_handler()
