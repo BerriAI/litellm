@@ -4,7 +4,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence, Set
 from dataclasses import dataclass
 from functools import partial
-from itertools import chain
+from itertools import accumulate, chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, NoReturn, Protocol, cast, runtime_checkable
 
@@ -166,6 +166,7 @@ from ..common_utils import (
     disables_thinking,
     drop_clear_thinking_edits_for_model,
     eager_input_streaming_flag,
+    is_claude_code_attribution_block,
     is_malformed_billing_header,
     process_anthropic_headers,
     refusal_params,
@@ -228,6 +229,34 @@ NATIVE_OUTPUT_MAX_UNION_PARAMETERS: Final = 16
 NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS: Final = 24
 NATIVE_OUTPUT_MAX_GRAMMAR_BRANCHES: Final = 2048
 STRICT_TOOLS_MAX_PER_REQUEST: Final = 20
+
+
+def _text_length_through(written: int, block: Mapping[str, object]) -> int:
+    text: Final = block.get("text")
+    return written + len(text) if block.get("type") == "text" and isinstance(text, str) else written
+
+
+def _written_after_text(
+    thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+    completion_response: Mapping[str, object],
+) -> Iterator[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]:
+    """
+    A thinking block is signed over the text written before it, so a block
+    that follows text carries the length of that text as ``text_offset``.
+    """
+    content: Final = tuple(filter(None, map(as_str_mapping, as_object_list(completion_response.get("content")) or ())))
+    text_before: Final = tuple(
+        written
+        for block, written in zip(content, accumulate(content, _text_length_through, initial=0))
+        if block.get("type") in ("thinking", "redacted_thinking")
+    )
+    for block, written in zip(thinking_blocks, text_before):
+        if not written:
+            yield block
+        elif block["type"] == "thinking":
+            yield {**block, "text_offset": written}
+        else:
+            yield {**block, "text_offset": written}
 
 
 def _iteration_tokens(iteration: Mapping[str, object], field: str) -> int:
@@ -991,6 +1020,19 @@ def _with_strict_input_schema(
 
 
 STRICT_FORWARDED_TOOL_NAMES_PARAM: Final = "litellm_strict_forwarded_tool_names"
+_TOOL_NAMES: Final = TypeAdapter(list[str])
+
+
+def forwarded_strict_tool_names(params: Mapping[str, object]) -> frozenset[str] | None:
+    """
+    The tool names litellm forwarded ``strict`` for, or None when ``params`` holds no such list. A value of any other
+    shape under this name is the caller's own field, and it goes to the provider like every other field litellm does
+    not know.
+    """
+    try:
+        return frozenset(_TOOL_NAMES.validate_python(params.get(STRICT_FORWARDED_TOOL_NAMES_PARAM)))
+    except ValidationError:
+        return None
 
 
 def _within_strict_request_limits(strict_schemas: Sequence[Mapping[str, object]], strict_tool_count: int) -> bool:
@@ -2754,17 +2796,23 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         """
         return False
 
-    def _strips_billing_metadata(self, text: str) -> bool:
+    def _strips_billing_metadata(self, text: object, *, leads_system: bool) -> bool:
+        if not isinstance(text, str):
+            return False
         if self.should_strip_billing_metadata():
-            return text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
-        return self.should_strip_malformed_billing_metadata() and is_malformed_billing_header(text)
+            return is_claude_code_attribution_block(text) or (
+                leads_system and text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+            )
+        return leads_system and self.should_strip_malformed_billing_metadata() and is_malformed_billing_header(text)
 
     def translate_system_message(self, messages: list[AllMessageValues]) -> list[AnthropicSystemMessageContent]:
         """
         Translate system message to anthropic format.
 
         Removes system message from the original list and returns a new list of anthropic system message content.
-        When should_strip_billing_metadata() is True, x-anthropic-billing-header system blocks are dropped.
+        When should_strip_billing_metadata() is True, x-anthropic-billing-header blocks that lead the system
+        prompt are dropped, and so is Claude Code's own billing header wherever it sits. Any other later
+        block that starts with the prefix is the caller's own text and stays.
         """
         system_prompt_indices: Final[list[int]] = []
         anthropic_system_message_list: Final[list[AnthropicSystemMessageContent]] = []
@@ -2775,7 +2823,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 if isinstance(system_message_block["content"], str):
                     if not system_message_block["content"].strip():
                         continue
-                    if self._strips_billing_metadata(system_message_block["content"]):
+                    if self._strips_billing_metadata(
+                        system_message_block["content"], leads_system=not anthropic_system_message_list
+                    ):
                         continue
                     anthropic_system_message_content = AnthropicSystemMessageContent(
                         type="text",
@@ -2790,10 +2840,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                         is_blank_text = not text_value.strip() if isinstance(text_value, str) else not text_value
                         if _content.get("type") == "text" and is_blank_text:
                             continue
-                        if (
-                            _content.get("type") == "text"
-                            and isinstance(text_value, str)
-                            and self._strips_billing_metadata(text_value)
+                        if _content.get("type") == "text" and self._strips_billing_metadata(
+                            text_value, leads_system=not anthropic_system_message_list
                         ):
                             continue
                         anthropic_system_message_content = AnthropicSystemMessageContent(
@@ -3295,7 +3343,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             **{
                 key: value
                 for key, value in request_params.items()
-                if key not in ("extra_body", STRICT_FORWARDED_TOOL_NAMES_PARAM)
+                if key != "extra_body"
+                and not (
+                    key == STRICT_FORWARDED_TOOL_NAMES_PARAM and forwarded_strict_tool_names(request_params) is not None
+                )
             },
             **({} if marked_tools is None else {"tools": list(marked_tools)}),
             **({} if carried_container_id is None else {"container": carried_container_id}),
@@ -3492,7 +3543,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         return (
             text_content,
             citations,
-            thinking_blocks,
+            thinking_blocks
+            and list(
+                _written_after_text(
+                    thinking_blocks,
+                    cast("Mapping[str, object]", completion_response),  # cast-ok: every block is read as a mapping
+                )
+            ),
             reasoning_content,
             tool_calls,
             web_search_results,

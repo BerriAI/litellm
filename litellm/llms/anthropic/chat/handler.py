@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 
 import httpx
 from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 import litellm.litellm_core_utils
@@ -99,10 +100,10 @@ from ..common_utils import (
 )
 from .transformation import (
     ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY,
-    STRICT_FORWARDED_TOOL_NAMES_PARAM,
     AnthropicConfig,
     JsonModeRequest,
     anthropic_thinking_lacks_replayed_blocks,
+    forwarded_strict_tool_names,
     with_extra_body_fields,
 )
 
@@ -119,7 +120,6 @@ _STRICT_TOOL_REJECTIONS_BEYOND_THE_SHARED_CHECK: Final = (
     "disallowed feature structured_outputs",
 )
 _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
-_STR_LIST: Final = TypeAdapter(list[str])
 
 
 def _loads_stream_chunk(payload: str) -> dict[str, object] | None:
@@ -805,10 +805,8 @@ class AnthropicChatCompletion(BaseLLM):
         json_mode: Final = bool(optional_params.pop("json_mode", False))
         is_vertex_request: Final[bool] = optional_params.pop("is_vertex_request", False)
         optional_params.pop("vertex_count_tokens_location", None)
-        strict_forwarded_tool_names: Final = frozenset(
-            _STR_LIST.validate_python(
-                _STR_KEYED_MAPPING.validate_python(optional_params).get(STRICT_FORWARDED_TOOL_NAMES_PARAM, [])
-            )
+        strict_forwarded_tool_names: Final = (
+            forwarded_strict_tool_names(_STR_KEYED_MAPPING.validate_python(optional_params)) or frozenset[str]()
         )
         _is_function_call: Final = False
         messages = copy.deepcopy(messages)
@@ -1070,6 +1068,10 @@ class AnthropicChatCompletion(BaseLLM):
         pass
 
 
+class _TextOffset(TypedDict, total=False):
+    text_offset: ReadOnly[int]
+
+
 class ModelResponseIterator:
     def __init__(
         self,
@@ -1113,6 +1115,8 @@ class ModelResponseIterator:
         self._withheld_answer_close: str = ""
         self._streamed_answer_keys: frozenset[str] | None = None
         self._held_prose: str = ""
+        self._streamed_text_length: int = 0
+        self._text_offset_sent_for_block: int | None = None
         self._schemaless_input_started: bool = False
 
         # For handling partial JSON chunks from fragmentation
@@ -1247,6 +1251,7 @@ class ModelResponseIterator:
                         type="thinking",
                         thinking=thinking_content,
                         index=self.thinking_block_index,
+                        **self._written_after_text(),
                     )
                 ]
                 provider_specific_fields["thinking_blocks"] = thinking_blocks
@@ -1255,7 +1260,11 @@ class ModelResponseIterator:
             if isinstance(signature, str) and signature:
                 thinking_blocks = [
                     ChatCompletionThinkingBlock(
-                        type="thinking", thinking="", signature=signature, index=self.thinking_block_index
+                        type="thinking",
+                        thinking="",
+                        signature=signature,
+                        index=self.thinking_block_index,
+                        **self._written_after_text(),
                     )
                 ]
                 provider_specific_fields["thinking_blocks"] = thinking_blocks
@@ -1286,6 +1295,19 @@ class ModelResponseIterator:
             reasoning_content,
         )
 
+    def _written_after_text(self) -> _TextOffset:
+        """
+        A thinking block is signed over the text written before it, so a block
+        that follows text carries the length of that text as ``text_offset``.
+        Only its first streamed fragment does, since a client that adds up the
+        deltas of a stream adds up their numbers too.
+        """
+        text_before: Final = self._streamed_text_length + len(self._held_prose)
+        if not text_before or self._text_offset_sent_for_block == self.thinking_block_index:
+            return _TextOffset()
+        self._text_offset_sent_for_block = self.thinking_block_index
+        return _TextOffset(text_offset=text_before)
+
     def _handle_redacted_thinking_content(
         self,
         content_block_start: ContentBlockStart,
@@ -1299,6 +1321,7 @@ class ModelResponseIterator:
                 type="redacted_thinking",
                 data=content_block_start["content_block"]["data"],
                 index=self.thinking_block_index,
+                **self._written_after_text(),
             )
         ]
         provider_specific_fields["thinking_blocks"] = thinking_blocks
@@ -1631,6 +1654,7 @@ class ModelResponseIterator:
                 text=text + self._settle_held_prose(tool_use), tool_use=tool_use
             )
             refusal_fields: Final = refusal_params(provider_specific_fields)
+            self._streamed_text_length += len(text)
 
             returned_chunk: Final = ModelResponseStream(
                 choices=[

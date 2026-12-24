@@ -1,50 +1,24 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
-import { apiClient } from "@/components/networking";
+import type { Team } from "@/components/key_team_helpers/key_list";
+import { apiClient, teamListCall } from "@/components/networking";
 import { ApiError } from "@/lib/http/client";
+import type { components } from "@/lib/http/schema";
 import { toast } from "@/lib/toast";
+import type { EditableAgent, Proposal } from "./proposalDraft";
 
-// Written by hand while the routes are hidden from the generated API schema.
-export type ChangeStatus = "proposed" | "rejected" | "withdrawn" | "deployed";
-type ChangeKind =
-  | "baseline"
-  | "admin_create"
-  | "admin_edit"
-  | "delete"
-  | "rollback"
-  | "proposal_create"
-  | "proposal_edit";
-
-export interface ChangeSummary {
-  id: string;
-  resource_id: string;
-  team_id: string | null;
-  kind: ChangeKind;
-  made_from: number | null;
-  version: number | null;
-  restored_from: number | null;
-  status: ChangeStatus;
-  created_by: string;
-  created_at: string;
-  decided_by: string | null;
-}
-
-/** A list row also carries the agent's name: null for an agent not approved yet, or a deleted one. */
-type ListedChange = ChangeSummary & { agent_name: string | null };
-
-interface ChangePage {
-  items: ListedChange[];
-  next_cursor: string | null;
-}
+type ListedChange = components["schemas"]["ListedAgentChange"];
+export type ChangeStatus = ListedChange["status"];
+type ChangePage = components["schemas"]["AgentChangePage"];
 
 export type AgentName = { agent_id: string; agent_name: string };
 export type TeamName = { team_id: string; team_alias?: string | null };
 
 /** Which words say where a change stands. `newest` is the agent's current version, left out where that is not known. */
-export function stateKey(row: Pick<ChangeSummary, "status" | "kind" | "version">, newest?: number | null) {
+export function stateKey(row: Pick<ListedChange, "status" | "kind" | "version">, newest?: number | null) {
   if (row.status !== "deployed") return `state.${row.status}` as const;
   if (newest === undefined || row.kind === "delete") return "state.deployed";
   return row.version === newest ? "state.live" : "state.wasLive";
@@ -139,14 +113,7 @@ export function useChanges(filters: { status?: ChangeStatus; resourceId?: string
   });
 }
 
-export interface ChangeDetail extends ChangeSummary {
-  note: string | null;
-  config: Record<string, unknown> | null;
-  diff: Record<string, unknown> | null;
-  suggested_change: Record<string, unknown> | null;
-  current_version: number | null;
-  actions: ("deploy" | "reject" | "withdraw")[];
-}
+export type ChangeDetail = components["schemas"]["AgentChangeDetail"];
 
 const changeKey = (id: string) => [...agentReads, "one", id] as const;
 
@@ -161,11 +128,15 @@ export function useChange(id: string) {
 }
 
 export type Action =
+  | { type: "propose"; body: Proposal }
   | { type: "withdraw"; id: string }
   | { type: "decide"; id: string; deploy: boolean; note: string }
   | { type: "restore"; agentId: string; source: number; expected: number };
 
 function submit(accessToken: string | null, action: Action) {
+  if (action.type === "propose") {
+    return apiClient.post<ChangeDetail>("/v1/change_requests", { accessToken, body: action.body });
+  }
   if (action.type === "restore") {
     const path = `/v1/agents/${encodeURIComponent(action.agentId)}/rollback`;
     const body = { version: action.source, expected_version: action.expected };
@@ -228,5 +199,70 @@ export function useChangeAction(onAgentChanged?: () => void) {
     mutation.reset();
   }
   const failure = mutation.isError ? actionFailure(mutation.error, mutation.variables) : undefined;
-  return { send, failure, busy: mutation.isPending, reload };
+  return {
+    send,
+    failure,
+    busy: mutation.isPending,
+    locked: mutation.isPending || mutation.isSuccess,
+    reload,
+    dismiss: mutation.reset,
+  };
+}
+
+export function useProposalTeams(userId: string) {
+  const { accessToken } = useAuthorized();
+  const options = { queryKey: ["agentChangeTeams", userId], retry: false };
+  return useQuery({ ...options, queryFn: (): Promise<Team[]> => teamListCall(accessToken ?? "", null, userId) });
+}
+
+const editableKey = [...agentReads, "targets"] as const;
+
+/** The agents this member may propose to edit for `teamId`. Nothing is asked until a team is picked. */
+export function useEditableAgents(teamId: string) {
+  const { accessToken } = useAuthorized();
+  const options = { queryKey: [...editableKey, teamId], enabled: teamId !== "", staleTime: 0, ...readOptions };
+  return useQuery({
+    ...options,
+    queryFn: ({ signal }) => {
+      const request = { accessToken, query: { team_id: teamId }, signal };
+      return apiClient.get<EditableAgent[]>("/v1/change_requests/agents", request);
+    },
+  });
+}
+
+export type Viewer = { admin: boolean; userId: string };
+
+type Users = { users?: { user_id: string; user_email: string | null }[] };
+
+export function usePeople({ admin, userId }: Viewer, batches: readonly (string | null)[][]) {
+  const { accessToken } = useAuthorized();
+  const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
+  const results = useQueries({
+    queries: batches.map((batch) => {
+      const ids = [...new Set(batch)]
+        .filter((id) => id !== null)
+        .sort()
+        .join(",");
+      return {
+        queryKey: ["agentChangePeople", ids],
+        enabled: admin && ids !== "",
+        retry: false,
+        queryFn: ({ signal }: { signal: AbortSignal }) =>
+          apiClient.get<Users>("/user/list", { accessToken, query: { user_ids: ids, page_size: 100 }, signal }),
+      };
+    }),
+  });
+  // Matched by the whole ID, because the proxy searches a single one as part of an ID.
+  const emails = new Map(results.flatMap((result) => result.data?.users ?? []).map((u) => [u.user_id, u.user_email]));
+  const named = (id: string) => emails.get(id) || id;
+  return {
+    author: (id: string) => {
+      if (admin) return named(id);
+      return id === userId ? t("you") : id;
+    },
+    decision: (id: string) => {
+      if (admin) return t("decisionBy", { actor: named(id) });
+      return id === userId ? t("decidedByYou") : t("decidedByAdmin");
+    },
+  };
 }

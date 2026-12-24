@@ -23,16 +23,19 @@ import {
   useChange,
   useChangeAction,
   useChanges,
+  usePeople,
 } from "./changeRequests";
 import { ReviewDiff, reviewDiff } from "./ReviewDiff";
 
 type ReviewProps = {
   id: string;
   admin: boolean;
+  userId: string;
   agents: readonly AgentName[];
   teams?: readonly TeamName[];
   onAgentChanged: (agentId: string) => void;
   onOpen: (id: string) => void;
+  onEdit: (change: ChangeDetail) => void;
 };
 
 export function ChangeReview(props: ReviewProps) {
@@ -49,15 +52,19 @@ export function ChangeReview(props: ReviewProps) {
 
 type BodyProps = ReviewProps & { row: ChangeDetail };
 
-type SummaryProps = { row: ChangeDetail; listed?: number | null } & Pick<ReviewProps, "agents" | "teams">;
+type SummaryProps = { row: ChangeDetail; listed?: number | null } & Pick<
+  ReviewProps,
+  "admin" | "userId" | "agents" | "teams"
+>;
 
-function Summary({ row, listed: newestListed, agents, teams }: SummaryProps) {
+function Summary({ row, listed: newestListed, admin, userId, agents, teams }: SummaryProps) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   // The proxy sends the current version with a proposal only, where null means the agent is gone.
   const proposal = row.kind === "proposal_create" || row.kind === "proposal_edit";
   const current = proposal ? row.current_version : newestListed;
   const listed = agents.find((agent) => agent.agent_id === row.resource_id)?.agent_name;
   const name = typeof row.config?.agent_name === "string" ? row.config.agent_name : listed;
+  const people = usePeople({ admin, userId }, [[row.created_by, row.decided_by]]);
   const team = teams?.find((known) => known.team_id === row.team_id)?.team_alias || row.team_id;
   return (
     <div className="grid gap-1 break-all">
@@ -67,12 +74,12 @@ function Summary({ row, listed: newestListed, agents, teams }: SummaryProps) {
       </h3>
       <p className="text-muted-foreground">
         {t(stateKey(row, current))} ·{" "}
-        {t("author", { author: row.created_by, time: displayTimestamp(new Date(row.created_at)) })}
+        {t("author", { author: people.author(row.created_by), time: displayTimestamp(new Date(row.created_at)) })}
       </p>
       {team && <p className="text-muted-foreground">{t("team", { team })}</p>}
       {row.version !== null && <p>{t("version", { version: row.version })}</p>}
       {row.restored_from !== null && <p>{t("restored", { version: row.restored_from })}</p>}
-      {row.decided_by && <p>{t("decisionBy", { actor: row.decided_by })}</p>}
+      {row.decided_by && <p>{people.decision(row.decided_by)}</p>}
       {row.note && <blockquote className="border-l-2 pl-3 whitespace-pre-wrap">{row.note}</blockquote>}
     </div>
   );
@@ -103,7 +110,7 @@ function useSavedVersions(resourceId: string, enabled: boolean) {
   return { versions, listed };
 }
 
-function ReviewBody({ row, admin, agents, teams, onAgentChanged, onOpen }: BodyProps) {
+function ReviewBody({ row, admin, userId, agents, teams, onAgentChanged, onOpen, onEdit }: BodyProps) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const [note, setNote] = useState("");
   const action = useChangeAction(() => onAgentChanged(row.resource_id));
@@ -121,7 +128,7 @@ function ReviewBody({ row, admin, agents, teams, onAgentChanged, onOpen }: BodyP
   };
   return (
     <div className="grid min-w-0 gap-4 break-words">
-      <Summary row={row} listed={listed} agents={agents} teams={teams} />
+      <Summary row={row} listed={listed} admin={admin} userId={userId} agents={agents} teams={teams} />
       {stale && <p role="alert">{row.current_version === null ? t("gone") : t("stale")}</p>}
       <Comparison row={row} admin={admin} />
       {admin && row.actions.includes("withdraw") && <p>{t("selfReview")}</p>}
@@ -156,10 +163,23 @@ function ReviewBody({ row, admin, agents, teams, onAgentChanged, onOpen }: BodyP
           {action.busy ? t("sending") : t("withdraw")}
         </Button>
       )}
+      <SendAgain row={row} blocked={blocked} onEdit={onEdit} />
       {restorable !== null && (
         <Restore versions={versions} current={listed} version={restorable} blocked={blocked} onRestore={restore} />
       )}
     </div>
+  );
+}
+
+function SendAgain({ row, blocked, onEdit }: { row: ChangeDetail; blocked: boolean; onEdit: ReviewProps["onEdit"] }) {
+  const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
+  // Nothing is left to edit once the agent is deleted.
+  const deleted = row.made_from !== null && row.current_version === null;
+  if (row.suggested_change === null || deleted) return null;
+  return (
+    <Button className="w-fit" disabled={blocked} onClick={() => onEdit(row)}>
+      {t("revise")}
+    </Button>
   );
 }
 

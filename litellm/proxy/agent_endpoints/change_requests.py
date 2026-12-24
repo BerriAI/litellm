@@ -27,6 +27,7 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import LitellmUserRoles
 from litellm.proxy.agent_endpoints.agent_destinations import refused_address
 from litellm.proxy.agent_endpoints.agent_registry import (
@@ -69,6 +70,7 @@ from litellm.proxy.agent_endpoints.team_grant import (
     editable,
     grant,
 )
+from litellm.types.integrations.slack_alerting import AgentChangeAlertType, AgentChangeEvent
 
 if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
@@ -298,6 +300,26 @@ async def _store(
     return await _detail(tx, actor, _CHANGE.validate_python(next(iter(rows))))
 
 
+def _alert(actor: Actor, change: AgentChangeDetail, stored: AgentSnapshot | None) -> None:
+    """Report a change that is now saved to the alert receivers. Never waits for them, and never raises."""
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    try:
+        event: Final = AgentChangeEvent(
+            event=AgentChangeAlertType.agent_change_proposed
+            if change.status == "proposed"
+            else AgentChangeAlertType.agent_change_decided,
+            proposal_id=uuid.UUID(change.id),
+            agent_name=change.resource_id if stored is None else stored.agent_name,
+            actor=actor.user_id,
+            status=change.status,
+            version=change.version,
+        )
+        proxy_logging_obj.slack_alerting_instance.change_alerts.enqueue(event)
+    except Exception as exc:  # noqa: BLE001  # the change is saved, so an alert must not report it as failed
+        verbose_proxy_logger.warning("Agent change alert failed: %s", type(exc).__name__)
+
+
 async def propose(
     client: PrismaClient, auth: UserAPIKeyAuth, request: Submit, *, proxy_url: str
 ) -> AgentChangeDetail | Refused:
@@ -326,7 +348,10 @@ async def propose(
         return current
     # access_of_author refuses a key without a user.
     actor: Final = Actor(str(auth.user_id), admin=auth.user_role == LitellmUserRoles.PROXY_ADMIN)
-    return await transaction(client, lambda tx: _store(tx, agent_id, base, current, actor, candidate))
+    stored: Final = await transaction(client, lambda tx: _store(tx, agent_id, base, current, actor, candidate))
+    if not isinstance(stored, Refused):
+        _alert(actor, stored, candidate)
+    return stored
 
 
 async def _find(
@@ -578,15 +603,21 @@ def _decidable(change: _Change | None, actor: Actor, *, withdrawing: bool) -> _C
 async def _close(
     client: PrismaClient, actor: Actor, proposal_id: str, status: Literal["withdrawn", "rejected"], note: str | None
 ) -> AgentChangeDetail | Refused:
-    async def work(tx: PrismaTransaction) -> AgentChangeDetail | Refused:
+    async def work(tx: PrismaTransaction) -> tuple[AgentChangeDetail, AgentSnapshot | None] | Refused:
         held: Final = await _find(tx, proposal_id, actor, " FOR UPDATE")
         pending: Final = _decidable(held, actor, withdrawing=status == "withdrawn")
         if isinstance(pending, Refused):
             return pending
         row: Final = next(iter(await tx.query_raw(_CLOSE, proposal_id, actor.user_id, status, note)), None)
-        return ALREADY_DECIDED if row is None else await _detail(tx, actor, _CHANGE.validate_python(row))
+        if row is None:
+            return ALREADY_DECIDED
+        return await _detail(tx, actor, _CHANGE.validate_python(row)), _readable(pending)
 
-    return await transaction(client, work)
+    closed: Final = await transaction(client, work)
+    if isinstance(closed, Refused):
+        return closed
+    _alert(actor, *closed)
+    return closed[0]
 
 
 async def withdraw(client: PrismaClient, actor: Actor, proposal_id: str) -> AgentChangeDetail | Refused:
@@ -670,6 +701,7 @@ async def _approve(
         if not isinstance(outcome, Refused):
             # Before anything is awaited, so that a later save is not served first and then overwritten by this one.
             announce(outcome[1])
+            _alert(actor, outcome[0], proposal.candidate)
     return outcome if isinstance(outcome, Refused) else outcome[0]
 
 
