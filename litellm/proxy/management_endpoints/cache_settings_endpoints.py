@@ -29,6 +29,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.config_resolvers.settings_store import SettingsStore
 from litellm.proxy.db.exception_handler import call_with_db_reconnect_retry
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.route_metadata import RouteCategory, route_category
@@ -351,6 +352,12 @@ class CacheSettingsManager:
     _last_cache_params: dict[str, object] | None = None
 
     @staticmethod
+    def cache_settings_owned_by_config(litellm_settings: SettingsStore) -> bool:
+        return litellm_settings.owned_by_config("cache_params") or (
+            litellm_settings.owned_by_config("cache") and litellm_settings.config_value("cache") is False
+        )
+
+    @staticmethod
     def _cache_params_equal(params1: dict[str, object], params2: dict[str, object]) -> bool:
         """
         Compare two cache parameter dictionaries for equality.
@@ -374,11 +381,21 @@ class CacheSettingsManager:
         return normalized1 == normalized2
 
     @staticmethod
-    async def init_cache_settings_in_db(prisma_client: "PrismaClient", proxy_config):
+    async def init_cache_settings_in_db(
+        prisma_client: "PrismaClient",
+        proxy_config,
+        *,
+        owned_by_config: bool = False,
+    ):
         """
         Initialize cache settings from database into the router on startup.
-        Only reinitializes if cache params have changed.
+        Only reinitializes if cache params have changed, and skips when
+        config.yaml owns litellm_settings.cache_params (or sets cache: false).
         """
+        if owned_by_config:
+            verbose_proxy_logger.debug("Cache settings owned by config.yaml; skipping database cache initialization")
+            return
+
         try:
             cache_config: Final = await call_with_db_reconnect_retry(
                 prisma_client,

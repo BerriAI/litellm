@@ -2119,11 +2119,13 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     ## which is only reachable once the prisma client exists. Config load above
     ## resolved the file, cache, or REDIS_* Redis without attaching it, since a
     ## consumer keeps the first Redis it is given. Attach exactly one here: the
-    ## saved block when there is one, else what config load resolved.
+    ## saved block when the config file does not own coordination_redis, else
+    ## what config load resolved.
     coordination_settings: Final = as_str_mapping(proxy_config.get_config_state().get("litellm_settings")) or {}
     db_coordination_redis_cache: Final = await ProxyStartupEvent.init_coordination_redis_from_db(
         litellm_settings=coordination_settings,
         llm_router=llm_router,
+        owned_by_config=proxy_config.settings.owned_by_config("coordination_redis"),
     )
     if db_coordination_redis_cache is not None:
         _set_redis_usage_cache(db_coordination_redis_cache)
@@ -10511,7 +10513,11 @@ class ProxyConfig:
                 CacheSettingsManager,
             )
 
-            await CacheSettingsManager.init_cache_settings_in_db(prisma_client=prisma_client, proxy_config=self)
+            await CacheSettingsManager.init_cache_settings_in_db(
+                prisma_client=prisma_client,
+                proxy_config=self,
+                owned_by_config=CacheSettingsManager.cache_settings_owned_by_config(self.litellm_settings),
+            )
 
         if self._should_load_db_object(object_type="semantic_filter_settings"):
             await self.init_semantic_filter_settings_in_db(prisma_client=prisma_client)
@@ -12786,14 +12792,24 @@ class ProxyStartupEvent:
     async def init_coordination_redis_from_db(
         litellm_settings: Mapping[str, object],
         llm_router: Router | None,
+        *,
+        owned_by_config: bool = False,
     ) -> RedisCache | None:
         """
         Applies a coordination_redis block saved to the database, which the admin
-        UI writes and the config file therefore never carries.
+        UI writes when the config file does not declare coordination_redis.
 
-        Returns None when nothing is persisted or the persisted block names no
-        connection target, leaving the file/env resolution untouched.
+        Returns None when the config file owns coordination_redis, nothing is
+        persisted, or the persisted block names no connection target, leaving
+        the file/env resolution untouched.
         """
+        if owned_by_config:
+            verbose_proxy_logger.info(
+                "coordination_redis: general_settings.coordination_redis is owned by config.yaml; "
+                "ignoring the block saved in the database."
+            )
+            return None
+
         try:
             persisted: Final = await get_persisted_coordination_redis_settings()
         except Exception as e:  # noqa: BLE001  # a config-row read failure must not block proxy startup

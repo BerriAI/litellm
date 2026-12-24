@@ -481,6 +481,57 @@ class TestCacheSettingsManager:
         reconnect_kwargs = mock_prisma_client.attempt_db_reconnect.await_args.kwargs
         assert reconnect_kwargs["reason"] == "init_cache_settings_in_db_lookup_failure"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("yaml_litellm_settings", "expected_db_applied"),
+        [
+            ({"cache": True, "cache_params": {"type": "redis", "host": "yaml-redis"}}, False),
+            ({"cache_params": {"type": "redis", "host": "yaml-redis"}}, False),
+            ({"cache": False}, False),
+            ({"cache": True}, True),
+            ({}, True),
+        ],
+    )
+    async def test_init_cache_settings_in_db_respects_config_ownership(
+        self, yaml_litellm_settings, expected_db_applied
+    ):
+        from litellm.proxy.config_resolvers.settings_store import SettingsStore
+
+        CacheSettingsManager._last_cache_params = None
+
+        mock_prisma_client = MagicMock()
+        mock_cache_config = MagicMock()
+        mock_cache_config.cache_settings = '{"type": "redis", "host": "db-redis", "port": "6379"}'
+        mock_prisma_client.db.litellm_cacheconfig.find_unique = AsyncMock(return_value=mock_cache_config)
+
+        store = SettingsStore("litellm_settings")
+        store.load_yaml(yaml_litellm_settings)
+
+        mock_proxy_config = MagicMock()
+        mock_proxy_config.litellm_settings = store
+        mock_proxy_config._decrypt_db_variables = MagicMock(
+            return_value={"type": "redis", "host": "db-redis", "port": "6379"}
+        )
+        mock_proxy_config._init_cache = MagicMock()
+        mock_proxy_config.switch_on_llm_response_caching = MagicMock()
+
+        owned_by_config = CacheSettingsManager.cache_settings_owned_by_config(store)
+        assert owned_by_config is (not expected_db_applied)
+
+        await CacheSettingsManager.init_cache_settings_in_db(
+            prisma_client=mock_prisma_client,
+            proxy_config=mock_proxy_config,
+            owned_by_config=owned_by_config,
+        )
+
+        if expected_db_applied:
+            mock_proxy_config._init_cache.assert_called_once()
+            mock_proxy_config.switch_on_llm_response_caching.assert_called_once()
+        else:
+            mock_prisma_client.db.litellm_cacheconfig.find_unique.assert_not_awaited()
+            mock_proxy_config._init_cache.assert_not_called()
+            mock_proxy_config.switch_on_llm_response_caching.assert_not_called()
+
 
 # ── Audit-log emission for /cache/settings ────────────────────────────────────
 
