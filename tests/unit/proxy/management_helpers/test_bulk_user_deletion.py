@@ -130,6 +130,7 @@ class _Db:
         tokens: Sequence[Mapping[str, object]] = (),
         invitations: Sequence[Mapping[str, object]] = (),
         org_memberships: Sequence[Mapping[str, object]] = (),
+        mcp_credentials: Sequence[Mapping[str, object]] = (),
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
     ) -> None:
         self.litellm_usertable = _UserTable(users, after_user_read)
@@ -139,6 +140,7 @@ class _Db:
         self.litellm_deletedverificationtoken = _Rows()
         self.litellm_invitationlink = _Rows(invitations)
         self.litellm_organizationmembership = _Rows(org_memberships)
+        self.litellm_mcpusercredentials = _Rows(mcp_credentials)
 
 
 class _Tx:
@@ -160,6 +162,7 @@ class _Tx:
         self.litellm_deletedverificationtoken = db.litellm_deletedverificationtoken
         self.litellm_invitationlink = db.litellm_invitationlink
         self.litellm_organizationmembership = db.litellm_organizationmembership
+        self.litellm_mcpusercredentials = db.litellm_mcpusercredentials
         self._on_lock = on_lock
         self._fail_locks = fail_locks
         self.locks: list[str] = []
@@ -167,6 +170,13 @@ class _Tx:
         self.user_locks: list[dict[str, list[str]]] = []
 
     async def query_raw(self, sql: str, *args: object, model: type[BaseModel] | None = None) -> list[object]:
+        if sql.startswith('DELETE FROM "LiteLLM_MCPUserCredentials"'):
+            assert sql.endswith("RETURNING user_id, server_id") and model is not None
+            user_ids = cast(Sequence[str], args[0])
+            creds = self.litellm_mcpusercredentials
+            doomed = [c for c in creds.rows if c["user_id"] in user_ids]
+            creds.rows = [c for c in creds.rows if c not in doomed]
+            return [model.model_validate({"user_id": c["user_id"], "server_id": c["server_id"]}) for c in doomed]
         if sql.startswith('DELETE FROM "LiteLLM_VerificationToken"'):
             assert sql.endswith("RETURNING *") and model is not None
             self._before_key_delete(self._db)
@@ -233,6 +243,7 @@ class _FakePrisma:
         tokens: Sequence[Mapping[str, object]] = (),
         invitations: Sequence[Mapping[str, object]] = (),
         org_memberships: Sequence[Mapping[str, object]] = (),
+        mcp_credentials: Sequence[Mapping[str, object]] = (),
         on_lock: Callable[[str], None] = lambda _: None,
         fail_locks: frozenset[str] = frozenset(),
         fail_commit: bool = False,
@@ -241,7 +252,7 @@ class _FakePrisma:
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
         chats: Sequence[Mapping[str, str]] = (),
     ) -> None:
-        self.db = _Db(users, teams, memberships, tokens, invitations, org_memberships, after_user_read)
+        self.db = _Db(users, teams, memberships, tokens, invitations, org_memberships, mcp_credentials, after_user_read)
         self.writer_db = _ChatDb(chats)
         self._on_lock = on_lock
         self._on_user_lock = on_user_lock
@@ -1473,3 +1484,243 @@ async def test_team_member_removal_deletes_and_evicts_a_key_moved_in_after_it_wa
     assert prisma.db.litellm_verificationtoken.rows == []
     assert sorted(k["token"] for k in prisma.db.litellm_deletedverificationtoken.rows) == ["k1", "k2"]
     assert [cache.get_cache(key=AuthObject.virtual_key(t)) for t in ("k1", "k2")] == [None, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_keys", ["delete", "keep"], ids=["user-delete", "scim-keep-keys"])
+async def test_delete_users_removes_mcp_user_credentials_and_evicts_caches(
+    user_keys: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_helpers import bulk_user_deletion
+    from litellm.proxy.mcp_server.byok_credential_cache import (
+        byok_credential_cache_key,
+        cache_byok_credential,
+        get_cached_byok_credential,
+    )
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    prisma: Final = _FakePrisma(
+        users=[_user("u1"), _user("u2")],
+        mcp_credentials=[
+            {"user_id": "u1", "server_id": "srv-byok", "credential_b64": "enc1"},
+            {"user_id": "u1", "server_id": "srv-oauth", "credential_b64": "enc2"},
+            {"user_id": "u2", "server_id": "srv-byok", "credential_b64": "enc3"},
+        ],
+    )
+    cache_byok_credential("u1", "srv-byok", "secret-1")
+    cache_byok_credential("u2", "srv-byok", "secret-2")
+
+    broadcasted: list[tuple[str, ...]] = []
+    invalidated_oauth_store: list[tuple[str, str]] = []
+
+    async def fake_broadcast(keys: Sequence[str]) -> None:
+        broadcasted.append(tuple(keys))
+
+    async def fake_oauth_invalidate(user_id: str, server_id: str) -> None:
+        invalidated_oauth_store.append((user_id, server_id))
+
+    monkeypatch.setattr(bulk_user_deletion, "broadcast_evictions", fake_broadcast)
+    monkeypatch.setattr(global_mcp_server_manager, "invalidate_user_oauth_token_cache", fake_oauth_invalidate)
+
+    deleted: Final = await delete_users_from_current_teams(
+        prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
+        user_ids=("u1",),
+        user_api_key_dict=ADMIN,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=None,
+        litellm_changed_by=None,
+        user_keys=cast(bulk_user_deletion._UserKeys, user_keys),
+    )
+
+    assert deleted == 1
+    assert prisma.db.litellm_mcpusercredentials.rows == [
+        {"user_id": "u2", "server_id": "srv-byok", "credential_b64": "enc3"}
+    ]
+    assert get_cached_byok_credential("u1", "srv-byok") is None
+    assert get_cached_byok_credential("u2", "srv-byok") is not None
+    assert broadcasted == [
+        (byok_credential_cache_key("u1", "srv-byok"), byok_credential_cache_key("u1", "srv-oauth"))
+    ]
+    assert invalidated_oauth_store == [("u1", "srv-byok"), ("u1", "srv-oauth")]
+
+
+@pytest.mark.asyncio
+async def test_bulk_delete_users_rolls_back_mcp_credentials_and_skips_eviction_on_tx_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server.byok_credential_cache import (
+        cache_byok_credential,
+        get_cached_byok_credential,
+    )
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    prisma: Final = _FakePrisma(
+        users=[_user("u1")],
+        mcp_credentials=[{"user_id": "u1", "server_id": "srv-1", "credential_b64": "enc1"}],
+        fail_commit=True,
+    )
+    cache_byok_credential("u1", "srv-1", "secret-1")
+
+    evictions: list[tuple[str, str]] = []
+
+    async def fake_oauth_invalidate(user_id: str, server_id: str) -> None:
+        evictions.append((user_id, server_id))
+
+    monkeypatch.setattr(global_mcp_server_manager, "invalidate_user_oauth_token_cache", fake_oauth_invalidate)
+
+    results: Final = await bulk_delete_users(
+        data=BulkDeleteUserRequest(user_ids=["u1"]),
+        user_api_key_dict=ADMIN,
+        prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=None,
+        litellm_proxy_admin_name=None,
+        litellm_changed_by=None,
+    )
+
+    assert [(r.user_id, r.success) for r in results] == [("u1", False)]
+    assert prisma.db.litellm_mcpusercredentials.rows == [
+        {"user_id": "u1", "server_id": "srv-1", "credential_b64": "enc1"}
+    ]
+    assert get_cached_byok_credential("u1", "srv-1") is not None
+    assert evictions == []
+
+
+@pytest.mark.asyncio
+async def test_delete_users_survives_mcp_broadcast_failure_after_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_helpers import bulk_user_deletion
+    from litellm.proxy.mcp_server.byok_credential_cache import (
+        cache_byok_credential,
+        get_cached_byok_credential,
+    )
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    prisma: Final = _FakePrisma(
+        users=[_user("u1")],
+        mcp_credentials=[{"user_id": "u1", "server_id": "srv-1", "credential_b64": "enc1"}],
+    )
+    cache_byok_credential("u1", "srv-1", "secret-1")
+
+    invalidated_oauth_store: list[tuple[str, str]] = []
+
+    async def failing_broadcast(keys: Sequence[str]) -> None:
+        raise RuntimeError("redis down")
+
+    async def fake_oauth_invalidate(user_id: str, server_id: str) -> None:
+        invalidated_oauth_store.append((user_id, server_id))
+
+    monkeypatch.setattr(bulk_user_deletion, "broadcast_evictions", failing_broadcast)
+    monkeypatch.setattr(global_mcp_server_manager, "invalidate_user_oauth_token_cache", fake_oauth_invalidate)
+
+    deleted: Final = await delete_users_from_current_teams(
+        prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
+        user_ids=("u1",),
+        user_api_key_dict=ADMIN,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=None,
+        litellm_changed_by=None,
+        user_keys="delete",
+    )
+
+    assert deleted == 1
+    assert prisma.db.litellm_mcpusercredentials.rows == []
+    assert get_cached_byok_credential("u1", "srv-1") is None
+    assert invalidated_oauth_store == [("u1", "srv-1")]
+
+
+@pytest.mark.asyncio
+async def test_delete_users_invalidates_mcp_oauth_caches_concurrently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_helpers import bulk_user_deletion
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    creds: Final = [
+        {"user_id": "u1", "server_id": f"srv-{i}", "credential_b64": f"enc-{i}"}
+        for i in range(6)
+    ]
+    prisma: Final = _FakePrisma(users=[_user("u1")], mcp_credentials=creds)
+
+    both_running: Final = asyncio.Event()
+    in_flight = 0
+    max_in_flight = 0
+    invalidated: list[tuple[str, str]] = []
+
+    async def fake_broadcast(keys: Sequence[str]) -> None:
+        return None
+
+    async def concurrent_oauth_invalidate(user_id: str, server_id: str) -> None:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        if in_flight >= 2:
+            both_running.set()
+        await asyncio.wait_for(both_running.wait(), timeout=1.0)
+        invalidated.append((user_id, server_id))
+        in_flight -= 1
+
+    monkeypatch.setattr(bulk_user_deletion, "broadcast_evictions", fake_broadcast)
+    monkeypatch.setattr(
+        global_mcp_server_manager, "invalidate_user_oauth_token_cache", concurrent_oauth_invalidate
+    )
+
+    deleted: Final = await delete_users_from_current_teams(
+        prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
+        user_ids=("u1",),
+        user_api_key_dict=ADMIN,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=None,
+        litellm_changed_by=None,
+        user_keys="delete",
+    )
+
+    assert deleted == 1
+    assert max_in_flight >= 2
+    assert sorted(invalidated) == [("u1", f"srv-{i}") for i in range(6)]
+
+
+@pytest.mark.asyncio
+async def test_delete_users_bounds_hung_mcp_oauth_cache_invalidation_after_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_helpers import bulk_user_deletion
+    from litellm.proxy.mcp_server.byok_credential_cache import (
+        cache_byok_credential,
+        get_cached_byok_credential,
+    )
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    prisma: Final = _FakePrisma(
+        users=[_user("u1")],
+        mcp_credentials=[{"user_id": "u1", "server_id": "srv-1", "credential_b64": "enc1"}],
+    )
+    cache_byok_credential("u1", "srv-1", "secret-1")
+
+    never_set: Final = asyncio.Event()
+
+    async def fake_broadcast(keys: Sequence[str]) -> None:
+        return None
+
+    async def hung_oauth_invalidate(user_id: str, server_id: str) -> None:
+        await never_set.wait()
+
+    monkeypatch.setattr(bulk_user_deletion, "_MCP_OAUTH_INVALIDATION_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(bulk_user_deletion, "broadcast_evictions", fake_broadcast)
+    monkeypatch.setattr(global_mcp_server_manager, "invalidate_user_oauth_token_cache", hung_oauth_invalidate)
+
+    deleted: Final = await delete_users_from_current_teams(
+        prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
+        user_ids=("u1",),
+        user_api_key_dict=ADMIN,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=None,
+        litellm_changed_by=None,
+        user_keys="delete",
+    )
+
+    assert deleted == 1
+    assert prisma.db.litellm_mcpusercredentials.rows == []
+    assert get_cached_byok_credential("u1", "srv-1") is None

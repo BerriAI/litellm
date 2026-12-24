@@ -19,6 +19,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
 from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict
 from typing_extensions import LiteralString, ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -32,7 +33,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import delete_cache_key_objects, get_jwt_key_mapping_cache_keys_for_tokens
 from litellm.proxy.chat_store import PrismaChatStore
-from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
+from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evictions, evict_and_broadcast
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
 from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
@@ -48,6 +49,7 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
     TEAM_ADVISORY_LOCK_SQL,
     USER_ROWS_LOCK_SQL,
 )
+from litellm.proxy.mcp_server.byok_credential_cache import evict_cached_byok_credential
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.spend_counters import user_counter
@@ -108,12 +110,20 @@ class _TeamRemoval:
         return tuple(k.token for k in self.deleted_keys)
 
 
+class _DeletedMCPCredential(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    user_id: str
+    server_id: str
+
+
 @dataclass(frozen=True, slots=True)
 class _UserBatchDeletion:
     removals: Mapping[str, _TeamRemoval]
     deleted_keys: tuple["prisma_models.LiteLLM_VerificationToken", ...]
     jwt_mapping_cache_keys: tuple[str, ...]
     deleted_users: int
+    deleted_mcp_credentials: tuple[_DeletedMCPCredential, ...] = ()
 
     @property
     def deleted_key_tokens(self) -> tuple[str, ...]:
@@ -138,6 +148,7 @@ _NO_DELETED_KEYS: Final = _DeletedKeys(keys=(), jwt_mapping_cache_keys=())
 class _DeletedUserRows:
     keys: _DeletedKeys
     users: int
+    mcp_credentials: tuple[_DeletedMCPCredential, ...] = ()
 
 
 def team_not_found(team_id: str) -> ManagementProblem:
@@ -190,6 +201,9 @@ def _membership_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_TeamM
 _DELETE_USER_KEYS_SQL: Final = 'DELETE FROM "LiteLLM_VerificationToken" WHERE user_id = ANY($1::text[]) RETURNING *'
 _DELETE_TEAM_USER_KEYS_SQL: Final = (
     'DELETE FROM "LiteLLM_VerificationToken" WHERE team_id = $1 AND user_id = ANY($2::text[]) RETURNING *'
+)
+_DELETE_USER_MCP_CREDENTIALS_SQL: Final = (
+    'DELETE FROM "LiteLLM_MCPUserCredentials" WHERE user_id = ANY($1::text[]) RETURNING user_id, server_id'
 )
 
 
@@ -482,10 +496,13 @@ async def _delete_user_rows(
             _in_filter("updated_by", user_ids),
         )
     )
+    deleted_mcp_credentials: Final = tuple(
+        await tx.query_raw(_DELETE_USER_MCP_CREDENTIALS_SQL, sorted(user_ids), model=_DeletedMCPCredential)
+    )
     await _org_membership_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
     await _membership_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
     deleted_users: Final = await _user_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
-    return _DeletedUserRows(keys=deleted_keys, users=deleted_users)
+    return _DeletedUserRows(keys=deleted_keys, users=deleted_users, mcp_credentials=deleted_mcp_credentials)
 
 
 def _teams_of(
@@ -576,6 +593,7 @@ async def _delete_users_tx(
         jwt_mapping_cache_keys=deleted_rows.keys.jwt_mapping_cache_keys
         + tuple(k for r in removals.values() for k in r.jwt_mapping_cache_keys),
         deleted_users=deleted_rows.users,
+        deleted_mcp_credentials=deleted_rows.mcp_credentials,
     )
 
 
@@ -606,6 +624,43 @@ async def _delete_users_on_current_teams(
     )
 
 
+_MCP_OAUTH_INVALIDATION_CONCURRENCY: Final = 32
+_MCP_OAUTH_INVALIDATION_WAIT_SECONDS: Final = 2.0
+
+
+async def _evict_deleted_mcp_credentials(credentials: Sequence[_DeletedMCPCredential]) -> None:
+    if not credentials:
+        return
+    byok_keys: Final = tuple(evict_cached_byok_credential(c.user_id, c.server_id) for c in credentials)
+    try:
+        await broadcast_evictions(byok_keys)
+    except Exception as exc:  # noqa: BLE001  # best-effort: DB rows are gone; TTL is the backstop
+        verbose_proxy_logger.warning("Failed to broadcast BYOK MCP credential evictions: %s", exc)
+    from litellm.proxy.mcp_server.mcp_server_manager import (
+        global_mcp_server_manager,
+    )
+
+    pending: Final = iter(credentials)
+
+    async def _worker() -> None:
+        for cred in pending:
+            await global_mcp_server_manager.invalidate_user_oauth_token_cache(cred.user_id, cred.server_id)
+
+    worker_count: Final = min(_MCP_OAUTH_INVALIDATION_CONCURRENCY, len(credentials))
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(_worker() for _ in range(worker_count))),
+            timeout=_MCP_OAUTH_INVALIDATION_WAIT_SECONDS,
+        )
+    except Exception as exc:  # noqa: BLE001  # best-effort: DB rows are gone; TTL is the backstop
+        verbose_proxy_logger.warning(
+            "Failed to invalidate %d MCP OAuth token caches within %.1fs; stale entries expire at TTL: %s",
+            len(credentials),
+            _MCP_OAUTH_INVALIDATION_WAIT_SECONDS,
+            exc,
+        )
+
+
 async def _after_users_deleted(
     deletion: _UserBatchDeletion,
     user_ids: frozenset[str],
@@ -627,6 +682,7 @@ async def _after_users_deleted(
     )
     await evict_and_broadcast(cache_keys=deletion.jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
     await evict_and_broadcast(cache_keys=sorted(user_ids), user_api_key_cache=user_api_key_cache)
+    await _evict_deleted_mcp_credentials(deletion.deleted_mcp_credentials)
     from litellm.proxy.proxy_server import spend_counter_store
 
     await drop_committed_spend(spend_counter_store, tuple(user_counter(user_id) for user_id in sorted(user_ids)))

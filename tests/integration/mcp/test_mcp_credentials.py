@@ -754,3 +754,148 @@ def test_oauth_passthrough_probe_uses_server_token_without_admission_key(
         assert all(all(key.encode() not in value for value in headers.values()) for headers in header_sets), (
             "upstream authentication probe exposed the gateway admission key"
         )
+
+
+def _delete_user(gateway: Gateway, user_id: str, delete_via: str) -> None:
+    if delete_via == "user_delete":
+        deleted: Final = gateway.request("POST", "/user/delete", {"user_ids": [user_id]})
+        assert deleted.status_code == 200, deleted.text
+        assert deleted.json() == 1, deleted.text
+        return
+    if delete_via == "bulk_delete":
+        deleted_bulk: Final = gateway.request("POST", "/management/v1/users/bulk_delete", {"user_ids": [user_id]})
+        assert deleted_bulk.status_code == 200, deleted_bulk.text
+        results: Final = deleted_bulk.json()["data"]
+        assert len(results) == 1 and results[0]["success"] is True, deleted_bulk.text
+        return
+    deleted_scim: Final = gateway.request("DELETE", f"/scim/v2/Users/{user_id}")
+    assert deleted_scim.status_code == 204, deleted_scim.text
+
+
+@pytest.mark.parametrize("delete_via", ("user_delete", "bulk_delete", "scim_delete"))
+def test_deleting_user_removes_mcp_credentials_and_evicts_peer_cache(
+    gateway: Gateway,
+    peer: Gateway,
+    delete_via: str,
+) -> None:
+    with mcp_peer() as upstream, gateway.scenario() as scenario:
+        byok_alias: Final = "byokdel" + uuid.uuid4().hex[:8]
+        oauth_alias: Final = "oauthdel" + uuid.uuid4().hex[:8]
+        byok_server: Final = register_mcp(scenario, upstream, byok_alias, auth_type="api_key", is_byok=True)
+        oauth_server: Final = register_mcp(
+            scenario,
+            upstream,
+            oauth_alias,
+            auth_type="oauth2",
+            oauth2_flow="authorization_code",
+            authorization_url=upstream.url + "/authorize",
+            token_url=upstream.url + "/token",
+            credentials={"client_id": "synthetic-oauth-client"},
+        )
+        victim: Final = f"mcp-del-{uuid.uuid4().hex}"
+        bystander: Final = f"mcp-keep-{uuid.uuid4().hex}"
+        for uid in (victim, bystander):
+            created: Final = gateway.request("POST", "/user/new", {"user_id": uid, "auto_create_key": False})
+            assert created.status_code == 200, created.text
+        scenario.cleanups.callback(gateway.request, "POST", "/user/delete", {"user_ids": [victim]})
+        scenario.cleanups.callback(gateway.request, "POST", "/user/delete", {"user_ids": [bystander]})
+
+        servers: Final = [byok_server, oauth_server]
+        victim_key: Final = str(
+            gateway.post("/key/generate", {"user_id": victim, "object_permission": {"mcp_servers": servers}})["key"]
+        )
+        scenario.cleanups.callback(gateway.request, "POST", "/key/delete", {"keys": [victim_key]})
+        bystander_key: Final = scenario.key(user_id=bystander, object_permission={"mcp_servers": servers})
+
+        victim_byok: Final = "byok-victim-" + uuid.uuid4().hex
+        bystander_byok: Final = "byok-bystander-" + uuid.uuid4().hex
+        victim_oauth: Final = "oauth-victim-" + uuid.uuid4().hex
+        bystander_oauth: Final = "oauth-bystander-" + uuid.uuid4().hex
+
+        for key, byok_secret, oauth_token in (
+            (victim_key, victim_byok, victim_oauth),
+            (bystander_key, bystander_byok, bystander_oauth),
+        ):
+            stored_byok: Final = gateway.request(
+                "POST",
+                f"/v1/mcp/server/{byok_server}/user-credential",
+                {"credential": byok_secret, "save": True},
+                key=key,
+            )
+            assert stored_byok.status_code in (200, 201), stored_byok.text
+            assert stored_byok.json()["has_credential"] is True, stored_byok.text
+            stored_oauth: Final = gateway.request(
+                "POST",
+                f"/v1/mcp/server/{oauth_server}/oauth-user-credential",
+                {"access_token": oauth_token, "expires_in": 3600},
+                key=key,
+            )
+            assert stored_oauth.status_code == 200, stored_oauth.text
+            assert stored_oauth.json()["has_credential"] is True, stored_oauth.text
+
+        byok_tool: Final = f"{byok_alias}-add"
+        oauth_tool: Final = f"{oauth_alias}-add"
+        for proxy in (gateway, peer):
+            upstream.drain()
+            res_byok: Final = call_tool(proxy, victim_key, byok_server, byok_tool, ADD)
+            assert res_byok.status_code == 200, res_byok.text
+            assert _header(_one_call(upstream), b"x-api-key") == victim_byok.encode()
+
+            upstream.drain()
+            res_oauth: Final = call_tool(proxy, victim_key, oauth_server, oauth_tool, ADD)
+            assert res_oauth.status_code == 200, res_oauth.text
+            assert _header(_one_call(upstream), b"authorization") == f"Bearer {victim_oauth}".encode()
+
+        _delete_user(gateway, victim, delete_via)
+
+        victim_rows: Final = read_rows(
+            'SELECT user_id, server_id FROM "LiteLLM_MCPUserCredentials" WHERE user_id = %s',
+            (victim,),
+        )
+        assert victim_rows == [], f"expected victim MCP credentials deleted after {delete_via}, found {victim_rows}"
+
+        bystander_rows: Final = read_rows(
+            'SELECT server_id FROM "LiteLLM_MCPUserCredentials" WHERE user_id = %s ORDER BY server_id',
+            (bystander,),
+        )
+        assert [row["server_id"] for row in bystander_rows] == sorted(servers), bystander_rows
+
+        recreated: Final = gateway.request("POST", "/user/new", {"user_id": victim, "auto_create_key": False})
+        assert recreated.status_code == 200, recreated.text
+        reprovisioned_key: Final = scenario.key(user_id=victim, object_permission={"mcp_servers": servers})
+
+        upstream.drain()
+        for proxy in (gateway, peer):
+            denied_byok: Final = eventually(
+                lambda p=proxy: call_tool(p, reprovisioned_key, byok_server, byok_tool, ADD),
+                lambda response: response.status_code == 401,
+                seconds=10,
+            )
+            assert denied_byok.status_code == 401, denied_byok.text
+            denied_oauth: Final = eventually(
+                lambda p=proxy: call_tool(p, reprovisioned_key, oauth_server, oauth_tool, ADD),
+                lambda response: response.status_code == 401,
+                seconds=10,
+            )
+            assert denied_oauth.status_code == 401, denied_oauth.text
+        assert tool_calls(upstream.drain()) == (), "stale MCP credential reached upstream after user deletion"
+
+        oauth_status: Final = gateway.request(
+            "GET", f"/v1/mcp/server/{oauth_server}/oauth-user-credential/status", key=reprovisioned_key
+        )
+        assert oauth_status.status_code == 200, oauth_status.text
+        assert oauth_status.json()["has_credential"] is False, oauth_status.text
+
+        listed_creds: Final = gateway.request("GET", "/v1/mcp/user-credentials", key=reprovisioned_key)
+        assert listed_creds.status_code == 200, listed_creds.text
+        assert listed_creds.json() == [], listed_creds.text
+
+        upstream.drain()
+        bystander_byok_call: Final = call_tool(gateway, bystander_key, byok_server, byok_tool, ADD)
+        assert bystander_byok_call.status_code == 200, bystander_byok_call.text
+        assert _header(_one_call(upstream), b"x-api-key") == bystander_byok.encode()
+
+        upstream.drain()
+        bystander_oauth_call: Final = call_tool(gateway, bystander_key, oauth_server, oauth_tool, ADD)
+        assert bystander_oauth_call.status_code == 200, bystander_oauth_call.text
+        assert _header(_one_call(upstream), b"authorization") == f"Bearer {bystander_oauth}".encode()
