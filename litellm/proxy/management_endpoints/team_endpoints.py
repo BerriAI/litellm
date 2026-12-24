@@ -5116,8 +5116,8 @@ def _updated_user_named_by(
     """The updated user this member names.
 
     On an organization's team, strict organization membership matches a member named by an email sent with spaces
-    around it to the user stored under the trimmed email, so there that email is tried when nothing matches the
-    member as sent.
+    around it to the user stored under the trimmed email, in the letter case sent before any other, so there that
+    email is tried the same way when nothing matches the member as sent.
     """
     as_sent: Final = next(
         (
@@ -5131,7 +5131,12 @@ def _updated_user_named_by(
     if as_sent is not None or not match_trimmed_email or member.user_id is not None or member.user_email is None:
         return as_sent
     trimmed_email: Final = member.user_email.strip()
-    return next((user for user in updated_users if user.user_email == trimmed_email), None)
+    same_letters: Final = tuple(
+        user
+        for user in updated_users
+        if user.user_email is not None and user.user_email.lower() == trimmed_email.lower()
+    )
+    return next((user for user in same_letters if user.user_email == trimmed_email), next(iter(same_letters), None))
 
 
 def _create_results_from_response(

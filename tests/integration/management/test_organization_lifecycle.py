@@ -1033,18 +1033,20 @@ def test_strict_add_of_a_user_id_sent_with_another_users_spaced_email_leaves_tha
 
 
 @_STRICT_GROUP
+@pytest.mark.parametrize("sent_letter_case", ["as_stored", "upper"])
 def test_strict_bulk_member_add_by_a_spaced_email_reports_the_user_it_added(
-    gateway: Gateway, strict_membership_gateway: Gateway
+    gateway: Gateway, strict_membership_gateway: Gateway, sent_letter_case: str
 ) -> None:
     with gateway.scenario() as scenario:
         organization: Final = scenario.organization()
         team: Final = scenario.team(organization_id=organization)
         email: Final = f"integration-{uuid.uuid4().hex}@example.com"
         existing_user: Final = scenario.user(user_role="internal_user", user_email=email)
+        sent_email: Final = email.upper() if sent_letter_case == "upper" else email
         response: Final = strict_membership_gateway.request(
             "POST",
             "/team/bulk_member_add",
-            {"team_id": team, "members": [{"role": "user", "user_email": f" {email} "}]},
+            {"team_id": team, "members": [{"role": "user", "user_email": f" {sent_email} "}]},
         )
         assert response.status_code == 200, response.text
         row: Final = object_value(response.json()["results"][0])
