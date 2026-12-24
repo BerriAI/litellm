@@ -3224,6 +3224,13 @@ def test_token_counter_counts_a_browser_state_by_its_tabs_and_state_changes() ->
                 "state_changes": [
                     {"type": "tab_opened", "tab_id": "t2"},
                     {
+                        "type": "download_completed",
+                        "download_id": "opaque-download-id",
+                        "url": "https://example.invalid/b.csv",
+                        "path": "/downloads/b.csv",
+                        "size_bytes": 10,
+                    },
+                    {
                         "type": "download_failed",
                         "download_id": "opaque-download-id",
                         "url": "https://example.invalid/a.csv",
@@ -3236,25 +3243,30 @@ def test_token_counter_counts_a_browser_state_by_its_tabs_and_state_changes() ->
     }
 
     assert _count_content_list(len, [tool_result], False, None) == len(
-        "Clicked.t1Docshttps://example.invalid/docst2https://example.invalid/a.csvdisk full"
+        "Clicked.t1Docshttps://example.invalid/docst2https://example.invalid/b.csv/downloads/b.csvhttps://example.invalid/a.csvdisk full"
     )
 
 
 def test_token_counter_counts_an_mcp_tool_listing_as_the_tool_definitions_it_lists() -> None:
-    from litellm.litellm_core_utils.token_counter import _count_content_list, _format_function_definitions
+    from litellm.litellm_core_utils.token_counter import _count_content_list
 
-    tools: Final = [
-        {
+    def counted(*tools: Mapping[str, object]) -> int:
+        listing: Final = {"type": "mcp_tool_listing", "mcp_server_name": "deepwiki", "tools": list(tools)}
+        return _count_content_list(len, [listing], False, None)
+
+    def tool(description: str) -> Mapping[str, object]:
+        return {
             "name": "read_wiki_structure",
-            "description": "List the documentation topics of a repository.",
+            "description": description,
             "input_schema": {"type": "object", "properties": {"repoName": {"type": "string"}}},
         }
-    ]
-    listing: Final = {"type": "mcp_tool_listing", "mcp_server_name": "deepwiki", "tools": tools}
 
-    assert _count_content_list(len, [listing], False, None) == len("deepwiki") + len(
-        _format_function_definitions(tools)
-    )
+    short: Final = "List topics."
+    long: Final = "List the documentation topics of a repository."
+
+    assert counted() == len("deepwiki")
+    assert counted(tool(short)) > len("deepwiki") + len("read_wiki_structure") + len(short) + len("repoName")
+    assert counted(tool(long)) - counted(tool(short)) == len(long) - len(short)
 
 
 def test_token_counter_bounds_nested_server_results_and_honors_the_fallback() -> None:
