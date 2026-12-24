@@ -14,7 +14,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, TypeAdapter, Valida
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
-from litellm.anthropic_beta_headers_manager import get_unsupported_headers
+from litellm.anthropic_beta_headers_manager import get_unsupported_headers, is_beta_header_supported_by_bundled_config
 from litellm.constants import (
     ANTHROPIC_BILLING_METADATA_PREFIX,
     ANTHROPIC_MIN_THINKING_BUDGET_TOKENS,
@@ -2988,8 +2988,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.STRUCTURED_OUTPUT_2025_09_25.value)
         if optional_params.get("speed") == "fast":
             self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.FAST_MODE_2026_02_01.value)
-        if requests_resumption(optional_params):
-            self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value)
+        resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
+        if requests_resumption(optional_params) and is_beta_header_supported_by_bundled_config(
+            resumption, self._resolved_provider
+        ):
+            self._ensure_beta_header(headers, resumption)
         for raw_tool in iter_items(_tools):
             if require_get(raw_tool).get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE:
                 self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.ADVISOR_TOOL_2026_03_01.value)

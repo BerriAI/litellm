@@ -226,7 +226,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             ANTHROPIC_BETA_HEADER_VALUES.MESSAGE_THREADS_2026_08_12.value, self._beta_headers_provider
         )
 
-    def supports_resumption(self) -> bool:
+    def supports_resumption(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
         """
         Whether the upstream platform takes ``resumption`` and ``server_timeout_minutes``. Both need
         the resumption beta, so they are kept only when this build adds that beta and, on any host but
@@ -238,8 +238,13 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             or is_beta_header_supported(resumption, self._beta_headers_provider)
         )
 
-    def drop_unserved_resumption(self, params: dict[str, object]) -> None:  # mutable-ok: pops the request's own dict
-        if not self.supports_resumption():
+    def drop_unserved_resumption(
+        self,
+        params: dict[str, object],  # mutable-ok: pops the request's own dict
+        model: str,
+        litellm_params: GenericLiteLLMParams,
+    ) -> None:
+        if not self.supports_resumption(model, litellm_params):
             params.pop("resumption", None)
             params.pop("server_timeout_minutes", None)
 
@@ -881,7 +886,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ):
             anthropic_messages_optional_request_params.pop("safeguards")  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
 
-        self.drop_unserved_resumption(anthropic_messages_optional_request_params)  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
+        self.drop_unserved_resumption(anthropic_messages_optional_request_params, model, litellm_params)  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
 
         output_format: Final[object] = anthropic_messages_optional_request_params.get("output_format")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the request params arrive as a bare dict
         if (

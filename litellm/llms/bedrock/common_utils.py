@@ -2192,6 +2192,15 @@ def bedrock_supports_per_turn_control(model: str, model_info: Mapping[str, objec
     return AnthropicModelInfo.supports_model_capability(model, "supports_per_turn_control", "bedrock")
 
 
+def bedrock_supports_resumption(model: str, model_info: Mapping[str, object] | None) -> bool:
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+    deployment_flag: Final = (model_info or {}).get("bedrock_supports_resumption")
+    if isinstance(deployment_flag, bool):
+        return deployment_flag
+    return AnthropicModelInfo.supports_model_capability(model, "bedrock_supports_resumption", "bedrock")
+
+
 def bedrock_supports_per_turn_effort(model: str, litellm_params: object) -> bool:
     from litellm.llms.anthropic.common_utils import supports_per_turn_effort
     from litellm.utils import deployment_base_model

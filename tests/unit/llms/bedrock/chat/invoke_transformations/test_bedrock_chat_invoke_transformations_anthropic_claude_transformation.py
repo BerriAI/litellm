@@ -1355,11 +1355,16 @@ def test_bedrock_chat_invoke_adds_thinking_display_updates_beta(
     ),
     ids=("resumption", "server_timeout_minutes", "both"),
 )
-def test_bedrock_chat_invoke_sends_the_resumption_fields_with_their_beta(
-    local_model_cost_map, local_beta_headers_config, fields: dict[str, object]
+@pytest.mark.parametrize(
+    ("model", "served"),
+    (("us.anthropic.claude-haiku-5-5", True), ("us.anthropic.claude-sonnet-5-6", False)),
+    ids=("flagged_model", "unflagged_model"),
+)
+def test_bedrock_chat_invoke_sends_the_resumption_beta_only_where_the_model_serves_it(
+    local_model_cost_map, local_beta_headers_config, fields: dict[str, object], model: str, served: bool
 ) -> None:
     result: Final = AmazonAnthropicClaudeConfig().transform_request(
-        model="us.anthropic.claude-haiku-5-5",
+        model=model,
         messages=[{"role": "user", "content": "Reply with OK"}],
         optional_params={"max_tokens": 64, **fields},
         litellm_params={},
@@ -1367,6 +1372,20 @@ def test_bedrock_chat_invoke_sends_the_resumption_fields_with_their_beta(
     )
 
     assert {key: result.get(key) for key in fields} == fields
+    assert ("resumption-2026-10-08" in result.get("anthropic_beta", [])) is served
+
+
+def test_bedrock_chat_invoke_sends_the_resumption_beta_for_fields_passed_in_extra_body(
+    local_model_cost_map, local_beta_headers_config
+) -> None:
+    result: Final = AmazonAnthropicClaudeConfig().transform_request(
+        model="us.anthropic.claude-haiku-5-5",
+        messages=[{"role": "user", "content": "Reply with OK"}],
+        optional_params={"max_tokens": 64, "extra_body": {"resumption": {"type": "enabled"}}},
+        litellm_params={},
+        headers={},
+    )
+
     assert "resumption-2026-10-08" in result.get("anthropic_beta", [])
 
 

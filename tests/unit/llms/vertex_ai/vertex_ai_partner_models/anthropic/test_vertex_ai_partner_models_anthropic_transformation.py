@@ -506,8 +506,12 @@ def test_vertex_ai_anthropic_inline_tools_beta_survives_the_chat_beta_filter(loc
 
 @pytest.mark.parametrize(
     "fields",
-    ({"resumption": {"type": "enabled"}}, {"server_timeout_minutes": 30}),
-    ids=("resumption", "server_timeout_minutes"),
+    (
+        {"resumption": {"type": "enabled"}},
+        {"server_timeout_minutes": 30},
+        {"extra_body": {"resumption": {"type": "enabled"}}},
+    ),
+    ids=("resumption", "server_timeout_minutes", "extra_body"),
 )
 def test_vertex_ai_anthropic_chat_sends_the_resumption_beta_as_a_header_only(
     local_beta_headers_config: None, fields: Mapping[str, object]
@@ -531,7 +535,9 @@ def test_vertex_ai_anthropic_chat_sends_the_resumption_beta_as_a_header_only(
 
     assert "resumption-2026-10-08" in filtered_headers["anthropic-beta"].split(",")
     assert "resumption-2026-10-08" not in filtered_request.get("anthropic_beta", [])
-    assert {key: filtered_request.get(key) for key in fields} == fields
+    assert {key: filtered_request.get(key) for key in fields if key != "extra_body"} == {
+        key: value for key, value in fields.items() if key != "extra_body"
+    }
 
 
 def test_vertex_ai_anthropic_extra_headers_beta_merged_with_auto_betas():

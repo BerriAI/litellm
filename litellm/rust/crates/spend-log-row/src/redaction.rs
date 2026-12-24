@@ -25,7 +25,7 @@ const REDACTED_BY_LITELLM: &str = "redacted-by-litellm";
 const DISABLE_HEADER: &str = "litellm-disable-message-redaction";
 const SERVED_OUTPUT_TEXTS_KEY: &str = "served_output_texts";
 const REDACTED_REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
-const DROPPED_PROVIDER_FIELDS: [&str; 21] = [
+const DROPPED_PROVIDER_FIELDS: [&str; 22] = [
     "thinking_blocks",
     "reasoningContentBlocks",
     "reasoningContent",
@@ -36,6 +36,7 @@ const DROPPED_PROVIDER_FIELDS: [&str; 21] = [
     "compaction_blocks",
     "compaction_start",
     "compaction_delta",
+    "incomplete_content",
     "reasoning_details",
     "web_search_calls",
     "web_search_results",

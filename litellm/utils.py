@@ -8726,6 +8726,7 @@ def _look_up_model_info(
                 thinking_on_by_default=_model_info.get("thinking_on_by_default", None),
                 supports_tool_search=_model_info.get("supports_tool_search", None),
                 supports_per_turn_control=_model_info.get("supports_per_turn_control", None),
+                bedrock_supports_resumption=_model_info.get("bedrock_supports_resumption", None),
                 supports_per_turn_effort=_model_info.get("supports_per_turn_effort", None),
                 supports_logprobs=_model_info.get("supports_logprobs", None),
                 supports_server_side_fallback=_model_info.get("supports_server_side_fallback", None),

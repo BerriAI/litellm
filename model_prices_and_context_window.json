@@ -83360,6 +83360,15 @@
                 }
             },
             {
+                "name": "claude-bedrock-resumption",
+                "pattern": "claude-[a-z]+-(?:4[-._][5-9](?!\\d)|5(?:[-._][0-5])?(?![-._]?\\d))",
+                "fill_missing_for_providers": ["bedrock", "bedrock_converse"],
+                "description": "Claude 4.5 through 4.9 and 5 through 5.5, in any id shape that contains claude-<family>-, so 5.6 and later stay unflagged until Bedrock serves them. The flag means Bedrock InvokeModel accepts the resumption-2026-10-08 beta and the resumption and server_timeout_minutes fields on the model, and Bedrock Invoke forwards them only where it is set. Anthropic's resumption docs list Fable 5.2, Mythos 5.2, Fable 5.1, Mythos 5.1, Fable 5, Opus 5.5, Opus 5, Opus 4.8, Sonnet 5.5, Sonnet 5 and Haiku 5.5 for bedrock-runtime, InvokeModel only, not GovCloud. On 2026-12-24 Bedrock InvokeModel (us-east-1) answered 200 with the beta and both fields on Haiku 5.5, Sonnet 5.5, Fable 5.1, Haiku 4.5, Sonnet 4.5 and Sonnet 4.6, and 400 Unexpected value(s) resumption-2026-10-08 on Sonnet 5.6 and Opus 5.6. GovCloud was not tested. A deployment overrides the flag with model_info bedrock_supports_resumption.",
+                "model_info": {
+                    "bedrock_supports_resumption": true
+                }
+            },
+            {
                 "name": "claude-per-turn-effort",
                 "pattern": "claude-[a-z]+-(?:5[-._](?:[1-9]|[1-9]\\d)(?!\\d)|[6-9](?!\\d)(?:[-._]\\d{1,2}(?!\\d))?)",
                 "fill_missing_for_providers": ["anthropic", "azure_ai", "bedrock", "bedrock_converse", "databricks", "vertex_ai-anthropic_models"],

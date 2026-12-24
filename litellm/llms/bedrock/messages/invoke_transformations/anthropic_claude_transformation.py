@@ -42,6 +42,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_capability_model,
     bedrock_supports_per_turn_control,
     bedrock_supports_per_turn_effort,
+    bedrock_supports_resumption,
     bedrock_supports_tool_search,
     ensure_bedrock_anthropic_messages_tool_names,
     get_anthropic_beta_from_headers,
@@ -122,6 +123,18 @@ class AmazonAnthropicClaudeMessagesConfig(
 
     def supports_diagnostics(self) -> bool:
         return False
+
+    def supports_resumption(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
+        return AnthropicMessagesConfig.supports_resumption(self, model, litellm_params) or self._serves_resumption(
+            model, litellm_params
+        )
+
+    @staticmethod
+    def _serves_resumption(model: str, litellm_params: GenericLiteLLMParams) -> bool:
+        return bedrock_supports_resumption(
+            bedrock_capability_model(model, getattr(litellm_params, "base_model", None)),
+            _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
+        )
 
     def model_specific_anthropic_betas(self, model: str, litellm_params: GenericLiteLLMParams) -> frozenset[str]:
         if bedrock_supports_per_turn_control(
@@ -623,6 +636,12 @@ class AmazonAnthropicClaudeMessagesConfig(
             beta_set.add("tool-examples-2025-10-29")
 
         model_supported_betas: Final = self.model_specific_anthropic_betas(model, litellm_params) & user_beta_set
+        resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
+        served_resumption: Final = (
+            frozenset({resumption})
+            if resumption in beta_set and self._serves_resumption(model, litellm_params)
+            else frozenset[str]()
+        )
         beta_provider: Final = self.beta_headers_provider
         filtered_betas: Final = sorted(
             {
@@ -631,12 +650,13 @@ class AmazonAnthropicClaudeMessagesConfig(
                     provider=beta_provider,
                 ),
                 *model_supported_betas,
+                *served_resumption,
             }
         )
 
         dropped_user_betas: Final = sorted(
             b
-            for b in user_beta_set - model_supported_betas
+            for b in user_beta_set - model_supported_betas - served_resumption
             if not filter_and_transform_beta_headers([b], provider=beta_provider)
         )
         if dropped_user_betas:

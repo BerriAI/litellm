@@ -318,7 +318,11 @@ impl AnthropicBeta {
             Self::AdvancedToolUse20251120 | Self::ToolSearchTool20251019 => {
                 &[BetaProvider::BedrockConverse, BetaProvider::Databricks]
             }
-            Self::Resumption20261008 => &[BetaProvider::BedrockConverse, BetaProvider::Databricks],
+            Self::Resumption20261008 => &[
+                BetaProvider::BedrockConverse,
+                BetaProvider::Bedrock,
+                BetaProvider::Databricks,
+            ],
             Self::AdvisorTool20260301 => &[
                 BetaProvider::AzureAi,
                 BetaProvider::BedrockConverse,

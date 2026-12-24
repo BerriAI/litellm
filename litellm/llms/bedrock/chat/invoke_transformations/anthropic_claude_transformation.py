@@ -37,6 +37,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_cleaned_output_schema,
     bedrock_native_output_retry_requested,
     bedrock_supports_per_turn_effort,
+    bedrock_supports_resumption,
     bedrock_supports_tool_search,
     deployment_model_info,
     get_anthropic_beta_from_headers,
@@ -276,6 +277,10 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             messages=messages,
             optional_params=optional_params,
             headers=headers,
+            serves_resumption=bedrock_supports_resumption(
+                bedrock_capability_model(model, litellm_params.get("base_model")),
+                deployment_model_info(litellm_params),
+            ),
             thinking=_anthropic_request.get("thinking"),
             history_holds_tool_search=replays_tool_search(
                 OBJECT_MAPPING_ADAPTER.validate_python(_anthropic_request).get("messages")
@@ -434,6 +439,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         headers: dict[str, object],
         thinking: AnthropicThinkingParam | None,
         history_holds_tool_search: bool,
+        serves_resumption: bool = False,
     ) -> list[str]:
         tools: Final = optional_params.get("tools")
         tool_search_used: Final = self.is_tool_search_used(tools) or history_holds_tool_search
@@ -473,7 +479,9 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             beta_headers=list(beta_set - user_beta_set),
             provider="bedrock",
         )
-        return sorted(user_beta_set.union(set(auto_beta_list)))
+        resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
+        served_resumption: Final = {resumption} if serves_resumption and resumption in beta_set else set[str]()
+        return sorted(user_beta_set.union(auto_beta_list, served_resumption))
 
     def _convert_document_url_sources_to_base64(self, anthropic_request: Mapping[str, object]) -> None:
         """

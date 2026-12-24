@@ -477,11 +477,15 @@ fn without_model(mut body: Value) -> Value {
     body
 }
 
+/// Google-managed Vertex reads `resumption` after `messages`, or a resuming request misses the
+/// prompt cache.
 fn with_messages_last(mut body: Value) -> Value {
-    if let Value::Object(fields) = &mut body
-        && let Some(messages) = fields.shift_remove("messages")
-    {
-        fields.insert("messages".to_string(), messages);
+    if let Value::Object(fields) = &mut body {
+        for key in ["messages", "resumption"] {
+            if let Some(value) = fields.shift_remove(key) {
+                fields.insert(key.to_string(), value);
+            }
+        }
     }
     body
 }
@@ -1174,6 +1178,27 @@ mod tests {
         );
         assert_eq!(fields["messages"], body["messages"]);
         assert_eq!(fields.len(), body.as_object().unwrap().len() - 1);
+    }
+
+    #[rstest]
+    fn the_wire_body_puts_resumption_after_messages() {
+        let request: MessagesRequest = serde_json::from_value(json!({
+            "model": "claude-haiku-5-5",
+            "max_tokens": 16,
+            "resumption": {"type": "enabled"},
+            "messages": [{"role": "user", "content": "hi"}],
+            "server_timeout_minutes": 30
+        }))
+        .unwrap();
+        let body = serde_json::to_value(
+            VERTEX_AI_MESSAGES_CONFIG
+                .request_body(request, &Vec::new(), VERTEX_URL, false)
+                .unwrap(),
+        )
+        .unwrap();
+        let wire = VERTEX_AI_MESSAGES_CONFIG.wire_body(body);
+        let keys: Vec<&str> = wire.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys[keys.len() - 2..], ["messages", "resumption"], "{wire}");
     }
 
     #[rstest]

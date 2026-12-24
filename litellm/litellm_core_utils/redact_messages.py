@@ -717,6 +717,7 @@ def _redacted_provider_specific_fields(fields: Mapping[str, object]) -> Mapping[
                 "compaction_blocks",
                 "compaction_start",
                 "compaction_delta",
+                "incomplete_content",
                 "reasoning_details",
                 "web_search_calls",
                 "web_search_results",

@@ -460,13 +460,21 @@ def requires_native_compaction_beta(
     )
 
 
+def _resumption_sources(optional_params: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
+    return (optional_params,) if extra_body is None else (optional_params, extra_body)
+
+
 def requests_resumption(optional_params: Mapping[str, object]) -> bool:
-    return optional_params.get("resumption") is not None or optional_params.get("server_timeout_minutes") is not None
+    return any(
+        source.get("resumption") is not None or source.get("server_timeout_minutes") is not None
+        for source in _resumption_sources(optional_params)
+    )
 
 
 def resumes_a_paused_answer(optional_params: Mapping[str, object]) -> bool:
-    resumption: Final = as_str_mapping(optional_params.get("resumption"))
-    return resumption is not None and resumption.get("token") is not None
+    resumptions: Final = (as_str_mapping(source.get("resumption")) for source in _resumption_sources(optional_params))
+    return any(resumption is not None and resumption.get("token") is not None for resumption in resumptions)
 
 
 def anthropic_context_management(context_management: JsonValue) -> JsonValue:

@@ -128,6 +128,7 @@ def _provider_fields() -> dict[str, object]:
         "compaction_blocks": [{"type": "compaction", "content": SECRET, "signature": "compaction-signature"}],
         "compaction_start": {"type": "compaction", "content": SECRET},
         "compaction_delta": {"type": "compaction_delta", "content": SECRET},
+        "incomplete_content": [{"type": "incomplete_text", "text": SECRET}],
         "thought_signatures": [SIGNATURE],
     }
 

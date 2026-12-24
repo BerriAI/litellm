@@ -410,16 +410,22 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
         betas.insert(TOOL_EXAMPLES.into());
     }
     let model_supported = user.iter().filter(|beta| keep.contains(beta.as_str()));
+    let resumption = AnthropicBeta::Resumption20261008.to_string();
+    let served_resumption = (capabilities.bedrock.supports_resumption
+        && betas.contains(&resumption))
+    .then_some(resumption);
     let filtered: BTreeSet<String> = betas
         .iter()
         .filter_map(|beta| on_provider(beta, settings.beta_headers_provider))
         .chain(model_supported.cloned())
+        .chain(served_resumption)
         .collect();
     let dropped: Vec<&String> = user
         .iter()
         .filter(|beta| {
             !keep.contains(beta.as_str())
                 && on_provider(beta, settings.beta_headers_provider).is_none()
+                && !filtered.contains(beta.as_str())
         })
         .collect();
     if !dropped.is_empty() {

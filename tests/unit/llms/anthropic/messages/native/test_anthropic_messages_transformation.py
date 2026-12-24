@@ -802,7 +802,7 @@ def test_messages_request_keeps_the_resumption_fields_and_header_beta_on_hosts_t
 
 @pytest.mark.parametrize("fields", RESUMPTION_FIELDS, ids=("resumption", "server_timeout_minutes", "both"))
 def test_bedrock_invoke_messages_request_keeps_the_resumption_fields_with_the_body_beta(
-    local_beta_headers_config: None, fields: dict[str, object]
+    local_model_cost_map: None, local_beta_headers_config: None, fields: dict[str, object]
 ) -> None:
     request: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
         model="us.anthropic.claude-haiku-5-5",
@@ -820,9 +820,9 @@ def test_bedrock_invoke_messages_request_keeps_the_resumption_fields_with_the_bo
     ("config", "provider", "model"),
     (
         (AzureAnthropicMessagesConfig(), "azure_ai", "claude-sonnet-5-5"),
-        (AmazonAnthropicClaudeMessagesConfig(), "bedrock", "us.anthropic.claude-haiku-5-5"),
+        (BedrockMantleAnthropicMessagesConfig(), "bedrock_mantle", "anthropic.claude-sonnet-5"),
     ),
-    ids=("azure_ai", "bedrock"),
+    ids=("azure_ai", "bedrock_mantle"),
 )
 def test_messages_request_drops_the_resumption_fields_when_the_loaded_beta_map_stops_forwarding_the_beta(
     monkeypatch: pytest.MonkeyPatch, config: AnthropicMessagesConfig, provider: str, model: str
@@ -845,6 +845,42 @@ def test_messages_request_drops_the_resumption_fields_when_the_loaded_beta_map_s
 
     assert {"resumption", "server_timeout_minutes"}.isdisjoint(request)
     assert RESUMPTION_BETA not in (request.get("anthropic_beta") or ())  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # bare-dict result
+
+
+@pytest.mark.parametrize(
+    ("model", "model_info", "served"),
+    (
+        ("us.anthropic.claude-haiku-5-5", None, True),
+        ("us.anthropic.claude-sonnet-5-6", None, False),
+        ("us.anthropic.claude-haiku-5-5", {"bedrock_supports_resumption": False}, False),
+        ("us.anthropic.claude-sonnet-5-6", {"bedrock_supports_resumption": True}, True),
+    ),
+    ids=("flagged_model", "unflagged_model", "deployment_turns_it_off", "deployment_turns_it_on"),
+)
+@pytest.mark.parametrize(
+    ("fields", "client_betas"),
+    (({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30}, ""), ({}, RESUMPTION_BETA)),
+    ids=("fields", "client_header_only"),
+)
+def test_bedrock_invoke_forwards_resumption_only_on_models_that_serve_it(
+    local_model_cost_map: None,
+    local_beta_headers_config: None,
+    model: str,
+    model_info: dict[str, object] | None,
+    served: bool,
+    fields: dict[str, object],
+    client_betas: str,
+) -> None:
+    request: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+        model=model,
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, **fields},
+        litellm_params=GenericLiteLLMParams(model_info=model_info),
+        headers={"anthropic-beta": client_betas} if client_betas else {},
+    )
+
+    assert (RESUMPTION_BETA in (request.get("anthropic_beta") or ())) is served  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # bare-dict result
+    assert {key: request.get(key) for key in fields} == (fields if served else dict.fromkeys(fields))  # pyright: ignore[reportUnknownMemberType]  # bare-dict result
 
 
 def test_messages_request_params_keep_the_resumption_fields_from_the_body() -> None:
