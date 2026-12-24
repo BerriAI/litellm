@@ -8,6 +8,7 @@ from litellm.proxy.common_utils.switched_route import SwitchedRoute
 
 class ChangeRequestGatedRoute(SwitchedRoute):
     listed = True
+    ui_setting = "enable_change_requests"
 
     @property
     @override

@@ -29,12 +29,13 @@ from litellm.proxy.control_plane.dataplanes.dependencies import (
     get_registry,
 )
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane, DataplaneRegistry
-from litellm.proxy.control_plane.proxy.allowlist import Allowed, Denied, decide
+from litellm.proxy.control_plane.proxy.allowlist import NOT_SERVED, Allowed, Denied, decide
 
 AUDIT_UNAVAILABLE: Final = "audit-unavailable"
 DATAPLANE_HEADER: Final = "X-LiteLLM-Dataplane"
 READ_METHODS: Final = ("GET", "HEAD")
 WRITE_METHODS: Final = ("POST", "PUT", "PATCH", "DELETE")
+SWITCH_STATE_PATH: Final = "/get/ui_settings"
 
 router: Final = APIRouter(tags=["proxy"])
 
@@ -61,6 +62,18 @@ def _json_body(raw: bytes) -> Mapping[str, object] | None:
         raise bad_request("Request body must be a JSON object.") from None
 
 
+async def _switched_on(switches: frozenset[str], dataplane: Dataplane, caller: Caller, client: DataplaneClient) -> bool:
+    """Whether the dataplane reports every switch on. Anything else, an unreadable answer included, is off."""
+    reply: Final = await client.get(dataplane, SWITCH_STATE_PATH, caller)
+    if not isinstance(reply, DataplaneReply) or reply.status != 200:
+        return False
+    try:
+        reported: Final = _BODY.validate_python(reply.body)
+    except ValidationError:
+        return False
+    return all(reported.get(switch) is True for switch in switches)
+
+
 async def _forward(
     request: Request,
     path: str,
@@ -83,6 +96,12 @@ async def _forward(
             detail=decision.reason,
         )
         raise ControlPlaneException(forbidden(f"{redact_path(decision.path)}: {decision.reason}."))
+    # While a switch is off the dataplane hands this path to a customer's pass-through, which is never ours to call.
+    if decision.switches and not await _switched_on(decision.switches, dataplane, caller, client):
+        audit.record(
+            principal.subject, principal.email, dataplane.id, method, decision.path, "denied", detail=NOT_SERVED
+        )
+        raise ControlPlaneException(forbidden(f"{redact_path(decision.path)}: {NOT_SERVED}."))
     raw: Final = await request.body()
     reservation: Final = audit.reserve() if method in WRITE_METHODS else None
     if method in WRITE_METHODS and reservation is None:

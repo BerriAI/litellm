@@ -232,6 +232,60 @@ def test_passthrough_write_accepts_a_200_kilobyte_body() -> None:
     assert transport.writes == [("POST", f"{EU}/key/generate", payload)]
 
 
+_SWITCHED_CALLS: Final = (
+    ("GET", "/v1/change_requests"),
+    ("POST", "/v1/change_requests"),
+    ("POST", "/v1/agents/agent-1/rollback"),
+)
+
+
+@pytest.mark.parametrize(("method", "path"), _SWITCHED_CALLS)
+@pytest.mark.parametrize(
+    "settings",
+    (
+        response(200, {"enable_change_requests": False}),
+        # A dataplane from before the switch was reported leaves the field out.
+        response(200, {"values": {}}),
+        response(200, {"enable_change_requests": "true"}),
+        response(200, ["enable_change_requests"]),
+        response(404, {"enable_change_requests": True}),
+        httpx.ConnectError("down"),
+    ),
+)
+def test_a_change_request_call_is_403_and_never_reaches_a_dataplane_that_does_not_report_the_switch_on(
+    method: str, path: str, settings: httpx.Response | Exception
+) -> None:
+    # While the switch is off the dataplane hands these paths to a customer's pass-through.
+    client, transport, minter = rig({f"{EU}/get/ui_settings": [settings] * 3, f"{EU}{path}": [response(200, {})]})
+
+    result: Final = client.request(
+        method, f"/api/v1/dataplanes/eu/proxy{path}", headers=minter.headers("eu", role=EDITOR_ROLE)
+    )
+
+    assert result.status_code == 403 and "serves no route" in result.json()["detail"]
+    assert {call[0] for call in transport.calls} == {f"{EU}/get/ui_settings"}
+    assert transport.writes == []
+    trail: Final = client.get("/api/v1/audit?dataplane=eu", headers=minter.headers(role="admin")).json()["items"]
+    assert [(e["path"], e["decision"]) for e in trail] == [(path, "denied")]
+
+
+@pytest.mark.parametrize(("method", "path"), _SWITCHED_CALLS)
+def test_a_change_request_call_is_forwarded_to_a_dataplane_that_reports_the_switch_on(method: str, path: str) -> None:
+    client, transport, minter = rig(
+        {
+            f"{EU}/get/ui_settings": [response(200, {"enable_change_requests": True})],
+            f"{EU}{path}": [response(200, {"items": []})],
+        }
+    )
+
+    result: Final = client.request(
+        method, f"/api/v1/dataplanes/eu/proxy{path}", headers=minter.headers("eu", role=EDITOR_ROLE)
+    )
+
+    assert (result.status_code, result.json()) == (200, {"items": []})
+    assert [call[0] for call in transport.calls] == [f"{EU}/get/ui_settings", f"{EU}{path}"]
+
+
 def test_denied_paths_are_403_audited_and_never_reach_the_dataplane() -> None:
     client, transport, minter = rig({})
     blocked: Final = client.post(

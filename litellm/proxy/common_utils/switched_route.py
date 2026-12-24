@@ -13,9 +13,12 @@ class SwitchedRoute(APIRoute):
 
     A feature subclasses this and says when it is off. Its routes stay out of the API docs until it sets `listed`.
     Whatever asks whether a path is taken, or lists routes, asks this class, never a feature's own.
+    A control plane carries its routes only once it sets `ui_setting`, the boolean field of `GET /get/ui_settings`
+    that says the switch is on, and only to a dataplane that reports it on.
     """
 
     listed: ClassVar[bool] = False
+    ui_setting: ClassVar[str | None] = None
 
     def __init__(
         self,
