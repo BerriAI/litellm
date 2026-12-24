@@ -2572,13 +2572,16 @@ def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:
     messages.N.content.M: Invalid `signature` in `thinking` block
     messages.N.content.M.thinking: each thinking block must contain thinking
     messages.N.content.M.thinking.signature: Field required
+    messages.N.content.M: Invalid `data` in `redacted_thinking` block
     """
     if not error_text:
         return False
     if is_anthropic_invalid_thinking_signature_error(error_text):
         return True
     lower: Final = error_text.lower()
-    return "thinking" in lower and "must contain thinking" in lower
+    return "thinking" in lower and (
+        "must contain thinking" in lower or "invalid `data` in `redacted_thinking`" in lower
+    )
 
 
 def is_anthropic_missing_leading_thinking_error(error_text: str) -> bool:
@@ -3158,12 +3161,12 @@ def messages_without_invalid_thinking_blocks(
 
 
 def strips_invalid_thinking_block_from_anthropic_messages_request(
-    request_body: Mapping[object, object], error_text: str
+    request_body: Mapping[object, object], error_text: str, *, every_block: bool = False
 ) -> bool:
     messages: Final = as_object_list(request_body.get("messages"))
     if messages is None:
         return False
-    stripped: Final = messages_without_invalid_thinking_blocks(messages, error_text)
+    stripped: Final = messages_without_invalid_thinking_blocks(messages, error_text, every_block=every_block)
     return stripped is not None and stripped != tuple(messages)
 
 
