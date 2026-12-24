@@ -729,13 +729,25 @@ def _without_sdk_model(value: object) -> object:
     return value.model_dump(mode="json", exclude_none=True) if isinstance(value, BaseModel) else value
 
 
+def _plain_search_action(action: object) -> object:
+    plain: Final = _without_sdk_model(action)
+    try:
+        fields: Final = _INPUT_ITEM_FIELDS.validate_python(plain)
+    except ValidationError:
+        return plain
+    source_parts: Final = parts_of(fields.get("sources"))
+    if not source_parts:
+        return plain
+    return MappingProxyType({**fields, "sources": tuple(map(_without_sdk_model, source_parts))})
+
+
 def _plain_web_search_call(item: object) -> Mapping[str, object] | None:
     try:
         fields: Final = _INPUT_ITEM_FIELDS.validate_python(_without_sdk_model(item))
     except ValidationError:
         return None
     with_plain_action: Final = (
-        MappingProxyType({**fields, "action": _without_sdk_model(fields["action"])}) if "action" in fields else fields
+        MappingProxyType({**fields, "action": _plain_search_action(fields["action"])}) if "action" in fields else fields
     )
     try:
         return _INPUT_ITEM_FIELDS.validate_python(

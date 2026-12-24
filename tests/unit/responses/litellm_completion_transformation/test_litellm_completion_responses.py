@@ -6515,20 +6515,30 @@ class TestHostedWebSearchReplay:
             "action": {"type": "search", "queries": ["litellm release"]},
         }
 
-    def test_replays_a_partial_search_whose_sdk_action_class_was_never_built(self) -> None:
+    @pytest.mark.parametrize("nesting", ("action", "source"))
+    def test_replays_a_partial_search_holding_sdk_objects_whose_class_was_never_built(self, nesting: str) -> None:
+        class DeferredSearchSource(BaseModel):
+            model_config = ConfigDict(defer_build=True, frozen=True)
+            type: Literal["url"]
+            url: str
+
         class DeferredSearchAction(BaseModel):
             model_config = ConfigDict(defer_build=True, frozen=True)
             type: Literal["search"]
             query: str | None = None
+            sources: tuple[DeferredSearchSource, ...] | None = None
+
+        source: Final = DeferredSearchSource.model_construct(type="url", url="https://example.com/release")
+        action: Final = (
+            DeferredSearchAction.model_construct(type="search", query="litellm release", sources=(source,))
+            if nesting == "action"
+            else {"type": "search", "query": "litellm release", "sources": [source]}
+        )
 
         messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=[
                 {"role": "user", "content": "Search for the latest release"},
-                {
-                    "type": "web_search_call",
-                    "status": "completed",
-                    "action": DeferredSearchAction.model_construct(type="search", query="litellm release"),
-                },
+                {"type": "web_search_call", "status": "completed", "action": action},
             ],
             responses_api_request={},
         )
@@ -6538,7 +6548,11 @@ class TestHostedWebSearchReplay:
         assert json.loads(content.removeprefix("Hosted web search: ")) == {
             "type": "web_search_call",
             "status": "completed",
-            "action": {"type": "search", "query": "litellm release"},
+            "action": {
+                "type": "search",
+                "query": "litellm release",
+                "sources": [{"type": "url", "url": "https://example.com/release"}],
+            },
         }
 
     def test_names_the_invalid_search_after_a_valid_one_holding_an_sdk_action(self) -> None:
