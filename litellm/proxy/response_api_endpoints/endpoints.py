@@ -92,7 +92,6 @@ from litellm.proxy.common_request_processing import (
     refuse_s3_media_the_key_may_not_read,
     resolve_counted_tool_fields,
     resolve_litellm_call_id,
-    resolve_per_request_model_group_alias,
 )
 from litellm.proxy.common_utils.error_body_call_id import error_body_call_id, with_call_id
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
@@ -2357,34 +2356,16 @@ def _responses_ws_failure_frame(failure: Exception) -> str:
     return responses_ws_error_frame(status, responses_ws_error_type(status), proxy_exception.message)
 
 
-async def _caller_router_settings(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+async def _caller_model_group_alias_target(model: str, user_api_key_dict: UserAPIKeyAuth) -> str:
     from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_config, proxy_logging_obj
 
     if llm_router is None:
-        return EMPTY_MAPPING
+        return model
     settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=user_api_key_dict, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
-    return EMPTY_MAPPING if settings is None else settings
-
-
-async def _router_settings_alias_after_pre_call(
-    admitted: Mapping[str, object],
-    router_settings: Mapping[str, object],
-    user_api_key_dict: UserAPIKeyAuth,
-    llm_router: "Router | None",
-) -> Mapping[str, object]:
-    # HTTP's pre-call applies this alias after the team, key and global aliases. The socket's pre-call runs without
-    # the router, so the same step follows it here, on the model those aliases leave.
-    if llm_router is None:
-        return admitted
-    target: Final = await resolve_per_request_model_group_alias(
-        requested_model=admitted.get("model"),
-        router_settings=router_settings,
-        user_api_key_dict=user_api_key_dict,
-        llm_router=llm_router,
-    )
-    return admitted if target is None else {**admitted, "model": target}
+    aliases: Final = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
+    return resolve_model_group_alias(aliases, model) or model
 
 
 async def _enforce_responses_ws_first_frame_model_auth(
@@ -2989,10 +2970,7 @@ async def _responses_websocket_session(
     if result is None:
         return
     resolved_model, first_message = result
-    router_settings: Final = await _caller_router_settings(user_api_key_dict)
-    routed_model: Final = (
-        resolve_model_group_alias(router_settings.get("model_group_alias"), resolved_model) or resolved_model
-    )
+    routed_model: Final = await _caller_model_group_alias_target(resolved_model, user_api_key_dict)
 
     data: dict[str, object] = {
         "model": routed_model,
@@ -3020,6 +2998,7 @@ async def _responses_websocket_session(
     request.body = return_body
 
     # Phase 1: pre-call processing (auth, guardrails, rate limits)
+    base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
         if not model:
             await _enforce_responses_ws_first_frame_model_auth(
@@ -3030,7 +3009,6 @@ async def _responses_websocket_session(
             )
         if not _is_response_create(first_message):
             await _release_admission_budget_hold(user_api_key_dict)
-        base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
         (
             data,
             litellm_logging_obj,
@@ -3048,9 +3026,6 @@ async def _responses_websocket_session(
             user_api_base=user_api_base,
             route_type="_aresponses_websocket",
             skip_guardrails=True,
-        )
-        admitted: Final = await _router_settings_alias_after_pre_call(
-            data, router_settings, user_api_key_dict, llm_router
         )
     except RateLimitError as e:
         await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
@@ -3077,11 +3052,11 @@ async def _responses_websocket_session(
     unfinished_turn: Final = asyncio.Event()
     relay_crashed: Final = asyncio.Event()
     routed_data: Final = dict(
-        admitted,
-        **_socket_trace_id(admitted),
+        data,
+        **_socket_trace_id(data),
         user_api_key_dict=user_api_key_dict,
         responses_ws_frame_guard=_responses_ws_frame_guard(
-            admitted, user_api_key_dict, proxy_logging_obj, refused_turns.add
+            data, user_api_key_dict, proxy_logging_obj, refused_turns.add
         ),
         responses_ws_on_unfinished_turn=unfinished_turn.set,
         responses_ws_socket_model_names=(resolved_model,),
