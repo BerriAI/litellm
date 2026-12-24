@@ -936,13 +936,14 @@ class _LogRecord(BaseModel):
 
 
 XFF_DISABLED_ADVISORY: Final = "X-Forwarded-For header but use_x_forwarded_for is not enabled"
+XFF_HOPS_UNSET_ADVISORY: Final = "mcp_xff_num_trusted_hops is not set"
 
 
-def _advisory_records(log: Path) -> tuple[_LogRecord, ...]:
+def _advisory_records(log: Path, advisory: str = XFF_DISABLED_ADVISORY) -> tuple[_LogRecord, ...]:
     return tuple(
         _LogRecord.model_validate_json(line)
         for line in log.read_text().splitlines()
-        if line.startswith("{") and XFF_DISABLED_ADVISORY in line
+        if line.startswith("{") and advisory in line
     )
 
 
@@ -954,3 +955,22 @@ def test_forwarded_header_with_use_x_forwarded_for_off_serves_the_call_and_advis
             _assert_rpc_served(_rpc_server_call(rig.candidate.client, rig.key, "203.0.113.7", rig.public_alias))
         records: Final = eventually(lambda: _advisory_records(rig.log), lambda found: len(found) > 0)
     assert [record.level for record in records] == ["WARNING"], records
+
+
+@pytest.mark.parametrize(
+    ("hops", "expected_levels"),
+    [pytest.param({}, ["WARNING"], id="unset"), pytest.param({"mcp_xff_num_trusted_hops": 1}, [], id="set")],
+)
+def test_internal_caller_behind_a_trusted_proxy_is_served_and_unset_hop_count_is_advised_once(
+    gateway: Gateway, tmp_path: Path, hops: Mapping[str, JsonValue], expected_levels: list[str]
+) -> None:
+    settings: Final = {
+        "mcp_trusted_proxy_ranges": ["127.0.0.1/32"],
+        "mcp_internal_ip_ranges": ["10.0.0.0/8"],
+        **hops,
+    }
+    with _forwarded_ip_rig(gateway, tmp_path, settings, {"JSON_LOGS": "true"}) as rig:
+        for _ in range(2):
+            _assert_rpc_served(_rpc_server_call(rig.candidate.client, rig.key, "10.1.2.3", rig.internal_alias))
+    records: Final = _advisory_records(rig.log, XFF_HOPS_UNSET_ADVISORY)
+    assert [record.level for record in records] == expected_levels, records
