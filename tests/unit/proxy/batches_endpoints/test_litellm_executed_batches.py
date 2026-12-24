@@ -1112,7 +1112,7 @@ async def test_each_endpoint_awaits_only_its_router_method(
         ("/v1/responses", {"input": "run it"}, "aresponses", CallTypes.aresponses),
     ],
 )
-async def test_rows_sending_one_session_id_share_a_sandbox_per_key_and_a_keyless_row_gets_a_fresh_one(
+async def test_every_row_sending_one_session_id_gets_a_fresh_code_interpreter_sandbox(
     endpoint: BatchEndpoint, body: Mapping[str, object], method: str, call_type: CallTypes
 ) -> None:
     row: Final = {
@@ -1142,13 +1142,11 @@ async def test_rows_sending_one_session_id_share_a_sandbox_per_key_and_a_keyless
     def keyless(user_id: str | None) -> UserAPIKeyAuth:
         return UserAPIKeyAuth(api_key=None, user_id=user_id, team_id="one-team")
 
-    key_a: Final = await sandbox_key(key("batch-key-a"))
+    callers: Final = (key("batch-key-a"), key("batch-key-a"), key("batch-key-b"), keyless(None), keyless("same-person"))
+    sandbox_keys: Final = [await sandbox_key(caller) for caller in callers]
 
-    assert await sandbox_key(key("batch-key-a")) == key_a
-    assert await sandbox_key(key("batch-key-b")) != key_a
-    assert key_a != "notebook"
-    assert await sandbox_key(keyless(None)) != await sandbox_key(keyless(None))
-    assert await sandbox_key(keyless("same-person")) != await sandbox_key(keyless("same-person"))
+    assert "notebook" not in sandbox_keys
+    assert len(set(sandbox_keys)) == len(callers)
 
 
 async def test_cancel_unknown_batch_is_404() -> None:

@@ -269,41 +269,20 @@ def _caller_identity(caller: UserAPIKeyAuth) -> str:
     return _person_identity(caller) or _key_identity(caller.api_key)
 
 
-_STAMPED_CALLER_FIELDS: Final = (
-    "user_api_key_hash",
-    "user_api_key_user_id",
-    "user_api_key_team_id",
-    "user_api_key_org_id",
-)
-
-
 def _text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _stamped_caller(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
-    slots: Final = (as_str_mapping(kwargs.get(slot)) for slot in ("metadata", "litellm_metadata"))
-    return next((slot for slot in slots if slot is not None and "user_api_key_hash" in slot), None)
-
-
-def _stamped_identity(stamped: Mapping[str, object]) -> str:
-    caller: Final = tuple(_text(stamped.get(field)) for field in _STAMPED_CALLER_FIELDS)
-    key_hash, *_ = caller
-    return f"stamped:{_digest(*caller)}" if key_hash else ""
-
-
 def _built_by_proxy(kwargs: Mapping[str, object]) -> bool:
-    return "proxy_server_request" in kwargs or _stamped_caller(kwargs) is not None
+    slots: Final = (as_str_mapping(kwargs.get(slot)) for slot in ("metadata", "litellm_metadata"))
+    return "proxy_server_request" in kwargs or any("user_api_key_hash" in slot for slot in slots if slot is not None)
 
 
 def _extract_identity(kwargs: Mapping[str, object]) -> str:
     caller: Final = _proxy_caller(kwargs)
     if caller is not None:
         return _caller_identity(caller)
-    stamped: Final = _stamped_caller(kwargs)
-    if stamped is not None:
-        return _stamped_identity(stamped)
-    if "proxy_server_request" in kwargs:
+    if _built_by_proxy(kwargs):
         return ""
     return _key_identity(_text(kwargs.get("user_api_key_hash")))
 

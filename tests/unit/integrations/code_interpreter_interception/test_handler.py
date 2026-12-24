@@ -1592,7 +1592,7 @@ class _SandboxKeyRecorder(CustomLogger):
 
 
 @pytest.mark.asyncio
-async def test_a_key_keeps_its_session_sandbox_across_queued_calls_and_another_key_gets_its_own(
+async def test_every_queued_call_gets_a_fresh_sandbox_whoever_sends_the_session_id(
     monkeypatch: pytest.MonkeyPatch,
 ):
     from starlette.responses import Response
@@ -1660,11 +1660,8 @@ async def test_a_key_keeps_its_session_sandbox_across_queued_calls_and_another_k
     for caller in (key("hash-key-a"), key("hash-key-a"), key("hash-key-b"), login("admin-1"), login("admin-2")):
         await queue(caller)
 
-    first, again, other, first_login, second_login = recorder.sandbox_keys
-    assert isinstance(first, str)
-    assert again == first
-    assert other != first
-    assert first_login != second_login
+    assert all(isinstance(sandbox_key, str) and sandbox_key != "notebook" for sandbox_key in recorder.sandbox_keys)
+    assert len(set(recorder.sandbox_keys)) == len(recorder.sandbox_keys) == 5
 
 
 @pytest.mark.asyncio
