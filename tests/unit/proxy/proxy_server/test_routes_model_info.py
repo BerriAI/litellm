@@ -27,6 +27,7 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.llms.bedrock.common_utils import bedrock_chat_uses_native_structured_output
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ProxyModelTable, LitellmUserRoles, UserAPIKeyAuth
@@ -622,12 +623,25 @@ def test_model_info_reports_a_deployment_bedrock_native_output_opt_out(
 
 
 @pytest.mark.parametrize(
+    "by_default_key",
+    ["supports_bedrock_native_structured_output_by_default", "bedrock_supports_native_structured_output_by_default_v2"],
+    ids=["legacy-key", "v2-key"],
+)
+@pytest.mark.parametrize(
     ("model", "by_default"),
-    [("bedrock/us.anthropic.claude-opus-4-7", True), ("bedrock/us.anthropic.claude-sonnet-5", False)],
-    ids=["set-on-a-model-the-cost-map-leaves-on-the-json-tool", "unset-on-a-model-the-cost-map-makes-native"],
+    [
+        ("bedrock/us.anthropic.claude-opus-4-7", True),
+        ("bedrock/us.anthropic.claude-sonnet-5", False),
+        ("bedrock/us.anthropic.claude-opus-4-1-20250805-v1:0", True),
+    ],
+    ids=[
+        "set-on-a-model-the-cost-map-leaves-on-the-json-tool",
+        "unset-on-a-model-the-cost-map-makes-native",
+        "set-on-a-model-the-cost-map-gives-no-default",
+    ],
 )
 def test_model_info_ignores_a_deployment_by_default_key_the_router_reads_only_from_the_cost_map(
-    local_model_cost_map: None, model: str, by_default: bool
+    local_model_cost_map: None, model: str, by_default: bool, by_default_key: str
 ) -> None:
     def reported_native(deployment_model_info: dict[str, object]) -> object:
         return proxy_server._enrich_model_info_with_litellm_data(
@@ -638,8 +652,29 @@ def test_model_info_ignores_a_deployment_by_default_key_the_router_reads_only_fr
             }
         )["model_info"]["supports_native_structured_output"]
 
-    assert reported_native({"supports_bedrock_native_structured_output_by_default": by_default}) is reported_native(
-        {}
+    assert reported_native({by_default_key: by_default}) is reported_native({})
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["bedrock/us.anthropic.claude-sonnet-5", "bedrock/us-gov-west-1/anthropic.claude-opus-5"],
+    ids=["native-by-default", "json-tool-by-default"],
+)
+@pytest.mark.parametrize("deprecated_flag", [True, False], ids=["deprecated-opt-in", "deprecated-opt-out"])
+def test_model_info_reports_the_output_path_chat_takes_for_a_deprecated_deployment_flag(
+    local_model_cost_map: None, model: str, deprecated_flag: bool
+) -> None:
+    deployment_model_info: Final = {"supports_bedrock_native_structured_output": deprecated_flag}
+    info: Final = proxy_server._enrich_model_info_with_litellm_data(
+        {
+            "model_name": "claude",
+            "litellm_params": {"model": model},
+            "model_info": {"id": "claude-deployment", **deployment_model_info},
+        }
+    )["model_info"]
+
+    assert info["supports_native_structured_output"] is bedrock_chat_uses_native_structured_output(
+        model, "bedrock", deployment_model_info
     )
 
 

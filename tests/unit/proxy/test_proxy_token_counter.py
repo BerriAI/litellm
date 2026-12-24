@@ -2339,6 +2339,47 @@ async def test_a_bedrock_mantle_grok_answers_the_xai_error_its_admin_chose_to_co
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("custom_llm_provider", ["anthropic", "openai", "azure_ai"])
+@pytest.mark.parametrize("denied_status", [401, 403])
+@pytest.mark.parametrize("aws_region", ["us-east-1", "eu-west-1"])
+async def test_a_bedrock_mantle_named_claude_counted_by_another_provider_estimates_when_the_count_is_denied(
+    monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str, denied_status: int, aws_region: str
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+
+    api_base: Final = "https://claude-gateway.invalid/v1"
+    deployment: Final = {
+        "model_name": "mantle-named-claude",
+        "litellm_params": {
+            "model": "bedrock_mantle/anthropic.claude-opus-5",
+            "custom_llm_provider": custom_llm_provider,
+            "api_base": api_base,
+            "api_key": "gateway-key",
+            "aws_region_name": aws_region,
+        },
+        "model_info": {"base_model": "bedrock_mantle/anthropic.claude-opus-5", "token_count_framing": 7},
+    }
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[deployment]))
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_server.ProxyConfig())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    request: Final = _json_request(
+        {"model": "mantle-named-claude", "messages": [{"role": "user", "content": "hi"}]}, "python-httpx/0.28.1"
+    )
+
+    with respx.mock:
+        route: Final = respx.post(url__startswith="https://claude-gateway.invalid/").mock(
+            return_value=httpx.Response(denied_status, text="count denied")
+        )
+        response: Final = await anthropic_count_tokens(request, Response(), UserAPIKeyAuth())
+
+    assert route.call_count == 1
+    assert isinstance(response, dict), response
+    assert response["litellm_count_source"] == "local_estimate"
+    input_tokens: Final = response["input_tokens"]
+    assert isinstance(input_tokens, int) and input_tokens > 7
+
+
+@pytest.mark.asyncio
 async def test_a_token_count_model_no_provider_can_count_tells_the_admin_to_set_its_provider(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

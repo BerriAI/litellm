@@ -1070,6 +1070,95 @@ def test_responses_call_that_ends_on_converse_sends_only_the_sampling_params_the
     assert json.loads(converse.calls.last.request.content)["inferenceConfig"] == inference_config
 
 
+@pytest.mark.parametrize(
+    "model, model_info, extra_params, path_suffix",
+    [
+        ("bedrock/responses/invoke/us.moonshotai.kimi-k3.1", None, {}, "/invoke"),
+        ("bedrock/invoke/us.moonshotai.kimi-k3.1", {"mode": "responses"}, {}, "/invoke"),
+        ("bedrock/chat_completions/us.moonshotai.kimi-k3.1", {"mode": "responses"}, {}, "/openai/v1/chat/completions"),
+        (
+            "bedrock/chat_completions/us.moonshotai.kimi-k3.1",
+            {"mode": "responses"},
+            {"top_k": 5},
+            "/openai/v1/chat/completions",
+        ),
+    ],
+)
+def test_kimi_k3_top_p_reaches_a_route_other_than_converse_without_a_warning(
+    respx_mock: respx.MockRouter,
+    caplog: pytest.LogCaptureFixture,
+    model: str,
+    model_info: dict[str, str] | None,
+    extra_params: dict[str, int],
+    path_suffix: str,
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://bedrock-(runtime|mantle)\.us-east-1\.[^/]+/.*").respond(
+        json={
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "moonshotai.kimi-k3.1",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Hi"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+    )
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        litellm.completion(
+            model=model,
+            model_info=model_info,
+            aws_region_name="us-east-1",
+            api_key="synthetic-bedrock-token",
+            messages=[{"role": "user", "content": "Say hi."}],
+            max_tokens=64,
+            top_p=0.95,
+            **extra_params,
+        )
+    request: Final = route.calls.last.request
+    assert request.url.path.endswith(path_suffix)
+    assert json.loads(request.content)["top_p"] == 0.95
+    assert not [r for r in caplog.records if "Not sending top_p" in r.getMessage()]
+
+
+@pytest.mark.parametrize("prefix, model_info", [("bedrock/responses/", None), ("bedrock/", {"mode": "responses"})])
+@pytest.mark.parametrize(
+    "top_p_params",
+    [
+        {"top_p": 0.95},
+        {"top_p": 0.95, "allowed_openai_params": ["top_p"]},
+        {"extra_body": {"top_p": 0.95}},
+    ],
+)
+def test_kimi_k3_top_p_is_logged_as_not_sent_only_when_converse_does_not_get_it(
+    respx_mock: respx.MockRouter,
+    caplog: pytest.LogCaptureFixture,
+    top_p_params: dict[str, object],
+    prefix: str,
+    model_info: dict[str, str] | None,
+) -> None:
+    converse: Final = respx_mock.post(
+        url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/.*/converse"
+    ).respond(
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "Hi"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        }
+    )
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        litellm.completion(
+            model=f"{prefix}us.moonshotai.kimi-k3.1",
+            model_info=model_info,
+            aws_region_name="us-east-1",
+            api_key="synthetic-bedrock-token",
+            messages=[{"role": "user", "content": "Say hi."}],
+            max_tokens=64,
+            **top_p_params,
+        )
+    sent: Final = converse.calls.last.request.content.decode()
+    warned: Final = [r for r in caplog.records if "Not sending top_p" in r.getMessage()]
+    assert ("topP" not in sent and "top_p" not in sent, len(warned)) == (True, 1)
+
+
 def test_top_p_reaches_a_bedrock_responses_model_other_than_kimi_k3() -> None:
     mapped: Final = BedrockOpenAIResponsesConfig().map_openai_params(
         response_api_optional_params={"top_p": 0.5}, model="us.deepseek.v3.2", drop_params=False
