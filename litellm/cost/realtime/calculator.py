@@ -891,7 +891,7 @@ def _prices_as_its_cost_map_row(info: ModelInfo | None, custom_llm_provider: str
     the call's provider. A deployment's own rates laid over that row, or a row of another provider, are not."""
     if info is None:
         return True
-    declared: Final = litellm.model_cost.get(info.get("key"))
+    declared: Final = cast("Mapping[str, object] | None", litellm.model_cost.get(info["key"]))  # pyright: ignore[reportUnknownMemberType]  # the cost map is an untyped dict
     return (
         declared is not None
         and declared.get("litellm_provider") == custom_llm_provider
