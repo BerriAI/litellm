@@ -159,10 +159,15 @@ async def _delete_deployment(core: RouterCore) -> None:
         core.delete_deployment("a")  # pyright: ignore[reportAttributeAccessIssue]  # deprecated, still public
 
 
+async def _edit_live_entry(core: RouterCore) -> None:
+    core.registry().all()[0]["litellm_params"]["api_base"] = "https://changed.example"  # pyright: ignore[reportIndexIssue]  # a live deployment dict
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("write", "ids_after"),
     [
+        (_edit_live_entry, ["a", "b", "e"]),
         (_apply_upsert_new, ["a", "b", "e", "c"]),
         (_apply_upsert_changed, ["a", "b", "e"]),
         (_apply_delete, ["b", "e"]),

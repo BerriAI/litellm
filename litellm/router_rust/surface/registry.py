@@ -1931,6 +1931,7 @@ class HostRegistry(HostModelInfo):
             self.changes_runner(changes)
             self._core_model_list.refresh()
             self._drop_removed_live_values()
+        self._registry_version += 1
         self._invalidate_model_group_info_cache()
 
     def _drop_removed_live_values(self) -> None:
@@ -1953,7 +1954,7 @@ class HostRegistry(HostModelInfo):
         """Remove the deployment at the id map's position for ``model_id``, every index shifted
         (``_update_deployment_indices_after_removal``, in router-core)."""
         self._hand_changes({"remove": model_id})
-        self._invalidate_access_groups_cache()
+        self._access_groups_cache = None
 
     # -- the indexes (router-core's, read back as live views) -------------------------------------
 
@@ -2054,7 +2055,6 @@ class HostRegistry(HostModelInfo):
         """``router.model_list = [...]``: the list is swapped as given, without reindexing, and
         router-core takes it whole."""
         self._core_model_list.replace(model_list)
-        self._registry_version += 1
         self._on_change()
 
     def _served_by_other_routers(self) -> tuple[UntypedEntry, ...]:

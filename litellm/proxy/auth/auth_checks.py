@@ -5356,12 +5356,19 @@ def _can_object_call_model(
         else global_or_router_alias_target
     )
     team_alias_target: Final = model if team_aliases_grant_access else live_team_alias_target
+    team_alias_global_or_router_target: Final = (
+        None
+        if team_alias_target == model
+        else _global_or_router_alias_target(
+            team_alias_target,
+            llm_router,
+            include_global_aliases=not isinstance(team_alias_target, ResolvedModelTarget),
+        )
+    )
     team_alias_target_names: Final = (
         ()
         if team_alias_target == model
-        else tuple(
-            name for name in (team_alias_target, _global_or_router_alias_target(team_alias_target, llm_router)) if name
-        )
+        else tuple(name for name in (team_alias_target, team_alias_global_or_router_target) if name)
     )
     after_key_alias: Final = (
         after_team_alias

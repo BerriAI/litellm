@@ -1024,6 +1024,21 @@ async def test_a_narrowed_key_calls_a_team_alias_to_a_latest_name_by_the_alias_o
         await check
 
 
+@pytest.mark.asyncio
+async def test_a_narrowed_key_is_checked_on_the_model_a_team_alias_to_a_latest_name_dispatches_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "model_alias_map", {VERSIONED: "allowed"})
+    key: Final = UserAPIKeyAuth(token="t", team_id="team-1", models=["allowed"], team_model_aliases={"my-chain": ALIAS})
+    with pytest.raises(ProxyException):
+        await can_key_call_model(
+            model="my-chain",
+            llm_model_list=None,
+            valid_token=key,
+            llm_router=_router(("ours", ELSEWHERE), ("allowed", "openai/gpt-x")),
+        )
+
+
 class _BudgetSpentWithFallback(_BudgetSpentOnCountedModel):
     def __init__(self, model: str, fallback: str) -> None:
         super().__init__(model)
@@ -1364,6 +1379,15 @@ def test_a_latest_name_is_counted_again_after_the_model_list_or_the_alias_mappin
     _ = router.apply(ChangeSet(delete=["versioned"]))
     assert latest_alias_counted_models(ALIAS, router, None) == (ALIAS,)
     _ = router.apply(ChangeSet(settings={"model_group_alias": {ALIAS: "pinned"}}))
+    assert latest_alias_counted_models(ALIAS, router, None) == (ALIAS, VERSIONED)
+
+
+def test_a_latest_name_is_counted_again_after_its_deployment_is_edited_in_place() -> None:
+    router: Final = litellm.Router(
+        model_list=[{"model_name": ALIAS, "litellm_params": {"model": ELSEWHERE, "api_key": "k"}}]
+    )
+    assert latest_alias_counted_models(ALIAS, router, None) == (ALIAS,)
+    router.registry().all()[0]["litellm_params"]["model"] = VERSIONED  # pyright: ignore[reportIndexIssue]  # a live deployment dict
     assert latest_alias_counted_models(ALIAS, router, None) == (ALIAS, VERSIONED)
 
 
