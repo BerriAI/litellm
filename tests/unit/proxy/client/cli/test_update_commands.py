@@ -205,14 +205,28 @@ for beat in range(600):
 """
 
 
-def test_a_step_stopped_at_its_time_limit_leaves_none_of_its_workers_running(tmp_path: Path):
-    heartbeat: Final = tmp_path / "heartbeat"
+def _beats_after_stopping_a_step_whose_worker_started(heartbeat: Path, timeout: float) -> tuple[str, str] | None:
     command: Final = (sys.executable, "-c", STEP_WITH_A_WORKER, WORKER_HEARTBEAT, str(heartbeat))
-    assert run_quietly(command, os.environ, timeout=3) != 0
+    assert run_quietly(command, os.environ, timeout=timeout) != 0
     time.sleep(0.3)
+    if not heartbeat.exists():
+        return None
     last_beat: Final = heartbeat.read_text()
     time.sleep(0.5)
-    assert heartbeat.read_text() == last_beat
+    return last_beat, heartbeat.read_text()
+
+
+def test_a_step_stopped_at_its_time_limit_leaves_none_of_its_workers_running(tmp_path: Path):
+    last_beat, later_beat = next(
+        filter(
+            None,
+            (
+                _beats_after_stopping_a_step_whose_worker_started(tmp_path / f"heartbeat_{timeout}", timeout)
+                for timeout in (3, 15, 60)
+            ),
+        )
+    )
+    assert later_beat == last_beat
 
 
 def test_the_background_upgrade_lets_uv_finish_however_long_it_takes(tmp_path: Path):
@@ -561,10 +575,12 @@ try:
 finally:
     pathlib.Path(sys.argv[2]).write_text(str(signal.getsignal(signal.SIGHUP) is signal.SIG_DFL))
 """
-STEP_THAT_FINISHES: Final = """
+STEP_THAT_FINISHES_ONCE_TOLD: Final = """
 import pathlib, sys, time
-for beat in range(60):
-    pathlib.Path(sys.argv[1]).write_text(str(beat))
+pathlib.Path(sys.argv[1]).write_text("started")
+for beat in range(1200):
+    if pathlib.Path(sys.argv[2]).exists():
+        break
     time.sleep(0.05)
 pathlib.Path(sys.argv[1]).write_text("finished")
 """
@@ -574,6 +590,7 @@ def test_closing_the_terminal_during_lite_updates_bytecode_step_lets_the_step_fi
     _uv_in_home_recording_upgrades(tmp_path)
     (tmp_path / ".litellm").mkdir(mode=0o700)
     progress: Final = tmp_path / "progress"
+    told_to_finish: Final = tmp_path / "told_to_finish"
     hangup_handler_restored: Final = tmp_path / "hangup_handler_restored"
     lite: Final = subprocess.Popen(
         (
@@ -583,7 +600,7 @@ def test_closing_the_terminal_during_lite_updates_bytecode_step_lets_the_step_fi
             LITE_UPDATE_WITH_A_STAND_IN_BYTECODE_STEP,
             str(_tool_env(tmp_path, UNPINNED)),
             str(hangup_handler_restored),
-            *(sys.executable, "-c", STEP_THAT_FINISHES, str(progress)),
+            *(sys.executable, "-c", STEP_THAT_FINISHES_ONCE_TOLD, str(progress), str(told_to_finish)),
         ),
         env={**os.environ, "HOME": str(tmp_path), "PATH": str(tmp_path / "empty")},
         stdin=subprocess.DEVNULL,
@@ -594,6 +611,7 @@ def test_closing_the_terminal_during_lite_updates_bytecode_step_lets_the_step_fi
     while not progress.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     lite.send_signal(signal.SIGHUP)
+    told_to_finish.touch()
     assert lite.wait(60) == 0
     assert progress.read_text() == "finished"
     assert hangup_handler_restored.read_text() == "True"
