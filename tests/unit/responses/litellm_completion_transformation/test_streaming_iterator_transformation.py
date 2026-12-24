@@ -2877,3 +2877,35 @@ async def test_a_refusal_right_after_thinking_written_after_text_completes_as_it
         ["output_text"],
         ["refusal"],
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thinking_first", [True, False])
+async def test_unsigned_thinking_streamed_after_text_completes_with_the_items_it_streamed(thinking_first: bool) -> None:
+    plan: Final = "I will check Linz first. "
+    iterator: Final = _build_iterator(
+        [
+            *([_thinking_chunk("Which warehouse first?", None, None)] if thinking_first else []),
+            _chunk(plan),
+            _thinking_chunk("Linz or Graz? Linz.", None, len(plan)),
+            _chunk("Checking Linz now.", finish_reason="stop"),
+        ]
+    )
+
+    events: Final = [event async for event in iterator]
+
+    done_items: Final = [event.item for event in events if event.type == "response.output_item.done"]
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    assert [(item.id, item.type) for item in completed] == [(item.id, item.type) for item in done_items]
+    assert [(item.type, item.content[0].text) for item in completed] == [
+        *([("reasoning", "Which warehouse first?")] if thinking_first else []),
+        ("message", plan),
+        ("reasoning", "Linz or Graz? Linz."),
+        ("message", "Checking Linz now."),
+    ]
+    streamed_text: Final = {
+        event.output_index: event.delta for event in events if event.type == "response.output_text.delta"
+    }
+    assert streamed_text == {
+        index: item.content[0].text for index, item in enumerate(completed) if item.type == "message"
+    }

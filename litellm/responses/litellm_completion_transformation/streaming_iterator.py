@@ -1,11 +1,11 @@
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from itertools import filterfalse
+from itertools import chain, filterfalse
 from types import MappingProxyType
 from typing import Final, Protocol, cast
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
@@ -120,6 +120,24 @@ def _output_items_with_ids(
         else item
         for index, item in enumerate(items)
     )
+
+
+def _item_split_at_text_lengths(item: object, lengths: Sequence[int]) -> tuple[object, ...]:
+    content: Final = tuple(attribute_items(item, "content"))
+    text: Final[object] = getattr(content[0], "text", None) if content else None
+    if not isinstance(text, str) or not isinstance(item, BaseModel) or not isinstance(content[0], BaseModel):
+        return (item,)
+    cuts: Final = tuple(cut for cut in lengths if 0 < cut < len(text))
+    closed: Final = tuple(
+        item.model_copy(
+            update={"content": [content[0].model_copy(update={"text": text[start:end], "annotations": []})]}
+        )
+        for start, end in zip((0, *cuts), cuts)
+    )
+    last: Final = item.model_copy(
+        update={"content": [content[0].model_copy(update={"text": text[cuts[-1] if cuts else 0 :]}), *content[1:]]}
+    )
+    return (*closed, last)
 
 
 def _tool_call_objects(tool_calls: object) -> tuple[object, ...]:
@@ -278,6 +296,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._open_message_text_parts: list[str] = []  # mutable-ok: text streamed into the open message item
         self._closed_message_text_length: int = 0
         self._closed_message_text_lengths: tuple[int, ...] = ()
+        self._closed_reasoning_text_length: int = 0
+        self._closed_reasoning_text_lengths: tuple[int, ...] = ()
         self._closed_message_ids: tuple[str, ...] = ()
         self._closed_reasoning_ids: tuple[str, ...] = ()
         self._closed_item_output_indexes: Mapping[str, int] = MappingProxyType({})
@@ -1215,6 +1235,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._closed_reasoning_ids = (*self._closed_reasoning_ids, *closed_reasoning)
         self._closed_message_text_length += len(text)
         self._closed_message_text_lengths = (*self._closed_message_text_lengths, self._closed_message_text_length)
+        self._closed_reasoning_text_length += len("".join(self._accumulated_reasoning_content_parts))
+        self._closed_reasoning_text_lengths = (
+            (*self._closed_reasoning_text_lengths, self._closed_reasoning_text_length)
+            if closed_reasoning
+            else self._closed_reasoning_text_lengths
+        )
         self._open_message_text_parts = []
         self._cached_item_id = None
         self._message_output_index = None
@@ -1834,7 +1860,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         sends back the same IDs it observed mid-stream.
         """
         message_aligned: Final = _output_items_with_ids(
-            tuple(responses_api_response.output or ()),
+            self._output_split_where_the_stream_split(tuple(responses_api_response.output or ())),
             "message",
             (*self._closed_message_ids, self._cached_item_id),
         )
@@ -1846,6 +1872,27 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         compaction_aligned: Final = _output_items_with_ids(reasoning_aligned, "compaction", (self._compaction_item_id,))
         streamed_items: Final = filterfalse(self._is_unstreamed_empty_message, compaction_aligned)
         return tuple(sorted(streamed_items, key=self._streamed_output_position))
+
+    def _output_split_where_the_stream_split(self, output: tuple[object, ...]) -> tuple[object, ...]:
+        """
+        Unsigned thinking leaves no block in the terminal response to split it at.
+        Splits its one message and its one reasoning item where this stream closed
+        them, so every streamed text event has its item in the terminal output.
+        """
+        types: Final = tuple(getattr(item, "type", None) for item in output)
+        if not self._closed_message_text_lengths or types.count("message") != 1:
+            return output
+        split_reasoning: Final = types.count("reasoning") == 1
+        return tuple(
+            chain.from_iterable(
+                _item_split_at_text_lengths(item, self._closed_message_text_lengths)
+                if item_type == "message"
+                else _item_split_at_text_lengths(item, self._closed_reasoning_text_lengths)
+                if item_type == "reasoning" and split_reasoning and not getattr(item, "encrypted_content", None)
+                else (item,)
+                for item, item_type in zip(output, types)
+            )
+        )
 
     def _is_unstreamed_empty_message(self, item: object) -> bool:
         if getattr(item, "type", None) != "message" or self._message_output_index is not None:
