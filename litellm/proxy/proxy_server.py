@@ -4601,6 +4601,44 @@ def _get_endpoint_exception_status(endpoint: dict, exceptions: dict[str, object]
     return endpoint.get("exception_status", 500)
 
 
+_SAVED_STATUS_EXCEPTIONS: Final[Mapping[int, type[Exception]]] = {
+    400: litellm.BadRequestError,
+    401: litellm.AuthenticationError,
+    408: litellm.Timeout,
+    429: litellm.RateLimitError,
+}
+
+
+def _exception_for_saved_status(endpoint: Mapping[str, object], exception_status: int) -> Exception:
+    """
+    The exception a pod counts against a deployment when it reused another pod's unhealthy verdict.
+
+    Only the status code is shared between pods, and allowed_fails_policy matches on the exception type, so the
+    type is rebuilt from the status code.
+    """
+    exception_type: Final = _SAVED_STATUS_EXCEPTIONS.get(exception_status, litellm.InternalServerError)
+    return exception_type(
+        message=str(endpoint.get("error") or f"health check failed with status {exception_status}"),
+        llm_provider="",
+        model=str(endpoint.get("model") or ""),
+    )
+
+
+def _health_check_failure(
+    endpoint: Mapping[str, object], exceptions: Mapping[str, Exception]
+) -> tuple[str, Exception, int] | None:
+    model_id: Final = endpoint.get("model_id")
+    if not isinstance(model_id, str) or not model_id:
+        return None
+    probed: Final = exceptions.get(model_id)
+    if probed is not None:
+        status: Final = getattr(probed, "status_code", 500)
+        return model_id, probed, status if isinstance(status, int) else 500
+    saved_status: Final = endpoint.get("exception_status")
+    exception_status: Final = saved_status if isinstance(saved_status, int) else 500
+    return model_id, _exception_for_saved_status(endpoint, exception_status), exception_status
+
+
 def _write_health_state_to_router_cache(
     healthy_endpoints: list,
     unhealthy_endpoints: list,
@@ -4653,20 +4691,11 @@ def _write_health_state_to_router_cache(
             return
 
         for endpoint in unhealthy_endpoints:
-            model_id = endpoint.get("model_id")
-            if not model_id:
+            failure = _health_check_failure(endpoint, _exceptions)
+            if failure is None:
                 continue
-
-            original_exception = _exceptions.get(model_id)
-            if original_exception is None:
-                continue
-
-            exception_status = getattr(original_exception, "status_code", 500)
-
-            if router_settings.health_check_ignore_transient_errors and exception_status in (
-                429,
-                408,
-            ):
+            model_id, original_exception, exception_status = failure
+            if router_settings.health_check_ignore_transient_errors and exception_status in (429, 408):
                 continue
 
             llm_router.health().record_failure(model_id, original_exception, exception_status)
@@ -4869,10 +4898,9 @@ async def _run_background_health_check():
                 details=bool(details_bool),
                 probe=partial(
                     _run_direct_health_check_with_instrumentation,
-                    _llm_model_list,
-                    details_bool,
-                    health_check_concurrency,
-                    instrumentation_context,
+                    details=details_bool,
+                    max_concurrency=health_check_concurrency,
+                    instrumentation_context=instrumentation_context,
                 ),
                 save=partial(_save_shared_health_check, prisma_client, _llm_model_list),
             )

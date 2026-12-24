@@ -28,6 +28,7 @@ from fastapi import Response
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.types.router import AllowedFailsPolicy
 from litellm.caching.redis_cache import RedisCache
 from litellm.constants import BACKGROUND_HEALTH_CHECK_DB_SAVE_JOB_NAME, DEFAULT_SHARED_HEALTH_CHECK_TTL
 from litellm.proxy import proxy_server
@@ -1065,3 +1066,33 @@ def test_redis_shared_health_checks_reuse_a_result_for_one_interval_unless_the_o
     monkeypatch.setattr(proxy_server, "health_check_interval", interval)
 
     assert proxy_server._shared_health_check_ttl_seconds() == expected_ttl
+
+
+def test_a_pod_reusing_a_saved_unhealthy_verdict_cools_the_deployment_down_under_allowed_fails_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "openai/good", "api_key": "<API_KEY>"},
+                "model_info": {"id": "good"},
+            },
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "openai/bad", "api_key": "<API_KEY>"},
+                "model_info": {"id": "bad"},
+            },
+        ],
+        enable_health_check_routing=True,
+        allowed_fails_policy=AllowedFailsPolicy(AuthenticationErrorAllowedFails=1),
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    saved_verdict: Final = [{"model": "openai/bad", "model_id": "bad", "error": "invalid key", "exception_status": 401}]
+
+    _write_health_state_to_router_cache([{"model": "openai/good", "model_id": "good"}], saved_verdict, {})
+    _write_health_state_to_router_cache([{"model": "openai/good", "model_id": "good"}], saved_verdict, {})
+
+    assert (
+        router.health().cooldowns.get_active_cooldowns(model_ids=["good", "bad"], parent_otel_span=None)[0][0] == "bad"
+    )

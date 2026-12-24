@@ -18,7 +18,7 @@ _MODEL_LIST: Final[list[dict[str, object]]] = [
 ]
 
 
-async def _rate_limited_image_and_healthy_chat() -> HealthCheckOutcome:
+async def _rate_limited_image_and_healthy_chat(_model_list: object = None) -> HealthCheckOutcome:
     return (
         [{"model": "openai/chat-model", "model_id": "chat-1"}],
         [{"model": "openai/image-model", "model_id": "image-1", "error": "rate limited", "exception_status": 429}],
@@ -26,7 +26,7 @@ async def _rate_limited_image_and_healthy_chat() -> HealthCheckOutcome:
     )
 
 
-async def _must_not_probe() -> HealthCheckOutcome:
+async def _must_not_probe(_model_list: object) -> HealthCheckOutcome:
     raise AssertionError("the pod that lost the interval sent its own probe")
 
 

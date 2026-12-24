@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Final, cast
@@ -83,11 +83,13 @@ class _ScriptedDatabase:
 class _Pod:
     def __init__(self) -> None:
         self.probes = 0
+        self.probed: tuple[str, ...] = ()
         self.saves: tuple[tuple[object, ...], ...] = ()
         self.shared: Final = PostgresSharedHealthCheck(lambda: 300.0)
 
-    async def probe(self) -> HealthCheckOutcome:
+    async def probe(self, model_list: Sequence[Mapping[str, object]]) -> HealthCheckOutcome:
         self.probes += 1
+        self.probed = tuple(str(deployment["model_name"]) for deployment in model_list)
         return [{"model": "openai/chat-model", "model_id": "chat-1"}], [], {}
 
     async def save(self, healthy: object, unhealthy: object, checked_by: str) -> bool:
@@ -133,6 +135,28 @@ async def test_a_pod_that_loses_the_interval_never_probes_and_reports_what_the_w
     assert outcome == (
         [{"model": "openai/chat-model", "model_id": "chat-1"}],
         [{"model": "gemini/image-model", "model_id": "image-1", "error": "quota exceeded", "exception_status": 429}],
+        {},
+    )
+
+
+async def test_a_pod_that_loses_the_interval_probes_only_the_deployments_nobody_saved_a_verdict_for() -> None:
+    recent: Final = datetime.now(timezone.utc) - timedelta(seconds=30)
+    database: Final = _ScriptedDatabase(
+        wins_the_run=False,
+        saved_checks=(
+            _saved_check(
+                "image-1", "unhealthy", checked_at=recent, error_message="quota", details={"exception_status": 429}
+            ),
+        ),
+    )
+    pod: Final = _Pod()
+    outcome: Final = await pod.cycle(database)
+
+    assert pod.probed == ("chat",)
+    assert pod.saves == ()
+    assert outcome == (
+        [{"model": "openai/chat-model", "model_id": "chat-1"}],
+        [{"model": "gemini/image-model", "model_id": "image-1", "error": "quota", "exception_status": 429}],
         {},
     )
 

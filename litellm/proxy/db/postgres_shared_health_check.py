@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Final, TypeAlias
 
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import DEFAULT_SHARED_HEALTH_CHECK_TTL
+from litellm.constants import DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy.db.health_check_latest import LatestHealthCheckRow, query_latest_health_checks
 from litellm.proxy.db.scheduled_job_runs import IntervalSchedule, JobResult, ScheduledJob, ScheduledJobRunner
@@ -17,7 +17,7 @@ _STABLE_STATUS_REWRITE_SECONDS: Final = 3600
 
 Endpoints: TypeAlias = list[Mapping[str, object]]
 HealthCheckOutcome: TypeAlias = tuple[Endpoints, Endpoints, dict[str, object]]
-Probe: TypeAlias = Callable[[], Awaitable[HealthCheckOutcome]]
+Probe: TypeAlias = Callable[[Sequence[Mapping[str, object]]], Awaitable[HealthCheckOutcome]]
 Save: TypeAlias = Callable[[Endpoints, Endpoints, str], Awaitable[bool]]
 
 
@@ -82,13 +82,14 @@ class PostgresSharedHealthCheck:
         self._interval_seconds = interval_seconds
         self._save: Save | None = None
         self._probe: Probe | None = None
+        self._model_list: Sequence[Mapping[str, object]] = ()
         self._outcome: HealthCheckOutcome | None = None
         self._runner = ScheduledJobRunner(
             ScheduledJob(
                 name=BACKGROUND_HEALTH_CHECK_JOB_NAME,
                 lock_group=BACKGROUND_HEALTH_CHECK_JOB_NAME,
                 schedule=lambda: IntervalSchedule(seconds=self._interval_seconds()),
-                lease=lambda: timedelta(seconds=max(self._interval_seconds(), DEFAULT_SHARED_HEALTH_CHECK_TTL)),
+                lease=lambda: timedelta(seconds=max(self._interval_seconds(), DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL)),
                 run=self._probe_and_save,
             )
         )
@@ -100,7 +101,7 @@ class PostgresSharedHealthCheck:
     async def _probe_and_save(self, _prisma_client: "PrismaClient") -> JobResult:
         if self._probe is None or self._save is None:
             return "FAILED"
-        healthy, unhealthy, exceptions = await self._probe()
+        healthy, unhealthy, exceptions = await self._probe(self._model_list)
         self._outcome = (healthy, unhealthy, exceptions)
         saved: Final = await self._save(healthy, unhealthy, self.worker_id)
         return "SUCCEEDED" if saved else "FAILED"
@@ -117,14 +118,17 @@ class PostgresSharedHealthCheck:
         """
         This cycle's results: probed here when this pod claimed the occurrence, otherwise read from Postgres.
 
+        A deployment with no fresh saved verdict is probed here, which covers a pod whose deployments differ from the
+        claiming pod's, for example during a rolling config change.
+
         None means the saved verdicts could not be read, and the caller keeps what it already has. It never probes
         in that case, since a database outage would otherwise make every pod probe at once.
         """
-        self._probe, self._save, self._outcome = probe, save, None
+        self._probe, self._save, self._outcome, self._model_list = probe, save, None, model_list
         try:
             await self._runner.tick(prisma_client)
         finally:
-            self._probe, self._save = None, None
+            self._probe, self._save, self._model_list = None, None, ()
         if self._outcome is not None:
             return self._outcome
         try:
@@ -136,4 +140,9 @@ class PostgresSharedHealthCheck:
         healthy, unhealthy = endpoints_from_latest_checks(
             model_list, rows, details=details, not_before=datetime.now(timezone.utc) - max_age
         )
-        return healthy, unhealthy, {}
+        shared_ids: Final = {endpoint.get("model_id") for endpoint in (*healthy, *unhealthy)}
+        unshared: Final = [deployment for deployment in model_list if _deployment_id(deployment) not in shared_ids]
+        if not unshared:
+            return healthy, unhealthy, {}
+        own_healthy, own_unhealthy, exceptions = await probe(unshared)
+        return [*healthy, *own_healthy], [*unhealthy, *own_unhealthy], exceptions
