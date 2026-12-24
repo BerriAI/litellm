@@ -3474,8 +3474,78 @@ def _thinking_in_replay_order(
     )
 
 
-_STREAM_ONLY_THINKING_KEYS: Final = frozenset({"index"})
-_UNSUPPORTED_THINKING_KEYS: Final = frozenset({"index", "cache_control"})
+def _text_offset(block: object) -> int:
+    match block:
+        case {"text_offset": int() as offset} if not isinstance(offset, bool) and offset > 0:
+            return offset
+        case _:
+            return 0
+
+
+def text_split_at_thinking_blocks(
+    content: object, thinking_blocks: object
+) -> tuple[tuple[str, Mapping[str, object] | None], ...] | None:
+    """
+    A thinking block written after text carries the length of that text as
+    ``text_offset``. Pairs each block with the text written just before it, and
+    the text after the last block with ``None``, so a string ``content`` goes
+    back as the blocks the model wrote. ``None`` when no block follows text.
+    """
+    if not isinstance(content, str) or not isinstance(thinking_blocks, (list, tuple)):
+        return None
+    blocks: Final[tuple[Mapping[str, object], ...]] = tuple(
+        block
+        for block in map(as_str_mapping, cast("Sequence[object]", thinking_blocks))  # cast-ok: isinstance above
+        if block is not None
+    )
+    cuts: Final = tuple(itertools.accumulate((min(_text_offset(block), len(content)) for block in blocks), max))
+    if not any(cuts):
+        return None
+    texts: Final = tuple(content[start:end] for start, end in zip((0, *cuts), (*cuts, len(content))))
+    return (*zip(texts, blocks), (texts[-1], None))
+
+
+_WrittenPart: TypeAlias = ChatCompletionTextObject | ChatCompletionThinkingBlock
+
+
+def _text_then_block(
+    text: str, block: Mapping[str, object] | None, cache_control: Mapping[str, object]
+) -> tuple[_WrittenPart, ...]:
+    text_part: Final[tuple[_WrittenPart, ...]] = (
+        (
+            cast(  # cast-ok: the message's own cache_control, validated where the text block is replayed
+                "ChatCompletionTextObject", {"type": "text", "text": text, **cache_control}
+            ),
+        )
+        if text
+        else ()
+    )
+    if block is None:
+        return text_part
+    return (
+        *text_part,
+        cast("ChatCompletionThinkingBlock", block),  # cast-ok: a block of the message's thinking_blocks
+    )
+
+
+def _content_in_written_order(
+    message: Mapping[str, object], thinking_blocks: object
+) -> tuple[_WrittenPart, ...] | None:
+    written: Final = text_split_at_thinking_blocks(message.get("content"), thinking_blocks)
+    if written is None:
+        return None
+    last_text: Final = max(index for index, (text, _) in enumerate(written) if text)
+    cache_control: Final = {"cache_control": message["cache_control"]} if "cache_control" in message else {}
+    return tuple(
+        itertools.chain.from_iterable(
+            _text_then_block(text, block, cache_control if index == last_text else {})
+            for index, (text, block) in enumerate(written)
+        )
+    )
+
+
+_STREAM_ONLY_THINKING_KEYS: Final = frozenset({"index", "text_offset"})
+_UNSUPPORTED_THINKING_KEYS: Final = frozenset({"index", "text_offset", "cache_control"})
 
 
 def _without_keys(
@@ -3905,10 +3975,17 @@ def anthropic_messages_pt(
                 # SEQUENTIAL MODE: No server tool calls, or no thinking blocks,
                 # or content is a list. Use the original sequential approach.
 
-                _content_is_list = "content" in assistant_content_block and isinstance(
-                    assistant_content_block["content"], list
+                _written_order = _content_in_written_order(assistant_content_block, _raw_thinking_blocks)
+                _content_is_list = _written_order is not None or (
+                    "content" in assistant_content_block and isinstance(assistant_content_block["content"], list)
                 )
-                _content_list = assistant_content_block.get("content") if _content_is_list else None
+                _content_list = (
+                    _written_order
+                    if _written_order is not None
+                    else assistant_content_block.get("content")
+                    if _content_is_list
+                    else None
+                )
 
                 if not _content_is_list:  # IMPORTANT: ADD THIS FIRST, ELSE ANTHROPIC WILL RAISE AN ERROR
                     assistant_content.extend(replayed_thinking_blocks)
