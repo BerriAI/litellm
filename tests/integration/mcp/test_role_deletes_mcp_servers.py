@@ -138,17 +138,6 @@ def test_overlapping_deletes_by_an_admin_both_succeed(scenario: Scenario, two_pr
     assert stored_rows(server_id) == []
 
 
-def test_with_roles_off_a_role_deletes_nothing(gateway: Gateway, scenario: Scenario) -> None:
-    server_id: Final = saved_server(gateway, scenario)
-
-    refused: Final = gateway.request("DELETE", f"/v1/mcp/server/{server_id}", key=holder(scenario, DELETE))
-    kept: Final = len(stored_rows(server_id))
-    by_admin: Final = gateway.request("DELETE", f"/v1/mcp/server/{server_id}")
-
-    assert (refused.status_code, refused.json()["detail"], kept) == (403, REFUSED, 1)
-    assert by_admin.status_code == 202, by_admin.text
-
-
 def test_a_holder_gets_the_admins_answer_for_an_unknown_server(
     two_proxies: tuple[Gateway, Gateway], scenario: Scenario
 ) -> None:

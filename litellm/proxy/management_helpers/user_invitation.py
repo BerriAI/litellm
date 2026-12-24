@@ -8,7 +8,6 @@ from fastapi import HTTPException
 import litellm
 from litellm.proxy._types import CommonProxyErrors, InvitationModel, InvitationNew, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
-from litellm.proxy.management.roles.feature_flag import roles_enabled
 from litellm.proxy.management_helpers.audit_logs import is_audit_logging_enabled, track_audit_task
 from litellm.repositories.role_repository import may_invite_without_admin
 from litellm.repositories.user_repository import UserRepository
@@ -140,7 +139,7 @@ async def create_invitation_for_user(
             inviter,
             creates_inviter,
             litellm.utils.get_utc_datetime(),
-            roles_enabled() and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN,
+            user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN,
             reuses_newest,
         )
     except HTTPException:
@@ -187,6 +186,15 @@ def _is_open(invitation: "InvitationModel | LiteLLM_InvitationLink") -> bool:
     return not invitation.is_accepted and expires_at > datetime.now(timezone.utc)
 
 
+async def _holds_a_role(user_id: str) -> bool:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if prisma_client is None:
+        return False
+    async with prisma_client.db.tx() as transaction:
+        return not await may_invite_without_admin(transaction, user_id)
+
+
 async def welcome_mail_invitation(
     invitee: str,
     invited_by_proxy_admin: str | None,
@@ -194,31 +202,26 @@ async def welcome_mail_invitation(
 ) -> "InvitationModel | LiteLLM_InvitationLink":
     """The invitation a welcome or sign-up mail links to. ``latest`` is the invitee's newest one, if the caller saw one.
 
-    With roles on, a proxy admin's mail reuses it only while it is open. Anyone else's mail reads the newest one
-    again, together with the role check, and is refused for a role holder.
+    Anyone but a proxy admin gets the newest one, read again together with the role check, and is refused for a
+    role holder. A proxy admin reuses ``latest``, but not a spent one of a role holder.
     """
     request: Final = InvitationNew(user_id=invitee)
-    as_the_invitee: Final = UserAPIKeyAuth(user_id=invitee)
-    if not roles_enabled():
-        if latest is not None:
-            return latest
-        return await create_invitation_for_user(data=request, user_api_key_dict=as_the_invitee)
     if invited_by_proxy_admin is None:
+        as_the_invitee: Final = UserAPIKeyAuth(user_id=invitee)
         return await create_invitation_for_user(data=request, user_api_key_dict=as_the_invitee, reuses_newest=True)
-    if latest is not None and _is_open(latest):
+    if latest is not None and (_is_open(latest) or not await _holds_a_role(invitee)):
         return latest
-    return await create_invitation_for_user(
-        data=request, user_api_key_dict=await _invitation_maker(invited_by_proxy_admin)
-    )
+    maker: Final = await _invitation_maker(invited_by_proxy_admin, invitee)
+    return await create_invitation_for_user(data=request, user_api_key_dict=maker)
 
 
-async def _invitation_maker(proxy_admin: str) -> UserAPIKeyAuth:
-    """Made in the admin's name, so that giving the invitee a role later leaves the link working."""
+async def _invitation_maker(proxy_admin: str, invitee: str) -> UserAPIKeyAuth:
+    """Made in the name of an admin with a user row, so that giving the invitee a role leaves the link working."""
     from litellm.proxy.proxy_server import prisma_client
 
     has_row: Final = (
         prisma_client is not None
         and await UserRepository(prisma_client, use_writer=True).find_by_id(proxy_admin) is not None
     )
-    # An admin without a user row cannot be recorded, so the invitation is made as the master key makes one.
-    return UserAPIKeyAuth(user_id=proxy_admin if has_row else None, user_role=LitellmUserRoles.PROXY_ADMIN)
+    # No user row is added for an admin without one, so the invitee is recorded, as a proxy admin's act.
+    return UserAPIKeyAuth(user_id=proxy_admin if has_row else invitee, user_role=LitellmUserRoles.PROXY_ADMIN)

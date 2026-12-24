@@ -24958,7 +24958,7 @@
       },
       "/guardrails/submissions/{guardrail_id}/approve": {
         "post": {
-          "description": "Approve a pending guardrail submission: set status to active and initialize in memory (admin only).",
+          "description": "Approve a pending guardrail submission: set status to active and initialize in memory.\n\nFor proxy admins, and users holding a role with ``guardrail.approve``.",
           "operationId": "approve_guardrail_submission_guardrails_submissions__guardrail_id__approve_post",
           "parameters": [
             {
@@ -24968,6 +24968,24 @@
               "schema": {
                 "title": "Guardrail Id",
                 "type": "string"
+              }
+            },
+            {
+              "description": "The submission's `updated_at` as you reviewed it. Required unless you are a proxy admin, and then the call answers 409 if the submission has changed since. Ignored for proxy admins.",
+              "in": "query",
+              "name": "expected_updated_at",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The submission's `updated_at` as you reviewed it. Required unless you are a proxy admin, and then the call answers 409 if the submission has changed since. Ignored for proxy admins.",
+                "title": "Expected Updated At"
               }
             }
           ],
@@ -25004,7 +25022,7 @@
       },
       "/guardrails/submissions/{guardrail_id}/reject": {
         "post": {
-          "description": "Reject a guardrail submission (admin only).",
+          "description": "Reject a guardrail submission. For proxy admins, and users holding a role with ``guardrail.approve``.",
           "operationId": "reject_guardrail_submission_guardrails_submissions__guardrail_id__reject_post",
           "parameters": [
             {
@@ -25014,6 +25032,24 @@
               "schema": {
                 "title": "Guardrail Id",
                 "type": "string"
+              }
+            },
+            {
+              "description": "The submission's `updated_at` as you reviewed it. Required unless you are a proxy admin, and then the call answers 409 if the submission has changed since. Ignored for proxy admins.",
+              "in": "query",
+              "name": "expected_updated_at",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The submission's `updated_at` as you reviewed it. Required unless you are a proxy admin, and then the call answers 409 if the submission has changed since. Ignored for proxy admins.",
+                "title": "Expected Updated At"
               }
             }
           ],
@@ -47202,6 +47238,172 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "Icon": {
+          "description": "An optionally-sized icon for display in a user interface (2025-11-25+).",
+          "properties": {
+            "mimeType": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Mimetype"
+            },
+            "sizes": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Sizes"
+            },
+            "src": {
+              "title": "Src",
+              "type": "string"
+            },
+            "theme": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "light",
+                    "dark"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Theme"
+            }
+          },
+          "required": [
+            "src"
+          ],
+          "title": "Icon",
+          "type": "object"
+        },
+        "ListMCPToolsRestAPIResponseObject": {
+          "description": "Object returned by the /tools/list REST API route.",
+          "properties": {
+            "_meta": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Meta"
+            },
+            "annotations": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ToolAnnotations"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "description": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Description"
+            },
+            "execution": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ToolExecution"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "icons": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/components/schemas/Icon"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Icons"
+            },
+            "inputSchema": {
+              "additionalProperties": true,
+              "title": "Inputschema",
+              "type": "object"
+            },
+            "mcp_info": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Mcp Info"
+            },
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "outputSchema": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Outputschema"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Title"
+            }
+          },
+          "required": [
+            "name",
+            "inputSchema"
+          ],
+          "title": "ListMCPToolsRestAPIResponseObject",
+          "type": "object"
+        },
         "LiteLLM_MCPServerTable": {
           "description": "Represents a LiteLLM_MCPServerTable record",
           "properties": {
@@ -49828,6 +50030,250 @@
           "title": "RejectMCPServerRequest",
           "type": "object"
         },
+        "ServerToolsResponse": {
+          "properties": {
+            "tools": {
+              "items": {
+                "$ref": "#/components/schemas/ListMCPToolsRestAPIResponseObject"
+              },
+              "title": "Tools",
+              "type": "array"
+            }
+          },
+          "required": [
+            "tools"
+          ],
+          "title": "ServerToolsResponse",
+          "type": "object"
+        },
+        "ToolAnnotations": {
+          "description": "Additional properties describing a Tool to clients.\n\nNOTE: all properties in ToolAnnotations are **hints**.\nThey are not guaranteed to provide a faithful description of\ntool behavior (including descriptive properties like `title`).\n\nClients should never make tool use decisions based on ToolAnnotations\nreceived from untrusted servers.",
+          "properties": {
+            "destructiveHint": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Destructivehint"
+            },
+            "idempotentHint": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotenthint"
+            },
+            "openWorldHint": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Openworldhint"
+            },
+            "readOnlyHint": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Readonlyhint"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Title"
+            }
+          },
+          "title": "ToolAnnotations",
+          "type": "object"
+        },
+        "ToolCall": {
+          "properties": {
+            "ended_at": {
+              "format": "date-time",
+              "title": "Ended At",
+              "type": "string"
+            },
+            "error_code": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Error Code"
+            },
+            "error_message": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Why the call failed, in the gateway's words",
+              "title": "Error Message"
+            },
+            "request_id": {
+              "title": "Request Id",
+              "type": "string"
+            },
+            "server_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Server Id"
+            },
+            "server_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Server Name"
+            },
+            "started_at": {
+              "format": "date-time",
+              "title": "Started At",
+              "type": "string"
+            },
+            "status": {
+              "title": "Status",
+              "type": "string"
+            },
+            "team_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Team Id"
+            },
+            "tool": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tool"
+            },
+            "user_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "User Id"
+            }
+          },
+          "required": [
+            "request_id",
+            "started_at",
+            "ended_at",
+            "user_id",
+            "team_id",
+            "status",
+            "tool",
+            "server_name",
+            "server_id",
+            "error_code",
+            "error_message"
+          ],
+          "title": "ToolCall",
+          "type": "object"
+        },
+        "ToolCallPage": {
+          "properties": {
+            "calls": {
+              "items": {
+                "$ref": "#/components/schemas/ToolCall"
+              },
+              "title": "Calls",
+              "type": "array"
+            },
+            "next_cursor": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Next Cursor"
+            }
+          },
+          "required": [
+            "calls",
+            "next_cursor"
+          ],
+          "title": "ToolCallPage",
+          "type": "object"
+        },
+        "ToolExecution": {
+          "description": "Execution-related properties for a tool (2025-11-25 only).",
+          "properties": {
+            "taskSupport": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "forbidden",
+                    "optional",
+                    "required"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tasksupport"
+            }
+          },
+          "title": "ToolExecution",
+          "type": "object"
+        },
         "UpdateMCPServerRequest": {
           "properties": {
             "alias": {
@@ -50525,6 +50971,185 @@
             }
           ],
           "summary": "Discover Mcp Servers",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/logs": {
+        "get": {
+          "description": "Everyone's MCP tool calls, newest first, without arguments or results",
+          "operationId": "fetch_mcp_tool_calls_v1_mcp_logs_get",
+          "parameters": [
+            {
+              "in": "query",
+              "name": "start_date",
+              "required": true,
+              "schema": {
+                "format": "date-time",
+                "title": "Start Date",
+                "type": "string"
+              }
+            },
+            {
+              "in": "query",
+              "name": "end_date",
+              "required": true,
+              "schema": {
+                "format": "date-time",
+                "title": "End Date",
+                "type": "string"
+              }
+            },
+            {
+              "in": "query",
+              "name": "user_id",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "pattern": "^[^\\x00]*$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "User Id"
+              }
+            },
+            {
+              "in": "query",
+              "name": "team_id",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "pattern": "^[^\\x00]*$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Team Id"
+              }
+            },
+            {
+              "description": "A server's name or id",
+              "in": "query",
+              "name": "server",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "pattern": "^[^\\x00]*$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A server's name or id",
+                "title": "Server"
+              }
+            },
+            {
+              "in": "query",
+              "name": "tool",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "pattern": "^[^\\x00]*$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Tool"
+              }
+            },
+            {
+              "in": "query",
+              "name": "status",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "success",
+                      "failure"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Status"
+              }
+            },
+            {
+              "in": "query",
+              "name": "page_size",
+              "required": false,
+              "schema": {
+                "default": 50,
+                "maximum": 100,
+                "minimum": 1,
+                "title": "Page Size",
+                "type": "integer"
+              }
+            },
+            {
+              "description": "next_cursor of the previous page",
+              "in": "query",
+              "name": "cursor",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "next_cursor of the previous page",
+                "title": "Cursor"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ToolCallPage"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Fetch Mcp Tool Calls",
           "tags": [
             "mcp_management"
           ]
@@ -51295,7 +51920,7 @@
       },
       "/v1/mcp/server/{server_id}/approve": {
         "put": {
-          "description": "Approve a pending MCP server submission (admin only). Mirrors PUT /guardrails/{id}/approve.",
+          "description": "Approve a pending MCP server submission, as a proxy admin or with mcp.submission.decide. Mirrors PUT /guardrails/{id}/approve.",
           "operationId": "approve_mcp_server_submission_v1_mcp_server__server_id__approve_put",
           "parameters": [
             {
@@ -51305,6 +51930,24 @@
               "schema": {
                 "title": "Server Id",
                 "type": "string"
+              }
+            },
+            {
+              "description": "The submission's `updated_at` as you reviewed it. Required unless you are a proxy admin, and then the call answers 409 if the submission has changed since. Ignored for proxy admins.",
+              "in": "query",
+              "name": "expected_updated_at",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The submission's `updated_at` as you reviewed it. Required unless you are a proxy admin, and then the call answers 409 if the submission has changed since. Ignored for proxy admins.",
+                "title": "Expected Updated At"
               }
             }
           ],
@@ -51617,7 +52260,7 @@
       },
       "/v1/mcp/server/{server_id}/reject": {
         "put": {
-          "description": "Reject a pending MCP server submission (admin only). Mirrors PUT /guardrails/{id}/reject.",
+          "description": "Reject a pending MCP server submission, as a proxy admin or with mcp.submission.decide. Mirrors PUT /guardrails/{id}/reject.",
           "operationId": "reject_mcp_server_submission_v1_mcp_server__server_id__reject_put",
           "parameters": [
             {
@@ -51627,6 +52270,24 @@
               "schema": {
                 "title": "Server Id",
                 "type": "string"
+              }
+            },
+            {
+              "description": "The submission's `updated_at` as you reviewed it. Required unless you are a proxy admin, and then the call answers 409 if the submission has changed since. Ignored for proxy admins.",
+              "in": "query",
+              "name": "expected_updated_at",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The submission's `updated_at` as you reviewed it. Required unless you are a proxy admin, and then the call answers 409 if the submission has changed since. Ignored for proxy admins.",
+                "title": "Expected Updated At"
               }
             }
           ],
@@ -51668,6 +52329,66 @@
             }
           ],
           "summary": "Reject Mcp Server Submission",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/server/{server_id}/tools": {
+        "get": {
+          "description": "The tools a registered server serves, for callers who manage MCP rather than call it",
+          "operationId": "fetch_mcp_server_tools_v1_mcp_server__server_id__tools_get",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "server_id",
+              "required": true,
+              "schema": {
+                "title": "Server Id",
+                "type": "string"
+              }
+            },
+            {
+              "description": "Also return the tools the server's allowlist turns off.",
+              "in": "query",
+              "name": "include_disabled_tools",
+              "required": false,
+              "schema": {
+                "default": false,
+                "description": "Also return the tools the server's allowlist turns off.",
+                "title": "Include Disabled Tools",
+                "type": "boolean"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ServerToolsResponse"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Fetch Mcp Server Tools",
           "tags": [
             "mcp_management"
           ]

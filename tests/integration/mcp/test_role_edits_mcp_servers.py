@@ -17,7 +17,6 @@ ASSIGN: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigne
 CREATE_ROLE: Final = (
     'INSERT INTO "LiteLLM_Role" (role_id, name, permissions, created_by, updated_by) VALUES (%s, %s, %s, %s, %s)'
 )
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 LIMITS: Final = "mcp.server.limits.update"
 METADATA: Final = "mcp.server.metadata.update"
 READ: Final = "mcp.server.read"
@@ -36,15 +35,10 @@ INFO: Final = {
 
 @pytest.fixture(scope="module")
 def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway, ...]]:
-    with (
-        owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("first"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
-        ) as first,
-        owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("second"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
-        ) as second,
-    ):
-        yield first, second
+    with owned_proxy(
+        session_gateway, tmp_path_factory.mktemp("second"), {}, state=OwnedState.SHARED_WITH_WORKER
+    ) as second:
+        yield session_gateway, second
 
 
 def _server(proxy: Gateway, scenario: Scenario, **fields: object) -> str:
@@ -411,25 +405,6 @@ def test_the_same_persons_ordinary_key_gets_nothing_from_the_role(
 
     assert response.status_code == 403, response.text
     assert "User is not a proxy admin" in response.text, response.text
-    assert _row(server_id) == before
-
-
-def test_with_roles_off_a_role_holder_edits_nothing(scenario: Scenario, two_proxies: tuple[Gateway, ...]) -> None:
-    first, _ = two_proxies
-    server_id: Final = _server(first, scenario)
-    gateway: Final = scenario.gateway
-    people: Final = (
-        _person(scenario, LIMITS, METADATA, CONNECTION),
-        scenario.user(user_role="internal_user"),
-    )
-    keys: Final = tuple(signed_in(gateway, scenario, person) for person in people)
-    before: Final = _row(server_id)
-    sent: Final = {"server_id": server_id, "rpm": 7}
-
-    held, plain = (gateway.request("PUT", "/v1/mcp/server", sent, key=key) for key in keys)
-
-    assert (held.status_code, held.json()) == (plain.status_code, plain.json())
-    assert held.status_code == 403, held.text
     assert _row(server_id) == before
 
 

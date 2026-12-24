@@ -337,6 +337,15 @@ async def test_send_key_rotated_email_without_key(
         )
 
 
+def _store_invitation(prisma_client: mock.MagicMock, invitation: object) -> None:
+    """``invitation`` is the newest one the database holds, for an invitee who holds no role."""
+    transaction = mock.MagicMock()
+    transaction.execute_raw = mock.AsyncMock()
+    transaction.query_raw = mock.AsyncMock(return_value=[])
+    transaction.litellm_invitationlink.find_first = mock.AsyncMock(return_value=invitation)
+    prisma_client.db.tx.return_value.__aenter__.return_value = transaction
+
+
 @pytest.mark.asyncio
 async def test_get_invitation_link(base_email_logger):
     # Mock prisma client and its response
@@ -350,6 +359,7 @@ async def test_get_invitation_link(base_email_logger):
         return [mock_invitation_row]
 
     mock_prisma.db.litellm_invitationlink.find_many = mock_find_many
+    _store_invitation(mock_prisma, mock_invitation_row)
 
     with mock.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
         # Test with valid user_id
@@ -379,6 +389,9 @@ async def test_get_invitation_link(base_email_logger):
             return_value=SimpleNamespace(id="new-invitation-id")
         )
         mock_prisma.db.tx = transaction
+        mock_prisma.db.execute_raw = mock.AsyncMock()
+        mock_prisma.db.query_raw = mock.AsyncMock(return_value=[])
+        mock_prisma.db.litellm_invitationlink.find_first = mock.AsyncMock(return_value=None)
         result = await base_email_logger._get_invitation_link(
             user_id="test-user", base_url="http://test.com"
         )
@@ -448,24 +461,21 @@ async def test_get_invitation_link_uses_existing_when_available(base_email_logge
         return [mock_invitation_row]
 
     mock_prisma.db.litellm_invitationlink.find_many = mock_find_many_existing
+    _store_invitation(mock_prisma, mock_invitation_row)
 
     with mock.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
-        with mock.patch(
-            "litellm.proxy.management_helpers.user_invitation.create_invitation_for_user"
-        ) as mock_create_invitation:
-            # Execute
-            result = await base_email_logger._get_invitation_link(
-                user_id="test-user", base_url="http://test.com"
-            )
+        # Execute
+        result = await base_email_logger._get_invitation_link(
+            user_id="test-user", base_url="http://test.com"
+        )
 
-            # Verify that create_invitation_for_user was NOT called
-            mock_create_invitation.assert_not_called()
-
-            # Verify the returned link uses the existing invitation ID
-            assert (
-                result
-                == "http://test.com/ui/onboarding?invitation_id=existing-invitation-id"
-            )
+        # Verify the returned link uses the existing invitation ID
+        assert (
+            result
+            == "http://test.com/ui/onboarding?invitation_id=existing-invitation-id"
+        )
+        transaction = mock_prisma.db.tx.return_value.__aenter__.return_value
+        transaction.litellm_invitationlink.create.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1903,6 +1913,7 @@ async def test_event_email_copy(
         monkeypatch.setenv("PROXY_BASE_URL", "https://proxy.example")
         database: Final = mock.MagicMock()
         database.db.litellm_invitationlink.find_many = mock.AsyncMock(return_value=[SimpleNamespace(id="example-id")])
+        _store_invitation(database, SimpleNamespace(id="example-id"))
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", database)
         await logger.send_user_invitation_email(WebhookEvent(**common, event="internal_user_created"))
     elif suffix == "KEY_CREATED":

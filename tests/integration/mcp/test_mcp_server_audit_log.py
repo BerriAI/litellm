@@ -10,7 +10,7 @@ import pytest
 from integration._support.client import JSON_OBJECT, Gateway, eventually, string_value
 from integration._support.database import read_rows
 from integration._support.mcp import McpPeer, forget_mcp, mcp_peer
-from integration._support.process import graceful_stop_seconds, owned_proxy_process
+from integration._support.process import OwnedState, graceful_stop_seconds, owned_proxy, owned_proxy_process
 from pydantic import JsonValue
 
 OWNED_PROXY_TIMEOUT: Final = int(2 * graceful_stop_seconds() + 120)
@@ -57,7 +57,6 @@ def test_each_server_change_writes_one_entry_without_stored_secrets(gateway: Gat
             {
                 "DATABASE_URL": os.environ["DATABASE_URL"],
                 "LITELLM_STORE_AUDIT_LOGS": "true",
-                "LITELLM_ENABLE_ROLES": "true",
             },
             remove_environment=("DATABASE_URL_READ_REPLICA",),
         ) as owned,
@@ -129,12 +128,19 @@ def test_each_server_change_writes_one_entry_without_stored_secrets(gateway: Gat
         assert "canaryheader" not in json.dumps(import_entry, default=str)
 
 
-def test_no_entry_is_written_while_audit_logs_are_off(gateway: Gateway) -> None:
-    with mcp_peer() as peer, gateway.scenario() as scenario:
-        server_id: Final = _create(gateway, "/v1/mcp/server", _server_body(peer, "quiet" + uuid.uuid4().hex[:8]))
-        scenario.cleanups.callback(forget_mcp, gateway, server_id)
-        edited: Final = gateway.request("PUT", "/v1/mcp/server", {"server_id": server_id, "description": "edited"})
+@pytest.mark.timeout(OWNED_PROXY_TIMEOUT)
+def test_no_entry_is_written_while_audit_logs_are_off(gateway: Gateway, tmp_path: Path) -> None:
+    with (
+        owned_proxy(
+            gateway, tmp_path, {"LITELLM_STORE_AUDIT_LOGS": "false"}, state=OwnedState.SHARED_WITH_WORKER
+        ) as proxy,
+        mcp_peer() as peer,
+        proxy.scenario() as scenario,
+    ):
+        server_id: Final = _create(proxy, "/v1/mcp/server", _server_body(peer, "quiet" + uuid.uuid4().hex[:8]))
+        scenario.cleanups.callback(forget_mcp, proxy, server_id)
+        edited: Final = proxy.request("PUT", "/v1/mcp/server", {"server_id": server_id, "description": "edited"})
         assert edited.status_code == 202, edited.text
-        deleted: Final = gateway.request("DELETE", f"/v1/mcp/server/{server_id}")
+        deleted: Final = proxy.request("DELETE", f"/v1/mcp/server/{server_id}")
         assert deleted.status_code == 202, deleted.text
         assert read_rows(_ENTRIES, (server_id,)) == []

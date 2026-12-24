@@ -12,8 +12,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { displayTimestamp } from "@/i18n/displayDate";
-import type { ToolCall } from "@/lib/http/rolesPaths";
+import type { components } from "@/lib/http/schema";
 import { DEBOUNCE_WAIT_MS } from "@/utils/debounceConstants";
+
+type ToolCall = components["schemas"]["ToolCall"];
 
 const STATUSES = ["all", "success", "failure"] as const;
 const DAY_RANGES = [1, 7, 30] as const;

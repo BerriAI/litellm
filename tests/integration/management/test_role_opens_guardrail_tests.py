@@ -19,18 +19,17 @@ CREATE_ROLE: Final = (
     'INSERT INTO "LiteLLM_Role" (role_id, name, permissions, created_by, updated_by) VALUES (%s, %s, %s, %s, %s)'
 )
 DELETE_ROLE: Final = 'DELETE FROM "LiteLLM_Role" WHERE role_id = %s'
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 CODE: Final = "def apply_guardrail(inputs, request_data, input_type):\n    return allow()"
 TEST_CODE: Final[dict[str, JsonValue]] = {"custom_code": CODE, "test_input": {"texts": ["hello"]}}
 
 
 def _proxy(
-    session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory, environment: dict[str, str]
+    session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory
 ) -> AbstractContextManager[Gateway]:
     return owned_proxy(
         session_gateway,
         tmp_path_factory.mktemp("proxy"),
-        environment,
+        {},
         config=_config_that_may_call_a_local_vendor(tmp_path_factory.mktemp("config")),
         state=OwnedState.SHARED_WITH_WORKER,
     )
@@ -39,16 +38,10 @@ def _proxy(
 @pytest.fixture(scope="module")
 def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway, ...]]:
     with (
-        _proxy(session_gateway, tmp_path_factory, ROLES_ON) as first,
-        _proxy(session_gateway, tmp_path_factory, ROLES_ON) as second,
+        _proxy(session_gateway, tmp_path_factory) as first,
+        _proxy(session_gateway, tmp_path_factory) as second,
     ):
         yield first, second
-
-
-@pytest.fixture(scope="module")
-def roles_off(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
-    with _proxy(session_gateway, tmp_path_factory, {}) as proxy:
-        yield proxy
 
 
 def _config_that_may_call_a_local_vendor(directory: Path) -> Path:
@@ -137,17 +130,3 @@ def test_guardrail_test_opens_running_a_saved_guardrail_until_the_role_is_remove
 
         write_rows(UNASSIGN, (user_id,))
         assert (_answers(second, key, guardrail), _answers(first, key, guardrail)) == (before, before)
-
-
-def test_a_role_changes_nothing_while_roles_are_off(scenario: Scenario, roles_off: Gateway) -> None:
-    with wire_server(lambda _: Reply(body=b'{"action": "NONE"}')) as vendor:
-        guardrail: Final = _team_guardrail(scenario, roles_off, vendor.url)
-        user_id: Final = scenario.user(user_role="internal_user")
-        key: Final = signed_in(roles_off, scenario, user_id)
-        before: Final = _answers(roles_off, key, guardrail)
-        role_id: Final = f"tester-{uuid.uuid4().hex}"
-        write_rows(CREATE_ROLE, (role_id, role_id, ["guardrail.test"], "admin", "admin"))
-        scenario.cleanups.callback(write_rows, DELETE_ROLE, (role_id,))
-        write_rows(ASSIGN, (user_id, role_id, "admin"))
-        scenario.cleanups.callback(write_rows, UNASSIGN, (user_id,))
-        assert _answers(roles_off, key, guardrail) == before == (401, 401)

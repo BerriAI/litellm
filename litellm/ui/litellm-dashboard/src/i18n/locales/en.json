@@ -14351,7 +14351,7 @@
       }
     },
     "serverEdit": {
-      "roleNotice": "Your roles let you change some of these settings. The others are read only.",
+      "roleNotice": "Your roles cover some of these settings. The others are read only.",
       "toasts": {
         "conflict": "Someone changed a setting you edited. Reopen the server to review the latest settings before saving.",
         "noChanges": "Nothing to save",
@@ -14794,7 +14794,7 @@
       "description": "Anyone who can reach the gateway can call this server without a LiteLLM key. The caller's Authorization header is forwarded to the upstream verbatim, per-key and per-team rate limits and spend tracking do not apply, and the upstream is fully responsible for authenticating callers. Choose OAuth Delegate instead if callers should still authenticate to LiteLLM."
     },
     "servers": {
-      "permissionsUnavailable": "Your permissions could not be loaded. Some actions your role allows may be missing. Reload the page to try again.",
+      "permissionsUnavailable": "Your permissions could not be loaded. Some actions may be missing. Reload the page to try again.",
       "sort": {
         "label": "Sort",
         "options": {
@@ -15755,6 +15755,7 @@
       "authRequired": "Authentication required",
       "authenticateToView": "Authenticate to view available tools",
       "authenticateUpstream": "Authenticate with the upstream provider to view available tools",
+      "viewOnly": "You can see this tool but not call it. Calling it needs access to this server.",
       "authorize": "Authorize",
       "searchPlaceholder": "Search tools...",
       "loading": "Loading tools...",

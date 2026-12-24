@@ -63,7 +63,7 @@ class FakeInvitationDatabase:
             raise self.failure
         if "LiteLLM_RoleAssignment" in query and args:
             return [{"held": 1}] if args[0] in self.holders else []
-        return [{"ready": 1}]
+        return [{"readable": True}]
 
     @property
     def litellm_invitationlink(self) -> "FakeInvitationDatabase":
@@ -77,9 +77,13 @@ class FakeInvitationDatabase:
         return _invitation(str(data["created_by"]))
 
 
+@dataclass(slots=True)
 class FakeUserTable:
-    async def find_unique(self, where: Mapping[str, object], include: object = None) -> LiteLLM_UserTable:
-        return LiteLLM_UserTable(user_id=str(where["user_id"]))
+    missing: frozenset[str] = frozenset()
+
+    async def find_unique(self, where: Mapping[str, object], include: object = None) -> LiteLLM_UserTable | None:
+        user_id: Final = str(where["user_id"])
+        return None if user_id in self.missing else LiteLLM_UserTable(user_id=user_id)
 
 
 @dataclass(slots=True)
@@ -102,12 +106,8 @@ class RecordingEmailLogger(BaseEmailLogger):
         self.events = (*self.events, event)
 
 
-def _install(monkeypatch: pytest.MonkeyPatch, database: FakeInvitationDatabase, roles: bool) -> None:
+def _install(monkeypatch: pytest.MonkeyPatch, database: FakeInvitationDatabase) -> None:
     monkeypatch.setattr(proxy_server, "prisma_client", FakeClient(database))
-    if roles:
-        monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
-    else:
-        monkeypatch.delenv("LITELLM_ENABLE_ROLES", raising=False)
 
 
 def _caller(role: LitellmUserRoles | None, user_id: str = "olive") -> UserAPIKeyAuth:
@@ -126,7 +126,7 @@ async def test_only_a_proxy_admin_invites_a_role_holder(
     monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles | None
 ) -> None:
     database: Final = FakeInvitationDatabase()
-    _install(monkeypatch, database, roles=True)
+    _install(monkeypatch, database)
 
     with pytest.raises(HTTPException) as refused:
         await _invite(_caller(role))
@@ -139,20 +139,15 @@ async def test_only_a_proxy_admin_invites_a_role_holder(
 
 
 @pytest.mark.parametrize(
-    "roles, role, invitee",
-    [
-        (True, LitellmUserRoles.PROXY_ADMIN, "ada"),
-        (True, LitellmUserRoles.ORG_ADMIN, "bob"),
-        (False, LitellmUserRoles.ORG_ADMIN, "ada"),
-        (False, None, "ada"),
-    ],
+    "role, invitee",
+    [(LitellmUserRoles.PROXY_ADMIN, "ada"), (LitellmUserRoles.ORG_ADMIN, "bob")],
 )
 @pytest.mark.asyncio
 async def test_every_other_invitation_is_made_as_before(
-    monkeypatch: pytest.MonkeyPatch, roles: bool, role: LitellmUserRoles | None, invitee: str
+    monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles | None, invitee: str
 ) -> None:
     database: Final = FakeInvitationDatabase()
-    _install(monkeypatch, database, roles=roles)
+    _install(monkeypatch, database)
 
     await _invite(_caller(role), invitee)
 
@@ -160,24 +155,29 @@ async def test_every_other_invitation_is_made_as_before(
 
 
 @pytest.mark.asyncio
-async def test_roles_off_asks_the_database_nothing_new(monkeypatch: pytest.MonkeyPatch) -> None:
-    database: Final = FakeInvitationDatabase(failure=ConnectionError("a role query ran"))
-    _install(monkeypatch, database, roles=False)
-
-    await _invite(_caller(LitellmUserRoles.ORG_ADMIN))
-
-    assert database.made_by == ("olive",)
-
-
-@pytest.mark.asyncio
 async def test_a_failed_role_read_makes_no_invitation(monkeypatch: pytest.MonkeyPatch) -> None:
     database: Final = FakeInvitationDatabase(failure=ConnectionError("away"))
-    _install(monkeypatch, database, roles=True)
+    _install(monkeypatch, database)
 
     with pytest.raises(HTTPException) as failed:
         await _invite(_caller(LitellmUserRoles.ORG_ADMIN))
 
     assert (failed.value.status_code, database.made_by) == (500, ())
+
+
+@pytest.mark.parametrize("has_row, maker", [(True, "root"), (False, "ada")])
+@pytest.mark.parametrize("holds", [True, False])
+@pytest.mark.asyncio
+async def test_a_proxy_admins_mail_is_made_by_their_row_or_the_invitee(
+    monkeypatch: pytest.MonkeyPatch, holds: bool, has_row: bool, maker: str
+) -> None:
+    database: Final = FakeInvitationDatabase(holders=frozenset({"ada"} if holds else ()))
+    users: Final = FakeUserDatabase(FakeUserTable(missing=frozenset() if has_row else frozenset({"root"})))
+    monkeypatch.setattr(proxy_server, "prisma_client", FakeClient(database, users))
+
+    await user_invitation.welcome_mail_invitation(invitee="ada", invited_by_proxy_admin="root", latest=None)
+
+    assert database.made_by == (maker,)
 
 
 STATE: Final = st.sampled_from([None, "open", "accepted", "expired"])
@@ -189,17 +189,17 @@ def _in_state(state: str | None, maker: str) -> InvitationModel | None:
     return _invitation(maker, accepted=state == "accepted", expires_at=LONG_AGO if state == "expired" else FAR_AHEAD)
 
 
-@given(roles=st.booleans(), admin=st.booleans(), holds=st.booleans(), seen=STATE, stored=STATE)
+@given(admin=st.booleans(), holds=st.booleans(), seen=STATE, stored=STATE)
 @settings(max_examples=100, deadline=None)
 @pytest.mark.asyncio
 async def test_which_invitation_a_welcome_mail_links_to(
-    roles: bool, admin: bool, holds: bool, seen: str | None, stored: str | None
+    admin: bool, holds: bool, seen: str | None, stored: str | None
 ) -> None:
     latest: Final = _in_state(seen, "read-by-the-mail")
     newest: Final = _in_state(stored, "stored-now")
     database: Final = FakeInvitationDatabase(holders=frozenset({"ada"} if holds else ()), newest=newest)
     with pytest.MonkeyPatch.context() as monkeypatch:
-        _install(monkeypatch, database, roles=roles)
+        _install(monkeypatch, database)
         try:
             linked: object = await user_invitation.welcome_mail_invitation(
                 invitee="ada", invited_by_proxy_admin="root" if admin else None, latest=latest
@@ -207,10 +207,10 @@ async def test_which_invitation_a_welcome_mail_links_to(
         except HTTPException as refused:
             linked = refused.status_code
 
-    if not roles:
-        assert linked is latest if latest is not None else database.made_by == ("ada",)
+    if admin and latest is not None and (not holds or seen == "open"):
+        assert (linked, database.made_by) == (latest, ())
     elif admin:
-        assert linked is latest if seen == "open" else database.made_by == ("root",)
+        assert database.made_by == ("root",)
     elif holds:
         assert (linked, database.made_by) == (403, ())
     elif newest is not None:

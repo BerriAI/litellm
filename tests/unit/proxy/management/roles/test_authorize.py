@@ -17,11 +17,6 @@ from litellm.proxy.management.roles.permissions import BUILT_IN_ROLES, Permissio
 VIEWER_ROW: Final = {"role_id": "mcp-viewer", "permissions": None}
 
 
-@pytest.fixture(autouse=True)
-def _roles_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
-
-
 def _refused(code: str) -> Exception:
     from prisma.errors import RawQueryError
 
@@ -145,12 +140,6 @@ def test_a_login_session_attributed_to_a_team_keeps_the_persons_roles(monkeypatc
     )
     assert session is not None and session.team_id == "team"
     assert _held(monkeypatch, FakeDatabase([VIEWER_ROW]), session) == {Permission.MCP_SERVER_READ}
-
-
-def test_nothing_is_read_while_roles_are_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("LITELLM_ENABLE_ROLES")
-    database: Final = FakeDatabase([VIEWER_ROW])
-    assert (_held(monkeypatch, database), database.reads) == (frozenset(), [])
 
 
 def test_nothing_is_held_without_a_database(monkeypatch: pytest.MonkeyPatch) -> None:

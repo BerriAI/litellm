@@ -17,7 +17,6 @@ from integration._support.client import Gateway, Scenario, eventually
 from integration._support.database import read_rows, write_rows
 from integration._support.mcp_roles import (
     ADMIN_ONLY,
-    ROLES_ON,
     holder,
     person,
     saved_server,
@@ -263,7 +262,7 @@ def test_a_role_adds_no_tool_of_a_config_server_with_accounts(
     config: Final = tmp_path / "config.yaml"
     config.write_text(yaml.safe_dump({**defaults, "mcp_servers": servers}))
 
-    with owned_proxy(session_gateway, tmp_path, ROLES_ON, config=config, state=OwnedState.SHARED_WITH_WORKER) as proxy:
+    with owned_proxy(session_gateway, tmp_path, {}, config=config, state=OwnedState.SHARED_WITH_WORKER) as proxy:
         key: Final = holder(scenario, *TOOLSETS)
         refused: Final = _add_to_toolset(proxy, scenario, key, "with-account")
         allowed: Final = _add_to_toolset(proxy, scenario, key, "without-account")

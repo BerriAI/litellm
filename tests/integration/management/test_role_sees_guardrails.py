@@ -16,7 +16,6 @@ CREATE_ROLE: Final = (
     'INSERT INTO "LiteLLM_Role" (role_id, name, permissions, created_by, updated_by) VALUES (%s, %s, %s, %s, %s)'
 )
 DELETE_ROLE: Final = 'DELETE FROM "LiteLLM_Role" WHERE role_id = %s'
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 # Written by hand from the design: every other permission opens none of these routes.
 OPENS_THE_READS: Final = ("guardrail.read",)
 OPENS_NOTHING: Final = (
@@ -33,15 +32,10 @@ OPENS_NOTHING: Final = (
 
 @pytest.fixture(scope="module")
 def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway, ...]]:
-    with (
-        owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("first"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
-        ) as first,
-        owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("second"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
-        ) as second,
-    ):
-        yield first, second
+    with owned_proxy(
+        session_gateway, tmp_path_factory.mktemp("second"), {}, state=OwnedState.SHARED_WITH_WORKER
+    ) as second:
+        yield session_gateway, second
 
 
 def _give(scenario: Scenario, user_id: str, *permissions: str) -> None:
@@ -191,19 +185,3 @@ def test_a_limited_key_that_already_reaches_the_details_gets_mains_answer(
     _give(scenario, user_id, "guardrail.read")
     after: Final = second.request("GET", path, key=limited)
     assert (before.status_code, after.status_code, after.json()) == (403, 403, before.json())
-
-
-def test_a_role_changes_nothing_while_roles_are_off(scenario: Scenario, gateway: Gateway) -> None:
-    user_id: Final = scenario.user(user_role="internal_user")
-    key: Final = signed_in(gateway, scenario, user_id)
-    scenario.cleanups.callback(write_rows, UNASSIGN, (user_id,))
-    guardrail_id, name = _submit(scenario, gateway, f"zqmarker{uuid.uuid4().hex}")
-    before: Final = _answers(gateway, key, guardrail_id, name)
-
-    plain: Final = gateway.request("GET", "/v2/guardrails/list", key=key)
-    _give(scenario, user_id, "guardrail.read", "guardrail.approve")
-    assert _answers(gateway, key, guardrail_id, name) == before
-    for value in ("true", "zz"):
-        asked = gateway.request("GET", "/v2/guardrails/list", key=key, params={"usable_only": value})
-        assert (asked.status_code, asked.json()) == (plain.status_code, plain.json())
-    assert [status for status, _ in before] == [200, 200, 403, 401]

@@ -1452,9 +1452,16 @@ async def get_guardrail_submission(
 async def approve_guardrail_submission(
     guardrail_id: str,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-    expected_updated_at: str | None = Query(default=None, include_in_schema=False),
+    expected_updated_at: str | None = Query(
+        default=None,
+        description="The submission's `updated_at` as you reviewed it. Required unless you are a proxy admin, "
+        "and then the call answers 409 if the submission has changed since. Ignored for proxy admins.",
+    ),
 ):
-    """Approve a pending guardrail submission: set status to active and initialize in memory (admin only)."""
+    """Approve a pending guardrail submission: set status to active and initialize in memory.
+
+    For proxy admins, and users holding a role with ``guardrail.approve``.
+    """
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
     from litellm.proxy.proxy_server import prisma_client
 
@@ -1551,9 +1558,13 @@ async def approve_guardrail_submission(
 async def reject_guardrail_submission(
     guardrail_id: str,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-    expected_updated_at: str | None = Query(default=None, include_in_schema=False),
+    expected_updated_at: str | None = Query(
+        default=None,
+        description="The submission's `updated_at` as you reviewed it. Required unless you are a proxy admin, "
+        "and then the call answers 409 if the submission has changed since. Ignored for proxy admins.",
+    ),
 ):
-    """Reject a guardrail submission (admin only)."""
+    """Reject a guardrail submission. For proxy admins, and users holding a role with ``guardrail.approve``."""
     from litellm.proxy.proxy_server import prisma_client
 
     if not may(user_api_key_dict, Permission.GUARDRAIL_APPROVE):

@@ -9,7 +9,7 @@ import DeleteResourceModal from "@/components/common_components/DeleteResourceMo
 import { DataTable } from "@/components/shared/DataTable";
 import { ErrorState } from "@/components/shared/ErrorState";
 import { Button } from "@/components/ui/button";
-import type { CustomRole, Role } from "@/lib/http/rolesPaths";
+import type { CustomRole, Role } from "@/app/(dashboard)/hooks/roles/types";
 import { toast } from "@/lib/toast";
 
 import { RoleEditor } from "./RoleEditor";

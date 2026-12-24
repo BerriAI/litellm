@@ -597,43 +597,46 @@ const EVERYONE_TABS = ["All Servers", "Toolsets", "Connect"];
 const ADMIN_TABS = [...EVERYONE_TABS, "Semantic Filter", "Tool Search", "Network Settings", "Submitted MCPs"];
 const ADMIN_BUTTONS = ["Import from JSON", "+ Add New MCP Server"];
 
-describe("MCPServers with roles", () => {
+describe("MCPServers controls", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     window.sessionStorage.clear();
     vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
     vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
-    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
-    vi.mocked(networking.getUiSettings).mockResolvedValue({});
   });
 
   const admin = { isViewOnly: false, buttons: ADMIN_BUTTONS, canDelete: true };
   const member = { tabs: EVERYONE_TABS, buttons: ["+ Submit MCP Server"], canDelete: false };
 
   it.each([
-    { ...admin, userRole: "Admin", tabs: [...ADMIN_TABS, "Live Connections"] },
-    { ...admin, userRole: "Admin", tabs: [...ADMIN_TABS, "Live Connections"], isViewOnly: true, canDelete: false },
+    { ...admin, userRole: "Admin", tabs: [...ADMIN_TABS, "Live Connections", "Activity"] },
+    {
+      ...admin,
+      userRole: "Admin",
+      tabs: [...ADMIN_TABS, "Live Connections", "Activity"],
+      isViewOnly: true,
+      canDelete: false,
+    },
     { ...admin, userRole: "org_admin", tabs: ADMIN_TABS },
     { ...member, userRole: "Internal User", isViewOnly: false },
     { ...member, userRole: "Internal Viewer", isViewOnly: true },
   ])(
-    "with roles off shows $userRole (view only: $isViewOnly) main's controls and asks for no permissions",
+    "shows $userRole (view only: $isViewOnly) without a role the controls of their user role",
     async ({ userRole, isViewOnly, tabs, buttons, canDelete }) => {
-      vi.mocked(networking.getUiSettings).mockResolvedValue({});
-      stubPermissions(() => jsonResponse({ permissions: ["mcp.server.delete"] }));
+      stubPermissions(() => jsonResponse({ permissions: [] }));
       const props = { userRole, isViewOnly };
 
       renderPage("", props);
       await screen.findByText("Alpha");
+      await waitFor(() => expect(permissionRequests()).toHaveLength(1));
 
       expect(tabNames()).toEqual(tabs);
       expect(headerButtons()).toEqual(buttons);
       expect((await cardMenuItems()).includes("Delete")).toBe(canDelete);
-      expect(permissionRequests()).toEqual([]);
       expect(screen.queryByText(UNAVAILABLE)).not.toBeInTheDocument();
     },
   );
@@ -679,12 +682,49 @@ describe("MCPServers with roles", () => {
     expect(screen.getByText("Alpha")).toBeInTheDocument();
   });
 
+  it.each([
+    { permissions: ["mcp.server.read"], own: false, offered: [] },
+    { permissions: ["mcp.server.read", "mcp.server.delete"], own: false, offered: ["Delete"] },
+    { permissions: ["mcp.server.read"], own: true, offered: ["Test Connection"] },
+    { permissions: ["mcp.server.read", "mcp.server.health.run"], own: false, offered: ["Test Connection"] },
+    { permissions: [], own: false, offered: ["Test Connection"] },
+  ])(
+    "offers someone holding $permissions, with own access to the server: $own, the actions $offered",
+    async ({ permissions, own, offered }) => {
+      vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue(
+        own ? [{ server_id: "alpha", status: "healthy" }] : [],
+      );
+      vi.mocked(networking.fetchMCPServers).mockResolvedValue([urlServers[0]]);
+      stubPermissions(() => jsonResponse({ permissions }));
+
+      renderPage("", { userRole: "Internal User" });
+      await screen.findByText("Alpha");
+      await waitFor(() => expect(permissionRequests()).toHaveLength(1));
+
+      await waitFor(() =>
+        expect(screen.queryAllByRole("button", { name: /actions/i })).toHaveLength(offered.length === 0 ? 0 : 1),
+      );
+      expect(await cardMenuItems()).toEqual(offered);
+    },
+  );
+
   it("shows the settings of a server to someone who may see its configuration", async () => {
     stubPermissions(() => jsonResponse({ permissions: ["mcp.server.read", "mcp.server.config.read"] }));
 
     renderPage("?server=alpha", { userRole: "Internal User" });
 
     expect(await screen.findByRole("tab", { name: "Settings" })).toBeInTheDocument();
+  });
+
+  it("shows an admin on a proxy without the permissions route the page it had, with no warning", async () => {
+    stubPermissions(() => jsonResponse({ detail: "Not Found" }, 404));
+
+    renderPage("", { userRole: "Admin" });
+    await screen.findByText("Alpha");
+
+    await waitFor(() => expect(tabNames()).toEqual([...ADMIN_TABS, "Live Connections"]));
+    expect(headerButtons()).toEqual(ADMIN_BUTTONS);
+    expect(screen.queryByText(UNAVAILABLE)).not.toBeInTheDocument();
   });
 
   it("says once that permissions could not be loaded and keeps the page as it was", async () => {
@@ -706,12 +746,10 @@ describe("MCPServers submissions with roles", () => {
     window.sessionStorage.clear();
     vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
     vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
-    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
-    vi.mocked(networking.getUiSettings).mockResolvedValue({});
   });
 
   it.each([
@@ -734,12 +772,10 @@ describe("MCPServers activity tab", () => {
     window.sessionStorage.clear();
     vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
     vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
-    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
-    vi.mocked(networking.getUiSettings).mockResolvedValue({});
   });
 
   const logRequests = () =>
@@ -792,12 +828,10 @@ describe("MCPServers settings with roles", () => {
     window.sessionStorage.clear();
     vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
     vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
-    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
-    vi.mocked(networking.getUiSettings).mockResolvedValue({});
   });
 
   it.each([
@@ -820,17 +854,15 @@ describe("MCPServers adding a server with roles", () => {
     window.sessionStorage.clear();
     vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
     vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
-    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
-    vi.mocked(networking.getUiSettings).mockResolvedValue({});
   });
 
   it.each([
     { userRole: "Internal User", permissions: ["mcp.server.create"], buttons: ADMIN_BUTTONS },
-    { userRole: "org_admin", permissions: [], buttons: ["+ Submit MCP Server"] },
+    { userRole: "org_admin", permissions: [], buttons: ADMIN_BUTTONS },
     { userRole: "Admin", permissions: [], buttons: ADMIN_BUTTONS },
   ])("offers $userRole holding $permissions $buttons", async ({ userRole, permissions, buttons }) => {
     stubPermissions(() => jsonResponse({ permissions }));

@@ -110,7 +110,6 @@ def _server(secret: str, description: str) -> LiteLLM_MCPServerTable:
 async def test_a_server_entry_names_what_changed_and_holds_no_stored_secret(
     rows: list[LiteLLM_AuditLogs], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
     record: Final = audit_mcp_server("updated", UserAPIKeyAuth(user_id="someone"))
     assert record is not None
     record("server", _server("planted-old", "old"), _server("planted-new", "new"))
@@ -149,7 +148,6 @@ def _stdio_server(revision: str) -> LiteLLM_MCPServerTable:
 async def test_a_server_entry_leaves_out_what_it_cannot_show_truthfully(
     rows: list[LiteLLM_AuditLogs], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
     record: Final = audit_mcp_server("updated", UserAPIKeyAuth(user_id="someone"))
     assert record is not None
     record("server", _stdio_server("old"), _stdio_server("new"))
@@ -163,15 +161,10 @@ async def test_a_server_entry_leaves_out_what_it_cannot_show_truthfully(
         assert not {"command", "args", "env", "credentials", "teams", "mcp_info"} & entry.keys()
 
 
-@pytest.mark.parametrize(("released", "audit_logs"), [(None, True), ("false", True), ("true", False), (None, False)])
-def test_a_server_write_is_given_nothing_to_report_to(
-    rows: list[LiteLLM_AuditLogs], monkeypatch: pytest.MonkeyPatch, released: str | None, audit_logs: bool
+def test_a_server_write_is_given_nothing_to_report_to_without_audit_logs(
+    rows: list[LiteLLM_AuditLogs], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(litellm, "store_audit_logs", audit_logs)
-    if released is None:
-        monkeypatch.delenv("LITELLM_ENABLE_ROLES", raising=False)
-    else:
-        monkeypatch.setenv("LITELLM_ENABLE_ROLES", released)
+    monkeypatch.setattr(litellm, "store_audit_logs", False)
     assert audit_mcp_server("updated", UserAPIKeyAuth(user_id="someone")) is None
 
 
@@ -179,7 +172,6 @@ def test_a_server_write_is_given_nothing_to_report_to(
 async def test_an_entry_leaves_out_an_address_saved_as_a_name(
     rows: list[LiteLLM_AuditLogs], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
     address: Final = "https://mcp.example.com/zq-path"
     server: Final = LiteLLM_MCPServerTable(
         server_id="s",

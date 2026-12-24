@@ -12,7 +12,6 @@ from litellm.proxy import proxy_server
 from litellm.proxy.agent_endpoints.change_request_route import ChangeRequestGatedRoute
 from litellm.proxy.common_utils.switched_route import SwitchedRoute
 from litellm.proxy.control_plane.proxy.allowlist import DataplaneRoute, mounted_dataplane_routes, route_table
-from litellm.proxy.management.roles.feature_flag import RolesGatedRoute
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import SafeRouteAdder
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
@@ -40,7 +39,6 @@ def _env_switch(variable: str) -> Callable[[pytest.MonkeyPatch, bool], None]:
 _SWITCHED: Final = (
     (_ThirdFeatureRoute, _env_switch(_THIRD_SWITCH)),
     (ChangeRequestGatedRoute, switch_change_requests),
-    (RolesGatedRoute, _env_switch("LITELLM_ENABLE_ROLES")),
 )
 _UNLISTED: Final = tuple((route, turn) for route, turn in _SWITCHED if not route.listed)
 

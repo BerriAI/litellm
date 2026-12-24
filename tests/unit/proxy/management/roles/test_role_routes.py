@@ -28,11 +28,6 @@ TESTER_ROW: Final = {"role_id": "tester", "permissions": ["guardrail.test"]}
 TEST_ROUTE: Final = "/guardrails/test_custom_code"
 
 
-@pytest.fixture(autouse=True)
-def _roles_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
-
-
 @dataclass(slots=True)
 class FakeDatabase:
     rows: Sequence[Mapping[str, object]] = (TESTER_ROW,)
@@ -288,27 +283,17 @@ def test_auth_hands_the_handler_the_permissions(database: FakeDatabase, monkeypa
     assert _through_auth(monkeypatch, _caller()).role_permissions == {Permission.GUARDRAIL_TEST}
 
 
-def test_with_the_switch_off_auth_hands_on_the_very_object_it_built(
+def test_without_a_role_auth_hands_on_the_very_object_it_built(
     database: FakeDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("LITELLM_ENABLE_ROLES")
-
-    async def never(request: Request, caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
-        raise AssertionError("roles were asked for with the switch off")
-
-    monkeypatch.setattr(auth_module, "with_role_permissions", never)
+    database.rows = ()
     authenticated: Final = _caller()
     assert _through_auth(monkeypatch, authenticated) is authenticated
-    assert database.reads == []
 
 
-def test_with_the_switch_off_the_route_check_is_mains_own_function(
-    database: FakeDatabase, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("LITELLM_ENABLE_ROLES")
-    caller: Final = _attached(_caller())
-    assert widened_by_roles(_rule, _request(), caller) is _rule
-    assert database.reads == []
+def test_without_a_role_the_route_check_is_mains_own_function(database: FakeDatabase) -> None:
+    database.rows = ()
+    assert widened_by_roles(_rule, _request(), _attached(_caller())) is _rule
 
 
 def test_a_key_limited_to_some_routes_gets_no_guardrail_write_from_a_role(database: FakeDatabase) -> None:

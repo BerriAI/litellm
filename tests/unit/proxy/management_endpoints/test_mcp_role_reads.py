@@ -91,7 +91,6 @@ def upstream(monkeypatch: pytest.MonkeyPatch) -> Upstream:
 
 @pytest.fixture(autouse=True)
 def _registry(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
     monkeypatch.setattr(global_mcp_server_manager, "registry", {"other": _server("other")})
     monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {})
     monkeypatch.setattr(
@@ -244,11 +243,6 @@ def test_tools_of_an_unknown_server_is_not_found() -> None:
         404,
         {"detail": {"error": "MCP server 'nothing' not found."}},
     )
-
-
-def test_the_tools_route_does_not_exist_while_roles_are_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "false")
-    assert _get(_caller(user_role=LitellmUserRoles.PROXY_ADMIN), TOOLS) == (404, {"detail": "Not Found"})
 
 
 @pytest.fixture
