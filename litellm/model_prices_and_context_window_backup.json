@@ -31986,11 +31986,17 @@
         "output_vector_size": 2560
     },
     "exa_ai/search": {
+        "cost_per_additional_result": 0.001,
+        "input_cost_per_query": 0.007,
         "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request, covering up to 10 results. All modes use cost_per_additional_result above 10 results and output_cost_per_billable_unit per summarized page. Lite has no summaries. Exa's reported costDollars.total takes precedence when present, unless an operator priced this entry. tiered_pricing keeps what older releases bill for this entry, with its first tier at the base price. Source: https://exa.ai/pricing (2026-10-15)"
+        },
         "mode": "search",
+        "output_cost_per_billable_unit": 0.001,
         "tiered_pricing": [
             {
-                "input_cost_per_query": 0.005,
+                "input_cost_per_query": 0.007,
                 "max_results_range": [
                     0,
                     25
@@ -32004,6 +32010,46 @@
                 ]
             }
         ]
+    },
+    "exa_ai/search-lite": {
+        "input_cost_per_query": 0.004,
+        "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request with type lite, covering up to 10 results. Source: https://exa.ai/pricing (2026-10-22)"
+        },
+        "mode": "search"
+    },
+    "exa_ai/search-instant": {
+        "input_cost_per_query": 0.004,
+        "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request with type instant, covering up to 10 results. Source: https://exa.ai/pricing (2026-10-15)"
+        },
+        "mode": "search"
+    },
+    "exa_ai/search-deep": {
+        "input_cost_per_query": 0.012,
+        "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request with type deep, covering up to 10 results. Source: https://exa.ai/pricing (2026-10-15)"
+        },
+        "mode": "search"
+    },
+    "exa_ai/search-deep-lite": {
+        "input_cost_per_query": 0.012,
+        "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request with type deep-lite, covering up to 10 results. Source: https://exa.ai/docs/reference/pricing (2026-10-27)"
+        },
+        "mode": "search"
+    },
+    "exa_ai/search-deep-reasoning": {
+        "input_cost_per_query": 0.015,
+        "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request with type deep-reasoning, covering up to 10 results. Source: https://exa.ai/pricing (2026-10-15)"
+        },
+        "mode": "search"
     },
     "firecrawl/search": {
         "litellm_provider": "firecrawl",
