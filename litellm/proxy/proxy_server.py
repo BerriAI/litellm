@@ -17996,19 +17996,22 @@ async def _count_request_tokens(
         deployment or count_route.usable_deployment() or {}
     )
     cost_map_row: Final = await asyncify(cost_map_entry)(*_token_count_settings_model(deployment_view, request.model))
+    # Try provider-specific token counting first - only for non-direct requests (from provider endpoints)
+    routed_counter, _model, custom_llm_provider = (
+        _get_provider_token_counter(deployment, model_to_use)
+        if call_endpoint is True and deployment is not None
+        else (None, None, None)
+    )
     settings: Final = await asyncify(resolve_token_count_settings)(
         configured=deployment_view.get("model_info", {}),
         default=cost_map_row,
         deployment_region=partial(_deployment_aws_region, deployment_view),
-        counts_in_deployment_region=is_bedrock_mantle_deployment(deployment_view.get("litellm_params", {})),
+        counts_in_deployment_region=(routed_counter is None or isinstance(routed_counter, BedrockTokenCounter))
+        and is_bedrock_mantle_deployment(deployment_view.get("litellm_params", {})),
     )
 
-    # Try provider-specific token counting first - only for non-direct requests (from provider endpoints)
     provider_counter: BaseTokenCounter | None = None
-    custom_llm_provider: str | None = None
     if call_endpoint is True and deployment is not None:
-        # Auto-route to the correct provider based on model
-        routed_counter, _model, custom_llm_provider = _get_provider_token_counter(deployment, model_to_use)
         provider_counter = _counter_with_known_framing(
             _with_client_oauth_token(_count_model_counter(settings) or routed_counter, client_oauth_token),
             settings,
