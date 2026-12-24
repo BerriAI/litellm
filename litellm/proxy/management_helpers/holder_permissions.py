@@ -54,8 +54,8 @@ async def plan_permission_edit(
 async def save_permission_edit(tx: "PrismaTransaction", edit: PermissionEdit) -> str:
     """Write the permission row and the holder's link, in the holder's transaction. Returns the permission id.
 
-    Takes the holder's row lock first. A holder whose link changed since the plan is planned again, so two first
-    edits share one row instead of one of them being orphaned.
+    Takes the holder's row lock first, then plans an existing holder again under it, so nothing an edit that held
+    the lock before has just written is put back. A refusal from the second plan rolls the transaction back.
     """
     holder: Final = edit.holder
     found: Final = await tx.query_raw(_LOCK[holder.kind], holder.id)
@@ -66,7 +66,7 @@ async def save_permission_edit(tx: "PrismaTransaction", edit: PermissionEdit) ->
             replace(holder, permission_id=None if current is None else str(current)),
             edit.fields,
         )
-        if found and current != holder.permission_id
+        if found
         else edit
     )
     write: Final = (planned or edit).write
