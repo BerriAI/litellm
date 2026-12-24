@@ -144,6 +144,35 @@ async def test_finished_stream_frees_what_the_first_ping_check_holds_without_a_c
 
 
 @pytest.mark.asyncio
+async def test_closing_a_stream_whose_cleanup_fails_reports_no_unread_task_failure():
+    reported: Final[list[dict[str, object]]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _loop, context: reported.append(context))
+
+    async def stream() -> AsyncGenerator[str, None]:
+        yield MESSAGE_START_CHUNK
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise RuntimeError("upstream cleanup failed")
+
+    async def open_then_close() -> None:
+        wrapped: Final = wrap_sse_stream_with_keepalive_pings(stream=stream(), ping_interval_seconds=10)
+        assert await anext(wrapped) == MESSAGE_START_CHUNK
+        reading: Final = asyncio.ensure_future(anext(wrapped))
+        await asyncio.sleep(0)
+        reading.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reading
+        await wrapped.aclose()
+
+    await open_then_close()
+    gc.collect()
+    await asyncio.sleep(0)
+
+    assert reported == []
+
+
+@pytest.mark.asyncio
 async def test_no_pings_when_chunks_arrive_faster_than_interval():
     async def fast_stream() -> AsyncGenerator[str, None]:
         yield MESSAGE_START_CHUNK
