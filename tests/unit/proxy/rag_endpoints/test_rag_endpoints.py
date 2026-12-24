@@ -549,7 +549,9 @@ def test_rag_ingest_json_body_ignores_a_request_field_it_does_not_read(client_te
 
 
 @pytest.mark.parametrize("credential_name", ["caller-openai", None, "", "   "])
-def test_rag_ingest_refuses_a_caller_credential_name_the_admin_did_not_opt_in(client_team_a, credential_name):
+def test_rag_ingest_refuses_a_caller_credential_name_the_admin_did_not_opt_in(
+    client_team_a: TestClient, credential_name: str | None
+) -> None:
     aingest_patch, registry_patch = _patched_ingest_boundary(
         None,
         {"status": "completed", "vector_store_id": "vs_new", "file_id": "file_123"},
@@ -574,7 +576,7 @@ def test_rag_ingest_refuses_a_caller_credential_name_the_admin_did_not_opt_in(cl
 @pytest.mark.parametrize(
     "user_role, status", [(LitellmUserRoles.PROXY_ADMIN, 200), (LitellmUserRoles.INTERNAL_USER, 400)]
 )
-def test_rag_ingest_lets_only_a_proxy_admin_name_a_stored_credential(user_role: LitellmUserRoles, status: int):
+def test_rag_ingest_lets_only_a_proxy_admin_name_a_stored_credential(user_role: LitellmUserRoles, status: int) -> None:
     caller: Final = UserAPIKeyAuth(user_id="credential-caller", user_role=user_role)
     aingest_patch, registry_patch = _patched_ingest_boundary(
         None,
