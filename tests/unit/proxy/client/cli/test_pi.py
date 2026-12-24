@@ -58,6 +58,16 @@ class TestFetchModelIds:
         assert captured["url"] == "http://localhost:4000/v1/models"
         assert captured["headers"] == {"Authorization": "Bearer sk-key"}
 
+    def test_the_unrestricted_access_label_is_not_a_model(self):
+        listing = {"data": [{"id": "all-proxy-models"}, {"id": "m-a"}]}
+        result = fetch_model_ids("http://localhost:4000", "sk-key", get=lambda *a, **k: _FakeResponse(200, listing))
+        assert result == ("m-a",)
+
+    def test_a_listing_of_only_the_unrestricted_access_label_is_empty(self):
+        listing = {"data": [{"id": "all-proxy-models"}]}
+        result = fetch_model_ids("http://localhost:4000", "sk-key", get=lambda *a, **k: _FakeResponse(200, listing))
+        assert isinstance(result, PiSyncError) and result.kind is ListingFailure.EMPTY
+
     def test_returns_rows_with_optional_source_model_and_dedups_identical_rows(self):
         result = fetch_model_listing(
             "http://localhost:4000",

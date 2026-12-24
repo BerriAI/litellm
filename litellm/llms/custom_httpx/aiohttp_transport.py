@@ -466,6 +466,8 @@ class LiteLLMAiohttpTransport(AiohttpTransport):
         request: httpx.Request,
     ) -> httpx.Response:
         timeout: Final = _TIMEOUT_EXTENSION.validate_python(request.extensions.get("timeout", _EMPTY_TIMEOUT))
+        if timeout.read is not None and timeout.read < 0:
+            raise httpx.ReadTimeout("Read timeout already expired", request=request)
         sni_hostname: Final[str | None] = request.extensions.get("sni_hostname")
 
         # Use helper to ensure we have a valid session for the current event loop

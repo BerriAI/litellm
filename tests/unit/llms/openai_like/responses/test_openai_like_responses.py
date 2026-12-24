@@ -4,7 +4,11 @@ Tests for OpenAI-like Responses API support in the JSON provider system.
 
 import os
 import sys
-from unittest.mock import patch
+from collections.abc import Mapping
+from typing import Final
+from unittest.mock import MagicMock, patch
+
+import pytest
 
 
 sys.path.insert(
@@ -321,3 +325,241 @@ class TestProviderConfigManagerResponsesAPI:
                 JSONProviderRegistry._providers["perplexity"] = original
             else:
                 del JSONProviderRegistry._providers["perplexity"]
+
+
+class TestStreamedOutputItemRequiredFields:
+    def _config(self):
+        from litellm.llms.openai_like.dynamic_config import (
+            create_responses_config_class,
+        )
+        from litellm.llms.openai_like.json_loader import SimpleProviderConfig
+
+        provider: Final = SimpleProviderConfig(
+            "test_stream_items",
+            {
+                "base_url": "https://api.teststream.com/v1",
+                "api_key_env": "TEST_STREAM_API_KEY",
+                "supported_endpoints": ["/v1/responses"],
+            },
+        )
+        return create_responses_config_class(provider)()
+
+    def _sent_event(self, item: Mapping[str, object], event_type: str):
+        from unittest.mock import MagicMock
+
+        return self._config().transform_streaming_response(
+            model="test-model",
+            parsed_chunk={
+                "type": event_type,
+                "sequence_number": 12,
+                "output_index": 1,
+                "item": item,
+            },
+            logging_obj=MagicMock(),
+        )
+
+    def _client_view(self, item: Mapping[str, object], event_type: str):
+        from openai.types.responses import ResponseStreamEvent
+        from pydantic import TypeAdapter
+
+        return TypeAdapter(ResponseStreamEvent).validate_json(
+            self._sent_event(item, event_type).model_dump_json(exclude_none=True)
+        )
+
+    def test_message_item_without_content_reaches_the_client_with_an_empty_content_list(
+        self,
+    ):
+        seen: Final = self._client_view(
+            {
+                "id": "msg-ap6tsd5a6h",
+                "type": "message",
+                "status": "in_progress",
+                "role": "assistant",
+            },
+            "response.output_item.added",
+        )
+
+        assert seen.type == "response.output_item.added"
+        assert seen.item.type == "message"
+        assert seen.item.content == []
+
+    def test_message_item_keeps_the_content_the_provider_sent(self):
+        seen: Final = self._client_view(
+            {
+                "id": "msg-1",
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": "1 2 3", "annotations": []}
+                ],
+            },
+            "response.output_item.added",
+        )
+
+        assert [part.text for part in seen.item.content] == ["1 2 3"]
+
+    def test_function_call_item_without_arguments_reaches_the_client_with_empty_arguments(
+        self,
+    ):
+        seen: Final = self._client_view(
+            {
+                "id": "fc-q0mdlfmd8c",
+                "type": "function_call",
+                "status": "in_progress",
+                "name": "get_weather",
+                "call_id": "call_8d1e2a",
+            },
+            "response.output_item.added",
+        )
+
+        assert seen.item.type == "function_call"
+        assert seen.item.arguments == ""
+        assert (seen.item.name, seen.item.call_id) == ("get_weather", "call_8d1e2a")
+
+    def test_function_call_item_keeps_the_arguments_the_provider_sent(self):
+        seen: Final = self._client_view(
+            {
+                "id": "fc-q0mdlfmd8c",
+                "type": "function_call",
+                "status": "completed",
+                "name": "get_weather",
+                "call_id": "call_8d1e2a",
+                "arguments": '{"city": "Paris"}',
+            },
+            "response.output_item.added",
+        )
+
+        assert seen.item.arguments == '{"city": "Paris"}'
+
+    @pytest.mark.parametrize(
+        "item, field",
+        [
+            (
+                {
+                    "id": "fc-q0mdlfmd8c",
+                    "type": "function_call",
+                    "status": "completed",
+                    "name": "get_weather",
+                    "call_id": "call_8d1e2a",
+                },
+                "arguments",
+            ),
+            (
+                {
+                    "id": "msg-ap6tsd5a6h",
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                },
+                "content",
+            ),
+        ],
+    )
+    def test_finished_item_is_not_given_an_empty_value_in_place_of_the_streamed_one(
+        self, item: Mapping[str, object], field: str
+    ):
+        sent: Final = self._sent_event(item, "response.output_item.done")
+
+        assert field not in sent.model_dump(exclude_none=True)["item"]
+
+
+class TestStreamedResponseSnapshotOutput:
+    def _client_view(self, response: Mapping[str, object], event_type: str) -> Mapping[str, object]:
+        import json
+        from unittest.mock import MagicMock
+
+        from litellm.utils import ProviderConfigManager
+
+        config: Final = ProviderConfigManager.get_provider_responses_api_config(provider="cysuo", model="glm-5.3")
+        assert config is not None
+        sent: Final = config.transform_streaming_response(
+            model="glm-5.3",
+            parsed_chunk={"type": event_type, "sequence_number": 0, "response": response},
+            logging_obj=MagicMock(),
+        )
+        return json.loads(sent.model_dump_json(exclude_none=True))
+
+    @pytest.mark.parametrize("event_type", ["response.created", "response.in_progress"])
+    def test_snapshot_without_output_reaches_the_client_with_an_empty_output_list(self, event_type: str):
+        seen: Final = self._client_view(
+            {
+                "id": "resp_0217d5",
+                "object": "response",
+                "created_at": 1797000000,
+                "expire_at": 1797259200,
+                "model": "glm-5.3",
+                "status": "in_progress",
+                "store": False,
+            },
+            event_type,
+        )
+
+        assert seen["type"] == event_type
+        assert seen["response"]["output"] == []
+
+    def test_snapshot_keeps_the_output_the_provider_sent(self):
+        seen: Final = self._client_view(
+            {
+                "id": "resp_0217d5",
+                "object": "response",
+                "created_at": 1797000000,
+                "model": "glm-5.3",
+                "status": "in_progress",
+                "output": [
+                    {
+                        "id": "msg-1",
+                        "type": "message",
+                        "status": "in_progress",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Hi", "annotations": []}],
+                    }
+                ],
+            },
+            "response.created",
+        )
+
+        assert [item["id"] for item in seen["response"]["output"]] == ["msg-1"]
+
+
+class TestResponsesWebSocketSession:
+    async def _session(self, provider: str, model: str) -> MagicMock:
+        import json
+        from unittest.mock import AsyncMock
+
+        from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+        from litellm.utils import ProviderConfigManager
+
+        websocket: Final = MagicMock()
+        websocket.send_text = AsyncMock()
+        websocket.close = AsyncMock()
+        websocket.receive_text = AsyncMock(side_effect=ConnectionError("client left"))
+
+        await BaseLLMHTTPHandler().async_responses_websocket(
+            model=model,
+            websocket=websocket,
+            logging_obj=MagicMock(),
+            responses_api_provider_config=ProviderConfigManager.get_provider_responses_api_config(
+                provider=provider, model=model
+            ),
+            api_base="ftp://upstream.test/v1",
+            api_key="sk-test",
+            custom_llm_provider=provider,
+            first_message=json.dumps({"type": "response.create", "input": "say hi"}),
+            frame_guard=AsyncMock(side_effect=ValueError("blocked by guardrail")),
+        )
+        return websocket
+
+    async def test_a_cysuo_websocket_turn_is_served_by_litellm_without_opening_a_socket_to_cysuo(self):
+        import json
+
+        websocket: Final = await self._session("cysuo", "glm-5.3")
+
+        websocket.close.assert_not_awaited()
+        assert json.loads(websocket.send_text.await_args.args[0])["error"]["message"] == "blocked by guardrail"
+
+    async def test_an_empiriolabs_websocket_session_still_dials_the_empiriolabs_socket(self):
+        websocket: Final = await self._session("empiriolabs", "deepseek-v4-flash")
+
+        websocket.send_text.assert_not_awaited()
+        assert "ftp://upstream.test/v1/responses?model=deepseek-v4-flash" in websocket.close.await_args.kwargs["reason"]

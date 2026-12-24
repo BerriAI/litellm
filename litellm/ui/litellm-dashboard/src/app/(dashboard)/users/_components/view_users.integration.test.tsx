@@ -1,19 +1,21 @@
 /* @vitest-environment jsdom */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 import type { OnUrlUpdateFunction } from "nuqs/adapters/testing";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { renderWithProviders } from "../../../../../tests/test-utils";
 import ViewUserDashboard from "./view_users";
 
 const userListCall = vi.fn();
+const getUiSettings = vi.fn().mockResolvedValue({ values: {} });
 
 // Mock the networking module
 vi.mock("@/components/networking", () => ({
   userListCall: (...args: unknown[]) => userListCall(...args),
+  getUiSettings: () => getUiSettings(),
   userDeleteCall: vi.fn().mockResolvedValue({}),
   getPossibleUserRoles: vi.fn().mockResolvedValue({
     Admin: { ui_label: "Admin" },
@@ -50,6 +52,10 @@ vi.mock("./view_users/user_info_view", () => ({
       </div>
     );
   },
+}));
+
+vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
+  default: () => ({ accessToken: "test-token", userRole: "Admin", isViewOnly: false, premiumUser: true }),
 }));
 
 vi.mock("./default-user-settings/DefaultUserSettingsForm", () => ({
@@ -99,20 +105,40 @@ const defaultProps = {
   teams: [],
 };
 
+const ROLE = {
+  role_id: "mcp-viewer",
+  name: "MCP Viewer",
+  description: "Sees servers",
+  permissions: ["mcp.server.read"],
+  unknown_permissions: [],
+  built_in: true,
+  version: null,
+};
+
+let dashboardClient: QueryClient;
+
 const renderDashboard = (
   overrides: Partial<typeof defaultProps> = {},
   options?: { searchParams?: string; onUrlUpdate?: OnUrlUpdateFunction },
-) =>
-  renderWithProviders(
-    <QueryClientProvider client={createQueryClient()}>
+) => {
+  dashboardClient = createQueryClient();
+  return renderWithProviders(
+    <QueryClientProvider client={dashboardClient}>
       <ViewUserDashboard {...defaultProps} {...overrides} />
     </QueryClientProvider>,
     options,
   );
+};
 
 describe("ViewUserDashboard", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
+    getUiSettings.mockReset().mockResolvedValue({ values: {} });
+    vi.stubGlobal("fetch", async () => Response.json({ roles: [ROLE], permissions: [] }));
     userListCall.mockResolvedValue({
       users: [makeUser("user-1", "test@example.com")],
       total: 1,
@@ -120,6 +146,35 @@ describe("ViewUserDashboard", () => {
       page_size: 25,
       total_pages: 1,
     });
+  });
+
+  it("offers the Roles tab once roles are on", async () => {
+    getUiSettings.mockResolvedValueOnce({ values: {}, enable_roles: true });
+    renderDashboard();
+
+    await userEvent.click(await screen.findByRole("tab", { name: "Roles" }));
+    expect(await screen.findByRole("row", { name: /MCP Viewer/ })).toBeInTheDocument();
+  });
+
+  it("keeps an open role editor when the settings cannot be read again", async () => {
+    getUiSettings.mockResolvedValueOnce({ values: {}, enable_roles: true }).mockRejectedValue(new Error("unavailable"));
+    renderDashboard();
+    await userEvent.click(await screen.findByRole("tab", { name: "Roles" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Create Role" }));
+    await act(async () => {
+      await dashboardClient.refetchQueries({ queryKey: ["uiSettings"] });
+      await new Promise((tick) => setTimeout(tick, 0));
+    });
+
+    expect(screen.getByRole("dialog", { name: "Create Role" })).toBeInTheDocument();
+  });
+
+  it("has no Roles tab while roles are off", async () => {
+    renderDashboard();
+
+    await screen.findByText("test@example.com");
+    expect(getUiSettings).toHaveBeenCalled();
+    expect(screen.queryByRole("tab", { name: "Roles" })).not.toBeInTheDocument();
   });
 
   it("should render the ViewUserDashboard component", async () => {

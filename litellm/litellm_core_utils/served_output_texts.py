@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.utils import ModelResponse, ModelResponseStream, TextCompletionResponse
+from litellm.types.utils import EmbeddingResponse, ModelResponse, ModelResponseStream, TextCompletionResponse
 
 SERVED_OUTPUT_TEXTS_KEY: Final = "served_output_texts"
 SERVED_OUTPUT_COMMENTARY_KEY: Final = "served_output_commentary"
@@ -164,6 +164,8 @@ def _chat_commentary(response: ModelResponse) -> ServedNotes | None:
 def served_output_texts(response: object) -> ServedTexts | None:
     if isinstance(response, ModelResponse):
         return _chat_texts(response)
+    if isinstance(response, EmbeddingResponse):
+        return None
     mapping: Final = _as_json_object(response)
     if mapping is None:
         return None
@@ -306,6 +308,18 @@ def overlay_served_output_texts(response_obj: LoggedResponse, served_texts: obje
 
 def overlay_served_output_commentary(response_obj: LoggedResponse, served_commentary: object) -> LoggedResponse:
     return _overlay_choices(response_obj, served_commentary, _NOTES, _choice_with_commentary)
+
+
+def with_served_output_texts(response: object, served_texts: object) -> object:
+    if served_texts is None or not isinstance(response, ModelResponse):
+        return response
+    logged: Final = _as_json_object(response)
+    served: Final = overlay_served_output_texts(logged, served_texts)
+    if not isinstance(served, dict) or served == logged:
+        return response
+    return response.model_copy(
+        update={"choices": ModelResponse(choices=_JSON_LIST.validate_python(served["choices"])).choices}
+    )
 
 
 def _without_token_data(holder: Mapping[str, object]) -> Mapping[str, object]:

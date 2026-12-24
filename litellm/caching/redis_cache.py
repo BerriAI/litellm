@@ -568,6 +568,27 @@ def _run_under_circuit_breaker_sync(
     return result
 
 
+async def _run_without_tripping_breaker(
+    health: RedisHealth | None,
+    name: str,
+    call: Callable[[], Awaitable[_RedisCallResult]],
+) -> _RedisCallResult:
+    """A failure is uncounted while the breaker stays closed, so a background poll that repeats every second cannot
+    open it during a short Redis outage. Everything else settles like any call: a success clears the failure streak,
+    a failure after another caller opened the breaker delays the recovery probe, and the poll still probes it closed."""
+    if health is None or health.breaker.state != "closed":
+        return await _run_under_circuit_breaker(health, name, call)
+    admission: Final = _enter_circuit_breaker(health, name)
+    try:
+        result: Final = await call()
+    except Exception as e:
+        if not (_is_redis_health_failure(e) and health.breaker.state == "closed"):
+            _fail_circuit_breaker(health, admission, e)
+        raise
+    _exit_circuit_breaker(admission)
+    return result
+
+
 def _redis_circuit_breaker_guard(method):
     """
     Decorator for RedisCache async methods.
@@ -1778,6 +1799,16 @@ class RedisCache(BaseCache):
 
     @_redis_circuit_breaker_guard
     async def async_getrange(self, key: str, start: int, end: int) -> str:
+        return await self._getrange(key, start, end)
+
+    async def async_getrange_without_tripping_breaker(self, key: str, start: int, end: int) -> str:
+        return await _run_without_tripping_breaker(
+            self._health,
+            "async_getrange_without_tripping_breaker",
+            lambda: self._admit_async_call(lambda: self._getrange(key, start, end)),
+        )
+
+    async def _getrange(self, key: str, start: int, end: int) -> str:
         value: Final = _GETRANGE_REPLY.validate_python(
             await self._async_commands().getrange(self.check_and_fix_namespace(key=key), start, end)
         )

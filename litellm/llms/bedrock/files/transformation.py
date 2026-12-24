@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import posixpath
+import re
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
@@ -86,7 +87,6 @@ from ..common_utils import (
     deployment_model_info,
     merge_bedrock_aws_request_params,
     resolve_s3_encryption_key_id,
-    without_bedrock_native_output_opt_in,
 )
 
 S3_SIGNED_REQUEST_HEADERS_PARAM: Final = "_s3_signed_request_headers"
@@ -394,15 +394,32 @@ class _BatchInputLine:
 _BATCH_RECORD_CONVERSION_ERRORS: Final = (
     AttributeError,
     LookupError,
+    NotImplementedError,
     TypeError,
     ValueError,
-    BadRequestError,
     AnthropicError,
+    httpx.HTTPError,
+    httpx.InvalidURL,
 )
 
 
-def _batch_line_error(line_number: int, problem: str) -> BedrockError:
-    return _client_error(f"Batch input file line {line_number} {problem}")
+def _batch_line_message(line_number: int, problem: str) -> str:
+    return f"Batch input file line {line_number} {problem}"
+
+
+def _batch_line_error(line_number: int, problem: str, model: str | None = None) -> BadRequestError:
+    message: Final = _batch_line_message(line_number, problem)
+    error: Final = BadRequestError(message=message, model=model, llm_provider="bedrock")
+    error.message = message
+    return error
+
+
+_ERROR_NAME_PREFIXES: Final = re.compile(r"^(?:litellm\.\w+: )+")
+
+
+def _conversion_problem(error: Exception) -> str:
+    reason: Final = _ERROR_NAME_PREFIXES.sub("", str(error))
+    return f"could not be converted to a Bedrock batch record: {reason}"
 
 
 class _S3MediaInBatchRecord(ValueError):
@@ -460,7 +477,9 @@ def _load_batch_line(line_number: int, line: str) -> object:
     try:
         return _DECODED_JSON.validate_python(json.loads(line))
     except json.JSONDecodeError as e:
-        raise _batch_line_error(line_number, f"is not valid JSON: {e.msg} at column {e.colno}") from e
+        raise _batch_line_error(
+            line_number, f"is not valid JSON: {e.msg.removesuffix(' at')} at column {e.colno}"
+        ) from e
     except (ValueError, RecursionError) as e:
         raise _batch_line_error(line_number, f"could not be parsed: {e}") from e
 
@@ -1161,15 +1180,13 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
 
             _check_batch_record_service_tier(requested_service_tier, model, drop_params)
             config: Final = AmazonAnthropicClaudeConfig()
-            litellm_params: Final = without_bedrock_native_output_opt_in(
-                {
-                    "model_info": {
-                        "supports_native_structured_output": bedrock_batch_record_takes_native_output(
-                            _invoke_route_model(model), optional_params.get("response_format"), model_info
-                        )
-                    }
+            litellm_params: Final = {
+                "model_info": {
+                    "supports_native_structured_output": bedrock_batch_record_takes_native_output(
+                        _invoke_route_model(model), optional_params.get("response_format"), model_info
+                    )
                 }
-            )
+            }
             mapped_params = get_optional_params(
                 model=_invoke_route_model(model),
                 custom_llm_provider="bedrock",
@@ -1323,11 +1340,12 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
                 idx, batch_input_line.record, target_model, model_info, deployment_drop_params=deployment_drop_params
             )
         except _S3MediaInBatchRecord as e:
-            raise _batch_line_error(batch_input_line.line_number, str(e)) from e
+            raise _batch_line_error(batch_input_line.line_number, str(e), target_model) from e
+        except BadRequestError as e:
+            e.message = _batch_line_message(batch_input_line.line_number, _conversion_problem(e))
+            raise
         except _BATCH_RECORD_CONVERSION_ERRORS as e:
-            raise _batch_line_error(
-                batch_input_line.line_number, f"could not be converted to a Bedrock batch record: {e}"
-            ) from e
+            raise _batch_line_error(batch_input_line.line_number, _conversion_problem(e), target_model) from e
 
     def _transform_openai_batch_record(
         self,

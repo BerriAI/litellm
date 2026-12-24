@@ -1,26 +1,23 @@
 from __future__ import annotations
 
-import os
+import sys
 from typing import Final
 
-from fastapi.routing import APIRoute
-from starlette.routing import Match
-from starlette.types import Scope
+from pydantic import BaseModel, ConfigDict, ValidationError
 
-from litellm.secret_managers.main import str_to_bool
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
+
+
+class _Settings(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    enable_change_requests: bool = False
 
 
 def change_requests_enabled() -> bool:
-    """Change requests ship in parts, so they stay hidden unless this is on."""
-    value: Final = os.getenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS")
-    return str_to_bool(value) is True
-
-
-class ChangeRequestGatedRoute(APIRoute):
-    """A route that does not exist while change requests are off."""
-
-    def matches(self, scope: Scope) -> tuple[Match, Scope]:
-        match, child = super().matches(scope)
-        if match is not Match.NONE and not change_requests_enabled():
-            return Match.NONE, {}
-        return match, child
+    """Whether this proxy has the `enable_change_requests` general setting on. Without a proxy it is off."""
+    # Looked up, never imported: the alerting code that asks this also runs in the SDK, where FastAPI may be missing.
+    settings: Final = attribute_or_none(sys.modules.get("litellm.proxy.proxy_server"), "general_settings")
+    try:
+        return _Settings.model_validate(settings).enable_change_requests
+    except ValidationError:
+        return False

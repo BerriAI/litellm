@@ -47,10 +47,11 @@ const LLM_ROUTE_SUFFIXES: [&str; 20] = [
 
 /// Exact paths only: a suffix match would also catch resources that share the ending, e.g. the
 /// OpenAI Assistants route `/v1/threads/{id}/messages`, which writes no SpendLogs row.
-const LLM_ROUTE_EXACT: [&str; 6] = [
+const LLM_ROUTE_EXACT: [&str; 7] = [
     "/v1/messages",
     // Google Interactions create; `/{id}` reads and `/cancel` do not match.
     "/interactions",
+    "/v1/interactions",
     "/v1beta/interactions",
     // AWS-SDK-shaped pass-through: the operation rides in the `X-Amz-Target` header.
     "/comprehendmedical",
@@ -231,6 +232,11 @@ mod tests {
     #[case::assistants_messages_do_not_count("/v1/threads/thread_1/messages", None)]
     #[case::interactions("/v1beta/interactions", Some((Category::Llm, "/v1beta/interactions")))]
     #[case::interaction_read_does_not_count("/v1beta/interactions/abc", None)]
+    #[case::gemini_v1_interactions("/v1/interactions", Some((Category::Llm, "/v1/interactions")))]
+    #[case::gemini_v1_generate(
+        "/v1/models/gemini-pro:generateContent",
+        Some((Category::Llm, ":generateContent"))
+    )]
     #[case::comprehend_medical("/comprehendmedical", Some((Category::Llm, "/comprehendmedical")))]
     #[case::eu_jev_decision("/eu_jev/v1/systemone", Some((Category::Llm, "/eu_jev/v1/systemone")))]
     #[case::eu_jev_below_decision("/eu_jev/v1/systemone/extra", None)]

@@ -4,6 +4,7 @@ from decimal import Decimal
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import litellm
 import pytest
 from pydantic import BaseModel, ValidationError
 
@@ -1013,3 +1014,57 @@ def test_galileo_error_span_input_carries_the_request_functions_and_tools(
 
     assert output_text == "upstream 500"
     assert logged_input == expected_input
+
+
+_SCAN_QUESTION: Final = {"type": "text", "text": "What is in this scan?"}
+_SCAN_IMAGE: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+_SCAN_MESSAGES: Final = [{"role": "user", "content": [_SCAN_IMAGE, _SCAN_QUESTION]}]
+
+
+@pytest.mark.parametrize("strip", [True, False])
+@pytest.mark.parametrize(
+    "response_obj",
+    [
+        ModelResponse(choices=[Choices(message=Message(content="a scan", role="assistant"))]),
+        TextCompletionResponse(choices=[{"text": "a scan", "index": 0, "finish_reason": "stop"}]),
+        ResponsesAPIResponse(id="resp_1", created_at=0, output=[]),
+        {"choices": [{"message": {"role": "assistant", "content": "a scan"}}]},
+        None,
+    ],
+    ids=["chat", "text_completion", "responses", "dict", "no_response"],
+)
+def test_galileo_span_messages_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    galileo_v2_env: None, monkeypatch: pytest.MonkeyPatch, strip: bool, response_obj: object
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+
+    _, _, messages = GalileoObserve()._get_galileo_input_output_content(
+        kwargs={"messages": _SCAN_MESSAGES}, response_obj=response_obj
+    )
+
+    assert messages == ([{"role": "user", "content": [_SCAN_QUESTION]}] if strip else _SCAN_MESSAGES)
+
+
+@pytest.mark.parametrize("strip", [True, False])
+@pytest.mark.parametrize(
+    ("response_obj", "status_message"),
+    [(None, "provider refused"), (RerankResponse(id="rerank_1", results=[]), None)],
+    ids=["error", "rerank"],
+)
+def test_galileo_prompt_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    galileo_v2_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    strip: bool,
+    response_obj: object,
+    status_message: str | None,
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+
+    _, _, prompt = GalileoObserve()._get_galileo_input_output_content(
+        kwargs={"messages": _SCAN_MESSAGES},
+        response_obj=response_obj,
+        level="ERROR" if status_message else "DEFAULT",
+        status_message=status_message,
+    )
+
+    assert prompt == {"messages": [{"role": "user", "content": [_SCAN_QUESTION]}] if strip else _SCAN_MESSAGES}

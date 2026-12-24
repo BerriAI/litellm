@@ -4,7 +4,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Final, TypeAlias
+from typing import Final, Literal, TypeAlias
 
 import httpx
 from httpx._types import FileContent, RequestFiles
@@ -32,6 +32,7 @@ from litellm.types.videos.utils import (
     decode_video_id_with_provider,
     encode_video_id_with_provider,
 )
+from litellm.utils import get_model_info
 
 
 class FalAIVideoError(BaseLLMException):
@@ -50,6 +51,8 @@ class _ModelProfile:
     reference_key: str
     reference_as_list: bool
     default_duration: str | None = None
+    size_mapping: Literal["resolution_and_aspect_ratio", "resolution", "orientation"] = "resolution_and_aspect_ratio"
+    duration_suffix: str = ""
 
 
 _SEEDANCE_PROFILE: Final[_ModelProfile] = _ModelProfile(
@@ -103,6 +106,28 @@ _SEEDANCE_REFERENCE_PROFILE: Final[_ModelProfile] = replace(
     reference_key="image_urls",
     reference_as_list=True,
 )
+# https://fal.ai/models/tbc/mischief/mischief-1/image-to-video/llms.txt (2026-12-23)
+_MISCHIEF_1_PROFILE: Final[_ModelProfile] = _ModelProfile(
+    resolutions=frozenset({"480p", "720p"}),
+    resolution_tiers=((480, "480p"), (sys.maxsize, "720p")),
+    default_resolution="720p",
+    integer_duration=True,
+    reference_key="image_url",
+    reference_as_list=False,
+    default_duration="5",
+    size_mapping="resolution",
+)
+# https://fal.ai/models/tbc/mischief/mischief-2/image-to-video/llms.txt (2026-12-23)
+_MISCHIEF_2_PROFILE: Final[_ModelProfile] = _ModelProfile(
+    resolutions=frozenset(),
+    resolution_tiers=(),
+    default_resolution="768p",
+    integer_duration=True,
+    reference_key="image_url",
+    reference_as_list=False,
+    default_duration="5",
+    size_mapping="orientation",
+)
 _COST_MAP_RESOLUTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({"1440p": "2k", "2160p": "4k"})
 _QUEUE_NAMESPACES: Final[frozenset[str]] = frozenset(("workflows", "comfy"))
 _STATUS_MAP: Final[Mapping[str, str]] = MappingProxyType(
@@ -133,13 +158,24 @@ def _duration_value(value: object) -> str | None:
         return value
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
+    number: Final = value.strip().removesuffix("s") if isinstance(value, str) else value
     try:
-        return str(int(float(value)))
-    except (TypeError, ValueError):
+        return str(int(float(number)))
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
-def _profile_for_model(model: str) -> _ModelProfile:
+def _cost_map_entry(model: str) -> Mapping[str, object]:
+    try:
+        entry: Final[object] = get_model_info(model=model, custom_llm_provider=_FAL_AI_PROVIDER).get(
+            "provider_specific_entry"
+        )
+    except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped model
+        return MappingProxyType({})
+    return entry if isinstance(entry, Mapping) else MappingProxyType({})
+
+
+def _profile_from_model_name(model: str) -> _ModelProfile:
     if model.removeprefix("fal_ai/").removeprefix("fal-ai/").startswith("pixverse/"):
         return _PIXVERSE_PROFILE
     if model.startswith("minimax/h3/"):
@@ -150,10 +186,25 @@ def _profile_for_model(model: str) -> _ModelProfile:
         return _H3_MAX_PROFILE
     if model.startswith("luma/agent/ray/"):
         return _LUMA_RAY_PROFILE
+    if model.startswith(("tbc/mischief-1/", "tbc/mischief/mischief-1/")):
+        return _MISCHIEF_1_PROFILE
+    if model.startswith("tbc/mischief/mischief-2/"):
+        return _MISCHIEF_2_PROFILE
     takes_reference_list: Final = model.startswith(("bytedance/seedance-", "blackforestlabs/flux-3.1/")) and (
         model.endswith("/reference-to-video")
     )
     return _SEEDANCE_REFERENCE_PROFILE if takes_reference_list else _SEEDANCE_PROFILE
+
+
+def _profile_for_model(model: str) -> _ModelProfile:
+    profile: Final[_ModelProfile] = _profile_from_model_name(model)
+    entry: Final[Mapping[str, object]] = _cost_map_entry(model)
+    default_seconds: Final[object] = entry.get("fal_ai_default_duration_seconds")
+    return replace(
+        profile,
+        duration_suffix="s" if entry.get("fal_ai_uses_duration_seconds_suffix") is True else profile.duration_suffix,
+        default_duration=str(default_seconds) if type(default_seconds) is int else profile.default_duration,
+    )
 
 
 def _billed_resolution(resolution: object, profile: _ModelProfile) -> str | None:
@@ -206,10 +257,12 @@ def _size_params(size: object, profile: _ModelProfile) -> Mapping[str, str]:
     height: Final[int] = int(height_text)
     if width <= 0 or height <= 0:
         return MappingProxyType({})
+    if profile.size_mapping == "orientation":
+        return MappingProxyType({"aspect_ratio": "9:16" if height > width else "16:9"})
     reduced_gcd: Final[int] = math.gcd(width, height)
     aspect_ratio: Final[str] = f"{width // reduced_gcd}:{height // reduced_gcd}"
     resolution: Final[str] = _resolution_for_short_side(min(width, height), profile)
-    if aspect_ratio in _ALLOWED_ASPECT_RATIOS:
+    if profile.size_mapping == "resolution_and_aspect_ratio" and aspect_ratio in _ALLOWED_ASPECT_RATIOS:
         return MappingProxyType({"resolution": resolution, "aspect_ratio": aspect_ratio})
     return MappingProxyType({"resolution": resolution})
 
@@ -428,9 +481,17 @@ class FalAIVideoConfig(BaseVideoConfig):
         duration: Final[str | None] = _duration_value(seconds)
         if duration is None:
             raise ValueError("fal.ai seconds must be a numeric value")
+        if duration == "auto" and not profile.integer_duration:
+            return MappingProxyType({"duration": duration})
         if duration == "auto":
-            return MappingProxyType({}) if profile.integer_duration else MappingProxyType({"duration": duration})
-        return MappingProxyType({"duration": int(duration) if profile.integer_duration else duration})
+            return (
+                MappingProxyType({})
+                if profile.default_duration is None
+                else MappingProxyType({"duration": int(profile.default_duration)})
+            )
+        return MappingProxyType(
+            {"duration": int(duration) if profile.integer_duration else f"{duration}{profile.duration_suffix}"}
+        )
 
     def validate_environment(
         self,

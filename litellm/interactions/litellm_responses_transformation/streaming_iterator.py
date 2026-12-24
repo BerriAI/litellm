@@ -6,7 +6,11 @@ from collections import deque
 from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Final, cast
 
-from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params
+from litellm.litellm_core_utils.hidden_params import (
+    PricedAtStreamEnd,
+    RouterWrappedStream,
+    fireworks_provider_headers_hidden_params,
+)
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported, close_if_supported
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
@@ -28,7 +32,7 @@ from litellm.types.llms.openai import (
 )
 
 
-class LiteLLMResponsesInteractionsStreamingIterator:
+class LiteLLMResponsesInteractionsStreamingIterator(PricedAtStreamEnd, RouterWrappedStream):
     """
     Iterator that wraps Responses API streaming and transforms chunks to Interactions API format.
 

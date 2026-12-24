@@ -292,12 +292,7 @@ class OllamaConfig(BaseConfig):
         import litellm
         from litellm.secret_managers.main import get_secret_str
 
-        return (
-            os.environ.get("OLLAMA_API_KEY")
-            or litellm.api_key
-            or litellm.openai_key
-            or get_secret_str("OLLAMA_API_KEY")
-        )
+        return os.environ.get("OLLAMA_API_KEY") or litellm.api_key or get_secret_str("OLLAMA_API_KEY")
 
     def get_model_info(
         self,
