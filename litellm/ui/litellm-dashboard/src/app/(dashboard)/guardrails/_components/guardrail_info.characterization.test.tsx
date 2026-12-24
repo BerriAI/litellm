@@ -1,5 +1,5 @@
 import * as networking from "@/components/networking";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import GuardrailInfoView from "./guardrail_info";
@@ -38,6 +38,13 @@ const bedrockParams = {
       type: "nested",
       fields: {
         severity_threshold: { description: "Severity threshold", required: false, type: "number" },
+        limits: {
+          description: "Limits",
+          required: false,
+          type: "dict",
+          dict_key_options: ["email"],
+          dict_value_type: "number",
+        },
       },
     },
   },
@@ -111,6 +118,9 @@ describe("GuardrailInfoView update payload characterization", () => {
   });
 
   it("sends only guardrail_name and drops the empty litellm_params object", async () => {
+    vi.mocked(networking.getGuardrailInfo).mockResolvedValue(
+      guardrail({ guardrailIdentifier: "gr-abc", severity_threshold: 4, optional_params: { severity_threshold: 2 } }),
+    );
     const user = userEvent.setup({ delay: null });
     renderView();
     await openEditor(user);
@@ -311,6 +321,34 @@ describe("GuardrailInfoView update payload characterization", () => {
     expect(lastPayload()).toEqual({ litellm_params: { severity_threshold: 4 } });
   });
 
+  it("sends null when the user clears an optional number", async () => {
+    vi.mocked(networking.getGuardrailInfo).mockResolvedValue(
+      guardrail({ guardrailIdentifier: "gr-abc", severity_threshold: 4 }),
+    );
+    const user = userEvent.setup({ delay: null });
+    renderView();
+    await openEditor(user);
+
+    await user.clear(screen.getByPlaceholderText("Severity threshold"));
+    await saveChanges(user);
+
+    await waitFor(() => expect(lastPayload()).toEqual({ litellm_params: { severity_threshold: null } }));
+  });
+
+  it("saves an edit inside an optional dictionary", async () => {
+    vi.mocked(networking.getGuardrailInfo).mockResolvedValue(
+      guardrail({ guardrailIdentifier: "gr-abc", limits: { email: 2 } }),
+    );
+    const user = userEvent.setup({ delay: null });
+    renderView();
+    await openEditor(user);
+
+    fireEvent.change(await screen.findByPlaceholderText("Enter email value"), { target: { value: "5" } });
+    await saveChanges(user);
+
+    await waitFor(() => expect(lastPayload()).toEqual({ litellm_params: { limits: { email: 5 } } }));
+  });
+
   it("keeps a dotted nested provider field out of the payload entirely", async () => {
     vi.mocked(networking.getGuardrailProviderSpecificParams).mockResolvedValue(nestedProviderParams);
     const user = userEvent.setup({ delay: null });
@@ -327,7 +365,7 @@ describe("GuardrailInfoView update payload characterization", () => {
     expect(lastPayload()).toEqual({ litellm_params: { guardrailIdentifier: "gr-new" } });
   });
 
-  it("clears a stored nested param to null because no form field ever binds it", async () => {
+  it("preserves a stored nested param with no matching form field", async () => {
     vi.mocked(networking.getGuardrailProviderSpecificParams).mockResolvedValue(nestedProviderParams);
     vi.mocked(networking.getGuardrailInfo).mockResolvedValue(
       guardrail({ guardrailIdentifier: "gr-abc", tuning: { retries: 2 } }),
@@ -342,7 +380,7 @@ describe("GuardrailInfoView update payload characterization", () => {
     await saveChanges(user);
 
     await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
-    expect(lastPayload()).toEqual({ litellm_params: { guardrailIdentifier: "gr-new", tuning: null } });
+    expect(lastPayload()).toEqual({ litellm_params: { guardrailIdentifier: "gr-new" } });
   });
 
   it("sends an unnormalised numeric provider field as the raw string the input produced", async () => {
