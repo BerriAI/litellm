@@ -15249,7 +15249,9 @@ class _CallbackMetadataRecorder(CustomLogger):
         self.logged: Final = asyncio.Event()
         self.metadata: Final[list[Mapping[str, object]]] = []
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
         self.metadata.append(get_litellm_metadata_from_kwargs(kwargs))
         self.logged.set()
 
@@ -15258,7 +15260,7 @@ _USER_CONFIG_API_BASE: Final = "https://user-config.example/v1"
 _USER_CONFIG_DEPLOYMENT: Final = MappingProxyType(
     {
         "model_name": "user-config-chat",
-        "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "sk-caller", "api_base": _USER_CONFIG_API_BASE},
+        "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "<API_KEY>", "api_base": _USER_CONFIG_API_BASE},
     }
 )
 _OTHER_PRINCIPAL_METADATA: Final = MappingProxyType(
@@ -15481,7 +15483,7 @@ async def test_a_user_config_deployments_litellm_metadata_is_not_sent_to_the_pro
                 "model_name": "user-config-chat",
                 "litellm_params": {
                     "model": "openai/gpt-5.4-mini",
-                    "api_key": "sk-caller",
+                    "api_key": "<API_KEY>",
                     "api_base": _USER_CONFIG_API_BASE,
                     "litellm_metadata": {"deployment_note": "internal"},
                 },
