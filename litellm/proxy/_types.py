@@ -3204,7 +3204,8 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "stored under an affixed id is no longer read, so its budget and past spend stay on it, a JWT whose "
             "mapped id has no user row is handled like any JWT for an unknown user, and a key whose owner maps to an "
             "id with no user row is still served with its spend charged to that id. A key created for, or a JWT or "
-            "assertion sent with, an id SCIM deactivated is still refused, and so is a credential minted from one. "
+            "assertion sent with, an id SCIM deactivated is still refused, and so is a token exchanged or refreshed "
+            "from one, while a key or MCP connection it created as the mapped user keeps working. "
             "YAML only, and a value stored in the database is ignored."
         ),
     )

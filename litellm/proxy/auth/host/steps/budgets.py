@@ -240,7 +240,9 @@ class BudgetChecks:
 def _mapped_owner_id(token: UserAPIKeyAuth) -> str | None:
     from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # proxy_server imports this module
 
-    return None if token.user_id is None else proxy_config.mapped_user_id(token.user_id).user_id
+    if token.user_id is None or token.original_user_id is not None:
+        return token.user_id
+    return proxy_config.mapped_user_id(token.user_id).user_id
 
 
 async def proxy_budget_alert(

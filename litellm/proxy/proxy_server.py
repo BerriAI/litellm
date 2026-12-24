@@ -6312,16 +6312,20 @@ def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
 
 def _yaml_only_general_settings(
     yaml_settings: Mapping[str, object],
-) -> tuple[ClaudeCodeGatewaySettings, frozenset[str], object]:
+) -> tuple[ClaudeCodeGatewaySettings, frozenset[str], object, RustUserIdAffixes | None]:
     from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import validate_runtime_arns
 
     if REQUIRED_CUSTOMER_HEADERS_SETTING in yaml_settings:
         REQUIRED_CUSTOMER_HEADERS_ADAPTER.validate_python(yaml_settings[REQUIRED_CUSTOMER_HEADERS_SETTING])
     claude_gateway: Final = yaml_settings.get(CLAUDE_CODE_GATEWAY_SETTING)
+    affix_rules: Final = ConfigGeneralSettings.model_validate(
+        MappingProxyType({"strip_user_id_affixes": yaml_settings.get("strip_user_id_affixes")})
+    ).strip_user_id_affixes
     return (
         ClaudeCodeGatewaySettings.model_validate({} if claude_gateway is None else claude_gateway),
         validate_runtime_arns(yaml_settings.get("agentcore_caller_token_runtime_arns", [])),
         yaml_settings.get("skill_hub_refresh_tokens"),
+        RustUserIdAffixes([rule.model_dump() for rule in affix_rules]) if affix_rules else None,
     )
 
 
@@ -6575,11 +6579,8 @@ class ProxyConfig:
             self.claude_code_gateway,
             self.agentcore_caller_token_runtime_arns,
             self.skill_hub_refresh_tokens,
+            self.user_id_affixes,
         ) = _yaml_only_general_settings(yaml_settings)
-        affix_rules: Final = ConfigGeneralSettings.model_validate(
-            MappingProxyType({"strip_user_id_affixes": yaml_settings.get("strip_user_id_affixes")})
-        ).strip_user_id_affixes
-        self.user_id_affixes = RustUserIdAffixes([rule.model_dump() for rule in affix_rules]) if affix_rules else None
         for section, store in self._settings_stores.items():
             _reload_settings_store(section, store, config.get(section))
 
@@ -10118,6 +10119,7 @@ class ProxyConfig:
             self.claude_code_gateway,
             self.agentcore_caller_token_runtime_arns,
             self.skill_hub_refresh_tokens,
+            self.user_id_affixes,
         ) = _yaml_only_general_settings(_str_keyed(upload.content.get("general_settings")) or {})
         _bind_general_settings_store(self.settings)
         await self._apply_general_settings_side_effects(

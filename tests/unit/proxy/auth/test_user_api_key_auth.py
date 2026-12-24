@@ -1258,6 +1258,73 @@ async def test_a_session_token_minted_for_a_mapped_user_is_refused_once_the_id_i
 
 
 @pytest.mark.parametrize(
+    ("session_user_id", "sent_as", "expected"),
+    [("ext-a1", "ext-a1_example", "ext-a1"), ("a1", "ext-a1", ProxyErrorTypes.budget_exceeded)],
+    ids=["mapped_to_an_id_another_rule_still_matches", "mapped_to_the_user_over_budget"],
+)
+@pytest.mark.asyncio
+async def test_a_session_token_minted_for_a_mapped_user_is_held_to_that_users_own_per_model_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    session_user_id: str,
+    sent_as: str,
+    expected: ProxyErrorTypes | str,
+) -> None:
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import Litellm_EntityType
+    from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
+    from litellm.proxy.hooks.model_max_budget_limiter import (
+        PROXY_VirtualKeyModelMaxBudgetLimiter,
+        model_budget_spend_cache_key,
+    )
+
+    rules: Final = {"strip_user_id_affixes": [{"suffix": "_example"}, {"prefix": "ext-"}]}
+    budget: Final = {"gpt-4o": {"budget_limit": 1.0, "time_period": "1d"}}
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-mapped-session-budget")
+    session: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
+        user_info=LiteLLM_UserTable(user_id=session_user_id, user_role=LitellmUserRoles.INTERNAL_USER.value),
+        original_user_id=sent_as,
+    )
+    cache: Final = UserApiKeyCache()
+    for user_id in ("a1", "ext-a1", "ext-a1_example"):
+        cache.set_cache(
+            key=AuthObject.user(user_id),
+            value=LiteLLM_UserTable(user_id=user_id, spend=0, user_email="", model_max_budget=budget),
+        )
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    await limiter.dual_cache.async_set_cache(
+        key=model_budget_spend_cache_key(Litellm_EntityType.USER, "a1", "gpt-4o", "1d"), value=5.0
+    )
+    install_rust_auth_stores(monkeypatch)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "prisma_client", _NoMembershipRowPrisma())
+    monkeypatch.setattr(proxy_server, "general_settings", rules)
+    monkeypatch.setattr(proxy_server, "model_max_budget_limiter", limiter)
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": rules})
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+    body: Final = json.dumps({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}).encode()
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request: Final = StarletteRequest(
+        scope={
+            "type": "http",
+            "method": "POST",
+            "path": "/chat/completions",
+            "headers": [(b"content-type", b"application/json")],
+        },
+        receive=receive,
+    )
+
+    outcome: Final = await _key_auth_outcome(request, f"Bearer {session}")
+
+    assert (outcome.type if isinstance(outcome, ProxyException) else outcome.user_id) == expected
+
+
+@pytest.mark.parametrize(
     "general_settings",
     [{"strip_user_id_affixes": [{"suffix": "_example"}]}, {}],
     ids=["rule_set", "rule_unset"],

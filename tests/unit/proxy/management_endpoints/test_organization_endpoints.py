@@ -2502,6 +2502,62 @@ async def _add_org_members(
     )
 
 
+def _strip_affixes_from_member_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    loaded: Final = ProxyConfig()
+    loaded._load_yaml_settings_stores(
+        {"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}, {"prefix": "ext-"}]}}
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", loaded)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("user_id", "mapped_to"), (("q2_example", "q2"), ("ext-q3", "q3")))
+async def test_an_org_admin_cannot_add_a_new_user_under_an_id_a_strip_rule_maps_to_another_user(
+    monkeypatch: pytest.MonkeyPatch, user_id: str, mapped_to: str
+) -> None:
+    _strip_affixes_from_member_ids(monkeypatch)
+    tables: Final = _OrgMemberTables(users=())
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(
+            monkeypatch,
+            tables,
+            caller_role=LitellmUserRoles.ORG_ADMIN,
+            member={"role": "internal_user", "user_id": user_id},
+            max_budget_in_organization=5.0,
+        )
+
+    assert str(exc_info.value.code) == "403"
+    assert f"Use '{mapped_to}' instead" in str(exc_info.value.message)
+    assert (tables.users, tables.budgets, tables.memberships) == ((), (), ())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller_role", "user_id"),
+    (
+        (LitellmUserRoles.ORG_ADMIN, "q4"),
+        (LitellmUserRoles.ORG_ADMIN, "known_example"),
+        (LitellmUserRoles.PROXY_ADMIN, "q2_example"),
+    ),
+    ids=("unmapped_new_id", "existing_affixed_user", "proxy_admin_new_affixed_id"),
+)
+async def test_org_member_add_still_adds_a_user_a_strip_rule_leaves_or_already_has_or_a_proxy_admin_names(
+    monkeypatch: pytest.MonkeyPatch, caller_role: LitellmUserRoles, user_id: str
+) -> None:
+    _strip_affixes_from_member_ids(monkeypatch)
+    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="known_example"),))
+
+    response: Final = await _add_org_members(
+        monkeypatch, tables, caller_role=caller_role, member={"role": "internal_user", "user_id": user_id}
+    )
+
+    assert [membership.user_id for membership in response.updated_organization_memberships] == [user_id]
+    assert sorted(user.user_id for user in tables.users) == sorted({"known_example", user_id})
+
+
 @pytest.mark.asyncio
 async def test_only_a_proxy_admin_adds_an_existing_user_by_email(monkeypatch: pytest.MonkeyPatch) -> None:
     tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1", user_email="known@example.com"),))

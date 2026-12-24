@@ -2830,6 +2830,39 @@ async def test_enrich_failure_metadata_with_full_key_lookup():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_owner", "charged"),
+    (
+        ("a1_example", {"user_api_key_user_id": "a1", "user_api_key_original_user_id": "a1_example"}),
+        ("b1", {"user_api_key_user_id": "b1"}),
+    ),
+    ids=("owner_a_strip_rule_maps", "owner_no_rule_matches"),
+)
+async def test_failure_metadata_charges_a_looked_up_key_to_the_user_its_owner_maps_to(
+    stored_owner: str, charged: dict[str, str]
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    loaded = ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+    key_obj = MagicMock(key_alias="k", user_id=stored_owner, team_id=None, org_id=None, project_id=None)
+
+    with (
+        patch("litellm.proxy.proxy_server.proxy_config", loaded),
+        patch(
+            "litellm.proxy.hooks.proxy_track_cost_callback.get_key_object",
+            new_callable=AsyncMock,
+            return_value=key_obj,
+        ),
+    ):
+        result = await ProxyDBLogger._enrich_failure_metadata_with_key_info(
+            {"user_api_key": "hashed_key", "user_api_key_alias": None, "user_api_key_user_id": None}
+        )
+
+    assert {k: v for k, v in result.items() if k in ("user_api_key_user_id", "user_api_key_original_user_id")} == charged
+
+
+@pytest.mark.asyncio
 async def test_enrich_remembers_a_key_missing_from_the_db_for_the_auth_cache_ttl():
     """
     A custom_auth identity is not a stored virtual key. Its lookup miss must not reach the database again on every

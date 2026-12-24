@@ -3755,6 +3755,32 @@ async def test_bucket_config_reload_switches_the_skills_hub_refresh_token(monkey
     }
 
 
+@pytest.mark.parametrize(
+    ("reloaded_rules", "expected"),
+    [
+        ([{"suffix": "_example"}, {"prefix": "ext-"}], ("a1", "a1")),
+        (None, ("a1_example", "ext-a1")),
+    ],
+    ids=["rule_added", "rules_removed"],
+)
+@pytest.mark.asyncio
+async def test_bucket_config_reload_maps_user_ids_with_the_reloaded_strip_user_id_affixes(
+    monkeypatch: pytest.MonkeyPatch,
+    reloaded_rules: list[dict[str, str]] | None,
+    expected: tuple[str, str],
+) -> None:
+    bucket: Final = _FakeBucket({**_LUNA_V1, "general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = {
+        **_LUNA_V1,
+        "general_settings": {} if reloaded_rules is None else {"strip_user_id_affixes": reloaded_rules},
+    }
+
+    await proxy_config.reload_bucket_config_models()
+
+    assert (proxy_config.mapped_user_id("a1_example").user_id, proxy_config.mapped_user_id("ext-a1").user_id) == expected
+
+
 @pytest.mark.asyncio
 async def test_bucket_config_reload_warns_that_a_router_redis_change_needs_a_restart(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
