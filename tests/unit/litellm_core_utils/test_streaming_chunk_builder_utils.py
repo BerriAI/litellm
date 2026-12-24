@@ -3613,3 +3613,70 @@ def test_rebuilt_gemini_stream_keeps_every_signature_and_the_whole_server_side_t
             }
         ],
     }
+
+
+def _logprob_entry(token: str, logprob: float) -> dict[str, object]:
+    return {"token": token, "logprob": logprob, "bytes": None, "top_logprobs": []}
+
+
+def _logprobs_chunk(index: int, token: str, logprobs: object) -> dict[str, object]:
+    choice: Final = {
+        "index": index,
+        "delta": {"role": "assistant", "content": token},
+        "logprobs": logprobs,
+        "finish_reason": None,
+    }
+    return {"id": "1", "object": "chat.completion.chunk", "created": 1, "model": "gpt-4o", "choices": [choice]}
+
+
+def test_rebuilt_chat_stream_keeps_the_logprobs_of_every_chunk() -> None:
+    rebuilt: Final = stream_chunk_builder(
+        [
+            _logprobs_chunk(0, "Yes", {"content": [_logprob_entry("Yes", -0.1)]}),
+            _logprobs_chunk(0, " sure", {"content": [_logprob_entry(" sure", -0.7)]}),
+            _logprobs_chunk(0, "", None),
+        ]
+    )
+
+    assert rebuilt.choices[0].message.content == "Yes sure"
+    assert rebuilt.choices[0].logprobs.model_dump() == {
+        "content": [_logprob_entry("Yes", -0.1), _logprob_entry(" sure", -0.7)],
+        "refusal": None,
+    }
+
+
+def test_rebuilt_chat_stream_keeps_each_choice_its_own_logprobs() -> None:
+    rebuilt: Final = stream_chunk_builder(
+        [
+            _logprobs_chunk(0, "Yes", {"content": [_logprob_entry("Yes", -0.1)]}),
+            _logprobs_chunk(1, "No", {"content": [_logprob_entry("No", -0.9)]}),
+            _logprobs_chunk(0, " sure", {"content": [_logprob_entry(" sure", -0.7)]}),
+        ]
+    )
+
+    assert [choice.logprobs.model_dump()["content"] for choice in rebuilt.choices] == [
+        [_logprob_entry("Yes", -0.1), _logprob_entry(" sure", -0.7)],
+        [_logprob_entry("No", -0.9)],
+    ]
+
+
+def test_rebuilt_chat_stream_joins_refusal_logprobs() -> None:
+    rebuilt: Final = stream_chunk_builder(
+        [
+            _logprobs_chunk(0, "", {"content": None, "refusal": [_logprob_entry("I", -0.2)]}),
+            _logprobs_chunk(0, "", {"content": None, "refusal": [_logprob_entry(" can't", -0.3)]}),
+        ]
+    )
+
+    assert rebuilt.choices[0].logprobs.model_dump() == {
+        "content": None,
+        "refusal": [_logprob_entry("I", -0.2), _logprob_entry(" can't", -0.3)],
+    }
+
+
+@pytest.mark.parametrize("logprobs", [None, {"content": []}, {"content": None}])
+def test_rebuilt_chat_stream_without_token_logprobs_has_no_logprobs(logprobs: object) -> None:
+    rebuilt: Final = stream_chunk_builder([_logprobs_chunk(0, "Yes", logprobs), _logprobs_chunk(0, " sure", logprobs)])
+
+    assert rebuilt.choices[0].message.content == "Yes sure"
+    assert getattr(rebuilt.choices[0], "logprobs", None) is None
