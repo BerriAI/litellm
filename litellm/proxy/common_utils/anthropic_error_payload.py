@@ -36,7 +36,8 @@ ANTHROPIC_MESSAGES_ROUTES: Final[frozenset[str]] = frozenset(
     }
 )
 ANTHROPIC_PASS_THROUGH_PREFIX: Final = "/anthropic/"
-ANTHROPIC_VERSIONED_ROUTES: Final = frozenset({"/v1/models", "/models", "/claude_code_gateway/v1/models", "/v1/skills"})
+ANTHROPIC_SKILLS_ROUTE: Final = "/v1/skills"
+ANTHROPIC_MODEL_ROUTES: Final = frozenset({"/v1/models", "/models", "/claude_code_gateway/v1/models"})
 PROXY_ERROR_TYPE_BY_STATUS: Final[Mapping[int, AnthropicErrorType]] = MappingProxyType(
     {**ANTHROPIC_ERROR_TYPE_MAP, 402: "billing_error", 409: "conflict_error", 504: "timeout_error"}
 )
@@ -49,6 +50,10 @@ def proxy_error_type(status_code: int) -> AnthropicErrorType:
     if status_code == status.HTTP_408_REQUEST_TIMEOUT or not 400 <= status_code < 500:
         return "api_error"
     return "invalid_request_error"
+
+
+def _is_at_or_under(route: str, root: str) -> bool:
+    return route == root or route.startswith(f"{root}/")
 
 
 def _is_root_or_one_item_under(route: str, root: str) -> bool:
@@ -64,7 +69,9 @@ def uses_anthropic_error_envelope(request: Request) -> bool:
         return True
     if "anthropic-version" not in request.headers or is_google_native_model_route(route):
         return False
-    return any(_is_root_or_one_item_under(route, root) for root in ANTHROPIC_VERSIONED_ROUTES)
+    return _is_root_or_one_item_under(route, ANTHROPIC_SKILLS_ROUTE) or any(
+        _is_at_or_under(route, root) for root in ANTHROPIC_MODEL_ROUTES
+    )
 
 
 def route_error_content(
@@ -78,8 +85,10 @@ def route_error_content(
     return content if request_id is None else {**content, "request_id": request_id}
 
 
-def anthropic_error_status_code(exc: ProxyException) -> int:
-    if isinstance(exc, ModelAccessDeniedProxyException):
+def anthropic_error_status_code(exc: ProxyException, route: str) -> int:
+    if isinstance(exc, ModelAccessDeniedProxyException) and not _is_root_or_one_item_under(
+        route, ANTHROPIC_SKILLS_ROUTE
+    ):
         return status.HTTP_404_NOT_FOUND
     return http_response_status(exc.code) or status.HTTP_500_INTERNAL_SERVER_ERROR
 
@@ -170,7 +179,7 @@ def _anthropic_json_response(
         general_settings_view,
     )
 
-    status_code: Final = anthropic_error_status_code(exc)
+    status_code: Final = anthropic_error_status_code(exc, get_request_route(request))
     _close_dangling_otel_server_span(request, status_code, exc=exc)
     content: Final = build_content(exc, status_code, request.headers.get("x-request-id"), general_settings_view())
     return JSONResponse(status_code=status_code, content=content, headers=sendable_headers(exc.headers))
