@@ -209,10 +209,11 @@ def billed_base_model(
     if get_provider_for_cost_calc(model, custom_llm_provider) != "bedrock":
         return base_model
     from litellm.llms.bedrock.application_inference_profile import found_profile_pricing_models
-    from litellm.llms.bedrock.common_utils import strip_bedrock_routing_prefix
+    from litellm.llms.bedrock.common_utils import BEDROCK_CONVERSE_ROUTE_PREFIX, strip_bedrock_routing_prefix
 
     profile: Final = strip_bedrock_routing_prefix(model)
-    if not unpriced_bedrock_arn(profile):
+    spellings: Final = (profile, f"{BEDROCK_CONVERSE_ROUTE_PREFIX}{profile}")
+    if any(_bedrock_cost_registration(name) is not None or not unpriced_bedrock_arn(name) for name in spellings):
         return base_model
     priced: Final = (
         candidate for candidate in found_profile_pricing_models(profile) if _resolves_to_rates(candidate, "bedrock")

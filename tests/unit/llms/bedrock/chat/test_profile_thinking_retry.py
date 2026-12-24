@@ -753,6 +753,39 @@ def test_profile_with_no_base_model_is_billed_as_the_profile_it_was_copied_from(
     assert retried == pytest.approx(named)
 
 
+@pytest.mark.parametrize(
+    "registered_as",
+    [
+        HAIKU_PROFILE_ARN,
+        f"bedrock/{HAIKU_PROFILE_ARN}",
+        f"bedrock/converse/{HAIKU_PROFILE_ARN}",
+        f"converse/{HAIKU_PROFILE_ARN}",
+    ],
+)
+def test_profile_lookup_never_outprices_a_price_registered_for_the_profile(
+    router: respx.MockRouter, registered_as: str
+) -> None:
+    _bedrock(router)
+    profile: Final = f"bedrock/converse/{HAIKU_PROFILE_ARN}"
+    _cost(profile, BUDGET_THINKING)
+    litellm.register_model(
+        {
+            registered_as: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.5,
+                "output_cost_per_token": 0.25,
+            }
+        }
+    )
+    try:
+        registered_price: Final = _cost(profile, {})
+    finally:
+        litellm.model_cost.pop(registered_as, None)
+
+    assert registered_price == pytest.approx(0.5 + 0.25)
+
+
 def test_profile_lookup_never_outprices_the_deployment_price_or_base_model_or_the_profile_row(
     router: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

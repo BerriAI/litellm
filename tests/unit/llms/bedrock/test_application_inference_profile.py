@@ -29,6 +29,7 @@ from litellm.llms.bedrock.application_inference_profile import (
     aclaude_model_behind_profile,
     claude_model_behind_profile,
     found_claude_profile_model,
+    found_profile_pricing_models,
 )
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
@@ -522,6 +523,42 @@ def test_a_control_plane_endpoint_answer_is_not_shared_with_callers_of_the_regio
     assert (shared_after_the_gateway, regional_answer) == (None, HAIKU_5_5)
     assert found_claude_profile_model(HAIKU_PROFILE_ARN, worker.found_models) == HAIKU_5_5
     assert worker.control_plane.call_count == 2
+
+
+def _control_plane_listing(*regions: str) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        listed: Final = [{"modelArn": f"arn:aws:bedrock:{region}::foundation-model/{HAIKU_5_5}"} for region in regions]
+        return httpx.Response(200, json={"models": listed})
+
+    return answer
+
+
+@pytest.mark.parametrize(
+    ("regions", "priced_as"),
+    [
+        pytest.param(("us-east-1",), (HAIKU_5_5,), id="copy_of_the_model"),
+        pytest.param(("", "us-east-1"), (f"global.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_global"),
+        pytest.param(("us-east-1", "us-east-2", "us-west-2"), (f"us.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_us"),
+        pytest.param(("eu-central-1", "eu-west-1", "eu-west-3"), (f"eu.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_eu"),
+        pytest.param(("ca-central-1", "ca-west-1"), (f"ca.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_ca"),
+        pytest.param(("us-gov-east-1", "us-gov-west-1"), (f"us-gov.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_us_gov"),
+        pytest.param(("ap-northeast-1", "ap-northeast-3"), (f"jp.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_jp"),
+        pytest.param(("ap-southeast-2", "ap-southeast-4"), (f"au.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_au"),
+        pytest.param(("ap-south-1", "ap-south-2"), (f"in.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_in"),
+        pytest.param(
+            ("ap-northeast-1", "ap-south-1", "ap-southeast-1"), (f"apac.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_apac"
+        ),
+        pytest.param(("us-east-1", "eu-west-1"), (HAIKU_5_5,), id="regions_in_two_geographies"),
+    ],
+)
+def test_found_profile_is_priced_as_the_profile_its_listed_regions_show_it_was_copied_from(
+    regions: tuple[str, ...], priced_as: tuple[str, ...]
+) -> None:
+    worker: Final = _worker(_control_plane_listing(*regions))
+
+    worker.resolve()
+
+    assert found_profile_pricing_models(f"bedrock/converse/{HAIKU_PROFILE_ARN}", worker.found_models) == priced_as
 
 
 @pytest.mark.parametrize("route", ["", "converse/", "bedrock/", "bedrock/converse/"])
