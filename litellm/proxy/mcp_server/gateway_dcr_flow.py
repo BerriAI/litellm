@@ -2093,6 +2093,7 @@ async def _unreplayed_proof(
         url=f"{get_request_base_url(request)}{route}",
         now=datetime.now(timezone.utc).timestamp(),
         access_token=access_token,
+        websocket_upgrade=request.url.scheme in ("ws", "wss"),
     )
     if proof is None:
         return "invalid"

@@ -120,7 +120,7 @@
 {{- range $gatewayPrefixGroups -}}
 {{- $gatewayPrefixes = concat $gatewayPrefixes . -}}
 {{- end -}}
-{{- $gatewayExactPaths := list "/test" "/debug/memory/summary" "/eu_jev/v1/systemone" -}}
+{{- $gatewayExactPaths := list "/test" "/debug/memory/summary" "/eu_jev/v1/systemone" "/soniox" -}}
 {{/*
   /test is gateway-only as an EXACT path (GATEWAY_EXACT_PATHS), but its
   children /test/connection and /test/tools/list are MCP-server management

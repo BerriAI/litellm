@@ -53,6 +53,7 @@ def test_a_valid_proof_answers_the_thumbprint_of_the_key_that_signed_it():
         ("http://llm.example.com/v1/responses", "https://other.example.com/v1/responses", False),
         ("http://llm.example.com/v1/responses", "https://llm.example.com/v1/models", False),
         ("http://llm.example.com/v1/responses", "https://llm.example.com:8443/v1/responses", False),
+        ("http://llm.example.com/v1/responses", "ws://llm.example.com/v1/responses", False),
     ],
 )
 def test_a_server_behind_a_tls_ending_proxy_accepts_only_the_https_form_of_its_own_url(server_url, proof_url, accepted):
@@ -155,12 +156,21 @@ async def test_a_key_bound_credential_authenticates_only_with_a_proof_from_its_k
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "fixed_model"), [("/soniox", True), ("/v1/realtime", False)])
 @pytest.mark.parametrize(
     ("websocket_scheme", "proof_scheme", "accepted"),
-    [("ws", "http", True), ("wss", "https", True), ("wss", "http", False)],
+    [
+        ("ws", "http", True),
+        ("ws", "ws", True),
+        ("ws", "wss", True),
+        ("wss", "https", True),
+        ("wss", "wss", True),
+        ("wss", "http", False),
+        ("wss", "ws", False),
+    ],
 )
-async def test_fixed_websocket_accepts_dpop_proof_for_http_upgrade(
-    monkeypatch: pytest.MonkeyPatch, websocket_scheme: str, proof_scheme: str, accepted: bool
+async def test_websocket_upgrade_accepts_dpop_proof_for_its_http_or_ws_url(
+    monkeypatch: pytest.MonkeyPatch, path: str, fixed_model: bool, websocket_scheme: str, proof_scheme: str, accepted: bool
 ) -> None:
     credential: Final = "sk-dpop-websocket-key"
     token: Final = hash_token(credential)
@@ -178,7 +188,6 @@ async def test_fixed_websocket_accepts_dpop_proof_for_http_upgrade(
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", key_cache)
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
     monkeypatch.delenv("PROXY_BASE_URL", raising=False)
-    path: Final = "/soniox"
     proof: Final = dpop_proof(method="GET", url=f"{proof_scheme}://llm.example.com{path}", access_token=credential)
 
     async def receive() -> NoReturn:
@@ -206,11 +215,11 @@ async def test_fixed_websocket_accepts_dpop_proof_for_http_upgrade(
     if not accepted:
         with pytest.raises(HTTPException) as rejected:
             await user_api_key_auth_websocket_for_model(
-                websocket, "soniox-rt", fixed_model=True, close_on_auth_error=False
+                websocket, "soniox-rt", fixed_model=fixed_model, close_on_auth_error=False
             )
         assert rejected.value.status_code == 401
         return
     authorized: Final = await user_api_key_auth_websocket_for_model(
-        websocket, "soniox-rt", fixed_model=True, close_on_auth_error=False
+        websocket, "soniox-rt", fixed_model=fixed_model, close_on_auth_error=False
     )
     assert authorized.api_key == token
