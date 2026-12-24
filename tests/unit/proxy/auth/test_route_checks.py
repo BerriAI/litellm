@@ -3291,6 +3291,22 @@ def test_route_in_additional_public_routes_warns_once_about_a_malformed_value(
     assert "must be a list of route strings" in warnings[0].getMessage()
 
 
+@pytest.mark.parametrize("general_settings", [{}, {"public_routes": None}, {"public_routes": ["/models*"]}])
+def test_route_in_additional_public_routes_logs_nothing_for_an_unset_or_valid_value(
+    general_settings: dict[str, object], caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", general_settings),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        caplog.at_level("WARNING", logger="LiteLLM Proxy"),
+    ):
+        route_in_additonal_public_routes("/api/users")
+
+    assert not [record for record in caplog.records if "public_routes" in record.getMessage()]
+
+
 def test_internal_user_can_access_key_reset_spend_route():
     """
     Regression test: team admins (role=internal_user) should pass the route-level
