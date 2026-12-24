@@ -79,20 +79,23 @@ def ui_container() -> Iterator[tuple[str, str]]:
     yield from _run_ui_container()
 
 
-@pytest.fixture()
-def ui_container_with_operator_server_tokens(tmp_path: Path) -> Iterator[tuple[str, str]]:
+@pytest.fixture(params=["\nhttp {\n", "    server_name _;\n"], ids=["http-block", "server-block"])
+def ui_container_with_operator_server_tokens(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> Iterator[tuple[str, str]]:
     """The UI container with the shipped config patched the way a derived image patches it.
 
     Operators hid the nginx version before the image did by adding their own
-    ``server_tokens off;`` to the ``http`` block of the shipped config.
+    ``server_tokens off;`` to the ``http`` or ``server`` block of the shipped config.
     """
     assert IMAGE is not None
+    anchor: Final[str] = request.param
     shipped: Final = _docker(
         "run", "--rm", "--entrypoint", "cat", IMAGE, "/etc/nginx/nginx.conf"
     ).stdout
-    assert "\nhttp {\n" in shipped, f"the shipped nginx.conf has no http block to patch:\n{shipped[:500]}"
+    assert anchor in shipped, f"the shipped nginx.conf has no {anchor!r} to patch after:\n{shipped[:500]}"
     patched: Final = tmp_path / "nginx.conf"
-    patched.write_text(shipped.replace("\nhttp {\n", "\nhttp {\n  server_tokens off;\n", 1))
+    patched.write_text(shipped.replace(anchor, f"{anchor}  server_tokens off;\n", 1))
     patched.chmod(0o644)
     yield from _run_ui_container("--volume", f"{patched}:/etc/nginx/nginx.conf:ro")
 
