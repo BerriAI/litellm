@@ -362,6 +362,48 @@ print(factorial(5))  # Output: 120
         assert blocks[0][2] == "py"
         assert blocks[0][5] == "block"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("input_type", ["request", "response"])
+    @pytest.mark.parametrize(
+        "text",
+        [
+            '{"summary": "Disk is full.\\nDelete old logs."}',
+            r"Summarize C:\new\report.txt",
+            r"explain what this code does: ```text\r\nhello\n```",
+        ],
+    )
+    async def test_allowed_text_keeps_its_backslash_sequences(self, text, input_type):
+        guardrail = BlockCodeExecutionGuardrail(guardrail_name="test", blocked_languages=["python"])
+        result = await guardrail.apply_guardrail(
+            inputs={"texts": [text]},
+            request_data={"model": "gpt-4", "metadata": {}},
+            input_type=input_type,
+        )
+        assert result["texts"] == [text]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("newline", [r"\n", r"\r\n", r"\r"])
+    async def test_mask_changes_only_the_code_block_when_newlines_are_escaped(self, newline):
+        guardrail = BlockCodeExecutionGuardrail(guardrail_name="test", blocked_languages=["python"], action="mask")
+        code = f"```python{newline}print(1){newline}```"
+        allowed = f"```text{newline}hello{newline}```"
+        result = await guardrail.apply_guardrail(
+            inputs={"texts": [f'{{"a": "one{newline}{code}{newline}two", "b": "{allowed}"}}']},
+            request_data={"model": "gpt-4", "metadata": {}},
+            input_type="response",
+        )
+        assert result["texts"] == [f'{{"a": "one{newline}[CODE_BLOCK_REDACTED]{newline}two", "b": "{allowed}"}}']
+
+    @pytest.mark.asyncio
+    async def test_untagged_block_with_escaped_newlines_is_blocked_when_all_languages_are(self):
+        guardrail = BlockCodeExecutionGuardrail(guardrail_name="test", blocked_languages=[])
+        with pytest.raises(HTTPException):
+            await guardrail.apply_guardrail(
+                inputs={"texts": [r"```\nrm -rf /\n```"]},
+                request_data={"model": "gpt-4", "metadata": {}},
+                input_type="response",
+            )
+
     # ---- Tests for response-side blocking with detect_execution_intent=True ----
 
     @pytest.mark.asyncio
