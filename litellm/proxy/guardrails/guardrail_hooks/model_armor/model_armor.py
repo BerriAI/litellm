@@ -1175,15 +1175,16 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         inputs: GenericGuardrailAPIInputs,
         request_data: Mapping[str, object],
         input_type: Literal["request", "response"],
-        texts: str,
+        texts: tuple[str, ...],
     ) -> str:
         if input_type == "request":
             messages: Final = inputs.get("structured_messages")
-            return (get_last_user_message(messages) or "") if messages else texts
+            return (get_last_user_message(messages) or "") if messages else "\n".join(texts)
         response: Final = request_data.get("response")
-        if isinstance(response, (litellm.ModelResponse, ResponsesAPIResponse)):
-            return self._response_content(response)
-        return texts
+        if not inputs.get("tool_calls") or not isinstance(response, (litellm.ModelResponse, ResponsesAPIResponse)):
+            return "\n".join(texts)
+        reply: Final = self._response_content(response)
+        return "\n".join((reply, *(text for text in texts if text not in reply)))
 
     def _extract_streaming_content(self, assembled_response: object) -> str:
         """Text to scan from an assembled stream, for every endpoint shape this hook serves."""
@@ -1476,11 +1477,10 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
     ) -> GenericGuardrailAPIInputs:
         logging_only: Final = self._event_hook_is_event_type(GuardrailEventHooks.logging_only)
         unique_texts: Final = tuple(dict.fromkeys(text for text in inputs.get("texts") or () if text.strip()))
-        texts: Final = "\n".join(unique_texts)
         content: Final = (
-            self._logged_content(inputs, request_data, input_type, texts)
+            self._logged_content(inputs, request_data, input_type, unique_texts)
             if logging_only and not effective_scan_only_tool_results_for_guardrail(self)
-            else texts
+            else "\n".join(unique_texts)
         )
         if not content:
             return inputs

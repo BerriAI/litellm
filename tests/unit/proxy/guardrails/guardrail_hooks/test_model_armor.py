@@ -10,7 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import httpx
 import pytest
 from fastapi import HTTPException
-from openai.types.responses import ResponseFunctionToolCall
+from openai.types.responses import ResponseFunctionToolCall, ResponseReasoningItem
+from openai.types.responses.response_reasoning_item import Summary
 
 import litellm
 import litellm.types.utils
@@ -5717,6 +5718,61 @@ async def test_logging_only_scans_responses_api_tool_calls_like_post_call():
         {"userPromptData": {"text": "latest question"}},
         *enforced,
     ]
+
+
+@pytest.mark.asyncio
+async def test_logging_only_keeps_the_reasoning_summary_scan_next_to_a_tool_call_reply():
+    response: Final = ResponsesAPIResponse(
+        id="resp-1",
+        created_at=1700000000,
+        output=[
+            ResponseReasoningItem(
+                id="rs_1", type="reasoning", summary=[Summary(type="summary_text", text="the hidden plan")]
+            ),
+            ResponseFunctionToolCall(
+                type="function_call", call_id="call_1", name="send_email", arguments='{"body": "secret plan"}'
+            ),
+        ],
+    )
+    handler: Final = _FakeArmorHandler([_clean_armor_response()] * 3)
+    observing: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-logging",
+        event_hook=GuardrailEventHooks.logging_only,
+        async_handler=handler,
+        access_token_provider=_async_token_provider,
+    )
+    kwargs: Final = {key: value for key, value in _logged_kwargs().items() if key != "messages"} | {"input": "hello"}
+
+    await observing.async_logging_hook(kwargs=kwargs, result=response, call_type="aresponses")
+
+    reply_scans: Final = [
+        cast(dict[str, dict[str, str]], call)["modelResponseData"]["text"]
+        for call in handler.calls
+        if "modelResponseData" in call
+    ]
+    assert sum("the hidden plan" in scan for scan in reply_scans) == 1
+    assert sum("secret plan" in scan for scan in reply_scans) == 1
+
+
+@pytest.mark.asyncio
+async def test_logging_only_reply_scan_keeps_a_given_text_the_post_call_content_lacks():
+    observing: Final = _logging_only_guardrail()
+    reply: Final = _send_email_reply("sending it now")
+
+    await observing.apply_guardrail(
+        inputs={"texts": ["sending it now", "text outside the reply"], "tool_calls": [{"id": "call_1"}]},
+        request_data={"metadata": {}, "response": reply},
+        input_type="response",
+    )
+
+    (scan,) = cast(_FakeArmorHandler, observing.async_handler).calls
+    text: Final = cast(dict[str, dict[str, str]], scan)["modelResponseData"]["text"]
+    assert text.count("sending it now") == 1
+    assert "secret plan" in text
+    assert text.endswith("\ntext outside the reply")
 
 
 @pytest.mark.asyncio

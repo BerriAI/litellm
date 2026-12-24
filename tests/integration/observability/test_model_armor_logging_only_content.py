@@ -2,6 +2,7 @@ import json
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Final
 
@@ -82,10 +83,10 @@ def _config(observe_url: str, enforce_url: str, root: Path) -> Path:
 
 
 def _scans(wire: Wire) -> tuple[Scan, ...]:
-    payloads: Final = tuple(
+    payloads: Final = (
         json.loads(request.body) for request in wire.drain() if not request.target.startswith(TOKEN_PATH)
     )
-    return tuple(sorted((field, body["text"]) for payload in payloads for field, body in payload.items()))
+    return tuple(sorted((field, body["text"]) for field, body in chain.from_iterable(map(dict.items, payloads))))
 
 
 @dataclass(frozen=True, slots=True)
