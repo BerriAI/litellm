@@ -324,11 +324,6 @@ class RouteChecks:
                         ):
                             return True
 
-                        # Method-aware carve-out: allow GET on the read-only
-                        # skill hub catalog routes so virtual keys with
-                        # allowed_routes=["llm_api_routes"] can discover skills.
-                        # The GET handlers scope results to the caller's visible
-                        # skills, and writes on the same paths stay blocked.
                         if RouteChecks._is_method_scoped_route(
                             route, request, _METHOD_SCOPED_ROUTE_GROUPS["skill_hub_catalog_routes"]
                         ):
