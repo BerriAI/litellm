@@ -1,5 +1,8 @@
 """Unit tests for internal-call metadata forwarding: budget-reservation stripping and origin stamping."""
 
+import copy
+from typing import Final
+
 from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY, MANAGED_BACKGROUND_RESPONSE_METADATA_KEY
 from litellm.litellm_core_utils.internal_call_metadata import (
     forwarded_internal_call_metadata,
@@ -32,6 +35,45 @@ def test_forwarded_metadata_strips_reservation_everywhere_and_stamps_origin():
     assert result["user_api_key_auth"] == {"api_key": "sk-hash"}
     assert result["routing_decision"] == {"router_model_name": "my-router"}
     assert PARENT["user_api_key_auth"]["budget_reservation"] is not None
+
+
+LOG_RECORD_IDS: Final = {
+    "generation_id": "gen-1",
+    "id": "run-1",
+    "run_id": "run-1",
+    "parent_run_id": "run-0",
+    "dotted_order": "20261223T000000000000Zrun-0.20261223T000000000001Zrun-1",
+    "span_id": "span-1",
+    "step_id": "step-1",
+    "gcs_log_id": "log-1",
+}
+
+TRACE_CONTEXT: Final = {
+    "trace_id": "trace-1",
+    "existing_trace_id": "trace-0",
+    "parent_observation_id": "obs-0",
+    "session_id": "session-1",
+    "tags": ["prod"],
+}
+
+
+def test_forwarded_metadata_drops_the_parents_log_record_ids_and_keeps_its_trace():
+    parent: Final = {**PARENT, **LOG_RECORD_IDS, **TRACE_CONTEXT}
+    parent_before: Final = copy.deepcopy(parent)
+
+    result: Final = forwarded_internal_call_metadata(parent, "autorouter_classifier")
+
+    assert result == {
+        **TRACE_CONTEXT,
+        "user_api_key": "sk-hash",
+        "user_api_key_hash": "sk-hash",
+        "user_api_key_team_id": "team-1",
+        "user_api_key_auth": {"api_key": "sk-hash"},
+        "routing_decision": {"router_model_name": "my-router"},
+        "headers": {"x-request-id": "abc"},
+        INTERNAL_CALL_ORIGIN_METADATA_KEY: "autorouter_classifier",
+    }
+    assert parent == parent_before
 
 
 def test_forwarded_metadata_empty_parent_stays_unstamped():

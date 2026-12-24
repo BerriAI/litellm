@@ -1,3 +1,5 @@
+import copy
+from typing import Final
 from unittest.mock import MagicMock
 
 
@@ -65,6 +67,35 @@ def test_build_metadata_handles_none_and_does_not_mutate_input():
     assert md == {"user_api_key": "sk-x", "semantic-cache-embedding": True}
     assert original == {"user_api_key": "sk-x"}
     assert build_router_embedding_metadata(None) == {"semantic-cache-embedding": True}
+
+
+def test_build_metadata_drops_log_record_ids_and_keeps_trace_and_identity():
+    kept: Final = {
+        "user_api_key": "sk-x",
+        "user_api_key_team_id": "team-1",
+        "trace_id": "t-1",
+        "existing_trace_id": "t-0",
+        "parent_observation_id": "obs-0",
+        "session_id": "s-1",
+        "tags": ["prod"],
+    }
+    request_metadata: Final = {
+        **kept,
+        "generation_id": "gen-1",
+        "id": "run-1",
+        "run_id": "run-1",
+        "parent_run_id": "run-0",
+        "dotted_order": "20261223T000000000000Zrun-0.20261223T000000000001Zrun-1",
+        "span_id": "span-1",
+        "step_id": "step-1",
+        "gcs_log_id": "log-1",
+    }
+    request_metadata_before: Final = copy.deepcopy(request_metadata)
+
+    md: Final = build_router_embedding_metadata(request_metadata)
+
+    assert md == {**kept, "semantic-cache-embedding": True}
+    assert request_metadata == request_metadata_before
 
 
 def test_resolve_max_input_tokens_prefers_configured_over_deployment():

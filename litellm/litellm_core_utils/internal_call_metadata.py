@@ -3,7 +3,7 @@
 Internal features (the auto-router's classifier and embeddings, shadow eval's shadow and
 judge calls) bill real provider spend that nobody typed a prompt for. That spend must land
 on the same key/team/org/user as the request that caused it, so the sub-call carries the
-caller's identity metadata, minus two things that must never be forwarded as-is:
+caller's identity metadata, changed in three ways so it is never forwarded as-is:
 
 * ``user_api_key_budget_reservation`` (and the reservation nested inside
   ``user_api_key_auth``) belongs to the parent completion. If a sub-call's cost callback
@@ -11,6 +11,8 @@ caller's identity metadata, minus two things that must never be forwarded as-is:
   skips incrementing the key/team budget counters, losing the parent's spend.
   ``user_api_key_auth`` itself is kept, sanitized, because model access-group filtering
   needs it.
+* ``LOGGING_RECORD_ID_METADATA_KEYS`` name the parent's own log record, so a sub-call that kept
+  them would log under the same id and replace the parent's record in the logger.
 * The sub-call is stamped with ``INTERNAL_CALL_ORIGIN_METADATA_KEY`` so its spend log row
   records that it is not traffic the caller sent.
 """
@@ -41,6 +43,15 @@ from litellm.types.utils import (
 )
 
 BUDGET_RESERVATION_METADATA_KEYS: Final = frozenset({"user_api_key_budget_reservation"})
+
+LOGGING_RECORD_ID_METADATA_KEYS: Final = frozenset(
+    {"generation_id", "id", "run_id", "parent_run_id", "dotted_order", "span_id", "step_id", "gcs_log_id"}
+)
+"""Keys that name one log record (Langfuse, LangSmith, GCS bucket, Braintrust, Datadog LLM Obs, Literal AI), so
+a sub-call that kept them would log under the request's own record id. Dropping them lets each logger mint the
+sub-call its own id, while trace-level keys (``trace_id``, ``existing_trace_id``, ``parent_observation_id``,
+``session_id``, tags) keep it in the request's trace. ``parent_run_id`` goes too because LangSmith needs a child's
+``dotted_order`` to extend its parent's, which the sub-call cannot build, so it logs as its own root run."""
 
 BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX: Final = "_background_cost"
 
@@ -216,18 +227,26 @@ def without_budget_reservation(
     }
 
 
+def without_logging_record_ids(
+    metadata: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: SDK metadata kwarg
+    return {k: v for k, v in metadata.items() if k not in LOGGING_RECORD_ID_METADATA_KEYS}
+
+
 def forwarded_internal_call_metadata(
     parent_metadata: Mapping[str, object] | None,
     call_origin: InternalCallOrigin,
 ) -> dict[str, object]:  # mutable-ok: SDK metadata kwarg
-    """Parent metadata, minus its budget reservation, stamped with the sub-call's origin.
+    """Parent metadata, minus its budget reservation and log record ids, stamped with the sub-call's origin.
 
     For sub-calls made inside the parent request (classifier, embeddings), where the
     parent's full context still describes the call being made.
     """
     if not parent_metadata:
         return {}
-    return without_budget_reservation(parent_metadata) | {INTERNAL_CALL_ORIGIN_METADATA_KEY: call_origin}
+    return without_budget_reservation(without_logging_record_ids(parent_metadata)) | {
+        INTERNAL_CALL_ORIGIN_METADATA_KEY: call_origin
+    }
 
 
 def parent_session_kwargs(request_kwargs: Mapping[str, object] | None) -> Mapping[str, str]:

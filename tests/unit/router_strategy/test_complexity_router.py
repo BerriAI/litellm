@@ -4524,7 +4524,7 @@ class TestLLMClassifier:
         assert call_kwargs["turn_off_message_logging"] is None
 
     @pytest.mark.asyncio
-    async def test_aclassify_strips_budget_reservation_from_classifier_metadata(
+    async def test_aclassify_strips_budget_reservation_and_log_record_ids_from_classifier_metadata(
         self, llm_complexity_router, mock_router_instance
     ):
         """The classifier call must not receive the parent request's budget reservation.
@@ -4533,7 +4533,8 @@ class TestLLMClassifier:
         on, not to this internal classifier call. Forwarding it would let the
         classifier's own cost-tracking reconcile against a reservation it has no
         business touching, so it must be stripped while the rest of the attribution
-        metadata (key/team) is preserved.
+        metadata (key/team) is preserved. The parent's log record ids go too, so the
+        classifier call logs under its own id inside the parent's trace.
         """
         mock_router_instance.acompletion = AsyncMock(return_value=_llm_response('{"tier": "SIMPLE"}'))
         request_metadata = {
@@ -4541,6 +4542,9 @@ class TestLLMClassifier:
             "user_api_key_team_id": "team-1",
             "user_api_key_budget_reservation": {"reserved_cost": 1.0},
             "user_api_key_auth": {"models": ["gpt-4o"], "budget_reservation": {"reserved_cost": 1.0}},
+            "trace_id": "trace-1",
+            "generation_id": "gen-1",
+            "dotted_order": "20261223T000000000000Zrun-1",
         }
         await llm_complexity_router.aclassify("hi", request_kwargs={"litellm_metadata": request_metadata})
         call_kwargs = mock_router_instance.acompletion.call_args.kwargs
@@ -4554,6 +4558,7 @@ class TestLLMClassifier:
             "user_api_key": "sk-abc",
             "user_api_key_team_id": "team-1",
             "user_api_key_auth": {"models": ["gpt-4o"]},
+            "trace_id": "trace-1",
             "internal_call_origin": "autorouter_classifier",
         }
         assert request_metadata["user_api_key_auth"] == {
@@ -6392,7 +6397,7 @@ class TestSemanticKeywordTierRules:
 
     @requires_semantic_router
     @pytest.mark.asyncio
-    async def test_semantic_embedding_call_strips_budget_reservation(self, basic_config):
+    async def test_semantic_embedding_call_strips_budget_reservation_and_log_record_ids(self, basic_config):
         """The embedding call must not carry the parent request's budget reservation.
 
         The reservation belongs to the routed completion this embedding helps select, not
@@ -6400,6 +6405,7 @@ class TestSemanticKeywordTierRules:
         finalize the reservation, so the routed completion's callback then skips
         incrementing the key/team budget - letting a caller run completions while only the
         embedding cost is enforced. Key/team attribution fields must still be forwarded.
+        The parent's log record ids must not, so the embedding logs under its own id.
         """
         fake_router = FakeEmbeddingRouter()
         config = {
@@ -6419,6 +6425,9 @@ class TestSemanticKeywordTierRules:
             "user_api_key_team_id": "team-1",
             "user_api_key_budget_reservation": {"reserved_cost": 1.0},
             "user_api_key_auth": {"models": ["voyage-3-5"], "budget_reservation": {"reserved_cost": 1.0}},
+            "trace_id": "trace-1",
+            "generation_id": "gen-1",
+            "run_id": "run-1",
         }
         await router.async_pre_routing_hook(
             model="test-model",
@@ -6435,6 +6444,7 @@ class TestSemanticKeywordTierRules:
             "user_api_key_hash": "hash-abc",
             "user_api_key_team_id": "team-1",
             "user_api_key_auth": {"models": ["voyage-3-5"]},
+            "trace_id": "trace-1",
             "internal_call_origin": "autorouter_classifier",
         }
         assert fake_router.async_embedding_kwargs[0]["metadata"] == expected

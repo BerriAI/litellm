@@ -310,7 +310,15 @@ async def test_judge_calls_carry_the_callers_tags_and_origin_where_their_endpoin
         seen.append(request)
         return decision_answer(0.0)
 
-    caller: Final = {parent_bucket: {"tags": ["eu-only"], "inherited_tags": ["team-eu"]}}
+    caller: Final = {
+        parent_bucket: {
+            "tags": ["eu-only"],
+            "inherited_tags": ["team-eu"],
+            "trace_id": "trace-1",
+            "generation_id": "gen-1",
+            "dotted_order": "20261223T000000000000Zrun-1",
+        }
+    }
     await route(
         config(classifier=classifier, threshold=1.0), HELLO, completion=judge, decide=decide, request_kwargs=caller
     )
@@ -321,6 +329,9 @@ async def test_judge_calls_carry_the_callers_tags_and_origin_where_their_endpoin
     assert metadata["tags"] == ["eu-only"]  # pyright: ignore[reportIndexIssue]  # the judge request's metadata dict
     assert metadata["inherited_tags"] == ["team-eu"]  # pyright: ignore[reportIndexIssue]  # same
     assert metadata["internal_call_origin"] == "autorouter_classifier"  # pyright: ignore[reportIndexIssue]  # same
+    assert metadata["trace_id"] == "trace-1"  # pyright: ignore[reportIndexIssue]  # same
+    assert "generation_id" not in metadata  # pyright: ignore[reportOperatorIssue]  # same
+    assert "dotted_order" not in metadata  # pyright: ignore[reportOperatorIssue]  # same
 
 
 @pytest.mark.asyncio
