@@ -68,8 +68,10 @@ def configured_descriptions(
 ) -> Mapping[str, str]:
     """response_id -> the first non-empty `model_info.description` of an active deployment `team_id` may use,
     read the way the router resolves the name, a `model_group_alias` first, then the team's own deployments of the
-    name, else the shared ones, each source tried only when the one before has none. A wildcard route keeps its own
-    description, and the names it expands to have none. Entries with none are omitted."""
+    name, else the shared ones. The router sends a team's requests to its own deployments of the name whenever it
+    has any, paused ones included, so those alone describe it, and the name has no description when none of the
+    active ones sets one. A wildcard route keeps its own description, and the names it expands to have none.
+    Entries with none are omitted."""
     if llm_router is None:
         return MappingProxyType({})
     registry: Final = llm_router.registry()
@@ -117,14 +119,17 @@ def _description(
     include_all_teams: bool,
 ) -> str | None:
     target: Final = resolve_model_group_alias(aliases, lookup_id)
-    shared: Final = (
-        (lambda: tuple(registry.deployments(lookup_id, source="named") or ()))
-        if target is None
-        else (lambda: tuple(registry.deployments(lookup_id, source="alias", team_id=team_id) or ()))
+    own: Final = _usable(
+        registry, _team_rows(registry, team_positions, target or lookup_id, team_id), team_id, include_all_teams
     )
-    sources: Final = (lambda: _team_rows(registry, team_positions, target or lookup_id, team_id), shared)
-    found: Final = (_first_description(_usable(registry, source(), team_id, include_all_teams)) for source in sources)
-    return next((description for description in found if description is not None), None)
+    if own:
+        return _first_description(own)
+    shared: Final = (
+        registry.deployments(lookup_id, source="named")
+        if target is None
+        else registry.deployments(lookup_id, source="alias", team_id=team_id)
+    )
+    return _first_description(_usable(registry, tuple(shared or ()), team_id, include_all_teams))
 
 
 def _usable(

@@ -529,7 +529,7 @@ def test_at_the_byte_limit_configured_descriptions_are_left_out_before_any_model
     unlimited: Final = _limited_catalog(described=True, byte_limit=None)
 
     assert (capped.listed, capped.left_out) == (_LIMITED_IDS, ())
-    assert _descriptions(capped.json) == ["Codex's own words", None, None, None, None]
+    assert _descriptions(capped.json) == ["About gpt-5.5", None, None, None, None]
     assert _descriptions(unlimited.json) == [f"About {model_id}" for model_id in _LIMITED_IDS]
 
 
@@ -609,6 +609,48 @@ def test_merged_catalog_keeps_descriptions_when_leaving_them_out_keeps_no_more_m
     assert [(entry["slug"], entry.get("description")) for entry in json.loads(capped)["models"][1:]] == [
         ("model-0", "About model-0"),
         ("model-1", "About model-1"),
+    ]
+
+
+_SHORT_DESCRIBED: Final = tuple(_row(f"model-{index}", description=f"About model-{index}") for index in range(4))
+_OVERSIZED_KNOWN: Final = _row("gpt-5.5", description="d" * 2_000)
+
+
+def test_at_the_byte_limit_only_an_oversized_description_is_left_out_and_every_model_stays_listed() -> None:
+    fitting: Final = codex_models_response_json(
+        (_row("gpt-5.5"), *_SHORT_DESCRIBED), stock=_DESCRIBED_STOCK, instructions=_PROMPT, byte_limit=None
+    )
+
+    capped: Final = codex_models_response_json(
+        (_OVERSIZED_KNOWN, *_SHORT_DESCRIBED),
+        stock=_DESCRIBED_STOCK,
+        instructions=_PROMPT,
+        byte_limit=len(fitting.json.encode()),
+    )
+
+    assert (capped.listed, capped.left_out) == (_LIMITED_IDS, ())
+    assert _descriptions(capped.json) == ["Codex's own words", *(row.description for row in _SHORT_DESCRIBED)]
+
+
+def test_merged_catalog_at_the_byte_limit_leaves_out_only_an_oversized_description_and_lists_every_model() -> None:
+    upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
+    fitting: Final = merged_codex_catalog(
+        upstream, (_row("gpt-5.5"), *_SHORT_DESCRIBED), stock=_DESCRIBED_STOCK, instructions=_PROMPT, byte_limit=None
+    )
+    assert fitting is not None
+
+    capped: Final = merged_codex_catalog(
+        upstream,
+        (_OVERSIZED_KNOWN, *_SHORT_DESCRIBED),
+        stock=_DESCRIBED_STOCK,
+        instructions=_PROMPT,
+        byte_limit=len(fitting.encode()),
+    )
+
+    assert capped is not None
+    assert [(entry["slug"], entry.get("description")) for entry in json.loads(capped)["models"][1:]] == [
+        ("gpt-5.5", "Codex's own words"),
+        *((row.id, row.description) for row in _SHORT_DESCRIBED),
     ]
 
 

@@ -369,7 +369,17 @@ def test_a_team_keys_descriptions_come_from_its_own_rows_when_a_model_group_alia
     assert dict(configured_descriptions((("fast", "fast"),), router, team_id="team-2")) == {"fast": "Shared coder"}
 
 
-def test_a_team_copy_without_a_description_shows_the_shared_ones() -> None:
+@pytest.mark.parametrize(
+    "team_copy_info",
+    [
+        pytest.param({}, id="no_description"),
+        pytest.param({"description": ""}, id="cleared_description"),
+        pytest.param({"blocked": True, "description": "Paused team copy"}, id="only_copy_paused"),
+    ],
+)
+def test_a_team_copy_that_describes_nothing_hides_the_shared_description_its_requests_never_reach(
+    team_copy_info: dict[str, object],
+) -> None:
     router: Final = Router(
         model_list=[
             {
@@ -380,12 +390,12 @@ def test_a_team_copy_without_a_description_shows_the_shared_ones() -> None:
             {
                 "model_name": "model_name_team-1_copy",
                 "litellm_params": {"model": "openai/gpt-5.4-mini"},
-                "model_info": {"team_id": "team-1", "team_public_model_name": "in-house-coder"},
+                "model_info": {"team_id": "team-1", "team_public_model_name": "in-house-coder", **team_copy_info},
             },
         ]
     )
+    entries: Final = (("in-house-coder", "in-house-coder"),)
 
-    assert dict(configured_descriptions((("in-house-coder", "in-house-coder"),), router, team_id="team-1")) == {
-        "in-house-coder": "Shared coder"
-    }
+    assert dict(configured_descriptions(entries, router, team_id="team-1")) == {}
+    assert dict(configured_descriptions(entries, router, team_id="team-2")) == {"in-house-coder": "Shared coder"}
 
