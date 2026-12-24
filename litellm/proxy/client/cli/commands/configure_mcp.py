@@ -527,6 +527,9 @@ def configure_mcp_servers(
         if name not in unroutable and name not in misrouted
     }
     plans: Final = _plans(urls, credential, codex_version, codex_login) if urls else ()
+    _write(plans, commit)
+    if not plans:
+        return
     written: Final = frozenset(chain.from_iterable(plan.sync.written for plan in plans))
     shared: Final = tuple(name for name, count in Counter(listed).items() if count > 1 and name in written)
     if shared:
@@ -534,9 +537,6 @@ def configure_mcp_servers(
             f"More than one MCP server is listed as {', '.join(shared)}. The gateway routes each of those names to "
             "one server, so the others get no entry."
         )
-    _write(plans, commit)
-    if not plans:
-        return
     match credential:
         case StaticToken():
             click.echo(f"Credential: your virtual key, written as a static {MCP_API_KEY_HEADER} header.")

@@ -836,11 +836,11 @@ def test_a_name_listed_twice_that_only_codex_gets_written_still_draws_the_note(
     )
 
     assert capsys.readouterr().out == (
-        _OTHER_SERVER_GETS_NO_ENTRY
-        + f"Claude Code ({tools.claude}):\n"
+        f"Claude Code ({tools.claude}):\n"
         + "  kept as it is, since your entry of that name is not at this URL: docs\n"
         + f"Codex ({tools.codex}):\n"
         + "  added: docs\n"
+        + _OTHER_SERVER_GETS_NO_ENTRY
         + f"Credential: your virtual key, written as a static {HEADER} header.\n"
     )
 
@@ -860,13 +860,53 @@ def test_a_name_listed_twice_that_only_claude_code_gets_written_still_draws_the_
     )
 
     assert capsys.readouterr().out == (
-        _OTHER_SERVER_GETS_NO_ENTRY
-        + f"Claude Code ({tools.claude}):\n"
+        f"Claude Code ({tools.claude}):\n"
         + "  added: docs\n"
         + f"Codex ({tools.codex}):\n"
         + "  kept as it is, since your entry of that name is not at this URL: docs\n"
+        + _OTHER_SERVER_GETS_NO_ENTRY
         + f"Credential: your virtual key, written as a static {HEADER} header.\n"
     )
+
+
+def test_the_note_about_a_name_listed_twice_follows_the_skipped_tool_and_the_entries_it_is_about(
+    tools: _Tools, fake_codex_version: Callable[[str | None, int], Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _ = fake_codex_version(None, 0)
+
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_Gateway(_Answer(200, list(_TWO_SERVERS_LISTED_AS_DOCS))),
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+
+    assert capsys.readouterr().out == (
+        "Codex: skipped. Codex is not installed.\n"
+        + f"Claude Code ({tools.claude}):\n"
+        + "  added: docs\n"
+        + _OTHER_SERVER_GETS_NO_ENTRY
+        + f"Credential: your virtual key, written as a static {HEADER} header.\n"
+    )
+
+
+def test_a_name_listed_twice_draws_no_note_when_the_settings_cannot_be_staged_and_nothing_is_written(
+    tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _ = tools.codex.parent.write_text("a file where the Codex directory would go")
+
+    with pytest.raises(CodexSettingsError, match="no settings were changed"):
+        configure_mcp_servers(
+            _context(api_key=VIRTUAL_KEY),
+            FakeSecretVault(),
+            get=_Gateway(_Answer(200, list(_TWO_SERVERS_LISTED_AS_DOCS))),
+            codex_version=_codex_with_helpers,
+            codex_login=_login_readable,
+        )
+
+    assert capsys.readouterr().out == ""
+    assert not tools.claude.exists()
 
 
 def test_names_each_listed_once_are_reported_with_no_note_about_a_shared_name(
