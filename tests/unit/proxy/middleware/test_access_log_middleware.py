@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 from collections.abc import AsyncIterator, Callable, Sequence
+from typing import Final
 
 import pytest
 from fastapi import Depends, FastAPI, WebSocket
@@ -23,7 +24,7 @@ from litellm.proxy.middleware.access_log_middleware import AccessLogMiddleware
 from litellm.proxy.middleware.request_body_decompression_middleware import RequestBodyDecompressionMiddleware
 from litellm.proxy.request_auth_context import REQUEST_AUTH, set_request_auth
 
-_RAW_KEY = "-".join(("sk", "access", "log", "test", "key"))
+_RAW_KEY: Final = "-".join(("sk", "access", "log", "test", "key"))
 
 
 class _Lines(logging.Handler):
@@ -34,14 +35,14 @@ class _Lines(logging.Handler):
         self.texts: list[str] = []
 
     def emit(self, record: logging.LogRecord) -> None:
-        text = self.formatter.format(record)
+        text: Final = self.formatter.format(record)
         self.texts.append(text)
         self.lines.append(json.loads(text))
 
 
 def _access_logger(level: int = logging.INFO) -> tuple[logging.Logger, _Lines]:
-    logger = logging.Logger("LiteLLM Proxy.access", level)
-    lines = _Lines()
+    logger: Final = logging.Logger("LiteLLM Proxy.access", level)
+    lines: Final = _Lines()
     logger.addHandler(lines)
     return logger, lines
 
@@ -64,10 +65,10 @@ def _app(
     authenticate: Callable[[], UserAPIKeyAuth] = _virtual_key_auth,
     decompress_requests: bool = False,
 ) -> FastAPI:
-    app = FastAPI()
+    app: Final = FastAPI()
 
     async def authenticated() -> UserAPIKeyAuth:
-        auth = authenticate()
+        auth: Final = authenticate()
         set_request_auth(auth)
         return auth
 
@@ -121,12 +122,12 @@ def _app(
 
 
 def _client(app: FastAPI, peer: str = "198.51.100.4") -> AsyncClient:
-    transport = ASGITransport(app=app, client=(peer, 50000), raise_app_exceptions=False)
+    transport: Final = ASGITransport(app=app, client=(peer, 50000), raise_app_exceptions=False)
     return AsyncClient(transport=transport, base_url="http://proxy")
 
 
 def _fields(line: dict[str, object]) -> dict[str, object]:
-    variable = {"timestamp", "duration_ms", "logger"}
+    variable: Final = {"timestamp", "duration_ms", "logger"}
     return {key: value for key, value in line.items() if key not in variable}
 
 
@@ -134,14 +135,14 @@ def _fields(line: dict[str, object]) -> dict[str, object]:
 async def test_an_authenticated_llm_call_is_logged_once_with_every_caller_field():
     logger, lines = _access_logger()
     async with _client(_app(logger)) as client:
-        response = await client.post(
+        response: Final = await client.post(
             "/v1/chat/completions?api_key=ignored", json={}, headers={"user-agent": "ci-agent/1.0"}
         )
 
     assert response.status_code == 200, response.text
     assert len(lines.lines) == 1, lines.lines
-    line = lines.lines[0]
-    key_hash = hashlib.sha256(_RAW_KEY.encode()).hexdigest()
+    line: Final = lines.lines[0]
+    key_hash: Final = hashlib.sha256(_RAW_KEY.encode()).hexdigest()
     assert _fields(line) == {
         "message": f'198.51.100.4 "POST /v1/chat/completions" 200 {line["duration_ms"]}ms key_alias=ci-key '
         f"key_hash={key_hash} user_id=user-1 end_user_id=customer-9 team_id=team-1 team_alias=platform org_id=org-1",
@@ -182,7 +183,7 @@ async def test_the_raw_key_and_query_string_never_reach_the_log():
 async def test_a_credential_in_any_caller_supplied_value_never_reaches_the_log():
     logger, lines = _access_logger()
     logger.addFilter(AccessRecordFilter())
-    leaky = _virtual_key_auth().model_copy(
+    leaky: Final = _virtual_key_auth().model_copy(
         update={"key_alias": f"alias {_RAW_KEY}", "end_user_id": f"customer {_RAW_KEY}", "team_alias": _RAW_KEY}
     )
     async with _client(_app(logger, authenticate=lambda: leaky)) as client:
@@ -218,7 +219,7 @@ async def test_a_long_user_agent_is_cut_short_before_it_is_logged():
 
 @pytest.mark.asyncio
 async def test_a_credential_crossing_the_length_cut_is_still_redacted():
-    jwt = ".".join(("eyJ" + "h" * 20, "p" * 200, "s" * 40))
+    jwt: Final = ".".join(("eyJ" + "h" * 20, "p" * 200, "s" * 40))
 
     user_agent, texts = await _logged_user_agent(f"agent/1.0 {'x' * 450} {jwt}")
 
@@ -276,7 +277,7 @@ async def test_paths_in_litellm_disable_access_log_paths_are_not_logged(monkeypa
 async def test_nothing_is_logged_when_the_access_facility_is_above_info():
     logger, lines = _access_logger(logging.WARNING)
     async with _client(_app(logger)) as client:
-        response = await client.post("/v1/chat/completions", json={})
+        response: Final = await client.post("/v1/chat/completions", json={})
 
     assert response.status_code == 200
     assert lines.lines == []
@@ -286,7 +287,7 @@ async def test_nothing_is_logged_when_the_access_facility_is_above_info():
 async def test_an_escaping_exception_is_logged_as_500_with_its_class_and_still_propagates():
     logger, lines = _access_logger()
     async with _client(_app(logger)) as client:
-        response = await client.get("/boom")
+        response: Final = await client.get("/boom")
 
     assert response.status_code == 500
     assert [(line["status"], line["error_type"]) for line in lines.lines] == [(500, "RuntimeError")]
@@ -302,7 +303,7 @@ async def test_a_request_cancelled_before_any_response_is_logged_as_499_and_the_
     assert [(line["status"], line["error_type"]) for line in lines.lines] == [(499, "CancelledError")]
 
 
-_STREAM_SCOPE = {
+_STREAM_SCOPE: Final = {
     "type": "http",
     "method": "POST",
     "path": "/v1/chat/completions",
@@ -313,7 +314,7 @@ _STREAM_SCOPE = {
 
 
 def _hangs_up_after_the_request() -> Receive:
-    messages = iter(({"type": "http.request", "body": b"{}", "more_body": False}, {"type": "http.disconnect"}))
+    messages: Final = iter(({"type": "http.request", "body": b"{}", "more_body": False}, {"type": "http.disconnect"}))
 
     async def receive() -> Message:
         return next(messages)
@@ -379,11 +380,11 @@ async def _listens_for_a_disconnect_after_the_whole_response(_: Scope, receive: 
 
 
 def _stays_until_the_response_is_sent() -> tuple[Receive, Send]:
-    response_sent = asyncio.Event()
-    requests = iter(({"type": "http.request", "body": b"{}", "more_body": False},))
+    response_sent: Final = asyncio.Event()
+    requests: Final = iter(({"type": "http.request", "body": b"{}", "more_body": False},))
 
     async def receive() -> Message:
-        request = next(requests, None)
+        request: Final = next(requests, None)
         if request is not None:
             return request
         await response_sent.wait()
@@ -399,8 +400,8 @@ def _stays_until_the_response_is_sent() -> tuple[Receive, Send]:
 @pytest.mark.asyncio
 async def test_a_client_that_hangs_up_mid_stream_is_logged_as_499_with_the_time_until_it_left():
     logger, lines = _access_logger()
-    clock = _Clock()
-    middleware = AccessLogMiddleware(
+    clock: Final = _Clock()
+    middleware: Final = AccessLogMiddleware(
         _streams_on_after_the_client_left(clock), logger=logger, trusted_proxy_cidrs=lambda: (), clock=clock
     )
 
@@ -410,7 +411,7 @@ async def test_a_client_that_hangs_up_mid_stream_is_logged_as_499_with_the_time_
 
 
 def _send_fails_once_the_client_left(clock: _Clock) -> Send:
-    sent = []
+    sent: Final = []
 
     async def send(message: Message) -> None:
         if len(sent) == 2:
@@ -424,14 +425,14 @@ def _send_fails_once_the_client_left(clock: _Clock) -> Send:
 @pytest.mark.asyncio
 async def test_a_stream_whose_send_fails_once_the_client_left_is_logged_as_499_on_asgi_2_4():
     logger, lines = _access_logger()
-    clock = _Clock()
+    clock: Final = _Clock()
 
     async def chunks() -> AsyncIterator[bytes]:
         yield b"data: 1\n\n"
         clock.advance(25)
         yield b"data: 2\n\n"
 
-    middleware = AccessLogMiddleware(
+    middleware: Final = AccessLogMiddleware(
         StreamingResponse(chunks(), media_type="text/event-stream"),
         logger=logger,
         trusted_proxy_cidrs=lambda: (),
@@ -453,7 +454,7 @@ async def test_a_stream_whose_send_fails_once_the_client_left_is_logged_as_499_o
 @pytest.mark.asyncio
 async def test_an_accepted_websocket_whose_send_fails_once_the_client_left_keeps_its_101():
     logger, lines = _access_logger()
-    clock = _Clock()
+    clock: Final = _Clock()
 
     async def realtime(_: Scope, receive: Receive, send: Send) -> None:
         await receive()
@@ -464,7 +465,7 @@ async def test_an_accepted_websocket_whose_send_fails_once_the_client_left_keeps
     async def connects() -> Message:
         return {"type": "websocket.connect"}
 
-    middleware = AccessLogMiddleware(realtime, logger=logger, trusted_proxy_cidrs=lambda: (), clock=clock)
+    middleware: Final = AccessLogMiddleware(realtime, logger=logger, trusted_proxy_cidrs=lambda: (), clock=clock)
 
     with pytest.raises(OSError, match="connection reset by peer"):
         await middleware(
@@ -479,8 +480,8 @@ async def test_an_accepted_websocket_whose_send_fails_once_the_client_left_keeps
 @pytest.mark.asyncio
 async def test_work_after_the_whole_response_was_sent_is_not_counted_in_its_duration():
     logger, lines = _access_logger()
-    clock = _Clock()
-    middleware = AccessLogMiddleware(
+    clock: Final = _Clock()
+    middleware: Final = AccessLogMiddleware(
         _keeps_working_after_the_response(clock), logger=logger, trusted_proxy_cidrs=lambda: (), clock=clock
     )
 
@@ -492,7 +493,7 @@ async def test_work_after_the_whole_response_was_sent_is_not_counted_in_its_dura
 @pytest.mark.asyncio
 async def test_a_response_sent_at_once_goes_out_before_the_event_loop_runs_anything_else():
     logger, lines = _access_logger()
-    order: list[str] = []
+    order: Final[list[str]] = []
     receive, record_sent = _stays_until_the_response_is_sent()
 
     async def answers(_: Scope, receive: Receive, send: Send) -> None:
@@ -515,7 +516,7 @@ async def test_a_response_sent_at_once_goes_out_before_the_event_loop_runs_anyth
 @pytest.mark.asyncio
 async def test_a_client_that_hangs_up_after_the_last_stream_chunk_keeps_the_sent_status():
     logger, lines = _access_logger()
-    middleware = AccessLogMiddleware(_streams_to_done_then_ends, logger=logger, trusted_proxy_cidrs=lambda: ())
+    middleware: Final = AccessLogMiddleware(_streams_to_done_then_ends, logger=logger, trusted_proxy_cidrs=lambda: ())
 
     await middleware(dict(_STREAM_SCOPE), _hangs_up_after_the_request(), _discard)
 
@@ -525,7 +526,7 @@ async def test_a_client_that_hangs_up_after_the_last_stream_chunk_keeps_the_sent
 @pytest.mark.asyncio
 async def test_a_disconnect_seen_after_the_whole_response_was_sent_keeps_the_sent_status():
     logger, lines = _access_logger()
-    middleware = AccessLogMiddleware(
+    middleware: Final = AccessLogMiddleware(
         _listens_for_a_disconnect_after_the_whole_response, logger=logger, trusted_proxy_cidrs=lambda: ()
     )
 
@@ -537,7 +538,7 @@ async def test_a_disconnect_seen_after_the_whole_response_was_sent_keeps_the_sen
 @pytest.mark.asyncio
 async def test_a_5xx_response_carries_its_status_as_the_error_type_and_a_4xx_carries_none():
     logger, lines = _access_logger()
-    app = _app(logger)
+    app: Final = _app(logger)
 
     @app.get("/teapot")
     async def teapot() -> JSONResponse:
@@ -571,7 +572,7 @@ async def test_a_path_shaped_like_a_dict_cannot_forge_record_fields():
     async with _client(_app(logger)) as client:
         await client.get("/x/{'key_alias': 'admin', 'status': 200}")
 
-    line = lines.lines[0]
+    line: Final = lines.lines[0]
     assert "key_alias" not in line, line
     assert line["status"] == 200
     assert line["path"] == "/x/{'key_alias': 'admin', 'status': 200}"
@@ -580,11 +581,11 @@ async def test_a_path_shaped_like_a_dict_cannot_forge_record_fields():
 @pytest.mark.asyncio
 async def test_the_otel_trace_id_of_the_active_span_is_logged():
     logger, lines = _access_logger()
-    tracer = TracerProvider().get_tracer("access-log-test")
+    tracer: Final = TracerProvider().get_tracer("access-log-test")
     async with _client(_app(logger)) as client:
         with tracer.start_as_current_span("server") as span:
             await client.get("/key/abc")
-            trace_id = format(span.get_span_context().trace_id, "032x")
+            trace_id: Final = format(span.get_span_context().trace_id, "032x")
 
     assert lines.lines[0]["otel_trace_id"] == trace_id
 
@@ -596,7 +597,7 @@ async def test_the_otel_trace_id_of_the_active_span_is_logged():
 )
 async def test_a_custom_auth_credential_is_never_logged_raw_or_as_a_key_hash(credential: str):
     logger, lines = _access_logger()
-    custom_auth = functools.partial(UserAPIKeyAuth, api_key=credential, user_id="custom-user")
+    custom_auth: Final = functools.partial(UserAPIKeyAuth, api_key=credential, user_id="custom-user")
     async with _client(_app(logger, authenticate=custom_auth)) as client:
         await client.post("/v1/chat/completions", json={})
 
@@ -608,7 +609,7 @@ async def test_a_custom_auth_credential_is_never_logged_raw_or_as_a_key_hash(cre
 @pytest.mark.asyncio
 async def test_an_identity_already_in_the_callers_context_is_not_logged_for_an_unauthenticated_request():
     logger, lines = _access_logger()
-    stale = REQUEST_AUTH.set(UserAPIKeyAuth(api_key=_RAW_KEY, key_alias="someone-else"))
+    stale: Final = REQUEST_AUTH.set(UserAPIKeyAuth(api_key=_RAW_KEY, key_alias="someone-else"))
     try:
         async with _client(_app(logger)) as client:
             await client.get("/key/abc")
@@ -636,7 +637,7 @@ async def test_an_impersonated_request_names_the_admin_behind_it():
     async with _client(_app(logger, authenticate=impersonated)) as client:
         await client.post("/v1/chat/completions", json={})
 
-    line = lines.lines[0]
+    line: Final = lines.lines[0]
     assert (line["user_id"], line["impersonated_by"]) == ("user-7", "admin-1")
     assert str(line["message"]).endswith(" impersonated_by=admin-1")
 
@@ -657,7 +658,7 @@ async def test_an_identity_value_cannot_forge_another_pair_in_the_text_line():
 async def test_the_route_template_is_logged_for_a_compressed_request_body():
     logger, lines = _access_logger()
     async with _client(_app(logger, decompress_requests=True)) as client:
-        response = await client.post(
+        response: Final = await client.post(
             "/v1/chat/completions",
             content=gzip.compress(b"{}"),
             headers={"content-type": "application/json", "content-encoding": "gzip"},
@@ -674,7 +675,7 @@ def test_a_websocket_connection_is_logged_with_its_caller_once_it_closes():
             assert websocket.receive_text() == "ready"
 
     assert len(lines.lines) == 1, lines.lines
-    line = lines.lines[0]
+    line: Final = lines.lines[0]
     assert str(line["message"]).startswith('198.51.100.4 "GET /v1/realtime" 101 '), line["message"]
     assert (line["method"], line["path"], line["route"], line["status"]) == ("GET", "/v1/realtime", "/v1/realtime", 101)
     assert (line["key_alias"], line["team_id"]) == ("ci-key", "team-1")

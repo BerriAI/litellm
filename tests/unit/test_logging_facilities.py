@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Mapping
+from typing import Final
 
 import pytest
 from pydantic import ValidationError
@@ -85,9 +86,9 @@ class _OperatorHandler(logging.Handler):
 
 
 def _isolated_loggers(handler_level: int = logging.WARNING) -> tuple[logging.Manager, _Collect]:
-    root = logging.RootLogger(logging.WARNING)
-    manager = logging.Manager(root)
-    handler = _Collect(handler_level)
+    root: Final = logging.RootLogger(logging.WARNING)
+    manager: Final = logging.Manager(root)
+    handler: Final = _Collect(handler_level)
     for name in ("LiteLLM", "LiteLLM Router", "LiteLLM Proxy"):
         manager.getLogger(name).addHandler(handler)
         manager.getLogger(name).propagate = False
@@ -133,7 +134,7 @@ def test_a_facility_left_out_keeps_the_level_its_logger_already_had():
 
 
 def _server_access_lines(manager: logging.Manager) -> _Collect:
-    lines = _Collect(logging.NOTSET)
+    lines: Final = _Collect(logging.NOTSET)
     manager.getLogger("uvicorn.access").setLevel(logging.INFO)
     manager.getLogger("uvicorn.access").addHandler(lines)
     return lines
@@ -142,7 +143,7 @@ def _server_access_lines(manager: logging.Manager) -> _Collect:
 @pytest.mark.parametrize("raw", [None, {}, {"facilities": {"database": "ERROR"}}])
 def test_without_an_access_level_the_server_access_line_stays_and_the_proxy_writes_none(raw: object):
     manager, handler = _isolated_loggers()
-    server_lines = _server_access_lines(manager)
+    server_lines: Final = _server_access_lines(manager)
     manager.getLogger("LiteLLM Proxy").setLevel(logging.DEBUG)
 
     configure_logging_facilities(raw, get_logger=manager.getLogger)
@@ -156,7 +157,7 @@ def test_without_an_access_level_the_server_access_line_stays_and_the_proxy_writ
 @pytest.mark.parametrize("raw", [{"facilities": {"access": "INFO"}}, {"level": "INFO"}])
 def test_an_access_level_turns_on_the_proxy_access_line_and_silences_the_server_one(raw: Mapping[str, object]):
     manager, handler = _isolated_loggers()
-    server_lines = _server_access_lines(manager)
+    server_lines: Final = _server_access_lines(manager)
 
     configure_logging_facilities(raw, get_logger=manager.getLogger)
     manager.getLogger("uvicorn.access").info('127.0.0.1:5000 - "GET /key/info HTTP/1.1" 200')
@@ -190,7 +191,7 @@ def test_turning_on_the_access_log_keeps_every_other_logger_at_the_shared_handle
 
 def test_a_facility_level_leaves_an_operators_own_handler_at_the_operators_level():
     manager, handler = _isolated_loggers()
-    operator_handler = _OperatorHandler(logging.ERROR)
+    operator_handler: Final = _OperatorHandler(logging.ERROR)
     manager.getLogger("LiteLLM Proxy").addHandler(operator_handler)
 
     configure_logging_facilities({"facilities": {"database": "DEBUG"}}, get_logger=manager.getLogger)
@@ -237,16 +238,16 @@ def test_a_database_level_gives_database_records_their_own_name_until_a_reload_d
 
 class _DropsARecordSeenTwice(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
-        seen_before = getattr(record, "seen_by_filter", False)
+        seen_before: Final = getattr(record, "seen_by_filter", False)
         record.seen_by_filter = True
         return not seen_before
 
 
 def test_database_records_follow_the_proxy_loggers_filters_and_its_disabled_flag_until_the_database_has_a_level():
     manager, handler = _isolated_loggers()
-    proxy = manager.getLogger("LiteLLM Proxy")
-    database = manager.getLogger("LiteLLM Proxy.database")
-    shared_filter = _DropsARecordSeenTwice()
+    proxy: Final = manager.getLogger("LiteLLM Proxy")
+    database: Final = manager.getLogger("LiteLLM Proxy.database")
+    shared_filter: Final = _DropsARecordSeenTwice()
     proxy.addFilter(shared_filter)
     database.addFilter(shared_filter)
     proxy.addFilter(lambda record: "pool" not in record.getMessage())
@@ -282,8 +283,8 @@ def test_the_proxy_loggers_filters_hold_for_access_and_database_lines_once_both_
 @pytest.mark.parametrize("server_logger", ["uvicorn.error", "hypercorn.error", "_granian", "gunicorn.error"])
 def test_a_server_level_reaches_the_error_logger_of_every_supported_server(server_logger: str):
     manager, _ = _isolated_loggers()
-    lines = _Collect(logging.NOTSET)
-    server = manager.getLogger(server_logger)
+    lines: Final = _Collect(logging.NOTSET)
+    server: Final = manager.getLogger(server_logger)
     server.addHandler(lines)
 
     configure_logging_facilities({"facilities": {"server": "ERROR"}}, get_logger=manager.getLogger)
