@@ -241,6 +241,9 @@ def generate_iam_auth_token(
 ) -> str:
     from urllib.parse import quote
 
+    from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_provider_in_a_fips_build
+
+    compute_sigv4_hmac_in_fips_provider_in_a_fips_build()
     if client is None:
         boto_client = init_rds_client(
             aws_region_name=_non_empty_env("AWS_REGION_NAME"),

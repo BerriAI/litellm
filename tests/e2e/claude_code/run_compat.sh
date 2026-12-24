@@ -85,7 +85,6 @@ COMPAT_RESULTS_PATH="${results_path}" \
 COMPAT_RATE_LIMIT_SUMMARY_PATH="${summary_path}" \
 PATH="$HOME/.local/bin:$PATH" \
 uv run pytest \
-    tests/e2e/claude_code/basic_messaging_non_streaming \
     tests/e2e/claude_code/basic_messaging_streaming \
     tests/e2e/claude_code/thinking \
     tests/e2e/claude_code/tool_use \

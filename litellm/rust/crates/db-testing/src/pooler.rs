@@ -55,7 +55,7 @@ impl Pooler {
         postgres: &MigratedPostgres,
     ) -> Result<Self, Error> {
         match image {
-            PoolerImage::PgBouncer => pgbouncer(mode, postgres).await,
+            PoolerImage::PgBouncer => Self::pgbouncer(mode, postgres, 20).await,
             PoolerImage::Supavisor => supavisor(mode, postgres).await,
         }
     }
@@ -63,44 +63,49 @@ impl Pooler {
     pub fn url(&self) -> &str {
         &self.url
     }
-}
 
-async fn pgbouncer(mode: PoolMode, postgres: &MigratedPostgres) -> Result<Pooler, Error> {
-    let password = postgres.password();
-    let config = format!(
-        "[databases]\n\
+    pub async fn pgbouncer(
+        mode: PoolMode,
+        postgres: &MigratedPostgres,
+        server_connections: u16,
+    ) -> Result<Pooler, Error> {
+        let password = postgres.password();
+        let config = format!(
+            "[databases]\n\
          * = host={} port={PORT} user={USER} password={password}\n\
          [pgbouncer]\n\
          listen_addr = 0.0.0.0\n\
          listen_port = {PGBOUNCER_PORT}\n\
          auth_type = scram-sha-256\n\
          auth_file = /pool/users.txt\n\
+         default_pool_size = {server_connections}\n\
          pool_mode = {mode}\n",
-        postgres.bridge_address(),
-    );
-    let container = GenericImage::new(PGBOUNCER_IMAGE, PGBOUNCER_TAG)
-        .with_entrypoint("/usr/bin/pgbouncer")
-        .with_exposed_port(PGBOUNCER_PORT.tcp())
-        .with_wait_for(WaitFor::message_on_stderr("process up"))
-        .with_cmd(["/pool/pgbouncer.ini"])
-        .with_copy_to("/pool/pgbouncer.ini", config.into_bytes())
-        .with_copy_to(
-            "/pool/users.txt",
-            format!("\"{USER}\" \"{password}\"\n").into_bytes(),
-        )
-        .start()
-        .await?;
-    let url = connection_url(
-        "postgresql",
-        USER,
-        password,
-        container.get_host().await?,
-        container.get_host_port_ipv4(PGBOUNCER_PORT).await?,
-    );
-    Ok(Pooler {
-        _container: container,
-        url,
-    })
+            postgres.bridge_address(),
+        );
+        let container = GenericImage::new(PGBOUNCER_IMAGE, PGBOUNCER_TAG)
+            .with_entrypoint("/usr/bin/pgbouncer")
+            .with_exposed_port(PGBOUNCER_PORT.tcp())
+            .with_wait_for(WaitFor::message_on_stderr("process up"))
+            .with_cmd(["/pool/pgbouncer.ini"])
+            .with_copy_to("/pool/pgbouncer.ini", config.into_bytes())
+            .with_copy_to(
+                "/pool/users.txt",
+                format!("\"{USER}\" \"{password}\"\n").into_bytes(),
+            )
+            .start()
+            .await?;
+        let url = connection_url(
+            "postgresql",
+            USER,
+            password,
+            container.get_host().await?,
+            container.get_host_port_ipv4(PGBOUNCER_PORT).await?,
+        );
+        Ok(Pooler {
+            _container: container,
+            url,
+        })
+    }
 }
 
 async fn supavisor(mode: PoolMode, postgres: &MigratedPostgres) -> Result<Pooler, Error> {

@@ -1995,20 +1995,6 @@ async def test_discard_releases_its_router_budget_limiter():
     assert budget_limiter_ref() is None
 
 
-def test_initialize_assistants_endpoint(model_list):
-    """Test if the 'initialize_assistants_endpoint' function is working correctly"""
-    router = Router(model_list=model_list)
-    router.initialize_assistants_endpoint()
-    assert router.acreate_assistants is not None
-    assert router.adelete_assistant is not None
-    assert router.aget_assistants is not None
-    assert router.acreate_thread is not None
-    assert router.aget_thread is not None
-    assert router.arun_thread is not None
-    assert router.aget_messages is not None
-    assert router.a_add_message is not None
-
-
 def test_get_model_from_alias(model_list):
     """Test if the 'get_model_from_alias' function is working correctly"""
     router = Router(

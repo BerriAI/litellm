@@ -1,10 +1,15 @@
 import datetime
 import json
 import unittest
+from typing import Final
 from unittest.mock import ANY, MagicMock, patch
 
+import httpx
+import pytest
 
+import litellm
 from litellm.integrations.athina import AthinaLogger
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
 
 class TestAthinaLogger(unittest.TestCase):
@@ -209,6 +214,69 @@ class TestAthinaLogger(unittest.TestCase):
             sent_data["tools"],
             [{"type": "function", "function": {"name": "get_weather"}}],
         )
+
+
+_TEXT_PART: Final = {"type": "text", "text": "What is in this picture?"}
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}}
+_CALL_TIME: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+
+
+@pytest.mark.parametrize(
+    ("strip_files", "logged_content"),
+    [(True, [_TEXT_PART]), (False, [_TEXT_PART, _IMAGE_PART])],
+)
+def test_athina_prompt_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip_files: bool, logged_content: list[dict[str, object]]
+) -> None:
+    sent: Final[list[bytes]] = []
+
+    def athina(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return httpx.Response(200, text="logged")
+
+    monkeypatch.setenv("ATHINA_API_KEY", "test-api-key")
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip_files)
+    monkeypatch.setattr(
+        litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(athina)))
+    )
+    logged: Final[list[str]] = []
+    messages: Final = [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}]
+    provider_body: Final = {"contents": [{"role": "user", "parts": [{"inline_data": {"data": "iVBORw0KGgo"}}]}]}
+    provider_input: Final = [{"role": "user", "content": json.dumps(provider_body)}]
+    kwargs: Final = {
+        "model": "gpt-4o",
+        "messages": messages,
+        "input": provider_input,
+        "stream": False,
+        "additional_args": {"api_base": "https://provider.example", "complete_input_dict": provider_body},
+        "retried_request_body": provider_body,
+        "raw_request_typed_dict": {"raw_request_body": provider_body},
+        "litellm_params": {"proxy_server_request": {"url": "/v1/chat/completions", "body": {"messages": messages}}},
+    }
+
+    AthinaLogger().log_event(kwargs, None, _CALL_TIME, _CALL_TIME, logged.append)
+
+    assert len(sent) == 1, logged
+    body: Final = json.loads(sent[0])
+    expected: Final = [{"role": "user", "content": logged_content}]
+    request: Final = body["request"]
+    assert body["prompt"] == expected
+    assert request["messages"] == expected
+    assert request["input"] == (expected if strip_files else provider_input)
+    assert request["additional_args"] == {
+        "api_base": "https://provider.example",
+        **({} if strip_files else {"complete_input_dict": provider_body}),
+    }
+    assert {key: request[key] for key in ("retried_request_body", "raw_request_typed_dict") if key in request} == (
+        {}
+        if strip_files
+        else {"retried_request_body": provider_body, "raw_request_typed_dict": {"raw_request_body": provider_body}}
+    )
+    assert request["litellm_params"]["proxy_server_request"] == {
+        "url": "/v1/chat/completions",
+        "body": {"messages": expected},
+    }
+    assert messages[0]["content"] == [_TEXT_PART, _IMAGE_PART]
 
 
 if __name__ == "__main__":

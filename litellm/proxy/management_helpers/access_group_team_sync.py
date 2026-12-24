@@ -14,7 +14,6 @@ module eagerly from `team_endpoints` would put it in `sys.modules` without its
 router ever being included, which drops its routes from the OpenAPI schema.
 """
 
-import asyncio
 from collections.abc import Mapping, Sequence
 from typing import Final, Protocol
 
@@ -24,7 +23,9 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     _delete_cache_access_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     delete_cache_access_object,
 )
+from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evictions, evict_local, evict_shared
 from litellm.proxy.db.db_span import db_span
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.llms.base import LiteLLMBaseModel
 
 # Team-side writers take this advisory lock before reconciling. Both assignment routes
@@ -35,6 +36,15 @@ TEAM_ADVISORY_LOCK_SQL: Final = "SELECT pg_advisory_xact_lock(hashtext($1)) IS N
 # them take user row locks in one shared order and none can wait on another in a cycle.
 USER_ROWS_LOCK_SQL: Final = (
     'SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = ANY($1::text[]) ORDER BY user_id COLLATE "C" FOR UPDATE'
+)
+
+# USER_ROWS_LOCK_SQL can only lock rows that already exist. A member add also creates the rows
+# that are missing, so it takes these per-user-id advisory locks first, in key order: a second
+# add naming the same new user then waits here until the first has committed the row, and its
+# row lock sees it. The class id keeps these keys apart from the team advisory locks.
+USER_IDS_ADVISORY_LOCK_SQL: Final = (
+    "SELECT pg_advisory_xact_lock(1970496882, key) IS NULL AS locked"
+    " FROM (SELECT DISTINCT hashtext(user_id) AS key FROM unnest($1::text[]) AS user_id ORDER BY key) AS keys"
 )
 
 DETACH_TEAM_FROM_USERS_SQL: Final = (
@@ -126,19 +136,15 @@ async def invalidate_access_group_cache(access_group_id: str) -> None:
 
 
 async def invalidate_access_group_caches(access_group_ids: Sequence[str]) -> None:
-    """
-    Drop every given access group from the caches, then raise if any drop failed.
+    """One pipelined broadcast, so a write touching many groups cannot pass the publisher's pending cap."""
+    from litellm.proxy.proxy_server import user_api_key_cache
 
-    Every entry is attempted even when one raises, so a single unreachable cache cannot
-    leave the rest of the reconciled groups serving a grant the admin revoked.
-    """
-    outcomes: Final = await asyncio.gather(
-        *(invalidate_access_group_cache(access_group_id) for access_group_id in access_group_ids),
-        return_exceptions=True,
-    )
-    for outcome in outcomes:
-        if isinstance(outcome, BaseException):
-            raise outcome
+    cache_keys: Final = tuple(AuthObject.access_group(access_group_id).key for access_group_id in access_group_ids)
+    if not cache_keys:
+        return
+    evict_local(cache_keys=cache_keys, user_api_key_cache=user_api_key_cache)
+    await evict_shared(cache_keys=cache_keys, cache=user_api_key_cache)
+    await broadcast_evictions(cache_keys=cache_keys)
 
 
 async def reconcile_team_access_group_membership(tx: AccessGroupSyncTx, team_id: str) -> tuple[str, ...]:

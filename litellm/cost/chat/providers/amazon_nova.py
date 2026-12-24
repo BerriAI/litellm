@@ -5,7 +5,7 @@ Helper util for handling amazon nova cost calculation
 
 from typing import TYPE_CHECKING
 
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 
 if TYPE_CHECKING:
     from litellm.types.utils import Usage

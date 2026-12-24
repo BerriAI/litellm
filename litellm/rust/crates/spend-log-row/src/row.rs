@@ -30,6 +30,7 @@ use crate::{RowError, SpendLogRowBuilder};
 const MCP_SPEND_LOG_MODEL_PREFIX: &str = "MCP: ";
 const MAX_SPEND_LOG_MODEL_NAME_LENGTH: usize = 256;
 const CLI_SESSION_KEY_PREFIX: &str = "cli-session";
+const JWT_SESSION_KEY_PREFIX: &str = "jwt-session";
 const SPECIAL_USAGE_FIELDS: [&str; 3] = ["completion_tokens", "prompt_tokens", "total_tokens"];
 
 /// Whether the request succeeded, as the row's `status` column stores it.
@@ -70,8 +71,6 @@ pub struct SpendLogRow {
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub request_tags: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ai_tool: Option<String>,
     pub end_user: String,
     pub api_base: String,
     pub model_group: String,
@@ -115,15 +114,34 @@ pub fn is_sha256_hex(value: &str) -> bool {
     SHA256_HEX.is_match(value)
 }
 
-fn is_non_secret_key_value(value: &str, key_alias: &Value) -> bool {
+/// The key a request from the JWT of `user_id` is logged under when the JWT maps to no virtual
+/// key, as `get_logged_api_key` names it.
+pub fn jwt_session_key(user_id: &str) -> String {
+    format!("{JWT_SESSION_KEY_PREFIX}-{user_id}")
+}
+
+/// Whether `value` is spelled as a JWT user's session key, which no key row is stored under.
+pub fn is_jwt_session_key(value: &str) -> bool {
+    value
+        .strip_prefix(JWT_SESSION_KEY_PREFIX)
+        .is_some_and(|rest| rest.starts_with('-'))
+}
+
+fn is_non_secret_key_value(value: &str, key_alias: &Value, user_id: &str) -> bool {
     NON_SECRET_KEY_ALIASES.contains(&value)
         || is_sha256_hex(value)
         || HASHED_JWT.is_match(value)
         || (value.starts_with(&format!("{CLI_SESSION_KEY_PREFIX}-"))
             && matches!(key_alias, Value::Str(alias) if alias == value))
+        || (!user_id.is_empty() && value == jwt_session_key(user_id))
 }
 
-fn redact_logged_api_key(value: &Value, already_redacted: bool, key_alias: &Value) -> Value {
+fn redact_logged_api_key(
+    value: &Value,
+    already_redacted: bool,
+    key_alias: &Value,
+    user_id: &str,
+) -> Value {
     let Some(raw) = as_str(value).filter(|raw| !raw.is_empty()) else {
         return Value::None;
     };
@@ -131,7 +149,7 @@ fn redact_logged_api_key(value: &Value, already_redacted: bool, key_alias: &Valu
     if stripped.is_empty() {
         return Value::None;
     }
-    if already_redacted && is_non_secret_key_value(stripped, key_alias) {
+    if already_redacted && is_non_secret_key_value(stripped, key_alias, user_id) {
         return text(stripped);
     }
     Value::Str(hash_token(stripped))
@@ -140,7 +158,7 @@ fn redact_logged_api_key(value: &Value, already_redacted: bool, key_alias: &Valu
 fn key_already_redacted(auth: &RowAuthFacts, api_key: &Value) -> bool {
     match &auth.user_api_key_hash {
         Some(hash) => {
-            is_non_secret_key_value(hash, &auth.user_api_key_alias)
+            is_non_secret_key_value(hash, &auth.user_api_key_alias, &auth.user_id)
                 && matches!(api_key, Value::Str(key) if key == hash)
         }
         None => false,
@@ -175,6 +193,12 @@ fn scrub_raw_model_from_error_information(information: &Value, raw_model: &str) 
                         Value::Str(scrub_raw_model_from_error_text(content, &spellings)),
                     )
                 }
+                (Value::Str(name), Value::Dict(_)) if name == "provider_specific_fields" => (
+                    key.clone(),
+                    crate::privacy::map_nested_error_strings(value, &[], &|content| {
+                        scrub_raw_model_from_error_text(content, &spellings)
+                    }),
+                ),
                 _ => (key.clone(), value.clone()),
             })
             .collect(),
@@ -282,7 +306,7 @@ fn drop_incoherent_prefix_hashes(clean: &mut Dict, prompt_tokens: i64) {
     let Some(hashes) = get(spend, "prefix_block_hashes") else {
         return;
     };
-    if prefix_hashes_match(hashes, prompt_tokens) {
+    if proxy_tokenized(hashes) || prefix_hashes_match(hashes, prompt_tokens) {
         return;
     }
     let mut retained = Dict::from_entries(entries);
@@ -291,6 +315,11 @@ fn drop_incoherent_prefix_hashes(clean: &mut Dict, prompt_tokens: i64) {
         retained.set("prefix_block_hashes_status", text("token_count_mismatch"));
     }
     clean.set("spend_logs_metadata", retained.into_value());
+}
+
+fn proxy_tokenized(hashes: &Value) -> bool {
+    matches!(hashes, Value::Dict(_))
+        && get(hashes, "tokenizer_source").and_then(as_str) != Some("model")
 }
 
 fn positive_block_size(value: &Value) -> Option<i64> {
@@ -383,8 +412,12 @@ pub(crate) fn build(
     let auth = &input.auth;
     let api_key_value = auth.user_api_key.clone().unwrap_or_else(|| text(""));
     let already_redacted = key_already_redacted(auth, &api_key_value);
-    let mut api_key =
-        redact_logged_api_key(&api_key_value, already_redacted, &auth.user_api_key_alias);
+    let mut api_key = redact_logged_api_key(
+        &api_key_value,
+        already_redacted,
+        &auth.user_api_key_alias,
+        &auth.user_id,
+    );
     if matches!(api_key, Value::None) {
         api_key = text("");
     }
@@ -395,6 +428,7 @@ pub(crate) fn build(
                 attribution.metadata("user_api_key_hash"),
                 true,
                 attribution.metadata("user_api_key_alias"),
+                as_str(attribution.metadata("user_api_key_user_id")).unwrap_or_default(),
             );
             api_key = if truthy(&from_payload) {
                 from_payload
@@ -582,6 +616,7 @@ pub(crate) fn build(
             &raw_key,
             clean_key_redacted,
             get_or_none(&persisted_metadata, "user_api_key_alias"),
+            &auth.user_id,
         ),
     );
     clean.set(
@@ -700,7 +735,11 @@ pub(crate) fn build(
         Some(found @ Value::Dict(_)) => text_of(get_or_none(found, "namespaced_tool_name")),
         _ => None,
     };
-    let agent_id = first_non_empty(kwargs.agent_id.as_deref(), || auth.agent_id.clone());
+    let agent_id = if truthy(&kwargs.agent_id) {
+        text_of(&kwargs.agent_id)
+    } else {
+        auth.agent_id.clone()
+    };
     let billing_agent_id = clean.get("billing_agent_id").and_then(text_of);
     let requester_ip_address = clean.get("requester_ip_address").and_then(text_of);
     let prompt_tokens = usage_token_count("prompt_tokens");
@@ -753,7 +792,6 @@ pub(crate) fn build(
         prompt_tokens,
         completion_tokens: usage_token_count("completion_tokens"),
         request_tags,
-        ai_tool: input.ai_tool.clone(),
         end_user: end_user_id.unwrap_or_default(),
         api_base,
         model_group: first_non_empty(Some(persisted_model_group.as_str()), || {
@@ -883,44 +921,60 @@ mod tests {
     #[rstest]
     #[case::partial(
         511,
-        r#"{"block_size": 512, "hash_ids": ["a"], "status": "ready"}"#,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a"], "status": "ready"}"#,
         true
     )]
     #[case::exact(
         512,
-        r#"{"block_size": 512, "hash_ids": ["a"], "status": "ready"}"#,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a"], "status": "ready"}"#,
         true
     )]
     #[case::next_block(
         513,
-        r#"{"block_size": 512, "hash_ids": ["a", "b"], "status": "ready"}"#,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a", "b"], "status": "ready"}"#,
         true
     )]
     #[case::thousand_matched(
         1000,
-        r#"{"block_size": 512, "hash_ids": ["a", "b"], "status": "ready"}"#,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a", "b"], "status": "ready"}"#,
         true
     )]
-    #[case::thousand_excess(1000, r#"{"block_size": 512, "hash_ids": ["a", "b", "c"]}"#, false)]
-    #[case::thousand_deficit(1000, r#"{"block_size": 512, "hash_ids": ["a"]}"#, false)]
+    #[case::thousand_excess(
+        1000,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a", "b", "c"]}"#,
+        false
+    )]
+    #[case::thousand_deficit(
+        1000,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a"]}"#,
+        false
+    )]
     #[case::five_sixteen_matched(
         516,
-        r#"{"block_size": 512, "hash_ids": ["a", "b"], "status": "ready"}"#,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a", "b"], "status": "ready"}"#,
         true
     )]
-    #[case::five_sixteen_deficit(516, r#"{"block_size": 512, "hash_ids": ["a"]}"#, false)]
+    #[case::five_sixteen_deficit(
+        516,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a"]}"#,
+        false
+    )]
     #[case::custom_block(
         1000,
-        r#"{"block_size": 256, "hash_ids": ["a", "b", "c", "d"], "status": "ready"}"#,
+        r#"{"tokenizer_source": "model", "block_size": 256, "hash_ids": ["a", "b", "c", "d"], "status": "ready"}"#,
         true
     )]
     #[case::largest_block(
         1000,
-        r#"{"block_size": 9223372036854775807, "hash_ids": ["a"]}"#,
+        r#"{"tokenizer_source": "model", "block_size": 9223372036854775807, "hash_ids": ["a"]}"#,
         true
     )]
     #[case::malformed(512, r#""nope""#, false)]
-    #[case::unavailable_usage(0, r#"{"block_size": 512, "hash_ids": []}"#, false)]
+    #[case::unavailable_usage(
+        0,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": []}"#,
+        false
+    )]
     fn prefix_hashes_follow_the_stored_prompt_tokens(
         row_builder: SpendLogRowBuilder,
         #[case] prompt_tokens: i64,
@@ -956,10 +1010,38 @@ mod tests {
     }
 
     #[rstest]
+    #[case::default_excess(1000, r#"{"block_size": 512, "hash_ids": ["a", "b", "c"]}"#)]
+    #[case::default_deficit(2400, r#"{"block_size": 512, "hash_ids": ["a", "b", "c", "d"]}"#)]
+    #[case::proxy_fallback_deficit(
+        516,
+        r#"{"block_size": 512, "hash_ids": ["a"], "tokenizer_source": "proxy"}"#
+    )]
+    fn proxy_tokenized_prefix_hashes_survive_a_different_provider_block_count(
+        row_builder: SpendLogRowBuilder,
+        #[case] prompt_tokens: i64,
+        #[case] hashes: &str,
+    ) {
+        let row = native_row(
+            &row_builder,
+            &format!(r#""prompt_tokens": {prompt_tokens}, "completion_tokens": 17"#),
+            hashes,
+            9999,
+        );
+        let metadata = json::loads(&row.metadata).expect("metadata");
+        let spend = get(&metadata, "spend_logs_metadata").expect("spend metadata");
+        assert_eq!(
+            get(spend, "prefix_block_hashes"),
+            Some(&json::loads(hashes).expect("hashes"))
+        );
+        assert_eq!(get(spend, "prefix_block_hashes_status"), None);
+        assert_eq!(row.prompt_tokens, prompt_tokens);
+    }
+
+    #[rstest]
     fn prefix_hashes_use_response_usage_ahead_of_the_logging_fallback(
         row_builder: SpendLogRowBuilder,
     ) {
-        let hashes = r#"{"block_size": 512, "hash_ids": ["a"], "status": "ready"}"#;
+        let hashes = r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a"], "status": "ready"}"#;
         let row = native_row(
             &row_builder,
             r#""prompt_tokens": 512, "completion_tokens": 1"#,
@@ -989,7 +1071,7 @@ mod tests {
         let row = native_row(
             &row_builder,
             &format!(r#""prompt_tokens": {prompt_usage}, "completion_tokens": 1"#),
-            r#"{"block_size": 512, "hash_ids": ["a"]}"#,
+            r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a"]}"#,
             512,
         );
         let metadata = json::loads(&row.metadata).expect("metadata");

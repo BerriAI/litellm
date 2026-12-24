@@ -28,9 +28,11 @@ from litellm.litellm_core_utils.core_helpers import callable_of, float_of, requi
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.batches.handler import AnthropicBatchesHandler
 from litellm.llms.azure.batches.handler import AzureBatchesAPI
+from litellm.llms.azure.common_utils import resolve_azure_api_key
 from litellm.llms.bedrock.batches.handler import BedrockBatchesHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+from litellm.llms.openai.common_utils import resolve_openai_compatible_api_base, resolve_openai_compatible_api_key
 from litellm.llms.openai.openai import OpenAIBatchesAPI
 from litellm.llms.vertex_ai.batches.handler import VertexAIBatchPrediction
 from litellm.llms.xai.batches.handler import XAIBatchesHandler
@@ -43,6 +45,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
+    CANCEL_BATCH_SUPPORTED_PROVIDERS,
     LIST_BATCHES_SUPPORTED_PROVIDERS,
     OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS,
     CallTypes,
@@ -289,13 +292,7 @@ def create_batch(
         api_base: str | None = None
         if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
             # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
-            api_base = (
-                optional_params.api_base
-                or litellm.api_base
-                or os.getenv("OPENAI_BASE_URL")
-                or os.getenv("OPENAI_API_BASE")
-                or "https://api.openai.com/v1"
-            )
+            api_base = resolve_openai_compatible_api_base(optional_params.api_base)
             organization: Final = (
                 optional_params.organization
                 or litellm.organization
@@ -303,11 +300,8 @@ def create_batch(
                 or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
             )
             # set API KEY
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key  # for deepinfra/perplexity/anyscale we check in get_llm_provider and pass in the api key from there
-                or litellm.openai_key
-                or os.getenv("OPENAI_API_KEY")
+            api_key = resolve_openai_compatible_api_key(
+                optional_params.api_key, custom_llm_provider, optional_params.api_base
             )
 
             response = openai_batches_instance.create_batch(
@@ -324,13 +318,7 @@ def create_batch(
             api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
             api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
-            )
+            api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
             stored_extra_body: Final = optional_params.get("extra_body", {})
             if stored_extra_body is not None:
@@ -453,13 +441,7 @@ def _handle_retrieve_batch_providers_without_provider_config(
     api_base: str | None = None
     if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
         # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
-        api_base = (
-            optional_params.api_base
-            or litellm.api_base
-            or os.getenv("OPENAI_BASE_URL")
-            or os.getenv("OPENAI_API_BASE")
-            or "https://api.openai.com/v1"
-        )
+        api_base = resolve_openai_compatible_api_base(optional_params.api_base)
         organization: Final = (
             optional_params.organization
             or litellm.organization
@@ -467,11 +449,8 @@ def _handle_retrieve_batch_providers_without_provider_config(
             or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
         )
         # set API KEY
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key  # for deepinfra/perplexity/anyscale we check in get_llm_provider and pass in the api key from there
-            or litellm.openai_key
-            or os.getenv("OPENAI_API_KEY")
+        api_key = resolve_openai_compatible_api_key(
+            optional_params.api_key, custom_llm_provider, optional_params.api_base
         )
 
         response = openai_batches_instance.retrieve_batch(
@@ -488,13 +467,7 @@ def _handle_retrieve_batch_providers_without_provider_config(
         api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
         api_version: Final = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret_str("AZURE_OPENAI_API_KEY")
-            or get_secret_str("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
         extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         if extra_body is not None:
@@ -777,11 +750,8 @@ def list_batches(
             custom_llm_provider=custom_llm_provider,
             **kwargs,
         )
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key  # for deepinfra/perplexity/anyscale we check in get_llm_provider and pass in the api key from there
-            or litellm.openai_key
-            or os.getenv("OPENAI_API_KEY")
+        api_key = resolve_openai_compatible_api_key(
+            optional_params.api_key, custom_llm_provider, optional_params.api_base
         )
         ### TIMEOUT LOGIC ###
         timeout = optional_params.timeout or kwargs.get("request_timeout", 600) or 600
@@ -811,13 +781,7 @@ def list_batches(
             )
         if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
             # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
-            api_base = (
-                optional_params.api_base
-                or litellm.api_base
-                or os.getenv("OPENAI_BASE_URL")
-                or os.getenv("OPENAI_API_BASE")
-                or "https://api.openai.com/v1"
-            )
+            api_base = resolve_openai_compatible_api_base(optional_params.api_base)
             organization: Final = (
                 optional_params.organization
                 or litellm.organization
@@ -840,13 +804,7 @@ def list_batches(
             api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
             api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
-            )
+            api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
             stored_extra_body: Final = optional_params.get("extra_body", {})
             if stored_extra_body is not None:
@@ -886,7 +844,7 @@ def list_batches(
             )
         else:
             raise litellm.exceptions.BadRequestError(
-                message="LiteLLM doesn't support {} for 'list_batch'. Supported providers: {}.".format(
+                message="LiteLLM doesn't support {} for 'list_batches'. Supported providers: {}.".format(
                     custom_llm_provider,
                     ", ".join(sorted(LIST_BATCHES_SUPPORTED_PROVIDERS)),
                 ),
@@ -895,7 +853,7 @@ def list_batches(
                 response=httpx.Response(
                     status_code=400,
                     content="Unsupported provider",
-                    request=httpx.Request(method="create_thread", url="https://github.com/BerriAI/litellm"),
+                    request=httpx.Request(method="list_batches", url="https://github.com/BerriAI/litellm"),
                 ),
             )
         return response
@@ -1013,17 +971,13 @@ def cancel_batch(
             )
         api_base: str | None = None
         if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
-            api_base = (
-                optional_params.api_base
-                or litellm.api_base
-                or os.getenv("OPENAI_BASE_URL")
-                or os.getenv("OPENAI_API_BASE")
-                or "https://api.openai.com/v1"
-            )
+            api_base = resolve_openai_compatible_api_base(optional_params.api_base)
             organization: Final = (
                 optional_params.organization or litellm.organization or os.getenv("OPENAI_ORGANIZATION", None) or None
             )
-            api_key = optional_params.api_key or litellm.api_key or litellm.openai_key or os.getenv("OPENAI_API_KEY")
+            api_key = resolve_openai_compatible_api_key(
+                optional_params.api_key, custom_llm_provider, optional_params.api_base
+            )
 
             response = openai_batches_instance.cancel_batch(
                 _is_async=_is_async,
@@ -1039,13 +993,7 @@ def cancel_batch(
             api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
             api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
-            )
+            api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
             stored_extra_body: Final = optional_params.get("extra_body", {})
             if stored_extra_body is not None:
@@ -1091,7 +1039,10 @@ def cancel_batch(
             )
         else:
             raise litellm.exceptions.BadRequestError(
-                message=f"LiteLLM doesn't support {custom_llm_provider} for 'cancel_batch'. Only 'openai', 'azure', 'vertex_ai', and 'bedrock' are supported.",
+                message="LiteLLM doesn't support {} for 'cancel_batch'. Supported providers: {}.".format(
+                    custom_llm_provider,
+                    ", ".join(sorted(CANCEL_BATCH_SUPPORTED_PROVIDERS)),
+                ),
                 model="n/a",
                 llm_provider=custom_llm_provider,
                 response=httpx.Response(

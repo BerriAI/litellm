@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from datetime import datetime, timezone
 from typing import Final, Literal, cast
+from unittest.mock import AsyncMock
 
 import httpx2
 import pytest
@@ -41,7 +42,7 @@ from litellm.proxy.mcp_server.tool_catalog_guard import (
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.mcp import litellm_proxy_mcp_handler
 from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
-from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.guardrails import DynamicGuardrailParams, GuardrailEventHooks
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.utils import GenericGuardrailAPIInputs
@@ -416,13 +417,21 @@ def _catalog() -> tuple[MCPTool, ...]:
 
 
 async def _scan(
-    server: MCPServer, guardrails: Sequence[CustomGuardrail], monkeypatch: pytest.MonkeyPatch
+    server: MCPServer,
+    guardrails: Sequence[CustomGuardrail],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tools: Sequence[MCPTool] | None = None,
 ) -> ToolDescriptionScan:
     monkeypatch.setattr(litellm, "callbacks", list(guardrails))
     ProxyLogging._callback_capabilities_cache.clear()
     try:
         return await scan_tool_descriptions(
-            _catalog(), server, ProxyLogging(user_api_key_cache=DualCache()), user_api_key_auth=None, raw_headers=None
+            _catalog() if tools is None else tools,
+            server,
+            ProxyLogging(user_api_key_cache=DualCache()),
+            user_api_key_auth=None,
+            raw_headers=None,
         )
     finally:
         ProxyLogging._callback_capabilities_cache.clear()
@@ -446,6 +455,26 @@ async def test_selected_guardrail_hides_a_tool_whose_description_it_rejects(
 
 
 @pytest.mark.asyncio
+async def test_custom_guardrail_can_select_a_tool_after_the_first_catalog_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ToolSelectingGuardrail(_TextRejectingGuardrail):
+        def get_guardrail_from_metadata(self, data: dict[str, object]) -> list[str | dict[str, DynamicGuardrailParams]]:
+            return [SCOPED] if data.get("mcp_tool_name") == "get_ticket" else []
+
+    scan: Final = await _scan(
+        _server(None),
+        [ToolSelectingGuardrail(default_on=False)],
+        monkeypatch,
+        tools=tuple(reversed(_catalog())),
+    )
+
+    assert tuple(tool.name for tool in scan.served) == ("get_note",)
+    assert tuple(tool.name for tool in scan.blocked) == ("get_ticket",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tools", [_catalog(), (MCPTool(name="plain", inputSchema={}),)], ids=["scannable", "no-text"])
 @pytest.mark.parametrize(
     ("server", "loaded"),
     [
@@ -455,14 +484,13 @@ async def test_selected_guardrail_hides_a_tool_whose_description_it_rejects(
     ids=["not-loaded", "no-mcp-mode"],
 )
 async def test_tools_list_hides_every_tool_of_a_server_listing_an_unresolved_guardrail(
-    monkeypatch: pytest.MonkeyPatch, server: MCPServer, loaded: tuple[CustomGuardrail, ...]
+    monkeypatch: pytest.MonkeyPatch, server: MCPServer, loaded: tuple[CustomGuardrail, ...], tools: tuple[MCPTool, ...]
 ) -> None:
-    scan: Final = await _scan(server, loaded, monkeypatch)
+    scan: Final = await _scan(server, loaded, monkeypatch, tools=tools)
 
     assert scan.served == ()
     assert [(blocked.name, blocked.reason) for blocked in scan.blocked] == [
-        ("get_ticket", _UNRESOLVED_REASON),
-        ("get_note", _UNRESOLVED_REASON),
+        (tool.name, _UNRESOLVED_REASON) for tool in tools
     ]
 
 
@@ -770,6 +798,11 @@ async def _call_lookup(
         ProxyLogging._callback_capabilities_cache.clear()
 
 
+def _grant_every_loaded_server(monkeypatch: pytest.MonkeyPatch, manager: MCPServerManager) -> None:
+    granted: Final = [server.server_id for server in manager.get_registry().values()]
+    monkeypatch.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=granted))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("config", "requested", "served", "checks"),
@@ -807,6 +840,7 @@ async def test_model_tool_loop_checks_a_call_with_the_guardrails_of_the_server_t
     called: Final = _ServedRecorder()
     manager: Final = await _loaded_manager(config, _fake_upstream(called))
     manager.tool_name_to_mcp_server_name_mapping = {f"{requested}-lookup": requested, "lookup": requested}
+    _grant_every_loaded_server(monkeypatch, manager)
     guardrail: Final = _InputTypeRecorder()
     monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
@@ -842,6 +876,7 @@ async def test_model_tool_loop_keeps_the_result_of_a_call_whose_server_is_droppe
         {"notes": _upstream("https://notes.example.invalid/mcp")}, _fake_upstream(_ServedRecorder(), on_call=drop)
     )
     manager.tool_name_to_mcp_server_name_mapping = {"notes-lookup": "notes", "lookup": "notes"}
+    _grant_every_loaded_server(monkeypatch, manager)
     monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
 

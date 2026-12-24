@@ -6,7 +6,13 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { fetchMCPServers, fetchMCPToolsets } from "../networking";
 import { MCPServer, MCPToolset } from "../mcp_tools/types";
 import { ALL_PROXY_MCP_SERVERS_SENTINEL, NO_MCP_SERVERS_SENTINEL } from "../mcp_tools/constants";
-import { mcpAllowedToolsFor, mcpServersForIdentifier } from "../mcp_server_management/effectiveMcpServers";
+import {
+  McpAccessGroupGrant,
+  mcpAccessGroupsMayGrantToolsOn,
+  mcpAllowedToolsFor,
+  mcpServersForIdentifier,
+  mcpToolsetsMayGrantToolsOn,
+} from "../mcp_server_management/effectiveMcpServers";
 import { InheritedGrant, inheritedGrantTooltip } from "./inheritedGrants";
 
 interface MCPServerPermissionsProps {
@@ -15,8 +21,11 @@ interface MCPServerPermissionsProps {
   mcpToolPermissions?: Record<string, string[]>;
   mcpToolsets?: string[];
   inheritedMcpServers?: InheritedGrant[];
+  toolGrantingAccessGroups?: readonly McpAccessGroupGrant[] | null;
   accessToken?: string | null;
 }
+
+const NO_ACCESS_GROUPS: readonly McpAccessGroupGrant[] = [];
 
 export function MCPServerPermissions({
   mcpServers,
@@ -24,6 +33,7 @@ export function MCPServerPermissions({
   mcpToolPermissions = {},
   mcpToolsets = [],
   inheritedMcpServers = [],
+  toolGrantingAccessGroups = NO_ACCESS_GROUPS,
   accessToken,
 }: MCPServerPermissionsProps) {
   const { t } = useTranslation();
@@ -81,21 +91,21 @@ export function MCPServerPermissions({
     fetchMCPServerDetails();
   }, [accessToken, serverIdCount]);
 
+  const toolsetIdsKey = mcpToolsets.join(",");
   // Fetch toolset details
   useEffect(() => {
     const fetchToolsets = async () => {
-      if (accessToken && mcpToolsets.length > 0) {
+      if (accessToken && toolsetIdsKey) {
         try {
           const all = await fetchMCPToolsets(accessToken);
-          const filtered = Array.isArray(all) ? all.filter((t: MCPToolset) => mcpToolsets.includes(t.toolset_id)) : [];
-          setToolsetDetails(filtered);
+          setToolsetDetails(Array.isArray(all) ? all : []);
         } catch (error) {
           console.error("Error fetching toolsets:", error);
         }
       }
     };
     fetchToolsets();
-  }, [accessToken, mcpToolsets.length]);
+  }, [accessToken, toolsetIdsKey]);
 
   // A grant may name a server by id, name or alias, resolved the way the backend resolves it.
   const getMCPServerDisplayName = (serverIdentifier: string) => {
@@ -166,6 +176,11 @@ export function MCPServerPermissions({
           {mergedItems.map((item, index) => {
             const toolsForServer = item.type === "server" ? getToolPermissionsFor(item.value) : undefined;
             const hasToolRestrictions = toolsForServer && toolsForServer.length > 0;
+            const hasNoDirectTools = toolsForServer !== undefined && toolsForServer.length === 0;
+            const hasOtherToolGrants =
+              hasNoDirectTools &&
+              (mcpToolsetsMayGrantToolsOn(item.value, mcpServerDetails, mcpToolsets, toolsetDetails) ||
+                mcpAccessGroupsMayGrantToolsOn(item.value, mcpServerDetails, toolGrantingAccessGroups));
             const isExpanded = expandedServers.has(item.value);
 
             return (
@@ -197,6 +212,18 @@ export function MCPServerPermissions({
                       </div>
                     )}
                   </div>
+
+                  {hasNoDirectTools && (
+                    <span
+                      className={`text-xs font-medium shrink-0 whitespace-nowrap ${
+                        hasOtherToolGrants ? "text-muted-foreground" : "text-destructive"
+                      }`}
+                    >
+                      {hasOtherToolGrants
+                        ? `0 ${t("permissions.mcpServerPermissions.tools", { count: 0 })}`
+                        : t("permissions.mcpServerPermissions.noToolsAllowed")}
+                    </span>
+                  )}
 
                   {hasToolRestrictions && (
                     <div className="flex items-center gap-1 shrink-0 whitespace-nowrap">

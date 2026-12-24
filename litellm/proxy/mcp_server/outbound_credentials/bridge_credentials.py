@@ -64,7 +64,7 @@ def envelope_keys_from_master_key(master_key: str) -> EnvelopeKeys:
     admission path. The derivation is deterministic; rotating ``master_key`` invalidates
     every outstanding envelope, which is the intended behavior for a signing-key change.
 
-    When general_settings.fips_mode is on, both keys come from :func:`derive_key_from_salt_key` with the master key as
+    When fips_mode is on, both keys come from :func:`derive_key_from_salt_key` with the master key as
     context instead.
     """
     if fips_mode_active():
