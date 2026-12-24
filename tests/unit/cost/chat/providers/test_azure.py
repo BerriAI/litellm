@@ -7,10 +7,15 @@ from typing import Final
 import pytest
 
 import litellm
-from litellm.cost.chat.providers.azure import cost_per_token
 from litellm.cost.entry import response_cost_calculator
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import CacheCreationTokenDetails, ModelResponse, PromptTokensDetailsWrapper, Usage
+
+
+def cost_per_token(model: str, usage: Usage, service_tier: str | None = None) -> tuple[float, float]:
+    return litellm.cost_per_token(
+        model=model, custom_llm_provider="azure", usage_object=usage, service_tier=service_tier
+    )
 
 
 # Register a test model with tier-specific pricing

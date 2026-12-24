@@ -6,18 +6,13 @@ import litellm
 from litellm import verbose_logger
 from litellm.cost.batch.calculator import batch_cost_calculator
 from litellm.cost.chat.providers import anthropic as anthropic_pricing
-from litellm.cost.chat.providers import azure as azure_pricing
 from litellm.cost.chat.providers import azure_ai as azure_ai_pricing
 from litellm.cost.chat.providers import bedrock as bedrock_pricing
 from litellm.cost.chat.providers import dashscope as dashscope_pricing
 from litellm.cost.chat.providers import databricks as databricks_pricing
-from litellm.cost.chat.providers import deepseek as deepseek_pricing
 from litellm.cost.chat.providers import fireworks_ai as fireworks_ai_pricing
 from litellm.cost.chat.providers import gemini as gemini_pricing
-from litellm.cost.chat.providers import lemonade as lemonade_pricing
-from litellm.cost.chat.providers import openai as openai_pricing
 from litellm.cost.chat.providers import perplexity as perplexity_pricing
-from litellm.cost.chat.providers import tencent as tencent_pricing
 from litellm.cost.chat.providers import vertex_ai as vertex_ai_pricing
 from litellm.cost.chat.providers import xai as xai_pricing
 from litellm.cost.decisions.calculator import decisions_cost
@@ -839,9 +834,10 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
         case "bedrock":
             return _bedrock_cost(call)
         case "openai":
-            return openai_pricing.cost_per_token(
+            return generic_cost_per_token(
                 model=model,
                 usage=usage,
+                custom_llm_provider="openai",
                 service_tier=service_tier,
                 data_residency=call.data_residency,
                 completion_window=call.completion_window,
@@ -851,23 +847,22 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
         case "fireworks_ai":
             return fireworks_ai_pricing.cost_per_token(model=model, usage=usage)
         case "azure":
-            return azure_pricing.cost_per_token(
-                model=model, usage=usage, response_time_ms=call.response_time_ms, service_tier=service_tier
+            return generic_cost_per_token(
+                model=model, usage=usage, custom_llm_provider="azure", service_tier=service_tier
             )
         case "gemini":
             return gemini_pricing.cost_per_token(
                 model=model, usage=usage, service_tier=service_tier, response=call.response
             )
-        case "deepseek":
-            return deepseek_pricing.cost_per_token(model=model, usage=usage)
-        case "tencent":
-            return tencent_pricing.cost_per_token(model=model, usage=usage)
+        case "deepseek" | "tencent" as provider:
+            return generic_cost_per_token(model=model, usage=usage, custom_llm_provider=provider)
         case "perplexity":
             return perplexity_pricing.cost_per_token(model=model, usage=usage)
         case "xai":
             return xai_pricing.cost_per_token(model=model, usage=usage)
         case "lemonade":
-            return lemonade_pricing.cost_per_token(model=model, usage=usage)
+            # a local, self-hosted server: a call Rust did not price costs nothing, on any model name
+            return 0.0, 0.0
         case "dashscope" | "qwencloud" | "qwen_ai_platform":
             return dashscope_pricing.cost_per_token(
                 model=model, usage=usage, custom_llm_provider=call.custom_llm_provider

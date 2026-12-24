@@ -35,7 +35,7 @@ pub(super) enum Rule {
     AzureAi,
     /// A provider whose calculator is `generic_cost_per_token` on the row and nothing else
     Generic,
-    /// `chat/providers/openai.py`, and `_cost_map_row_cost` for a provider without a branch of its own: the generic
+    /// the `openai` branch of `_provider_cost`, and `_cost_map_row_cost` for a provider without a branch of its own: the generic
     /// token math with the call's data residency
     GenericWithResidency,
     /// `generic_cost_per_token` handed every fact of the call, as the override row path of `cost_per_token` hands
@@ -47,7 +47,7 @@ pub(super) enum Rule {
     /// `chat/providers/perplexity.py`: base rates whatever the prompt size, text cache reads, citation tokens, and
     /// each search at the low context price, which Python adds to the completion cost
     Perplexity,
-    /// `chat/providers/lemonade.py`: a local model bills nothing
+    /// the `lemonade` branch of `_provider_cost`: a local model bills nothing
     Lemonade,
     /// `chat/providers/xai.py` token math: the completion details are dropped, so reasoning and every output
     /// modality bill at the output text price
