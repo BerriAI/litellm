@@ -45,7 +45,14 @@ _LITELLM_ADDED_LINE: Final = re.compile(
     + r"|\n\n(?:The above exception was the direct cause of the following exception"
     + r"|During handling of the above exception, another exception occurred):\n"
 )
-_TRUNCATED_DETAIL_NOTE: Final = re.compile(r"\.\.\. \[truncated \d+ characters\]\Z")
+_FALLBACK_SKIPPED_SENTENCE: Final = (
+    r" Fallback to [^\n]*? was skipped because (?:the caller is not authorized to call (?:it|them)"
+    r"|the caller is over budget for (?:it|them)|the caller is over its per-model rate limit for (?:it|them)"
+    r"|(?:it|they) cannot serve this call type)\."
+)
+_TRUNCATED_DETAIL_NOTE: Final = re.compile(
+    r"\.\.\. \[truncated \d+ characters\](?:" + _FALLBACK_SKIPPED_SENTENCE + r")*\Z"
+)
 
 
 def _backslashes(count: int) -> str:
@@ -110,8 +117,9 @@ def redact_prompt_leaks_in_error_string(text: str, marker: str = REDACTED_BY_LIT
     quotes (a JSON body embedded in a JSON string, at any depth) gets a replacement escaped the same way, so the
     surrounding text stays valid. A quoted value runs to its closing quote, and a quote followed by a letter, digit or
     underscore only closes a backslash-escaped value on its own line. A value that never closes was cut off, so it runs to
-    the router's truncation note, else to the next line LiteLLM or Python added (the router's ``LiteLLM: model group``
-    line, a chained traceback's separator), else to the end of the text.
+    the next line LiteLLM or Python added (the router's ``LiteLLM: model group`` line, a chained traceback's separator),
+    else to the end of the text, stopping at the router's truncation note when only the router's skipped-fallback
+    sentences sit between that note and that point.
     """
     if not text:
         return text

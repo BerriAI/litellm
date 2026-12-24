@@ -92,7 +92,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     PassthroughStandardLoggingPayload,
 )
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.router import FallbackSkipReason, GenericLiteLLMParams, SkippedFallbackTarget
 from litellm.types.utils import (
     BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN,
     LiteLLMBatch,
@@ -5088,6 +5088,18 @@ def test_redact_prompt_leaks_keeps_an_escaped_json_body_valid_at_every_depth(
 
 NO_FALLBACK_LINE: Final = format_fallback_outcome_message("m", None, "")
 TRUNCATED_ECHO: Final = truncate_fallback_error_detail('{"input": "' + "secret " * 400)
+TRUNCATION_NOTE: Final = TRUNCATED_ECHO[TRUNCATED_ECHO.rindex("... [truncated ") :]
+
+
+def _skipped_fallbacks(per_reason: int) -> tuple[SkippedFallbackTarget, ...]:
+    return tuple(
+        SkippedFallbackTarget(f"{reason.value}-{index}", reason)
+        for reason, index in itertools.product(FallbackSkipReason, range(per_reason))
+    )
+
+
+def _outcome_after_skips(detail: str, skipped: tuple[SkippedFallbackTarget, ...]) -> str:
+    return format_fallback_outcome_message("m", ["f", *(target.target for target in skipped)], detail, skipped=skipped)
 
 
 def _chained_traceback(cause_message: str) -> str:
@@ -5139,9 +5151,7 @@ def _chained_traceback(cause_message: str) -> str:
         ),
         (
             format_fallback_outcome_message("m", ["f"], TRUNCATED_ECHO),
-            format_fallback_outcome_message(
-                "m", ["f"], '{"input": "REDACTED_BY_LITELM"' + TRUNCATED_ECHO[TRUNCATED_ECHO.rindex("... [truncated ") :]
-            ),
+            format_fallback_outcome_message("m", ["f"], '{"input": "REDACTED_BY_LITELM"' + TRUNCATION_NOTE),
         ),
         (
             '{"input": "it says ... [truncated 5 characters] here", "model": "m"}',
@@ -5153,6 +5163,19 @@ def _chained_traceback(cause_message: str) -> str:
         ),
         (
             '{"input": "pasted ... [truncated 120 characters] then secret tail',
+            '{"input": "REDACTED_BY_LITELM"',
+        ),
+        (
+            _outcome_after_skips(TRUNCATED_ECHO, _skipped_fallbacks(1)),
+            _outcome_after_skips('{"input": "REDACTED_BY_LITELM"' + TRUNCATION_NOTE, _skipped_fallbacks(1)),
+        ),
+        (
+            _outcome_after_skips(TRUNCATED_ECHO, _skipped_fallbacks(2)),
+            _outcome_after_skips('{"input": "REDACTED_BY_LITELM"' + TRUNCATION_NOTE, _skipped_fallbacks(2)),
+        ),
+        (
+            '{"input": "pasted ... [truncated 9 characters] Fallback to x was skipped because it cannot serve this call '
+            "type. then secret tail",
             '{"input": "REDACTED_BY_LITELM"',
         ),
     ],
@@ -5171,6 +5194,9 @@ def _chained_traceback(cause_message: str) -> str:
         "complete_string_quoting_the_truncation_note",
         "cut_string_quoting_the_truncation_note_before_the_router_line",
         "cut_string_quoting_the_truncation_note_runs_to_the_end",
+        "string_before_the_router_truncation_note_and_one_skipped_fallback_per_reason",
+        "string_before_the_router_truncation_note_and_two_skipped_fallbacks_per_reason",
+        "cut_string_quoting_the_truncation_note_and_a_skip_sentence_runs_to_the_end",
     ],
 )
 def test_redact_prompt_leaks_ends_a_cut_off_value_where_litellm_adds_text(error_text: str, redacted: str) -> None:

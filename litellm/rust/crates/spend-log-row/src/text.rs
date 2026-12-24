@@ -34,8 +34,13 @@ static LITELLM_ADDED_LINE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("litellm added line pattern compiles")
 });
 static TRUNCATED_DETAIL_NOTE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\.\.\. \[truncated \d+ characters\]\z")
-        .expect("truncated detail note pattern compiles")
+    Regex::new(concat!(
+        r"\.\.\. \[truncated \d+ characters\]",
+        r"(?: Fallback to [^\n]*? was skipped because (?:the caller is not authorized to call (?:it|them)",
+        r"|the caller is over budget for (?:it|them)|the caller is over its per-model rate limit for (?:it|them)",
+        r"|(?:it|they) cannot serve this call type)\.)*\z",
+    ))
+    .expect("truncated detail note pattern compiles")
 });
 static TRUNCATION_MARKER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
@@ -207,7 +212,7 @@ fn redaction(quoting: Quoting) -> String {
 /// only closes a backslash-escaped value on its own line. A value that never closes was cut off, so it
 /// runs to the next line LiteLLM or Python added (the router's `LiteLLM: model group` line, a chained
 /// traceback's separator), else to the end of the text, stopping at the router's truncation note when
-/// that note sits right before it.
+/// only the router's skipped-fallback sentences sit between that note and that point.
 pub(crate) fn redact_prompt_leaks_in_error_string(text: &str) -> String {
     let added_lines: Vec<usize> = LITELLM_ADDED_LINE
         .find_iter(text)
@@ -536,6 +541,14 @@ mod tests {
     )]
     #[case::cut_string_quoting_the_truncation_note_runs_to_the_end(
         "{\"input\": \"pasted ... [truncated 120 characters] then secret tail",
+        "{\"input\": \"REDACTED_BY_LITELM\""
+    )]
+    #[case::string_before_the_router_truncation_note_and_skipped_fallbacks(
+        "{\"input\": \"secret secret... [truncated 812 characters] Fallback to a was skipped because the caller is not authorized to call it. Fallback to b, c was skipped because the caller is over budget for them. Fallback to d was skipped because the caller is over its per-model rate limit for it. Fallback to e, f was skipped because they cannot serve this call type.",
+        "{\"input\": \"REDACTED_BY_LITELM\"... [truncated 812 characters] Fallback to a was skipped because the caller is not authorized to call it. Fallback to b, c was skipped because the caller is over budget for them. Fallback to d was skipped because the caller is over its per-model rate limit for it. Fallback to e, f was skipped because they cannot serve this call type."
+    )]
+    #[case::cut_string_quoting_the_truncation_note_and_a_skip_sentence_runs_to_the_end(
+        "{\"input\": \"pasted ... [truncated 9 characters] Fallback to x was skipped because it cannot serve this call type. then secret tail",
         "{\"input\": \"REDACTED_BY_LITELM\""
     )]
     fn ends_a_cut_off_value_where_litellm_adds_text(#[case] text: &str, #[case] redacted: &str) {
