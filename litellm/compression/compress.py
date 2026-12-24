@@ -661,6 +661,7 @@ def compress(
     base_model: str | None = None,
     thinking_block_binding: bool | None = None,
     retrieval_available: bool = True,
+    read_back_past_tokens: int | None = None,
 ) -> CompressedResult:
     """
     Compress a list of messages by replacing low-relevance content with stubs.
@@ -700,6 +701,9 @@ def compress(
             for the stubs. Pass ``False`` when nothing will, so a tool exchange left out of
             the budget is sent whole, a left-out message is cut to a short excerpt, and no
             retrieval tool is returned.
+        read_back_past_tokens: With ``retrieval_available`` off, a request over this many
+            tokens is compressed with stubs and the retrieval tool anyway, since sending its
+            tool exchanges whole could overflow the model's context window.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -717,6 +721,9 @@ def compress(
     original_tokens: Final = token_counter(
         model=model,
         messages=original_messages,
+    )
+    stubs_read_back: Final = retrieval_available or (
+        read_back_past_tokens is not None and original_tokens > read_back_past_tokens
     )
 
     # Pass through if below trigger
@@ -754,6 +761,7 @@ def compress(
                 custom_llm_provider=custom_llm_provider,
                 base_model=base_model,
                 retrieval_available=retrieval_available,
+                read_back_past_tokens=read_back_past_tokens,
             )
 
         return _compress_around_replayed_thinking(
@@ -813,7 +821,7 @@ def compress(
             if any(idx in kept_indices for idx in span):
                 kept_indices.update(span)
 
-    stubbed_tool_results: Final = _stub_every_tool_result(original_messages, tool_exchange_spans, retrieval_available)
+    stubbed_tool_results: Final = _stub_every_tool_result(original_messages, tool_exchange_spans, stubs_read_back)
     tool_exchange_costs: Final = tuple(
         (0, 0)
         if span & kept_indices
@@ -849,7 +857,7 @@ def compress(
                 index=i,
                 normalized=normalized_messages[i],
                 truncated=truncated_overrides.get(i),
-                retrieval_available=retrieval_available,
+                retrieval_available=stubs_read_back,
                 taken_keys=used_keys,
             )
         else:
@@ -857,7 +865,7 @@ def compress(
                 msg,
                 index=i,
                 normalized=normalized_messages[i],
-                retrieval_available=retrieval_available,
+                retrieval_available=stubs_read_back,
                 taken_keys=used_keys,
             )
         compressed_messages.append(dict(sent))

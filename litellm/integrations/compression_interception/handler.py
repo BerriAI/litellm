@@ -8,7 +8,7 @@ litellm_content_retrieve tool calls server-side via the typed agentic loop plan.
 import itertools
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import ClassVar, Final, Protocol, cast
 
 from pydantic import TypeAdapter, ValidationError
@@ -27,7 +27,6 @@ from litellm.litellm_core_utils.token_counter import max_input_tokens
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.llms.anthropic.messages.native.handler import serves_messages_natively
 from litellm.llms.anthropic.messages.utils import object_mapping
-from litellm.types.compression import CompressedResult
 from litellm.types.integrations.compression_interception import (
     CompressionInterceptionConfig,
     CompressionSavingsMetadata,
@@ -88,10 +87,10 @@ def _streams_thinking(model: str, kwargs: Mapping[str, object]) -> bool:
     return AnthropicModelInfo.will_think(resolved_model, provider, kwargs)
 
 
-def _fits_context_window(compressed: CompressedResult, model: str, model_info: Mapping[str, object]) -> bool:
+def _read_back_past_tokens(model: str, model_info: Mapping[str, object]) -> int | None:
     deployment_limit: Final = model_info.get("max_input_tokens")
     limit: Final = deployment_limit if isinstance(deployment_limit, int) else max_input_tokens(model)
-    return limit is None or compressed["compressed_tokens"] <= limit * _COUNTED_SHARE_OF_CONTEXT_WINDOW
+    return None if limit is None else int(limit * _COUNTED_SHARE_OF_CONTEXT_WINDOW)
 
 
 def _compression_savings_from_counts(
@@ -211,26 +210,23 @@ class CompressionInterceptionLogger(CustomLogger):
 
         self._prune_expired_cache()
 
-        def compress_request(retrieval_available: bool) -> Awaitable[CompressedResult]:
-            return asyncify(compress)(
-                messages=messages,
-                model=model,
-                call_type=CallTypes.anthropic_messages,
-                compression_trigger=self.compression_trigger,
-                compression_target=self.compression_target,
-                embedding_model=self.embedding_model,
-                embedding_model_params=self.embedding_model_params,
-                custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
-                base_model=base_model if isinstance(base_model, str) else None,
-                thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
-                retrieval_available=retrieval_available,
-            )
-
-        prefers_retrieval: Final = self._route_answers_retrieval(model, kwargs) and not _streams_thinking(model, kwargs)
-        first_pass: Final = await compress_request(prefers_retrieval)
-        overflows: Final = not prefers_retrieval and not _fits_context_window(first_pass, model, model_info)
-        retrieval_available: Final = prefers_retrieval or overflows
-        compressed: Final = await compress_request(True) if overflows else first_pass
+        retrieval_available: Final = self._route_answers_retrieval(model, kwargs) and not _streams_thinking(
+            model, kwargs
+        )
+        compressed: Final = await asyncify(compress)(
+            messages=messages,
+            model=model,
+            call_type=CallTypes.anthropic_messages,
+            compression_trigger=self.compression_trigger,
+            compression_target=self.compression_target,
+            embedding_model=self.embedding_model,
+            embedding_model_params=self.embedding_model_params,
+            custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+            base_model=base_model if isinstance(base_model, str) else None,
+            thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
+            retrieval_available=retrieval_available,
+            read_back_past_tokens=_read_back_past_tokens(model, model_info),
+        )
 
         cache: Final = compressed.get("cache", {})
         skip_reason: Final = compressed.get("compression_skipped_reason")
