@@ -17943,3 +17943,57 @@ def test_realtime_clip_on_an_override_row_bills_the_same_from_rust_and_python(
 
     rate: Final = litellm.model_cost[asr]["input_cost_per_second"] if own_rate is None else own_rate
     assert (cost, len(priced)) == (2.5 * rate, rust_priced)
+
+
+@pytest.mark.parametrize(
+    ("prompt_tokens", "rust_enabled", "own_row", "rust_priced"),
+    [
+        (100_000, True, False, 1),
+        (300_000, True, False, 1),
+        (300_000, False, False, 0),
+        (300_000, True, True, 0),
+    ],
+)
+def test_batch_line_on_a_prompt_banded_row_bills_the_same_from_rust_and_python(
+    monkeypatch: pytest.MonkeyPatch,
+    _local_model_cost_map,
+    prompt_tokens: int,
+    rust_enabled: bool,
+    own_row: bool,
+    rust_priced: int,
+) -> None:
+    from litellm.cost.batch import calculator
+    from litellm.types.utils import Usage
+
+    model: Final = "batch-row-with-a-prompt-band"
+    row: Final = {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        "input_cost_per_token": 2e-06,
+        "output_cost_per_token": 8e-06,
+        "input_cost_per_token_batches": 1e-06,
+        "output_cost_per_token_batches": 4e-06,
+        "input_cost_per_token_above_200k_tokens_batches": 3e-06,
+        "output_cost_per_token_above_200k_tokens_batches": 6e-06,
+    }
+    monkeypatch.setitem(litellm.model_cost, model, row)
+    priced: Final[list[tuple[float, float]]] = []
+    rust_cost: Final = calculator.rust_token_kind_cost
+
+    def token_kind_cost(*args: object) -> tuple[float, float] | None:
+        cost: Final = rust_cost(*args) if rust_enabled else None  # type: ignore[arg-type]
+        if cost is not None:
+            priced.append(cost)
+        return cost
+
+    monkeypatch.setattr(calculator, "rust_token_kind_cost", token_kind_cost)
+
+    cost: Final = calculator.batch_cost_calculator(
+        Usage(prompt_tokens=prompt_tokens, completion_tokens=10, total_tokens=prompt_tokens + 10),
+        model,
+        "openai",
+        row if own_row else None,  # type: ignore[arg-type]
+    )
+
+    input_rate, output_rate = (3e-06, 6e-06) if prompt_tokens > 200_000 else (1e-06, 4e-06)
+    assert (cost, len(priced)) == ((prompt_tokens * input_rate, 10 * output_rate), rust_priced)

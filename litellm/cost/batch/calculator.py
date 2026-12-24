@@ -10,6 +10,7 @@ from litellm.cost.shared.rate_keys import (
     get_modality_token_cost_key,
     uses_inclusive_token_thresholds,
 )
+from litellm.cost.shared.rust_routes import rust_token_kind_cost
 from litellm.cost.shared.token_cost import calculate_cache_writing_cost
 from litellm.cost.shared.token_details import parse_prompt_tokens_details
 from litellm.cost.shared.uplifts import (
@@ -87,6 +88,14 @@ def batch_cost_calculator(
         model,
         custom_llm_provider,
     )
+
+    rust_cost: Final = (
+        rust_token_kind_cost("batch_line", model, custom_llm_provider, usage)
+        if model_info is None and data_residency is None and vertex_location is None and custom_llm_provider
+        else None
+    )
+    if rust_cost is not None:
+        return rust_cost
 
     if model_info is None:
         try:
