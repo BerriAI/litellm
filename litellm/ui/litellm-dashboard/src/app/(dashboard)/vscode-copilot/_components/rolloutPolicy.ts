@@ -19,12 +19,14 @@ export const POLICY_LOCATIONS = [
   { os: productNames.linux, path: "/etc/litellm/vscode-policy.json" },
 ] as const;
 
-const GATEWAY_PROTOCOLS: ReadonlySet<string> = new Set(["http:", "https:"]);
+const GATEWAY_URL =
+  /^https?:\/\/(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*|\[[0-9a-f:.]+\])(?::\d{1,5})?(?:\/\S*)?$/i;
 
 export const isGatewayUrl = (value: string): boolean => {
   const root = value.trim().replace(/\/+$/, "").replace(/\/v1$/, "");
+  if (!GATEWAY_URL.test(root)) return false;
   try {
-    return GATEWAY_PROTOCOLS.has(new URL(root).protocol);
+    return Boolean(new URL(root).host);
   } catch {
     return false;
   }

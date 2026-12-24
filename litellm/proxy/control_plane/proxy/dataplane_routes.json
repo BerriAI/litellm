@@ -1135,6 +1135,8 @@
 {"path": "/videos/{video_id}/content", "methods": ["GET"], "category": "inference"},
 {"path": "/videos/{video_id}/remix", "methods": ["POST"], "category": "inference"},
 {"path": "/vllm/{endpoint:path}", "methods": ["DELETE", "GET", "PATCH", "POST", "PUT"], "category": "inference"},
+{"path": "/vscode-copilot/developers", "methods": ["GET"], "category": "management"},
+{"path": "/vscode-copilot/team-spend", "methods": ["GET"], "category": "management"},
 {"path": "/watsonx/{endpoint:path}", "methods": ["DELETE", "GET", "PATCH", "POST", "PUT"], "category": "inference"},
 {"path": "/{mcp_server_name}/authorize", "methods": ["GET"], "category": "auth"},
 {"path": "/{mcp_server_name}/mcp", "methods": ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"], "category": "inference"},

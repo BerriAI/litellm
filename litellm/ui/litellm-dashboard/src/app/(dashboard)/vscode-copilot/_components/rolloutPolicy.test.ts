@@ -38,17 +38,29 @@ describe("policyJson", () => {
 });
 
 describe("isGatewayUrl", () => {
-  it.each(["https://gateway.example.com", "http://127.0.0.1:4000", " https://gw.example.com/v1/ \n"])(
-    "accepts %j, an http or https URL",
-    (value) => {
-      expect(isGatewayUrl(value)).toBe(true);
-    },
-  );
+  it.each([
+    "https://gateway.example.com",
+    "http://127.0.0.1:4000",
+    " https://gw.example.com/v1/ \n",
+    "https://gw.example.com:8443/litellm",
+    "http://[::1]:4000",
+  ])("accepts %j, an http or https URL", (value) => {
+    expect(isGatewayUrl(value)).toBe(true);
+  });
 
-  it.each(["", "   ", "gateway.example.com", "ftp://gateway.example.com", "javascript:alert(1)", "https:///v1"])(
-    "rejects %j, which would leave every extension refusing the policy",
-    (value) => {
-      expect(isGatewayUrl(value)).toBe(false);
-    },
-  );
+  it.each([
+    "",
+    "   ",
+    "gateway.example.com",
+    "ftp://gateway.example.com",
+    "javascript:alert(1)",
+    "https:///v1",
+    "https://litellm .example.com",
+    "https://litellm%20.example.com",
+    "https://user:pass@gateway.example.com",
+    "https://gateway.example.com:99999",
+    "https://bücher.example.com",
+  ])("rejects %j, which would leave every extension refusing the policy", (value) => {
+    expect(isGatewayUrl(value)).toBe(false);
+  });
 });
