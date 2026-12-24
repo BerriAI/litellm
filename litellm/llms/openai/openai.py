@@ -1779,7 +1779,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 input=input,
                 api_key=api_key,
                 additional_args={"complete_input_dict": data},
-                original_response=sync_embedding_response,
+                original_response=CreateEmbeddingResponse.model_construct(**sync_embedding_response),  # pyright: ignore[reportArgumentType]  # the keys are the parsed body's, not model_construct's own parameters
             )
             response: Final[EmbeddingResponse] = convert_to_model_response_object(
                 response_object=sync_embedding_response,

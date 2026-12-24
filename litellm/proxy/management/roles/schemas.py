@@ -1,10 +1,14 @@
 from datetime import datetime
-from typing import Final
+from typing import Annotated, Final, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-# Postgres cannot store a NUL, so an id with one is refused here rather than failing at the database.
+# Postgres cannot store a NUL, so an id or a text with one is refused here rather than failing at the database.
 STORABLE: Final = r"^[^\x00]*$"
+RoleName: TypeAlias = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100, pattern=STORABLE)
+]
+RoleDescription: TypeAlias = Annotated[str, StringConstraints(max_length=500, pattern=STORABLE)]
 
 
 class PermissionResponse(BaseModel):
@@ -35,6 +39,18 @@ class RolesResponse(BaseModel):
 
     roles: tuple[RoleResponse, ...]
     permissions: tuple[PermissionResponse, ...]
+
+
+class CreateRoleRequest(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: RoleName
+    description: RoleDescription = ""
+    permissions: frozenset[str] = Field(min_length=1)
+
+
+class UpdateRoleRequest(CreateRoleRequest):
+    version: int
 
 
 class AssignedRoleResponse(BaseModel):

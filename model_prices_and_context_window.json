@@ -6760,9 +6760,15 @@
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule"
     },
     "azure_ai/gpt-5.6-luna": {
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority": 1e-06,
+        "cache_creation_input_token_cost_above_12hr_priority": 5e-07,
+        "cache_read_input_token_cost_above_272k_tokens_priority": 8e-08,
+        "cache_read_input_token_cost_priority": 4e-08,
         "input_cost_per_token_above_272k_tokens": 4e-07,
         "cache_read_input_token_cost_above_272k_tokens": 4e-08,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-07,
+        "input_cost_per_token_above_272k_tokens_priority": 8e-07,
+        "input_cost_per_token_priority": 4e-07,
         "output_cost_per_token_above_272k_tokens": 1.8e-06,
         "input_cost_per_token_above_272k_tokens_flex": 2e-07,
         "cache_read_input_token_cost_above_272k_tokens_flex": 2e-08,
@@ -6785,7 +6791,9 @@
         "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
+        "output_cost_per_token_above_272k_tokens_priority": 3.6e-06,
         "output_cost_per_token_flex": 6e-07,
+        "output_cost_per_token_priority": 2.4e-06,
         "source": "https://azure.microsoft.com/en-us/pricing/details/azure-openai/",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -6810,9 +6818,15 @@
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule"
     },
     "azure_ai/gpt-5.6-luna-2026-07-09": {
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority": 1e-06,
+        "cache_creation_input_token_cost_above_12hr_priority": 5e-07,
+        "cache_read_input_token_cost_above_272k_tokens_priority": 8e-08,
+        "cache_read_input_token_cost_priority": 4e-08,
         "input_cost_per_token_above_272k_tokens": 4e-07,
         "cache_read_input_token_cost_above_272k_tokens": 4e-08,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-07,
+        "input_cost_per_token_above_272k_tokens_priority": 8e-07,
+        "input_cost_per_token_priority": 4e-07,
         "output_cost_per_token_above_272k_tokens": 1.8e-06,
         "input_cost_per_token_above_272k_tokens_flex": 2e-07,
         "cache_read_input_token_cost_above_272k_tokens_flex": 2e-08,
@@ -6835,7 +6849,9 @@
         "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
+        "output_cost_per_token_above_272k_tokens_priority": 3.6e-06,
         "output_cost_per_token_flex": 6e-07,
+        "output_cost_per_token_priority": 2.4e-06,
         "source": "https://azure.microsoft.com/en-us/pricing/details/azure-openai/",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -11580,7 +11596,9 @@
         "cache_creation_input_token_cost_above_12hr": 5e-07,
         "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 1e-06,
         "cache_creation_input_token_cost_above_12hr_above_272k_tokens_flex": 5e-07,
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority": 1e-06,
         "cache_creation_input_token_cost_above_12hr_flex": 2.5e-07,
+        "cache_creation_input_token_cost_above_12hr_priority": 5e-07,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-07,
         "cache_creation_input_token_cost_above_272k_tokens_flex": 2.5e-07,
         "cache_creation_input_token_cost_priority": 5e-07,
@@ -11649,7 +11667,9 @@
         "cache_creation_input_token_cost_above_12hr": 5e-07,
         "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 1e-06,
         "cache_creation_input_token_cost_above_12hr_above_272k_tokens_flex": 5e-07,
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority": 1e-06,
         "cache_creation_input_token_cost_above_12hr_flex": 2.5e-07,
+        "cache_creation_input_token_cost_above_12hr_priority": 5e-07,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-07,
         "cache_creation_input_token_cost_above_272k_tokens_flex": 2.5e-07,
         "cache_creation_input_token_cost_priority": 5e-07,
@@ -31986,11 +32006,17 @@
         "output_vector_size": 2560
     },
     "exa_ai/search": {
+        "cost_per_additional_result": 0.001,
+        "input_cost_per_query": 0.007,
         "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request, covering up to 10 results. All modes use cost_per_additional_result above 10 results and output_cost_per_billable_unit per summarized page. Lite has no summaries. Exa's reported costDollars.total takes precedence when present, unless an operator priced this entry. tiered_pricing keeps what older releases bill for this entry, with its first tier at the base price. Source: https://exa.ai/pricing (2026-10-15)"
+        },
         "mode": "search",
+        "output_cost_per_billable_unit": 0.001,
         "tiered_pricing": [
             {
-                "input_cost_per_query": 0.005,
+                "input_cost_per_query": 0.007,
                 "max_results_range": [
                     0,
                     25
@@ -32004,6 +32030,46 @@
                 ]
             }
         ]
+    },
+    "exa_ai/search-lite": {
+        "input_cost_per_query": 0.004,
+        "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request with type lite, covering up to 10 results. Source: https://exa.ai/pricing (2026-10-22)"
+        },
+        "mode": "search"
+    },
+    "exa_ai/search-instant": {
+        "input_cost_per_query": 0.004,
+        "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request with type instant, covering up to 10 results. Source: https://exa.ai/pricing (2026-10-15)"
+        },
+        "mode": "search"
+    },
+    "exa_ai/search-deep": {
+        "input_cost_per_query": 0.012,
+        "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request with type deep, covering up to 10 results. Source: https://exa.ai/pricing (2026-10-15)"
+        },
+        "mode": "search"
+    },
+    "exa_ai/search-deep-lite": {
+        "input_cost_per_query": 0.012,
+        "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request with type deep-lite, covering up to 10 results. Source: https://exa.ai/docs/reference/pricing (2026-10-27)"
+        },
+        "mode": "search"
+    },
+    "exa_ai/search-deep-reasoning": {
+        "input_cost_per_query": 0.015,
+        "litellm_provider": "exa_ai",
+        "metadata": {
+            "notes": "Base price per /search request with type deep-reasoning, covering up to 10 results. Source: https://exa.ai/pricing (2026-10-15)"
+        },
+        "mode": "search"
     },
     "firecrawl/search": {
         "litellm_provider": "firecrawl",
@@ -37668,6 +37734,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "gemini_supports_media_resolution": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
@@ -37717,6 +37784,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "gemini_supports_media_resolution": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
@@ -37778,6 +37846,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "gemini_supports_media_resolution": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
@@ -37824,6 +37893,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "gemini_supports_media_resolution": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
@@ -37884,6 +37954,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "gemini_supports_media_resolution": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": false,
@@ -40071,6 +40142,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "gemini_supports_media_resolution": false,
         "supports_prompt_caching": true,
         "supports_response_schema": false,
         "supports_system_messages": true,
@@ -40125,6 +40197,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "gemini_supports_media_resolution": false,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": false,
@@ -40543,6 +40616,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "gemini_supports_media_resolution": false,
         "supports_prompt_caching": false,
         "supports_response_schema": false,
         "supports_system_messages": true,
@@ -40598,6 +40672,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "gemini_supports_media_resolution": false,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -40649,6 +40724,7 @@
         "supports_function_calling": false,
         "supports_logprobs": false,
         "supports_pdf_input": true,
+        "gemini_supports_media_resolution": false,
         "supports_prompt_caching": false,
         "supports_reasoning": true,
         "supports_response_schema": false,
@@ -40695,6 +40771,7 @@
         ],
         "supports_function_calling": false,
         "supports_logprobs": false,
+        "gemini_supports_media_resolution": true,
         "supports_minimal_reasoning_effort": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": false,
@@ -69239,6 +69316,7 @@
             "/v1/batch"
         ],
         "supports_logprobs": false,
+        "gemini_supports_media_resolution": true,
         "supports_reasoning": false,
         "gemini_supports_function_call_id": true,
         "gemini_supports_penalty_parameters": false,
@@ -69267,6 +69345,7 @@
         "output_cost_per_token": 1.2e-05,
         "output_cost_per_token_priority": 2.16e-05,
         "output_cost_per_token_batches": 6e-06,
+        "gemini_supports_media_resolution": true,
         "supports_reasoning": false,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "supported_endpoints": [
@@ -69316,6 +69395,7 @@
             "/v1/batch"
         ],
         "supports_logprobs": false,
+        "gemini_supports_media_resolution": true,
         "supports_reasoning": false,
         "gemini_supports_function_call_id": true,
         "gemini_supports_penalty_parameters": false,
@@ -69341,6 +69421,7 @@
         "output_cost_per_image_token_priority": 0.000108,
         "output_cost_per_token": 3e-06,
         "output_cost_per_token_batches": 1.5e-06,
+        "gemini_supports_media_resolution": true,
         "supports_reasoning": false,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "supported_endpoints": [
@@ -69399,6 +69480,7 @@
         ],
         "supports_function_calling": false,
         "supports_logprobs": false,
+        "gemini_supports_media_resolution": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": false,
@@ -83596,6 +83678,15 @@
                 }
             },
             {
+                "name": "claude-thinking-token-count",
+                "pattern": "claude-[a-z]+-(?:4[-._](?:[5-9]|[1-9]\\d)(?!\\d)|[5-9](?!\\d)(?:[-._]\\d{1,2}(?!\\d))?)",
+                "fill_missing_for_providers": ["bedrock", "bedrock_converse"],
+                "description": "Claude at version 4.5 or higher, with the same id shapes and version boundaries as claude-per-turn-control. On 2026-12-23 Bedrock InvokeModel in us-east-1 answered 200 with the thinking-token-count-2026-05-13 beta on Haiku 4.5, Sonnet 4.5, Opus 4.5, Sonnet 4.6, Opus 4.6, 4.7 and 4.8, Sonnet 5, Opus 5, Haiku 5.5, Sonnet 5.5, Opus 5.5, Sonnet 5.6, Opus 5.6, Fable 5.1 and Fable 5.2, and 400 invalid beta flag on Opus 4.1. Claude 3.7, Sonnet 4 and Opus 4 had reached end of life there. With the beta, streamed thinking carries estimated_tokens. Bedrock Invoke forwards the beta only where this flag is set. A deployment overrides the flag with model_info supports_thinking_token_count.",
+                "model_info": {
+                    "supports_thinking_token_count": true
+                }
+            },
+            {
                 "name": "claude-per-turn-effort",
                 "pattern": "claude-[a-z]+-(?:5[-._](?:[1-9]|[1-9]\\d)(?!\\d)|[6-9](?!\\d)(?:[-._]\\d{1,2}(?!\\d))?)",
                 "fill_missing_for_providers": ["anthropic", "azure_ai", "bedrock", "bedrock_converse", "databricks", "vertex_ai-anthropic_models"],
@@ -83636,6 +83727,15 @@
                 "description": "OpenAI reasoning families by id shape, under any provider namespace and with an optional ft: prefix: the o-series (o1, o3-pro, o4-mini), gpt-5 through gpt-9 majors including dotted minors and suffixed variants (gpt-5.5-cyber, gpt-6-astra), and the codex, deep-research and chat-latest lines when standalone or on a gpt base. gpt-5-search-api is excluded because it is a search-only surface. Every model here is a reasoning model, and the Responses API drops the caller's reasoning param for any mapped OpenAI model whose info lacks supports_reasoning, so an id the registry has not named yet keeps its reasoning settings instead of silently losing them. Rules lose to exact entries. Carries no mode and no pricing, so cost stays on the standard unpriced behavior.",
                 "model_info": {
                     "supports_reasoning": true
+                }
+            },
+            {
+                "name": "gemini-request-wide-media-resolution",
+                "pattern": "^gemini/gemini-(?!.*(?:-tts|-image|-live|-audio|-embedding|-computer-use|-robotics|-transcribe|-translate))2[.-][5-9]-(?:pro|flash)(?:-|$)",
+                "fill_missing_for_providers": ["gemini", "vertex_ai", "vertex_ai_beta", "vertex_ai-language-models"],
+                "description": "Gemini 2.5 and later 2.x chat models use request-wide media resolution in generationConfig when per-part resolution is unavailable.",
+                "model_info": {
+                    "gemini_supports_global_media_resolution": true
                 }
             },
             {
@@ -96546,7 +96646,10 @@
         "max_input_tokens": 262144,
         "mode": "decisions",
         "output_cost_per_token": 0.0,
-        "source": "https://docs.fireworks.ai"
+        "source": "https://docs.fireworks.ai",
+        "supported_endpoints": [
+            "/v1/systemone"
+        ]
     },
     "fireworks_ai/accounts/fireworks/models/ember-1": {
         "cache_read_input_token_cost": 3e-07,
@@ -100883,6 +100986,7 @@
         ],
         "supports_function_calling": false,
         "supports_logprobs": false,
+        "gemini_supports_media_resolution": true,
         "supports_minimal_reasoning_effort": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": false,
@@ -100941,6 +101045,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "gemini_supports_media_resolution": true,
         "supports_minimal_reasoning_effort": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -100997,6 +101102,7 @@
         ],
         "supports_function_calling": false,
         "supports_logprobs": false,
+        "gemini_supports_media_resolution": true,
         "supports_minimal_reasoning_effort": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -103327,25 +103433,6 @@
         "supported_output_modalities": [
             "text"
         ]
-    },
-    "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash-1017-us": {
-        "cache_read_input_token_cost": 9e-09,
-        "cache_read_input_token_cost_priority": 1.125e-08,
-        "input_cost_per_token": 4.5e-07,
-        "input_cost_per_token_priority": 5.625e-07,
-        "litellm_provider": "fireworks_ai",
-        "max_input_tokens": 1048576,
-        "max_output_tokens": 393216,
-        "mode": "chat",
-        "output_cost_per_token": 1.8e-06,
-        "output_cost_per_token_priority": 2.25e-06,
-        "source": "https://docs.fireworks.ai/serverless/us-only-serverless",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_tool_choice": true,
-        "supports_vision": true
     },
     "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1017-us": {
         "cache_read_input_token_cost": 9e-09,
@@ -152935,6 +153022,7 @@
         ],
         "supports_function_calling": false,
         "supports_logprobs": false,
+        "gemini_supports_media_resolution": true,
         "supports_minimal_reasoning_effort": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": false,
@@ -153070,6 +153158,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "gemini_supports_media_resolution": true,
         "supports_minimal_reasoning_effort": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -153133,6 +153222,7 @@
         ],
         "supports_function_calling": false,
         "supports_logprobs": false,
+        "gemini_supports_media_resolution": true,
         "supports_minimal_reasoning_effort": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,

@@ -38,6 +38,7 @@ interface UseTestMCPConnectionReturn {
   toolsErrorStackTrace: string | null;
   hasShownSuccessMessage: boolean;
   canFetchTools: boolean;
+  requiresOAuthToken: boolean;
   fetchTools: () => Promise<void>;
   clearTools: () => void;
 }
@@ -227,6 +228,7 @@ export const useTestMCPConnection = ({
     toolsErrorStackTrace,
     hasShownSuccessMessage,
     canFetchTools,
+    requiresOAuthToken,
     fetchTools,
     clearTools,
   };
