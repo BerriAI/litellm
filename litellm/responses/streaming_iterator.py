@@ -41,6 +41,7 @@ from litellm.constants import (
     RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS,
     RESPONSES_API_UNCLAIMED_STREAM_CLOSE_GRACE_SECONDS,
     RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY,
+    RESPONSES_WS_UPSTREAM_MODEL_KEY,
     STREAM_SSE_DONE_STRING,
 )
 from litellm.cost.shared.response_usage import served_service_tier
@@ -3517,6 +3518,8 @@ class ResponsesWebSocketStreaming:
         self._detach_budget_reservation()
         _set_turn_guardrail_information(turn_logging_obj, guardrail_information)
         _set_turn_io_token_reservation(turn_logging_obj, io_token_reservation)
+        if self.upstream_model != self.authorized_model:
+            turn_logging_obj.model_call_details[RESPONSES_WS_UPSTREAM_MODEL_KEY] = self.upstream_model
         turn_logging_obj.update_messages(list(_logged_input_items(client_frame)))
         turn_logging_obj.pre_call(input=client_frame, api_key="")
         self._open_turns = (
