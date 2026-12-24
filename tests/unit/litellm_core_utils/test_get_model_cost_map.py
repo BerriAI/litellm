@@ -1060,3 +1060,22 @@ def test_default_max_lru_cache_size_still_sizes_the_model_info_caches_when_an_op
     spec.loader.exec_module(constants)
 
     assert constants.MODEL_INFO_CACHE_SIZE == expected_size
+
+
+def test_a_price_edited_in_place_is_charged_on_the_next_call_while_the_model_is_still_cached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import changed_in_place
+
+    litellm.get_model_info("gpt-4o")
+    litellm.cost_per_token(model="gpt-4o", prompt_tokens=1000, completion_tokens=0)
+    try:
+        monkeypatch.setitem(litellm.model_cost["gpt-4o"], "input_cost_per_token", 0.5)
+
+        prompt_cost, _ = litellm.cost_per_token(model="gpt-4o", prompt_tokens=1000, completion_tokens=0)
+
+        assert litellm.get_model_info("gpt-4o")["input_cost_per_token"] == 0.5
+        assert prompt_cost == pytest.approx(500.0)
+    finally:
+        monkeypatch.undo()
+        changed_in_place()

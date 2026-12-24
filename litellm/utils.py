@@ -8147,8 +8147,11 @@ def _get_max_position_embeddings(model_name: str) -> int | None:
         return None
 
 
-@VersionCached
-def cached_get_model_info_helper(
+def _model_cost_row_read(model_info: ModelInfoBase) -> int:
+    return row_fingerprint(model_info["key"])
+
+
+def _uncached_get_model_info_helper(
     model: str,
     custom_llm_provider: str | None,
     api_base: str | None = None,
@@ -8165,6 +8168,7 @@ def cached_get_model_info_helper(
     )
 
 
+cached_get_model_info_helper: Final = VersionCached(_uncached_get_model_info_helper, rows_read=_model_cost_row_read)
 _cached_get_model_info_helper = cached_get_model_info_helper
 
 
@@ -8865,10 +8869,6 @@ def _uncached_get_model_info(
     api_key: str | None = None,
 ) -> ModelInfo | FailedLookup[ModelInfo]:
     return _build_model_info(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key)
-
-
-def _model_cost_row_read(model_info: ModelInfo) -> int:
-    return row_fingerprint(model_info["key"])
 
 
 _cached_get_model_info: Final = VersionCached(
