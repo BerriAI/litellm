@@ -334,7 +334,7 @@ def test_set_cache_passes_only_metadata_to_get_embedding(monkeypatch):
     sync_client = MagicMock()
     cache = _make_cache(sync_client=sync_client)
     router = MagicMock()
-    router.get_configured_token_limits.return_value = (None, None)
+    router.registry.return_value.group.return_value = (None, None)
     router.embedding = MagicMock(return_value={"data": [{"embedding": [0.1, 0.2, 0.3]}]})
     fake_proxy = types.ModuleType("litellm.proxy.proxy_server")
     fake_proxy.llm_router = router
@@ -363,7 +363,7 @@ def test_get_cache_passes_only_metadata_to_get_embedding(monkeypatch):
     sync_client.ft.return_value.search.return_value = _search_result(0.1)
     cache = _make_cache(sync_client=sync_client)
     router = MagicMock()
-    router.get_configured_token_limits.return_value = (None, None)
+    router.registry.return_value.group.return_value = (None, None)
     router.embedding = MagicMock(return_value={"data": [{"embedding": [0.1, 0.2, 0.3]}]})
     fake_proxy = types.ModuleType("litellm.proxy.proxy_server")
     fake_proxy.llm_router = router
@@ -392,7 +392,7 @@ async def test_async_set_cache_passes_only_metadata_to_get_async_embedding(monke
     async_client.ft = _async_ft(0.05)
     cache = _make_cache(async_client=async_client)
     router = MagicMock()
-    router.get_configured_token_limits.return_value = (None, None)
+    router.registry.return_value.group.return_value = (None, None)
     router.aembedding = AsyncMock(return_value={"data": [{"embedding": [0.1, 0.2, 0.3]}]})
     fake_proxy = types.ModuleType("litellm.proxy.proxy_server")
     fake_proxy.llm_router = router
@@ -422,7 +422,7 @@ async def test_async_get_cache_passes_only_metadata_to_get_async_embedding(monke
     async_client.ft = _async_ft(0.05)
     cache = _make_cache(async_client=async_client)
     router = MagicMock()
-    router.get_configured_token_limits.return_value = (None, None)
+    router.registry.return_value.group.return_value = (None, None)
     router.aembedding = AsyncMock(return_value={"data": [{"embedding": [0.1, 0.2, 0.3]}]})
     fake_proxy = types.ModuleType("litellm.proxy.proxy_server")
     fake_proxy.llm_router = router
