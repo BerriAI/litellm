@@ -9373,6 +9373,40 @@ async def test_team_model_patch_is_judged_only_once_every_other_model_behind_its
 
 
 @pytest.mark.asyncio
+async def test_team_model_patch_is_judged_while_a_team_model_it_does_not_serve_cannot_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prisma: Final = _media_team_db("jev-latest", {})
+    prisma.db.litellm_projecttable.find_many = AsyncMock(
+        return_value=[
+            LiteLLM_ProjectTable(
+                project_id="p-1",
+                project_alias="video-gen",
+                team_id="media-team",
+                models=["jev-latest", "fragile"],
+                metadata={},
+            )
+        ]
+    )
+    prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(
+        return_value=_team_model_row("jev-latest", _TEAM_RUNWAY_BY_PREFIX)
+    )
+    _use_quota_proxy_whose_model_reload_fails(
+        monkeypatch, prisma, _not_loaded("fragile-row", "fragile", team_id="media-team")
+    )
+
+    with pytest.raises(ProxyException) as error:
+        await patch_model(
+            model_id="team-row",
+            patch_data=updateDeployment(litellm_params=updateLiteLLMParams(**_TEAM_VERTEX)),
+            user_api_key_dict=_ADMIN,
+        )
+
+    assert error.value.code == "400"
+    assert error.value.message.startswith("projects video-gen list 'jev-latest' without a positive rpm and tpm quota")
+
+
+@pytest.mark.asyncio
 async def test_team_model_patch_judges_its_stored_route_when_this_worker_holds_a_stale_copy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -9441,13 +9475,16 @@ async def test_team_model_rename_reads_the_models_from_the_db_once_for_both_name
     prisma: Final = _media_team_db("jev-latest", {})
     router: Final = _quota_router("jev-latest", {"model": "openai/jev-latest"}, _TEAM_RUNWAY)
     _use_quota_proxy(monkeypatch, prisma, router)
-    read_models: Final = AsyncMock(return_value=[_team_model_row("jev-latest", _TEAM_RUNWAY)])
+    read_model_versions: Final = AsyncMock(
+        return_value=[{"model_id": "team-row", "updated_at": datetime(2026, 1, 1, tzinfo=timezone.utc)}]
+    )
+    prisma.db.query_raw = read_model_versions
+    prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[_team_model_row("jev-latest", _TEAM_RUNWAY)])
     monkeypatch.setattr(proxy_server, "store_model_in_db", True)
     monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", asyncio.Lock())
     monkeypatch.setattr(proxy_server, "llm_model_list", [])
     monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
     monkeypatch.setattr(proxy_server.proxy_config, "_last_db_models_reload", None)
-    monkeypatch.setattr(proxy_server.proxy_config, "get_models_from_db", read_models)
     monkeypatch.setattr(proxy_server.proxy_config, "_upsert_db_credentials", AsyncMock(return_value=True))
     existing: Final = router.registry().deployment("team-row")
     assert existing is not None
@@ -9464,7 +9501,7 @@ async def test_team_model_rename_reads_the_models_from_the_db_once_for_both_name
         )
         is None
     )
-    assert read_models.await_count == 1
+    assert read_model_versions.await_count == 1
 
 
 @pytest.mark.asyncio

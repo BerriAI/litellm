@@ -445,8 +445,16 @@ def _unloaded_names(outcome: ModelRoutesReload, team_id: str | None, written_mod
     )
 
 
+def _judges_every_model(_router: "Router | None", _model: str) -> bool:
+    return True
+
+
 async def _reconcile_model_router_with_db(
-    judged_models: Collection[str], team_id: str | None, written_model_id: str | None, requested_at: float
+    judged_models: Collection[str],
+    team_id: str | None,
+    written_model_id: str | None,
+    requested_at: float,
+    judges: Callable[["Router | None", str], bool],
 ) -> "Router | None | ModelRoutesUnconfirmed":
     from litellm.proxy import proxy_server
 
@@ -463,7 +471,11 @@ async def _reconcile_model_router_with_db(
         proxy_server.llm_model_list = router.registry().deployments()
     unloaded: Final = _unloaded_names(outcome, team_id, written_model_id)
     stale: Final = tuple(
-        sorted(model for model in judged_models if model_routes_through(router, model, unloaded, team_id))
+        sorted(
+            model
+            for model in judged_models
+            if judges(router, model) and model_routes_through(router, model, unloaded, team_id)
+        )
     )
     return ModelRoutesUnconfirmed(models=stale) if stale else router
 
@@ -473,7 +485,8 @@ def _routes_unconfirmed_message(models: tuple[str, ...]) -> str:
         return "Could not reload the model routes from the database to check project model quotas. Retry."
     return (
         f"Could not load every model behind {', '.join(repr(model) for model in models)} from the database "
-        "to check project model quotas. The proxy log names the model that failed to load. Fix it, then retry."
+        "to check project model quotas. A proxy admin can find the model that failed to load in the proxy log. "
+        "Fix it, then retry."
     )
 
 
@@ -482,9 +495,10 @@ async def model_router_reconciled_with_db(
     team_id: str | None,
     written_model_id: str | None = None,
     requested_at: float | None = None,
+    judges: Callable[["Router | None", str], bool] = _judges_every_model,
 ) -> "Router | None":
     match await _reconcile_model_router_with_db(
-        judged_models, team_id, written_model_id, time.monotonic() if requested_at is None else requested_at
+        judged_models, team_id, written_model_id, time.monotonic() if requested_at is None else requested_at, judges
     ):
         case ModelRoutesUnconfirmed(models=models):
             raise ProxyException(

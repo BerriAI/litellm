@@ -2,7 +2,6 @@ import asyncio
 import copy
 import enum
 import gc
-import hashlib
 import importlib
 import inspect
 import io
@@ -2974,11 +2973,24 @@ class _DbModelLoad:
 class _LoadedDbRows:
     router: "weakref.ref[Router]"
     registry_version: int
-    fingerprints: Mapping[str, str]
+    versions: Mapping[str, str]
 
 
-def _db_row_fingerprint(row: _ProxyModelRow) -> str:
-    return hashlib.blake2b(row.model_dump_json().encode(), digest_size=16).hexdigest()
+class _DbModelVersion(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    model_id: str
+    updated_at: datetime
+
+
+_DB_MODEL_VERSIONS: Final = TypeAdapter(tuple[_DbModelVersion, ...])
+_DB_MODEL_VERSIONS_SQL: Final = 'SELECT model_id, updated_at FROM "LiteLLM_ProxyModelTable"'
+
+
+@dataclass(frozen=True, slots=True)
+class _DbModelsRead:
+    versions: Mapping[str, str]
+    changed: Sequence[_ProxyModelRow]
 
 
 def _first_router_reload(rows: Sequence[_ProxyModelRow]) -> ModelRoutesReload:
@@ -10341,46 +10353,77 @@ class ProxyConfig:
     async def _reload_db_model_routes(
         self, prisma_client: PrismaClient, proxy_logging_obj: ProxyLogging
     ) -> ModelRoutesReload:
+        router: Final = llm_router
+        if router is None:
+            return await self._build_router_from_db_models(prisma_client, proxy_logging_obj)
+        loaded: Final = self._rows_still_loaded_on(router)
+        read: Final = await self._read_db_models_changed_since(prisma_client, loaded)
+        if read is None:
+            return ModelRoutesReload(routes_current=False)
+        if not await self._upsert_db_credentials(prisma_client):
+            return ModelRoutesReload(routes_current=False)
+        if not await self._reload_db_router_settings(router, prisma_client):
+            return ModelRoutesReload(routes_current=False)
+        self._evict_db_models_missing_from(router, frozenset(read.versions))
+        with model_cost_registration_batch():
+            loads: Final = tuple(self._load_db_model(router, row) for row in read.changed)
+        if any(load.changed for load in loads):
+            self._schedule_model_info_refresh()
+        unloaded: Final = frozenset(itertools.chain.from_iterable(load.unloaded for load in loads))
+        unloaded_ids: Final = frozenset(model.model_id for model in unloaded)
+        fetched_ids: Final = frozenset(row.model_id for row in read.changed)
+        self._db_rows_loaded = _LoadedDbRows(
+            router=weakref.ref(router),
+            registry_version=router.registry().version,
+            versions=MappingProxyType(
+                {
+                    model_id: version
+                    for model_id, version in read.versions.items()
+                    if model_id not in unloaded_ids and (model_id in fetched_ids or loaded.get(model_id) == version)
+                }
+            ),
+        )
+        return ModelRoutesReload(routes_current=True, unloaded=unloaded)
+
+    async def _build_router_from_db_models(
+        self, prisma_client: PrismaClient, proxy_logging_obj: ProxyLogging
+    ) -> ModelRoutesReload:
         rows: Final = await self.get_models_from_db(prisma_client=prisma_client)
         if rows is None:
             return ModelRoutesReload(routes_current=False)
         if not await self._upsert_db_credentials(prisma_client):
             return ModelRoutesReload(routes_current=False)
-        router: Final = llm_router
-        if router is None:
-            await self._update_llm_router(new_models=rows, proxy_logging_obj=proxy_logging_obj)
-            built: Final = llm_router
-            if built is not None and not await self._reload_db_router_settings(built, prisma_client):
-                return ModelRoutesReload(routes_current=False)
-            return _first_router_reload(rows)
-        loaded: Final = self._rows_still_loaded_on(router)
-        if not await self._reload_db_router_settings(router, prisma_client):
+        await self._update_llm_router(new_models=rows, proxy_logging_obj=proxy_logging_obj)
+        built: Final = llm_router
+        if built is not None and not await self._reload_db_router_settings(built, prisma_client):
             return ModelRoutesReload(routes_current=False)
-        self._evict_db_models_missing_from(router, frozenset(row.model_id for row in rows))
-        fingerprinted: Final = tuple((row, _db_row_fingerprint(row)) for row in rows)
-        changed_rows: Final = tuple(
-            row for row, fingerprint in fingerprinted if loaded.get(row.model_id) != fingerprint
-        )
-        with model_cost_registration_batch():
-            loads: Final = tuple(self._load_db_model(router, row) for row in changed_rows)
-        if any(load.changed for load in loads):
-            self._schedule_model_info_refresh()
-        unloaded: Final = frozenset(itertools.chain.from_iterable(load.unloaded for load in loads))
-        unloaded_ids: Final = frozenset(model.model_id for model in unloaded)
-        self._db_rows_loaded = _LoadedDbRows(
-            router=weakref.ref(router),
-            registry_version=router.registry().version,
-            fingerprints=MappingProxyType(
-                {row.model_id: fingerprint for row, fingerprint in fingerprinted if row.model_id not in unloaded_ids}
-            ),
-        )
-        return ModelRoutesReload(routes_current=True, unloaded=unloaded)
+        return _first_router_reload(rows)
 
     def _rows_still_loaded_on(self, router: Router) -> Mapping[str, str]:
         loaded: Final = self._db_rows_loaded
         if loaded is None or loaded.router() is not router or loaded.registry_version != router.registry().version:
             return MappingProxyType({})
-        return loaded.fingerprints
+        return loaded.versions
+
+    async def _read_db_models_changed_since(
+        self, prisma_client: PrismaClient, loaded: Mapping[str, str]
+    ) -> _DbModelsRead | None:
+        from prisma.errors import PrismaError
+
+        writer: Final = WriterPinnedClient(prisma_client.db)
+        try:
+            stored: Final = _DB_MODEL_VERSIONS.validate_python(await query_raw_rows(writer.db, _DB_MODEL_VERSIONS_SQL))
+            versions: Final = MappingProxyType({row.model_id: row.updated_at.isoformat() for row in stored})
+            changed_ids: Final = [model_id for model_id, version in versions.items() if loaded.get(model_id) != version]
+            changed: Final = (
+                await ModelRepository(writer).table.find_many(where={"model_id": {"in": changed_ids}})
+                if changed_ids
+                else ()
+            )
+        except (PrismaError, httpx.HTTPError, asyncio.TimeoutError, ValueError) as e:
+            verbose_proxy_logger.warning("Could not read the models from the database: %s", e)
+            return None
+        return _DbModelsRead(versions=versions, changed=changed)
 
     async def _upsert_db_credentials(self, prisma_client: PrismaClient) -> bool:
         from prisma.errors import PrismaError

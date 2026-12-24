@@ -1306,8 +1306,15 @@ async def _raise_if_team_write_leaves_projects_short(
     listed: Final = frozenset(itertools.chain.from_iterable(_models_short_in(project) for project in projects))
     if not listed:
         return
-    llm_router: Final = await model_router_reconciled_with_db(listed, team_id, replaced_id, requested_at)
-    served: Final = sorted(model for model in listed if team_write_serves(llm_router, team_id, public_name, model))
+    written_team_id: Final = team_id
+
+    def serves_written_name(reloaded: Router | None, model: str) -> bool:
+        return team_write_serves(reloaded, written_team_id, public_name, model)
+
+    llm_router: Final = await model_router_reconciled_with_db(
+        listed, team_id, replaced_id, requested_at, judges=serves_written_name
+    )
+    served: Final = sorted(model for model in listed if serves_written_name(llm_router, model))
     shortfall: Final = next(
         (
             (model, added, short)
