@@ -26462,6 +26462,35 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1beta/decisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask named questions about an input (Google Decisions format)
+         * @description Judge an `input` against named `questions` the way Google's Decisions API does, so a google-genai client works
+         *     by pointing its `base_url` at the proxy.
+         *
+         *     `model` is any decision model in the proxy model list. Gemini models get the request as sent. Decision models of
+         *     other providers take this format too, and LiteLLM joins the text blocks in order, puts the media after them, and
+         *     translates the answers back. For those, a `document` block, a block field such as `resolution`, or an audio or
+         *     video block given by `uri` is refused with a 400 unless the request, the deployment or the proxy sets
+         *     `drop_params` or `best_effort`. Streaming is not supported.
+         *
+         *     [Docs](https://docs.litellm.ai/docs/decisions)
+         */
+        post: operations["google_decisions_v1beta_decisions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1beta/interactions": {
         parameters: {
             query?: never;
@@ -30596,6 +30625,21 @@ export interface components {
              */
             classifier_cost: number | null;
             /**
+             * Compared Routers Classifier Cost
+             * @description Classifier cost included in compared_routers_spend; null when any of those requests predate subtotal recording
+             */
+            compared_routers_classifier_cost: number | null;
+            /**
+             * Compared Routers Spend
+             * @description Actual spend, including classifier cost, for compared_routers_turns
+             */
+            compared_routers_spend: number;
+            /**
+             * Compared Routers Turns
+             * @description Every request on the complexity and Switchyard routers that recorded savings, including the Switchyard requests with no savings estimate
+             */
+            compared_routers_turns: number;
+            /**
              * Router Name
              * @description The auto-router alias requests were sent to
              */
@@ -30695,6 +30739,21 @@ export interface components {
              * @description Recorded LLM classifier cost already included in spend; null when any session turns predate subtotal recording, and zero for an empty window
              */
             classifier_cost: number | null;
+            /**
+             * Compared Routers Classifier Cost
+             * @description Classifier cost included in compared_routers_spend; null when any of those requests predate subtotal recording
+             */
+            compared_routers_classifier_cost: number | null;
+            /**
+             * Compared Routers Spend
+             * @description Actual spend, including classifier cost, for compared_routers_turns
+             */
+            compared_routers_spend: number;
+            /**
+             * Compared Routers Turns
+             * @description Every request on the complexity and Switchyard routers that recorded savings, including the Switchyard requests with no savings estimate
+             */
+            compared_routers_turns: number;
             /**
              * Saved Pct
              * @description Recorded savings over baseline_spend, as a percentage
@@ -33038,7 +33097,7 @@ export interface components {
          * CallTypes
          * @enum {string}
          */
-        CallTypes: "embedding" | "aembedding" | "completion" | "acompletion" | "atext_completion" | "text_completion" | "image_generation" | "aimage_generation" | "image_edit" | "aimage_edit" | "moderation" | "amoderation" | "atranscription" | "transcription" | "aspeech" | "speech" | "rerank" | "arerank" | "search" | "asearch" | "decisions" | "adecisions" | "systemone" | "asystemone" | "extraction" | "aextraction" | "_arealtime" | "_aresponses_websocket" | "acreate_realtime_client_secret" | "arealtime_calls" | "acreate_realtime_transcription_session" | "acreate_realtime_translation_client_secret" | "arealtime_translation_calls" | "create_batch" | "acreate_batch" | "aretrieve_batch" | "retrieve_batch" | "acancel_batch" | "cancel_batch" | "alist_batches" | "pass_through_endpoint" | "anthropic_messages" | "aanthropic_messages" | "afile_retrieve" | "file_retrieve" | "afile_delete" | "file_delete" | "afile_list" | "file_list" | "acreate_file" | "create_file" | "afile_content" | "file_content" | "create_fine_tuning_job" | "acreate_fine_tuning_job" | "create_video" | "acreate_video" | "video_generation" | "avideo_generation" | "avideo_retrieve" | "video_retrieve" | "avideo_content" | "video_content" | "video_remix" | "avideo_remix" | "video_list" | "avideo_list" | "video_retrieve_job" | "avideo_retrieve_job" | "video_delete" | "avideo_delete" | "video_create_character" | "avideo_create_character" | "video_get_character" | "avideo_get_character" | "video_edit" | "avideo_edit" | "video_extension" | "avideo_extension" | "vector_store_file_create" | "avector_store_file_create" | "vector_store_file_list" | "avector_store_file_list" | "vector_store_file_retrieve" | "avector_store_file_retrieve" | "vector_store_file_content" | "avector_store_file_content" | "vector_store_file_update" | "avector_store_file_update" | "vector_store_file_delete" | "avector_store_file_delete" | "vector_store_create" | "avector_store_create" | "vector_store_search" | "avector_store_search" | "ingest" | "aingest" | "query" | "aquery" | "create_interaction" | "acreate_interaction" | "create_container" | "acreate_container" | "list_containers" | "alist_containers" | "retrieve_container" | "aretrieve_container" | "delete_container" | "adelete_container" | "list_container_files" | "alist_container_files" | "upload_container_file" | "aupload_container_file" | "create_sandbox" | "acreate_sandbox" | "delete_sandbox" | "adelete_sandbox" | "run_code" | "arun_code" | "code_interpreter_tool" | "acode_interpreter_tool" | "acancel_fine_tuning_job" | "cancel_fine_tuning_job" | "alist_fine_tuning_jobs" | "list_fine_tuning_jobs" | "aretrieve_fine_tuning_job" | "retrieve_fine_tuning_job" | "responses" | "aresponses" | "get_responses" | "aget_responses" | "delete_responses" | "adelete_responses" | "cancel_responses" | "acancel_responses" | "compact_responses" | "acompact_responses" | "alist_input_items" | "llm_passthrough_route" | "allm_passthrough_route" | "generate_content" | "agenerate_content" | "generate_content_stream" | "agenerate_content_stream" | "ocr" | "aocr" | "call_mcp_tool" | "list_mcp_tools" | "asend_message" | "send_message" | "acreate_skill";
+        CallTypes: "embedding" | "aembedding" | "completion" | "acompletion" | "atext_completion" | "text_completion" | "image_generation" | "aimage_generation" | "image_edit" | "aimage_edit" | "moderation" | "amoderation" | "atranscription" | "transcription" | "aspeech" | "speech" | "rerank" | "arerank" | "search" | "asearch" | "decisions" | "adecisions" | "systemone" | "asystemone" | "extraction" | "aextraction" | "_arealtime" | "_aresponses_websocket" | "acreate_realtime_client_secret" | "arealtime_calls" | "acreate_realtime_transcription_session" | "acreate_realtime_translation_client_secret" | "arealtime_translation_calls" | "create_batch" | "acreate_batch" | "aretrieve_batch" | "retrieve_batch" | "acancel_batch" | "cancel_batch" | "alist_batches" | "pass_through_endpoint" | "anthropic_messages" | "aanthropic_messages" | "afile_retrieve" | "file_retrieve" | "afile_delete" | "file_delete" | "afile_list" | "file_list" | "acreate_file" | "create_file" | "afile_content" | "file_content" | "create_fine_tuning_job" | "acreate_fine_tuning_job" | "create_video" | "acreate_video" | "video_generation" | "avideo_generation" | "avideo_retrieve" | "video_retrieve" | "avideo_content" | "video_content" | "video_remix" | "avideo_remix" | "video_list" | "avideo_list" | "video_retrieve_job" | "avideo_retrieve_job" | "video_delete" | "avideo_delete" | "video_create_character" | "avideo_create_character" | "video_get_character" | "avideo_get_character" | "video_edit" | "avideo_edit" | "video_extension" | "avideo_extension" | "vector_store_file_create" | "avector_store_file_create" | "vector_store_file_list" | "avector_store_file_list" | "vector_store_file_retrieve" | "avector_store_file_retrieve" | "vector_store_file_content" | "avector_store_file_content" | "vector_store_file_update" | "avector_store_file_update" | "vector_store_file_delete" | "avector_store_file_delete" | "vector_store_create" | "avector_store_create" | "vector_store_search" | "avector_store_search" | "ingest" | "aingest" | "query" | "aquery" | "create_interaction" | "acreate_interaction" | "aget_interaction" | "adelete_interaction" | "acancel_interaction" | "create_container" | "acreate_container" | "list_containers" | "alist_containers" | "retrieve_container" | "aretrieve_container" | "delete_container" | "adelete_container" | "list_container_files" | "alist_container_files" | "upload_container_file" | "aupload_container_file" | "create_sandbox" | "acreate_sandbox" | "delete_sandbox" | "adelete_sandbox" | "run_code" | "arun_code" | "code_interpreter_tool" | "acode_interpreter_tool" | "acancel_fine_tuning_job" | "cancel_fine_tuning_job" | "alist_fine_tuning_jobs" | "list_fine_tuning_jobs" | "aretrieve_fine_tuning_job" | "retrieve_fine_tuning_job" | "responses" | "aresponses" | "get_responses" | "aget_responses" | "delete_responses" | "adelete_responses" | "cancel_responses" | "acancel_responses" | "compact_responses" | "acompact_responses" | "alist_input_items" | "llm_passthrough_route" | "allm_passthrough_route" | "generate_content" | "agenerate_content" | "generate_content_stream" | "agenerate_content_stream" | "ocr" | "aocr" | "call_mcp_tool" | "list_mcp_tools" | "asend_message" | "send_message" | "acreate_skill";
         /** CallbackDelete */
         CallbackDelete: {
             /** Callback Name */
@@ -35228,7 +35287,7 @@ export interface components {
             store_prompts_in_spend_logs?: boolean | null;
             /**
              * Supported Db Objects
-             * @description Fine-grained control over which object types to load from the database when store_model_in_db is True. Available types: 'models', 'mcp', 'guardrails', 'vector_stores', 'pass_through_endpoints', 'prompts', 'model_cost_map', 'tools', 'config_overrides'. If not set, all objects are loaded (default behavior).
+             * @description Fine-grained control over which object types to load from the database when store_model_in_db is True. Available types: 'models', 'mcp', 'guardrails', 'policies', 'vector_stores', 'vector_store_indexes', 'agents', 'pass_through_endpoints', 'prompts', 'model_cost_map', 'search_tools', 'tools', 'anthropic_beta_headers', 'sso_settings', 'cache_settings', 'semantic_filter_settings', 'config_overrides', 'websearch_interception_settings'. If not set, all objects are loaded (default behavior).
              */
             supported_db_objects?: components["schemas"]["SupportedDBObjectType"][] | null;
             /**
@@ -38612,6 +38671,27 @@ export interface components {
             /** Starttime */
             startTime?: string | null;
         };
+        /** GoogleDecisionsResponse */
+        GoogleDecisionsResponse: {
+            /** Answers */
+            answers?: {
+                [key: string]: components["schemas"]["NoulAnswer"] | components["schemas"]["SingleOrMultiChoiceAnswer"] | components["schemas"]["ScoreAnswer"] | components["schemas"]["BoxAnswer"];
+            } | null;
+            usage?: components["schemas"]["GoogleDecisionsUsage"] | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** GoogleDecisionsUsage */
+        GoogleDecisionsUsage: {
+            /** Total Input Tokens */
+            total_input_tokens: number;
+            /** Total Output Tokens */
+            total_output_tokens: number;
+            /** Total Tokens */
+            total_tokens: number;
+        } & {
+            [key: string]: unknown;
+        };
         /**
          * Grammar
          * @description A grammar defined by the user.
@@ -39674,6 +39754,8 @@ export interface components {
             bind_password?: string | null;
             /** Ca Cert Path */
             ca_cert_path?: string | null;
+            /** Disabled User Filter */
+            disabled_user_filter?: string | null;
             /**
              * Dry Run
              * @default false
@@ -41150,6 +41232,8 @@ export interface components {
             aws_batch_role_arn?: string | null;
             /** Aws Bedrock Control Plane Endpoint */
             aws_bedrock_control_plane_endpoint?: string | null;
+            /** Aws Bedrock Control Plane Regional Fallback */
+            aws_bedrock_control_plane_regional_fallback?: boolean | null;
             /** Aws Bedrock Project Id */
             aws_bedrock_project_id?: string | null;
             /** Aws Bedrock Runtime Endpoint */
@@ -54552,7 +54636,7 @@ export interface components {
          *     Use in general_settings.supported_db_objects to specify which objects to load from DB.
          * @enum {string}
          */
-        SupportedDBObjectType: "models" | "mcp" | "guardrails" | "policies" | "vector_stores" | "pass_through_endpoints" | "prompts" | "model_cost_map" | "tools" | "config_overrides" | "websearch_interception_settings";
+        SupportedDBObjectType: "models" | "mcp" | "guardrails" | "policies" | "vector_stores" | "vector_store_indexes" | "agents" | "pass_through_endpoints" | "prompts" | "model_cost_map" | "search_tools" | "tools" | "anthropic_beta_headers" | "sso_settings" | "cache_settings" | "semantic_filter_settings" | "config_overrides" | "websearch_interception_settings";
         /** SupportedEndpoint */
         SupportedEndpoint: {
             /** Endpoint */
@@ -55789,6 +55873,7 @@ export interface components {
         /** TokenCountRequest */
         TokenCountRequest: {
             additional_drop_params?: components["schemas"]["JsonValue"];
+            allowed_openai_params?: components["schemas"]["JsonValue"];
             /** Contents */
             contents?: {
                 [key: string]: unknown;
@@ -59273,6 +59358,8 @@ export interface components {
         litellm__proxy___types__ModelInfo: {
             /** Base Model */
             base_model: ("gpt-4-1106-preview" | "gpt-4-32k" | "gpt-4" | "gpt-3.5-turbo-16k" | "gpt-3.5-turbo" | "text-embedding-ada-002") | null;
+            /** Codex Priority */
+            codex_priority?: number | null;
             /** Discoverable */
             discoverable?: boolean | null;
             /** Id */
@@ -59346,6 +59433,8 @@ export interface components {
             cache_creation_input_token_cost_above_1hr?: number | null;
             /** Cache Read Input Token Cost */
             cache_read_input_token_cost?: number | null;
+            /** Codex Priority */
+            codex_priority?: number | null;
             /** Cost Per Ptu Per Hour */
             cost_per_ptu_per_hour?: number | null;
             /** Created At */
@@ -59588,6 +59677,8 @@ export interface components {
             aws_batch_role_arn?: string | null;
             /** Aws Bedrock Control Plane Endpoint */
             aws_bedrock_control_plane_endpoint?: string | null;
+            /** Aws Bedrock Control Plane Regional Fallback */
+            aws_bedrock_control_plane_regional_fallback?: boolean | null;
             /** Aws Bedrock Project Id */
             aws_bedrock_project_id?: string | null;
             /** Aws Bedrock Runtime Endpoint */
@@ -100169,6 +100260,258 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    google_decisions_v1beta_decisions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "input": [
+                 *         {
+                 *           "text": "Customer wrote: I was charged twice for order #4411 and want one charge refunded.",
+                 *           "type": "text"
+                 *         }
+                 *       ],
+                 *       "model": "gemini-decision-2",
+                 *       "questions": {
+                 *         "frustration": {
+                 *           "criteria": [
+                 *             "calm",
+                 *             "mildly annoyed",
+                 *             "angry"
+                 *           ],
+                 *           "instructions": "How frustrated is the customer?",
+                 *           "type": "score"
+                 *         },
+                 *         "is_refund_request": {
+                 *           "criteria": {
+                 *             "false_description": "anything else",
+                 *             "true_description": "asks for money back"
+                 *           },
+                 *           "instructions": "Is the customer asking for a refund?",
+                 *           "type": "noul"
+                 *         },
+                 *         "urgency": {
+                 *           "criteria": {
+                 *             "high": "needs action today",
+                 *             "low": "can wait a week"
+                 *           },
+                 *           "instructions": "How urgent is this?",
+                 *           "type": "choice"
+                 *         }
+                 *       }
+                 *     }
+                 */
+                "application/json": {
+                    /**
+                     * Input
+                     * @description Text, or text, image, audio, video and document blocks. Gemini models get the blocks as sent, other providers get the text blocks joined in order
+                     */
+                    input: string | (({
+                        /** Text */
+                        text: string;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "text";
+                    } & {
+                        [key: string]: unknown;
+                    }) | ({
+                        /**
+                         * Data
+                         * @description Base64-encoded bytes
+                         */
+                        data?: string | null;
+                        /** Mime Type */
+                        mime_type?: string | null;
+                        /**
+                         * Type
+                         * @enum {string}
+                         */
+                        type: "image" | "audio" | "video" | "document";
+                        /**
+                         * Uri
+                         * @description A URL. Other providers than Gemini take it for images and documents only
+                         */
+                        uri?: string | null;
+                    } & {
+                        [key: string]: unknown;
+                    })) | (({
+                        /** Text */
+                        text: string;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "text";
+                    } & {
+                        [key: string]: unknown;
+                    }) | ({
+                        /**
+                         * Data
+                         * @description Base64-encoded bytes
+                         */
+                        data?: string | null;
+                        /** Mime Type */
+                        mime_type?: string | null;
+                        /**
+                         * Type
+                         * @enum {string}
+                         */
+                        type: "image" | "audio" | "video" | "document";
+                        /**
+                         * Uri
+                         * @description A URL. Other providers than Gemini take it for images and documents only
+                         */
+                        uri?: string | null;
+                    } & {
+                        [key: string]: unknown;
+                    }))[];
+                    /**
+                     * Model
+                     * @description A decision model from the proxy model_list
+                     */
+                    model: string;
+                    /**
+                     * Questions
+                     * @description Named noul, choice and score questions. Each key becomes a key in the answers
+                     */
+                    questions: {
+                        [key: string]: ({
+                            criteria?: ({
+                                /** False Description */
+                                false_description?: string | null;
+                                /** True Description */
+                                true_description?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /** Instructions */
+                            instructions?: string | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            })[] | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "noul";
+                        } & {
+                            [key: string]: unknown;
+                        }) | ({
+                            /**
+                             * Criteria
+                             * @description Candidate labels mapped to a description of each
+                             */
+                            criteria: {
+                                [key: string]: string;
+                            };
+                            /** Instructions */
+                            instructions?: string | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            })[] | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "choice";
+                        } & {
+                            [key: string]: unknown;
+                        }) | ({
+                            /**
+                             * Criteria
+                             * @description Scale levels from lowest to highest
+                             */
+                            criteria: string[];
+                            /** Instructions */
+                            instructions?: string | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            })[] | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "score";
+                        } & {
+                            [key: string]: unknown;
+                        });
+                    };
+                } & {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoogleDecisionsResponse"];
                 };
             };
         };

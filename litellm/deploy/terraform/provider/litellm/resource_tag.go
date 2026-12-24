@@ -1,7 +1,6 @@
 package litellm
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -45,11 +44,9 @@ type tagInfoEntry struct {
 func resourceLiteLLMTag() *schema.Resource {
 	return &schema.Resource{
 		Create: resourceLiteLLMTagCreate,
-
-		CustomizeDiff: customizeLiteLLMTagDiff,
-		Read:          resourceLiteLLMTagRead,
-		Update:        resourceLiteLLMTagUpdate,
-		Delete:        resourceLiteLLMTagDelete,
+		Read:   resourceLiteLLMTagRead,
+		Update: resourceLiteLLMTagUpdate,
+		Delete: resourceLiteLLMTagDelete,
 
 		Importer: &schema.ResourceImporter{StateContext: schema.ImportStatePassthroughContext},
 
@@ -72,45 +69,50 @@ func resourceLiteLLMTag() *schema.Resource {
 				Description: "List of model IDs this tag applies to.",
 			},
 			"budget_id": {
-				Type:        schema.TypeString,
-				Optional:    true,
-				Computed:    true,
-				Description: "Existing budget ID to associate with this tag. When unset, it holds the ID of the budget the proxy creates for the tag's inline budget fields.",
+				Type:             schema.TypeString,
+				Optional:         true,
+				DiffSuppressFunc: tagSuppressProxyCreatedBudgetID,
+				Description:      "Existing budget ID to associate with this tag. When unset, it holds the ID of the budget the proxy creates for the tag's inline budget fields.",
 			},
 			"max_budget": {
-				Type:        schema.TypeFloat,
-				Optional:    true,
-				Description: "Max budget in USD for this tag.",
+				Type:             schema.TypeFloat,
+				Optional:         true,
+				DiffSuppressFunc: tagSuppressLimitAbsentFromLinkedBudget,
+				Description:      "Max budget in USD for this tag.",
 			},
 			"soft_budget": {
-				Type:        schema.TypeFloat,
-				Optional:    true,
-				Description: "Soft budget in USD for this tag.",
+				Type:             schema.TypeFloat,
+				Optional:         true,
+				DiffSuppressFunc: tagSuppressLimitAbsentFromLinkedBudget,
+				Description:      "Soft budget in USD for this tag.",
 			},
 			"max_parallel_requests": {
-				Type:        schema.TypeInt,
-				Optional:    true,
-				Description: "Max concurrent requests allowed for this tag.",
+				Type:             schema.TypeInt,
+				Optional:         true,
+				DiffSuppressFunc: tagSuppressLimitAbsentFromLinkedBudget,
+				Description:      "Max concurrent requests allowed for this tag.",
 			},
 			"tpm_limit": {
-				Type:        schema.TypeInt,
-				Optional:    true,
-				Description: "Max tokens per minute for this tag.",
+				Type:             schema.TypeInt,
+				Optional:         true,
+				DiffSuppressFunc: tagSuppressLimitAbsentFromLinkedBudget,
+				Description:      "Max tokens per minute for this tag.",
 			},
 			"rpm_limit": {
-				Type:        schema.TypeInt,
-				Optional:    true,
-				Description: "Max requests per minute for this tag.",
+				Type:             schema.TypeInt,
+				Optional:         true,
+				DiffSuppressFunc: tagSuppressLimitAbsentFromLinkedBudget,
+				Description:      "Max requests per minute for this tag.",
 			},
 			"budget_duration": {
-				Type:        schema.TypeString,
-				Optional:    true,
-				Description: "Duration for budget reset (e.g. '1h', '1d', '30d').",
+				Type:             schema.TypeString,
+				Optional:         true,
+				DiffSuppressFunc: tagSuppressLimitAbsentFromLinkedBudget,
+				Description:      "Duration for budget reset (e.g. '1h', '1d', '30d').",
 			},
 			"model_max_budget": {
 				Type:             schema.TypeString,
 				Optional:         true,
-				Computed:         true,
 				DiffSuppressFunc: tagSuppressEquivalentModelMaxBudget,
 				Description:      "JSON object string with per-model budget configuration.",
 			},
@@ -118,14 +120,51 @@ func resourceLiteLLMTag() *schema.Resource {
 	}
 }
 
+// budget_id and model_max_budget are not Computed, so they stay known at plan
+// time and count or for_each can depend on them. Leaving either out of the
+// config keeps what the proxy holds instead of planning its removal.
+func tagSuppressProxyCreatedBudgetID(_, oldValue, newValue string, _ *schema.ResourceData) bool {
+	return newValue == "" && oldValue != ""
+}
+
+func tagEmptyModelMaxBudget(value string) bool {
+	return value == "" || value == "null" || value == "{}"
+}
+
 func tagSuppressEquivalentModelMaxBudget(k, oldValue, newValue string, d *schema.ResourceData) bool {
-	if oldValue == "" {
+	if newValue == "" {
+		return true
+	}
+	if tagEmptyModelMaxBudget(oldValue) {
+		if tagEmptyModelMaxBudget(newValue) || tagLinksConfiguredBudget(d) {
+			return true
+		}
 		oldValue = "{}"
 	}
-	if newValue == "" {
+	if tagEmptyModelMaxBudget(newValue) {
 		newValue = "{}"
 	}
 	return budgetSuppressEquivalentJSON(k, normalizeTagModelMaxBudget(oldValue), normalizeTagModelMaxBudget(newValue), d)
+}
+
+// A tag that links an existing budget through budget_id shares it with every
+// other entity on that budget. A limit the tag declares that the linked budget
+// does not hold is not planned, so the tag never writes into the shared budget.
+// The SDK stores an unset number as 0, so a limit the linked budget holds as 0
+// cannot be told apart from one it lacks and is not planned either.
+func tagSuppressLimitAbsentFromLinkedBudget(_, oldValue, _ string, d *schema.ResourceData) bool {
+	return (oldValue == "" || oldValue == "0") && tagLinksConfiguredBudget(d)
+}
+
+func tagLinksConfiguredBudget(d *schema.ResourceData) bool {
+	if d == nil || d.Id() == "" || d.GetRawConfig().IsNull() {
+		return false
+	}
+	budgetID, diags := d.GetRawConfigAt(cty.GetAttrPath("budget_id"))
+	if diags.HasError() || budgetID.IsNull() {
+		return false
+	}
+	return !budgetID.IsKnown() || budgetID.AsString() != ""
 }
 
 // The proxy stores model_max_budget as written on create and in its canonical
@@ -163,31 +202,6 @@ func normalizeTagModelMaxBudget(value string) string {
 	return string(normalized)
 }
 
-// An update that sets the first budget field on a tag without a budget makes
-// the proxy create one, so its ID is only known after apply.
-func customizeLiteLLMTagDiff(_ context.Context, d *schema.ResourceDiff, _ interface{}) error {
-	if d.Id() == "" || d.Get("budget_id").(string) != "" {
-		return nil
-	}
-	for _, key := range []string{"max_budget", "soft_budget", "max_parallel_requests", "tpm_limit",
-		"rpm_limit", "budget_duration", "model_max_budget"} {
-		if _, set := d.GetOk(key); !set || !d.HasChange(key) {
-			continue
-		}
-		if key == "model_max_budget" {
-			oldValue, newValue := d.GetChange(key)
-			if tagSuppressEquivalentModelMaxBudget(key, oldValue.(string), newValue.(string), nil) {
-				continue
-			}
-		}
-		return d.SetNewComputed("budget_id")
-	}
-	return nil
-}
-
-// d.Get merges state into attributes the config leaves out, so a computed
-// budget_id or model_max_budget read from the proxy must not be sent back as
-// if the config had declared it.
 // setTagBudgetAttribute stores what the proxy holds for a budget attribute and
 // leaves one it does not hold null unless state has a value to clear.
 func setTagBudgetAttribute[T comparable](d *schema.ResourceData, key string, value *T) {
@@ -207,6 +221,9 @@ func setTagBudgetAttribute[T comparable](d *schema.ResourceData, key string, val
 	}
 }
 
+// d.Get merges state into attributes the config leaves out, so a budget_id or
+// model_max_budget read from the proxy must not be sent back as if the config
+// had declared it.
 func tagAttributeNotConfigured(d *schema.ResourceData, key string) bool {
 	raw, diags := d.GetRawConfigAt(cty.GetAttrPath(key))
 	return !diags.HasError() && raw.IsNull()

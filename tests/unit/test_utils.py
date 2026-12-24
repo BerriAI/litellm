@@ -966,6 +966,7 @@ def validate_model_cost_values(model_data, exceptions=None):
         "output_cost_per_image_2K",
         "output_cost_per_image_4K",
         "output_cost_per_billable_unit",
+        "cost_per_additional_result",
         "input_cost_per_pixel",
         "output_cost_per_pixel",
         "cost_per_second",
@@ -1075,6 +1076,10 @@ _COST_MAP_ROW_SCHEMA: Final = {
         "properties": {
             **dict.fromkeys(ROW_CONFIG_TYPES, {"type": "object"}),
             "supports_computer_use": {"type": "boolean"},
+            "anthropic_computer_use_tool_type": {
+                "type": "string",
+                "enum": ["computer_20251124", "computer_20250124", "computer_20241022"],
+            },
             "cache_creation_input_audio_token_cost": {"type": "number"},
             "cache_creation_input_token_cost": {"type": "number"},
             "cache_creation_input_token_cost_above_1hr": {"type": "number"},
@@ -1201,6 +1206,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "input_cost_per_pixel": {"type": "number"},
             "input_cost_per_query": {"type": "number"},
             "input_cost_per_request": {"type": "number"},
+            "cost_per_additional_result": {"type": "number"},
             "cost_per_second": {"type": "number"},
             "input_cost_per_second": {"type": "number"},
             "input_cost_per_text_message": {"type": "number"},
@@ -1336,6 +1342,8 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_parallel_tool_use_config": {"type": "boolean"},
             "supports_tool_schema_defs": {"type": "boolean"},
             "supports_pdf_input": {"type": "boolean"},
+            "gemini_supports_global_media_resolution": {"type": "boolean"},
+            "gemini_supports_media_resolution": {"type": "boolean"},
             "supports_part_media_resolution": {"type": "boolean"},
             "supports_media_in_tool_response": {"type": "boolean"},
             "gemini_supports_function_call_id": {"type": "boolean"},
@@ -1355,6 +1363,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_bedrock_tool_cache_point": {"type": "boolean"},
             "supports_openai_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_thinking_cache_preservation": {"type": "boolean"},
+            "supports_thinking_block_binding": {"type": "boolean"},
             "supports_prompt_caching": {"type": "boolean"},
             "supports_response_schema": {"type": "boolean"},
             "supports_system_messages": {"type": "boolean"},
@@ -1384,6 +1393,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_bedrock_runtime_chat_completions_inline_reasoning": {"type": "boolean"},
             "supports_bedrock_converse_tool_result_images": {"type": "boolean"},
             "bedrock_supports_converse_ultrafast_service_tier": {"type": "boolean"},
+            "bedrock_supports_converse_unsigned_reasoning_replay": {"type": "boolean"},
             "supports_bedrock_invoke_messages": {"type": "boolean"},
             "supports_bedrock_invoke_prompt": {"type": "boolean"},
             "supports_url_context": {"type": "boolean"},
@@ -1534,6 +1544,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_native_structured_output": {"type": "boolean"},
             "supports_bedrock_native_structured_output": {"type": "boolean"},
             "supports_bedrock_native_structured_output_by_default": {"type": "boolean"},
+            "bedrock_supports_native_structured_output_by_default_v2": {"type": "boolean"},
             "use_openai_responses_path": {"type": "boolean"},
             "off_peak_pricing": {
                 "type": "object",
@@ -7189,6 +7200,11 @@ def test_addressed_response_id_never_reaches_the_provider():
     )
 
 
+CONFIGURED_BEDROCK_BATCH_VALUES: Final[Mapping[str, object]] = MappingProxyType(
+    {"bedrock_tags": [{"key": "team", "value": "configured-value"}], "aws_bedrock_control_plane_regional_fallback": False}
+)
+
+
 def test_bedrock_batch_params_never_reach_the_provider():
     """A Bedrock managed-batch deployment carries aws_batch_role_arn / s3_* /
     bedrock_tags in its litellm_params, and the same deployment also serves chat.
@@ -7203,8 +7219,7 @@ def test_bedrock_batch_params_never_reach_the_provider():
     transformations that read them.
     """
     configured = {
-        field: ([{"key": "team", "value": "configured-value"}] if field == "bedrock_tags" else "configured-value")
-        for field in bedrock_batch_litellm_params
+        field: CONFIGURED_BEDROCK_BATCH_VALUES.get(field, "configured-value") for field in bedrock_batch_litellm_params
     }
     kwargs = {"a_real_provider_specific_param": 1, **configured}
 
@@ -8399,6 +8414,24 @@ def test_load_credentials_from_list_fills_kwargs_from_the_loaded_credential_with
     assert _credential_warnings(caplog) == []
 
 
+@pytest.mark.parametrize("blank", [None, ""])
+def test_load_credentials_from_list_fills_a_blank_request_api_key_from_the_named_credential(
+    monkeypatch: pytest.MonkeyPatch, blank: str | None
+) -> None:
+    from litellm.types.utils import CredentialItem
+    from litellm.utils import load_credentials_from_list
+
+    loaded = CredentialItem(
+        credential_name="openai-cred", credential_values={"api_key": "stored-credential-key"}, credential_info={}
+    )
+    monkeypatch.setattr(litellm, "credential_list", [loaded])
+    request_kwargs = {"litellm_credential_name": "openai-cred", "api_key": blank}
+
+    load_credentials_from_list(request_kwargs)
+
+    assert request_kwargs["api_key"] == "stored-credential-key"
+
+
 @pytest.mark.asyncio
 async def test_a_call_by_credential_name_leaves_its_headers_intact_for_later_uploads(
     monkeypatch: pytest.MonkeyPatch,
@@ -8509,6 +8542,70 @@ def test_named_credential_oidc_file_api_key_sends_the_token_read_on_each_call(
 
     assert sent == ["Bearer token-before-rotation", "Bearer token-after-rotation"]
     assert litellm.credential_list[0].credential_values["api_key"] == reference
+
+
+def test_named_credential_oidc_api_key_reaches_its_own_api_base_when_the_call_sends_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token_value: Final = "file-token"
+    token: Final = _allowed_token_file(tmp_path, monkeypatch, token_value)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="mistral-sa",
+                credential_values={"api_key": f"oidc/file/{token}", "api_base": "https://mistral-gateway.example/v1"},
+                credential_info={},
+            )
+        ],
+    )
+
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post("https://mistral-gateway.example/v1/chat/completions").respond(
+            200, json=_MISTRAL_REPLY
+        )
+        litellm.completion(
+            model="mistral/devstral-latest",
+            messages=_PING,
+            litellm_credential_name="mistral-sa",
+            api_key=None,
+            api_base=None,
+        )
+
+    assert route.calls.last.request.headers["Authorization"] == f"Bearer {token_value}"
+
+
+@pytest.mark.parametrize("blank", [None, ""])
+@pytest.mark.asyncio
+async def test_a_resolved_named_credential_oidc_key_carries_the_api_base_it_was_checked_against(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blank: str | None
+) -> None:
+    from litellm.utils import aresolved_api_key_update, resolved_api_key_update
+
+    token: Final = _allowed_token_file(tmp_path, monkeypatch, "file-token")
+    gateway: Final = "https://mistral-gateway.example/v1"
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="mistral-sa",
+                credential_values={"api_key": f"oidc/file/{token}", "api_base": gateway},
+                credential_info={},
+            )
+        ],
+    )
+    call: Final = {
+        "model": "mistral/devstral-latest",
+        "litellm_credential_name": "mistral-sa",
+        "api_key": blank,
+        "api_base": blank,
+    }
+
+    updates: Final = (resolved_api_key_update(call), await aresolved_api_key_update(call))
+
+    assert [(update["api_key"], update["api_base"]) for update in updates] == [("file-token", gateway)] * 2
 
 
 @pytest.mark.asyncio
@@ -9219,7 +9316,6 @@ _CALLER_HOST_REFERENCE_REFUSAL: Final = "sends it only to that credential's own 
         ("https://api.mistral.ai/v1", "https://api.mistral.ai@caller.example/v1"),
         ("https://api.mistral.ai/v1", "https://api.mistral.ai:8443/v1"),
         ("https://api.mistral.ai/v1", "http://[api.mistral.ai/v1"),
-        ("https://mistral-gateway.example/v1", None),
     ],
     ids=[
         "another host",
@@ -9228,7 +9324,6 @@ _CALLER_HOST_REFERENCE_REFUSAL: Final = "sends it only to that credential's own 
         "userinfo trick",
         "another port",
         "unparseable",
-        "call clears the api_base",
     ],
 )
 def test_a_named_credentials_oidc_api_key_never_goes_to_an_api_base_the_credential_does_not_set(

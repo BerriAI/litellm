@@ -6,6 +6,7 @@ from typing import Final, Literal
 
 from litellm._logging import verbose_logger
 from litellm.types.utils import (
+    ABOVE_THRESHOLD_COST_KEY_PATTERN,
     CustomPricingLiteLLMParams,
     ModelInfo,
     ModelInfoBase,
@@ -17,6 +18,26 @@ _DEPLOYMENT_PRICING_KEYS: Final[frozenset[str]] = frozenset(CustomPricingLiteLLM
 
 
 _BASE_CACHE_WRITE_RATE_KEY: Final = "cache_creation_input_token_cost"
+FLAT_CACHE_RATE_KEYS: Final = ("cache_read_input_token_cost", _BASE_CACHE_WRITE_RATE_KEY)
+_TOKEN_THRESHOLD: Final = re.compile(r"_above_\d+k?_tokens")
+
+
+def is_threshold_variant_of_set_cache_rate(key: str, model_info: Mapping[str, object]) -> bool:
+    return (
+        key.startswith(FLAT_CACHE_RATE_KEYS)
+        and ABOVE_THRESHOLD_COST_KEY_PATTERN.search(key) is not None
+        and model_info.get(_TOKEN_THRESHOLD.sub("", key, count=1)) is not None
+    )
+
+
+def without_cache_thresholds_the_entry_replaces(
+    row: Mapping[str, object], entry: Mapping[str, object]
+) -> Mapping[str, object]:
+    return {
+        key: value
+        for key, value in row.items()
+        if entry.get(key) is not None or not is_threshold_variant_of_set_cache_rate(key, entry)
+    }
 
 
 _CACHE_WRITE_RATE_KEYS: Final[Mapping[str, str]] = MappingProxyType(

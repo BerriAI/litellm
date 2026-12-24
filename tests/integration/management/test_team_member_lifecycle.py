@@ -1,7 +1,9 @@
 import json
+import os
 import uuid
 from collections.abc import Iterator
 from hashlib import sha256
+from pathlib import Path
 from typing import Final
 
 import httpx
@@ -15,6 +17,7 @@ from tests.integration._support.client import (
     string_value,
 )
 from tests.integration._support.database import read_rows, write_rows
+from tests.integration._support.process import OwnedState, owned_proxy
 
 
 class _ObservedRequest(BaseModel):
@@ -428,6 +431,134 @@ def test_member_update_by_case_variant_email_updates_the_member(
         assert updated_membership.budget_id == budget_id, repr(updated_membership)
         assert updated_membership.litellm_budget_table is not None, repr(updated_membership)
         assert updated_membership.litellm_budget_table.max_budget == 12, repr(updated_membership)
+
+
+def _member_budgets(team_id: str) -> list[dict[str, JsonValue]]:
+    return read_rows(
+        "SELECT tm.user_id, b.max_budget "
+        'FROM "LiteLLM_TeamMembership" tm '
+        'LEFT JOIN "LiteLLM_BudgetTable" b ON b.budget_id = tm.budget_id '
+        "WHERE tm.team_id = %s ORDER BY tm.user_id",
+        (team_id,),
+    )
+
+
+def _add_member_with_budget(gateway: Gateway, team_id: str, user_id: str) -> None:
+    added: Final = gateway.request(
+        "POST",
+        "/team/member_add",
+        {"team_id": team_id, "member": {"role": "user", "user_id": user_id}, "max_budget_in_team": 100},
+    )
+    assert added.status_code == 200, added.text
+
+
+@pytest.mark.parametrize("outsider_is_a_user", (True, False), ids=("user-off-the-roster", "unknown-user-id"))
+def test_member_update_without_role_refuses_a_user_id_off_the_roster(
+    gateway: Gateway, outsider_is_a_user: bool
+) -> None:
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team()
+        _remove_default_user(gateway, team)
+        member_email: Final = f"roster-member-{uuid.uuid4().hex}@integration.test"
+        member: Final = scenario.user(user_email=member_email)
+        _add_member_with_budget(gateway, team, member)
+        outsider: Final = scenario.user() if outsider_is_a_user else f"nobody-{uuid.uuid4().hex}@integration.test"
+
+        response: Final = gateway.request(
+            "POST",
+            "/team/member_update",
+            {"team_id": team, "user_id": outsider, "user_email": member_email, "max_budget_in_team": 150},
+        )
+
+        assert response.status_code == 404, response.text
+        assert outsider in response.text, response.text
+        assert _member_budgets(team) == [{"user_id": member, "max_budget": 100.0}], response.text
+
+
+@pytest.mark.parametrize("role", (None, "user"), ids=("no-role", "with-role"))
+def test_member_update_refuses_a_user_id_and_email_of_different_members(gateway: Gateway, role: str | None) -> None:
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team()
+        _remove_default_user(gateway, team)
+        email: Final = f"roster-member-{uuid.uuid4().hex}@integration.test"
+        member: Final = scenario.user(user_email=email)
+        other_member: Final = scenario.user(user_email=f"other-member-{uuid.uuid4().hex}@integration.test")
+        _add_member_with_budget(gateway, team, member)
+        _add_member_with_budget(gateway, team, other_member)
+        role_field: Final[dict[str, JsonValue]] = {} if role is None else {"role": role}
+        unchanged: Final = _member_budgets(team)
+        assert sorted(row["max_budget"] for row in unchanged) == [100.0, 100.0], repr(unchanged)
+
+        mismatched: Final = gateway.request(
+            "POST",
+            "/team/member_update",
+            {"team_id": team, "user_id": other_member, "user_email": email, "max_budget_in_team": 150, **role_field},
+        )
+        assert mismatched.status_code == 400, mismatched.text
+        assert _member_budgets(team) == unchanged, mismatched.text
+
+        matched: Final = gateway.request(
+            "POST",
+            "/team/member_update",
+            {"team_id": team, "user_id": member, "user_email": email, "max_budget_in_team": 150, **role_field},
+        )
+        assert matched.status_code == 200, matched.text
+        assert {string_value(row["user_id"]): row["max_budget"] for row in _member_budgets(team)} == {
+            member: 150.0,
+            other_member: 100.0,
+        }, matched.text
+
+
+@pytest.mark.timeout(240)
+def test_member_update_reads_the_writer_while_the_read_replica_lags(gateway: Gateway, tmp_path: Path) -> None:
+    stale_replica: Final = os.environ["DATABASE_URL"]
+    with owned_proxy(
+        gateway, tmp_path, {"DATABASE_URL_READ_REPLICA": stale_replica}, state=OwnedState.PRIVATE
+    ) as lagging:
+        writer: Final = lagging.database_url
+        assert writer is not None and writer != stale_replica
+        suffix: Final = uuid.uuid4().hex
+        member: Final = f"lagging-member-{suffix}"
+        quiet: Final = f"lagging-quiet-{suffix}"
+        member_email: Final = f"{member}@integration.test"
+        quiet_email: Final = f"{quiet}@integration.test"
+        lagging.post("/user/new", {"user_id": member, "user_email": member_email, "auto_create_key": False})
+        lagging.post("/user/new", {"user_id": quiet, "auto_create_key": False})
+        team: Final = string_value(lagging.post("/team/new", {"team_alias": f"lagging-{suffix}"})["team_id"])
+        lagging.post(
+            "/team/member_add",
+            {
+                "team_id": team,
+                "member": {"role": "user", "user_id": member},
+                "max_budget_in_team": 2,
+                "budget_duration": "30d",
+            },
+        )
+        lagging.post("/team/member_add", {"team_id": team, "member": {"role": "user", "user_id": quiet}})
+        write_rows(
+            'UPDATE "LiteLLM_UserTable" SET user_email = %s WHERE user_id = %s',
+            (quiet_email, quiet),
+            database_url=writer,
+        )
+
+        updates: Final = (
+            {"team_id": team, "user_id": member, "tpm_limit": 100},
+            {"team_id": team, "user_email": member_email, "rpm_limit": 10},
+            {"team_id": team, "user_email": quiet_email, "max_budget_in_team": 5},
+        )
+        responses: Final = tuple(lagging.request("POST", "/team/member_update", update) for update in updates)
+        assert [response.status_code for response in responses] == [200, 200, 200], [r.text for r in responses]
+
+        assert read_rows(
+            "SELECT m.user_id, b.max_budget, b.budget_duration, b.tpm_limit, b.rpm_limit "
+            'FROM "LiteLLM_TeamMembership" m JOIN "LiteLLM_BudgetTable" b ON b.budget_id = m.budget_id '
+            "WHERE m.team_id = %s ORDER BY m.user_id",
+            (team,),
+            database_url=writer,
+        ) == [
+            {"user_id": member, "max_budget": 2.0, "budget_duration": "30d", "tpm_limit": 100, "rpm_limit": 10},
+            {"user_id": quiet, "max_budget": 5.0, "budget_duration": None, "tpm_limit": None, "rpm_limit": None},
+        ]
 
 
 def test_member_add_by_email_provisions_a_new_user_and_resolves_an_existing_one(

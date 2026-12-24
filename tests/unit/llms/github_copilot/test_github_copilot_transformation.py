@@ -23,6 +23,7 @@ from litellm.llms.github_copilot.common_utils import (
     GetAccessTokenError,
 )
 from litellm.types.llms.openai import AllMessageValues
+from tests.thinking_after_text import FIRST, MESSAGES, SECOND, TURN
 
 
 def test_copilot_chat_drops_uncompilable_patterns_from_values_and_property_keys() -> None:
@@ -1413,3 +1414,9 @@ def test_caller_integration_id_header_still_wins_for_a_custom_github_app(
     )
 
     assert headers["copilot-integration-id"] == "vscode-chat", headers
+
+
+def test_github_copilot_gets_replayed_thinking_blocks_without_text_offset() -> None:
+    sent: Final = GithubCopilotConfig()._transform_messages([dict(message) for message in MESSAGES], "claude-opus-5")
+
+    assert sent[1] == {**TURN, "thinking_blocks": [FIRST, SECOND]}
