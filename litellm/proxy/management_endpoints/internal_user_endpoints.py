@@ -98,6 +98,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import build_budget_limits_usage
 from litellm.proxy.management_helpers.bulk_user_deletion import delete_scope_error, delete_users_from_current_teams
+from litellm.proxy.management_helpers.holder_permissions import check_key_agent
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     handle_update_object_permission_common,
@@ -702,6 +703,7 @@ async def new_user(
             enforce_vector_store_index_grants_are_admin_only(data, None, None, user_api_key_dict, "key")
             raise_on_key_config_model_list_change(data.config, None, user_api_key_dict)
             raise_on_logging_credential_change(data.metadata, None, user_api_key_dict)
+            await check_key_agent(prisma_client, user_api_key_dict, data.agent_id)
             raise_on_lens_switch_change(data.metadata, None, user_api_key_dict)
             await validate_guardrail_names(
                 data.guardrails,

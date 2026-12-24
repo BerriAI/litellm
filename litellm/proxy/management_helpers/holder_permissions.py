@@ -11,6 +11,7 @@ from datetime import timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, TypeVar, overload
 
+from fastapi import HTTPException
 from pydantic import BaseModel
 from typing_extensions import LiteralString
 
@@ -161,6 +162,45 @@ async def _read_stored_grant(client: "_Database", permission_id: str | None) -> 
     if row is None:
         return StoredGrant({}, ())
     return StoredGrant(row.mcp_auth_profiles or {}, tuple(row.mcp_servers or ()))
+
+
+async def check_key_agent(
+    client: "PrismaClient | None", caller: UserAPIKeyAuth, agent_id: str | None, held: str | None = None
+) -> None:
+    """Refuse to put a key on an agent that has an MCP account, unless a proxy admin asks.
+
+    The agent's account is used on every call of its keys. ``held`` is the agent the key is already on.
+    Raises 403, or 503 when the agent's permission can't be read.
+    """
+    if client is None or not agent_id or agent_id == held or caller.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler  # noqa: PLC0415  # import cycle
+    from litellm.proxy.proxy_server import user_api_key_cache  # noqa: PLC0415  # import cycle
+
+    try:
+        permission_id: Final = await MCPRequestHandler.agent_object_permission_id_strict(
+            agent_id, client, user_api_key_cache, fresh=True
+        )
+        row: Final = (
+            None if permission_id is None else (await _permissions(client.writer_db, (permission_id,)))[permission_id]
+        )
+    except Exception as exc:  # noqa: BLE001  # an unreadable agent is refused, never taken to have no account
+        verbose_proxy_logger.warning("An agent's permission could not be read: %s", type(exc).__name__)
+        raise _agent_unreadable() from None
+    accounts: Final = None if row is None else row.mcp_auth_profiles
+    if isinstance(accounts, StoredProfileGrantError):
+        raise _agent_unreadable()
+    if accounts:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "Only proxy admins can put a key on an agent that has an MCP account (mcp_auth_profiles)."
+            },
+        )
+
+
+def _agent_unreadable() -> HTTPException:
+    return HTTPException(status_code=503, detail={"error": "The agent's permissions can't be read. Try again."})
 
 
 async def _server_entry(client: "_Database", server_id: str) -> MCPServer | None:

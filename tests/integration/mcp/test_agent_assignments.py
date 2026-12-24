@@ -15,6 +15,7 @@ from integration._support.auth_accounts import (
     delete_row,
     grants_of,
     joined_pod,
+    key_holder,
     permission_id,
     permission_of,
     refused_writes,
@@ -311,3 +312,109 @@ def test_requests_without_the_field(pod: Gateway, scenario: Scenario, tickets: T
     member: Final = user_key(scenario, "internal_user")
     forbidden: Final = pod.request("PATCH", f"/v1/agents/{agent}", rename, key=member)
     assert forbidden.status_code == 403, forbidden.text
+
+
+_ADMINS_ONLY: Final = "Only proxy admins can put a key on an agent that has an MCP account"
+
+
+def _keys_on(agent: str) -> int:
+    return len(read_rows('SELECT token FROM "LiteLLM_VerificationToken" WHERE agent_id = %s', (agent,)))
+
+
+def test_only_a_proxy_admin_puts_a_key_on_an_agent_with_an_account(
+    pod: Gateway, scenario: Scenario, tickets: Tickets
+) -> None:
+    server: Final = tickets.server
+    agent: Final = _agent(scenario, {"mcp_servers": [server], "mcp_auth_profiles": {server: "build"}})
+    plain: Final = _agent(scenario, {"mcp_servers": [server]})
+    user: Final = scenario.user(user_role="internal_user")
+    team: Final = scenario.team(
+        object_permission={"mcp_servers": [server]},
+        team_member_permissions=["/key/generate", "/key/update", "/key/service-account/generate"],
+        members_with_roles=[{"role": "user", "user_id": user}],
+    )
+    member: Final = scenario.key(user_id=user, team_id=team)
+    own: Final = scenario.key(user_id=user, team_id=team)
+    tickets.settles((pod,), own, (200, b"Bearer default-bearer"))
+
+    def refused(path: str, body: Mapping[str, JsonValue], status: int = 403) -> None:
+        response: Final = pod.request("POST", path, dict(body), key=member)
+        assert response.status_code == status and _ADMINS_ONLY in response.text, (path, response.text)
+
+    refused("/key/generate", {"team_id": team, "agent_id": agent})
+    refused("/key/service-account/generate", {"team_id": team, "agent_id": agent, "key_alias": uuid.uuid4().hex})
+    before: Final = row_of(key_holder(own))
+    refused("/key/update", {"key": own, "agent_id": agent, "key_alias": uuid.uuid4().hex})
+    assert row_of(key_holder(own)) == before
+    assert _keys_on(agent) == 0
+    tickets.settles((pod,), own, (200, b"Bearer default-bearer"))
+
+    for allowed in (plain, "no-such-agent"):
+        moved = pod.request("POST", "/key/update", {"key": own, "agent_id": allowed}, key=member)
+        assert moved.status_code == 200, moved.text
+
+    scenario.gateway.post("/key/update", {"key": own, "agent_id": agent})
+    assert row_of(key_holder(own))["agent_id"] == agent
+    resent: Final = pod.request(
+        "POST", "/key/update", {"key": own, "agent_id": agent, "key_alias": uuid.uuid4().hex}, key=member
+    )
+    assert resent.status_code == 200, resent.text
+
+
+def _org_admin(scenario: Scenario) -> tuple[str, str]:
+    """An organization and its admin's key, written as rows: the organization endpoints need a license."""
+    organization: Final = f"organization-{uuid.uuid4().hex}"
+    budget: Final = f"budget-{uuid.uuid4().hex}"
+    user: Final = scenario.user(user_role="internal_user")
+    cleanup: Final = scenario.cleanups.callback
+    write_rows(
+        'INSERT INTO "LiteLLM_BudgetTable" (budget_id, created_by, updated_by) VALUES (%s, %s, %s)',
+        (budget, user, user),
+    )
+    cleanup(write_rows, 'DELETE FROM "LiteLLM_BudgetTable" WHERE budget_id = %s', (budget,))
+    write_rows(
+        'INSERT INTO "LiteLLM_OrganizationTable" (organization_id, organization_alias, budget_id, models, '
+        "created_by, updated_by) VALUES (%s, %s, %s, '{}', %s, %s)",
+        (organization, organization, budget, user, user),
+    )
+    cleanup(write_rows, 'DELETE FROM "LiteLLM_OrganizationTable" WHERE organization_id = %s', (organization,))
+    write_rows(
+        'INSERT INTO "LiteLLM_OrganizationMembership" (user_id, organization_id, user_role) '
+        "VALUES (%s, %s, 'org_admin')",
+        (user, organization),
+    )
+    cleanup(write_rows, 'DELETE FROM "LiteLLM_OrganizationMembership" WHERE organization_id = %s', (organization,))
+    return organization, scenario.key(user_id=user)
+
+
+def test_an_org_admin_cannot_put_a_new_users_key_on_an_agent_with_an_account(
+    pod: Gateway, scenario: Scenario, tickets: Tickets
+) -> None:
+    server: Final = tickets.server
+    agent: Final = _agent(scenario, {"mcp_servers": [server], "mcp_auth_profiles": {server: "build"}})
+    organization, admin = _org_admin(scenario)
+    user: Final[dict[str, JsonValue]] = {
+        "organizations": [organization],
+        "agent_id": agent,
+        "user_role": "internal_user",
+    }
+
+    one: Final = pod.request("POST", "/user/new", {**user, "user_email": f"{uuid.uuid4().hex}@berri.ai"}, key=admin)
+    assert one.status_code == 403 and _ADMINS_ONLY in one.text, one.text
+    assert _keys_on(agent) == 0
+
+
+def test_an_unreadable_agent_permission_refuses_the_key(pod: Gateway, scenario: Scenario, tickets: Tickets) -> None:
+    server: Final = tickets.server
+    agent: Final = _agent(scenario, {"mcp_servers": [server]})
+    member: Final = user_key(scenario, "internal_user")
+    write_rows(
+        'UPDATE "LiteLLM_ObjectPermissionTable" SET mcp_auth_profiles = \'"not a map"\'::jsonb '
+        "WHERE object_permission_id = %s",
+        (permission_id(Holder("agent", agent)),),
+    )
+
+    response: Final = pod.request("POST", "/key/generate", {"agent_id": agent}, key=member)
+
+    assert response.status_code == 503, response.text
+    assert _keys_on(agent) == 0

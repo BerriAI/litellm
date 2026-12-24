@@ -198,6 +198,7 @@ from litellm.proxy.management_helpers.holder_permissions import (
     PERMISSION_SAVE_TX_TIMEOUT,
     PermissionEdit,
     PermissionHolder,
+    check_key_agent,
     plan_permission_edit,
     save_permission_edit,
     show_accounts,
@@ -1881,6 +1882,7 @@ async def _common_key_generation_helper(
         llm_router=llm_router,
         premium_user=premium_user,
     )
+    await check_key_agent(prisma_client, user_api_key_dict, data.agent_id)
 
     validate_budget_duration(data.budget_duration)
     if prisma_client is not None:
@@ -3677,6 +3679,7 @@ async def prepare_key_update_data(
         await _check_key_semantic_cache_update(data, existing_key_row, user_api_key_dict, prisma_client)
         raise_on_logging_credential_change(data.metadata, existing_key_row, user_api_key_dict)
         await _check_customer_header_team_change(data, existing_key_row, user_api_key_dict, prisma_client)
+        await check_key_agent(prisma_client, user_api_key_dict, data.agent_id, existing_key_row.agent_id)
     if data.router_settings is not None or (
         "router_settings" not in data.model_fields_set
         and "team_id" in data.model_fields_set
