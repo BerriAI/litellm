@@ -116,6 +116,7 @@ from litellm.types.utils import (
     LlmProviders,
     ModelResponseStream,
     StreamingChoices,
+    keep_extra_body_origin,
 )
 
 if TYPE_CHECKING:
@@ -1010,7 +1011,8 @@ def _without_fields(
     extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
     if extra_body is None or fields.isdisjoint(extra_body):
         return kept
-    return {**kept, "extra_body": {key: value for key, value in extra_body.items() if key not in fields}}
+    kept_extra_body: Final = {key: value for key, value in extra_body.items() if key not in fields}
+    return {**kept, "extra_body": keep_extra_body_origin(optional_params.get("extra_body"), kept_extra_body)}
 
 
 def without_background(

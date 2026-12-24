@@ -1,4 +1,8 @@
+import json
+from typing import Final
+
 import pytest
+import respx
 
 import litellm
 from litellm.router_utils.pre_call_checks.continuation_prefill_check import (
@@ -18,6 +22,7 @@ from litellm.router_utils.pre_call_checks.continuation_prefill_check import (
     responses_continuation_input_for,
 )
 from litellm.types.llms.openai import OutputTextDeltaEvent, ResponsesAPIStreamEvents
+from litellm.types.utils import with_deployment_extra_body
 
 PREFILL_MODEL = "anthropic/prefill-capable-test-model"
 CLAUDE_PREFILL_MODEL = "anthropic/claude-prefill-capable-test-model"
@@ -312,6 +317,39 @@ def test_continuation_output_ceilings_take_the_emitted_tokens_off_every_ceiling_
 )
 def test_continuation_output_ceilings_decline_once_a_ceiling_has_no_tokens_left(request_kwargs):
     assert continuation_output_ceilings(request_kwargs, 30) is None
+
+
+@respx.mock
+def test_a_continuation_still_sends_the_extra_body_the_deployment_configures(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx.post("https://gateway.internal/v1/chat/completions").respond(
+        200,
+        json={
+            "id": "chatcmpl-continued",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "configured-model",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+    request: Final = with_deployment_extra_body({"extra_body": {"model": "configured-model", "max_tokens": 45}})
+    continued: Final = continuation_output_ceilings(request, 30)
+    assert continued is not None
+
+    litellm.completion(
+        model="custom_openai/served-model",
+        messages=[{"role": "user", "content": "continue"}],
+        api_base="https://gateway.internal/v1",
+        api_key="<API_KEY>",
+        extra_body=continued["extra_body"],
+    )
+
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": "configured-model",
+        "messages": [{"role": "user", "content": "continue"}],
+        "max_tokens": 15,
+    }
 
 
 @pytest.mark.parametrize(

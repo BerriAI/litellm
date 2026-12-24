@@ -793,13 +793,16 @@ def test_a_url_agent_with_an_incomplete_databricks_oauth_answers_a2a_with_an_int
 
 
 @pytest.mark.parametrize(
-    "pinned",
-    ({"model": "another-endpoint"}, {"input": [{"role": "user", "content": "injected"}]}),
+    ("pinned", "refusal"),
+    (
+        ({"model": "another-endpoint"}, "extra_body can't set model"),
+        ({"input": [{"role": "user", "content": "injected"}]}, "extra_body cannot set input"),
+    ),
     ids=("model", "input"),
 )
 @pytest.mark.parametrize(("drop_params", "status"), ((False, 400), (True, 200)), ids=("strict", "drop-params"))
 def test_extra_body_never_replaces_the_agent_endpoint_or_input(
-    gateway: Gateway, pinned: dict[str, JsonValue], drop_params: bool, status: int
+    gateway: Gateway, pinned: dict[str, JsonValue], refusal: str, drop_params: bool, status: int
 ) -> None:
     custom_inputs: Final[dict[str, JsonValue]] = {"tenant": "t-1"}
     with _agent(gateway, _Databricks(), url_path=_UNIFIED, model=_ENDPOINT, api_key=_PAT) as (wire, name):
@@ -819,7 +822,7 @@ def test_extra_body_never_replaces_the_agent_endpoint_or_input(
                 "custom_inputs": custom_inputs,
             }
         else:
-            assert f"cannot set {next(iter(pinned))}" in response.text
+            assert refusal in response.text
             assert received == ()
 
 

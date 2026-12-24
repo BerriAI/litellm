@@ -19160,3 +19160,89 @@ async def test_classifier_cap_overrides_openai_deployment_token_limits(
     assert {key: sent[key] for key in OUTPUT_TOKEN_CEILING_PARAMS if key in sent} == (
         {"max_completion_tokens": expected_cap} if expected_cap is not None else {}
     )
+
+
+@pytest.mark.asyncio
+async def test_routed_call_sends_the_upstream_model_the_markers_extra_body_sets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "smart-router",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": {"tiers": {"SIMPLE": "served", "MEDIUM": "served"}},
+                    "complexity_router_default_model": "served",
+                    "extra_body": {"model": "gpt-6-luna"},
+                },
+            },
+            {
+                "model_name": "served",
+                "litellm_params": {
+                    "model": "custom_openai/served-model",
+                    "api_base": "https://gateway.internal/v1",
+                    "api_key": "test-key",
+                },
+            },
+        ]
+    )
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as upstream:
+        endpoint: Final = upstream.post("https://gateway.internal/v1/chat/completions").respond(
+            json={
+                "id": "chatcmpl-marker-extra-body",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-6-luna",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+            }
+        )
+        await router.acompletion(model="smart-router", messages=[{"role": "user", "content": "hello"}])
+
+    assert json.loads(endpoint.calls.last.request.content)["model"] == "gpt-6-luna"
+
+
+@pytest.mark.asyncio
+async def test_routed_call_sends_the_upstream_model_the_tiers_extra_body_sets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    tier: Final = {"model_name": "served", "litellm_params": {"extra_body": {"model": "gpt-6-luna"}}}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "smart-router",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": {"tiers": {"SIMPLE": tier, "MEDIUM": tier}},
+                    "complexity_router_default_model": "served",
+                },
+            },
+            {
+                "model_name": "served",
+                "litellm_params": {
+                    "model": "custom_openai/served-model",
+                    "api_base": "https://gateway.internal/v1",
+                    "api_key": "test-key",
+                },
+            },
+        ]
+    )
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as upstream:
+        endpoint: Final = upstream.post("https://gateway.internal/v1/chat/completions").respond(
+            json={
+                "id": "chatcmpl-tier-extra-body",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-6-luna",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+            }
+        )
+        await router.acompletion(model="smart-router", messages=[{"role": "user", "content": "hello"}])
+
+    assert json.loads(endpoint.calls.last.request.content)["model"] == "gpt-6-luna"

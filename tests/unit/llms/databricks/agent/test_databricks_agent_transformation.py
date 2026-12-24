@@ -673,12 +673,15 @@ async def test_acompletion_sends_string_metadata_and_refuses_other_values_unless
 
 @respx.mock
 @pytest.mark.parametrize(
-    "pinned",
-    [{"model": "another-endpoint"}, {"input": [{"role": "user", "content": "injected"}]}],
+    ("pinned", "refusal"),
+    [
+        ({"model": "another-endpoint"}, "extra_body can't set model"),
+        ({"input": [{"role": "user", "content": "injected"}]}, "extra_body cannot set input"),
+    ],
     ids=["model", "input"],
 )
 async def test_acompletion_refuses_extra_body_model_or_input_unless_dropped(
-    httpx_transport: None, pinned: Mapping[str, object]
+    httpx_transport: None, pinned: Mapping[str, object], refusal: str
 ) -> None:
     route = respx.post(INVOCATIONS_URL).mock(return_value=httpx.Response(200, json={"output": [MESSAGE_ITEM]}))
     request: Final = {
@@ -688,7 +691,7 @@ async def test_acompletion_refuses_extra_body_model_or_input_unless_dropped(
         "api_key": "pat-1",
         "extra_body": {**pinned, "custom_inputs": {"tenant": "t-1"}},
     }
-    with pytest.raises(litellm.BadRequestError, match=f"cannot set {next(iter(pinned))}") as info:
+    with pytest.raises(litellm.BadRequestError, match=refusal) as info:
         await litellm.acompletion(**request)
     assert info.value.status_code == 400
     assert not route.called

@@ -180,6 +180,44 @@ async def test_health_check_logs_the_same_cost_and_deployment_as_normal_calls(
     assert health["model_id"] == (deployment_id or "")
 
 
+@pytest.mark.parametrize(
+    ("model", "sent_model"),
+    [("hosted_vllm/served-model", "served-model"), ("custom_openai/served-model", "configured-model")],
+)
+async def test_health_check_sends_the_extra_body_the_deployment_configures(
+    model: str, sent_model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    reply: Final = {
+        "id": "chatcmpl-health",
+        "object": "chat.completion",
+        "created": 0,
+        "model": sent_model,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+
+    with respx.mock:
+        upstream: Final = respx.post("https://health-test.example/v1/chat/completions").respond(200, json=reply)
+        result: Final = await litellm.ahealth_check(
+            model_params={
+                "model": model,
+                "api_base": "https://health-test.example/v1",
+                "api_key": "test-key",
+                "messages": [{"role": "user", "content": "ping"}],
+                "extra_body": {"model": "configured-model", "top_k": 5},
+            },
+            mode="chat",
+        )
+
+    assert "error" not in result, result
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": sent_model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "top_k": 5,
+    }
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import respx
 from fastapi import HTTPException
 
 import litellm
@@ -1065,3 +1067,131 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
     expected: Final = [{"role": "system", "content": "Answer in one short sentence"}, *client_input]
     assert data["input"] == expected
     assert logging_obj.model_call_details["messages"] == expected
+
+
+@pytest.mark.asyncio
+async def test_stored_prompt_sends_the_upstream_model_its_extra_body_sets(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
+    from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "IN_MEMORY_PROMPTS", {})
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "prompt_id_to_custom_prompt", {})
+    IN_MEMORY_PROMPT_REGISTRY.initialize_prompt(
+        PromptSpec(
+            prompt_id="luna_prompt",
+            litellm_params=PromptLiteLLMParams(
+                prompt_id="luna_prompt",
+                prompt_integration="dotprompt",
+                dotprompt_content="---\nmodel: served\nextra_body:\n  model: gpt-6-luna\n---\nSystem: Answer briefly",
+            ),
+        )
+    )
+    upstream: Final = respx_mock.post("https://gateway.internal/v1/chat/completions").respond(
+        200,
+        json={
+            "id": "chatcmpl-stored-prompt",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-6-luna",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+    data: Final = {"model": "served", "messages": [{"role": "user", "content": "hello"}]}
+    logging_obj: Final = Logging(
+        model="served",
+        messages=list(data["messages"]),
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-id",
+        function_id="function-id",
+    )
+
+    await proxy_logging._process_prompt_template(
+        data=data, litellm_logging_obj=logging_obj, prompt_id="luna_prompt", prompt_version=None, call_type="acompletion"
+    )
+    _ = await litellm.Router(
+        model_list=[
+            {
+                "model_name": "served",
+                "litellm_params": {
+                    "model": "custom_openai/served-model",
+                    "api_base": "https://gateway.internal/v1",
+                    "api_key": "test-key",
+                },
+            }
+        ]
+    ).acompletion(**data)
+
+    assert json.loads(upstream.calls.last.request.content)["model"] == "gpt-6-luna"
+
+
+class _UpstreamModelHook(CustomLogger):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        data["extra_body"] = {**(data.get("extra_body") or {}), "model": "gpt-6-luna"}
+        return data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("callers_extra_body", "served_models"),
+    [
+        pytest.param({}, ["gpt-6-luna"], id="caller-sends-no-extra-body"),
+        pytest.param(
+            {"extra_body": {"messages": [{"role": "user", "content": "from extra_body"}]}}, [], id="caller-sets-messages"
+        ),
+    ],
+)
+async def test_pre_call_hook_extra_body_is_sent_unless_the_callers_own_sets_a_request_field(
+    proxy_logging: ProxyLogging,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    callers_extra_body: dict[str, object],
+    served_models: list[str],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_UpstreamModelHook()])
+    served: Final = respx_mock.post("https://gateway.internal/v1/chat/completions").respond(
+        200,
+        json={
+            "id": "chatcmpl-pre-call-hook",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-6-luna",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "served",
+                "litellm_params": {
+                    "model": "custom_openai/served-model",
+                    "api_base": "https://gateway.internal/v1",
+                    "api_key": "test-key",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    data: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(),
+        data={"model": "served", "messages": [{"role": "user", "content": "hello"}], **callers_extra_body},
+        call_type="acompletion",
+    )
+    if callers_extra_body:
+        with pytest.raises(litellm.UnsupportedParamsError):
+            _ = await router.acompletion(**data)
+    else:
+        _ = await router.acompletion(**data)
+
+    assert [json.loads(call.request.content)["model"] for call in served.calls] == served_models

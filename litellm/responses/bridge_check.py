@@ -38,7 +38,7 @@ from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.anthropic import AnthropicThinkingParam
 from litellm.types.llms.openai import ChatCompletionUserMessage, OpenAIWebSearchOptions
-from litellm.types.utils import LlmProviders
+from litellm.types.utils import LlmProviders, keep_extra_body_origin
 from litellm.utils import ProviderConfigManager, catalog_entry, get_model_info_helper, model_cost_registration_row
 
 _OPENAI_DEFAULT_API_BASE: Final = "https://api.openai.com/v1"
@@ -321,7 +321,9 @@ def drop_refused_extra_body_reasoning(
     judge: Final = _OpenAIReasoningJudge(model, base_model, api_base, deployment_model_info)
     sdk_merged: Final = judge.cleaned(params, keys=_SDK_MERGED_REASONING_KEYS)
     extra_body: Final = str_keyed_mapping(params.get("extra_body"))
-    return sdk_merged if extra_body is None else {**sdk_merged, "extra_body": judge.cleaned(extra_body)}
+    if extra_body is None:
+        return sdk_merged
+    return {**sdk_merged, "extra_body": keep_extra_body_origin(params.get("extra_body"), judge.cleaned(extra_body))}
 
 
 def drop_refused_forwarded_reasoning(forwarded_kwargs: Mapping[str, object], *, model: str) -> Mapping[str, object]:

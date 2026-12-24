@@ -1,13 +1,15 @@
 import asyncio
+import functools
 import hashlib
 import json
 import math
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import accumulate, chain, count, takewhile
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol, TypeAlias
 from uuid import uuid4
 
 import httpx
@@ -17,11 +19,13 @@ from pydantic import BeforeValidator, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT, ROUTE_CALL_TYPE_METADATA_KEY
+from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
     attribute_or_none,
     callable_of,
+    drops_unsupported_params,
     normalize_drop_params,
     require_attributes,
 )
@@ -41,7 +45,7 @@ from litellm.router import router_arguments
 from litellm.router_api import router_init_args
 from litellm.router_attempt import metadata_field
 from litellm.router_config import build_router_config
-from litellm.utils import get_deployment_order
+from litellm.utils import extra_body_request_fields, extra_body_request_fields_error, get_deployment_order
 
 # Client-supplied params that make the router or the call path fabricate a
 # failure or a delay instead of calling the provider. The ``mock_testing_*``
@@ -136,15 +140,156 @@ async def _route_user_config_request(
 ) -> object:
     """Route a request using the user-provided router config."""
     sent_config: Final = data.pop("user_config")
+    request: Final = JSON_OBJECT_ADAPTER.validate_python(data)
+    router_config: Final = _router_init_config(sent_config if checked_config is None else checked_config)
     filtered_config: Final = _keeping_unbalanceable_deployments(
-        _router_init_config(sent_config if checked_config is None else checked_config)
+        _user_config_extra_body_checked(router_config, request)
+        if route_type in _CHAT_PARAM_ROUTE_TYPES
+        else router_config
     )
-    logging_obj: Final = _request_logging_obj(JSON_OBJECT_ADAPTER.validate_python(data), route_type)
+    logging_obj: Final = _request_logging_obj(request, route_type)
     cached_router: Final = user_config_routers.get(
         filtered_config, lambda: litellm.Router.from_config(build_router_config(router_arguments(**filtered_config)))
     )
     cached_router.observe(logging_obj)
     return await _named_endpoint(cached_router, route_type)(**{**data, "litellm_logging_obj": logging_obj})
+
+
+_CHAT_PARAM_ROUTE_TYPES: Final = frozenset(
+    {
+        "acompletion",
+        "atext_completion",
+        "aresponses",
+        "anthropic_messages",
+    }
+)
+_ConfigPath: TypeAlias = tuple[str | int, ...]
+_ConfigNode: TypeAlias = tuple[_ConfigPath, object]
+
+
+@dataclass(frozen=True, slots=True)
+class _CallerExtraBody:
+    path: _ConfigPath
+    model: object
+    fields: tuple[str, ...]
+    drops: bool
+
+
+def _user_config_extra_body_checked(
+    config: Mapping[str, object], request: Mapping[str, object]
+) -> Mapping[str, object]:
+    """``config`` without the request fields its extra_bodies set when drop_params applies, else a 400 naming them,
+    since the caller wrote every extra_body in a user_config the same as a request's own."""
+    custom_groups: Final = _custom_api_groups(config)
+    found: Final = tuple(
+        each for node in _config_nodes(config) if (each := _caller_extra_body(node, request, custom_groups)) is not None
+    )
+    if not found:
+        return config
+    defaults: Final = as_str_mapping(config.get("default_litellm_params")) or {}
+    drops_everywhere: Final = (
+        drops_unsupported_params(request.get("drop_params"))
+        or normalize_drop_params(defaults.get("drop_params")) is True
+    )
+    refused: Final = next((each for each in found if not (drops_everywhere or each.drops)), None)
+    if refused is not None:
+        raise UnsupportedParamsError(
+            status_code=400,
+            llm_provider="",
+            model=str(refused.model or ""),
+            message=extra_body_request_fields_error(refused.fields),
+        )
+    verbose_proxy_logger.warning(
+        "drop_params dropped user_config extra_body keys %s, since litellm builds them",
+        sorted(set(chain.from_iterable(each.fields for each in found))),
+    )
+    return functools.reduce(_without_caller_fields, found, config)
+
+
+def _caller_extra_body(
+    node: _ConfigNode, request: Mapping[str, object], custom_groups: frozenset[str]
+) -> _CallerExtraBody | None:
+    path, value = node
+    params: Final = as_str_mapping(value)
+    if params is None or "extra_body" not in params:
+        return None
+    model: Final = params.get("model")
+    fields: Final = extra_body_request_fields(
+        params["extra_body"],
+        _reaches_custom_api(params, custom_groups),
+        (*_strings(params.get("additional_drop_params")), *_strings(request.get("additional_drop_params"))),
+    )
+    drops: Final = normalize_drop_params(params.get("drop_params")) is True
+    return _CallerExtraBody(path, model, fields, drops) if fields else None
+
+
+def _custom_api_groups(config: Mapping[str, object]) -> frozenset[str]:
+    deployments: Final = tuple(filter(None, map(as_str_mapping, as_object_list(config.get("model_list")) or ())))
+    return frozenset(
+        name
+        for deployment in deployments
+        if isinstance(name := deployment.get("model_name"), str)
+        and _names_custom_api(as_str_mapping(deployment.get("litellm_params")) or {})
+    )
+
+
+def _names_custom_api(params: Mapping[str, object]) -> bool:
+    model: Final = params.get("model")
+    return params.get("custom_llm_provider") == "custom" or (isinstance(model, str) and model.startswith("custom/"))
+
+
+def _reaches_custom_api(params: Mapping[str, object], custom_groups: frozenset[str]) -> bool:
+    model: Final = params.get("model")
+    return _names_custom_api(params) or (model in custom_groups if isinstance(model, str) else bool(custom_groups))
+
+
+def _strings(value: object) -> tuple[str, ...]:
+    return tuple(item for item in as_object_list(value) or () if isinstance(item, str))
+
+
+def _config_nodes(config: Mapping[str, object]) -> Iterator[_ConfigNode]:
+    root: Final[tuple[_ConfigNode, ...]] = (((), config),)
+    return chain.from_iterable(takewhile(bool, accumulate(count(), _next_config_level, initial=root)))
+
+
+def _next_config_level(level: tuple[_ConfigNode, ...], _depth: int) -> tuple[_ConfigNode, ...]:
+    return tuple(chain.from_iterable(map(_config_children, level)))
+
+
+def _config_children(node: _ConfigNode) -> tuple[_ConfigNode, ...]:
+    path, value = node
+    mapping: Final = as_str_mapping(value)
+    if mapping is not None:
+        return tuple(((*path, key), child) for key, child in mapping.items() if key != "extra_body")
+    return tuple(((*path, index), child) for index, child in enumerate(as_object_list(value) or ()))
+
+
+def _without_caller_fields(config: Mapping[str, object], found: _CallerExtraBody) -> Mapping[str, object]:
+    params: Final = as_str_mapping(functools.reduce(_config_child, found.path, config)) or {}
+    body: Final = as_str_mapping(params.get("extra_body")) or {}
+    kept: Final = {key: value for key, value in body.items() if key not in found.fields}
+    ancestors: Final = tuple(accumulate(found.path[:-1], _config_child, initial=config))
+    rebuilt: Final = functools.reduce(
+        _with_rebuilt_child, reversed(tuple(zip(ancestors, found.path))), {**params, "extra_body": kept}
+    )
+    return as_str_mapping(rebuilt) or config
+
+
+def _config_child(node: object, segment: str | int) -> object:
+    mapping: Final = as_str_mapping(node)
+    if mapping is not None and isinstance(segment, str):
+        return mapping[segment]
+    items: Final = as_object_list(node)
+    return items[segment] if items is not None and isinstance(segment, int) else None
+
+
+def _with_rebuilt_child(child: object, step: tuple[object, str | int]) -> object:
+    parent, segment = step
+    mapping: Final = as_str_mapping(parent)
+    if mapping is not None and isinstance(segment, str):
+        return {**mapping, segment: child}
+    items: Final = as_object_list(parent) or ()
+    return [*items[:segment], child, *items[segment + 1 :]] if isinstance(segment, int) else parent
 
 
 def _keeping_unbalanceable_deployments(router_config: Mapping[str, object]) -> Mapping[str, object]:

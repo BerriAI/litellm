@@ -133,7 +133,7 @@ from litellm.types.utils import (
     SpecialEnums,
     StreamingChoices,
 )
-from litellm.utils import ModelResponseListIterator
+from litellm.utils import ModelResponseListIterator, caller_extra_body_sets_a_request_field
 from tests._support.clock_loops import AutojumpClockLoop
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
@@ -10518,6 +10518,9 @@ def _proxy_config(router_settings: Mapping[str, object] | None = None) -> MagicM
     return MagicMock(get_hierarchical_router_settings=AsyncMock(return_value=router_settings))
 
 
+_RATE_LIMIT_FALLBACKS: Final = [{"rate-limited": [{"model": "served", "extra_body": {"model": "gpt-6-luna"}}]}]
+
+
 class TestPreCallWithFallbacksOnLocalRateLimit:
     @pytest.fixture(autouse=True)
     def _every_key_may_call_every_fallback(self, monkeypatch):
@@ -10629,6 +10632,60 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
             )
 
         assert attempted == ["rate-limited", "chat-model"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("router_settings", "checked_as_the_callers"),
+        [
+            pytest.param(None, False, id="router-config"),
+            pytest.param({"fallbacks": _RATE_LIMIT_FALLBACKS}, True, id="key-router-settings"),
+        ],
+    )
+    async def test_a_rate_limit_fallback_targets_extra_body_is_the_operators_only_when_the_router_config_lists_it(
+        self, router_settings: Mapping[str, object] | None, checked_as_the_callers: bool
+    ):
+        from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+        from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "served",
+                    "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "sk-synthetic"},
+                }
+            ],
+            fallbacks=_RATE_LIMIT_FALLBACKS,
+        )
+        processor: Final = ProxyBaseLLMRequestProcessing(
+            data={"model": "rate-limited", "messages": [{"role": "user", "content": "hello"}]}
+        )
+
+        async def pre_call_logic(**_: object):
+            if processor.data.get("model") == "rate-limited":
+                raise ProxyRateLimitError(detail="key rpm limit exceeded", headers={"retry-after": "30"})
+            return processor.data, MagicMock()
+
+        with patch.object(processor, "common_processing_pre_call_logic", side_effect=pre_call_logic):
+            await processor._pre_call_with_fallbacks(
+                request=MagicMock(),
+                general_settings={},
+                proxy_logging_obj=MagicMock(),
+                user_api_key_dict=ProxyUserAPIKeyAuth(),
+                version=None,
+                proxy_config=_proxy_config(router_settings),
+                user_model=None,
+                user_temperature=None,
+                user_request_timeout=None,
+                user_max_tokens=None,
+                user_api_base=None,
+                model="rate-limited",
+                route_type="acompletion",
+                llm_router=router,
+            )
+
+        assert processor.data["model"] == "served"
+        assert processor.data["extra_body"] == {"model": "gpt-6-luna"}
+        assert caller_extra_body_sets_a_request_field(processor.data["extra_body"]) is checked_as_the_callers
 
     @pytest.mark.asyncio
     async def test_raises_when_no_fallbacks_configured(self):

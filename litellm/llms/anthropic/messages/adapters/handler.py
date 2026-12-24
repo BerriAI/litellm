@@ -87,7 +87,7 @@ from litellm.types.llms.anthropic_messages.anthropic_response import (
     AnthropicMessagesResponse,
 )
 from litellm.types.llms.openai import OpenAIWebSearchOptions
-from litellm.types.utils import ModelResponse
+from litellm.types.utils import ModelResponse, keep_extra_body_origin
 
 if TYPE_CHECKING:
     from litellm.chat_completions.dispatch import ChatResult
@@ -1096,10 +1096,13 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             extra_metadata: Final = (
                 {} if "metadata" in stamp_drops else as_str_mapping(extra_body.get("metadata")) or {}
             )
-            completion_kwargs["extra_body"] = {
-                **{key: value for key, value in extra_body.items() if key != "user"},
-                "metadata": {**extra_metadata, "user_id": stamp.key_hash},
-            }
+            completion_kwargs["extra_body"] = keep_extra_body_origin(
+                completion_kwargs.get("extra_body"),
+                {
+                    **{key: value for key, value in extra_body.items() if key != "user"},
+                    "metadata": {**extra_metadata, "user_id": stamp.key_hash},
+                },
+            )
             if stamp_drops:
                 completion_kwargs["additional_drop_params"] = [
                     param for param in converse_drops if param not in stamp_drops
@@ -1108,7 +1111,9 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         elif stamp is not None:
             caller_extra_body: Final = as_str_mapping(completion_kwargs.get("extra_body"))
             if caller_extra_body is not None and "user" in caller_extra_body:
-                completion_kwargs["extra_body"] = {**caller_extra_body, "user": stamp.key_hash}
+                completion_kwargs["extra_body"] = keep_extra_body_origin(
+                    completion_kwargs.get("extra_body"), {**caller_extra_body, "user": stamp.key_hash}
+                )
             requested_drops: Final = as_object_list(completion_kwargs.get("additional_drop_params"))
             if requested_drops is not None:
                 completion_kwargs["additional_drop_params"] = [param for param in requested_drops if param != "user"]

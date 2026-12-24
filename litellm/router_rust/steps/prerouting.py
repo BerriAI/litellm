@@ -74,6 +74,7 @@ from litellm.types.utils import (
     CustomPricingLiteLLMParams,
     StandardLoggingRoutingDecision,
     all_litellm_params,
+    with_deployment_extra_body,
 )
 from litellm.utils import provider_rejectable_params
 
@@ -1241,7 +1242,7 @@ class PreRouter:
             return ()
         return tuple(
             (key, value)
-            for key, value in as_dict(marker.get("litellm_params")).items()
+            for key, value in with_deployment_extra_body(as_dict(marker.get("litellm_params"))).items()
             if key not in _ALIAS_PARAMS_NEVER_FORWARDED
             and key not in CustomPricingLiteLLMParams.model_fields
             and value is not None
@@ -1357,7 +1358,7 @@ class PreRouter:
         accepted: Final = self._tier_params_the_target_accepts(model, tier_litellm_params, request_kwargs)
         surface: Final = _tier_ceiling_under_the_surface_name(accepted, responses_call=responses_call)
         _drop_client_carriers_a_tier_pin_supersedes(request_kwargs, surface)
-        request_kwargs.update(surface)
+        request_kwargs.update(with_deployment_extra_body(surface))
         if surface.get("reasoning_effort") == "none":
             request_kwargs.update({_EFFORT_NONE_TIER_PIN_KWARG: True})
 

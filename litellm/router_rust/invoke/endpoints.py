@@ -65,6 +65,8 @@ from litellm.router_strategy.complexity_router.context_compaction import (
 from litellm.router_utils.dynamic_queue_router import DynamicQueueRouter, bound_request_queue
 from litellm.router_utils.endpoint_eligibility import endpoint_for_call
 from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
+from litellm.types.utils import DeploymentExtraBody, with_deployment_extra_body
+from litellm.utils import CUSTOM_API_EXTRA_BODY_REQUEST_FIELDS
 from litellm.vector_stores.search_query import store_search_params
 
 if TYPE_CHECKING:
@@ -1113,7 +1115,9 @@ def _attempt_call(
                     **kwargs,
                 }
             )
-            return AttemptCall(plan.host_op, final, kwargs, str(params.get("model")), group)
+            return AttemptCall(
+                plan.host_op, tag_deployment_extra_body(final, kwargs), kwargs, str(params.get("model")), group
+            )
         case "text" | "embedding" | "image" | "transcription" | "rerank" | "adapter":
             update_kwargs_with_deployment(
                 shaping, deployment, kwargs, usage=core.router_usage, splits_stream_timeout=plan.splits_stream_timeout
@@ -1128,7 +1132,13 @@ def _attempt_call(
                 "client": model_client(core, plan, deployment, kwargs),
                 **kwargs,
             }
-            return AttemptCall(plan.host_op, without_router_only_kwargs(final), kwargs, model_name, group)
+            return AttemptCall(
+                plan.host_op,
+                tag_deployment_extra_body(without_router_only_kwargs(final), kwargs),
+                kwargs,
+                model_name,
+                group,
+            )
         case "speech":
             update_kwargs_with_deployment(shaping, deployment, kwargs, usage=core.router_usage)
             voice = kwargs.pop("voice", None)  # rebind-ok: rebound as the Python router rebinds it
@@ -1178,7 +1188,7 @@ def _attempt_call(
                 "caching": caching,
                 **kwargs,
             }
-            return AttemptCall(plan.host_op, final, kwargs, model_name, group)
+            return AttemptCall(plan.host_op, tag_deployment_extra_body(final, kwargs), kwargs, model_name, group)
         case "moderation":
             update_kwargs_with_deployment(shaping, deployment, kwargs, usage=core.router_usage)
             kwargs["model"] = model_name
@@ -1327,7 +1337,16 @@ def _generic_attempt(
     }
     if provider is not None:
         final["custom_llm_provider"] = provider
-    return AttemptCall(plan.host_op, without(final, "silent_model"), kwargs, model_name, group)
+    return AttemptCall(
+        plan.host_op, tag_deployment_extra_body(without(final, "silent_model"), kwargs), kwargs, model_name, group
+    )
+
+
+def tag_deployment_extra_body(call: Mapping[str, object], request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    sent_by_caller: Final = "extra_body" in request_kwargs and not isinstance(
+        request_kwargs["extra_body"], DeploymentExtraBody
+    )
+    return call if sent_by_caller else with_deployment_extra_body(call)
 
 
 _SEARCH_PROTECTED_PARAMS: Final = frozenset({"search_provider", "api_key", "api_base", "search_tool_name"})
@@ -1639,7 +1658,12 @@ def _generic_shadow_extras(
     }
     caller_body: Final = as_dict(kwargs.get("extra_body"))
     opted_out: Final = kwargs.get("store") is False or caller_body.get("store") is False
-    body: Final = {**caller_body, **without(configured["extra_body"], *(("store",) if opted_out else ()))}
+    configured_body: Final = without(configured["extra_body"], *(("store",) if opted_out else ()))
+    body: Final = {**caller_body, **configured_body}
+    caller_sets_a_checked_field: Final = not CUSTOM_API_EXTRA_BODY_REQUEST_FIELDS.isdisjoint(
+        caller_body.keys() - configured_body.keys()
+    )
+    sent_body: Final = without(body, "stream", *(("store",) if kwargs.get("store") is False else ()))
     return {
         **(
             {
@@ -1651,7 +1675,7 @@ def _generic_shadow_extras(
             else {}
         ),
         **(
-            {"extra_body": without(body, "stream", *(("store",) if kwargs.get("store") is False else ()))}
+            {"extra_body": sent_body if caller_sets_a_checked_field else DeploymentExtraBody(sent_body)}
             if caller_body or configured["extra_body"]
             else {}
         ),

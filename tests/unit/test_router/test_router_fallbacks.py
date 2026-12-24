@@ -2769,6 +2769,67 @@ async def test_anthropic_shaped_caller_key_stays_on_openai_without_an_anthropic_
     assert (models, authorizations) == (expected_models, frozenset({f"Bearer {_CALLER_ANTHROPIC_KEY}"}))
 
 
+_FALLBACK_SETTING_THE_UPSTREAM_MODEL: Final = {"model": "served", "extra_body": {"model": "gpt-6-luna"}}
+
+
+_ROUTER_CONFIG_FALLBACKS: Final = [{"fb-broken": [_FALLBACK_SETTING_THE_UPSTREAM_MODEL]}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_fallbacks", "request_fallbacks", "served_models"),
+    (
+        pytest.param(_ROUTER_CONFIG_FALLBACKS, {}, ["gpt-6-luna"], id="router-config"),
+        pytest.param(
+            _ROUTER_CONFIG_FALLBACKS,
+            {"context_window_fallbacks": [{"fb-broken": ["served"]}]},
+            ["gpt-6-luna"],
+            id="router-config-next-to-a-request-list",
+        ),
+        pytest.param(None, {"fallbacks": [_FALLBACK_SETTING_THE_UPSTREAM_MODEL]}, [], id="callers-own"),
+        pytest.param(None, {"fallbacks": _ROUTER_CONFIG_FALLBACKS}, [], id="callers-own-group"),
+    ),
+)
+async def test_fallback_target_extra_body_is_sent_only_when_the_router_config_sets_it(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    router_fallbacks: list[dict[str, list[dict[str, object]]]] | None,
+    request_fallbacks: dict[str, object],
+    served_models: list[str],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _ = respx_mock.post("https://fb-broken.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(500, json={"error": {"message": "primary unavailable", "type": "server_error"}})
+    )
+    served: Final = respx_mock.post("https://gateway.internal/v1/chat/completions").mock(
+        return_value=_fallback_chat_response("gpt-6-luna", "served by the fallback")
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "custom_openai/served-model",
+                    "api_base": f"https://{host}/v1",
+                    "api_key": "test-key",
+                },
+            }
+            for name, host in (("fb-broken", "fb-broken.internal"), ("served", "gateway.internal"))
+        ],
+        fallbacks=router_fallbacks,
+        num_retries=0,
+    )
+    request: Final = {"model": "fb-broken", "messages": [{"role": "user", "content": "hello"}]}
+
+    if served_models:
+        _ = await router.acompletion(**request, **request_fallbacks)
+    else:
+        with pytest.raises(litellm.InternalServerError):
+            _ = await router.acompletion(**request, **request_fallbacks)
+
+    assert [json.loads(call.request.content)["model"] for call in served.calls] == served_models
+
+
 def _router_with_default_fallbacks() -> Router:
     return Router(
         model_list=[

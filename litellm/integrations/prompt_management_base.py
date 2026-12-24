@@ -6,7 +6,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.prompts.init_prompts import PromptSpec
-from litellm.types.utils import StandardCallbackDynamicParams
+from litellm.types.utils import StandardCallbackDynamicParams, with_deployment_extra_body
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -156,7 +156,11 @@ class PromptManagementBase(ABC):
 
         updated_non_default_params: Final = {
             **non_default_params,
-            **(prompt_template_optional_params if not ignore_prompt_manager_optional_params else {}),
+            **(
+                with_deployment_extra_body(prompt_template_optional_params)
+                if not ignore_prompt_manager_optional_params
+                else {}
+            ),
         }
 
         if not ignore_prompt_manager_model:

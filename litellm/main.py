@@ -225,7 +225,6 @@ from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED,
     ControlOptions,
     RetryStrategy,
-    params_the_prompt_hook_changed,
     prompt_management_applied,
     prompt_template_applied,
 )
@@ -242,6 +241,7 @@ from litellm.types.utils import (
     RawRequestTypedDict,
     StreamingChoices,
     provider_oauth_litellm_params,
+    with_deployment_extra_body,
 )
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
 from litellm.utils import (
@@ -260,6 +260,7 @@ from litellm.utils import (
     convert_to_model_response_object,
     create_pretrained_tokenizer,
     create_tokenizer,
+    extra_body_before_a_hook,
     get_llm_provider,
     get_model_info,
     get_non_default_completion_params,
@@ -273,6 +274,7 @@ from litellm.utils import (
     is_explicitly_disabled_factory,
     mock_completion_streaming_obj,
     mock_stream_tool_calls_chunk,
+    operator_params_the_prompt_hook_changed,
     pre_process_non_default_params,
     read_config_args,
     should_run_mock_completion,
@@ -944,6 +946,8 @@ async def acompletion(
         else ()
     )
 
+    request_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: untyped request kwargs
+    callers_extra_body: Final = extra_body_before_a_hook(request_kwargs)
     prompt_hook_result: Final = (
         cast(  # cast-ok: the hook returns a bare dict of request params
             "tuple[str, list[AllMessageValues], Mapping[str, object]]",
@@ -963,9 +967,8 @@ async def acompletion(
         if isinstance(litellm_logging_obj, LiteLLMLoggingObj) and applies_prompt_management
         else None
     )
-    request_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: untyped request kwargs
     prompt_params: Final[Mapping[str, object]] = prompt_hook_result[2] if prompt_hook_result is not None else {}
-    prompt_overrides: Final = params_the_prompt_hook_changed(request_kwargs, prompt_params)
+    prompt_overrides: Final = operator_params_the_prompt_hook_changed(request_kwargs, prompt_params, callers_extra_body)
     prompt_management_marker: Final[Mapping[str, object]] = (
         PROMPT_MANAGEMENT_APPLIED
         if prompt_hook_result is not None
@@ -4294,7 +4297,7 @@ def _complete_custom(ctx: CompletionDispatchContext) -> _CompletionDispatchResul
                 "top_p": top_p,
                 "top_k": kwargs.get("top_k"),
             },
-            **kwargs.get("extra_body", {}),
+            **(as_str_mapping(ctx.optional_params.get("extra_body")) or {}),
         },
     )
     """
@@ -8998,7 +9001,7 @@ async def ahealth_check(
     )
     model_params["litellm_logging_obj"] = litellm_logging_obj
     model_params = HealthCheckHelpers.update_model_params_with_health_check_tracking_information(
-        model_params=model_params
+        model_params=dict(with_deployment_extra_body(model_params))
     )
     #########################################################
     try:

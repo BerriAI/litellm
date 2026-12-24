@@ -273,6 +273,7 @@ def _get_cached_audio_utils():
 
 
 from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper as _TextCompletionStreamWrapper
+from litellm.types.litellm_params import params_the_prompt_hook_changed
 from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -298,6 +299,7 @@ from litellm.types.utils import (
     CredentialItem,
     CustomHuggingfaceTokenizer,
     Delta,
+    DeploymentExtraBody,
     Embedding,
     EmbeddingResponse,
     Function,
@@ -321,6 +323,8 @@ from litellm.types.utils import (
     Usage,
     credential_api_key_secret_reference,
     is_litellm_owned_kwarg,
+    keep_extra_body_origin,
+    with_deployment_extra_body,
 )
 from litellm.types.utils import (
     FileTypes as _FileTypes,
@@ -877,7 +881,7 @@ def _named_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, objec
             len(litellm.credential_list),
         )
         return MappingProxyType({})
-    return MappingProxyType({key: copy.deepcopy(value) for key, value in stored.items()})
+    return MappingProxyType(with_deployment_extra_body({key: copy.deepcopy(value) for key, value in stored.items()}))
 
 
 def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -2239,6 +2243,7 @@ async def async_pre_call_deployment_hook(
     Use this instead of 'async_pre_call_hook' when you need to modify the request AFTER a deployment is selected, but BEFORE the request is sent.
     """
     typed_call_type: Final = _DEPLOYMENT_HOOK_CALL_TYPES.get(call_type)
+    callers_extra_body: Final = extra_body_before_a_hook(kwargs)
 
     route: Final[object] = getattr(kwargs.get("litellm_logging_obj"), "call_type", None)
     resolved: Final = resolve_deployment_tool_fields(kwargs, route)
@@ -2271,7 +2276,8 @@ async def async_pre_call_deployment_hook(
                 if result is not None:
                     modified_kwargs = result
 
-    return _unstreamed_when_post_call_guardrails_apply(modified_kwargs, typed_call_type)  # pyright: ignore[reportArgumentType]  # whatever the last hook returned, as before
+    hooked_kwargs: Final = _with_deployment_hooks_extra_body(modified_kwargs, callers_extra_body)
+    return _unstreamed_when_post_call_guardrails_apply(hooked_kwargs, typed_call_type)  # pyright: ignore[reportArgumentType]  # whatever the last hook returned, as before
 
 
 def _start_pre_deployment(
@@ -6336,6 +6342,9 @@ def pre_process_non_default_params(
             custom_llm_provider=custom_llm_provider,
             openai_params=list(DEFAULT_CHAT_COMPLETION_PARAM_VALUES.keys()),
             additional_drop_params=additional_drop_params,
+            extra_body_request_fields=_extra_body_request_fields_checked(
+                passed_params, provider_config, custom_llm_provider
+            ),
         )
 
     if remove_sensitive_keys:
@@ -7278,6 +7287,23 @@ def get_optional_params(
         ):
             litellm.verbose_logger.warning(_DROP_UNREAD_OUTPUT_CONFIG_WARNING, model, custom_llm_provider)
             passed_params.pop("output_config")
+    request_fields_guarded_here: Final = _extra_body_request_fields_checked(
+        passed_params, provider_config, custom_llm_provider
+    )
+    extra_body_request_fields: Final = _request_fields_in_extra_body(
+        passed_params.get("extra_body"), request_fields_guarded_here, additional_drop_params
+    )
+    if extra_body_request_fields and not (litellm.drop_params is True or drop_params is True):
+        raise UnsupportedParamsError(
+            status_code=400,
+            llm_provider=custom_llm_provider,
+            model=model,
+            message=extra_body_request_fields_error(extra_body_request_fields),
+        )
+    if extra_body_request_fields:
+        verbose_logger.warning(
+            "drop_params dropped extra_body keys %s, since litellm builds them", extra_body_request_fields
+        )
     # if user passed in non-default kwargs for specific providers/models, pass them along
     optional_params = add_provider_specific_params_to_optional_params(
         optional_params=optional_params,
@@ -7285,6 +7311,7 @@ def get_optional_params(
         custom_llm_provider=custom_llm_provider,
         openai_params=list(DEFAULT_CHAT_COMPLETION_PARAM_VALUES.keys()),
         additional_drop_params=additional_drop_params,
+        extra_body_request_fields=request_fields_guarded_here,
     )
     if _print_verbose_is_active():
         print_verbose(
@@ -7313,6 +7340,49 @@ def get_optional_params(
 
 
 EXTRA_BODY_ROUTING_KEYS: Final = frozenset({"model"})
+CHAT_EXTRA_BODY_REQUEST_FIELDS: Final = EXTRA_BODY_ROUTING_KEYS | frozenset({"messages"})
+CUSTOM_API_EXTRA_BODY_REQUEST_FIELDS: Final = CHAT_EXTRA_BODY_REQUEST_FIELDS | frozenset({"params"})
+
+
+def caller_extra_body_sets_a_request_field(extra_body: object) -> bool:
+    body: Final = as_str_mapping(extra_body)
+    return (
+        body is not None
+        and not isinstance(extra_body, DeploymentExtraBody)
+        and not CUSTOM_API_EXTRA_BODY_REQUEST_FIELDS.isdisjoint(body)
+    )
+
+
+def with_operator_extra_body(params: Mapping[str, object], callers_extra_body: object) -> Mapping[str, object]:
+    return params if caller_extra_body_sets_a_request_field(callers_extra_body) else with_deployment_extra_body(params)
+
+
+def _with_deployment_hooks_extra_body(hooked_kwargs: object, callers_extra_body: object) -> object:
+    params: Final = as_str_mapping(hooked_kwargs)
+    if params is None or caller_extra_body_sets_a_request_field(callers_extra_body):
+        return hooked_kwargs
+    extra_body: Final = as_str_mapping(params.get("extra_body"))
+    if extra_body is None:
+        return hooked_kwargs
+    return {**params, "extra_body": DeploymentExtraBody(extra_body)}
+
+
+def extra_body_before_a_hook(params: Mapping[str, object]) -> object:
+    extra_body: Final = as_str_mapping(params.get("extra_body"))
+    return params.get("extra_body") if extra_body is None else keep_extra_body_origin(extra_body, {**extra_body})
+
+
+def operator_params_the_prompt_hook_changed(
+    params_the_hook_saw: Mapping[str, object], params_it_returned: Mapping[str, object], callers_extra_body: object
+) -> Mapping[str, object]:
+    extra_body_edited_in_place: Final = (
+        "extra_body" in params_it_returned and params_it_returned["extra_body"] != callers_extra_body
+    )
+    changed: Final = params_the_prompt_hook_changed(params_the_hook_saw, params_it_returned)
+    return with_operator_extra_body(
+        {**changed, "extra_body": params_it_returned["extra_body"]} if extra_body_edited_in_place else changed,
+        callers_extra_body,
+    )
 
 
 LITELLM_ONLY_PARAMS: Final = frozenset(("cache_control_injection_points",))
@@ -7337,12 +7407,75 @@ def header_auth_params(custom_llm_provider: str) -> frozenset[str]:
     return AZURE_ENTRA_CREDENTIAL_PARAM_KEYS
 
 
+def _guards_its_own_extra_body(provider_config: BaseConfig | None) -> bool:
+    return isinstance(provider_config, litellm.AnthropicConfig) and not isinstance(
+        provider_config, litellm.OpenAIGPTConfig
+    )
+
+
+def _extra_body_request_fields_checked(
+    passed_params: Mapping[str, object], provider_config: BaseConfig | None, custom_llm_provider: str
+) -> frozenset[str]:
+    if _guards_its_own_extra_body(provider_config) or isinstance(passed_params.get("extra_body"), DeploymentExtraBody):
+        return frozenset()
+    if custom_llm_provider == "custom":
+        return CUSTOM_API_EXTRA_BODY_REQUEST_FIELDS
+    return CHAT_EXTRA_BODY_REQUEST_FIELDS
+
+
+_EXTRA_BODY_FIELD_FIXES: Final = MappingProxyType(
+    {
+        "messages": "send messages as the request's messages",
+        "model": "set the upstream model as the request's model or in the deployment's litellm_params",
+    }
+)
+
+
+def extra_body_request_fields_error(fields: tuple[str, ...]) -> str:
+    pronoun: Final = "it" if len(fields) == 1 else "them"
+    fixes: Final = " and ".join(
+        _EXTRA_BODY_FIELD_FIXES.get(field, f"send {field} as a request field") for field in fields
+    )
+    return (
+        f"extra_body can't set {', '.join(fields)}, since litellm builds {pronoun}. "
+        f"Instead, {fixes}, or set drop_params to drop {pronoun}"
+    )
+
+
+def _request_fields_in_extra_body(
+    extra_body: object, request_fields: frozenset[str], additional_drop_params: Sequence[str] | None
+) -> tuple[str, ...]:
+    extra_body_fields: Final = as_str_mapping(extra_body)
+    if extra_body_fields is None or _should_drop_param(k="extra_body", additional_drop_params=additional_drop_params):
+        return ()
+    dropped_by_admin: Final = frozenset(param.removeprefix("extra_body.") for param in additional_drop_params or ())
+    return tuple(sorted(request_fields.intersection(extra_body_fields) - dropped_by_admin))
+
+
+def extra_body_request_fields(
+    extra_body: object, custom_api: bool, additional_drop_params: Sequence[str] | None
+) -> tuple[str, ...]:
+    return _request_fields_in_extra_body(
+        extra_body,
+        CUSTOM_API_EXTRA_BODY_REQUEST_FIELDS if custom_api else CHAT_EXTRA_BODY_REQUEST_FIELDS,
+        additional_drop_params,
+    )
+
+
+def _without_request_fields(extra_body: object, request_fields: frozenset[str]) -> object:
+    extra_body_fields: Final = as_str_mapping(extra_body)
+    if extra_body_fields is None:
+        return extra_body
+    return {key: value for key, value in extra_body_fields.items() if key not in request_fields}
+
+
 def add_provider_specific_params_to_optional_params(
     optional_params: dict,
     passed_params: dict,
     custom_llm_provider: str,
     openai_params: list[str],
     additional_drop_params: Sequence[object] | None = None,
+    extra_body_request_fields: frozenset[str] = frozenset(),
 ) -> dict:
     """
     Add provider specific params to optional_params
@@ -7378,6 +7511,7 @@ def add_provider_specific_params_to_optional_params(
 
             dropped_keys: Final = (
                 EXTRA_BODY_ROUTING_KEYS
+                | extra_body_request_fields
                 | header_auth_params(custom_llm_provider)
                 | frozenset(param for param in (additional_drop_params or ()) if isinstance(param, str))
             )
@@ -7390,7 +7524,11 @@ def add_provider_specific_params_to_optional_params(
             if k not in openai_params and k not in vector_store_params_withheld and passed_params[k] is not None:
                 if _should_drop_param(k=k, additional_drop_params=additional_drop_params):
                     continue
-                optional_params[k] = passed_params[k]
+                optional_params[k] = (
+                    _without_request_fields(_OPAQUE_VALUE.validate_python(passed_params[k]), extra_body_request_fields)
+                    if k == "extra_body"
+                    else passed_params[k]
+                )
     return optional_params
 
 

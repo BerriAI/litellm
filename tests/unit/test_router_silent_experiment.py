@@ -943,6 +943,76 @@ async def test_generic_silent_model_mirrors_tool_schemas_whose_field_names_match
     assert sent["shadow"] == sent["primary"] * mirrored
 
 
+
+_CALLER_MESSAGES: Final = [{"role": "user", "content": "from the caller's extra_body"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("respx_provider_transport")
+@pytest.mark.parametrize("surface", ["responses", "messages"])
+@pytest.mark.parametrize(
+    ("caller_extra_body", "shadow_models"),
+    [
+        pytest.param({"service_tier": "auto"}, ["gpt-6-luna"], id="caller-sets-another-field"),
+        pytest.param({"service_tier": "auto", "messages": _CALLER_MESSAGES}, [], id="caller-sets-messages"),
+    ],
+)
+async def test_generic_silent_model_sends_the_upstream_model_the_shadow_groups_extra_body_sets(
+    respx_mock: respx.MockRouter, surface: str, caller_extra_body: dict[str, object], shadow_models: list[str]
+) -> None:
+    path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
+    provider_model: Final = "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest"
+    _ = respx_mock.post(f"https://primary.example.test{path}").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply(surface, "primary"))
+    )
+    shadow: Final = respx_mock.post("https://shadow.example.test/v1/chat/completions").respond(
+        200,
+        json={
+            "id": "chatcmpl-shadow",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-6-luna",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": provider_model,
+                    "api_base": "https://primary.example.test/v1"
+                    if surface == "responses"
+                    else "https://primary.example.test",
+                    "api_key": "primary-test-key",
+                    "silent_model": "shadow",
+                },
+            },
+            {
+                "model_name": "shadow",
+                "litellm_params": {
+                    "model": "custom_openai/served-model",
+                    "api_base": "https://shadow.example.test/v1",
+                    "api_key": "shadow-test-key",
+                    "extra_body": {"model": "gpt-6-luna"},
+                },
+            },
+        ],
+        num_retries=0,
+    )
+    if surface == "responses":
+        _ = await router.aresponses(model="primary", input="hello", extra_body=caller_extra_body)
+    else:
+        _ = await router.aanthropic_messages(
+            model="primary", messages=[{"role": "user", "content": "hello"}], max_tokens=8, extra_body=caller_extra_body
+        )
+    _ = await asyncio.gather(
+        *(task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent"))
+    )
+
+    assert [json.loads(call.request.content)["model"] for call in shadow.calls] == shadow_models
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("respx_provider_transport")
 @pytest.mark.parametrize("surface", ["responses", "messages"])

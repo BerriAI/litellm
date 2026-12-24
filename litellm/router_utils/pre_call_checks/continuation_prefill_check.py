@@ -16,7 +16,7 @@ from litellm.integrations.custom_logger import CustomLogger, Span
 from litellm.litellm_core_utils.routing_common_utils import MID_STREAM_CONTINUATION_KWARG
 from litellm.litellm_core_utils.rules import Rules
 from litellm.types.llms.openai import AllMessageValues, OutputTextDeltaEvent
-from litellm.types.utils import ModelResponse, ModelResponseStream, Usage
+from litellm.types.utils import ModelResponse, ModelResponseStream, Usage, keep_extra_body_origin
 from litellm.utils import supports_assistant_prefill
 
 
@@ -172,7 +172,12 @@ def continuation_output_ceilings(
         return None
     if not in_extra_body:
         return top_level
-    return MappingProxyType({**top_level, "extra_body": {**extra_body, **in_extra_body}})
+    return MappingProxyType(
+        {
+            **top_level,
+            "extra_body": keep_extra_body_origin(request_kwargs.get("extra_body"), {**extra_body, **in_extra_body}),
+        }
+    )
 
 
 def _with_first_delta(chunk: ModelResponseStream, update: Mapping[str, object]) -> ModelResponseStream:

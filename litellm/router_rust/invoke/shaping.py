@@ -69,7 +69,7 @@ from litellm.types.router import (
     LiteLLM_Params,
     validate_litellm_params_strictly,
 )
-from litellm.types.utils import AUTOROUTER_CLASSIFIER_CALL_ORIGIN, LlmProviders
+from litellm.types.utils import AUTOROUTER_CLASSIFIER_CALL_ORIGIN, LlmProviders, with_deployment_extra_body
 from litellm.utils import ProviderConfigManager
 
 if TYPE_CHECKING:
@@ -507,8 +507,10 @@ def update_kwargs_with_default_litellm_params(
 ) -> None:
     """``_update_kwargs_with_default_litellm_params``: unset non-None defaults fill the request;
     the default metadata fills the keys the request leaves unset, the router's caching groups excepted."""
-    defaults: Final = without(
-        without_retrieve_stream_defaults(shaping.default_litellm_params, kwargs), *caller_only_keys
+    defaults: Final = dict(
+        with_deployment_extra_body(
+            without(without_retrieve_stream_defaults(shaping.default_litellm_params, kwargs), *caller_only_keys)
+        )
     )
     metadata_defaults: Final = defaults.pop("metadata", {}) or {}  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     for key, value in defaults.items():

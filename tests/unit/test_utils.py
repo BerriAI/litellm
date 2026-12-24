@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePath
 from types import MappingProxyType
-from typing import Final, NoReturn, SupportsIndex, cast
+from typing import Final, Literal, NoReturn, SupportsIndex, cast
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -30,6 +30,7 @@ import httpx
 import pytest
 import respx
 from openai import OpenAI
+from pydantic import TypeAdapter
 from jsonschema import Draft7Validator, validate
 
 import litellm
@@ -61,7 +62,7 @@ from litellm.litellm_core_utils.duration_parser import (
 from litellm.litellm_core_utils.fallback_generalizations import match_capability_generalizations
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
-from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
 from litellm.litellm_core_utils.thread_pool_executor import executor as logging_executor
@@ -122,6 +123,7 @@ from litellm.utils import (
     get_applied_guardrails,
     get_llm_provider,
     get_non_default_completion_params,
+    get_optional_params,
     get_optional_params_embeddings,
     get_optional_params_image_gen,
     get_optional_params_transcription,
@@ -3964,11 +3966,12 @@ class TestExtraBodyCannotOverrideModel:
 
         assert result == {"extra_body": {"provider_flag": True, "top_k": 5, "custom_param": "kept"}}, result
 
-    def test_get_optional_params_strips_extra_body_model_for_edenai(self) -> None:
+    def test_get_optional_params_strips_extra_body_model_for_edenai_under_drop_params(self) -> None:
         result = litellm.get_optional_params(
             model="openai/gpt-4o-mini",
             custom_llm_provider="edenai",
             extra_body={"model": "anthropic/claude-opus-4-1", "top_k": 5},
+            drop_params=True,
         )
 
         assert result["extra_body"] == {"top_k": 5}, result
@@ -4009,6 +4012,505 @@ class TestExtraBodyCannotOverrideModel:
         )
 
         assert "custom_marker" not in result["tools"][0]["function"], result
+
+
+_CHAT_REPLY: Final = MappingProxyType(
+    {
+        "id": "chatcmpl-extra-body-fields",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "served-model",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+)
+_EXTRA_BODY_CHAT_ROUTES: Final = (
+    ("openai/gpt-6.1-sol", "https://api.openai.com/v1/chat/completions", None),
+    ("custom_openai/served-model", "https://gateway.internal/v1/chat/completions", "https://gateway.internal/v1"),
+    ("hosted_vllm/served-model", "https://vllm.internal/v1/chat/completions", "https://vllm.internal/v1"),
+    ("mistral/mistral-large-latest", "https://api.mistral.ai/v1/chat/completions", None),
+)
+_EXTRA_BODY_NATIVE_CHAT_ROUTES: Final = (
+    ("ollama_chat/llama3", "http://ollama.internal:11434/api/chat", "http://ollama.internal:11434"),
+    ("cohere/command-r-plus", "https://api.cohere.com/v2/chat", None),
+)
+
+
+@pytest.mark.parametrize(("model", "url", "api_base"), (*_EXTRA_BODY_CHAT_ROUTES, *_EXTRA_BODY_NATIVE_CHAT_ROUTES))
+@pytest.mark.parametrize(
+    "extra_body",
+    (
+        {"messages": [{"role": "user", "content": "unscanned"}]},
+        {"model": "other-model"},
+        {"messages": [{"role": "user", "content": "unscanned"}], "model": "other-model", "top_k": 5},
+    ),
+    ids=("messages", "model", "both"),
+)
+def test_completion_answers_400_when_extra_body_sets_a_chat_request_field(
+    model: str, url: str, api_base: str | None, extra_body: dict[str, object], respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post(url).respond(200, json=dict(_CHAT_REPLY))
+
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "scanned"}],
+            api_key="test-key",
+            api_base=api_base,
+            extra_body=extra_body,
+        )
+
+    assert rejected.value.status_code == 400
+    assert all(field in rejected.value.message for field in ("messages", "model") if field in extra_body)
+    assert ("deployment's litellm_params" in rejected.value.message) == ("model" in extra_body)
+    assert not upstream.called
+
+
+@pytest.mark.parametrize(("model", "url", "api_base"), _EXTRA_BODY_CHAT_ROUTES)
+@pytest.mark.parametrize(
+    ("global_drop_params", "drop_settings", "kept_extra_body"),
+    (
+        (False, {"drop_params": True}, {"top_k": 5}),
+        (True, {}, {"top_k": 5}),
+        (False, {"additional_drop_params": ["messages", "model"]}, {"top_k": 5}),
+        (False, {"additional_drop_params": ["extra_body.messages", "extra_body.model"]}, {"top_k": 5}),
+        (False, {"additional_drop_params": ["extra_body"]}, {}),
+    ),
+    ids=(
+        "drop_params",
+        "global_drop_params",
+        "additional_drop_params_fields",
+        "additional_drop_params_nested_fields",
+        "additional_drop_params_extra_body",
+    ),
+)
+def test_completion_sends_the_scanned_messages_when_extra_body_chat_fields_are_dropped(
+    model: str,
+    url: str,
+    api_base: str | None,
+    global_drop_params: bool,
+    drop_settings: dict[str, object],
+    kept_extra_body: dict[str, object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
+    upstream: Final = respx_mock.post(url).respond(200, json=dict(_CHAT_REPLY))
+
+    response: Final = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "scanned"}],
+        api_key="test-key",
+        api_base=api_base,
+        extra_body={"messages": [{"role": "user", "content": "unscanned"}], "model": "other-model", "top_k": 5},
+        **drop_settings,
+    )
+
+    assert response.choices[0].message.content == "ok"
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": model.split("/", 1)[1],
+        "messages": [{"role": "user", "content": "scanned"}],
+        **kept_extra_body,
+    }
+
+
+@pytest.mark.parametrize("extra_body", ("raw text", ["messages"]), ids=("string", "list"))
+def test_chat_field_check_leaves_an_extra_body_that_is_not_an_object_unchanged(extra_body: object) -> None:
+    optional_params: Final = get_optional_params(
+        model="served-model", custom_llm_provider="custom_openai", extra_body=extra_body
+    )
+
+    assert optional_params["extra_body"] == extra_body
+
+
+class _UpstreamModelDeploymentHook(CustomLogger):
+    def __init__(self, edits_in_place: bool) -> None:
+        super().__init__()
+        self.edits_in_place = edits_in_place
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        extra_body: Final = kwargs.get("extra_body")
+        if self.edits_in_place and isinstance(extra_body, dict):
+            extra_body["model"] = "gpt-6-luna"
+            return kwargs
+        return {**kwargs, "extra_body": {**(extra_body if isinstance(extra_body, dict) else {}), "model": "gpt-6-luna"}}
+
+
+@pytest.mark.parametrize(
+    ("callers_extra_body", "edits_in_place", "served_models"),
+    (
+        pytest.param({}, False, ["gpt-6-luna"], id="caller-sends-no-extra-body"),
+        pytest.param({"extra_body": {"top_k": 5}}, True, ["gpt-6-luna"], id="hook-edits-the-callers-in-place"),
+        pytest.param(
+            {"extra_body": {"messages": [{"role": "user", "content": "unscanned"}]}},
+            False,
+            [],
+            id="caller-sets-messages",
+        ),
+    ),
+)
+async def test_a_deployment_hooks_extra_body_is_sent_unless_the_callers_own_sets_a_request_field(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    callers_extra_body: dict[str, object],
+    edits_in_place: bool,
+    served_models: list[str],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_UpstreamModelDeploymentHook(edits_in_place)])
+    upstream: Final = respx_mock.post("https://gateway.internal/v1/chat/completions").respond(
+        200, json=dict(_CHAT_REPLY)
+    )
+    request: Final = {
+        "model": "custom_openai/served-model",
+        "messages": [{"role": "user", "content": "scanned"}],
+        "api_base": "https://gateway.internal/v1",
+        "api_key": "test-key",
+        **callers_extra_body,
+    }
+
+    if served_models:
+        _ = await litellm.acompletion(**request)
+    else:
+        with pytest.raises(litellm.BadRequestError):
+            _ = await litellm.acompletion(**request)
+
+    assert [json.loads(call.request.content)["model"] for call in upstream.calls] == served_models
+
+
+def test_a_stored_credentials_extra_body_model_is_sent(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="gateway",
+                credential_values={
+                    "api_key": "test-key",
+                    "api_base": "https://gateway.internal/v1",
+                    "extra_body": {"model": "gpt-6-luna"},
+                },
+                credential_info={},
+            )
+        ],
+    )
+    upstream: Final = respx_mock.post("https://gateway.internal/v1/chat/completions").respond(
+        200, json=dict(_CHAT_REPLY)
+    )
+
+    _ = litellm.completion(
+        model="custom_openai/served-model",
+        messages=[{"role": "user", "content": "scanned"}],
+        litellm_credential_name="gateway",
+    )
+
+    assert json.loads(upstream.calls.last.request.content)["model"] == "gpt-6-luna"
+
+
+_CUSTOM_API_URL: Final = "https://custom-api.internal/generate"
+_CUSTOM_API_REPLY: Final = MappingProxyType({"data": [{"prompt": "scanned", "output": ["ok"]}], "message": "ok"})
+_CALLER_CUSTOM_API_FIELDS: Final = MappingProxyType(
+    {"model": "other-model", "params": {"prompt": ["unscanned"]}, "top_k_hint": 5}
+)
+
+
+@pytest.mark.parametrize("field", ("model", "params"))
+def test_custom_api_answers_400_when_extra_body_sets_a_field_litellm_builds(
+    field: str, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post(_CUSTOM_API_URL).respond(200, json=dict(_CUSTOM_API_REPLY))
+
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        litellm.completion(
+            model="custom/served-model",
+            messages=[{"role": "user", "content": "scanned"}],
+            api_base=_CUSTOM_API_URL,
+            extra_body={field: _CALLER_CUSTOM_API_FIELDS[field]},
+        )
+
+    assert rejected.value.status_code == 400
+    assert f"extra_body can't set {field}" in rejected.value.message
+    assert not upstream.called
+
+
+@pytest.mark.parametrize(
+    "drop_settings",
+    (
+        {"drop_params": True},
+        {"additional_drop_params": ["extra_body.model", "extra_body.params"]},
+    ),
+    ids=("drop_params", "additional_drop_params"),
+)
+def test_custom_api_sends_the_scanned_prompt_when_extra_body_fields_are_dropped(
+    drop_settings: dict[str, object], respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post(_CUSTOM_API_URL).respond(200, json=dict(_CUSTOM_API_REPLY))
+
+    response: Final = litellm.completion(
+        model="custom/served-model",
+        messages=[{"role": "user", "content": "scanned"}],
+        api_base=_CUSTOM_API_URL,
+        extra_body=dict(_CALLER_CUSTOM_API_FIELDS),
+        **drop_settings,
+    )
+
+    assert response.choices[0].message.content == "ok"
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": "served-model",
+        "params": {"prompt": ["scanned"], "max_tokens": None, "temperature": None, "top_p": None, "top_k": None},
+        "top_k_hint": 5,
+    }
+
+
+_ROUTES_THAT_SEND_EXTRA_BODY_MODEL: Final = frozenset({"custom_openai", "mistral"})
+_CONFIGURED_EXTRA_BODY: Final = MappingProxyType({"model": "configured-model", "top_k": 5})
+_LOGGED_FIELDS: Final = TypeAdapter(Mapping[str, object])
+
+
+def _configured_router(
+    model: str, api_base: str | None, drop_params: bool, configured_in: Literal["deployment", "router_default"]
+) -> litellm.Router:
+    extra_body: Final = {"extra_body": dict(_CONFIGURED_EXTRA_BODY)}
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "configured",
+                "litellm_params": {
+                    "model": model,
+                    "api_key": "test-key",
+                    "api_base": api_base,
+                    "drop_params": drop_params,
+                    **(extra_body if configured_in == "deployment" else {}),
+                },
+            }
+        ],
+        default_litellm_params=extra_body if configured_in == "router_default" else None,
+    )
+
+
+def _configured_extra_body_sent(model: str) -> Mapping[str, object]:
+    provider, served_model = model.split("/", 1)
+    return {
+        "model": "configured-model" if provider in _ROUTES_THAT_SEND_EXTRA_BODY_MODEL else served_model,
+        "top_k": 5,
+    }
+
+
+@pytest.mark.parametrize(("model", "url", "api_base"), _EXTRA_BODY_CHAT_ROUTES)
+@pytest.mark.parametrize("drop_params", (False, True), ids=("no_drop_params", "drop_params"))
+@pytest.mark.parametrize("configured_in", ("deployment", "router_default"))
+def test_router_sends_the_extra_body_model_the_operator_configures(
+    model: str,
+    url: str,
+    api_base: str | None,
+    drop_params: bool,
+    configured_in: Literal["deployment", "router_default"],
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post(url).respond(200, json=dict(_CHAT_REPLY))
+
+    response: Final = _configured_router(model, api_base, drop_params, configured_in).completion(
+        model="configured", messages=[{"role": "user", "content": "scanned"}]
+    )
+
+    assert response.choices[0].message.content == "ok"
+    assert json.loads(upstream.calls.last.request.content) == {
+        **_configured_extra_body_sent(model),
+        "messages": [{"role": "user", "content": "scanned"}],
+    }
+
+
+@pytest.mark.parametrize(("model", "url", "api_base"), _EXTRA_BODY_CHAT_ROUTES)
+async def test_logged_params_keep_the_extra_body_a_deployment_configures(
+    model: str, url: str, api_base: str | None, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged: Final[asyncio.Queue[Mapping[str, object]]] = asyncio.Queue()
+
+    class ModelParametersLogger(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
+            logged.put_nowait(_LOGGED_FIELDS.validate_python(kwargs["optional_params"]))
+
+    monkeypatch.setattr(litellm, "callbacks", [ModelParametersLogger()])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(url).respond(200, json=dict(_CHAT_REPLY))
+    sends_extra_body_model: Final = model.split("/", 1)[0] in _ROUTES_THAT_SEND_EXTRA_BODY_MODEL
+
+    await _configured_router(model, api_base, drop_params=False, configured_in="deployment").acompletion(
+        model="configured", messages=[{"role": "user", "content": "scanned"}]
+    )
+
+    assert (await asyncio.wait_for(logged.get(), timeout=10))["extra_body"] == (
+        dict(_CONFIGURED_EXTRA_BODY) if sends_extra_body_model else {"top_k": 5}
+    )
+
+
+@pytest.mark.parametrize(("model", "url", "api_base"), _EXTRA_BODY_CHAT_ROUTES)
+@pytest.mark.parametrize("configured_in", ("deployment", "router_default"))
+def test_router_answers_400_when_the_callers_extra_body_sets_a_chat_request_field(
+    model: str,
+    url: str,
+    api_base: str | None,
+    configured_in: Literal["deployment", "router_default"],
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post(url).respond(200, json=dict(_CHAT_REPLY))
+
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        _configured_router(model, api_base, drop_params=False, configured_in=configured_in).completion(
+            model="configured",
+            messages=[{"role": "user", "content": "scanned"}],
+            extra_body={"messages": [{"role": "user", "content": "unscanned"}], "model": "other-model"},
+        )
+
+    assert rejected.value.status_code == 400
+    assert not upstream.called
+
+
+@pytest.mark.parametrize("drop_params", (False, True), ids=("no_drop_params", "drop_params"))
+def test_router_sends_the_extra_body_messages_an_openai_deployment_configures(
+    drop_params: bool, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(200, json=dict(_CHAT_REPLY))
+    configured_messages: Final = [{"role": "system", "content": "configured"}]
+
+    _ = litellm.Router(
+        model_list=[
+            {
+                "model_name": "configured",
+                "litellm_params": {
+                    "model": "openai/gpt-6.1-sol",
+                    "api_key": "test-key",
+                    "drop_params": drop_params,
+                    "extra_body": {"messages": configured_messages},
+                },
+            }
+        ]
+    ).completion(model="configured", messages=[{"role": "user", "content": "scanned"}])
+
+    assert json.loads(upstream.calls.last.request.content)["messages"] == configured_messages
+
+
+_GATEWAY_CHAT_URL: Final = "https://gateway.internal/v1/chat/completions"
+
+
+def test_sync_responses_sends_the_extra_body_model_the_operator_configures(respx_mock: respx.MockRouter) -> None:
+    upstream: Final = respx_mock.post(_GATEWAY_CHAT_URL).respond(200, json=dict(_CHAT_REPLY))
+
+    _configured_router(
+        "custom_openai/served-model", "https://gateway.internal/v1", drop_params=False, configured_in="deployment"
+    ).responses(model="configured", input="scanned")
+
+    assert json.loads(upstream.calls.last.request.content)["model"] == "configured-model"
+
+
+async def test_acompletion_with_model_list_sends_the_extra_body_model_the_operator_configures(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(_GATEWAY_CHAT_URL).respond(200, json=dict(_CHAT_REPLY))
+
+    response: Final = await litellm.acompletion(
+        model="configured",
+        messages=[{"role": "user", "content": "scanned"}],
+        model_list=[
+            {
+                "model_name": "configured",
+                "litellm_params": {
+                    "model": "custom_openai/served-model",
+                    "api_key": "test-key",
+                    "api_base": "https://gateway.internal/v1",
+                    "extra_body": dict(_CONFIGURED_EXTRA_BODY),
+                },
+            }
+        ],
+    )
+
+    assert response.choices[0].message.content == "ok"
+    assert json.loads(upstream.calls.last.request.content) == {
+        **_CONFIGURED_EXTRA_BODY,
+        "messages": [{"role": "user", "content": "scanned"}],
+    }
+
+
+_SERVED_PARAMS: Final = MappingProxyType(
+    {"model": "custom_openai/served-model", "api_key": "test-key", "api_base": "https://gateway.internal/v1"}
+)
+
+
+def _prompt_management_router(
+    target: Literal["direct", "routed"], agent_params: Mapping[str, object]
+) -> litellm.Router:
+    if target == "direct":
+        return litellm.Router(
+            model_list=[
+                {
+                    "model_name": "agent",
+                    "litellm_params": {
+                        **_SERVED_PARAMS,
+                        "model": "litellm_agent/custom_openai/served-model",
+                        **agent_params,
+                    },
+                }
+            ]
+        )
+    return litellm.Router(
+        model_list=[
+            {"model_name": "agent", "litellm_params": {"model": "litellm_agent/served", **agent_params}},
+            {"model_name": "served", "litellm_params": dict(_SERVED_PARAMS)},
+        ]
+    )
+
+
+def _proxy_request_logging() -> Logging:
+    return Logging(
+        model="agent",
+        messages=[{"role": "user", "content": "scanned"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="call-1",
+        function_id="function-1",
+    )
+
+
+@pytest.mark.parametrize("target", ("direct", "routed"))
+async def test_prompt_management_group_sends_the_extra_body_model_the_operator_configures(
+    target: Literal["direct", "routed"], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(_GATEWAY_CHAT_URL).respond(200, json=dict(_CHAT_REPLY))
+
+    response: Final = await _prompt_management_router(
+        target, {"extra_body": dict(_CONFIGURED_EXTRA_BODY)}
+    ).acompletion(model="agent", messages=[{"role": "user", "content": "scanned"}], litellm_logging_obj=_proxy_request_logging())
+
+    assert response.choices[0].message.content == "ok"
+    assert json.loads(upstream.calls.last.request.content)["model"] == "configured-model"
+
+
+@pytest.mark.parametrize("target", ("direct", "routed"))
+async def test_prompt_management_group_answers_400_when_the_callers_extra_body_sets_model(
+    target: Literal["direct", "routed"], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(_GATEWAY_CHAT_URL).respond(200, json=dict(_CHAT_REPLY))
+
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        await _prompt_management_router(target, {}).acompletion(
+            model="agent",
+            messages=[{"role": "user", "content": "scanned"}],
+            extra_body={"model": "other-model"},
+            litellm_logging_obj=_proxy_request_logging(),
+        )
+
+    assert rejected.value.status_code == 400
+    assert not upstream.called
 
 
 class TestDropParamsWithPromptCacheKey:

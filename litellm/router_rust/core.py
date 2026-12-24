@@ -23,7 +23,7 @@ import inspect
 import itertools
 import json
 import os
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import date, datetime, time
 from functools import partial
@@ -334,7 +334,7 @@ from litellm.types.router import (
     RoutingStrategy,
 )
 from litellm.types.semantic_cache import semantic_cache_policy
-from litellm.types.utils import CooldownDeploymentInfo, LlmProviders
+from litellm.types.utils import CooldownDeploymentInfo, LlmProviders, with_deployment_extra_body
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -4928,6 +4928,38 @@ def _deployment_id(deployment: Mapping[str, object]) -> object:
     return (as_str_mapping(deployment.get("model_info")) or {}).get("id")
 
 
+_REQUEST_FALLBACK_LISTS: Final = frozenset({"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"})
+
+
+def _fallback_targets(fallbacks: Sequence[object]) -> Iterator[Mapping[str, object]]:
+    for entry in filter(None, map(as_str_mapping, fallbacks)):
+        yield entry
+        for value in entry.values():
+            yield from filter(None, map(as_str_mapping, as_object_list(value) or ()))
+
+
+def _extra_bodies_in_fallback_list(fallbacks: Sequence[object]) -> Iterator[object]:
+    return (target["extra_body"] for target in _fallback_targets(fallbacks) if "extra_body" in target)
+
+
+def _extra_bodies_the_request_lists(request: Mapping[str, object]) -> tuple[object, ...] | None:
+    listed: Final = tuple(request[key] for key in _REQUEST_FALLBACK_LISTS if request.get(key) is not None)
+    fallback_lists: Final = tuple(as_object_list(value) for value in listed)
+    if None in fallback_lists:
+        return None
+    return tuple(itertools.chain.from_iterable(_extra_bodies_in_fallback_list(each or ()) for each in fallback_lists))
+
+
+def _fallback_target_params(request: Mapping[str, object], params: Mapping[str, object]) -> Mapping[str, object]:
+    extra_body: Final = params.get("extra_body")
+    if extra_body is None:
+        return params
+    listed_by_the_request: Final = _extra_bodies_the_request_lists(request)
+    if listed_by_the_request is None or extra_body in listed_by_the_request:
+        return params
+    return with_deployment_extra_body(params)
+
+
 class _Driver:
     """Answers the attempt and fallback steps of one call, and shapes its result.
 
@@ -5937,7 +5969,12 @@ class _Driver:
         self._attempts += 1
         self._attempt_started = datetime.now()  # noqa: DTZ005  # see _call
         try:
-            answered: Final = await passthrough(self._request if params is None else {**self._request, **params}, name)
+            answered: Final = await passthrough(
+                self._request
+                if params is None
+                else {**self._request, **_fallback_target_params(self._request, params)},
+                name,
+            )
         except Exception as error:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure
             return {**self._failed(step, {}, None, error), "recorded": True}
         self._last_response = answered
@@ -6002,7 +6039,7 @@ class _Driver:
         target: Final = as_str_mapping(step.get("params"))
         if target is None:
             return request
-        params: Final = canonical_drop_params(target)
+        params: Final = _fallback_target_params(self._request, canonical_drop_params(target))
         policy: Final = semantic_cache_policy(self._request) if "cache" in params else None
         if policy is None:
             return {**request, **params}
