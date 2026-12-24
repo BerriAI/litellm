@@ -1007,11 +1007,7 @@ class PrismaWrapper:
             os.environ[self._db_url_env_var] = previous_db_url
 
     def _mint_fresh_token_for_recreate(self, new_db_url: str) -> str | None:
-        if (
-            self._token_auth is None
-            or self._recreate_uses_datasource
-            or self._token_refresh_not_needed(new_db_url)
-        ):
+        if self._token_auth is None or self._recreate_uses_datasource or self._token_refresh_not_needed(new_db_url):
             return None
         try:
             return self.get_rds_iam_token()
@@ -1166,11 +1162,9 @@ class PrismaWrapper:
                 )
             else:
                 self._last_refresh_failure_monotonic = time.monotonic()
-                verbose_proxy_logger.error(
-                    "%sFailed to generate new %s during proactive refresh",
-                    self._log_prefix,
-                    self.token_label,
-                )
+                error_msg: Final = f"Failed to generate new {self.token_label} during proactive refresh"
+                verbose_proxy_logger.error("%s%s", self._log_prefix, error_msg)
+                raise RuntimeError(error_msg)
 
     def _token_refresh_not_needed(self, token_url: str | None) -> bool:
         """True iff the token in ``token_url`` has more than the refresh buffer

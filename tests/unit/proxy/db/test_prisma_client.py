@@ -16,7 +16,6 @@ import time_machine
 from fastapi.testclient import TestClient
 
 
-
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.prisma_client import (
     PrismaManager,
@@ -138,22 +137,16 @@ async def test_recreate_prisma_client_handles_missing_engine_pid(
 def test_get_engine_pid_returns_zero_for_disconnected_client(disconnected_prisma):
     """A disconnected client must read as "no engine" instead of raising,
     otherwise the reconnect path can never recover."""
-    wrapper = PrismaWrapper(
-        original_prisma=disconnected_prisma, iam_token_db_auth=False
-    )
+    wrapper = PrismaWrapper(original_prisma=disconnected_prisma, iam_token_db_auth=False)
 
     assert wrapper._get_engine_pid() == 0
 
 
 @pytest.mark.asyncio
-async def test_recreate_prisma_client_recovers_from_disconnected_client(
-    mock_prisma_binary, disconnected_prisma
-):
+async def test_recreate_prisma_client_recovers_from_disconnected_client(mock_prisma_binary, disconnected_prisma):
     """recreate_prisma_client must still build a replacement client when the
     current one is disconnected."""
-    wrapper = PrismaWrapper(
-        original_prisma=disconnected_prisma, iam_token_db_auth=False
-    )
+    wrapper = PrismaWrapper(original_prisma=disconnected_prisma, iam_token_db_auth=False)
 
     mock_new_prisma = AsyncMock()
     mock_prisma_binary.Prisma.return_value = mock_new_prisma
@@ -228,9 +221,7 @@ def test_db_push_is_rejected_when_spend_logs_is_partitioned(monkeypatch, fake_pr
         ProxyExtrasDBManager,
     )
 
-    monkeypatch.setattr(
-        ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: True)
-    )
+    monkeypatch.setattr(ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: True))
     with pytest.raises(RuntimeError) as err:
         PrismaManager.setup_database(use_migrate=False)
 
@@ -242,9 +233,7 @@ def test_db_push_proceeds_when_spend_logs_is_not_partitioned(monkeypatch, fake_p
     from litellm.proxy.db.prisma_client import PrismaManager
     from litellm_proxy_extras.utils import ProxyExtrasDBManager
 
-    monkeypatch.setattr(
-        ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: False)
-    )
+    monkeypatch.setattr(ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: False))
     assert PrismaManager.setup_database(use_migrate=False) is True
 
     assert fake_prisma_cli.calls == [DB_PUSH_ARGV, *POST_PUSH_TRIGGER_ARGVS]
@@ -1105,3 +1094,47 @@ async def test_recreate_prisma_client_restores_url_and_preserves_enomem_when_cle
 
     assert exc_info.value.errno == errno.ENOMEM
     assert os.environ["DATABASE_URL"] == expired_url
+
+
+@pytest.mark.asyncio
+async def test_token_refresh_loop_backs_off_when_token_generation_returns_empty_url(
+    azure_env: None,
+    frozen_clock: time_machine.Coordinates,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_prisma_binary: MagicMock,
+) -> None:
+    """When get_rds_iam_token() returns None/empty instead of raising, _safe_refresh_token
+    must raise so _token_refresh_loop applies exponential backoff rather than resetting failures."""
+    expired_url: Final = _db_url_with_token(_entra_jwt(-60))
+    fresh_url: Final = _entra_minted_db_url(_entra_jwt(3600))
+    monkeypatch.setenv("DATABASE_URL", expired_url)
+    wrapper: Final = _azure_wrapper(_entra_jwt(3600))
+    wrapper._engine_db_url = expired_url
+
+    results: Final = iter([None, "", fresh_url])
+    monkeypatch.setattr(wrapper, "get_rds_iam_token", lambda: next(results))
+
+    healthy_replacement: Final = MagicMock(
+        connect=AsyncMock(),
+        disconnect=AsyncMock(),
+        is_connected=MagicMock(return_value=False),
+    )
+    mock_prisma_binary.Prisma.return_value = healthy_replacement
+
+    sleeps: Final[list[float]] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) >= 4:
+            raise asyncio.CancelledError
+
+    with patch("asyncio.sleep", _record_sleep):
+        await wrapper._token_refresh_loop()
+
+    assert sleeps == [
+        PrismaWrapper.TOKEN_REFRESH_MIN_SLEEP_SECONDS,
+        PrismaWrapper.TOKEN_REFRESH_MIN_SLEEP_SECONDS,
+        PrismaWrapper.TOKEN_REFRESH_MIN_SLEEP_SECONDS * 2,
+        3600 - PrismaWrapper.TOKEN_REFRESH_BUFFER_SECONDS,
+    ]
+    assert wrapper._original_prisma is healthy_replacement
