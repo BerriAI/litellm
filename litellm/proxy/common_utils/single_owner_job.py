@@ -1,9 +1,7 @@
 """Ownership rules for scheduled jobs that must run once per deployment.
 
 Every proxy process registers the same scheduler, so a job with a shared
-side effect runs once per pod unless something elects an owner. This module
-holds the two election shapes the proxy needs and the role gate that lets an
-operator move the work off the pods serving traffic.
+side effect runs once per pod unless something elects an owner.
 """
 
 import asyncio
@@ -76,16 +74,11 @@ class JobRole(Enum):
 
     @property
     def runs_single_owner_jobs(self) -> bool:
-        """False only for a pod dedicated to serving traffic."""
         return self is not JobRole.SERVING
 
 
 class JobLease(Enum):
-    """This pod's standing for one run of a single-owner job.
-
-    Only LEADER and UNGUARDED ever reach a job body: a FOLLOWER has nothing to do,
-    so ``run_as_single_owner`` returns without calling it.
-    """
+    """This pod's standing for one run of a single-owner job."""
 
     LEADER = "leader"
     FOLLOWER = "follower"
@@ -115,9 +108,7 @@ async def run_as_single_owner(
 ) -> T | None:
     """Run ``run`` on one pod, holding a lease that is renewed for its duration.
 
-    Returns ``None`` without running when another pod owns this tick. The lease is
-    handed to ``run`` so a job that can degrade under an unguarded run (skipping a
-    destructive prune, say) can see which case it is in.
+    Returns ``None`` without running when another pod owns this tick.
 
     Renewal is what makes the TTL a failover deadline rather than a run budget: a
     healthy owner keeps the lease however long its work takes, and a crashed one
@@ -211,9 +202,7 @@ async def _acquire(
 
 
 async def _lease_is_held(*, manager: PodLockManager, job_name: str) -> bool:
-    """True only when the lease is readable and someone holds it.
-
-    An unreadable lease reports as unheld so the caller reaches its own
+    """An unreadable lease reports as unheld so the caller reaches its own
     ``when_unavailable`` policy instead of silently taking the follower branch.
     """
     if manager.redis_cache is None:

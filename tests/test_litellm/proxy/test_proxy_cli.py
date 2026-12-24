@@ -1585,6 +1585,7 @@ class TestProxyInitializationHelpers:
             "DATABASE_URL": "",
             "DIRECT_URL": "",
             "IAM_TOKEN_DB_AUTH": "",
+            "AZURE_POSTGRESQL_AUTH": "",
             "USE_AWS_KMS": "",
         }
         with patch.dict(os.environ, env_overrides):
@@ -1924,6 +1925,64 @@ class TestRunServerDbSetup:
                 )
             assert exc_info.value.code == 1
             mock_setup_database.assert_not_called()
+
+    @patch("subprocess.run")
+    @patch("atexit.register")
+    @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database")
+    @patch("litellm.proxy.db.check_migration.check_prisma_schema_diff")
+    @patch("litellm.proxy.db.prisma_client.should_update_prisma_schema")
+    def test_v2_migration_resolver_opts_in_via_env_var(
+        self,
+        mock_should_update_schema,
+        mock_check_schema_diff,
+        mock_setup_database,
+        mock_atexit_register,
+        mock_subprocess_run,
+    ):
+        """USE_V2_MIGRATION_RESOLVER must select the v2 resolver.
+
+        The Helm migrations Job runs `python litellm/proxy/prisma_migration.py`,
+        which calls run_server with a fixed argv, so a deployment has no way to
+        pass --use_v2_migration_resolver and an env var is the only route in.
+        """
+        from litellm.proxy.proxy_cli import run_server
+
+        mock_subprocess_run.return_value = MagicMock(returncode=0)
+        mock_should_update_schema.return_value = True
+        mock_setup_database.return_value = True
+
+        mock_proxy_module = MagicMock(
+            app=MagicMock(),
+            ProxyConfig=MagicMock(),
+            KeyManagementSettings=MagicMock(),
+            save_worker_config=MagicMock(),
+        )
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("DATABASE_URL", "DIRECT_URL")
+        }
+        clean_env["DATABASE_URL"] = "postgresql://test:test@localhost:5432/test"
+        clean_env["USE_V2_MIGRATION_RESOLVER"] = "true"
+
+        with (
+            patch.dict(os.environ, clean_env, clear=True),
+            patch.dict(
+                "sys.modules",
+                {
+                    "proxy_server": mock_proxy_module,
+                    "litellm.proxy.proxy_server": mock_proxy_module,
+                },
+            ),
+        ):
+            run_server.main(
+                ["--local", "--skip_server_startup"], standalone_mode=False
+            )
+
+        mock_setup_database.assert_called_once_with(
+            use_migrate=True, use_v2_resolver=True
+        )
 
 
 # --- Module-level helpers for worker startup hook tests ---
@@ -2277,3 +2336,85 @@ class TestPostgresStatementTimeoutOptions:
                 standalone_mode=False,
             )
             return {k: os.environ[k] for k in ("DATABASE_URL", "DIRECT_URL") if k in os.environ}
+
+
+class TestTokenAuthCliFlags:
+    """`--azure_postgresql_auth` has to reach the URL assembly the same way the env var does."""
+
+    def _invoke_with_azure_host(self, args):
+        from click.testing import CliRunner
+
+        from litellm.proxy.db.token_auth import build_azure_entra_token_provider
+        from litellm.proxy.proxy_cli import run_server
+
+        build_azure_entra_token_provider.cache_clear()
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in (
+                "DATABASE_URL",
+                "DIRECT_URL",
+                "IAM_TOKEN_DB_AUTH",
+                "AZURE_POSTGRESQL_AUTH",
+                "DATABASE_URL_READ_REPLICA",
+            )
+        }
+        clean_env["DATABASE_HOST"] = "writer.postgres.database.azure.com"
+        clean_env["DATABASE_USER"] = "litellm@contoso.onmicrosoft.com"
+        clean_env["DATABASE_NAME"] = "litellm_db"
+
+        mock_proxy_module = MagicMock(
+            app=MagicMock(),
+            ProxyConfig=MagicMock(),
+            KeyManagementSettings=MagicMock(),
+            save_worker_config=MagicMock(),
+        )
+        with (
+            patch.dict(os.environ, clean_env, clear=True),
+            patch.dict(
+                "sys.modules",
+                {
+                    "proxy_server": mock_proxy_module,
+                    "litellm.proxy.proxy_server": mock_proxy_module,
+                },
+            ),
+            patch(
+                "litellm.secret_managers.get_azure_ad_token_provider.get_azure_ad_token_provider",
+                return_value=lambda: "ENTRA_TOKEN",
+            ),
+            patch("litellm.proxy.db.prisma_client.should_update_prisma_schema", return_value=False),
+            patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database"),
+            patch("uvicorn.run"),
+            patch(
+                "litellm.proxy.proxy_cli.ProxyInitializationHelpers._get_default_unvicorn_init_args"
+            ) as mock_get_args,
+        ):
+            mock_get_args.return_value = {
+                "app": "litellm.proxy.proxy_server:app",
+                "host": "localhost",
+                "port": 8000,
+            }
+            result = CliRunner().invoke(run_server, args)
+            database_url = os.getenv("DATABASE_URL")
+            toggle = os.getenv("AZURE_POSTGRESQL_AUTH")
+        build_azure_entra_token_provider.cache_clear()
+        return result, database_url, toggle
+
+    def test_azure_flag_assembles_a_token_bearing_database_url(self):
+        result, database_url, toggle = self._invoke_with_azure_host(
+            ["--local", "--azure_postgresql_auth"]
+        )
+
+        assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
+        assert database_url is not None
+        assert "ENTRA_TOKEN" in database_url
+        assert "writer.postgres.database.azure.com" in database_url
+        assert toggle == "True"
+
+    def test_without_the_flag_no_token_is_minted(self):
+        result, database_url, toggle = self._invoke_with_azure_host(["--local"])
+
+        assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
+        assert "ENTRA_TOKEN" not in (database_url or "")
+        assert toggle is None

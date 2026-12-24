@@ -121,7 +121,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].image
-          value: ghcr.io/berriai/litellm-database:test
+          value: ghcr.io/berriai/litellm:test
 
   - it: runs one uvicorn worker process whatever the proxy runs
     set:
