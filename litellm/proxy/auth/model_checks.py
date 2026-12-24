@@ -111,7 +111,7 @@ _CREDENTIAL_LITELLM_PARAM_FIELDS = set(CredentialLiteLLMParams.model_fields)
 
 
 _CREDENTIAL_LITELLM_PARAM_FIELDS = set(CredentialLiteLLMParams.model_fields)
-_SHARED_CREDENTIAL_FIELDS: Final = ("api_key", "api_base", "litellm_credential_name")
+_SHARED_CREDENTIAL_FIELDS: Final = ("api_key", "api_base")
 
 _MODEL_LISTING_POOL: Final = ThreadPoolExecutor(thread_name_prefix="litellm-model-listing")
 
@@ -910,17 +910,18 @@ def _known_models_from_wildcard(
     if not has_provider_prefix and deployment_pattern_naming_listed_ids is None and not pins_a_catch_all:
         return ()
 
+    litellm_params = _hydrate_litellm_credential_name(litellm_params)
+
     provider: Final = _listing_provider(wildcard_model, wildcard_provider_prefix, litellm_params)
     if provider is None:
         return ()
-
-    litellm_params = _hydrate_litellm_credential_name(litellm_params)
 
     routes_through_catch_all: Final = (
         _routes_through_alias(wildcard_model, rival_patterns(wildcard_model), routes_to_model)
         if litellm_params is not None and litellm_params.model == "*"
         else None
     )
+    listed_provider: Final = provider if routes_through_catch_all is None else "*"
     if routes_through_catch_all is not None and (pins_a_catch_all or not _names_whole_models(wildcard_model)):
         return _ids_routing_through_catch_all(
             wildcard_model, _catch_all_catalog(wildcard_model, litellm_params), routes_through_catch_all
@@ -930,7 +931,7 @@ def _known_models_from_wildcard(
 
     if provider_models is None:
         return ()
-    wildcard_models = _routable_served_ids(provider, litellm_params, provider_models)
+    wildcard_models = _routable_served_ids(listed_provider, litellm_params, provider_models)
     if deployment_pattern_naming_listed_ids is not None:
         return _ids_routing_to_catalog_models(
             name_pattern=wildcard_model,
@@ -954,7 +955,6 @@ def _known_models_from_wildcard(
             # add model prefix to wildcard models
             wildcard_models = [f"{model_prefix}{model.removeprefix(provider_id_prefix)}" for model in wildcard_models]
 
-    listed_provider: Final = provider if routes_through_catch_all is None else "*"
     listed_ids: Final = tuple(
         dict.fromkeys(
             _under_wildcard_prefix(model, wildcard_provider_prefix, listed_provider) for model in wildcard_models

@@ -3125,14 +3125,27 @@ def _env_provider_listing_routes() -> tuple[respx.Route, respx.Route]:
         {"api_base": ""},
         {"aws_access_key_id": _AWS_ACCESS_KEY_ID, "aws_secret_access_key": _AWS_SECRET},
         {"vertex_credentials": _VERTEX_CREDENTIALS},
+        {"litellm_credential_name": "region-only-credential"},
     ],
-    ids=["nothing", "region", "api-version", "empty-api-base", "cloud-keys", "vertex-credentials"],
+    ids=["nothing", "region", "api-version", "empty-api-base", "cloud-keys", "vertex-credentials", "region-credential"],
 )
 def test_bare_catch_all_without_its_own_key_lists_each_env_provider_with_its_env_key(
     monkeypatch: pytest.MonkeyPatch, settings: Mapping[str, object]
 ) -> None:
     from litellm.types.router import LiteLLM_Params
+    from litellm.types.utils import CredentialItem
 
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="region-only-credential",
+                credential_info={},
+                credential_values={"aws_region_name": "us-west-2"},
+            )
+        ],
+    )
     monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
     monkeypatch.setenv("ANTHROPIC_API_KEY", _ENV_ANTHROPIC_KEY)
     openai_route, anthropic_route = _env_provider_listing_routes()
@@ -3248,7 +3261,7 @@ def test_bare_catch_all_with_its_own_api_base_lists_only_that_server(
     monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
     monkeypatch.setenv("ANTHROPIC_API_KEY", _ENV_ANTHROPIC_KEY)
     server_route: Final = respx.get("http://deployment-own.test/v1/models").mock(
-        return_value=httpx.Response(200, json={"data": [{"id": "served-by-own-base"}]})
+        return_value=httpx.Response(200, json={"data": [{"id": "openai/served-by-own-base"}]})
     )
     respx.route().mock(return_value=httpx.Response(401))
 
@@ -3261,7 +3274,7 @@ def test_bare_catch_all_with_its_own_api_base_lists_only_that_server(
 
     assert [str(call.request.url) for call in respx.calls] == ["http://deployment-own.test/v1/models"]
     assert server_route.calls.last.request.headers["authorization"] == f"Bearer {sent_key}"
-    assert "openai/served-by-own-base" in listed
+    assert listed == ["openai/served-by-own-base"]
 
 
 @respx.mock
