@@ -2,7 +2,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Final, Protocol, cast
+from typing import Final, Protocol, cast, get_args
 
 import pytest
 
@@ -24,6 +24,8 @@ from litellm.types.interactions.generated import (
 )
 from litellm.types.responses.main import DeleteResponseResult
 from litellm.types.utils import (
+    CallTypes,
+    CallTypesLiteral,
     EmbeddingResponse,
     HiddenParams,
     ImageObject,
@@ -1297,3 +1299,16 @@ for model, fields in cases:
         [sys.executable, "-I", "-c", probe, root], capture_output=True, text=True, timeout=30
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+@pytest.mark.parametrize(
+    "route_type",
+    [
+        "acreate_interaction",
+        "aget_interaction",
+        "adelete_interaction",
+        "acancel_interaction",
+    ],
+)
+def test_interaction_route_types_are_valid_call_types(route_type: str) -> None:
+    assert CallTypes(route_type).value == route_type
+    assert route_type in get_args(CallTypesLiteral)
