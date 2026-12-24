@@ -49,6 +49,7 @@ else:
 
 
 _EMPTY_FUNCTION: Final[Mapping[str, object]] = MappingProxyType({})
+_NO_LITELLM_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
 _JSON_VALUE: Final = TypeAdapter(object)
 _CONTENT_PART: Final = TypeAdapter(Mapping[str, object])
 
@@ -131,6 +132,7 @@ class GigaChatConfig(BaseConfig):
         # Instance variables for current request context
         self._current_credentials: str | None = None
         self._current_api_base: str | None = None
+        self._current_litellm_params: Mapping[str, object] = _NO_LITELLM_PARAMS
 
     def get_complete_url(
         self,
@@ -162,6 +164,7 @@ class GigaChatConfig(BaseConfig):
 
         self._current_credentials = credentials
         self._current_api_base = api_base
+        self._current_litellm_params = litellm_params
 
         headers["Authorization"] = f"Bearer {access_token}"
         headers["Content-Type"] = "application/json"
@@ -331,6 +334,7 @@ class GigaChatConfig(BaseConfig):
                 image_url=image_url,
                 credentials=self._current_credentials,
                 api_base=self._current_api_base,
+                litellm_params=self._current_litellm_params,
             )
         except Exception as e:
             verbose_logger.error("Failed to upload image: %s", e)
