@@ -218,6 +218,33 @@ async def test_a_late_reply_does_not_hide_a_newer_sample(
 
 
 @pytest.mark.asyncio
+async def test_a_worker_retrying_with_a_stale_older_version_map_keeps_what_was_merged_since(
+    redis_server: OwnedRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Redis(host=redis_server.host, port=redis_server.port) as client:
+        client.set(_LATENCY_KEY, "{'saved': {'latency_normalized': [1.5]}}")
+    worker: Final = _worker(redis_server)
+    redis_cache: Final = worker.router_cache.redis_cache
+    assert redis_cache is not None
+    read: Final = redis_cache.async_get_cache
+
+    async def read_then_overtaken(key: str) -> object:
+        stale: Final = await read(key)
+        await _succeed(_worker(redis_server), "theirs", 1.0)
+        return stale
+
+    monkeypatch.setattr(redis_cache, "async_get_cache", read_then_overtaken)
+    await _succeed(worker, "ours", 2.0)
+
+    assert await _shared_samples(redis_server, "latency_normalized") == {
+        "saved": [1.5],
+        "theirs": [1.0],
+        "ours": [2.0],
+    }
+
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "lost_as",
     [TimeoutError(), ResponseError("BUSY Redis is busy running a script")],
