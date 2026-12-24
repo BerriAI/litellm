@@ -1,5 +1,6 @@
 import base64
 import io
+import os
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Final, Protocol, overload
 
@@ -196,11 +197,8 @@ class OllamaModelInfo(BaseLLMModelInfo):
         List all models available on the Ollama server via /api/tags endpoint.
         """
 
-        passed_api_base: Final = api_base
-        default_base, route_key = self._ollama_chat_call_defaults(self.custom_llm_provider)
-        base: Final = self.get_server_api_base(api_base or default_base)
-        api_key = self.get_api_key(api_key, route_key) if passed_api_base is None or api_key else None
-        headers: Final = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        base, lookup_key = self._lookup_server_and_key(self.custom_llm_provider, api_base, api_key)
+        headers: Final = {"Authorization": f"Bearer {lookup_key}"} if lookup_key else {}
 
         names: Final[set[str]] = set()
         try:
@@ -235,9 +233,16 @@ class OllamaModelInfo(BaseLLMModelInfo):
         result: Final = sorted(names)
         return result
 
-    @staticmethod
-    def _ollama_chat_call_defaults(route: str) -> tuple[str | None, str | None]:
-        return (litellm.api_base, litellm.ollama_key) if route == "ollama_chat" else (None, None)
+    def _lookup_server_and_key(self, route: str, api_base: str | None, api_key: str | None) -> tuple[str, str | None]:
+        if api_base is not None:
+            return self.get_server_api_base(api_base), api_key or None
+        if route == "ollama_chat" and litellm.api_base:
+            ollama_chat_call_key: Final = (
+                api_key or litellm.ollama_key or os.environ.get("OLLAMA_API_KEY") or litellm.api_key
+            )
+            return self.get_server_api_base(litellm.api_base), ollama_chat_call_key
+        route_key: Final = litellm.ollama_key if route == "ollama_chat" else None
+        return self.get_server_api_base(None), self.get_api_key(api_key, route_key)
 
     @staticmethod
     def _strip_ollama_model_prefix(model: str) -> str:
@@ -322,16 +327,13 @@ class OllamaModelInfo(BaseLLMModelInfo):
         route: Final = (
             model.partition("/")[0] if model.startswith(("ollama/", "ollama_chat/")) else self.custom_llm_provider
         )
-        default_base, route_key = self._ollama_chat_call_defaults(route)
         model = self._strip_ollama_model_prefix(model)
-        passed_api_base: Final = api_base
-        api_base = self.get_server_api_base(api_base or default_base)
-        api_key = self.get_api_key(api_key, route_key) if passed_api_base is None or api_key else None
-        headers: Final = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        server, lookup_key = self._lookup_server_and_key(route, api_base, api_key)
+        headers: Final = {"Authorization": f"Bearer {lookup_key}"} if lookup_key else {}
 
         try:
             response: Final = module_level_client.post(
-                url=join_api_base(api_base, "api/show"),
+                url=join_api_base(server, "api/show"),
                 json={"name": model},
                 headers=headers,
                 timeout=_MODEL_INFO_LOOKUP_TIMEOUT,

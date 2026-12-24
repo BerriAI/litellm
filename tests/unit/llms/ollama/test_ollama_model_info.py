@@ -405,7 +405,7 @@ class TestOllamaGetModelInfo:
 
         monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
         monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-env.test:11434")
-        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+        monkeypatch.setenv("OLLAMA_API_KEY", "env-server-ollama-key")
         monkeypatch.setattr(litellm, "api_base", "http://ollama-global.test:11434")
         monkeypatch.setattr(litellm, "ollama_key", "module-ollama-key")
         env_server: Final = respx_mock.route(host="ollama-env.test").respond(
