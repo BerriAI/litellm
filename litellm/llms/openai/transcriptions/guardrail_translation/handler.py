@@ -23,6 +23,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException, ModifyResponseException
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -1670,11 +1671,21 @@ def _confirmed(sent: str, carried: str, own: str) -> str:
     )
 
 
+def _refuses(error: Exception) -> bool:
+    """True when the guardrail turned the text down, False when the scan itself broke or timed out"""
+    if isinstance(error, (GuardrailRaisedException, ModifyResponseException, BlockedPiiEntityError)):
+        return True
+    status: Final = getattr(error, "status_code", None)
+    return isinstance(status, int) and 400 <= status < 500 and status not in (408, 429)
+
+
 async def _scanned_alone(scan: Callable[[tuple[str, ...]], Awaitable[tuple[str, ...]]], text: str) -> str | None:
-    """What the guardrail shows for one copy, or None when that scan fails after the first one passed"""
+    """What the guardrail shows for one copy, or None when that scan breaks after the first one passed"""
     try:
         replies: Final = await scan((text,))
-    except Exception as error:  # noqa: BLE001 the first scan passed, so the transcript is still returned
+    except Exception as error:
+        if _refuses(error):
+            raise
         verbose_proxy_logger.warning(
             "OpenAI Audio Transcription: guardrail failed on a transcript copy, returning it empty: %s",
             error,

@@ -9,7 +9,9 @@ from itertools import chain
 from typing import Final, Literal
 
 import pytest
+from fastapi import HTTPException
 
+from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms import get_guardrail_translation_mapping
@@ -5484,6 +5486,33 @@ class TestCopiesTheGuardrailReturnedNothingFor:
         assert result.get("polished_text") == ""
         assert [segment["text"] for segment in result.get("segments") or ()] == [""]
         assert len(guardrail.scans) == 3
+
+    @pytest.mark.parametrize(
+        "refusal",
+        [
+            GuardrailRaisedException(guardrail_name="pattern_mask", message="blocked"),
+            HTTPException(status_code=400, detail="blocked"),
+        ],
+        ids=["guardrail_raised", "http_400"],
+    )
+    async def test_a_copy_the_guardrail_refuses_on_its_own_scan_still_blocks_the_transcript(self, refusal: Exception):
+        class _RefusesAfterFirstScan(_PatternMask):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                if self.scans:
+                    raise refusal
+                return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+        with pytest.raises(type(refusal)):
+            await OpenAIAudioTranscriptionHandler().process_output_response(
+                self._response("My code is 123. 456. Thanks.", None, None, "my code is 123 456 thanks"),
+                _RefusesAfterFirstScan("first"),
+            )
 
     async def test_a_note_beside_the_reply_to_a_scan_of_one_copy_does_not_empty_that_copy(self):
         class _AddsNote(_PatternMask):
