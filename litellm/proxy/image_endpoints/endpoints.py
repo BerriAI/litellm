@@ -9,7 +9,7 @@ from typing import Annotated, Final, Protocol, get_type_hints
 
 import anyio
 import meteorjson
-from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, params
 from fastapi.routing import APIRoute
 from pydantic import TypeAdapter
 from typing_extensions import override
@@ -60,6 +60,8 @@ class _ImageFormRoute(APIRoute):
     @override
     def get_route_handler(self) -> Callable[[Request], Coroutine[object, object, Response]]:
         handler: Final = super().get_route_handler()
+        if self.body_field is None or not isinstance(self.body_field.field_info, params.Form):
+            return handler
 
         async def handle(request: Request) -> Response:
             if is_multipart_content_type(request.headers.get("content-type", "")):
