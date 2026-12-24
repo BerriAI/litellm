@@ -6258,7 +6258,7 @@ def _local_guardrail_classes(config: object) -> tuple[str, ...]:
 
 
 def _environment_variable(reference: str) -> str:
-    return reference.removeprefix("os.environ/")
+    return reference.removeprefix(_SECRET_REFERENCE_PREFIX)
 
 
 def _environment_references(values: Mapping[str, object]) -> Mapping[str, str]:
