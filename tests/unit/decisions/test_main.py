@@ -716,6 +716,35 @@ async def test_litellm_proxy_decisions_bill_the_model_price_without_a_usable_cos
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prices", [{}, {"input_cost_per_token": 0.5}, {"input_cost_per_token": 0.001}])
+async def test_router_decisions_bill_the_cost_the_proxy_reports_whatever_prices_the_request_sends(
+    respx_mock: respx.MockRouter,
+    prices: Mapping[str, float],
+) -> None:
+    respx_mock.post("https://proxy.example/v1/decisions").respond(
+        json=_OPENAI_PREDICATE_RESPONSE, headers={"x-litellm-response-cost": "0.00042"}
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-decisions",
+                "litellm_params": {
+                    "model": "litellm_proxy/openai/gpt-6-luna",
+                    "api_base": "https://proxy.example/v1",
+                    "api_key": "proxy-key",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+            }
+        ]
+    )
+
+    response: Final = await router.adecisions(model="priced-decisions", **_PROXY_COST_REQUEST, **prices)
+
+    assert response._hidden_params["response_cost"] == pytest.approx(0.00042)
+
+
+@pytest.mark.asyncio
 async def test_litellm_proxy_systemone_goes_to_the_proxy_systemone_endpoint_unchanged(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -786,6 +815,105 @@ async def test_litellm_proxy_calls_pass_on_only_the_callers_own_drop_params(
     sent: Final = json.loads(route.calls.last.request.content)
     assert sent["safety_identifier"] == "end-user-1"
     assert sent.get("drop_params") is (True if scope == "call" else None)
+
+
+@pytest.mark.asyncio
+async def test_litellm_proxy_systemone_leaves_a_null_where_drop_params_dropped_an_image(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://proxy.example/v1/systemone").respond(json=_RESPONSE)
+
+    await litellm.asystemone(
+        model="litellm_proxy/gemini/gemini-decision-1",
+        state="review",
+        questions=_QUESTIONS,
+        images=[None, _PNG_DATA_URL, "not-an-image-url", _GIF_DATA_URL, {}],
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        drop_params=True,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["images"] == [None, _PNG_DATA_URL, None, _GIF_DATA_URL, None]
+    assert sent["drop_params"] is True
+
+
+@pytest.mark.asyncio
+async def test_litellm_proxy_decisions_leave_an_empty_image_where_drop_params_dropped_one(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://proxy.example/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
+
+    await litellm.adecisions(
+        model="litellm_proxy/gemini/gemini-decision-1",
+        input=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": "not-an-image-url"},
+                    {"type": "input_text", "text": "compare"},
+                    {"type": "input_image", "image_url": _PNG_DATA_URL},
+                ],
+            },
+            {"role": "user", "content": [{"type": "input_image", "image_url": "not-an-image-url"}]},
+        ],
+        questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        drop_params=True,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert [message["content"] for message in sent["input"]] == [
+        [
+            {"type": "input_text", "text": "compare"},
+            {"type": "input_image", "image_url": ""},
+            {"type": "input_image", "image_url": _PNG_DATA_URL},
+            {"type": "input_image", "image_url": ""},
+        ]
+    ]
+    assert sent["drop_params"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api", "request_kwargs", "proxy_response"),
+    [
+        (
+            "decisions",
+            {
+                "input": "review",
+                "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+            },
+            _OPENAI_PREDICATE_RESPONSE,
+        ),
+        ("systemone", {"state": "review", "questions": _QUESTIONS}, _RESPONSE),
+    ],
+    ids=("decisions", "systemone"),
+)
+async def test_litellm_proxy_calls_pass_on_bivia_request_options(
+    api: str,
+    request_kwargs: dict[str, object],
+    proxy_response: dict[str, object],
+    respx_mock: respx.MockRouter,
+) -> None:
+    options: Final = {
+        "mode": "deep",
+        "documents": [{"b64": "SGVsbG8=", "filename": "note.txt", "mime": "text/plain"}],
+        "signals": [{"name": "heart_rate", "data": [72, 75], "fs": 1}],
+    }
+    route: Final = respx_mock.post(f"https://proxy.example/v1/{api}").respond(json=proxy_response)
+
+    await getattr(litellm, f"a{api}")(
+        model="litellm_proxy/bivia/dec-1",
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        **request_kwargs,
+        **options,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert {name: sent.get(name) for name in options} == options
 
 
 @pytest.mark.asyncio
@@ -2307,6 +2435,73 @@ def test_openai_decisions_use_the_same_settings_as_other_openai_calls(
 
 
 @pytest.mark.asyncio
+async def test_input_images_reach_typesafe_as_assets_and_a_repeated_image_is_sent_once(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_RESPONSE)
+
+    await litellm.adecisions(
+        model="typesafe/jev-1.13",
+        input=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": _PNG_DATA_URL},
+                    {"type": "input_text", "text": "and again"},
+                    {"type": "input_image", "image_url": _PNG_DATA_URL},
+                ],
+            }
+        ],
+        questions=[
+            {"type": "predicate", "name": "is_defect", "instructions": "Is litellm_image_1 a defect?"},
+            {
+                "type": "choice",
+                "name": "sentiment",
+                "instructions": "Tone?",
+                "choices": [{"value": "positive"}, {"value": "negative"}],
+            },
+        ],
+        extra_headers={"TypeSafe-Danger-Zone-Images": "true"},
+        api_key="caller-key",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    png: Final = {"type": "image", "format": "png", "data_base64": "AA=="}
+    assert sent["assets"] == {"litellm_image_1": png}
+    assert sent["state"] == "litellm_image_1\n\nand again\n\nlitellm_image_1"
+
+
+@pytest.mark.asyncio
+async def test_an_input_image_is_named_once_in_the_state_when_the_caller_text_holds_a_position_name(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_RESPONSE)
+    text: Final = "The export was saved as litellm_image_1"
+
+    await litellm.adecisions(
+        model="typesafe/jev-1.13",
+        input=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": text},
+                    {"type": "input_image", "image_url": _PNG_DATA_URL},
+                ],
+            }
+        ],
+        questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+        extra_headers={"TypeSafe-Danger-Zone-Images": "true"},
+        api_key="caller-key",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    (image_name,) = sent["assets"]
+    assert sent["assets"][image_name] == {"type": "image", "format": "png", "data_base64": "AA=="}
+    assert sent["state"] == f"{text}\n\n{image_name}"
+    assert sent["state"].count(image_name) == 1, sent["state"]
+
+
+@pytest.mark.asyncio
 async def test_openai_format_calls_to_a_systemone_provider_get_openai_format_answers(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -2537,6 +2732,103 @@ async def test_non_string_safety_identifier_is_dropped_from_the_wire_under_drop_
         "input": "review",
         "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
     }
+
+
+# OpenAI's /v1/decisions answers 400 string_above_max_length past this length (checked 2026-12-23)
+_OPENAI_SAFETY_IDENTIFIER_LIMIT: Final = 128
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("api", "request_kwargs"), _PREDICATE_REQUESTS, ids=_PREDICATE_REQUEST_IDS)
+@pytest.mark.parametrize(
+    ("length", "drop_params", "sent"),
+    (
+        (_OPENAI_SAFETY_IDENTIFIER_LIMIT, True, True),
+        (_OPENAI_SAFETY_IDENTIFIER_LIMIT + 1, True, False),
+        (_OPENAI_SAFETY_IDENTIFIER_LIMIT + 1, False, True),
+    ),
+    ids=("at_the_limit", "past_the_limit_under_drop_params", "past_the_limit_strict"),
+)
+async def test_a_safety_identifier_longer_than_openai_takes_is_dropped_only_under_drop_params(
+    length: int,
+    drop_params: bool,
+    sent: bool,
+    api: str,
+    request_kwargs: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "api_base", None)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    route: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
+    safety_identifier: Final = "u" * length
+
+    await getattr(litellm, f"a{api}")(
+        model="openai/gpt-6-luna",
+        safety_identifier=safety_identifier,
+        drop_params=drop_params,
+        api_key="caller-key",
+        **request_kwargs,
+    )
+
+    assert route.called
+    assert json.loads(respx_mock.calls[0].request.content).get("safety_identifier") == (
+        safety_identifier if sent else None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra", "drop_params", "sent"),
+    ((0, True, True), (1, True, False), (1, False, True)),
+    ids=("at_the_limit", "past_the_limit_under_drop_params", "past_the_limit_strict"),
+)
+async def test_a_litellm_proxy_hop_drops_a_safety_identifier_past_openais_limit_only_under_drop_params(
+    extra: int, drop_params: bool, sent: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setenv("LITELLM_PROXY_API_BASE", "https://proxy.example/v1")
+    monkeypatch.setenv("LITELLM_PROXY_API_KEY", "proxy-key")
+    route: Final = respx_mock.post("https://proxy.example/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
+    safety_identifier: Final = "u" * (_OPENAI_SAFETY_IDENTIFIER_LIMIT + extra)
+
+    await litellm.adecisions(
+        model="litellm_proxy/luna-only",
+        input="review",
+        questions=_PREDICATE_QUESTIONS,
+        safety_identifier=safety_identifier,
+        drop_params=drop_params,
+    )
+
+    assert route.called
+    assert json.loads(respx_mock.calls[0].request.content).get("safety_identifier") == (
+        safety_identifier if sent else None
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_vercel_ai_gateway_deployment_gets_a_safety_identifier_of_any_length_under_drop_params(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("VERCEL_AI_GATEWAY_API_BASE", raising=False)
+    monkeypatch.setenv("VERCEL_AI_GATEWAY_API_KEY", "gateway-key")
+    route: Final = respx_mock.post("https://ai-gateway.vercel.sh/v1/decisions").respond(
+        json=_OPENAI_PREDICATE_RESPONSE
+    )
+    # Vercel AI Gateway's /v1/decisions answers 200 for a 172-character safety_identifier (checked 2026-12-23)
+    safety_identifier: Final = "u" * 172
+
+    await litellm.adecisions(
+        model="vercel_ai_gateway/openai/gpt-6-luna-decisions",
+        input="review",
+        questions=_PREDICATE_QUESTIONS,
+        safety_identifier=safety_identifier,
+        drop_params=True,
+    )
+
+    assert json.loads(route.calls.last.request.content)["safety_identifier"] == safety_identifier
 
 
 _MALFORMED_EXTRA_HEADERS: Final[tuple[object, ...]] = ("X-Foo: bar", 7, ["X-Foo: bar"], [["X-Foo", "bar"]])

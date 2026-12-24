@@ -1,3 +1,7 @@
+import type { components } from "@/lib/http/schema";
+
+export type Anchor = components["schemas"]["CommentAnchor"];
+
 const PASSAGE = /^#passage-([a-f0-9]{64})-(\d+)-(\d+)$/;
 
 export function passageFragment(article: HTMLElement, range: Range, fingerprint: string): string | undefined {
@@ -28,6 +32,31 @@ export function passageRange(article: HTMLElement, hash: string, fingerprint: st
     }
     offset = next;
   }
+}
+
+export function selectionAnchor(article: HTMLElement | null, fragment: string): Anchor | undefined {
+  const match = PASSAGE.exec(fragment);
+  if (!article || !match) return;
+  const [, content_hash, from, to] = match;
+  const start = Number(from);
+  const end = Number(to);
+  return { content_hash, start, end, quote: article.textContent.slice(start, end) };
+}
+
+export function locateAnchor(article: HTMLElement, anchor: Anchor, fingerprint: string) {
+  let { start, end } = anchor;
+  const { quote } = anchor;
+  if (anchor.content_hash !== fingerprint) {
+    const text = article.textContent;
+    const before = text.lastIndexOf(quote, start);
+    const after = text.indexOf(quote, start);
+    if (before < 0 && after < 0) return;
+    start = after < 0 || (before >= 0 && start - before <= after - start) ? before : after;
+    end = start + quote.length;
+  }
+  const fragment = `#passage-${fingerprint}-${start}-${end}`;
+  const range = passageRange(article, fragment, fingerprint);
+  if (range && range !== "stale" && range.toString() === quote) return { range, fragment };
 }
 
 export function revealSection(element: Element) {

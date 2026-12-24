@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, ClassVar, Final, Optional
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import SPEND_COUNTER_RESEED_LOCKS_MAX_SIZE
+from litellm.constants import JWT_SESSION_KEY_PREFIX, SPEND_COUNTER_RESEED_LOCKS_MAX_SIZE
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.proxy._types import Litellm_EntityType
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
@@ -32,7 +32,7 @@ from litellm.proxy.spend_tracking.spend_counter_batch import (
     record_spend_counter_value,
 )
 from litellm.redis.stores.spend_counters import END_USER_COUNTER_PREFIX, SPEND_COUNTERS_TARGET, SpendCounterStore
-from litellm.redis.stores.spend_counters.types import parse_customer_window_counter
+from litellm.redis.stores.spend_counters.types import parse_customer_window_counter, parse_team_member_counter
 from litellm.repositories.end_user_repository import EndUserRepository
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.project_repository import ProjectRepository
@@ -189,6 +189,8 @@ class SpendCounterReseed:
         # or tag names that merely contain ":window:".
         if SpendCounterReseed._is_key_or_team_window_counter(counter_key):
             return None
+        if counter_key.startswith(f"spend:key:{JWT_SESSION_KEY_PREFIX}-"):
+            return None
         try:
             row: Final = await bounded_db_lookup(
                 SpendCounterReseed._counter_row(prisma_client, counter_key), name="spend_counter"
@@ -267,10 +269,10 @@ class SpendCounterReseed:
                 token: Final = counter_key[len("spend:key:") :]
                 return await VerificationTokenRepository(prisma_client).table.find_unique(where={"token": token})
             if counter_key.startswith("spend:team_member:"):
-                suffix: Final = counter_key[len("spend:team_member:") :]
-                if ":" not in suffix:
+                member: Final = parse_team_member_counter(counter_key)
+                if member is None:
                     return None
-                user_id, team_id = suffix.rsplit(":", 1)
+                user_id, team_id = member
                 return await TeamMembershipRepository(prisma_client).table.find_unique(
                     where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}}
                 )

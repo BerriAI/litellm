@@ -278,17 +278,6 @@ def test_foundry_provider_exposes_optional_entra_credentials() -> None:
     }
 
 
-def test_claude_subscription_form_requires_a_masked_token_and_has_no_custom_base() -> None:
-    app: Final = FastAPI()
-    app.include_router(router)
-    response: Final = TestClient(app).get("/public/providers/fields")
-    assert response.status_code == 200
-    entry: Final = next(p for p in response.json() if p["litellm_provider"] == "claude_subscription")
-    assert entry["provider_display_name"] == "Claude Subscription"
-    (field,) = entry["credential_fields"]
-    assert (field["key"], field["field_type"], field["required"]) == ("api_key", "password", True)
-
-
 def test_anthropic_provider_fields_support_byok():
     """
     The Anthropic provider form must allow BYOK:
@@ -302,6 +291,7 @@ def test_anthropic_provider_fields_support_byok():
     response = test_client.get("/public/providers/fields")
     assert response.status_code == 200
     providers = response.json()
+    assert all(p["litellm_provider"] != "claude_subscription" for p in providers)
 
     anthropic = next((p for p in providers if p["provider"] == "Anthropic"), None)
     assert anthropic is not None, "Anthropic provider entry not found"

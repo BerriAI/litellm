@@ -10,6 +10,7 @@ from base64 import b64encode
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
+    Awaitable,
     Callable,
     Coroutine,
     Iterable,
@@ -172,6 +173,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
 from litellm.proxy.common_utils.sse_keepalive import (
     wrap_passthrough_sse_bytes_with_keepalive_pings,
 )
+from litellm.proxy.common_utils.switched_route import SwitchedRoute
 from litellm.proxy.hooks.parallel_request_limiter_v3 import ResponsesWebSocketClose
 from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy module exports
     ROUTER_RESERVED_METADATA_FIELDS,
@@ -280,10 +282,29 @@ def _is_mergeable_client_metadata(key: str, value: object) -> bool:
     )
 
 
+def _invalid_request_body(reason: object) -> ProxyException:
+    return ProxyException(
+        message=f"Invalid JSON payload: {reason}",
+        type="invalid_request_error",
+        param="request_body",
+        code=status.HTTP_400_BAD_REQUEST,
+    )
+
+
+def _python_literal_or_json(body: str) -> object:
+    try:
+        return _DECODED_JSON.validate_python(ast.literal_eval(body))
+    except Exception:
+        try:
+            return _DECODED_JSON.validate_python(json.loads(body))
+        except json.JSONDecodeError as error:
+            raise _invalid_request_body(error) from error
+
+
 def _request_body_fields(parsed: object) -> Mapping[str, object]:
     fields: Final = as_str_mapping(parsed)
     if fields is None:
-        raise TypeError(f"unsupported operand type(s) for |: '{type(parsed).__name__}' and 'dict'")
+        raise _invalid_request_body("expected an object")
     return fields
 
 
@@ -363,16 +384,7 @@ async def _adapter_request_fields(request: Request, litellm_call_id: str) -> Map
     if parses_request_body_like_route():
         return {**JSON_OBJECT.validate_python(await _read_request_body(request)), "litellm_call_id": litellm_call_id}
     body_str: Final = (await request.body()).decode()
-    try:
-        return {
-            **_request_body_fields(_DECODED_JSON.validate_python(ast.literal_eval(body_str))),
-            "litellm_call_id": litellm_call_id,
-        }
-    except Exception:
-        return {
-            **_request_body_fields(_DECODED_JSON.validate_python(json.loads(body_str))),
-            "litellm_call_id": litellm_call_id,
-        }
+    return {**_request_body_fields(_python_literal_or_json(body_str)), "litellm_call_id": litellm_call_id}
 
 
 async def chat_completion_pass_through_endpoint(
@@ -4609,7 +4621,10 @@ class SafeRouteAdder:
         return tuple(
             route
             for route in app.routes
-            if isinstance(route, Route) and route.path == path and not wanted.isdisjoint(route.methods or ())
+            if isinstance(route, Route)
+            and route.path == path
+            and not wanted.isdisjoint(route.methods or ())
+            and not (isinstance(route, SwitchedRoute) and route.switched_off)
         )
 
     @staticmethod
@@ -5198,10 +5213,43 @@ async def _register_pass_through_endpoint(
     verbose_proxy_logger.debug("Added new pass through endpoint: %s (ID: %s)", path, endpoint_id)
 
 
+@dataclass(frozen=True, slots=True)
+class PassThroughRouteFailure:
+    path: object
+    error: Exception
+
+
+def _owned_route_keys(
+    endpoint: Mapping[str, object] | PassThroughGenericEndpoint,
+    registered_routes: Mapping[str, _RegisteredPassThroughRoute],
+) -> frozenset[str]:
+    endpoint_id, path = (
+        (endpoint.id, endpoint.path)
+        if isinstance(endpoint, PassThroughGenericEndpoint)
+        else (endpoint.get("id"), endpoint.get("path"))
+    )
+    if endpoint_id is not None:
+        return frozenset(key for key, route in registered_routes.items() if route["endpoint_id"] == endpoint_id)
+    return frozenset(key for key, route in registered_routes.items() if route["path"] == path)
+
+
+async def _registration_failure(
+    endpoint: Mapping[str, object] | PassThroughGenericEndpoint, registration: Awaitable[None]
+) -> PassThroughRouteFailure | None:
+    try:
+        await registration
+    except Exception as error:  # noqa: BLE001  # returned so every other route still registers
+        return PassThroughRouteFailure(
+            path=endpoint.path if isinstance(endpoint, PassThroughGenericEndpoint) else endpoint.get("path"),
+            error=error,
+        )
+    return None
+
+
 async def initialize_pass_through_endpoints(
     pass_through_endpoints: list[dict] | list[PassThroughGenericEndpoint],
     config_file_path: str | None = None,
-):
+) -> tuple[PassThroughRouteFailure, ...]:
     """
     1. Create a global list of pass-through endpoints (db + config)
     2. Clear all existing pass-through endpoints from the FastAPI app routes
@@ -5219,7 +5267,7 @@ async def initialize_pass_through_endpoints(
             this ``None`` so the runtime gate in ``get_instance_fn`` fires.
 
     Returns:
-        None
+        The routes that failed to register, which keep their last registered version
     """
     verbose_proxy_logger.debug("initializing pass through endpoints")
     from litellm.proxy.proxy_server import (
@@ -5244,29 +5292,44 @@ async def initialize_pass_through_endpoints(
     # get a list of all registered pass-through endpoints
     # mark the ones that are visited in the list
     # remove the ones that are not visited from the list
-    registered_pass_through_endpoints: Final = InitPassThroughEndpointHelpers.get_all_registered_pass_through_routes()
+    registered_routes: Final = MappingProxyType(dict(_registered_pass_through_routes))
+    owned_route_keys: Final = tuple(
+        _owned_route_keys(endpoint, registered_routes) for endpoint in combined_pass_through_endpoints
+    )
 
     visited_endpoints: Final[set[str]] = set()
 
-    for endpoint in combined_pass_through_endpoints:
-        await _register_pass_through_endpoint(
-            endpoint=endpoint,
-            app=app,
-            premium_user=premium_user,
-            visited_endpoints=visited_endpoints,
-            config_file_path=config_file_path,
+    failures: Final = [
+        (
+            owned,
+            await _registration_failure(
+                endpoint,
+                _register_pass_through_endpoint(
+                    endpoint=endpoint,
+                    app=app,
+                    premium_user=premium_user,
+                    visited_endpoints=visited_endpoints,
+                    config_file_path=config_file_path,
+                ),
+            ),
         )
+        for endpoint, owned in zip(combined_pass_through_endpoints, owned_route_keys)
+    ]
+    kept_route_keys: Final = frozenset(visited_endpoints).union(
+        *(owned for owned, failure in failures if failure is not None)
+    )
 
-    # Drop stale registry entries by their exact route key. registered_pass_through_endpoints
-    # holds route keys ("{id}:{type}:{path}:{methods}"), not endpoint ids, so remove_endpoint_routes
+    # Drop stale registry entries by their exact route key. registered_routes is keyed by route key
+    # ("{id}:{type}:{path}:{methods}"), not endpoint id, so remove_endpoint_routes
     # (which matches on endpoint_id) never matched and left the registry growing every reload cycle.
     # We pop the key directly and leave openai_routes alone: its append is path-deduped, and the path
     # is still owned by the live endpoint that was just re-registered under a new id this same cycle.
-    for endpoint_key in registered_pass_through_endpoints:
-        if endpoint_key not in visited_endpoints:
+    for endpoint_key in registered_routes:
+        if endpoint_key not in kept_route_keys:
             _registered_pass_through_routes.pop(endpoint_key, None)
     if not builtin_pass_through_routes_first():
         SafeRouteAdder.remove_unregistered_routes(app)
+    return tuple(failure for _, failure in failures if failure is not None)
 
 
 def _get_pass_through_endpoints_from_config() -> list[PassThroughGenericEndpoint]:
@@ -5826,9 +5889,9 @@ def _find_endpoint_by_id(
     return None
 
 
-async def initialize_pass_through_endpoints_in_db():
+async def initialize_pass_through_endpoints_in_db() -> tuple[PassThroughRouteFailure, ...]:
     """
     Gets all pass-through endpoints from db and initializes them in the proxy server.
     """
     pass_through_endpoints: Final = await _get_pass_through_endpoints_from_db()
-    await initialize_pass_through_endpoints(pass_through_endpoints=pass_through_endpoints)
+    return await initialize_pass_through_endpoints(pass_through_endpoints=pass_through_endpoints)

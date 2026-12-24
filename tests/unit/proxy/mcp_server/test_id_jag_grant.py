@@ -202,7 +202,7 @@ async def test_a_valid_id_jag_names_the_user_its_single_use_key_and_its_scope():
     other_jti = await _identity(_redemption(_assertion(jti="jti-2")), _Verifier(), _Resolver())
     assert isinstance(other_jti, AssertionIdentity)
     assert other_jti.replay_key != identity.replay_key
-    teamless = await _identity(_redemption(_assertion(scope=""), team_id=None))
+    teamless = await _identity(_redemption(_unscoped_assertion(), team_id=None))
     assert isinstance(teamless, AssertionIdentity)
     assert (teamless.team_id, teamless.scope, teamless.allowed_routes) == (None, None, None)
 
@@ -609,7 +609,6 @@ LLM_ROUTE_GROUPS = ("llm_api_routes_without_mcp",)
     "claim, scope, allowed_routes",
     [
         (None, None, None),
-        ("", None, None),
         ("litellm:mcp", "litellm:mcp", MCP_ROUTE_GROUPS),
         ("litellm:llm", "litellm:llm", LLM_ROUTE_GROUPS),
         ("litellm:mcp litellm:llm", "litellm:mcp litellm:llm", MCP_ROUTE_GROUPS + LLM_ROUTE_GROUPS),
@@ -658,6 +657,20 @@ async def test_a_scope_the_gateway_does_not_know_is_refused_as_invalid_scope_bef
     assert resolver.calls == ()
 
 
+@pytest.mark.parametrize("claim", ["", " ", "\t\n"])
+@pytest.mark.parametrize("audience", AUDIENCES)
+@pytest.mark.asyncio
+async def test_a_scope_claim_naming_no_scope_is_refused_instead_of_buying_the_unscoped_credential(
+    claim: str, audience: str
+) -> None:
+    resolver: Final = _Resolver()
+    refused: Final = await _identity(_redemption(_assertion(scope=claim, aud=audience)), _Verifier(), resolver)
+    assert isinstance(refused, SubjectTokenRefusal)
+    assert refused.error == "invalid_scope"
+    assert "litellm:mcp" in refused.description and "litellm:llm" in refused.description
+    assert resolver.calls == ()
+
+
 @pytest.mark.asyncio
 async def test_a_linked_sso_account_resolves_by_its_provider_subject_without_an_email_claim():
     """An SSO login stores the provider subject as ``sso_user_id`` on a user whose ``user_id`` is
@@ -691,7 +704,7 @@ async def test_the_allowed_email_domain_gates_the_assertions_subject_like_bearer
     assert await allowed(_claims(), "team-eng") == SubjectIdentity(user_id="okta-user-1", team_id="team-eng")
 
 
-@pytest.mark.parametrize("claim", [None, "", "litellm:mcp", "litellm:mcp litellm:mcp", "litellm:mcp llm.invoke"])
+@pytest.mark.parametrize("claim", [None, "litellm:mcp", "litellm:mcp litellm:mcp", "litellm:mcp llm.invoke"])
 def test_an_assertion_for_the_mcp_resource_is_ceilinged_to_the_mcp_routes(claim):
     """``aud = {base}/mcp`` means the identity provider named the MCP resource, so no scope or
     ``litellm:mcp`` both mint an MCP-only credential and echo ``litellm:mcp``."""
