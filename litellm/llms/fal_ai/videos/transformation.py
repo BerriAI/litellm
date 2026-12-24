@@ -53,6 +53,7 @@ class _ModelProfile:
     default_duration: str | None = None
     size_mapping: Literal["resolution_and_aspect_ratio", "resolution", "orientation"] = "resolution_and_aspect_ratio"
     duration_suffix: str = ""
+    fractional_duration: bool = False
 
 
 _SEEDANCE_PROFILE: Final[_ModelProfile] = _ModelProfile(
@@ -87,6 +88,7 @@ _H3_MAX_PROFILE: Final[_ModelProfile] = _ModelProfile(
     integer_duration=False,
     reference_key="image_url",
     reference_as_list=False,
+    fractional_duration=True,
 )
 _H3_MAX_TURBO_REFERENCE_PROFILE: Final[_ModelProfile] = replace(
     _H3_MAX_PROFILE,
@@ -153,14 +155,15 @@ def _queue_request_base_path(model: str) -> str:
     return "/".join(segments[:segment_count])
 
 
-def _duration_value(value: object) -> str | None:
+def _duration_value(value: object, *, fractional: bool = False) -> str | None:
     if isinstance(value, str) and value == "auto":
         return value
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
     number: Final = value.strip().removesuffix("s") if isinstance(value, str) else value
     try:
-        return str(int(float(number)))
+        seconds: Final = float(number)
+        return str(seconds) if fractional and math.isfinite(seconds) and not seconds.is_integer() else str(int(seconds))
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -267,8 +270,8 @@ def _size_params(size: object, profile: _ModelProfile) -> Mapping[str, str]:
     return MappingProxyType({"resolution": resolution})
 
 
-def _numeric_duration(value: object) -> float | None:
-    duration: Final[str | None] = _duration_value(value)
+def _numeric_duration(value: object, profile: _ModelProfile) -> float | None:
+    duration: Final[str | None] = _duration_value(value, fractional=profile.fractional_duration)
     if duration is None or duration == "auto":
         return None
     return float(duration)
@@ -478,7 +481,7 @@ class FalAIVideoConfig(BaseVideoConfig):
 
     @staticmethod
     def _duration_params(seconds: object, profile: _ModelProfile) -> Mapping[str, object]:
-        duration: Final[str | None] = _duration_value(seconds)
+        duration: Final[str | None] = _duration_value(seconds, fractional=profile.fractional_duration)
         if duration is None:
             raise ValueError("fal.ai seconds must be a numeric value")
         if duration == "auto" and not profile.integer_duration:
@@ -550,9 +553,13 @@ class FalAIVideoConfig(BaseVideoConfig):
         request_params: Final[Mapping[str, object]] = request_data or MappingProxyType({})
         request_id: Final[str] = _response_string(response_data, "request_id")
         provider: Final[str] = custom_llm_provider or _FAL_AI_PROVIDER
-        duration: Final[float | None] = _numeric_duration(request_params.get("duration"))
+        duration: Final[float | None] = _numeric_duration(request_params.get("duration"), profile)
         resolution: Final[object] = request_params.get("resolution")
-        seconds: Final[str | None] = _duration_value(request_params["duration"]) if duration is not None else None
+        seconds: Final[str | None] = (
+            _duration_value(request_params["duration"], fractional=profile.fractional_duration)
+            if duration is not None
+            else None
+        )
         size: Final[str | None] = resolution if isinstance(resolution, str) else None
         usage: Final[_VideoParams] = {
             key: value
