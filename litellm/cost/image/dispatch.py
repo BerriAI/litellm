@@ -420,7 +420,7 @@ def _fal_ai_image_cost(
     """The cost from the Rust cost core, which prices each returned image at the requested resolution, else from
     the fal.ai calculator: a deployment's own prices, billable units, and the size keyed rows stay there."""
     from litellm.cost.image.providers.fal_ai import cost_calculator as fal_ai_image_cost_calculator
-    from litellm.cost.image.providers.fal_ai import fal_ai_reports_billable_units
+    from litellm.cost.image.providers.fal_ai import fal_ai_bills_flat_price_per_image, fal_ai_reports_billable_units
 
     resolution: Final = (optional_params or {}).get("resolution")
     own_prices: Final = deployment_pricing(pricing) or {}
@@ -435,19 +435,23 @@ def _fal_ai_image_cost(
         )
         if own_cost is not None:
             return own_cost
+    images: Final = tuple(image_response.data or ())
     rust_cost: Final = (
         rust_image_cost(
             model,
             litellm.LlmProviders.FAL_AI.value,
             {
-                "returned_images": len(image_response.data or ()),
+                "returned_images": len(images),
                 "resolution": resolution,
                 "reports_billable_units": fal_ai_reports_billable_units(
                     get_provider_response_headers_from_hidden_params(image_response)
                 ),
+                "flat_price_per_image": fal_ai_bills_flat_price_per_image(model, images, optional_params, own_prices),
             },
         )
-        if not own_prices and isinstance(resolution, str)
+        if own_image_price is None
+        and own_prices.get("output_cost_per_billable_unit") is None
+        and (resolution is None or isinstance(resolution, str))
         else None
     )
     if rust_cost is not None:

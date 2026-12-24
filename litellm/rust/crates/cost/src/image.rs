@@ -71,6 +71,9 @@ pub struct ImageQuery {
     /// The request's `steps`, which picks a Bedrock Stability 1 model's row
     #[cfg_attr(feature = "serde", serde(default))]
     pub steps: Option<u64>,
+    /// fal.ai: no size keyed row and no megapixel price applies, so each image bills the row's flat price
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub flat_price_per_image: bool,
     /// The call reached Python's default calculator, which bills the first unit price the row lists whatever the
     /// provider
     #[cfg_attr(feature = "serde", serde(default))]
@@ -436,6 +439,15 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
                             Quantity::Count(query.returned_images),
                         )])
                     }
+                    None if query.flat_price_per_image
+                        && !(units && query.reports_billable_units) =>
+                    {
+                        // Python adds the flat price once for every image, and nothing on a row without one
+                        let each = lists_output
+                            .then(|| Charge::completion(OUTPUT_IMAGE, Quantity::Count(1)));
+                        let count = usize::try_from(query.returned_images).unwrap_or(usize::MAX);
+                        Billed::Summed(each.into_iter().cycle().take(count).collect())
+                    }
                     _ => Billed::NotPorted,
                 };
             }
@@ -537,6 +549,7 @@ mod tests {
             reports_billable_units: false,
             svg_authoring: false,
             first_listed_unit: false,
+            flat_price_per_image: false,
             steps: None,
         }
     }
@@ -561,6 +574,7 @@ mod tests {
             reports_billable_units: false,
             svg_authoring: false,
             first_listed_unit: false,
+            flat_price_per_image: false,
             steps: None,
         }
     }
@@ -639,6 +653,10 @@ mod tests {
         Some(1.5)
     )]
     #[case::fal_ai_without_a_resolution_stays_in_python(at_resolution("fal_ai", None), None)]
+    #[case::fal_ai_without_a_resolution_or_flat_price_row_bills_nothing(
+        ImageQuery { flat_price_per_image: true, ..at_resolution("fal_ai", None) },
+        Some(0.0)
+    )]
     #[case::fal_ai_with_an_unlisted_resolution_stays_in_python(
         at_resolution("fal_ai", Some("8K")),
         None

@@ -290,6 +290,24 @@ def fal_ai_passthrough_cost(model: str, request_body: Mapping[str, object]) -> f
     return cost_per_image * _requested_image_count(request_body)
 
 
+def fal_ai_bills_flat_price_per_image(
+    model: str,
+    images: tuple[object, ...],
+    optional_params: Mapping[str, object] | None,
+    deployment_prices: Mapping[str, object] | None,
+) -> bool:
+    """Whether every image falls through to the row's flat price: no size keyed row prices the model, and no
+    megapixel price applies to an image that reports its dimensions."""
+    normalized_model: Final = model.removeprefix(f"{litellm.LlmProviders.FAL_AI.value}/")
+    if _keyed_rows(normalized_model, _keyed_quality(optional_params or {})):
+        return False
+    entry: Final = _entry(f"{litellm.LlmProviders.FAL_AI.value}/{normalized_model}") or {}
+    lists_pixel_price: Final = any(
+        prices.get("output_cost_per_pixel") is not None for prices in (entry, deployment_prices or {})
+    )
+    return not (lists_pixel_price and any(_image_dimensions(image) is not None for image in images))
+
+
 def cost_calculator(
     model: str,
     image_response: object,
