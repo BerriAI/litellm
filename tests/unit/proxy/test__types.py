@@ -1,4 +1,5 @@
 import json
+import secrets
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
@@ -969,6 +970,20 @@ def test_claude_code_gateway_forwards_telemetry_nowhere_by_default() -> None:
 
     assert ClaudeCodeGatewaySettings.model_validate({}).telemetry.forward_to == ()
     assert ClaudeCodeGatewaySettings.model_validate({"telemetry": {}}).telemetry.forward_to == ()
+
+
+@pytest.mark.parametrize(
+    "netloc",
+    [
+        pytest.param("otel@collector.example.com", id="user"),
+        pytest.param(f"otel:{secrets.token_hex(8)}@collector.example.com", id="user_and_password"),
+    ],
+)
+def test_claude_code_gateway_refuses_credentials_in_a_collector_url_and_points_at_headers(netloc: str) -> None:
+    from litellm.proxy._types import ClaudeCodeGatewaySettings
+
+    with pytest.raises(ValidationError, match="put them in the destination's headers instead"):
+        ClaudeCodeGatewaySettings.model_validate({"telemetry": {"forward_to": [{"url": f"https://{netloc}/otlp"}]}})
 
 
 @pytest.mark.parametrize(

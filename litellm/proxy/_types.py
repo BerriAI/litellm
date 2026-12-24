@@ -2741,6 +2741,8 @@ def _otlp_collector_url(url: str) -> str:
         raise ValueError("must be an absolute http or https URL")
     if "?" in url or "#" in url:
         raise ValueError("must not carry a query or a fragment, since the signal path is appended to it")
+    if "@" in parts.netloc:
+        raise ValueError("must not carry credentials, put them in the destination's headers instead")
     return url
 
 

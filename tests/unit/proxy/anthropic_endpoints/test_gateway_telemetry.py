@@ -1,11 +1,16 @@
 import gzip
 import json
 import secrets
-from collections.abc import Callable, Mapping, Sequence
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import MappingProxyType
 from typing import Final
 
 import pytest
+from google.protobuf.json_format import MessageToDict, ParseDict
 from google.protobuf.message import Message
 from google.protobuf.unknown_fields import UnknownFieldSet
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
@@ -34,7 +39,7 @@ from starlette.requests import Request
 from starlette.types import Message as AsgiMessage
 
 from litellm.proxy._types import ClaudeCodeGatewayTelemetryDestination, LiteLLM_UserTable, UserAPIKeyAuth
-from litellm.proxy.anthropic_endpoints.gateway_telemetry import OtlpRelay, OtlpSignal
+from litellm.proxy.anthropic_endpoints.gateway_telemetry import OtlpRelay, OtlpSignal, post_otlp_export
 
 _COLLECTOR_AUTH: Final = " ".join(("Bearer", secrets.token_hex(8)))
 _DOWN_COLLECTOR_AUTH: Final = " ".join(("Bearer", secrets.token_hex(8)))
@@ -42,7 +47,6 @@ _TRACE_ID: Final = bytes(range(16))
 _SPAN_ID: Final = bytes(range(8, 16))
 _HEX_TRACE_ID: Final = _TRACE_ID.hex()
 _HEX_SPAN_ID: Final = _SPAN_ID.hex()
-_SCOPE: Final = InstrumentationScope(name="com.anthropic.claude_code", version="2.1.0")
 _SIGNED_IN: Final = UserAPIKeyAuth(user_id="user-123", team_id="team-a")
 _USER_ROW: Final = LiteLLM_UserTable(user_id="user-123", user_email="dev@example.com", teams=["team-a", "team-b"])
 _PROTOBUF: Final = "application/x-protobuf"
@@ -73,6 +77,10 @@ _GATEWAY_ATTRIBUTES: Final = (
 _STAMPED_ATTRIBUTES: Final = (*_KEPT_ATTRIBUTES, *_GATEWAY_ATTRIBUTES)
 
 
+def _scope(attributes: Sequence[KeyValue]) -> InstrumentationScope:
+    return InstrumentationScope(name="com.anthropic.claude_code", version="2.1.0", attributes=attributes)
+
+
 def _log_record(attributes: Sequence[KeyValue], time_unix_nano: int) -> LogRecord:
     return LogRecord(
         time_unix_nano=time_unix_nano,
@@ -87,13 +95,15 @@ def _log_record(attributes: Sequence[KeyValue], time_unix_nano: int) -> LogRecor
     )
 
 
-def _logs(resource: Sequence[KeyValue], records: Sequence[KeyValue]) -> Message:
+def _logs(resource: Sequence[KeyValue], records: Sequence[KeyValue], unstamped: Sequence[KeyValue] = ()) -> Message:
     return ExportLogsServiceRequest(
         resource_logs=[
             ResourceLogs(
                 resource=Resource(attributes=resource, dropped_attributes_count=2),
                 schema_url="https://opentelemetry.io/schemas/1.26.0",
-                scope_logs=[ScopeLogs(scope=_SCOPE, log_records=[_log_record(records, 10), _log_record(records, 20)])],
+                scope_logs=[
+                    ScopeLogs(scope=_scope(unstamped), log_records=[_log_record(records, 10), _log_record(records, 20)])
+                ],
             ),
             ResourceLogs(
                 resource=Resource(attributes=resource),
@@ -103,37 +113,51 @@ def _logs(resource: Sequence[KeyValue], records: Sequence[KeyValue]) -> Message:
     )
 
 
-def _number_point(attributes: Sequence[KeyValue], value: int) -> NumberDataPoint:
+def _exemplar(filtered_attributes: Sequence[KeyValue]) -> Exemplar:
+    return Exemplar(
+        as_double=0.5,
+        trace_id=_TRACE_ID,
+        span_id=_SPAN_ID,
+        time_unix_nano=2,
+        filtered_attributes=filtered_attributes,
+    )
+
+
+def _number_point(attributes: Sequence[KeyValue], value: int, unstamped: Sequence[KeyValue]) -> NumberDataPoint:
     return NumberDataPoint(
         attributes=attributes,
         start_time_unix_nano=1,
         time_unix_nano=2,
         as_int=value,
-        exemplars=[Exemplar(as_double=0.5, trace_id=_TRACE_ID, span_id=_SPAN_ID, time_unix_nano=2)],
+        exemplars=[_exemplar(unstamped)],
     )
 
 
-def _metrics(resource: Sequence[KeyValue], points: Sequence[KeyValue]) -> Message:
+def _metrics(resource: Sequence[KeyValue], points: Sequence[KeyValue], unstamped: Sequence[KeyValue] = ()) -> Message:
     return ExportMetricsServiceRequest(
         resource_metrics=[
             ResourceMetrics(
                 resource=Resource(attributes=resource),
                 scope_metrics=[
                     ScopeMetrics(
-                        scope=_SCOPE,
+                        scope=_scope(unstamped),
                         metrics=[
                             Metric(
                                 name="claude_code.token.usage",
                                 unit="tokens",
+                                metadata=unstamped,
                                 sum=Sum(
-                                    data_points=[_number_point(points, 7), _number_point(points, -3)],
+                                    data_points=[
+                                        _number_point(points, 7, unstamped),
+                                        _number_point(points, -3, unstamped),
+                                    ],
                                     aggregation_temporality=1,
                                     is_monotonic=True,
                                 ),
                             ),
                             Metric(
                                 name="claude_code.active_sessions",
-                                gauge=Gauge(data_points=[_number_point(points, 1)]),
+                                gauge=Gauge(data_points=[_number_point(points, 1, unstamped)]),
                             ),
                             Metric(
                                 name="claude_code.request.latency",
@@ -147,6 +171,7 @@ def _metrics(resource: Sequence[KeyValue], points: Sequence[KeyValue]) -> Messag
                                             explicit_bounds=[5.0],
                                             min=0.0,
                                             max=9.0,
+                                            exemplars=[_exemplar(unstamped)],
                                         )
                                     ],
                                     aggregation_temporality=2,
@@ -164,6 +189,7 @@ def _metrics(resource: Sequence[KeyValue], points: Sequence[KeyValue]) -> Messag
                                             positive=ExponentialHistogramDataPoint.Buckets(
                                                 offset=-1, bucket_counts=[1]
                                             ),
+                                            exemplars=[_exemplar(unstamped)],
                                         )
                                     ]
                                 ),
@@ -189,14 +215,14 @@ def _metrics(resource: Sequence[KeyValue], points: Sequence[KeyValue]) -> Messag
     )
 
 
-def _traces(resource: Sequence[KeyValue], spans: Sequence[KeyValue]) -> Message:
+def _traces(resource: Sequence[KeyValue], spans: Sequence[KeyValue], unstamped: Sequence[KeyValue] = ()) -> Message:
     return ExportTraceServiceRequest(
         resource_spans=[
             ResourceSpans(
                 resource=Resource(attributes=resource),
                 scope_spans=[
                     ScopeSpans(
-                        scope=_SCOPE,
+                        scope=_scope(unstamped),
                         spans=[
                             Span(
                                 trace_id=_TRACE_ID,
@@ -206,8 +232,10 @@ def _traces(resource: Sequence[KeyValue], spans: Sequence[KeyValue]) -> Message:
                                 start_time_unix_nano=1,
                                 end_time_unix_nano=5,
                                 attributes=spans,
-                                events=[Span.Event(name="tool.result", attributes=[_attribute("tool", "Bash")])],
-                                links=[Span.Link(trace_id=_TRACE_ID, span_id=_SPAN_ID, flags=1)],
+                                events=[
+                                    Span.Event(name="tool.result", attributes=[_attribute("tool", "Bash"), *unstamped])
+                                ],
+                                links=[Span.Link(trace_id=_TRACE_ID, span_id=_SPAN_ID, flags=1, attributes=unstamped)],
                                 status=Status(code=Status.STATUS_CODE_OK),
                             ),
                             Span(trace_id=_TRACE_ID, span_id=bytes(8), parent_span_id=_SPAN_ID, attributes=spans),
@@ -219,7 +247,7 @@ def _traces(resource: Sequence[KeyValue], spans: Sequence[KeyValue]) -> Message:
     )
 
 
-_Build = Callable[[Sequence[KeyValue], Sequence[KeyValue]], Message]
+_Build = Callable[[Sequence[KeyValue], Sequence[KeyValue], Sequence[KeyValue]], Message]
 _BUILDERS: Final[Mapping[OtlpSignal, _Build]] = MappingProxyType(
     {"logs": _logs, "metrics": _metrics, "traces": _traces}
 )
@@ -314,13 +342,15 @@ def _resource_attributes(body: bytes) -> tuple[KeyValue, ...]:
 async def test_a_protobuf_export_is_forwarded_as_the_same_message_with_the_gateway_identity_stamped(signal: OtlpSignal):
     build: Final = _BUILDERS[signal]
     collectors: Final = _Collectors()
-    body: Final = _ExportBody(build(_CLIENT_ATTRIBUTES, _CLIENT_ATTRIBUTES).SerializeToString())
+    body: Final = _ExportBody(build(_CLIENT_ATTRIBUTES, _CLIENT_ATTRIBUTES, ()).SerializeToString())
 
     await _relay([_all_signals()], collectors).forward(signal, _request(body, _PROTOBUF), _SIGNED_IN)
 
     url: Final = f"https://collector.example.com/v1/{signal}"
     assert collectors.urls == (url,)
-    assert _EXPORT_TYPES[signal].FromString(collectors.body_for(url)) == build(_STAMPED_ATTRIBUTES, _STAMPED_ATTRIBUTES)
+    assert _EXPORT_TYPES[signal].FromString(collectors.body_for(url)) == build(
+        _STAMPED_ATTRIBUTES, _STAMPED_ATTRIBUTES, ()
+    )
     assert collectors.headers_for(url) == {"Content-Type": _PROTOBUF}
 
 
@@ -591,7 +621,7 @@ async def test_an_export_the_gateway_cannot_read_is_dropped_with_a_warning(
 async def test_without_a_destination_for_the_signal_nothing_is_read_or_sent(signal: OtlpSignal):
     collectors: Final = _Collectors()
     users: Final = _Users()
-    body: Final = _ExportBody(_BUILDERS[signal]((), ()).SerializeToString())
+    body: Final = _ExportBody(_BUILDERS[signal]((), (), ()).SerializeToString())
     every_other_signal: Final = _destination(
         metrics=signal != "metrics", logs=signal != "logs", traces=signal != "traces"
     )
@@ -683,3 +713,142 @@ async def test_a_failing_destination_is_logged_without_its_headers_and_does_not_
     messages: Final = tuple(record.getMessage() for record in caplog.records if record.levelname == "WARNING")
     assert any("https://down.example.com/v1/logs" in message and logged in message for message in messages)
     assert not any("down-secret" in message for message in messages)
+
+
+@pytest.mark.parametrize("signal", ["metrics", "logs", "traces"])
+async def test_a_protobuf_export_loses_client_identity_attributes_on_every_level_the_gateway_does_not_stamp(
+    signal: OtlpSignal,
+):
+    build: Final = _BUILDERS[signal]
+    collectors: Final = _Collectors()
+    body: Final = _ExportBody(build(_CLIENT_ATTRIBUTES, _CLIENT_ATTRIBUTES, _CLIENT_ATTRIBUTES).SerializeToString())
+
+    await _relay([_all_signals()], collectors).forward(signal, _request(body, _PROTOBUF), _SIGNED_IN)
+
+    assert _EXPORT_TYPES[signal].FromString(collectors.body_for(f"https://collector.example.com/v1/{signal}")) == build(
+        _STAMPED_ATTRIBUTES, _STAMPED_ATTRIBUTES, _KEPT_ATTRIBUTES
+    )
+
+
+@pytest.mark.parametrize("snake_case", [False, True], ids=["lower_camel_case", "snake_case"])
+@pytest.mark.parametrize("signal", ["metrics", "logs", "traces"])
+async def test_a_json_export_loses_client_identity_attributes_on_every_level_the_gateway_does_not_stamp(
+    signal: OtlpSignal, snake_case: bool
+):
+    build: Final = _BUILDERS[signal]
+    collectors: Final = _Collectors()
+    export: Final = MessageToDict(
+        build(_CLIENT_ATTRIBUTES, _CLIENT_ATTRIBUTES, _CLIENT_ATTRIBUTES), preserving_proto_field_name=snake_case
+    )
+
+    await _relay([_all_signals()], collectors).forward(
+        signal, _request(_ExportBody(json.dumps(export).encode()), _JSON), _SIGNED_IN
+    )
+
+    forwarded: Final = json.loads(collectors.body_for(f"https://collector.example.com/v1/{signal}"))
+    assert ParseDict(forwarded, _EXPORT_TYPES[signal]()) == build(
+        _STAMPED_ATTRIBUTES, _STAMPED_ATTRIBUTES, _KEPT_ATTRIBUTES
+    )
+
+
+class _LocalCollector:
+    def __init__(self, status: int, headers: Mapping[str, str], body: bytes, seconds_per_byte: float) -> None:
+        self.status: Final = status
+        self.headers: Final = headers
+        self.body: Final = body
+        self.seconds_per_byte: Final = seconds_per_byte
+        self.received: tuple[tuple[str, bytes], ...] = ()
+        self.url = ""
+
+    def record(self, path: str, body: bytes) -> None:
+        self.received = (*self.received, (path, body))
+
+
+def _collector_handler(collector: _LocalCollector) -> type[BaseHTTPRequestHandler]:
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            collector.record(self.path, self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            self.send_response(collector.status)
+            for name, value in collector.headers.items():
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(collector.body)))
+            self.end_headers()
+            try:
+                for index in range(len(collector.body)):
+                    self.wfile.write(collector.body[index : index + 1])
+                    self.wfile.flush()
+                    time.sleep(collector.seconds_per_byte)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+        def log_message(self, *args: object) -> None:
+            return
+
+    return _Handler
+
+
+@contextmanager
+def _local_collector(
+    status: int = 200,
+    headers: Mapping[str, str] = MappingProxyType({}),
+    body: bytes = b"",
+    seconds_per_byte: float = 0.0,
+) -> Iterator[_LocalCollector]:
+    collector: Final = _LocalCollector(status, headers, body, seconds_per_byte)
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), _collector_handler(collector))
+    collector.url = f"http://127.0.0.1:{server.server_address[1]}"
+    thread: Final = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield collector
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+async def test_a_collector_that_trickles_its_answer_is_cut_off_at_the_send_deadline_without_holding_the_others(
+    caplog: pytest.LogCaptureFixture,
+):
+    export: Final = _logs((), ()).SerializeToString()
+    with (
+        _local_collector(body=b"x" * 40, seconds_per_byte=0.25) as trickling,
+        _local_collector() as healthy,
+    ):
+        relay: Final = OtlpRelay(
+            destinations=(_destination(trickling.url, logs=True), _destination(healthy.url, logs=True)),
+            lookup_user=_Users(),
+            post=post_otlp_export,
+            send_deadline_seconds=1.5,
+        )
+        await relay.forward("logs", _request(_ExportBody(export), _PROTOBUF), _SIGNED_IN)
+
+    assert [path for path, _ in healthy.received] == ["/v1/logs"]
+    assert [path for path, _ in trickling.received] == ["/v1/logs"]
+    assert any(
+        record.levelname == "WARNING" and f"{trickling.url}/v1/logs after 1.5 seconds" in record.getMessage()
+        for record in caplog.records
+    )
+    assert not any(healthy.url in record.getMessage() for record in caplog.records)
+
+
+async def test_a_collector_redirect_is_logged_and_never_followed(caplog: pytest.LogCaptureFixture):
+    export: Final = _logs((), ()).SerializeToString()
+    with _local_collector() as elsewhere:
+        with _local_collector(status=307, headers={"Location": f"{elsewhere.url}/v1/logs"}) as redirecting:
+            relay: Final = OtlpRelay(
+                destinations=(
+                    ClaudeCodeGatewayTelemetryDestination(
+                        url=redirecting.url, headers={"X-Collector-Tenant": "secops"}, logs=True
+                    ),
+                ),
+                lookup_user=_Users(),
+                post=post_otlp_export,
+            )
+            await relay.forward("logs", _request(_ExportBody(export), _PROTOBUF), _SIGNED_IN)
+
+    assert [path for path, _ in redirecting.received] == ["/v1/logs"]
+    assert elsewhere.received == ()
+    assert any(
+        record.levelname == "WARNING" and f"{redirecting.url}/v1/logs, which answered 307" in record.getMessage()
+        for record in caplog.records
+    )

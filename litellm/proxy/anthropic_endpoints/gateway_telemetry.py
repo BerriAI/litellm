@@ -3,12 +3,12 @@ from __future__ import annotations
 import asyncio
 import gzip
 import zlib
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, TypeVar
-from urllib.parse import urlsplit
 
+import anyio
 import anyio.to_thread
 import httpx
 from pydantic import JsonValue, TypeAdapter, ValidationError
@@ -29,12 +29,13 @@ if TYPE_CHECKING:
     from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceRequest
     from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
     from opentelemetry.proto.common.v1.common_pb2 import KeyValue
-    from opentelemetry.proto.metrics.v1.metrics_pb2 import Metric
+    from opentelemetry.proto.metrics.v1.metrics_pb2 import Exemplar, Metric
 
 OtlpSignal: TypeAlias = Literal["metrics", "logs", "traces"]
 _Encoding: TypeAlias = Literal["protobuf", "json"]
 _JsonObject: TypeAlias = Mapping[str, JsonValue]
 _Attributes: TypeAlias = "RepeatedCompositeFieldContainer[KeyValue]"
+_AttributeLevel: TypeAlias = "tuple[RepeatedCompositeFieldContainer[KeyValue], bool]"
 _Export = TypeVar("_Export", bound="Message")
 
 _USER_ID_ATTRIBUTE: Final = "user.id"
@@ -42,7 +43,7 @@ _USER_EMAIL_ATTRIBUTE: Final = "user.email"
 _USER_GROUPS_ATTRIBUTE: Final = "user.groups"
 _IDENTITY_ATTRIBUTE_KEYS: Final = frozenset({_USER_ID_ATTRIBUTE, _USER_EMAIL_ATTRIBUTE, _USER_GROUPS_ATTRIBUTE})
 _MAX_DECOMPRESSED_EXPORT_BYTES: Final = int(MAX_DECOMPRESSED_REQUEST_BODY_SIZE_MB * 1024 * 1024)
-_FORWARD_TIMEOUT_SECONDS: Final = 5.0
+_FORWARD_DEADLINE_SECONDS: Final = 5.0
 _SECRET_REFERENCE_PREFIX: Final = "os.environ/"
 _GZIP: Final = "gzip"
 _ENCODINGS: Final[Mapping[str, _Encoding]] = MappingProxyType(
@@ -54,7 +55,6 @@ _RESOURCE: Final = "resource"
 _METRIC_KINDS: Final = frozenset(
     {"sum", "gauge", "histogram", "exponentialHistogram", "exponential_histogram", "summary"}
 )
-_DATA_POINTS: Final = frozenset({"dataPoints", "data_points"})
 
 
 class LookupGatewayUser(Protocol):
@@ -63,6 +63,14 @@ class LookupGatewayUser(Protocol):
 
 class PostOtlpExport(Protocol):
     async def __call__(self, url: str, body: bytes, headers: Mapping[str, str]) -> int: ...
+
+
+class _ExemplifiedPoint(Protocol):
+    @property
+    def attributes(self) -> RepeatedCompositeFieldContainer[KeyValue]: ...
+
+    @property
+    def exemplars(self) -> RepeatedCompositeFieldContainer[Exemplar]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,11 +108,11 @@ class _ExportFormat:
 
 
 @dataclass(frozen=True, slots=True)
-class _JsonPath:
-    resources: frozenset[str]
-    scopes: frozenset[str]
-    records: frozenset[str]
-    stamp_record: Callable[[_JsonObject, Sequence[JsonValue]], JsonValue]
+class _JsonLevel:
+    stamped: bool = False
+    stripped: frozenset[str] = frozenset()
+    lists: Mapping[str, _JsonLevel] = MappingProxyType({})
+    objects: Mapping[str, _JsonLevel] = MappingProxyType({})
 
 
 async def _resolve_gateway_identity(auth: UserAPIKeyAuth, lookup_user: LookupGatewayUser) -> _GatewayIdentity:
@@ -147,51 +155,65 @@ def _restamp(attributes: _Attributes, stamps: Sequence[KeyValue]) -> None:
     )
     for index in reversed(stale):
         attributes.pop(index)
-    attributes.extend(stamps)
+    if stamps:
+        attributes.extend(stamps)
 
 
 def _restamped(
-    export: _Export, attribute_lists: Callable[[_Export], Iterator[_Attributes]], stamps: Sequence[KeyValue]
+    export: _Export, attribute_levels: Callable[[_Export], Iterator[_AttributeLevel]], stamps: Sequence[KeyValue]
 ) -> bytes:
-    for attributes in attribute_lists(export):
-        _restamp(attributes, stamps)
+    for attributes, stamped in attribute_levels(export):
+        _restamp(attributes, stamps if stamped else ())
     return export.SerializeToString()
 
 
-def _log_attribute_lists(export: ExportLogsServiceRequest) -> Iterator[_Attributes]:
+def _log_attribute_levels(export: ExportLogsServiceRequest) -> Iterator[_AttributeLevel]:
     for resource_logs in export.resource_logs:
-        yield resource_logs.resource.attributes
+        yield resource_logs.resource.attributes, True
         for scope_logs in resource_logs.scope_logs:
-            yield from (record.attributes for record in scope_logs.log_records)
+            yield scope_logs.scope.attributes, False
+            yield from ((record.attributes, True) for record in scope_logs.log_records)
 
 
-def _span_attribute_lists(export: ExportTraceServiceRequest) -> Iterator[_Attributes]:
+def _span_attribute_levels(export: ExportTraceServiceRequest) -> Iterator[_AttributeLevel]:
     for resource_spans in export.resource_spans:
-        yield resource_spans.resource.attributes
+        yield resource_spans.resource.attributes, True
         for scope_spans in resource_spans.scope_spans:
-            yield from (span.attributes for span in scope_spans.spans)
+            yield scope_spans.scope.attributes, False
+            for span in scope_spans.spans:
+                yield span.attributes, True
+                yield from ((event.attributes, False) for event in span.events)
+                yield from ((link.attributes, False) for link in span.links)
 
 
-def _metric_attribute_lists(export: ExportMetricsServiceRequest) -> Iterator[_Attributes]:
+def _metric_attribute_levels(export: ExportMetricsServiceRequest) -> Iterator[_AttributeLevel]:
     for resource_metrics in export.resource_metrics:
-        yield resource_metrics.resource.attributes
+        yield resource_metrics.resource.attributes, True
         for scope_metrics in resource_metrics.scope_metrics:
+            yield scope_metrics.scope.attributes, False
             for metric in scope_metrics.metrics:
-                yield from _data_point_attribute_lists(metric)
+                yield metric.metadata, False
+                yield from _data_point_attribute_levels(metric)
 
 
-def _data_point_attribute_lists(metric: Metric) -> Iterator[_Attributes]:
+def _exemplified_point_levels(points: Iterable[_ExemplifiedPoint]) -> Iterator[_AttributeLevel]:
+    for point in points:
+        yield point.attributes, True
+        yield from ((exemplar.filtered_attributes, False) for exemplar in point.exemplars)
+
+
+def _data_point_attribute_levels(metric: Metric) -> Iterator[_AttributeLevel]:
     match metric.WhichOneof("data"):
         case "sum":
-            yield from (point.attributes for point in metric.sum.data_points)
+            yield from _exemplified_point_levels(metric.sum.data_points)
         case "gauge":
-            yield from (point.attributes for point in metric.gauge.data_points)
+            yield from _exemplified_point_levels(metric.gauge.data_points)
         case "histogram":
-            yield from (point.attributes for point in metric.histogram.data_points)
+            yield from _exemplified_point_levels(metric.histogram.data_points)
         case "exponential_histogram":
-            yield from (point.attributes for point in metric.exponential_histogram.data_points)
+            yield from _exemplified_point_levels(metric.exponential_histogram.data_points)
         case "summary":
-            yield from (point.attributes for point in metric.summary.data_points)
+            yield from ((point.attributes, True) for point in metric.summary.data_points)
         case None:
             return
 
@@ -207,11 +229,11 @@ def _stamped_protobuf(signal: OtlpSignal, body: bytes, identity: _GatewayIdentit
     try:
         match signal:
             case "logs":
-                return _restamped(ExportLogsServiceRequest.FromString(body), _log_attribute_lists, stamps)
+                return _restamped(ExportLogsServiceRequest.FromString(body), _log_attribute_levels, stamps)
             case "metrics":
-                return _restamped(ExportMetricsServiceRequest.FromString(body), _metric_attribute_lists, stamps)
+                return _restamped(ExportMetricsServiceRequest.FromString(body), _metric_attribute_levels, stamps)
             case "traces":
-                return _restamped(ExportTraceServiceRequest.FromString(body), _span_attribute_lists, stamps)
+                return _restamped(ExportTraceServiceRequest.FromString(body), _span_attribute_levels, stamps)
             case _:
                 assert_never(signal)
     except DecodeError as err:
@@ -226,70 +248,92 @@ def _json_stamp(key: str, value: str) -> JsonValue:
     return {"key": key, "value": {"stringValue": value}}
 
 
-def _with_identity(node: _JsonObject, stamps: Sequence[JsonValue]) -> JsonValue:
-    current: Final = node.get(_ATTRIBUTES)
-    kept: Final = (
-        tuple(attribute for attribute in current if not _is_identity_attribute(attribute))
-        if isinstance(current, list)
-        else ()
-    )
-    return {**node, _ATTRIBUTES: [*kept, *stamps]}
-
-
-def _mapped_objects(value: JsonValue, transform: Callable[[_JsonObject], JsonValue]) -> JsonValue:
+def _kept_attributes(value: JsonValue) -> JsonValue:
     if not isinstance(value, list):
         return value
-    return [transform(item) if isinstance(item, dict) else item for item in value]
+    return [attribute for attribute in value if not _is_identity_attribute(attribute)]
 
 
-def _with_each(node: _JsonObject, names: frozenset[str], transform: Callable[[_JsonObject], JsonValue]) -> JsonValue:
-    return {key: _mapped_objects(value, transform) if key in names else value for key, value in node.items()}
+def _rewritten_items(value: JsonValue, level: _JsonLevel, stamps: Sequence[JsonValue]) -> JsonValue:
+    if not isinstance(value, list):
+        return value
+    return [_rewritten(item, level, stamps) if isinstance(item, dict) else item for item in value]
 
 
-def _stamped_metric_data(data: JsonValue, stamps: Sequence[JsonValue]) -> JsonValue:
-    if not isinstance(data, dict):
-        return data
-    return _with_each(data, _DATA_POINTS, lambda point: _with_identity(point, stamps))
+def _rewritten_field(key: str, value: JsonValue, level: _JsonLevel, stamps: Sequence[JsonValue]) -> JsonValue:
+    if key in level.stripped:
+        return _kept_attributes(value)
+    listed: Final = level.lists.get(key)
+    if listed is not None:
+        return _rewritten_items(value, listed, stamps)
+    nested: Final = level.objects.get(key)
+    if nested is not None and isinstance(value, dict):
+        return _rewritten(value, nested, stamps)
+    return value
 
 
-def _stamped_json_metric(metric: _JsonObject, stamps: Sequence[JsonValue]) -> JsonValue:
-    return {
-        key: _stamped_metric_data(value, stamps) if key in _METRIC_KINDS else value for key, value in metric.items()
+def _rewritten(node: _JsonObject, level: _JsonLevel, stamps: Sequence[JsonValue]) -> JsonValue:
+    fields: Final = {key: _rewritten_field(key, value, level, stamps) for key, value in node.items()}
+    created: Final = {
+        name: _rewritten({}, nested, stamps)
+        for name, nested in level.objects.items()
+        if nested.stamped and name not in node
     }
+    if not level.stamped:
+        return {**fields, **created}
+    kept: Final = fields.get(_ATTRIBUTES)
+    return {**fields, **created, _ATTRIBUTES: [*(kept if isinstance(kept, list) else ()), *stamps]}
 
 
-_JSON_PATHS: Final[Mapping[OtlpSignal, _JsonPath]] = MappingProxyType(
+def _json_export_level(
+    resources: tuple[str, ...], scopes: tuple[str, ...], records: tuple[str, ...], record: _JsonLevel
+) -> _JsonLevel:
+    scope: Final = _JsonLevel(
+        objects=MappingProxyType({"scope": _STRIPPED_LEVEL}), lists=MappingProxyType(dict.fromkeys(records, record))
+    )
+    resource_block: Final = _JsonLevel(
+        objects=MappingProxyType({_RESOURCE: _STAMPED_LEVEL}), lists=MappingProxyType(dict.fromkeys(scopes, scope))
+    )
+    return _JsonLevel(lists=MappingProxyType(dict.fromkeys(resources, resource_block)))
+
+
+_ATTRIBUTE_FIELDS: Final = frozenset({_ATTRIBUTES})
+_STRIPPED_LEVEL: Final = _JsonLevel(stripped=_ATTRIBUTE_FIELDS)
+_STAMPED_LEVEL: Final = _JsonLevel(stamped=True, stripped=_ATTRIBUTE_FIELDS)
+_DATA_POINT_LEVEL: Final = _JsonLevel(
+    stamped=True,
+    stripped=_ATTRIBUTE_FIELDS,
+    lists=MappingProxyType(
+        {"exemplars": _JsonLevel(stripped=frozenset({"filteredAttributes", "filtered_attributes"}))}
+    ),
+)
+_METRIC_DATA_LEVEL: Final = _JsonLevel(
+    lists=MappingProxyType({"dataPoints": _DATA_POINT_LEVEL, "data_points": _DATA_POINT_LEVEL})
+)
+_METRIC_LEVEL: Final = _JsonLevel(
+    stripped=frozenset({"metadata"}), objects=MappingProxyType(dict.fromkeys(_METRIC_KINDS, _METRIC_DATA_LEVEL))
+)
+_SPAN_LEVEL: Final = _JsonLevel(
+    stamped=True,
+    stripped=_ATTRIBUTE_FIELDS,
+    lists=MappingProxyType({"events": _STRIPPED_LEVEL, "links": _STRIPPED_LEVEL}),
+)
+_JSON_EXPORT_LEVELS: Final[Mapping[OtlpSignal, _JsonLevel]] = MappingProxyType(
     {
-        "logs": _JsonPath(
-            resources=frozenset({"resourceLogs", "resource_logs"}),
-            scopes=frozenset({"scopeLogs", "scope_logs"}),
-            records=frozenset({"logRecords", "log_records"}),
-            stamp_record=_with_identity,
+        "logs": _json_export_level(
+            ("resourceLogs", "resource_logs"),
+            ("scopeLogs", "scope_logs"),
+            ("logRecords", "log_records"),
+            _STAMPED_LEVEL,
         ),
-        "metrics": _JsonPath(
-            resources=frozenset({"resourceMetrics", "resource_metrics"}),
-            scopes=frozenset({"scopeMetrics", "scope_metrics"}),
-            records=frozenset({"metrics"}),
-            stamp_record=_stamped_json_metric,
+        "metrics": _json_export_level(
+            ("resourceMetrics", "resource_metrics"), ("scopeMetrics", "scope_metrics"), ("metrics",), _METRIC_LEVEL
         ),
-        "traces": _JsonPath(
-            resources=frozenset({"resourceSpans", "resource_spans"}),
-            scopes=frozenset({"scopeSpans", "scope_spans"}),
-            records=frozenset({"spans"}),
-            stamp_record=_with_identity,
+        "traces": _json_export_level(
+            ("resourceSpans", "resource_spans"), ("scopeSpans", "scope_spans"), ("spans",), _SPAN_LEVEL
         ),
     }
 )
-
-
-def _stamped_json_resource_block(block: _JsonObject, path: _JsonPath, stamps: Sequence[JsonValue]) -> JsonValue:
-    resource: Final = block.get(_RESOURCE)
-    with_resource: Final = {**block, _RESOURCE: _with_identity(resource if isinstance(resource, dict) else {}, stamps)}
-    return _with_each(
-        with_resource,
-        path.scopes,
-        lambda scope: _with_each(scope, path.records, lambda record: path.stamp_record(record, stamps)),
-    )
 
 
 def _stamped_json(signal: OtlpSignal, body: bytes, identity: _GatewayIdentity) -> bytes | _Dropped:
@@ -299,10 +343,8 @@ def _stamped_json(signal: OtlpSignal, body: bytes, identity: _GatewayIdentity) -
         return _Dropped("its body is not JSON")
     if not isinstance(export, dict):
         return _Dropped("its body is not an OTLP JSON object")
-    path: Final = _JSON_PATHS[signal]
     stamps: Final = tuple(_json_stamp(key, value) for key, value in identity.attributes)
-    stamped: Final = _with_each(export, path.resources, lambda block: _stamped_json_resource_block(block, path, stamps))
-    return _JSON.dump_json(stamped)
+    return _JSON.dump_json(_rewritten(export, _JSON_EXPORT_LEVELS[signal], stamps))
 
 
 def _stamped_body(
@@ -349,17 +391,13 @@ def _resolved_headers(headers: Mapping[str, str]) -> Mapping[str, str] | _Droppe
     return MappingProxyType({name: value for name, value in resolved.items() if value is not None})
 
 
-def _without_userinfo(url: str) -> str:
-    parts: Final = urlsplit(url)
-    return parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl()
-
-
 @dataclass(frozen=True, slots=True)
 class OtlpRelay:
     destinations: tuple[ClaudeCodeGatewayTelemetryDestination, ...]
     lookup_user: LookupGatewayUser
     post: PostOtlpExport
     max_decompressed_bytes: int = _MAX_DECOMPRESSED_EXPORT_BYTES
+    send_deadline_seconds: float = _FORWARD_DEADLINE_SECONDS
 
     async def forward(self, signal: OtlpSignal, request: Request, auth: UserAPIKeyAuth) -> None:
         targets: Final = tuple(destination for destination in self.destinations if _sends(destination, signal))
@@ -390,12 +428,21 @@ class OtlpRelay:
     ) -> None:
         url: Final = f"{destination.url.rstrip('/')}/v1/{signal}"
         try:
-            outcome: Final = await self._post(url, destination.headers, body, content_headers)
+            with anyio.fail_after(self.send_deadline_seconds):
+                outcome: Final = await self._post(url, destination.headers, body, content_headers)
+        except TimeoutError:
+            verbose_proxy_logger.warning(
+                "Claude Code gateway gave up forwarding a %s export to %s after %s seconds",
+                signal,
+                url,
+                self.send_deadline_seconds,
+            )
+            return
         except Exception as err:  # noqa: BLE001  # any secret or transport failure only costs this destination its copy
             verbose_proxy_logger.warning(
                 "Claude Code gateway could not forward a %s export to %s: %s: %s",
                 signal,
-                _without_userinfo(url),
+                url,
                 type(err).__name__,
                 err,
             )
@@ -404,7 +451,7 @@ class OtlpRelay:
             verbose_proxy_logger.warning(
                 "Claude Code gateway skipped forwarding a %s export to %s: %s",
                 signal,
-                _without_userinfo(url),
+                url,
                 outcome.reason,
             )
             return
@@ -412,7 +459,7 @@ class OtlpRelay:
             verbose_proxy_logger.warning(
                 "Claude Code gateway forwarded a %s export to %s, which answered %s",
                 signal,
-                _without_userinfo(url),
+                url,
                 outcome,
             )
 
@@ -448,7 +495,9 @@ async def post_otlp_export(url: str, body: bytes, headers: Mapping[str, str]) ->
 
     client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
     try:
-        response: Final = await client.post(url, content=body, headers=headers, timeout=_FORWARD_TIMEOUT_SECONDS)
+        response: Final = await client.post(
+            url, content=body, headers=headers, timeout=_FORWARD_DEADLINE_SECONDS, follow_redirects=False
+        )
     except httpx.HTTPStatusError as err:
         return err.response.status_code
     return response.status_code
