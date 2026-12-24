@@ -15,12 +15,13 @@ import aiohttp.client_exceptions
 import aiohttp.http_exceptions
 import httpx
 from aiohttp.client import ClientResponse, ClientSession
+from aiohttp.client_proto import ResponseHandler
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, Self, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.llms.custom_httpx.aws_signature_rejection import rejects_sagemaker_signature
+from litellm.llms.custom_httpx.aws_signature_rejection import rejected_signature_sticks
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -144,12 +145,12 @@ def _abort_unreleased_connection(response: ClientResponse) -> None:
 
 
 def _retire_signature_rejected_connection(response: ClientResponse, request_headers: Mapping[str, str]) -> None:
-    if not rejects_sagemaker_signature(response.status, response.headers, request_headers):
+    if not rejected_signature_sticks(response.status, response.headers, request_headers):
         return
     connection: Final = response.connection
     if connection is None:
-        pooled: Final = response._protocol  # pyright: ignore[reportPrivateUsage]  # aiohttp pooled it inside start()
-        if pooled is not None:
+        pooled: Final[object] = getattr(response, "_protocol", None)  # aiohttp pooled it inside start()
+        if isinstance(pooled, ResponseHandler):
             pooled.close()
         return
     protocol: Final = connection.protocol

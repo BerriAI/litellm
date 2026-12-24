@@ -19,7 +19,7 @@ import pytest
 import litellm
 from litellm.llms.custom_httpx.aws_signature_rejection import (
     dropping_signature_rejected_connections,
-    rejects_sagemaker_signature,
+    rejected_signature_sticks,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, MaskedHTTPStatusError
 
@@ -38,7 +38,9 @@ def _signed_for(service: str) -> str:
 
 
 _SAGEMAKER_SIGNED: Final = _signed_for("sagemaker")
+_POLLY_SIGNED: Final = _signed_for("polly")
 _BEDROCK_SIGNED: Final = _signed_for("bedrock")
+_STICKY_SIGNATURES: Final = (_SAGEMAKER_SIGNED, _POLLY_SIGNED)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -82,9 +84,9 @@ def _sagemaker_like(
                 answer: Final = b'{"Body":"answer"}'
                 _ = self.wfile.write(_head("200 OK", None, len(answer)) + answer)
                 return
-            self.rejected_a_signature = rejection == _INVALID_SIGNATURE and self.headers.get(
-                "Authorization"
-            ) == _SAGEMAKER_SIGNED
+            self.rejected_a_signature = (
+                rejection == _INVALID_SIGNATURE and self.headers.get("Authorization") in _STICKY_SIGNATURES
+            )
             body: Final = _refusal_body(rejection)
             if body_released is None:
                 _ = self.wfile.write(_head("403 Forbidden", rejection, len(body)) + body)
@@ -171,13 +173,16 @@ async def _rejected_then_retried(
         await _close(handler)
 
 
+@pytest.mark.parametrize("signed", _STICKY_SIGNATURES, ids=("sagemaker", "polly"))
 @pytest.mark.parametrize("stream", (False, True), ids=("read-whole", "streamed"))
 @pytest.mark.parametrize("client", _CLIENTS)
 async def test_a_request_aws_rejects_for_its_signature_leaves_no_connection_for_a_correctly_signed_retry(
-    client: str, stream: bool, monkeypatch: pytest.MonkeyPatch
+    client: str, stream: bool, signed: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with _sagemaker_like_endpoint(_INVALID_SIGNATURE) as endpoint:
-        rejected, retried = await _rejected_then_retried(_handler(client, monkeypatch), endpoint, _WRONG_SECRET, stream)
+        rejected, retried = await _rejected_then_retried(
+            _handler(client, monkeypatch), endpoint, _WRONG_SECRET, stream, signed
+        )
 
     assert (rejected.status, retried.status) == (403, 200)
     assert _SIGNATURE_MISMATCH in rejected.text
@@ -272,15 +277,16 @@ async def test_a_connection_whose_request_aws_accepted_or_refused_for_another_re
         (403, {"x-amzn-requestid": _INVALID_SIGNATURE}, {"Authorization": _SAGEMAKER_SIGNED}, False),
         (403, {}, {"Authorization": _SAGEMAKER_SIGNED}, False),
         (400, {"x-amzn-errortype": _INVALID_SIGNATURE}, {"Authorization": _SAGEMAKER_SIGNED}, False),
+        (403, {"x-amzn-errortype": _INVALID_SIGNATURE}, {"Authorization": _POLLY_SIGNED}, True),
         (403, {"x-amzn-errortype": _INVALID_SIGNATURE}, {"Authorization": _BEDROCK_SIGNED}, False),
         (403, {"x-amzn-errortype": _INVALID_SIGNATURE}, {"Authorization": "Bearer test-token"}, False),
         (403, {"x-amzn-errortype": _INVALID_SIGNATURE}, {}, False),
     ),
 )
-def test_only_a_sagemaker_signed_request_that_aws_rejects_for_its_signature_counts_as_a_signature_rejection(
+def test_only_a_sagemaker_or_polly_request_that_aws_rejects_for_its_signature_counts_as_a_lasting_rejection(
     status_code: int, headers: Mapping[str, str], request_headers: Mapping[str, str], rejected: bool
 ) -> None:
-    assert rejects_sagemaker_signature(status_code, headers, request_headers) is rejected
+    assert rejected_signature_sticks(status_code, headers, request_headers) is rejected
 
 
 def _answer_http2_streams(listener: socket.socket, connections: "queue.SimpleQueue[int]") -> None:

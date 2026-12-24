@@ -13,7 +13,7 @@ _EventHooks: TypeAlias = Mapping[str, list[Callable[..., object]]]
 _FORBIDDEN: Final = 403
 _ERROR_TYPE_HEADER: Final = "x-amzn-errortype"
 _INVALID_SIGNATURE: Final = "InvalidSignatureException"
-_SAGEMAKER: Final = "sagemaker"
+_SERVICES_THAT_KEEP_REJECTING: Final = frozenset({"sagemaker", "polly"})
 _NO_EVENT_HOOKS: Final[_EventHooks] = MappingProxyType({})
 
 
@@ -26,18 +26,18 @@ def _signing_service(request_headers: Mapping[str, str]) -> str | None:
     return scope[3] if len(scope) == 5 else None
 
 
-def rejects_sagemaker_signature(
+def rejected_signature_sticks(
     status_code: int, response_headers: Mapping[str, str], request_headers: Mapping[str, str]
 ) -> bool:
     return (
         status_code == _FORBIDDEN
         and _header(response_headers, _ERROR_TYPE_HEADER).startswith(_INVALID_SIGNATURE)
-        and _signing_service(request_headers) == _SAGEMAKER
+        and _signing_service(request_headers) in _SERVICES_THAT_KEEP_REJECTING
     )
 
 
 def _rejected_on_http11(response: httpx.Response) -> bool:
-    return rejects_sagemaker_signature(
+    return rejected_signature_sticks(
         response.status_code, response.headers, response.request.headers
     ) and response.http_version.startswith("HTTP/1.")
 
