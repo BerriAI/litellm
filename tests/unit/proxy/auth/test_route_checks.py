@@ -5842,17 +5842,17 @@ def _configured_pass_throughs(auth: bool) -> Mapping[str, Mapping[str, object]]:
     }
 
 
-def _request_served_by(endpoint: object, route: str) -> Request:
+def _request_served_by(endpoint: object, route: str, method: str = "POST") -> Request:
     return Request(
-        {"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b"", "endpoint": endpoint}
+        {"type": "http", "method": method, "path": route, "headers": [], "query_string": b"", "endpoint": endpoint}
     )
 
 
-def _served_by_configured_pass_through(route: str) -> Request:
+def _served_by_configured_pass_through(route: str, method: str = "POST") -> Request:
     def configured_pass_through() -> None: ...
 
     setattr(configured_pass_through, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
-    return _request_served_by(configured_pass_through, route)
+    return _request_served_by(configured_pass_through, route, method)
 
 
 def _served_by_builtin_handler(route: str) -> Request:
@@ -5861,7 +5861,13 @@ def _served_by_builtin_handler(route: str) -> Request:
     return _request_served_by(builtin_handler, route)
 
 
-def _outcome_for_internal_user_key(route: str, request: Request, valid_token: UserAPIKeyAuth, auth: bool) -> str:
+def _outcome_for_internal_user_key(
+    route: str,
+    request: Request,
+    valid_token: UserAPIKeyAuth,
+    auth: bool,
+    role: LitellmUserRoles = LitellmUserRoles.INTERNAL_USER,
+) -> str:
     with (
         patch(
             "litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes",
@@ -5872,7 +5878,7 @@ def _outcome_for_internal_user_key(route: str, request: Request, valid_token: Us
         try:
             RouteChecks.non_proxy_admin_allowed_routes_check(
                 user_obj=None,
-                _user_role=LitellmUserRoles.INTERNAL_USER.value,
+                _user_role=role.value,
                 route=route,
                 request=request,
                 valid_token=valid_token,
@@ -5934,3 +5940,25 @@ def test_auth_pass_through_serving_an_llm_route_path_still_requires_its_own_gran
 
     assert ungranted.startswith("403: Key/team not allowed to access passthrough route")
     assert granted == "allowed"
+
+
+_NON_LLM_SUBPATH_OF_CONFIGURED_PASS_THROUGH: Final = "/v1/live/qa_other"
+
+
+@pytest.mark.parametrize("method", ("GET", "POST"))
+@pytest.mark.parametrize("route", _LLM_ROUTES_UNDER_CONFIGURED_PASS_THROUGHS)
+def test_admin_viewer_gets_the_same_answer_on_every_subpath_of_a_no_auth_pass_through(route: str, method: str):
+    assert not RouteChecks.is_llm_api_route(route=_NON_LLM_SUBPATH_OF_CONFIGURED_PASS_THROUGH)
+    viewer: Final = UserAPIKeyAuth(user_id="viewer", user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+
+    def status_on(path: str) -> str:
+        outcome: Final = _outcome_for_internal_user_key(
+            path,
+            _served_by_configured_pass_through(path, method),
+            viewer,
+            auth=False,
+            role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
+        )
+        return outcome.split(":", 1)[0]
+
+    assert status_on(route) == status_on(_NON_LLM_SUBPATH_OF_CONFIGURED_PASS_THROUGH)

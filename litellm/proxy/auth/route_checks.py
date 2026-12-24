@@ -426,7 +426,6 @@ class RouteChecks:
         """
         Checks if Non Proxy Admin User is allowed to access the route
         """
-        from .auth_utils import request_dispatched_to_pass_through_endpoint  # noqa: PLC0415  # import cycle
 
         # Check user has defined custom admin routes
         RouteChecks.custom_admin_only_route_check(
@@ -444,7 +443,7 @@ class RouteChecks:
                 valid_token=valid_token,
                 jwt_team_allowed_routes=RouteChecks._jwt_team_allowed_routes(valid_token=valid_token),
             )
-        elif not request_dispatched_to_pass_through_endpoint(request) and RouteChecks.is_llm_api_route(route=route):
+        elif RouteChecks._serves_builtin_llm_api_route(route=route, request=request):
             pass
         elif RouteChecks.is_info_route(route=route):
             # check if user allowed to call an info route
@@ -642,6 +641,12 @@ class RouteChecks:
             if route == _llm_passthrough_route or route.startswith(_llm_passthrough_route + "/"):
                 return True
         return RouteChecks.is_builtin_eu_jev_decision_route(route=route)
+
+    @staticmethod
+    def _serves_builtin_llm_api_route(route: str, request: Request | None) -> bool:
+        from .auth_utils import request_dispatched_to_pass_through_endpoint  # noqa: PLC0415  # import cycle
+
+        return not request_dispatched_to_pass_through_endpoint(request) and RouteChecks.is_llm_api_route(route=route)
 
     @staticmethod
     def is_builtin_eu_jev_decision_route(route: str) -> bool:
@@ -1142,7 +1147,7 @@ class RouteChecks:
                global_spend_tracking_routes (legacy explicit-allow set).
              - Else 403.
         """
-        if RouteChecks.is_llm_api_route(route=route):
+        if RouteChecks._serves_builtin_llm_api_route(route=route, request=request):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"user not allowed to access this OpenAI routes, role= {_user_role}",
