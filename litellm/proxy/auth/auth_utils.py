@@ -1533,6 +1533,16 @@ def require_proxy_allowed_route(route: str) -> None:
         )
 
 
+_PUBLIC_ROUTES: Final = TypeAdapter(tuple[str, ...])
+
+
+def _configured_public_routes(configured: object) -> tuple[str, ...]:
+    try:
+        return _PUBLIC_ROUTES.validate_python(configured or ())
+    except ValidationError:
+        return ()
+
+
 def route_in_additonal_public_routes(current_route: str):
     """
     Helper to check if the user defined public_routes on config.yaml
@@ -1563,7 +1573,7 @@ def route_in_additonal_public_routes(current_route: str):
             return False
 
         routes_defined: Final = RouteChecks.grants_reaching_route(
-            current_route, general_settings.get("public_routes", [])
+            current_route, _configured_public_routes(general_settings.get("public_routes"))
         )
 
         # Check exact match first

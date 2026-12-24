@@ -3254,6 +3254,24 @@ def test_route_in_additional_public_routes_exact_match():
         assert route_in_additonal_public_routes("/other") is False
 
 
+@pytest.mark.parametrize(
+    "malformed_public_routes",
+    ["/models*", "/spend/calculate", ["/key/generate", 5], {"/key/generate": True}],
+    ids=["wildcard_string", "plain_string", "list_with_non_string_entry", "mapping"],
+)
+@pytest.mark.parametrize("route", ["/key/generate", "/spend", "/team/new", "/models"])
+def test_route_in_additional_public_routes_malformed_value_grants_nothing(
+    malformed_public_routes: object, route: str
+) -> None:
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"public_routes": malformed_public_routes}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+    ):
+        assert route_in_additonal_public_routes(route) is False
+
+
 def test_internal_user_can_access_key_reset_spend_route():
     """
     Regression test: team admins (role=internal_user) should pass the route-level
