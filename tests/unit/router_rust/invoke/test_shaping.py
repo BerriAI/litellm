@@ -210,11 +210,14 @@ async def test_a_request_endpoint_marks_the_attempt_as_client_chosen(key: str) -
     assert call.kwargs[DISABLE_WORKLOAD_IDENTITY_PARAM] is True
 
 
-@pytest.mark.parametrize("sent", [{"api_base": ""}, {"api_base": None}, {"api_key": "caller-key"}, {}])
+@pytest.mark.parametrize(
+    "sent",
+    [{"api_base": "", "api_key": "caller-key"}, {"base_url": None, "api_key": "caller-key"}, {"api_key": "caller-key"}, {}],
+)
 @pytest.mark.asyncio
 async def test_a_request_without_its_own_endpoint_leaves_the_attempt_unmarked(sent: dict[str, object]) -> None:
     host: Final = ScriptedHost()
-    core: Final = rust_core(host, model_list=[_deployment(api_base=_CONFIGURED)], num_retries=0)
+    core: Final = rust_core(host, model_list=[_deployment()], num_retries=0)
 
     await complete(core, **sent)
 

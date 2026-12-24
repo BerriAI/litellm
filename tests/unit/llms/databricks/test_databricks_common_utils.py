@@ -414,3 +414,33 @@ def test_a_request_without_its_own_api_base_still_runs_on_the_env_oauth_token(
 
     assert model_call.calls.last.request.headers["Authorization"] == f"Bearer minted-at-{_ADMIN_WORKSPACE}"
     assert [call.request.url for call in _env_oauth_m2m.calls] == [f"{_ADMIN_WORKSPACE}/oidc/v1/token"]
+
+
+@pytest.mark.parametrize(
+    ("call", "path", "body"),
+    [
+        (
+            partial(litellm.completion, model="databricks/databricks-claude-sonnet-5-5", messages=_MESSAGES),
+            "/serving-endpoints/chat/completions",
+            _CHAT_RESPONSE,
+        ),
+        (
+            partial(litellm.embedding, model="databricks/databricks-gte-large-en", input="hi"),
+            "/serving-endpoints/embeddings",
+            _EMBEDDING_RESPONSE,
+        ),
+    ],
+)
+def test_a_call_with_its_own_api_key_never_runs_the_env_oauth_exchange(
+    call: partial[object],
+    path: str,
+    body: dict[str, object],
+    _env_oauth_m2m: responses.RequestsMock,
+    respx_mock: respx.MockRouter,
+) -> None:
+    model_call: Final = respx_mock.post(f"{_CALLER_HOST}{path}").respond(json=body)
+
+    call(api_base=_CALLER_BASE, api_key=_CALLER_TOKEN)
+
+    assert model_call.calls.last.request.headers["Authorization"] == f"Bearer {_CALLER_TOKEN}"
+    assert [sent.request.url for sent in _env_oauth_m2m.calls] == []
