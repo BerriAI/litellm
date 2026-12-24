@@ -88,9 +88,9 @@ def _json_object_caller_instructions(request: object, base_instructions: str) ->
 
 def _input_items(request_input: object) -> tuple[object, ...] | None:
     match request_input:
-        case str():
+        case str() if request_input:
             return ({"role": "user", "content": request_input},)
-        case Sequence():
+        case Sequence() if request_input:
             return tuple(_OBJECT_LIST.validate_python(request_input))
         case _:
             return None

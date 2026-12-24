@@ -875,6 +875,7 @@ class _ForwardedRequest(TypedDict):
 
 _FORWARDED_REQUEST: Final = TypeAdapter(_ForwardedRequest)
 _OBJECT_DICTS: Final = TypeAdapter(list[dict[str, object]])
+_OBJECT_DICT: Final = TypeAdapter(dict[str, object])
 
 
 _CITY_QUESTION: Final = "Paris is the capital of France. Return the city and country."
@@ -1014,6 +1015,45 @@ def test_json_object_compact_request_with_a_string_input_sends_it_as_one_user_me
         {"role": "developer", "content": _JSON_INSTRUCTION},
         {"role": "user", "content": _CITY_QUESTION},
     ]
+
+
+@pytest.mark.usefixtures("chatgpt_token_dir")
+def test_json_object_request_with_an_empty_input_reaches_the_codex_backend_unchanged() -> None:
+    upstream: Final = _completed_codex_upstream('{"city": "Paris", "country": "France"}')
+
+    litellm.responses(
+        model="chatgpt/gpt-6.1-sol",
+        instructions=_JSON_INSTRUCTION,
+        input=[],
+        text={"format": {"type": "json_object"}},
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream))),
+    )
+
+    forwarded: Final = _FORWARDED_REQUEST.validate_json(upstream.call_args.args[0].content)
+    assert forwarded["input"] == []
+    assert forwarded["instructions"] == f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}"
+
+
+@pytest.mark.usefixtures("chatgpt_token_dir")
+def test_json_object_compact_request_with_an_empty_string_input_reaches_the_codex_backend_unchanged() -> None:
+    upstream: Final = MagicMock(
+        return_value=httpx.Response(
+            200, json={"id": "resp_1", "object": "response.compaction", "created_at": 1, "output": []}
+        )
+    )
+    instructions: Final = f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}"
+
+    litellm.compact_responses(
+        model="chatgpt/gpt-6.1-sol",
+        instructions=instructions,
+        input="",
+        text={"format": {"type": "json_object"}},
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream))),
+    )
+
+    forwarded: Final = _OBJECT_DICT.validate_json(upstream.call_args.args[0].content)
+    assert forwarded["input"] == ""
+    assert forwarded["instructions"] == instructions
 
 
 @pytest.mark.usefixtures("chatgpt_token_dir")
