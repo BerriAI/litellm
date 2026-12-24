@@ -119,7 +119,8 @@ def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, ob
     claimed: Final = as_str_mapping(body.get("litellm_metadata"))
     if claimed is None:
         return body
-    return {**body, "litellm_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))}
+    caller: Final = LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))
+    return {**body, "litellm_metadata": {key: value for key, value in caller.items() if key != "inherited_tags"}}
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +156,7 @@ class _BatchRun:
     request_tags: tuple[str, ...]
     deadline: float
     cache_partition: str | None = None
+    enable_tag_filtering: bool = False
 
 
 @runtime_checkable
@@ -287,6 +289,11 @@ def _provider_of(model: object) -> str | None:
         return litellm.get_llm_provider(model=model)[1]
     except Exception:  # noqa: BLE001  # get_llm_provider raises on an unknown model, which means no provider
         return None
+
+
+def _requests_tag_filtering(create_request: Mapping[str, object]) -> bool:
+    override: Final = as_str_mapping(create_request.get("router_settings_override"))
+    return override is not None and override.get("enable_tag_filtering") is True
 
 
 def _validation_reason(error: ValidationError) -> str:
@@ -506,6 +513,7 @@ class LiteLLMExecutedBatchRunner:
             request_tags=tuple(request_tags or ()),
             deadline=now + self.completion_window_seconds,
             cache_partition=cache_partition,
+            enable_tag_filtering=_requests_tag_filtering(create_request),
         )
         task: Final = asyncio.create_task(self._run(run))
         _RUNNING_BATCHES.add(task)
@@ -663,6 +671,7 @@ class LiteLLMExecutedBatchRunner:
                 "model": run.model,
                 "metadata": self._row_metadata(run),
                 "disable_fallbacks": True,
+                **({"enable_tag_filtering": True} if run.enable_tag_filtering else {}),
             }
         )
         return _dump(await self._router_call(run.endpoint)(**params))

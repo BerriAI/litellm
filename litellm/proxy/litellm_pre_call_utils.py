@@ -695,7 +695,6 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     "guardrail_scan_ids",
     "guardrail_scan_metadata",
     "routing_decision",
-    "inherited_tags",
     GATEWAY_INJECTED_CACHE_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY,

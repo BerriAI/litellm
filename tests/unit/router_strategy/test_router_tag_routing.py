@@ -3691,8 +3691,10 @@ async def test_key_required_tag_no_deployment_carries_refuses_a_request_routed_b
         [_deployment("gpu", ["gpu", "fast"]), _deployment("cpu", ["cpu", "fast"])], tag_routing_prefix=""
     )
 
-    with pytest.raises(ValueError, match=RouterErrors.no_deployments_with_tag_routing.value):
+    with pytest.raises(ValueError, match=RouterErrors.no_deployments_with_tag_routing.value) as refused:
         await _pool_for_request(router, _batch_row_request(["&tpu"], ["fast"], shape))
+
+    assert "'&tpu'" in str(refused.value)
 
 
 @pytest.mark.asyncio()
@@ -3706,3 +3708,18 @@ async def test_provider_metadata_inherited_tags_never_override_the_stamped_polic
     }
 
     assert await _pool_for_request(router, request_kwargs) == {"gpu", "cpu"}
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("shape", ["row_litellm_metadata", "routing_request_tags"])
+@pytest.mark.parametrize(("match_any", "expected"), [(False, {"gpu"}), (True, {"gpu", "cpu"})])
+async def test_key_plain_tags_constrain_a_request_routed_by_its_own_tags_only_under_strict_matching(
+    shape: str, match_any: bool, expected: set[str]
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[_deployment("gpu", ["gpu", "fast"]), _deployment("cpu", ["cpu", "fast"])],
+        enable_tag_filtering=True,
+        tag_filtering_match_any=match_any,
+    )
+
+    assert await _pool_for_request(router, _batch_row_request(["gpu"], ["fast"], shape)) == expected
