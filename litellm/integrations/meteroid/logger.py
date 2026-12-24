@@ -15,7 +15,10 @@ from litellm.integrations.meteroid.settings import configured_params, resolve_se
 from litellm.integrations.meteroid.sync_flusher import SyncFlusher
 from litellm.integrations.meteroid.usage import customer_of, identities_before_call, usage_of
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.litellm_core_utils.internal_call_metadata import logged_event_key
+from litellm.litellm_core_utils.internal_call_metadata import (
+    is_unbilled_non_inference_call_from_params,
+    logged_event_key,
+)
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # factory stub leaves params untyped
     get_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # factory stub leaves params untyped
@@ -179,11 +182,19 @@ class MeteroidLogger(CustomBatchLogger):
             return
         self._batch_flush_task = asyncio.get_running_loop().create_task(self.flush_queue(skip_if_flushing=True))
 
-    def _usage_of(self, kwargs: Mapping[str, object]) -> tuple[QueuedCall, ...]:
-        """The call's usage to send, none for a call LiteLLM answered from its own cache: the provider charged
-        nothing. Meteroid names the customer, and says why when it bills nothing."""
+    def _usage_of(self, kwargs: Mapping[str, object], response_obj: object) -> tuple[QueuedCall, ...]:
+        """The call's usage to send. None for a call LiteLLM answered from its own cache, or for a read of a
+        stored response, which reports the usage its create already billed: the provider charged nothing.
+        Meteroid names the customer, and says why when it bills nothing."""
         payload: Final = as_str_mapping(kwargs.get("standard_logging_object"))
         if payload is None or payload.get("cache_hit") is True:
+            return ()
+        call_type: Final = kwargs.get("call_type")
+        if is_unbilled_non_inference_call_from_params(
+            call_type if isinstance(call_type, str) else None,
+            as_str_mapping(kwargs.get("litellm_params")),
+            response_obj,
+        ):
             return ()
         logged_id: Final = payload.get("litellm_call_id") or kwargs.get("litellm_call_id") or payload.get("id")
         if not isinstance(logged_id, str) or not logged_id:
@@ -205,7 +216,7 @@ class MeteroidLogger(CustomBatchLogger):
         self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
         try:
-            calls: Final = self._usage_of(kwargs)
+            calls: Final = self._usage_of(kwargs, response_obj)
             if not calls:
                 return
             if not self._flush_task_is_alive():
@@ -222,7 +233,7 @@ class MeteroidLogger(CustomBatchLogger):
         if not _is_sync_call(kwargs):
             return
         try:
-            self.sync_flusher.put(self._usage_of(kwargs))
+            self.sync_flusher.put(self._usage_of(kwargs, response_obj))
         except Exception:  # noqa: BLE001  # logging must never break the request path
             verbose_logger.exception("Meteroid: failed to queue a call's usage")
 

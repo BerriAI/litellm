@@ -4,7 +4,8 @@ import json
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Coroutine, Iterator, Mapping
+from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping
+from concurrent.futures import Future
 
 import httpx
 import pytest
@@ -28,7 +29,7 @@ from litellm.litellm_core_utils.litellm_logging import (
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy._types import ProxyException
 from litellm.proxy.common_utils.callback_lifecycle import close_proxy_callbacks
-from litellm.integrations.meteroid.settings import resolve_settings
+from litellm.integrations.meteroid.settings import configured_params, resolve_settings
 from litellm.types.integrations.meteroid import (
     SETTINGS_REFRESH_SECONDS,
     CustomerSource,
@@ -148,12 +149,60 @@ async def _log(logger: MeteroidLogger, call_id: str, customer: str = "acme", sta
 
 
 def _queue(logger: MeteroidLogger, call_id: str) -> None:
-    logger._enqueue(logger._usage_of(_logged(call_id)))
+    logger._enqueue(logger._usage_of(_logged(call_id), None))
+
+
+def _customer_sources_by_call(batches: Iterable[Batch]) -> Iterator[tuple[str, str]]:
+    for batch in batches:
+        yield from ((call["litellm_call_id"], batch.headers["meteroid-customer-from"]) for call in batch.calls)
+
+
+def _sent_call_ids(meteroid: Meteroid) -> list[str]:
+    return [call["litellm_call_id"] for call in chain.from_iterable(batch.calls for batch in meteroid.batches)]
+
+
+class _InlineExecutor:
+    """Runs LiteLLM's sync success logging in the calling thread, so a test sees it done when the call returns."""
+
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        future: Final = Future[object]()
+        future.set_result(fn(*args, **kwargs))
+        return future
+
+
+def _proxy_meteroid_logger() -> MeteroidLogger:
+    return next(callback for callback in litellm.callbacks if isinstance(callback, MeteroidLogger))
+
+
+def _queued_call_count(logger: MeteroidLogger) -> int:
+    return len(logger.sync_flusher.pending)
 
 
 async def _settle(logger: MeteroidLogger) -> None:
     if logger._batch_flush_task is not None:
         await logger._batch_flush_task
+
+
+@pytest.mark.parametrize(
+    ("call_type", "response", "billed"),
+    [
+        ("aresponses", {"background": False}, True),
+        ("aget_responses", {"background": False}, False),
+        ("acancel_responses", {"background": False}, False),
+        # Its create billed nothing, so a read outside the proxy's own tracking is the only bill.
+        ("aget_responses", {"background": True}, True),
+    ],
+)
+async def test_reading_a_stored_response_does_not_bill_its_tokens_again(
+    call_type: str, response: Mapping[str, object], billed: bool
+):
+    meteroid: Final = Meteroid()
+    logger: Final = _logger(meteroid, batch_size=1)
+
+    await logger.async_log_success_event({**_logged("the-call"), "call_type": call_type}, response, None, None)
+    await _settle(logger)
+
+    assert _sent_call_ids(meteroid) == (["the-call"] if billed else [])
 
 
 async def test_a_proxied_call_sends_its_usage_and_no_content():
@@ -315,11 +364,7 @@ async def test_calls_waiting_to_be_resent_keep_the_customer_sources_they_were_lo
         await _log(logger, "after-the-change")
         await logger.flush_queue()
 
-    sent: Final = {
-        call["litellm_call_id"]: batch.headers["meteroid-customer-from"]
-        for batch in meteroid.batches[1:]
-        for call in batch.calls
-    }
+    sent: Final = dict(_customer_sources_by_call(meteroid.batches[1:]))
     assert sent == {"before-the-change": "customer_org_alias,team_id", "after-the-change": "end_user"}
     assert logger.log_queue == []
 
@@ -441,11 +486,7 @@ def test_synchronous_calls_logged_with_other_customer_sources_go_in_their_own_re
     logger.sync_flusher.put((by_team, by_end_user))
     logger.sync_flusher.drain()
 
-    sent: Final = {
-        call["litellm_call_id"]: batch.headers["meteroid-customer-from"]
-        for batch in meteroid.batches
-        for call in batch.calls
-    }
+    sent: Final = dict(_customer_sources_by_call(meteroid.batches))
     assert sent == {"by-team": "team_id", "by-end-user": "end_user"}
 
 
@@ -549,18 +590,31 @@ def test_a_request_naming_the_callback_does_not_make_it_check_calls(monkeypatch:
     assert not [callback for callback in litellm.callbacks if isinstance(callback, MeteroidLogger)]
 
 
+def _queue_calls_until_the_test_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("METEROID_API_KEY", "test-key")
+    monkeypatch.setenv("METEROID_API_BASE", "http://127.0.0.1:9")
+    monkeypatch.setenv("METEROID_FLUSH_INTERVAL", "3600")
+    monkeypatch.setattr("litellm.utils.executor", _InlineExecutor())
+
+
+def _call() -> None:
+    litellm.completion(model="openai/test-model", messages=[{"role": "user", "content": "Hello"}], mock_response="Hi")
+
+
 @pytest.mark.usefixtures("empty_callback_lists")
 def test_removed_from_the_admin_ui_after_a_call_it_is_no_callback_anymore(monkeypatch: pytest.MonkeyPatch):
     from litellm.proxy.proxy_server import ProxyConfig
 
-    monkeypatch.setenv("METEROID_API_KEY", "test-key")
-    monkeypatch.setenv("METEROID_API_BASE", "http://127.0.0.1:9")
+    _queue_calls_until_the_test_ends(monkeypatch)
     proxy_config: Final = ProxyConfig()
     proxy_config._add_callbacks_from_db_config({"litellm_settings": {"success_callback": ["meteroid"]}})
-    litellm.completion(model="openai/test-model", messages=[{"role": "user", "content": "Hello"}], mock_response="Hi")
+    _call()
+    logger: Final = _proxy_meteroid_logger()
 
     proxy_config._add_callbacks_from_db_config({"litellm_settings": {"success_callback": []}})
+    _call()
 
+    assert _queued_call_count(logger) == 1, "only the call before the removal is billed"
     assert not [
         callback
         for callback in (*litellm.logging_callback_manager.get_all_callbacks(), *litellm.input_callback)
@@ -573,16 +627,17 @@ def test_removed_from_the_admin_ui_it_still_runs_when_the_config_file_sets_it(mo
     from litellm.proxy.proxy_server import ProxyConfig
     from litellm.utils import add_configured_callback_to_specific_event
 
-    monkeypatch.setenv("METEROID_API_KEY", "test-key")
-    monkeypatch.setenv("METEROID_API_BASE", "http://127.0.0.1:9")
+    _queue_calls_until_the_test_ends(monkeypatch)
     add_configured_callback_to_specific_event("meteroid", "success")
     proxy_config: Final = ProxyConfig()
     proxy_config._add_callbacks_from_db_config({"litellm_settings": {"success_callback": ["meteroid"]}})
-    litellm.completion(model="openai/test-model", messages=[{"role": "user", "content": "Hello"}], mock_response="Hi")
+    _call()
+    logger: Final = _proxy_meteroid_logger()
 
     proxy_config._add_callbacks_from_db_config({"litellm_settings": {"success_callback": []}})
+    _call()
 
-    assert [callback for callback in litellm.callbacks if isinstance(callback, MeteroidLogger)]
+    assert _queued_call_count(logger) == 2, "the config file still bills the call after the removal"
     assert [callback for callback in litellm._async_success_callback if isinstance(callback, MeteroidLogger)]
 
 
@@ -658,6 +713,35 @@ def test_wrong_meteroid_settings_stop_the_proxy_at_startup_instead_of_serving_un
 
     with pytest.raises(CallbackSettingsError, match=reason):
         init_custom_logger_compatible_class_at_startup("meteroid", internal_usage_cache=None, llm_router=None)
+
+
+@pytest.mark.usefixtures("empty_callback_lists")
+@pytest.mark.parametrize(
+    ("meteroid_params", "reason"),
+    [
+        ({"batch_size": "many"}, "batch_size: Input should be a valid integer"),
+        ({"acces_check": "balance"}, "acces_check: Extra inputs are not permitted"),
+        ("balance", "meteroid_params, value: Input should be a valid dictionary"),
+    ],
+)
+def test_wrong_meteroid_params_stop_the_proxy_at_startup(
+    monkeypatch: pytest.MonkeyPatch, meteroid_params: object, reason: str
+):
+    monkeypatch.setenv("METEROID_API_KEY", "mtr_from_env")
+    monkeypatch.setattr(litellm, "meteroid_params", meteroid_params)
+
+    with pytest.raises(CallbackSettingsError, match=reason):
+        init_custom_logger_compatible_class_at_startup("meteroid", internal_usage_cache=None, llm_router=None)
+
+
+def test_a_misspelled_meteroid_param_is_named_without_its_value(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "meteroid_params", {"api_kye": "mtr_secret_value"})
+
+    with pytest.raises(CallbackSettingsError) as refused:
+        configured_params()
+
+    assert "api_kye" in str(refused.value)
+    assert "mtr_secret_value" not in str(refused.value)
 
 
 @pytest.mark.parametrize(

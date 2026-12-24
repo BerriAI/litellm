@@ -2,10 +2,9 @@
 
 import os
 import re
-from collections.abc import Mapping
 from typing import Final, get_args
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
@@ -32,12 +31,20 @@ _ACCESS_CHECK_VALUES: Final = "off, balance, balance:<currency> or feature:<feat
 
 
 def configured_params() -> MeteroidInitParams:
+    """A value of the wrong type or an unknown key stops the proxy at startup: ignored, a misspelled
+    ``access_check`` would leave calls unchecked."""
     configured: Final = litellm.meteroid_params
-    if isinstance(configured, MeteroidInitParams):
-        return configured
-    if isinstance(configured, Mapping):
+    if configured is None:
+        return MeteroidInitParams()
+    try:
         return MeteroidInitParams.model_validate(configured)
-    return MeteroidInitParams()
+    except ValidationError as error:
+        # Without the inputs: a misspelled key's value can be the API key.
+        problems: Final = "; ".join(
+            f"{'.'.join(str(part) for part in problem['loc']) or 'value'}: {problem['msg']}"
+            for problem in error.errors(include_input=False, include_url=False)
+        )
+        raise CallbackSettingsError(f"Meteroid: wrong meteroid_params, {problems}") from error
 
 
 def _secret(configured: str | None, env_var: str) -> str | None:
