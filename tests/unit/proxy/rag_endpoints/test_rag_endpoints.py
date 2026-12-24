@@ -576,7 +576,17 @@ def test_rag_ingest_refuses_a_caller_credential_name_the_admin_did_not_opt_in(
 @pytest.mark.parametrize(
     "user_role, status", [(LitellmUserRoles.PROXY_ADMIN, 200), (LitellmUserRoles.INTERNAL_USER, 400)]
 )
-def test_rag_ingest_lets_only_a_proxy_admin_name_a_stored_credential(user_role: LitellmUserRoles, status: int) -> None:
+@pytest.mark.parametrize(
+    "named_credential",
+    [
+        {"litellm_credential_name": "admin-openai"},
+        {"litellm_embedding_config": {"litellm_credential_name": "admin-openai"}},
+    ],
+    ids=["top-level", "embedding-config"],
+)
+def test_rag_ingest_lets_only_a_proxy_admin_name_a_stored_credential(
+    user_role: LitellmUserRoles, status: int, named_credential: dict[str, object]
+) -> None:
     caller: Final = UserAPIKeyAuth(user_id="credential-caller", user_role=user_role)
     aingest_patch, registry_patch = _patched_ingest_boundary(
         None,
@@ -588,7 +598,7 @@ def test_rag_ingest_lets_only_a_proxy_admin_name_a_stored_credential(user_role: 
         with aingest_patch as mock_aingest, registry_patch, _patched_prisma_client(None):
             response: Final = TestClient(app).post(
                 "/v1/rag/ingest",
-                **_ingest_form({"custom_llm_provider": "openai", "litellm_credential_name": "admin-openai"}),
+                **_ingest_form({"custom_llm_provider": "openai", **named_credential}),
             )
     finally:
         app.dependency_overrides = original_overrides
@@ -597,7 +607,8 @@ def test_rag_ingest_lets_only_a_proxy_admin_name_a_stored_credential(user_role: 
     if status != 200:
         mock_aingest.assert_not_awaited()
         return
-    assert mock_aingest.await_args.kwargs["ingest_options"]["vector_store"]["litellm_credential_name"] == "admin-openai"
+    forwarded: Final = mock_aingest.await_args.kwargs["ingest_options"]["vector_store"]
+    assert {key: forwarded[key] for key in named_credential} == named_credential
 
 
 def test_rag_ingest_caller_credential_name_suppresses_team_provider_credentials(client_team_a):

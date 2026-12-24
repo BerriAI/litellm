@@ -728,10 +728,11 @@ def test_a_request_body_cannot_name_a_stored_credential_without_an_admin_opt_in(
         )
 
 
-def test_the_proxy_wide_opt_in_lets_a_request_body_name_any_stored_credential() -> None:
+@pytest.mark.parametrize("credential_name", ["team-b-key", "os.environ/team-b-key"])
+def test_the_proxy_wide_opt_in_lets_a_request_body_name_any_stored_credential(credential_name: str) -> None:
     assert (
         is_request_body_safe(
-            request_body={"model": "unpinned", "litellm_credential_name": "team-b-key"},
+            request_body={"model": "unpinned", "litellm_credential_name": credential_name},
             general_settings={"allow_client_side_credentials": True},
             llm_router=_credential_router(("unpinned", {})),
             model="unpinned",

@@ -768,7 +768,7 @@ _BANNED_REQUEST_BODY_PARAMS: Final[tuple[str, ...]] = (
 _SECRET_REFERENCE_PREFIXES: Final[tuple[str, ...]] = ("os.environ/", OIDC_SECRET_REFERENCE_PREFIX)
 _SECRET_RESOLVING_PARAMS: Final[frozenset[str]] = frozenset(
     (*_BANNED_REQUEST_BODY_PARAMS, *_ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE, *clientside_credential_keys)
-)
+) - {STORED_CREDENTIAL_PARAM}
 
 
 def _reject_secret_references(body: Mapping[str, object]) -> None:
@@ -1356,6 +1356,22 @@ def _fallbacks_only(extra_body: Mapping[str, object]) -> Mapping[str, object]:
 
 def _stored_credential_name_only(params: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({key: value for key, value in params.items() if key == STORED_CREDENTIAL_PARAM})
+
+
+def _without_stored_credential_name(params: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({key: value for key, value in params.items() if key != STORED_CREDENTIAL_PARAM})
+
+
+def without_stored_credential_names(params: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            key: _without_stored_credential_name(nested)
+            if key in _NESTED_CONFIG_KEYS and (nested := _coerce_metadata_to_dict(value)) is not None
+            else value
+            for key, value in params.items()
+            if key != STORED_CREDENTIAL_PARAM
+        }
+    )
 
 
 def names_a_stored_credential(params: Mapping[str, object]) -> bool:
