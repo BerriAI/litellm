@@ -244,7 +244,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
     Object.entries(mapped).forEach(([key, value]) => {
       setValue(key, value);
     });
-  }, [guardrailData, guardrailProviderSpecificParams, setValue]);
+  }, [guardrailData, setValue]);
 
   const resetToolPermissionEditor = useCallback(() => {
     if (guardrailData?.litellm_params?.guardrail === "tool_permission") {

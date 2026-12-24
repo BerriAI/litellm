@@ -1,8 +1,9 @@
 import * as networking from "@/components/networking";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import GuardrailInfoView from "./guardrail_info";
+import { populateGuardrailProviderMap } from "./guardrail_info_helpers";
 
 vi.mock("@/components/networking", () => ({
   getGuardrailInfo: vi.fn(),
@@ -83,4 +84,29 @@ it("saves the admin's own edit to a setting that was also added elsewhere", asyn
   const edits = { "Severity threshold": "4", "Sampling rate": "7" };
   const saved = await saveWhileChangedElsewhere({}, { sampling_rate: 9 }, edits);
   expect(saved).toEqual({ severity_threshold: 4, sampling_rate: 7 });
+});
+
+it("keeps a value typed before the page's own field list arrives", async () => {
+  const rate = { description: "Sampling rate", required: false, type: "number", default_value: 5 };
+  const providerParams = { openai_moderation: { streaming_sampling_rate: rate } };
+  populateGuardrailProviderMap({ openai_moderation: { ui_friendly_name: "OpenAI Moderation" } });
+  const pageList = Promise.withResolvers<typeof providerParams>();
+  vi.mocked(networking.getGuardrailProviderSpecificParams)
+    .mockReset()
+    .mockReturnValueOnce(pageList.promise)
+    .mockResolvedValue(providerParams);
+  vi.mocked(networking.getGuardrailUISettings).mockResolvedValue(UI_SETTINGS);
+  const guardrail = stored({});
+  const litellmParams = { guardrail: "openai_moderation", optional_params: { streaming_sampling_rate: 7 } };
+  vi.mocked(networking.getGuardrailInfo).mockResolvedValue({ ...guardrail, litellm_params: litellmParams });
+  const user = userEvent.setup({ delay: null });
+  render(<GuardrailInfoView guardrailId="123" onClose={vi.fn()} onDeleted={vi.fn()} accessToken="123" isAdmin />);
+  await user.click(await screen.findByText("Settings"));
+  await user.click(await screen.findByText("Edit Settings"));
+
+  const input = await screen.findByPlaceholderText("Sampling rate");
+  expect(input).toHaveValue(7);
+  fireEvent.change(input, { target: { value: "9" } });
+  await act(async () => pageList.resolve(providerParams));
+  expect(screen.getByPlaceholderText("Sampling rate")).toHaveValue(9);
 });
