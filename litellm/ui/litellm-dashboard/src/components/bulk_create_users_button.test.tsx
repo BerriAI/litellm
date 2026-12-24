@@ -84,7 +84,7 @@ describe("BulkCreateUsersButton", () => {
     ];
     const csv = rows.map((cells) => `${cells.join(separator)}\n`).join("");
 
-    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const fileInput = screen.getByLabelText(/drag and drop your csv file here/i);
     fireEvent.change(fileInput, { target: { files: [new File([csv], "users.csv", { type: "text/csv" })] } });
 
     expect(await screen.findByText("alice@example.com")).toBeInTheDocument();

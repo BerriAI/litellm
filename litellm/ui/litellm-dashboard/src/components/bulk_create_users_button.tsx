@@ -124,7 +124,7 @@ const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCre
       return;
     }
 
-    Papa.parse(file, {
+    const parseConfig: Papa.ParseLocalConfig<unknown, File> = {
       complete: (results) => {
         // Check if file is empty
         if (!results.data || results.data.length === 0) {
@@ -282,7 +282,8 @@ const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCre
       },
       header: false,
       delimiter: headerRowDelimiter,
-    });
+    };
+    Papa.parse(file, parseConfig);
   };
 
   const handleFileInputChange = (event: React.ChangeEvent<HTMLInputElement>) => {
