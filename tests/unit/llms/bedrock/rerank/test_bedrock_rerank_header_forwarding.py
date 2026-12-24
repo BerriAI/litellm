@@ -465,50 +465,49 @@ def test_bedrock_rerank_signs_with_sigv4_even_when_bedrock_api_key_is_set(monkey
     )
 
 
+def _recording_rerank_client(sent: list[httpx.Request]) -> HTTPHandler:
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=bedrock_rerank_response)
+
+    client = HTTPHandler()
+    client.client = httpx.Client(transport=httpx.MockTransport(handle))
+    return client
+
+
 def test_bedrock_rerank_refuses_a_call_whose_only_credential_is_an_api_key():
-    client = HTTPHandler()
+    sent: list[httpx.Request] = []
 
-    with patch.object(client, "post", return_value=_rerank_http_response()) as mock_post:
-        with pytest.raises(litellm.BadRequestError, match="does not accept a Bedrock API key"):
-            litellm.rerank(
-                model="bedrock/cohere.rerank-v3-5:0",
-                query=test_query,
-                documents=test_documents,
-                client=client,
-                aws_region_name="us-east-1",
-                api_key="caller-token",
-            )
-
-    assert mock_post.call_count == 0
-
-
-def test_bedrock_rerank_signs_a_call_carrying_an_api_key_and_aws_keys_with_its_keys():
-    client = HTTPHandler()
-
-    with patch.object(client, "post", return_value=_rerank_http_response()) as mock_post:
+    with pytest.raises(litellm.BadRequestError, match="does not accept a Bedrock API key"):
         litellm.rerank(
             model="bedrock/cohere.rerank-v3-5:0",
             query=test_query,
             documents=test_documents,
-            client=client,
+            client=_recording_rerank_client(sent),
             aws_region_name="us-east-1",
             api_key="caller-token",
-            aws_access_key_id="caller-key-id",
-            aws_secret_access_key="caller-secret",
         )
 
-    assert mock_post.call_args.kwargs["headers"]["Authorization"].startswith(
-        "AWS4-HMAC-SHA256 Credential=caller-key-id/"
+    assert sent == []
+
+
+def test_bedrock_rerank_signs_a_call_carrying_an_api_key_and_aws_keys_with_its_keys():
+    sent: list[httpx.Request] = []
+
+    litellm.rerank(
+        model="bedrock/cohere.rerank-v3-5:0",
+        query=test_query,
+        documents=test_documents,
+        client=_recording_rerank_client(sent),
+        aws_region_name="us-east-1",
+        api_key="caller-token",
+        aws_access_key_id="caller-key-id",
+        aws_secret_access_key="caller-secret",
     )
 
-
-def _rerank_http_response() -> Mock:
-    response = Mock()
-    response.status_code = 200
-    response.text = json.dumps(bedrock_rerank_response)
-    response.json = lambda: json.loads(response.text)
-    response.raise_for_status = lambda: None
-    return response
+    assert [request.headers["authorization"].split("/")[0] for request in sent] == [
+        "AWS4-HMAC-SHA256 Credential=caller-key-id"
+    ]
 
 
 @pytest.mark.asyncio
