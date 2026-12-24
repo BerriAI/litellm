@@ -486,6 +486,27 @@ describe("TeamSSOSettings", () => {
     );
   });
 
+  it("should still offer and save permissions when the settings response has no permission list", async () => {
+    const { field_schema: _fieldSchema, ...responseWithoutPermissionList } = mockSettingsResponse;
+    mockGetDefaultTeamSettings.mockResolvedValue(responseWithoutPermissionList);
+    mockUpdateDefaultTeamSettings.mockResolvedValue({ settings: responseWithoutPermissionList.values });
+
+    renderWithProviders(<TeamSSOSettings {...defaultProps} />);
+
+    await userEvent.click(await screen.findByRole("button", { name: /Edit Settings/i }));
+    await userEvent.click(screen.getByRole("combobox", { name: "Team Member Permissions" }));
+    await userEvent.click(await screen.findByRole("option", { name: "/key/delete" }));
+    await userEvent.keyboard("{Escape}");
+    await userEvent.click(screen.getByRole("button", { name: /Save Changes/i }));
+
+    await waitFor(() =>
+      expect(mockUpdateDefaultTeamSettings).toHaveBeenCalledWith(
+        "test-token",
+        expect.objectContaining({ team_member_permissions: ["/key/generate", "/key/update", "/key/delete"] }),
+      ),
+    );
+  });
+
   // --- Save ---
 
   it("should save settings and show success notification", async () => {

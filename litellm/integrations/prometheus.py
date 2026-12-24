@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
 import litellm
-from litellm._internal_context import with_service_target
+from litellm._internal_context import is_tool_error_answered_to_model, with_service_target
 from litellm._logging import print_verbose, verbose_logger
 from litellm.caching.redis_batch import active_request_redis_batches
 from litellm.constants import (
@@ -60,6 +60,8 @@ from litellm.litellm_core_utils.batch_utils import (
     job_to_charge_once,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    CONTENT_FILTER_REASONS,
+    as_str_mapping,
     finite_cost,
     float_of,
     get_litellm_metadata_from_kwargs,
@@ -72,6 +74,7 @@ from litellm.litellm_core_utils.core_helpers import (
     without,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import is_registered_custom_provider
+from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.service_tier_utils import (
     get_service_tier_from_standard_logging_payload,
     normalize_requested_service_tier,
@@ -100,6 +103,7 @@ from litellm.types.integrations.prometheus import (
     sanitize_prometheus_label_value,
     validate_prometheus_deployment_and_latency_caller_identity,
 )
+from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, committed_budget_spend_of_row
 from litellm.types.proxy.carried_budget_state import (
     CommittedBudgetSpend,
@@ -112,9 +116,11 @@ from litellm.types.proxy.carried_budget_state import (
 from litellm.types.utils import (
     PROMPT_QUOTING_ROUTING_DECISION_FIELDS,
     CallTypes,
+    ModelResponse,
     StandardLoggingGuardrailInformation,
     StandardLoggingPayload,
     StandardLoggingZeroCostDiagnostic,
+    TextCompletionResponse,
 )
 
 if TYPE_CHECKING:
@@ -758,6 +764,31 @@ def _success_has_no_payload_by_design(kwargs: Mapping[str, object], response_obj
     )
 
 
+def _choice_filter_reason(choice: object) -> str | None:
+    fields: Final = as_str_mapping(getattr(choice, "provider_specific_fields", None)) or MappingProxyType({})
+    reasons: Final = (
+        fields.get("block_reason"),
+        fields.get("native_finish_reason"),
+        getattr(choice, "finish_reason", None),
+    )
+    return next((reason for reason in reasons if isinstance(reason, str) and reason in CONTENT_FILTER_REASONS), None)
+
+
+def _incomplete_reason(details: object) -> object:
+    fields: Final = as_str_mapping(details)
+    return getattr(details, "reason", None) if fields is None else fields.get("reason")
+
+
+def _provider_filter_reason(response: object) -> str | None:
+    match response:
+        case ModelResponse() | TextCompletionResponse():
+            return next(filter(None, map(_choice_filter_reason, response.choices)), None)
+        case ResponsesAPIResponse() if _incomplete_reason(response.incomplete_details) == "content_filter":
+            return "content_filter"
+        case _:
+            return None
+
+
 def _latency_per_output_token(
     *,
     is_stream: bool,
@@ -1377,6 +1408,15 @@ class PrometheusLogger(CustomLogger):
                     "(missing_pricing_key, pricing_not_applied, cost_calculation_error, unpriced_bedrock_arn)"
                 ),
                 labelnames=self.get_labels_for_metric("litellm_zero_cost_requests_total"),
+            )
+
+            self.litellm_provider_filtered_responses_total = self._counter_factory(
+                name="litellm_provider_filtered_responses_total",
+                documentation=(
+                    "Successful responses whose output the provider's content filter blocked or cut short, "
+                    "by the provider's finish or block reason (content_filter when it gives no known one)"
+                ),
+                labelnames=self.get_labels_for_metric("litellm_provider_filtered_responses_total"),
             )
 
             self.litellm_spend_capture_rate = self._gauge_factory(
@@ -2228,6 +2268,14 @@ class PrometheusLogger(CustomLogger):
             enum_values=enum_values,
             label_context=label_context,
         )
+        if not standard_logging_payload.get("cache_hit") and not is_unbilled_non_inference_call_from_params(
+            standard_logging_payload.get("call_type"), as_str_mapping(kwargs.get("litellm_params")), response_obj
+        ):
+            self._increment_provider_filtered_responses_metric(
+                reason=_provider_filter_reason(response_obj),
+                enum_values=enum_values,
+                label_context=label_context,
+            )
 
         # input, output, total token metrics
         self._increment_token_metrics(
@@ -2870,6 +2918,26 @@ class PrometheusLogger(CustomLogger):
         )
         self.litellm_zero_cost_requests_total.labels(**labels).inc()
 
+    def _increment_provider_filtered_responses_metric(
+        self,
+        reason: str | None,
+        enum_values: UserAPIKeyLabelValues,
+        label_context: PrometheusLabelFactoryContext,
+    ) -> None:
+        if reason is None:
+            return
+        labels: Final = prometheus_label_factory(
+            supported_enum_labels=self.get_labels_for_metric("litellm_provider_filtered_responses_total"),
+            enum_values=enum_values,
+            label_context=label_context,
+        )
+        counter: Final = self.litellm_provider_filtered_responses_total
+        filled: Final = {
+            label: reason if label == PROVIDER_FILTER_REASON_LABEL else value for label, value in labels.items()
+        }
+        series: Final = counter if not filled and not isinstance(counter, _LabeledMetric) else counter.labels(**filled)
+        series.inc()
+
     def set_spend_capture_rate(self, api_provider: str, capture_rate: float | None) -> None:
         labels: Final = prometheus_label_factory(
             supported_enum_labels=self.get_labels_for_metric("litellm_spend_capture_rate"),
@@ -3330,6 +3398,8 @@ class PrometheusLogger(CustomLogger):
                     )
                 ),
             )
+            if is_tool_error_answered_to_model(kwargs.get("exception")):
+                self._increment_mcp_tool_call_metrics(standard_logging_payload, enum_values, 0)
             PrometheusLogger._inc_labeled_counter(
                 self,
                 self.litellm_llm_api_failed_requests_metric,

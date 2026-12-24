@@ -53,6 +53,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     is_present_non_string,
     is_unhashable_value_behind,
     sanitize_input_schema_for_anthropic,
+    thinking_block_without_text_offset,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     RemoteMedia,
@@ -166,6 +167,7 @@ from ..common_utils import (
     disables_thinking,
     drop_clear_thinking_edits_for_model,
     eager_input_streaming_flag,
+    is_claude_code_attribution_block,
     is_malformed_billing_header,
     process_anthropic_headers,
     refusal_params,
@@ -2795,12 +2797,14 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         """
         return False
 
-    def _strips_billing_metadata(self, text: object) -> bool:
+    def _strips_billing_metadata(self, text: object, *, leads_system: bool) -> bool:
         if not isinstance(text, str):
             return False
         if self.should_strip_billing_metadata():
-            return text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
-        return self.should_strip_malformed_billing_metadata() and is_malformed_billing_header(text)
+            return is_claude_code_attribution_block(text) or (
+                leads_system and text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+            )
+        return leads_system and self.should_strip_malformed_billing_metadata() and is_malformed_billing_header(text)
 
     def translate_system_message(self, messages: list[AllMessageValues]) -> list[AnthropicSystemMessageContent]:
         """
@@ -2808,7 +2812,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
         Removes system message from the original list and returns a new list of anthropic system message content.
         When should_strip_billing_metadata() is True, x-anthropic-billing-header blocks that lead the system
-        prompt are dropped. A later block that starts with the prefix is the caller's own text and stays.
+        prompt are dropped, and so is Claude Code's own billing header wherever it sits. Any other later
+        block that starts with the prefix is the caller's own text and stays.
         """
         system_prompt_indices: Final[list[int]] = []
         anthropic_system_message_list: Final[list[AnthropicSystemMessageContent]] = []
@@ -2819,8 +2824,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 if isinstance(system_message_block["content"], str):
                     if not system_message_block["content"].strip():
                         continue
-                    if not anthropic_system_message_list and self._strips_billing_metadata(
-                        system_message_block["content"]
+                    if self._strips_billing_metadata(
+                        system_message_block["content"], leads_system=not anthropic_system_message_list
                     ):
                         continue
                     anthropic_system_message_content = AnthropicSystemMessageContent(
@@ -2836,10 +2841,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                         is_blank_text = not text_value.strip() if isinstance(text_value, str) else not text_value
                         if _content.get("type") == "text" and is_blank_text:
                             continue
-                        if (
-                            not anthropic_system_message_list
-                            and _content.get("type") == "text"
-                            and self._strips_billing_metadata(text_value)
+                        if _content.get("type") == "text" and self._strips_billing_metadata(
+                            text_value, leads_system=not anthropic_system_message_list
                         ):
                             continue
                         anthropic_system_message_content = AnthropicSystemMessageContent(
@@ -4010,7 +4013,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             if "refusal" in refusal_fields:
                 json_mode_message.refusal = refusal_fields["refusal"]
             if thinking_blocks:
-                json_mode_message.thinking_blocks = thinking_blocks
+                json_mode_message.thinking_blocks = cast(  # cast-ok: the same blocks minus text_offset
+                    "list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]",
+                    [thinking_block_without_text_offset(block) for block in thinking_blocks],
+                )
                 json_mode_message.reasoning_content = reasoning_content
             _message = json_mode_message
 

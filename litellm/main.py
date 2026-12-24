@@ -192,6 +192,7 @@ from litellm.llms.bedrock.common_utils import (
     deployment_model_info,
     for_bedrock_json_tool_retry,
     is_bedrock_service_tier_rejection,
+    requests_native_output,
     without_bedrock_route_prefix,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, http2_enabled
@@ -3746,12 +3747,37 @@ def _buffered_stream_fallback(
 
 def _native_output_attempt_timeout(
     ctx: CompletionDispatchContext, fallback: NativeOutputFallback | None
-) -> float | str | httpx.Timeout | None:
+) -> float | httpx.Timeout | None:
     if fallback is None:
         return ctx.timeout
     retry_timeout: Final = ctx.timeout_for_optional_params(fallback.optional_params)
     ctx.logging.record_applied_timeout(retry_timeout)
     return retry_timeout
+
+
+def _complete_bedrock_mantle(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    requested_params: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(ctx.optional_params)
+
+    def mantle_attempt(fallback: NativeOutputFallback | None) -> NativeOutputAttemptResult:
+        if fallback is None:
+            return _complete_with_provider_config(ctx)
+        return _complete_with_provider_config(
+            replace(
+                ctx,
+                optional_params=dict(fallback.optional_params),
+                litellm_params=dict(fallback.litellm_params),
+                timeout=_native_output_attempt_timeout(ctx, fallback),
+            )
+        )
+
+    return call_with_native_output_fallback(
+        mantle_attempt,
+        partial(_native_output_fallback, ctx, requested_params, dict(ctx.litellm_params))
+        if requests_native_output(requested_params)
+        else None,
+        ctx.model,
+        logging_obj=ctx.logging,
+    )
 
 
 def _complete_bedrock_with_signed_thinking_retry(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
@@ -4509,28 +4535,30 @@ def _bridge_params_with_chat_names_for_converse_fields(
     }
 
 
-def _chat_params_refused_after_bridging_to_converse(
+def _top_p_converse_refuses_after_a_responses_call(
     chat_params: Mapping[str, object],
+    provider_params: Mapping[str, object],
     *,
     model: str,
-    custom_llm_provider: str,
-    api_base: str | None,
+    routing_kwargs: Mapping[str, object],
     deployment_model_info: Mapping[str, object] | None,
-) -> frozenset[str]:
+) -> bool:
     from litellm.llms.bedrock.responses.transformation import is_kimi_k3
-    from litellm.responses.main import native_responses_dispatch
 
     if chat_params.get("top_p") is None or not is_kimi_k3(model):
-        return frozenset()
-    dispatch: Final = native_responses_dispatch(
-        f"{custom_llm_provider}/{model}", custom_llm_provider, deployment_model_info, api_base
+        return False
+    route: Final = bedrock_route_for_request(
+        model,
+        {**chat_params, **provider_params},
+        tuple(drop_policy(routing_kwargs).additional_drop_params),
+        deployment_model_info,
     )
-    if dispatch is not None:
-        return frozenset()
+    if route != "converse":
+        return False
     verbose_logger.warning(
         "Not sending top_p=%r for Bedrock model=%r because the Converse API refuses it.", chat_params["top_p"], model
     )
-    return frozenset({"top_p"})
+    return True
 
 
 def _responses_bridge_optional_params(
@@ -4554,14 +4582,7 @@ def _responses_bridge_optional_params(
         _bridge_params_with_chat_names_for_converse_fields(
             mapped_params,
             chat_params,
-            drop_policy(routing_kwargs).additional_drop_params
-            | _chat_params_refused_after_bridging_to_converse(
-                chat_params,
-                model=model,
-                custom_llm_provider=custom_llm_provider,
-                api_base=reached_api_base,
-                deployment_model_info=deployment_model_info,
-            ),
+            drop_policy(routing_kwargs).additional_drop_params,
         )
         if custom_llm_provider == "bedrock"
         else mapped_params
@@ -4722,7 +4743,7 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "xai": _complete_with_provider_config,
             "groq": _complete_with_provider_config,
             "opencode_go": _complete_with_provider_config,
-            "bedrock_mantle": _complete_with_provider_config,
+            "bedrock_mantle": _complete_bedrock_mantle,
             "a2a": _complete_with_provider_config,
             "gigachat": _complete_with_provider_config,
             "sap": _complete_sap,
@@ -5424,7 +5445,7 @@ def completion(
             )
             else cast(list[str] | None, kwargs.get("allowed_openai_params"))  # cast-ok: read from untyped kwargs
         )
-        optional_param_args: Final[Mapping[str, object]] = {
+        requested_param_args: Final[Mapping[str, object]] = {
             "functions": functions,
             "function_call": function_call,
             "temperature": temperature,
@@ -5472,6 +5493,19 @@ def completion(
             "allowed_openai_params": allowed_openai_params,
             "base_model": base_model,
         }
+        optional_param_args: Final[Mapping[str, object]] = (
+            {**requested_param_args, "top_p": None}
+            if skip_responses_api_bridge
+            and custom_llm_provider == "bedrock"
+            and _top_p_converse_refuses_after_a_responses_call(
+                requested_param_args,
+                provider_params,
+                model=model,
+                routing_kwargs=routing_kwargs,
+                deployment_model_info=deployment_model_info,
+            )
+            else requested_param_args
+        )
         provider_reasoning_effort: Final = reasoning_effort_with_summary_alias(
             resolved_reasoning_effort,
             provider_params,
