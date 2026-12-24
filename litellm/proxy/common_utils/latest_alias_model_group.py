@@ -165,6 +165,8 @@ def _tails_name_one_model(first: tuple[str, ...], second: tuple[str, ...], first
 
 
 def _same_model_name(first: str, second: str) -> bool:
+    if first == second:
+        return True
     first_tokens: Final = _name_tokens(first)
     second_tokens: Final = _name_tokens(second)
     return any(
@@ -213,9 +215,11 @@ def _serves_latest_alias_target(serving: _ServingModel, model: str) -> bool:
     alias: Final = _model_segments(_without_providers(model))
     hosted: Final = (f"{provider}/{_without_providers(model)}" for provider in providers if provider is not None)
     targets: Final = frozenset(
-        _target_model(alias, target) for name in (model, *hosted) if (target := _cost_map_model(name, None))
+        _target_model(alias, target)
+        for name in (model, *hosted)
+        if (target := _cost_map_model(name, _provider_of(name, None)))
     )
-    return any(_names_any(identity, targets) for identity in identified)
+    return not targets or any(_names_any(identity, targets) for identity in identified)
 
 
 def latest_alias_counted_models(model: str, llm_router: RegistryReader | None, team_id: str | None) -> tuple[str, ...]:

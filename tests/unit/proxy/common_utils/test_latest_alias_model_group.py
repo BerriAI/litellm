@@ -1241,3 +1241,33 @@ def test_a_latest_name_served_by_a_model_named_only_by_its_tier_word_is_not_coun
     )
     router: Final = litellm.Router(model_list=[{"model_name": alias, "litellm_params": {"model": served, "api_key": "k"}}])
     assert latest_alias_counted_models(alias, router, None) == (alias,)
+
+
+def _cost_map_aliases() -> tuple[tuple[str, str], ...]:
+    expanded: Final = (expand_model_latest_alias(name) for name in litellm.model_cost)
+    return tuple((pair[0], pair[1]) for pair in expanded if len(pair) == 2)
+
+
+@pytest.mark.parametrize("deployment", ["the versioned model", "the alias itself"])
+def test_every_cost_map_alias_served_by_its_own_model_counts_against_its_versioned_model(deployment: str) -> None:
+    uncounted: Final = tuple(
+        alias
+        for alias, versioned in _cost_map_aliases()
+        if versioned
+        not in latest_alias_counted_models(
+            alias,
+            litellm.Router(
+                model_list=[
+                    {
+                        "model_name": alias,
+                        "litellm_params": {
+                            "model": versioned if deployment == "the versioned model" else alias,
+                            "api_key": "k",
+                        },
+                    }
+                ]
+            ),
+            None,
+        )
+    )
+    assert uncounted == ()
