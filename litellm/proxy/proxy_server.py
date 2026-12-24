@@ -503,6 +503,7 @@ from litellm.llms.openai.live.handler import LiveAttach, LiveProviderFrameGate
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+from litellm.llms.xai.common_utils import xai_served_model
 from litellm.messages.dispatch import messages_target
 from litellm.proxy._lazy_features import attach_lazy_features, reserve_lazy_slot
 from litellm.proxy._types import *
@@ -17119,11 +17120,15 @@ def _tokenizer_base_model(deployment: _TokenCountDeployment) -> str | None:
     return base_model.split("/", 1)[-1]
 
 
-def _token_count_settings_model(deployment: _TokenCountDeployment, request_model: str) -> tuple[str, str | None]:
+def _token_count_settings_model(
+    deployment: _TokenCountDeployment, request_model: str, xai_model: str | None
+) -> tuple[str, str | None]:
     params: Final = deployment.get("litellm_params", {})
     base_model: Final = _deployment_base_model(deployment)
     if base_model is not None:
         return base_model, None
+    if xai_model is not None:
+        return xai_model, None
     model: Final = _non_empty_str(params.get("model"))
     if model is None:
         return request_model, None
@@ -17414,6 +17419,12 @@ def _deployment_served_model(
     model, provider = resolved
     served_by: Final = "xai" if _is_xai_api_base(_deployment_api_base(deployment, responses_request)) else provider
     return f"{served_by}/{model}"
+
+
+def _xai_count_model(served_model: str | None) -> str | None:
+    served_by, _, model = (served_model or "").partition("/")
+    served_as: Final = xai_served_model(model)
+    return f"xai/{served_as}" if served_by == "xai" and served_as != model else None
 
 
 def _is_xai_api_base(api_base: str | None) -> bool:
@@ -17995,7 +18006,11 @@ async def _count_request_tokens(
     deployment_view: Final = _TOKEN_COUNT_DEPLOYMENT.validate_python(
         deployment or count_route.usable_deployment() or {}
     )
-    cost_map_row: Final = await asyncify(cost_map_entry)(*_token_count_settings_model(deployment_view, request.model))
+    served_model: Final = _deployment_served_model(deployment_view, request.model, responses_request)
+    xai_model: Final = _xai_count_model(served_model)
+    cost_map_row: Final = await asyncify(cost_map_entry)(
+        *_token_count_settings_model(deployment_view, request.model, xai_model)
+    )
     settings: Final = await asyncify(resolve_token_count_settings)(
         configured=deployment_view.get("model_info", {}),
         default=cost_map_row,
@@ -18167,7 +18182,7 @@ async def _count_request_tokens(
     )
     provider_carries_tools: Final = sends_function_tools(count_tools if counted_chat is None else counted_chat.tools)
     openai_model: Final = deployment_openai_model(deployment_view)
-    template_model: Final = openai_model or _deployment_base_model(deployment_view) or model_to_use
+    template_model: Final = openai_model or _deployment_base_model(deployment_view) or xai_model or model_to_use
     tool_section: Final = chat_template_tool_section(template_model)
     strict_by_default: Final = (
         native_responses
@@ -18184,14 +18199,10 @@ async def _count_request_tokens(
     sent_tool_choice: Final = (
         host_tool_choice
         if isinstance(host_tool_choice, (str, Mapping))
-        and not _xai_tool_choice_off_xai(
-            template_model, tool_section, _deployment_served_model(deployment_view, request.model, responses_request)
-        )
+        and not _xai_tool_choice_off_xai(template_model, tool_section, served_model)
         else None
     )
-    host_omits_tools: Final = _host_omits_tools(
-        tool_section, _deployment_served_model(deployment_view, request.model, responses_request), host_tool_choice
-    )
+    host_omits_tools: Final = _host_omits_tools(tool_section, served_model, host_tool_choice)
     counted_carries_tools: Final = provider_carries_tools and not host_omits_tools
     chat_params: Final[Mapping[str, JsonValue]] = (
         counted_chat.params

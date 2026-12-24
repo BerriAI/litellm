@@ -4744,6 +4744,93 @@ async def test_a_custom_deployment_name_counts_like_the_base_model_it_names(
     )
 
 
+# xAI answers its retired grok-3 and grok-4 names with grok-4.3
+# (https://docs.x.ai/developers/migration/may-15-retirement), and POST /v1/chat/completions billed 194 prompt tokens for
+# grok-4-1-fast-reasoning, grok-4-0709, grok-3-mini, grok-4-1-fast-reasoning-latest and grok-4.3 alike on 2026-12-23
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retired_name",
+    [
+        {"model": "xai/grok-4-1-fast-reasoning"},
+        {"model": "xai/grok-4-fast-non-reasoning"},
+        {"model": "xai/grok-4-0709"},
+        {"model": "xai/grok-3-mini"},
+        {"model": "grok-4-1-fast-reasoning-latest", "custom_llm_provider": "xai"},
+        {"model": "openai/grok-4", "api_base": "https://api.x.ai/v1"},
+    ],
+    ids=["grok-4-1", "grok-4-fast", "grok-4-0709", "grok-3-mini", "custom-provider-alias", "openai-compatible"],
+)
+@pytest.mark.parametrize("tools", [(), (_GET_WEATHER,), _THREE_TOOLS, (_FILL_FORM,)])
+@pytest.mark.parametrize("tool_choice", [None, "required"])
+@pytest.mark.parametrize("responses", [False, True])
+async def test_an_xai_deployment_on_a_retired_name_counts_like_the_grok_4_3_xai_serves_for_it(
+    monkeypatch: pytest.MonkeyPatch,
+    retired_name: dict[str, object],
+    tools: tuple[dict[str, object], ...],
+    tool_choice: str | None,
+    responses: bool,
+):
+    async def count(litellm_params: dict[str, object]) -> int:
+        monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _single_deployment_router(litellm_params, {}))
+        counted: Final = await count_request_tokens(
+            request=TokenCountRequest(
+                model="counted",
+                messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+                tools=list(tools) or None,
+                tool_choice=tool_choice if tools else None,
+            ),
+            responses_request={"model": "counted", "input": "What is the weather in Paris?"} if responses else None,
+        )
+        return counted.total_tokens
+
+    api_base: Final = _NATIVE_RESPONSES_BASE[_XAI_GROK_4_3]
+
+    assert await count({"api_base": api_base, **retired_name}) == await count(
+        {"model": _XAI_GROK_4_3, "api_base": api_base}
+    )
+
+
+# xAI answers its retired grok-3 and grok-4 names with grok-4.3
+# (https://docs.x.ai/developers/migration/may-15-retirement), and POST /v1/tokenize-text returned the same token ids for
+# grok-4-1-fast-reasoning, grok-3 and grok-4.3 on 2026-12-23
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retired_name", ["xai/grok-4-1-fast-reasoning", "xai/grok-3"])
+@pytest.mark.parametrize("tools", [(), (_GET_WEATHER,), _THREE_TOOLS])
+async def test_an_xai_deployment_on_a_retired_name_has_xai_tokenize_the_grok_4_3_prompt_under_its_own_name(
+    monkeypatch: pytest.MonkeyPatch, retired_name: str, tools: tuple[dict[str, object], ...]
+) -> None:
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+
+    async def count(model: str) -> tuple[JSONResponse | dict[str, JsonValue], bytes]:
+        deployment: Final = {"model_name": "grok", "litellm_params": {"model": model, "api_key": "k"}}
+        monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=[deployment]))
+        monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        request: Final = _json_request(
+            {
+                "model": "grok",
+                "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+                **({"tools": list(tools)} if tools else {}),
+            },
+            "python-httpx/0.28.1",
+        )
+        with respx.mock:
+            route: Final = respx.post("https://api.x.ai/v1/tokenize-text").mock(return_value=_xai_token_ids(7))
+            response: Final = await anthropic_count_tokens(request, Response(), UserAPIKeyAuth())
+        return response, route.calls.last.request.content
+
+    retired_response, retired_sent = await count(retired_name)
+    served_response, served_sent = await count(_XAI_GROK_4_3)
+
+    assert retired_response == served_response
+    assert json.loads(retired_sent) == {
+        "text": json.loads(served_sent)["text"],
+        "model": retired_name.removeprefix("xai/"),
+    }
+
+
 # usage.input_tokens that POST /v1/responses billed through Azure AI Foundry grok-4-1-fast-reasoning on 2026-10-29 for
 # the input "What is the weather in Paris?" with these function tools, strict left unset or sent as false or null,
 # the same on the .services.ai.azure.com and .openai.azure.com hosts

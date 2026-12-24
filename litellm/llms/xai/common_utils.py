@@ -1,3 +1,4 @@
+import re
 from collections.abc import Iterable, Mapping
 from typing import Final
 
@@ -24,6 +25,15 @@ def xai_reported_cost_in_usd(cost_in_usd_ticks: object) -> float | None:
     if cost_in_usd_ticks < 0:
         return None
     return cost_in_usd_ticks / USD_TICKS_PER_DOLLAR
+
+
+_SERVED_AS_GROK_4_3: Final = re.compile(r"grok-[34](?![.\d])")
+
+
+def xai_served_model(model: str) -> str:
+    """The model xAI answers a request for `model` with, grok-4.3 for every grok-3 and grok-4 name it retired:
+    https://docs.x.ai/developers/migration/may-15-retirement"""
+    return "grok-4.3" if _SERVED_AS_GROK_4_3.match(model) else model
 
 
 class XAIModelInfo(BaseLLMModelInfo):
