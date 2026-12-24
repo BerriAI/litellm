@@ -5554,6 +5554,8 @@ def prepare_config_models(
     model_list: Sequence[dict[str, object]],  # mutable-ok: out-param, each entry is prepared in place
     *,
     capability_limit: int | None,
+    raw_model_list: Sequence[Mapping[str, object]] = (),
+    set_only_by_the_db: frozenset[str] | None = None,
 ) -> None:
     validate_auto_router_capability_limits(model_list, limit=capability_limit)
     for model in model_list:
@@ -5562,6 +5564,8 @@ def prepare_config_models(
         validate_deployment_complexity_router_placement(model)
         validate_deployment_access_windows(model)
         pin_complexity_router_model_id(model)
+    if set_only_by_the_db is not None:
+        pin_ids_of_config_models_reading_unset_references(model_list, raw_model_list, set_only_by_the_db)
 
 
 def resolve_config_model_plugins(
@@ -5600,31 +5604,98 @@ def config_model_is_active_for_environment(model: Mapping[str, object]) -> bool:
         return False
 
 
-def config_models_by_id(
-    model_list: Iterable[Mapping[str, object]], *, hashed_as: Sequence[Mapping[str, object]] | None = None
-) -> Mapping[str, Mapping[str, object]]:
-    models: Final = tuple(model_list)
+def config_models_by_id(model_list: Iterable[Mapping[str, object]]) -> Mapping[str, Mapping[str, object]]:
     return MappingProxyType(
         {
-            config_model_id(id_source): copy.deepcopy(model)
-            for model, id_source in zip(models, hashed_as or models, strict=True)
+            config_model_id(model): copy.deepcopy(model)
+            for model in model_list
             if config_model_is_active_for_environment(model)
         }
     )
 
 
-def _with_references_only_the_db_sets(
+def pin_ids_of_config_models_reading_unset_references(
+    model_list: Sequence[dict[str, object]],  # mutable-ok: out-param, model_info is stamped in place
+    raw_model_list: Sequence[Mapping[str, object]],
+    set_only_by_the_db: frozenset[str],
+) -> None:
+    unset: Final = tuple(
+        _names_unset_without_the_db(model, raw_model, set_only_by_the_db)
+        for model, raw_model in zip(model_list, raw_model_list, strict=True)
+    )
+    as_booted: Final = tuple(
+        _config_model_id_with_references(model, raw_model, names, keep_references=False)
+        for model, raw_model, names in zip(model_list, raw_model_list, unset, strict=True)
+    )
+    shared: Final = frozenset(model_id for model_id in as_booted if as_booted.count(model_id) > 1)
+    for model, raw_model, names, model_id in zip(model_list, raw_model_list, unset, as_booted, strict=True):
+        if names:
+            _pin_config_model_id(
+                model,
+                _config_model_id_with_references(model, raw_model, names, keep_references=True)
+                if model_id in shared
+                else model_id,
+            )
+
+
+def _names_unset_without_the_db(
     model: Mapping[str, object], raw_model: Mapping[str, object], set_only_by_the_db: frozenset[str]
-) -> Mapping[str, object]:
-    raw_params: Final = _str_keyed(raw_model.get("litellm_params")) or {}
-    kept: Final = {
-        key: value
-        for key, value in raw_params.items()
-        if isinstance(value, str)
-        and value.startswith(_SECRET_REFERENCE_PREFIX)
-        and value.removeprefix(_SECRET_REFERENCE_PREFIX) in set_only_by_the_db
-    }
-    return {**model, "litellm_params": {**(_str_keyed(model.get("litellm_params")) or {}), **kept}}
+) -> frozenset[str]:
+    references: Final = _secret_references(
+        "litellm_params", raw_model.get("litellm_params"), model.get("litellm_params")
+    )
+    return frozenset(name for name, is_set in references if not is_set or name in set_only_by_the_db)
+
+
+def _config_model_id_with_references(
+    model: Mapping[str, object], raw_model: Mapping[str, object], names: frozenset[str], *, keep_references: bool
+) -> str:
+    return config_model_id(
+        {
+            **model,
+            "litellm_params": _with_references(
+                raw_model.get("litellm_params"), model.get("litellm_params"), names, keep_references
+            ),
+        }
+    )
+
+
+def _pin_config_model_id(
+    model: dict[str, object],  # mutable-ok: out-param, model_info is stamped in place
+    model_id: str,
+) -> None:
+    model_info: Final = _str_keyed(model.get("model_info")) or {}
+    if model_info.get("id") is not None:
+        return
+    model["model_info"] = {**model_info, "id": model_id}  # rebind-ok: out-param, model_info is stamped in place
+
+
+def _with_references(raw: object, resolved: object, names: frozenset[str], keep: bool, depth: int = 0) -> object:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        return resolved
+    if isinstance(raw, str) and raw.startswith(_SECRET_REFERENCE_PREFIX):
+        if raw.removeprefix(_SECRET_REFERENCE_PREFIX) not in names or resolved == raw:
+            return resolved
+        return raw if keep else None
+    raw_mapping: Final = _str_keyed(raw)
+    resolved_mapping: Final = _str_keyed(resolved)
+    if raw_mapping is not None and resolved_mapping is not None:
+        return {
+            key: _with_references(raw_mapping.get(key), value, names, keep, depth + 1)
+            for key, value in resolved_mapping.items()
+        }
+    raw_items: Final = _list_entries(raw)
+    resolved_items: Final = _list_entries(resolved)
+    if raw_items is None or resolved_items is None or len(raw_items) != len(resolved_items):
+        return resolved
+    return [
+        _with_references(raw_item, resolved_item, names, keep, depth + 1)
+        for raw_item, resolved_item in zip(raw_items, resolved_items, strict=True)
+    ]
+
+
+def _list_entries(value: object) -> tuple[object, ...] | None:
+    return _CONFIG_ENTRIES.validate_python(value) if isinstance(value, list) else None
 
 
 _CONFIG_MODEL_FIELDS: Final = frozenset({"model_name", "litellm_params", "model_info"})
@@ -8276,7 +8347,15 @@ class ProxyConfig:
         model_list: Final = config.get("model_list", None)
         if model_list:
             router_params["model_list"] = model_list
-            prepare_config_models(model_list, capability_limit=_license_check.auto_router_capability_limit())
+            bucket_reload: Final = ProxyStartupEvent.bucket_config_reload_enabled()
+            prepare_config_models(
+                model_list,
+                capability_limit=_license_check.auto_router_capability_limit(),
+                raw_model_list=_CONFIG_MODEL_LIST.validate_python(self._bucket_config_read.get("model_list") or ())
+                if bucket_reload
+                else (),
+                set_only_by_the_db=frozenset() if bucket_reload else None,
+            )
         config_models: Final[Mapping[str, Mapping[str, object]]] = (
             config_models_by_id(model_list or ())
             if ProxyStartupEvent.bucket_config_reload_enabled()
@@ -8694,7 +8773,6 @@ class ProxyConfig:
 
         ## CONFIG MODELS ##
         if ProxyStartupEvent.bucket_config_reload_enabled():
-            await self._resolve_bucket_config_against_db_environment()
             return _remove_deployments_outside(
                 llm_router, frozenset(combined_id_list) | frozenset(self._config_models_on_router)
             )
@@ -8849,6 +8927,7 @@ class ProxyConfig:
                 "Proceeding with model loading using cached/empty config.",
                 str(e),
             )
+        await self._resolve_bucket_config_against_db_environment()
 
         try:
             # new_models is None when _get_models_from_db failed (transient DB error).
@@ -9744,17 +9823,17 @@ class ProxyConfig:
     async def _resolve_bucket_config_against_db_environment(self) -> None:
         bucket_name: Final = os.environ.get("LITELLM_CONFIG_BUCKET_NAME")
         object_key: Final = os.environ.get("LITELLM_CONFIG_BUCKET_OBJECT_KEY")
-        if bucket_name is None or object_key is None:
+        if bucket_name is None or object_key is None or not ProxyStartupEvent.bucket_config_reload_enabled():
             return
         db_environment: Final = self._db_environment_values()
         if not self._bucket_config_accepted or db_environment == self._bucket_config_db_environment:
             return
-        await self._reload_bucket_config_content(
+        if await self._reload_bucket_config_content(
             self._bucket_config_accepted, location=_bucket_config_location(bucket_name, object_key)
-        )
-        self._bucket_config_db_environment = db_environment
+        ):
+            self._bucket_config_db_environment = db_environment
 
-    async def _reload_bucket_config_content(self, content: Mapping[str, object], *, location: str) -> None:
+    async def _reload_bucket_config_content(self, content: Mapping[str, object], *, location: str) -> bool:
         environment_before: Final = MappingProxyType(dict(os.environ))
         environment_before_db: Final = self._environment_before_db
         db_environment_keys: Final = self._db_environment_keys
@@ -9762,12 +9841,13 @@ class ProxyConfig:
         premium_before: Final = premium_user
         upload: Final = self._prepared_bucket_config(content, location=location)
         if upload is not None and await self._apply_bucket_config(upload):
-            return
+            return True
         _restore_environment(_changed_keys(environment_before, os.environ), environment_before)
         self._environment_before_db = environment_before_db
         self._db_environment_keys = db_environment_keys
         _license_check.license_str, _license_check.airgapped_license_data = license_before
         _set_premium_user(premium_before)
+        return False
 
     def _with_general_settings_in_use(self, content: Mapping[str, object]) -> Mapping[str, object]:
         at_start: Final = self._bucket_config_at_start
@@ -9875,15 +9955,13 @@ class ProxyConfig:
             resolved: Final = _RESOLVED_CONFIG.validate_python(self._check_for_os_environ_vars(config=dict(raw)))
             os.environ.update(reapplied)
             model_list: Final = _CONFIG_MODEL_LIST.validate_python(resolved.get("model_list") or [])
-            prepare_config_models(model_list, capability_limit=_license_check.auto_router_capability_limit())
-            raw_model_list: Final = _CONFIG_MODEL_LIST.validate_python(raw.get("model_list") or [])
-            models: Final = config_models_by_id(
+            prepare_config_models(
                 model_list,
-                hashed_as=tuple(
-                    _with_references_only_the_db_sets(model, raw_model, set_only_by_the_db)
-                    for model, raw_model in zip(model_list, raw_model_list, strict=True)
-                ),
+                capability_limit=_license_check.auto_router_capability_limit(),
+                raw_model_list=_CONFIG_MODEL_LIST.validate_python(raw.get("model_list") or ()),
+                set_only_by_the_db=set_only_by_the_db,
             )
+            models: Final = config_models_by_id(model_list)
             deployments: Final = MappingProxyType(
                 {
                     model_id: config_model_deployment(model_id, model, config_file_path=self._config_models_file_path)
