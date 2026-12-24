@@ -97,6 +97,7 @@ from litellm.llms.base_llm.base_utils import (
 )
 from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, BaseConfig, BaseLLMException
 from litellm.llms.bedrock.chat.converse_to_openai import as_json_object
+from litellm.llms.bedrock.chat.document_cache_points import place_document_cache_points
 from litellm.llms.bedrock.chat.tool_result_images import place_tool_result_images
 from litellm.llms.bedrock.chat.tool_use_ids import with_mistral_tool_use_ids
 from litellm.llms.bedrock.common_utils import (
@@ -3321,21 +3322,26 @@ class AmazonConverseConfig(BaseConfig):
 
         try:
             bedrock_messages: Final = list(
-                with_mistral_tool_use_ids(
-                    place_tool_result_images(
-                        await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
-                            messages=messages,
-                            model=capability_model,
-                            deployment_model=model,
-                            model_info=model_info,
-                            llm_provider="bedrock_converse",
-                            user_continue_message=litellm_params.pop("user_continue_message", None),
-                            base_model=self._deployment_base_model(_DEPLOYMENT_PARAMS.validate_python(litellm_params)),
-                            drop_params=litellm.drop_params is True or litellm_params.get("drop_params") is True,
+                place_document_cache_points(
+                    with_mistral_tool_use_ids(
+                        place_tool_result_images(
+                            await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
+                                messages=messages,
+                                model=capability_model,
+                                deployment_model=model,
+                                model_info=model_info,
+                                llm_provider="bedrock_converse",
+                                user_continue_message=litellm_params.pop("user_continue_message", None),
+                                base_model=self._deployment_base_model(
+                                    _DEPLOYMENT_PARAMS.validate_python(litellm_params)
+                                ),
+                                drop_params=litellm.drop_params is True or litellm_params.get("drop_params") is True,
+                            ),
+                            capability_model,
                         ),
                         capability_model,
                     ),
-                    capability_model,
+                    _data,
                 )
             )
         except TypeError as error:
@@ -3489,21 +3495,26 @@ class AmazonConverseConfig(BaseConfig):
         ## TRANSFORMATION ##
         try:
             bedrock_messages: Final[list[MessageBlock]] = list(
-                with_mistral_tool_use_ids(
-                    place_tool_result_images(
-                        _bedrock_converse_messages_pt(
-                            messages=messages,
-                            model=capability_model,
-                            deployment_model=model,
-                            model_info=model_info,
-                            llm_provider="bedrock_converse",
-                            user_continue_message=litellm_params.pop("user_continue_message", None),
-                            base_model=self._deployment_base_model(_DEPLOYMENT_PARAMS.validate_python(litellm_params)),
-                            drop_params=litellm.drop_params is True or litellm_params.get("drop_params") is True,
+                place_document_cache_points(
+                    with_mistral_tool_use_ids(
+                        place_tool_result_images(
+                            _bedrock_converse_messages_pt(
+                                messages=messages,
+                                model=capability_model,
+                                deployment_model=model,
+                                model_info=model_info,
+                                llm_provider="bedrock_converse",
+                                user_continue_message=litellm_params.pop("user_continue_message", None),
+                                base_model=self._deployment_base_model(
+                                    _DEPLOYMENT_PARAMS.validate_python(litellm_params)
+                                ),
+                                drop_params=litellm.drop_params is True or litellm_params.get("drop_params") is True,
+                            ),
+                            capability_model,
                         ),
                         capability_model,
                     ),
-                    capability_model,
+                    _data,
                 )
             )
         except TypeError as error:
