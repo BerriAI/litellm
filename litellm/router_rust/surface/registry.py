@@ -2592,6 +2592,10 @@ class HostRegistry(HostModelInfo):
         resolved["custom_llm_provider"] = (
             deployment.litellm_params.custom_llm_provider or (model.split("/")[0] if "/" in model else None) or "openai"
         )
+        from litellm.utils import names_unloaded_credential
+
+        if names_unloaded_credential(deployment.litellm_params.model_dump(exclude_none=True)):
+            return {**resolved, "litellm_credential_name": credential_name}
         return resolved
 
     # -- routable names ---------------------------------------------------------------------------
