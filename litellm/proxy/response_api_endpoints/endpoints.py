@@ -118,7 +118,6 @@ from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_RESERVED_METADATA_FIELDS,
     add_guardrails_from_policy_engine,
     client_pricing_fields_stripped_for,
-    global_then_key_alias_target,
     is_chat_completions_body,
     request_routing_metadata,
     should_auto_drop_params_for_agentic_cli,
@@ -2369,22 +2368,23 @@ async def _caller_router_settings(user_api_key_dict: UserAPIKeyAuth) -> Mapping[
     return EMPTY_MAPPING if settings is None else settings
 
 
-async def _pre_call_model_group_alias_target(
-    model: str, router_settings: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, llm_router: "Router | None"
-) -> str:
+async def _router_settings_alias_after_pre_call(
+    admitted: Mapping[str, object],
+    router_settings: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    llm_router: "Router | None",
+) -> Mapping[str, object]:
+    # HTTP's pre-call applies this alias after the team, key and global aliases. The socket's pre-call runs without
+    # the router, so the same step follows it here, on the model those aliases leave.
     if llm_router is None:
-        return model
+        return admitted
     target: Final = await resolve_per_request_model_group_alias(
-        requested_model=global_then_key_alias_target(model, user_api_key_dict),
+        requested_model=admitted.get("model"),
         router_settings=router_settings,
         user_api_key_dict=user_api_key_dict,
         llm_router=llm_router,
     )
-    # The socket's pre-call applies the global and key aliases again to whatever it is handed, while HTTP's pre-call
-    # applies them before this hop only, so a target they would remap stays on the hop auth already checked.
-    if target is None or global_then_key_alias_target(target, user_api_key_dict) != target:
-        return model
-    return target
+    return admitted if target is None else {**admitted, "model": target}
 
 
 async def _enforce_responses_ws_first_frame_model_auth(
@@ -3028,12 +3028,9 @@ async def _responses_websocket_session(
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
             )
-        served_model: Final = await _pre_call_model_group_alias_target(
-            routed_model, router_settings, user_api_key_dict, llm_router
-        )
         if not _is_response_create(first_message):
             await _release_admission_budget_hold(user_api_key_dict)
-        base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data={**data, "model": served_model})
+        base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
         (
             data,
             litellm_logging_obj,
@@ -3051,6 +3048,9 @@ async def _responses_websocket_session(
             user_api_base=user_api_base,
             route_type="_aresponses_websocket",
             skip_guardrails=True,
+        )
+        admitted: Final = await _router_settings_alias_after_pre_call(
+            data, router_settings, user_api_key_dict, llm_router
         )
     except RateLimitError as e:
         await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
@@ -3077,11 +3077,11 @@ async def _responses_websocket_session(
     unfinished_turn: Final = asyncio.Event()
     relay_crashed: Final = asyncio.Event()
     routed_data: Final = dict(
-        data,
-        **_socket_trace_id(data),
+        admitted,
+        **_socket_trace_id(admitted),
         user_api_key_dict=user_api_key_dict,
         responses_ws_frame_guard=_responses_ws_frame_guard(
-            data, user_api_key_dict, proxy_logging_obj, refused_turns.add
+            admitted, user_api_key_dict, proxy_logging_obj, refused_turns.add
         ),
         responses_ws_on_unfinished_turn=unfinished_turn.set,
         responses_ws_socket_model_names=(resolved_model,),
