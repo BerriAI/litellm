@@ -173,10 +173,36 @@ async def test_a_name_that_is_already_in_use_is_a_proxy_admins_to_approve(
         transport="http",
         access_groups=["srv"] if running == "group" else None,
     )
-    monkeypatch.setattr(global_mcp_server_manager, "registry", {} if running is None else {"other": other})
+    monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {} if running is None else {"other": other})
     monkeypatch.setattr(litellm, "public_mcp_servers", public)
 
     assert await _refusal(_submitted(), _holder(READ, DECIDE)) == ADMIN_ONLY
+
+
+@pytest.mark.parametrize("name", ["corp__api", "corp api", "corp.api", "_corp_api"])
+async def test_a_name_whose_headers_reach_another_server_is_a_proxy_admins_to_approve(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other: Final = MCPServer(server_id="other", name="corp_api", transport="http")
+    monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {"other": other})
+
+    assert await _refusal(_submitted(server_name=name), _holder(READ, DECIDE)) == ADMIN_ONLY
+
+
+async def test_a_saved_server_this_worker_has_not_loaded_is_a_proxy_admins_to_approve_beside() -> None:
+    saved: Final = {"server_id": "other", "alias": "corp_api", "server_name": None, "mcp_access_groups": None}
+
+    async def query_raw(_query: str, asked: object) -> list[object]:
+        return [saved] if isinstance(asked, str) else []
+
+    database: Final = SimpleNamespace(writer_db=SimpleNamespace(query_raw=query_raw))
+
+    with pytest.raises(HTTPException) as refused:
+        await check_role_decides(
+            database, _submitted(server_name="corp__api"), _holder(READ, DECIDE), approving=True, seen_updated_at=SEEN
+        )
+
+    assert refused.value.status_code == 403
 
 
 def test_a_role_takes_nothing_from_what_a_view_only_admin_is_shown() -> None:
