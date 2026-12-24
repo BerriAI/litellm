@@ -3276,10 +3276,11 @@ async def test_a_traced_nova_stream_reporting_all_zero_usage_rebuilds_from_dumpe
         "stream": True,
         **({"stream_options": {"include_usage": True}} if include_usage else {}),
     }
+    transport: Final = httpx.MockTransport(reply)
     chunks: Final = (
-        [chunk async for chunk in await litellm.acompletion(**request, client=AsyncHTTPHandler(transport=httpx.MockTransport(reply)))]
+        [chunk async for chunk in await litellm.acompletion(**request, client=AsyncHTTPHandler(transport=transport))]
         if async_mode
-        else list(litellm.completion(**request, client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(reply)))))
+        else list(litellm.completion(**request, client=HTTPHandler(client=httpx.Client(transport=transport))))
     )
     _, no_report_chunks = await _nova_stream(model, stream_body(_nova_stream_events(False, None)), async_mode)
 
@@ -3302,13 +3303,16 @@ async def test_a_traced_nova_stream_reporting_all_zero_usage_rebuilds_from_dumpe
         ("tool_use", True),
         ("max_tokens", True),
         ("stop_sequence", True),
+        ("model_context_window_exceeded", True),
+        ("malformed_model_output", True),
+        ("malformed_tool_use", True),
         ("guardrail_intervened", False),
         ("content_filtered", False),
     ],
 )
 @pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.asyncio
-async def test_a_nova_stream_reporting_all_zero_usage_is_estimated_only_when_the_model_finished(
+async def test_a_nova_stream_reporting_all_zero_usage_is_estimated_unless_a_filter_blocked_it(
     _aws_test_credentials: None, async_mode: bool, stop_reason: str, estimated: bool
 ) -> None:
     model, stream_body = _CONVERSE_ROUTE
