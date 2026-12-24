@@ -21,8 +21,8 @@ from litellm.cost.image.dispatch import (
     gemini_image_cost as gemini_image_generation_cost_calculator,
 )
 from litellm.llms.gemini.image_usage_transformation import transform_gemini_image_usage
-from litellm.cost.image.providers.vertex_ai import (
-    cost_calculator as vertex_image_generation_cost_calculator,
+from litellm.cost.image.dispatch import (
+    vertex_ai_image_cost as vertex_image_generation_cost_calculator,
 )
 from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.utils import (

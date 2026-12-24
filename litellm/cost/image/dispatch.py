@@ -667,17 +667,19 @@ def _unpriced_image(
     raise ValueError(f"The Rust cost core cannot price the image call reported for {custom_llm_provider}/{model}")
 
 
-def _vertex_ai_image_cost(
+def vertex_ai_image_cost(
     model: str,
     image_response: ImageResponse,
-    pricing: ModelInfo | None,
-    report_token_cost: ImageTokenCostReporter | None,
-    vertex_location: str | None,
-    service_tier: str | None,
+    model_info: ModelInfo | None = None,
+    vertex_location: str | None = None,
+    service_tier: str | None = None,
+    *,
+    report_token_cost: ImageTokenCostReporter | None = None,
 ) -> float:
-    """The cost from the Rust cost core, else from the Vertex AI calculator."""
-    from litellm.cost.image.providers.vertex_ai import cost_calculator as vertex_ai_image_cost_calculator
-
+    """A Vertex AI image generation, priced by the Rust cost core: the tokens its usage reports on the location and
+    service tier it ran on, else each returned image at the row's regional uplift, plus the search grounding fee.
+    Raises where the Python calculator this replaced raised."""
+    pricing: Final = model_info
     rust_cost: Final = _rust_first_token_image_cost(
         model,
         litellm.LlmProviders.VERTEX_AI.value,
@@ -706,14 +708,7 @@ def _vertex_ai_image_cost(
         )
         if located_cost is not None:
             return located_cost
-    return vertex_ai_image_cost_calculator(
-        model=model,
-        image_response=image_response,
-        model_info=pricing,
-        vertex_location=vertex_location,
-        service_tier=service_tier,
-        report_token_cost=report_token_cost,
-    )
+    return _unpriced_image(model, litellm.LlmProviders.VERTEX_AI.value, image_response, pricing)
 
 
 def _tencent_image_cost(
@@ -828,8 +823,13 @@ class CostCalculatorUtils:
             return model_priced_cost
         if custom_llm_provider == litellm.LlmProviders.VERTEX_AI.value:
             if isinstance(completion_response, ImageResponse):
-                return _vertex_ai_image_cost(
-                    model, completion_response, pricing, report_token_cost, vertex_location, service_tier
+                return vertex_ai_image_cost(
+                    model,
+                    completion_response,
+                    pricing,
+                    vertex_location,
+                    service_tier,
+                    report_token_cost=report_token_cost,
                 )
         elif custom_llm_provider == litellm.LlmProviders.BEDROCK.value:
             if isinstance(completion_response, ImageResponse):

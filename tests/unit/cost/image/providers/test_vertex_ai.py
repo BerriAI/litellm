@@ -11,8 +11,8 @@ from litellm.cost.chat.providers.vertex_ai_gemini import cost_per_web_search_req
 from litellm.llms.vertex_ai.image_edit.vertex_gemini_transformation import (
     VertexAIGeminiImageEditConfig,
 )
-from litellm.cost.image.providers.vertex_ai import (
-    cost_calculator as vertex_image_generation_cost_calculator,
+from litellm.cost.image.dispatch import (
+    vertex_ai_image_cost as vertex_image_generation_cost_calculator,
 )
 from litellm.types.utils import (
     ImageObject,

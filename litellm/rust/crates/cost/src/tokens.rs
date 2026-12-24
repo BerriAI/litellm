@@ -71,6 +71,16 @@ pub(crate) fn price_generic_usage<S: RowSource>(
     price_forced(source, query, kind, Rule::Generic)
 }
 
+/// `price_generic_usage` for a kind whose Python calculator also hands `generic_cost_per_token` the call's Vertex AI
+/// location, so a regional endpoint bills the row's uplift
+pub(crate) fn price_located_usage<S: RowSource>(
+    source: &S,
+    query: &TokensQuery,
+    kind: Kind,
+) -> PriceOutcome {
+    price_forced(source, query, kind, Rule::GenericAsCalled)
+}
+
 /// A token call on a row the caller passed as an override, which `cost_per_token` prices with
 /// `generic_cost_per_token` whatever the provider, handing it the call's residency and Vertex AI location
 pub(crate) fn price_override_row<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutcome {

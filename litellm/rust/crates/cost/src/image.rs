@@ -300,7 +300,7 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
         if let Some(billed) =
             token_usage(query).filter(|_| lists_a_token_rate(source, &query.header))
         {
-            return tokens::price_generic_usage(
+            return tokens::price_located_usage(
                 source,
                 &TokensQuery {
                     header: query.header.clone(),
@@ -834,6 +834,27 @@ mod tests {
             crate::receipt::PriceOutcome::Unpriced(_) => None,
         };
         assert_eq!(total, expected);
+    }
+
+    #[rstest]
+    #[case::regional(Some("us-central1"), 75.0)]
+    #[case::global(Some("global"), 50.0)]
+    #[case::unlocated(None, 50.0)]
+    fn vertex_ai_image_tokens_carry_the_regional_uplift(
+        #[case] location: Option<&str>,
+        #[case] expected: f64,
+    ) {
+        let mut query = with_usage(Provider::VertexAi, "flux", usage(10, 20));
+        query.header.basis.vertex_location = location.map(Into::into);
+        let row = crate::testing::TestRow {
+            adjustments: crate::price::Adjustments::new(
+                crate::money::Multiplier::new(1.5)
+                    .map(|factor| (crate::price::Uplift::NonGlobalEndpoint, factor)),
+            ),
+            ..unit_row(&[(Meter::TEXT_INPUT, 1.0), (Meter::TEXT_OUTPUT, 2.0)])
+        };
+        let source = TestSource::with_row("flux", row);
+        assert_eq!(crate::testing::total_of(price(&source, &query)), expected);
     }
 
     fn on_its_own_row(query: ImageQuery) -> ImageQuery {

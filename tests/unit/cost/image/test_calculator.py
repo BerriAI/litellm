@@ -67,8 +67,8 @@ def test_token_billed_image_on_a_deployments_own_prices_bills_the_same_from_rust
     monkeypatch.setattr(dispatch, "rust_image_cost", priced_by_rust)
     rust_image_receipt: Final = dispatch.rust_image_receipt
 
-    def receipt_from_rust(model: str, provider: str, facts: object, row: object = None) -> object:
-        receipt: Final = rust_image_receipt(model, provider, facts, row) if rust_enabled else None
+    def receipt_from_rust(model: str, provider: str, facts: object, row: object = None, **basis: object) -> object:
+        receipt: Final = rust_image_receipt(model, provider, facts, row, **basis) if rust_enabled else None
         rust_rows.extend([row] if receipt is not None else [])
         return receipt
 
@@ -127,8 +127,8 @@ def test_image_on_a_deployments_own_prices_bills_the_same_from_rust_and_python(
     monkeypatch.setattr(dispatch, "rust_image_cost", priced_by_rust)
     rust_image_receipt: Final = dispatch.rust_image_receipt
 
-    def receipt_from_rust(model: str, provider: str, facts: object, row: object = None) -> object:
-        receipt: Final = rust_image_receipt(model, provider, facts, row) if rust_enabled else None
+    def receipt_from_rust(model: str, provider: str, facts: object, row: object = None, **basis: object) -> object:
+        receipt: Final = rust_image_receipt(model, provider, facts, row, **basis) if rust_enabled else None
         rust_rows.extend([row] if receipt is not None else [])
         return receipt
 
