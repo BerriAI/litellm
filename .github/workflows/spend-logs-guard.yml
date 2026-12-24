@@ -37,9 +37,34 @@ jobs:
           git fetch --no-tags --depth=1 origin "$merge_base" "$HEAD_SHA"
           gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews" --paginate --slurp | jq 'add // []' > "$RUNNER_TEMP/reviews.json"
           echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
-      - name: Set up uv
+      # Inline retries instead of ./.github/actions/setup-uv-with-retries: that
+      # helper also configures the Rust build environment, which this guard does
+      # not need, and it would resolve from the checked-out base ref.
+      - name: Set up uv (attempt 1)
+        id: uv-attempt-1
         if: github.event_name == 'pull_request'
-        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
+        continue-on-error: true
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "0.10.9"
+          save-cache: false
+      - name: Wait before attempt 2
+        if: github.event_name == 'pull_request' && steps.uv-attempt-1.outcome == 'failure'
+        run: sleep 15
+      - name: Set up uv (attempt 2)
+        id: uv-attempt-2
+        if: github.event_name == 'pull_request' && steps.uv-attempt-1.outcome == 'failure'
+        continue-on-error: true
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "0.10.9"
+          save-cache: false
+      - name: Wait before attempt 3
+        if: github.event_name == 'pull_request' && steps.uv-attempt-2.outcome == 'failure'
+        run: sleep 30
+      - name: Set up uv (attempt 3)
+        if: github.event_name == 'pull_request' && steps.uv-attempt-2.outcome == 'failure'
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
           version: "0.10.9"
           save-cache: false
