@@ -3078,6 +3078,33 @@ def test_initialize_guardrail_reads_a_string_claim_list_as_one_claim(monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_clean_signer_state")
+async def test_initialize_guardrail_signs_an_empty_string_list_option_like_an_unset_one() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import initialize_guardrail
+    from litellm.types.guardrails import Guardrail, LitellmParams
+
+    empty_list_options: Final = {
+        key: ""
+        for key in ("required_claims", "optional_claims", "remove_claims", "allowed_scopes", "end_user_claim_sources")
+    }
+
+    async def signed_claims(name: str, options: Mapping[str, object]) -> Mapping[str, object]:
+        params = LitellmParams(guardrail="mcp_jwt_signer", mode="pre_mcp_call", default_on=True, **options)
+        spec: Guardrail = {"guardrail_name": name, "litellm_params": params}
+        result = await initialize_guardrail(params, spec).async_pre_call_hook(
+            user_api_key_dict=_make_user_api_key_dict(),
+            cache=MagicMock(),
+            data={"mcp_tool_name": "list_tables"},
+            call_type="call_mcp_tool",
+        )
+        assert isinstance(result, dict)
+        claims = _decode_unverified(result["extra_headers"]["Authorization"].removeprefix("Bearer "))
+        return {key: value for key, value in claims.items() if key not in ("iat", "exp", "nbf", "jti")}
+
+    assert await signed_claims("empty-strings", empty_list_options) == await signed_claims("unset", {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
 @pytest.mark.parametrize(
     ("introspection", "accepted"),
     [
