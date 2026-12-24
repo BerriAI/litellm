@@ -122,24 +122,11 @@ def _image_cache_details(
     return supplied
 
 
-def calculate_image_response_cost_from_usage(
-    model: str,
-    image_response: ImageResponse,
-    custom_llm_provider: str,
-    model_info: ModelInfo | None = None,
-    vertex_location: str | None = None,
-    service_tier: str | None = None,
-    *,
-    report_token_cost: ImageTokenCostReporter | None = None,
-    infer_full_cache_split: bool = False,
-) -> float | None:
-    """
-    Calculate image generation cost from usage metadata when available.
-
-    Returns:
-        Optional[float]: total cost from token usage, or None when usage metadata
-        is missing/incomplete and caller should fall back to flat per-image pricing.
-    """
+def normalized_image_usage(
+    image_response: ImageResponse, model_info: ModelInfo | None = None, *, infer_full_cache_split: bool = False
+) -> Usage | None:
+    """The token usage an image response is billed on, each count itemized by modality. None when the response
+    reports no usage, or the price table prices no tokens, so the caller falls back to the per-image price."""
     usage: Final = image_response.usage
     if usage is None:
         return None
@@ -214,7 +201,7 @@ def calculate_image_response_cost_from_usage(
         audio_tokens=audio_tokens,
     )
 
-    normalized_usage: Final = Usage(
+    return Usage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
@@ -222,6 +209,30 @@ def calculate_image_response_cost_from_usage(
         completion_tokens_details=completion_tokens_details,
     )
 
+
+def calculate_image_response_cost_from_usage(
+    model: str,
+    image_response: ImageResponse,
+    custom_llm_provider: str,
+    model_info: ModelInfo | None = None,
+    vertex_location: str | None = None,
+    service_tier: str | None = None,
+    *,
+    report_token_cost: ImageTokenCostReporter | None = None,
+    infer_full_cache_split: bool = False,
+) -> float | None:
+    """
+    Calculate image generation cost from usage metadata when available.
+
+    Returns:
+        Optional[float]: total cost from token usage, or None when usage metadata
+        is missing/incomplete and caller should fall back to flat per-image pricing.
+    """
+    normalized_usage: Final = normalized_image_usage(
+        image_response, model_info, infer_full_cache_split=infer_full_cache_split
+    )
+    if normalized_usage is None:
+        return None
     return calculate_image_token_cost(
         model=model,
         usage=normalized_usage,

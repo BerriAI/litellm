@@ -7,9 +7,15 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.constants import RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM
+from litellm.cost.shared.billed_usage import billed_usage
 from litellm.cost.shared.constants import IMAGE_CALL_TYPES
 from litellm.cost.shared.image_pricing import default_image_cost_calculator, prices_image_units
-from litellm.cost.shared.image_token_cost import ImageTokenCostReporter, prices_tokens, resolve_image_model_info
+from litellm.cost.shared.image_token_cost import (
+    ImageTokenCostReporter,
+    normalized_image_usage,
+    prices_tokens,
+    resolve_image_model_info,
+)
 from litellm.cost.shared.rate_keys import deployment_pricing
 from litellm.cost.shared.rust_routes import rust_image_cost, rust_returned_image_cost
 from litellm.litellm_core_utils.core_helpers import get_provider_response_headers_from_hidden_params
@@ -93,11 +99,10 @@ def _model_priced_image_cost_calculator(
         case litellm.LlmProviders.RECRAFT.value | litellm.LlmProviders.AIML.value | litellm.LlmProviders.COMETAPI.value:
             return partial(_unpriced_returned_image_cost, custom_llm_provider=custom_llm_provider)
         case litellm.LlmProviders.TENCENT.value:
-            from litellm.cost.image.providers.tencent import image_cost_calculator as tencent_image_cost_calculator
             from litellm.llms.tencent.image_generation.transformation import is_tokenhub_image_model
 
             return (
-                partial(tencent_image_cost_calculator, report_token_cost=report_token_cost)
+                partial(_tencent_image_cost, report_token_cost=report_token_cost)
                 if is_tokenhub_image_model(model)
                 else None
             )
@@ -376,6 +381,40 @@ def _fal_ai_image_cost(
         optional_params=optional_params,
         model_info=pricing,
     )
+
+
+def _rust_token_image_cost(model: str, custom_llm_provider: str, image_response: ImageResponse) -> float | None:
+    """The Rust cost core's price for a call billed on the tokens its response reports, else on each returned image."""
+    usage: Final = normalized_image_usage(image_response)
+    return rust_image_cost(
+        model,
+        custom_llm_provider,
+        {
+            "returned_images": len(image_response.data or ()),
+            **({} if usage is None else {"tokens": {"usage": billed_usage(usage), "itemized": True}}),
+        },
+    )
+
+
+def _tencent_image_cost(
+    model: str,
+    image_response: ImageResponse,
+    model_info: ModelInfo | None = None,
+    *,
+    report_token_cost: ImageTokenCostReporter | None = None,
+) -> float:
+    """The cost from the Rust cost core, else from the Tencent calculator: a deployment's own prices and a call
+    that stores its cost by token type stay there."""
+    from litellm.cost.image.providers.tencent import image_cost_calculator as tencent_image_cost_calculator
+
+    rust_cost: Final = (
+        _rust_token_image_cost(model, litellm.LlmProviders.TENCENT.value, image_response)
+        if model_info is None and report_token_cost is None
+        else None
+    )
+    if rust_cost is not None:
+        return rust_cost
+    return tencent_image_cost_calculator(model, image_response, model_info, report_token_cost=report_token_cost)
 
 
 def _model_priced_image_cost(
