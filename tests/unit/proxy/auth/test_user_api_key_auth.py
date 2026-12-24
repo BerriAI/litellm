@@ -1301,6 +1301,7 @@ async def test_a_refused_old_client_is_logged_as_a_failed_request_with_its_calle
     assert logged["original_exception"] is exc_info.value
     assert logged["error_type"] == ProxyErrorTypes.client_version_too_old
     assert logged["user_api_key_dict"].user_role == LitellmUserRoles.PROXY_ADMIN
+    assert logged["user_api_key_dict"].request_route == "/model_group/info"
 
 
 @pytest.mark.asyncio

@@ -4149,6 +4149,7 @@ async def user_api_key_auth(
         _seed_request_user_id(request_auth, request_data, request)
         version_refusal: Final = _client_version_refusal(request, route, settings)
         if version_refusal is not None:
+            request_auth.request_route = normalize_request_route(route)
             await _record_refused_request(
                 user_api_key_dict=request_auth,
                 refusal=version_refusal,
