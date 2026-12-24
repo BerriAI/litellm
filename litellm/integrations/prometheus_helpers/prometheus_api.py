@@ -4,7 +4,7 @@ Helper functions to query prometheus API
 
 import json
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Final
 
 from pydantic import TypeAdapter
@@ -136,7 +136,7 @@ async def get_daily_spend_from_prometheus(api_key: str | None) -> list[Prometheu
         raise ValueError("PROMETHEUS_URL not set please set 'PROMETHEUS_URL=<>' in .env")
 
     # Calculate the start and end dates for the last 30 days
-    end_date: Final = datetime.utcnow()
+    end_date: Final = datetime.now(timezone.utc).replace(tzinfo=None)
     start_date: Final = end_date - timedelta(days=30)
 
     # Format dates as ISO 8601 strings with UTC offset
