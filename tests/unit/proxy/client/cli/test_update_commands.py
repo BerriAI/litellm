@@ -194,39 +194,39 @@ def test_an_upgrade_step_that_outlives_its_time_limit_is_stopped_and_counts_as_f
 
 STEP_WITH_A_WORKER: Final = """
 import subprocess, sys, time
-subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]])
-time.sleep(60)
+subprocess.Popen([sys.executable, "-c", *sys.argv[1:]])
+time.sleep(120)
 """
-WORKER_HEARTBEAT: Final = """
-import pathlib, sys, time
-for beat in range(600):
-    pathlib.Path(sys.argv[1]).write_text(str(beat))
-    time.sleep(0.05)
+WORKER_HOLDING_A_LOCK: Final = """
+import fcntl, pathlib, sys, time
+held = open(sys.argv[1], "w")
+fcntl.flock(held, fcntl.LOCK_EX)
+pathlib.Path(sys.argv[2]).touch()
+time.sleep(120)
 """
 
 
-def _beats_after_stopping_a_step_whose_worker_started(heartbeat: Path, timeout: float) -> tuple[str, str] | None:
-    command: Final = (sys.executable, "-c", STEP_WITH_A_WORKER, WORKER_HEARTBEAT, str(heartbeat))
+def _lock_of_a_worker_running_when_its_step_was_stopped(tmp_path: Path, timeout: float) -> Path | None:
+    worker_lock: Final = tmp_path / f"worker_{timeout}.lock"
+    worker_running: Final = tmp_path / f"worker_{timeout}.running"
+    command: Final = (
+        sys.executable,
+        "-c",
+        STEP_WITH_A_WORKER,
+        WORKER_HOLDING_A_LOCK,
+        str(worker_lock),
+        str(worker_running),
+    )
     assert run_quietly(command, os.environ, timeout=timeout) != 0
-    time.sleep(0.3)
-    if not heartbeat.exists():
-        return None
-    last_beat: Final = heartbeat.read_text()
-    time.sleep(0.5)
-    return last_beat, heartbeat.read_text()
+    return worker_lock if worker_running.exists() else None
 
 
 def test_a_step_stopped_at_its_time_limit_leaves_none_of_its_workers_running(tmp_path: Path):
-    last_beat, later_beat = next(
-        filter(
-            None,
-            (
-                _beats_after_stopping_a_step_whose_worker_started(tmp_path / f"heartbeat_{timeout}", timeout)
-                for timeout in (3, 15, 60)
-            ),
-        )
+    worker_lock: Final = next(
+        filter(None, (_lock_of_a_worker_running_when_its_step_was_stopped(tmp_path, timeout) for timeout in (3, 15, 60)))
     )
-    assert later_beat == last_beat
+    with FileLock(str(worker_lock), timeout=30):
+        pass
 
 
 def test_the_background_upgrade_lets_uv_finish_however_long_it_takes(tmp_path: Path):
