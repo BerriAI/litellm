@@ -1193,6 +1193,17 @@ def test_tool_let_through_by_allowed_openai_params_reaches_bedrock(
     assert sent["tools"] == tools
 
 
+@pytest.mark.parametrize("tool_choice", ["required", {"type": "web_search_preview"}])
+def test_tool_choice_is_sent_with_the_tool_allowed_openai_params_lets_through(
+    respx_mock: respx.MockRouter, tool_choice: object
+) -> None:
+    tools: Final = [{"type": "web_search_preview"}]
+    sent: Final = _sent_responses_request(
+        respx_mock, "us-east-1", tools=tools, tool_choice=tool_choice, allowed_openai_params=["tools"]
+    )
+    assert (sent["tools"], sent["tool_choice"]) == (tools, tool_choice)
+
+
 def test_web_search_preview_let_through_is_dropped_with_drop_params_in_a_region_that_rejects_it(
     respx_mock: respx.MockRouter,
 ) -> None:

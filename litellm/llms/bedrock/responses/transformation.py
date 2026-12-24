@@ -226,14 +226,18 @@ def _with_tools_dropped(
         list(dropped_types),
         sorted(supported_types),
     )
+    without_tools: Final = {key: value for key, value in params.items() if key != "tools"}
+    return {**without_tools, "tools": list(kept)} if kept else without_tools
+
+
+def _without_tool_choice_the_dropped_tools_leave_unusable(
+    params: Mapping[str, object], dropped_types: Sequence[str]
+) -> dict[str, object]:  # mutable-ok: becomes the request params handed to the OpenAI transform
     tool_choice: Final = _json_object(params.get("tool_choice"))
     names_dropped_tool: Final = tool_choice is not None and tool_choice.get("type") in dropped_types
-    without_tools: Final = {
-        key: value
-        for key, value in params.items()
-        if key != "tools" and (key != "tool_choice" or (kept and not names_dropped_tool))
-    }
-    return {**without_tools, "tools": list(kept)} if kept else without_tools
+    if "tools" in params and not names_dropped_tool:
+        return dict(params)
+    return {key: value for key, value in params.items() if key != "tool_choice"}
 
 
 def _as_object_sequence(value: object) -> Sequence[object] | None:
@@ -271,11 +275,14 @@ def _without_web_search_the_region_rejects(
     dropped_types: Final = sorted({dropped for tool in tools if (dropped := _web_search_type(tool)) is not None})
     if not dropped_types:
         return dict(params)
-    return _with_tools_dropped(
-        params,
-        [tool for tool in tools if _web_search_type(tool) is None],
+    return _without_tool_choice_the_dropped_tools_leave_unusable(
+        _with_tools_dropped(
+            params,
+            [tool for tool in tools if _web_search_type(tool) is None],
+            dropped_types,
+            BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES - {"web_search"},
+        ),
         dropped_types,
-        BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES - {"web_search"},
     )
 
 
