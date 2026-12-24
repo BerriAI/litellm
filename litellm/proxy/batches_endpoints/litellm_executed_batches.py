@@ -22,6 +22,7 @@ from litellm.constants import (
     EXACT_CACHE_PARTITION_METADATA_KEY,
     LITELLM_EXECUTED_BATCH_CONCURRENCY,
     LITELLM_TRACE_CONTROL_METADATA_FIELDS,
+    LOGGING_INTEGRATION_ID_METADATA_KEYS,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
 )
 from litellm.integrations.prometheus import PrometheusLogger
@@ -57,6 +58,11 @@ TERMINAL_BATCH_STATUSES: Final[frozenset[str]] = frozenset({"completed", "failed
 _STOP_STATUSES: Final[frozenset[str]] = TERMINAL_BATCH_STATUSES | frozenset({"cancelling"})
 _BATCH_ENDPOINT_ADAPTER: Final[TypeAdapter[BatchEndpoint]] = TypeAdapter(BatchEndpoint)
 _JSON_VALUE: Final[TypeAdapter[object]] = TypeAdapter(object)
+_ROW_LITELLM_METADATA_FIELDS: Final = (
+    LITELLM_TRACE_CONTROL_METADATA_FIELDS
+    | LOGGING_INTEGRATION_ID_METADATA_KEYS
+    | frozenset({"generation_name", "spend_logs_metadata"})
+)
 _CANCEL_POLL_SECONDS: Final = 1.0
 _HEARTBEAT_SECONDS: Final = 30.0
 _STALE_AFTER_SECONDS: Final = 180.0
@@ -154,11 +160,18 @@ def _caller_tags(fields: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(tag for tag in tags if isinstance(tag, str) and not is_system_tag(tag))
 
 
-def _provider_metadata(body: Mapping[str, object]) -> Mapping[str, object]:
-    value: Final = body.get("metadata")
-    if value is None:
+def _provider_metadata(body: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
+    if body.get("metadata") is None:
         return {}
-    return {"metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(_row_metadata_object("metadata", value)))}
+    return {"metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(own))}
+
+
+def _row_caller_fields(caller: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
+    kept: Final = {key: value for key, value in caller.items() if key in _ROW_LITELLM_METADATA_FIELDS}
+    promoted: Final = {
+        key: value for key, value in own.items() if key in LITELLM_TRACE_CONTROL_METADATA_FIELDS and key not in kept
+    }
+    return {**promoted, **kept}
 
 
 def _session_of(trace_fields: Mapping[str, object], body: Mapping[str, object]) -> Mapping[str, object]:
@@ -716,15 +729,14 @@ class LiteLLMExecutedBatchRunner:
         if metadata_variable_name_for_route(run.endpoint) == "metadata":
             return {"metadata": self._row_metadata(run)}
         caller: Final = _row_metadata_object("litellm_metadata", body.get("litellm_metadata"))
-        trace_fields: Final = {
-            key: value for key, value in caller.items() if key in LITELLM_TRACE_CONTROL_METADATA_FIELDS
-        }
+        own: Final = _row_metadata_object("metadata", body.get("metadata"))
+        caller_fields: Final = _row_caller_fields(caller, own)
         row_tags: Final = _caller_tags(caller)
         routing_tags: Final = {ROUTING_REQUEST_TAGS_METADATA_KEY: list(row_tags)} if row_tags else {}
         return {
-            **_provider_metadata(body),
-            "litellm_metadata": {**trace_fields, **self._row_metadata(run), **routing_tags},
-            **_session_of(trace_fields, body),
+            **_provider_metadata(body, own),
+            "litellm_metadata": {**caller_fields, **self._row_metadata(run), **routing_tags},
+            **_session_of(caller_fields, body),
         }
 
     def _router_call(self, endpoint: BatchEndpoint) -> _RouterCall:

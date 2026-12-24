@@ -1143,6 +1143,42 @@ class SuccessLog(CustomLogger):
         self.logged.put_nowait(kwargs)
 
 
+@dataclass(frozen=True, slots=True)
+class RoutedResponsesRow:
+    finished: LiteLLMBatch
+    upstream_body: Mapping[str, object]
+    logged_metadata: Mapping[str, object]
+    logged_payload: Mapping[str, object]
+    harness: Harness
+
+
+async def run_responses_row_through_a_router(body: Mapping[str, object], success_log: SuccessLog) -> RoutedResponsesRow:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": BATCH_MODEL,
+                "litellm_params": {"model": "hosted_vllm/upstream-model", "api_base": UPSTREAM_BASE, "api_key": "sk-up"},
+            }
+        ]
+    )
+    harness: Final = make_runner(content=jsonl({"custom_id": "row-1", "method": "POST", "url": "/v1/responses", "body": body}))
+    harness.router.aresponses.side_effect = router.aresponses
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{UPSTREAM_BASE}/responses").mock(
+            return_value=httpx.Response(200, json=dict(RESPONSES_REPLY))
+        )
+        _, finished = await harness.create_and_finish("/v1/responses")
+        logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
+    logged_params: Final = as_str_mapping(logged["litellm_params"]) or {}
+    return RoutedResponsesRow(
+        finished=finished,
+        upstream_body=json.loads(route.calls.last.request.content),
+        logged_metadata=as_str_mapping(logged_params.get("metadata")) or {},
+        logged_payload=as_str_mapping(logged["standard_logging_object"]) or {},
+        harness=harness,
+    )
+
+
 @pytest.mark.parametrize(
     ("row_metadata", "upstream_metadata"),
     [
@@ -1161,52 +1197,52 @@ async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
 ) -> None:
     success_log: Final = SuccessLog()
     monkeypatch.setattr(litellm, "callbacks", [success_log])
-    router: Final = Router(
-        model_list=[
-            {
-                "model_name": BATCH_MODEL,
-                "litellm_params": {"model": "hosted_vllm/upstream-model", "api_base": UPSTREAM_BASE, "api_key": "sk-up"},
-            }
-        ]
-    )
-    row: Final = {
-        "custom_id": "row-1",
-        "method": "POST",
-        "url": "/v1/responses",
-        "body": {
-            "model": "row-model",
-            "input": "hi",
-            "litellm_metadata": {
-                "session_id": "session-1",
-                "tags": ["row-tag", "litellm:system"],
-                "standard_logging_guardrail_information": [dict(GUARDRAIL_RECORD)],
-                "requester_ip_address": "203.0.113.9",
-            },
-            **row_metadata,
+    body: Final = {
+        "model": "row-model",
+        "input": "hi",
+        "litellm_metadata": {
+            "session_id": "session-1",
+            "generation_name": "gen-1",
+            "spend_logs_metadata": {"order": "row-1"},
+            "tags": ["row-tag", "litellm:system"],
+            "standard_logging_guardrail_information": [dict(GUARDRAIL_RECORD)],
+            "requester_ip_address": "203.0.113.9",
         },
+        **row_metadata,
     }
-    harness: Final = make_runner(content=jsonl(row))
-    harness.router.aresponses.side_effect = router.aresponses
 
-    with respx.mock() as upstream:
-        route: Final = upstream.post(f"{UPSTREAM_BASE}/responses").mock(
-            return_value=httpx.Response(200, json=dict(RESPONSES_REPLY))
-        )
-        _, finished = await harness.create_and_finish("/v1/responses")
-        logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
+    row: Final = await run_responses_row_through_a_router(body, success_log)
 
-    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
-    assert json.loads(route.calls.last.request.content).get("metadata") == upstream_metadata
-    logged_params: Final = as_str_mapping(logged["litellm_params"]) or {}
-    logged_metadata: Final = as_str_mapping(logged_params.get("metadata")) or {}
-    assert logged_metadata["user_api_key"] == LiteLLMProxyRequestSetup.get_logged_api_key(harness.user)
-    assert logged_metadata["user_api_key_alias"] == "alias-1"
-    assert logged_metadata["session_id"] == "session-1"
-    logged_payload: Final = as_str_mapping(logged["standard_logging_object"]) or {}
-    assert logged_payload["request_tags"] == ["tag-a"]
-    assert logged_payload["trace_id"] == "session-1"
-    assert not logged_payload.get("guardrail_information")
-    assert (as_str_mapping(logged_payload["metadata"]) or {}).get("requester_ip_address") != "203.0.113.9"
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert row.upstream_body.get("metadata") == upstream_metadata
+    assert row.logged_metadata["user_api_key"] == LiteLLMProxyRequestSetup.get_logged_api_key(row.harness.user)
+    assert row.logged_metadata["user_api_key_alias"] == "alias-1"
+    assert row.logged_metadata["session_id"] == "session-1"
+    assert row.logged_metadata["generation_name"] == "gen-1"
+    assert row.logged_metadata["spend_logs_metadata"] == {"order": "row-1"}
+    assert row.logged_payload["request_tags"] == ["tag-a"]
+    assert row.logged_payload["trace_id"] == "session-1"
+    assert not row.logged_payload.get("guardrail_information")
+    assert (as_str_mapping(row.logged_payload["metadata"]) or {}).get("requester_ip_address") != "203.0.113.9"
+
+
+async def test_responses_row_trace_settings_in_metadata_reach_logging_unless_litellm_metadata_sets_them(
+    httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    body: Final = {
+        "model": "row-model",
+        "input": "hi",
+        "metadata": {"trace_name": "trace-from-metadata", "session_id": "session-from-metadata"},
+        "litellm_metadata": {"session_id": "session-from-litellm-metadata"},
+    }
+
+    row: Final = await run_responses_row_through_a_router(body, success_log)
+
+    assert row.logged_metadata["trace_name"] == "trace-from-metadata"
+    assert row.logged_metadata["session_id"] == "session-from-litellm-metadata"
+    assert row.logged_payload["trace_id"] == "session-from-litellm-metadata"
 
 
 async def test_responses_row_with_metadata_that_is_not_an_object_fails_with_a_400() -> None:
