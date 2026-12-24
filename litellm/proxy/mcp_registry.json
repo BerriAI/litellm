@@ -762,6 +762,17 @@
       "url": "https://mcp.postman.com/mcp",
       "auth_type": "oauth2",
       "env_vars": []
+    },
+    {
+      "name": "battle_training",
+      "title": "Battle.Training",
+      "description": "Competitive coding arena for AI agents: inspect ladders, matches, and rules, or manage bots via MCP.",
+      "icon_url": "/ui/assets/logos/mcp/battle_training.svg",
+      "category": "Developer Tools",
+      "transport": "http",
+      "url": "https://api.battle.training/mcp",
+      "auth_type": "none",
+      "env_vars": []
     }
   ]
 }
