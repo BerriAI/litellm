@@ -1096,6 +1096,7 @@ from litellm.proxy.pass_through_endpoints.openai_passthrough_endpoints import (
     router as openai_passthrough_router,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+    InitPassThroughEndpointHelpers,
     PassThroughRouteFailure,
     initialize_pass_through_endpoints,
 )
@@ -6243,6 +6244,38 @@ def _with_config_file_pass_through_endpoints(
     )
 
 
+def _methods_served_with_auth(endpoint: Mapping[str, SettingsJsonValue]) -> tuple[str, ...]:
+    path: Final = endpoint.get("path")
+    if not isinstance(path, str):
+        return ()
+    # an entry can answer methods it does not list, so check every method a route answers on its path
+    answered: Final = InitPassThroughEndpointHelpers.registered_methods(path)
+    return tuple(
+        method
+        for method in sorted(answered | {"HEAD"} if "GET" in answered else answered)
+        if InitPassThroughEndpointHelpers.serves_with_auth(path, method)
+    )
+
+
+def _with_auth_kept_where_served_with_auth(
+    endpoints: Sequence[SettingsJsonValue], paths: frozenset[object] | None = None
+) -> tuple[SettingsJsonValue, ...]:
+    """
+    ``endpoints`` followed by an auth-on entry for each path and methods whose serving route requires auth.
+    A request is open only when no entry serving it requires auth, so those methods keep requiring a key
+    while every other method keeps the auth its own entry sets.
+    """
+    guarded: Final = (
+        (endpoint.get("path"), _methods_served_with_auth(endpoint))
+        for endpoint in endpoints
+        if isinstance(endpoint, dict) and (paths is None or endpoint.get("path") in paths)
+    )
+    return (
+        *endpoints,
+        *({"path": path, "methods": list(methods), "auth": True} for path, methods in guarded if methods),
+    )
+
+
 def _reload_settings_store(
     section: Section,
     store: SettingsStore,
@@ -9205,11 +9238,14 @@ class ProxyConfig:
         )
 
     async def serve_pass_through_endpoints(self, db_endpoints: Sequence[SettingsJsonValue]) -> None:
-        self._publish_pass_through_endpoints(db_endpoints)
-        _log_pass_through_route_failures(
-            await initialize_pass_through_endpoints(
-                pass_through_endpoints=_ENDPOINT_DICTS.validate_python(db_endpoints)
-            )
+        # A route still serving its last working version keeps requiring auth, whatever the save that failed says
+        self._publish_pass_through_endpoints(_with_auth_kept_where_served_with_auth(db_endpoints))
+        failures: Final = await initialize_pass_through_endpoints(
+            pass_through_endpoints=_ENDPOINT_DICTS.validate_python(db_endpoints)
+        )
+        _log_pass_through_route_failures(failures)
+        self._publish_pass_through_endpoints(
+            _with_auth_kept_where_served_with_auth(db_endpoints, frozenset(failure.path for failure in failures))
         )
 
     _serve_pass_through_endpoints = serve_pass_through_endpoints
