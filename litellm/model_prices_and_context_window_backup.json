@@ -125640,11 +125640,23 @@
     },
     "fal_ai/luma/agent/ray/v3.2/text-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second derived from the 5s clip prices by resolution ($0.15 at 540p, $0.30 at 720p, $1.20 at 1080p); output_cost_per_second is the default resolution 540p rate, which has no tier field; HDR ($0.60 at 720p, $2.40 at 1080p per 5s) and HDR+EXR ($0.90, $3.60) are not modeled"},
+        "metadata": {"comment":"fal bills $0.03 per unit: a 5s clip is 5 units at 540p, 10 at 720p, and 40 at 1080p, and a 10s clip is 3 times the 5s clip (15, 30, and 120 units in the x-fal-billable-units header, 2026-12-24); the per second fields are the 5s rate and only apply to a length with no clip price; HDR ($0.60 at 720p, $2.40 at 1080p per 5s) and HDR+EXR ($0.90, $3.60) are not modeled"},
         "mode": "video_generation",
         "output_cost_per_second": 0.03,
         "output_cost_per_second_1080p": 0.24,
         "output_cost_per_second_720p": 0.06,
+        "output_cost_per_video_clip": {
+            "5s": {
+                "540p": 0.15,
+                "720p": 0.3,
+                "1080p": 1.2
+            },
+            "10s": {
+                "540p": 0.45,
+                "720p": 0.9,
+                "1080p": 3.6
+            }
+        },
         "provider_specific_entry": {
             "fal_ai_uses_duration_seconds_suffix": true
         },
