@@ -17809,3 +17809,46 @@ def test_anthropic_google_cloud_claude_opus_5_6_fast_mode_is_priced_like_opus_5_
     assert fast_premium == pytest.approx(
         _cost("claude-opus-5-5", fast_usage) / _cost("claude-opus-5-5", standard_usage)
     )
+
+
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "rust_enabled", "rust_priced"),
+    [
+        ("openai", True, 1),
+        ("openai", False, 0),
+        # Rust prices DashScope with its own rule, and an override row is priced with the generic one
+        ("dashscope", True, 0),
+    ],
+)
+def test_override_row_token_cost_is_the_same_from_rust_and_python(
+    monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str, rust_enabled: bool, rust_priced: int
+) -> None:
+    from litellm.cost import dispatch
+
+    priced: Final[list[tuple[float, float]]] = []
+    rust_token_kind_cost: Final = dispatch.rust_token_kind_cost
+
+    def priced_by_rust(*args: object, **kwargs: object) -> tuple[float, float] | None:
+        cost: Final = rust_token_kind_cost(*args, **kwargs) if rust_enabled else None  # type: ignore[arg-type]
+        priced.extend([] if cost is None else [cost])
+        return cost
+
+    monkeypatch.setattr(dispatch, "rust_token_kind_cost", priced_by_rust)
+
+    cost: Final = completion_cost(
+        completion_response=ModelResponse(
+            usage=Usage(
+                prompt_tokens=1000,
+                completion_tokens=100,
+                total_tokens=1100,
+                prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=400),
+            )
+        ),
+        model="a-model-no-cost-map-row-names",
+        custom_llm_provider=custom_llm_provider,
+        requested_model_info_override=ModelInfo(
+            input_cost_per_token=2e-3, output_cost_per_token=3e-3, cache_read_input_token_cost=5e-4
+        ),
+    )
+
+    assert (cost, len(priced)) == (pytest.approx(600 * 2e-3 + 400 * 5e-4 + 100 * 3e-3), rust_priced)

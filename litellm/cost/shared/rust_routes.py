@@ -184,15 +184,18 @@ def rust_token_kind_cost(
     data_residency: str | None = None,
     vertex_location: str | None = None,
     reported_cost: float | None = None,
+    row: Mapping[str, object] | None = None,
 ) -> tuple[float, float] | None:
     """A kind Rust prices from token usage: ``tokens``, ``decisions`` or ``batch_line``. ``reported_cost`` is the
-    cost the provider stated on the usage, for the providers that bill it."""
+    cost the provider stated on the usage, for the providers that bill it, and ``row`` the row the caller resolved
+    for this call."""
     header: Final = _header(model, custom_llm_provider, service_tier, data_residency, vertex_location)
     return _split(
         price_query(
             kind,
             header if reported_cost is None else {**header, "reported": {"source": "usage.cost", "usd": reported_cost}},
             {"usage": {**billed_usage(usage), **_provider_usage_facts(custom_llm_provider, usage)}},
+            row,
         )
     )
 

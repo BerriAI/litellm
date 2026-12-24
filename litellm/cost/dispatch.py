@@ -423,7 +423,9 @@ def _override_row_cost(
             model_info=row,
             custom_llm_provider=custom_llm_provider,
         )
-    prompt_cost, completion_cost = generic_cost_per_token(
+    prompt_cost, completion_cost = _rust_override_row_token_cost(
+        row, model, custom_llm_provider, usage, service_tier, data_residency, vertex_location, completion_window
+    ) or generic_cost_per_token(
         model=model,
         usage=usage,
         custom_llm_provider=custom_llm_provider or "",
@@ -436,6 +438,30 @@ def _override_row_cost(
     if custom_llm_provider == "gemini":
         return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(response, row)
     return prompt_cost, completion_cost
+
+
+_OWN_RULE_IN_RUST_PROVIDERS: Final = frozenset(
+    {"dashscope", "lemonade", "perplexity", "qwen_ai_platform", "qwencloud", "xai"}
+)
+"""Providers Rust prices with their own rule, where an override row is priced with the generic one."""
+
+
+def _rust_override_row_token_cost(
+    row: ModelInfo,
+    model: str,
+    custom_llm_provider: str | None,
+    usage: Usage,
+    service_tier: str | None,
+    data_residency: str | None,
+    vertex_location: str | None,
+    completion_window: str | None,
+) -> tuple[float, float] | None:
+    """Rust's token cost on an override row. None leaves the call to the Python generic rule."""
+    if not custom_llm_provider or completion_window is not None or custom_llm_provider in _OWN_RULE_IN_RUST_PROVIDERS:
+        return None
+    return rust_token_kind_cost(
+        "tokens", model, custom_llm_provider, usage, service_tier, data_residency, vertex_location, row=dict(row)
+    )
 
 
 def _deployment_row_cost(
@@ -473,11 +499,34 @@ def _deployment_row_cost(
                 row=row,
             )
         case "perplexity":
-            return perplexity_pricing.cost_per_token(model=model, usage=usage, row=row)
+            return _rust_deployment_row_token_cost(row, model, custom_llm_provider, usage) or (
+                perplexity_pricing.cost_per_token(model=model, usage=usage, row=row)
+            )
         case "xai":
-            return xai_pricing.cost_per_token(model=model, usage=usage, row=row)
+            return _rust_deployment_row_token_cost(row, model, custom_llm_provider, usage) or (
+                xai_pricing.cost_per_token(model=model, usage=usage, row=row)
+            )
         case _:
             return None
+
+
+def _rust_deployment_row_token_cost(
+    row: ModelInfo, model: str, custom_llm_provider: str, usage: Usage
+) -> tuple[float, float] | None:
+    """Rust's cost on a deployment's own row with the provider's token rule. None leaves it to the Python rule."""
+    reported: Final = (
+        perplexity_pricing.reported_cost(usage)
+        if custom_llm_provider == "perplexity"
+        else xai_pricing.reported_cost(usage)
+    )
+    # Rust reads a search fee off the cost map row the model names, where Python reads the deployment's row alone
+    searches: Final = getattr(usage.prompt_tokens_details, "web_search_requests", None)
+    if searches or row.get("search_queries_cost_per_query") is not None:
+        return None
+    # xAI's Python rule splits a reported total by the ratio its token math gives, which Rust splits another way
+    if custom_llm_provider == "xai" and reported is not None:
+        return None
+    return rust_token_kind_cost("tokens", model, custom_llm_provider, usage, reported_cost=reported, row=dict(row))
 
 
 def _without_repeated_provider_prefix(model: str, provider_prefix: str) -> str:
