@@ -461,10 +461,16 @@ def _resolve_artifact_tool_name(name: str, builtin: BuiltinArtifactsServer | Non
     )
 
 
-def _hidden_by_config() -> bool:
+async def _artifacts_enabled() -> bool:
     from litellm.proxy import proxy_server
 
-    return service.artifacts_disabled_by_config(proxy_server.current_general_settings())
+    prisma_client: Final = proxy_server.prisma_client
+    if prisma_client is None:
+        return False
+    settings: Final = await service.resolve_artifact_settings(
+        prisma_client, proxy_server.current_general_settings()
+    )
+    return not isinstance(settings, service.ArtifactSettingsError)
 
 
 async def builtin_artifact_tools_for_caller(
@@ -474,7 +480,7 @@ async def builtin_artifact_tools_for_caller(
     (e.g., dashboard tool preview), returns all artifact tools; when called by an MCP client,
     requires caller access and applies any per-tool restrictions."""
     builtin: Final = configured_artifacts_server()
-    if builtin is None or _hidden_by_config():
+    if builtin is None or not await _artifacts_enabled():
         return ()
     if user_api_key_auth is None:
         return _tools()
@@ -556,7 +562,7 @@ async def artifact_tool_definitions(
     user_api_key_auth: UserAPIKeyAuth | None, scoped_to: Sequence[str] | None = None
 ) -> tuple[Tool, ...]:
     """The artifact tools to add to this caller's listing, subject to the caller's MCP grants."""
-    if _hidden_by_config():
+    if not await _artifacts_enabled():
         return ()
     return await granted_artifact_tools(user_api_key_auth, scoped_to)
 
