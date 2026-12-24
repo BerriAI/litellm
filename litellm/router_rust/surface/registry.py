@@ -199,6 +199,7 @@ _CACHE_PRICING_FIELDS: Final = (
     "cache_read_input_token_cost_above_200k_tokens",
 )
 _FLAT_CACHE_RATES: Final = ("cache_read_input_token_cost", "cache_creation_input_token_cost")
+_LONG_CONTEXT_TIER: Final = re.compile(r"_above_\d+k?_tokens$")
 _TIME_WINDOW_PRICING_FIELDS: Final = ("off_peak_pricing", "scheduled_pricing")
 _UPLIFT_MULTIPLIER_MARKER: Final = "_uplift_multiplier"
 _DISCOUNT_MULTIPLIER_MARKER: Final = "_discount_multiplier"
@@ -481,18 +482,47 @@ def _halves_a_replaced_cache_price(
     )
 
 
+def _is_batchable_cache_price(field: str) -> bool:
+    return (
+        field.startswith("cache_")
+        and _is_token_rate(field)
+        and not field.endswith("_batches")
+        and not field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES)
+    )
+
+
 def _is_own_cache_price_without_batch_rate(
     field: str, entry: Mapping[str, object], backend_entry: Mapping[str, object]
 ) -> bool:
     flat: Final = next((rate for rate in _FLAT_CACHE_RATES if field.startswith(rate)), field)
     return (
-        field.startswith("cache_")
-        and _is_token_rate(field)
-        and not field.endswith("_batches")
+        _is_batchable_cache_price(field)
         and entry.get(f"{field}_batches") is None
         and entry.get(f"{flat}_batches") is None
         and entry.get(field) != backend_entry.get(field)
     )
+
+
+def _batch_rate_parent(field: str) -> str | None:
+    tier: Final = _LONG_CONTEXT_TIER.search(field)
+    if tier is not None:
+        return field[: tier.start()]
+    return next((rate for rate in _FLAT_CACHE_RATES if field.startswith(f"{rate}_above_")), None)
+
+
+def _batch_rate_fallbacks(field: str) -> tuple[str, ...]:
+    parent: Final = _batch_rate_parent(field)
+    grandparent: Final = None if parent is None else _batch_rate_parent(parent)
+    return tuple(price for price in (field, parent, grandparent) if price is not None)
+
+
+def _bills_a_batch_rate_derived_for_another_price(
+    field: str, rates: Mapping[str, object], derived_batch_rates: Mapping[str, float]
+) -> bool:
+    billed_from: Final = next(
+        (price for price in _batch_rate_fallbacks(field) if rates.get(f"{price}_batches") is not None), None
+    )
+    return billed_from is not None and billed_from != field and f"{billed_from}_batches" in derived_batch_rates
 
 
 def _with_own_cache_batch_rates(
@@ -506,7 +536,9 @@ def _with_own_cache_batch_rates(
     entry sets billing batches at half of it. A cost map cache batch rate stays only next to the cost map real-time
     rate it discounts, so a cache rate the entry replaces bills batches at the batch rate of the rate standing in for
     it. A cache price equal to the cost map's keeps the cost map's batch rate, and a batch rate the entry sets for a
-    cache price, or for the flat cache price it belongs to, stays the one in force."""
+    cache price, or for the flat cache price it belongs to, stays the one in force. A cache price whose batch lookup
+    would land on the batch rate derived for another price, such as a cost map 1-hour or long-context write price
+    beside an entry's own write price, bills batches at half of itself."""
     if entry.get("input_cost_per_token") is None or not _is_token_priced(entry):
         return prices
     backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
@@ -517,14 +549,20 @@ def _with_own_cache_batch_rates(
         for field, value in entry.items()
         if isinstance(value, (int, float)) and _is_own_cache_price_without_batch_rate(field, entry, backend_entry)
     }
-    return {
-        **{
-            field: value
-            for field, value in prices.items()
-            if entry.get(field) is not None or not _discounts_another_cache_price(field, prices, backend_entry)
-        },
-        **own_batch_rates,
+    kept: Final = {
+        field: value
+        for field, value in prices.items()
+        if entry.get(field) is not None or not _discounts_another_cache_price(field, prices, backend_entry)
     }
+    rates: Final = {**kept, **own_batch_rates}
+    variant_batch_rates: Final = {
+        f"{field}_batches": value * BATCH_DISCOUNT
+        for field, value in prices.items()
+        if isinstance(value, (int, float))
+        and _is_batchable_cache_price(field)
+        and _bills_a_batch_rate_derived_for_another_price(field, rates, own_batch_rates)
+    }
+    return {**rates, **variant_batch_rates}
 
 
 def _inherited_unset_prices(
@@ -536,9 +574,10 @@ def _inherited_unset_prices(
     never copied beside a token price and an entry that sets one inherits nothing. An uplift or discount multiplier
     scales token rates and is no price of its own, so it neither blocks nor starts the fallback. A set flat rate also
     stands in for its direction's image, audio, and reasoning token rates, which would otherwise bill ahead of it, and
-    a set batch rate for its direction's other batch rates. Without a flat input rate, a cost map cache batch rate
-    that only halves the cost map real-time rate an entry's cache price replaces is left out, so that price gets
-    half of itself in batches."""
+    a set batch rate for its direction's other batch rates. A set input batch rate covers cache batch rates only
+    without a flat input rate, since beside one each cache price bills its own batch rate. Without a flat input rate,
+    a cost map cache batch rate that only halves the cost map real-time rate an entry's cache price replaces is left
+    out, so that price gets half of itself in batches."""
     if not _is_token_priced(model_info):
         return {}
     backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
@@ -557,8 +596,11 @@ def _inherited_unset_prices(
         for direction in ("input", "output")
         if model_info.get(f"{direction}_cost_per_token") is not None
     )
+    sets_flat_input: Final = model_info.get("input_cost_per_token") is not None
+    sets_input_batch_rate: Final = model_info.get("input_cost_per_token_batches") is not None
     batch_rates_of_set_directions: Final = (
-        *(("input_", "cache_") if model_info.get("input_cost_per_token_batches") is not None else ()),
+        *(("input_",) if sets_input_batch_rate else ()),
+        *(("cache_",) if sets_input_batch_rate and not sets_flat_input else ()),
         *(("output_",) if model_info.get("output_cost_per_token_batches") is not None else ()),
     )
     resolved: Final = pricing_with_overrides(
@@ -577,7 +619,6 @@ def _inherited_unset_prices(
         },
         model_info,
     )
-    sets_flat_input: Final = model_info.get("input_cost_per_token") is not None
     return {
         field: copy.deepcopy(value)
         for field, value in resolved.items()
