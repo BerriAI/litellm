@@ -611,8 +611,8 @@ class CodexCatalogBody:
 
 
 _DESCRIPTIONS_LEFT_OUT: Final = (
-    "Codex model catalog left out every configured model_info.description to keep %d more models within "
-    "Codex's %d byte limit"
+    "Codex model catalog left out every configured model_info.description, which would have pushed %d models "
+    "past Codex's %d byte limit"
 )
 _DESCRIPTIONS_OVER_DISCOVERY_LIMIT: Final = (
     "Codex model catalog left out every configured model_info.description to stay within %d bytes, the most "
@@ -663,8 +663,8 @@ def codex_models_response_json(
     behind the row prices tokens without pricing them, and only while the operator configures none. `client_version` is the
     requesting Codex's version, which decides the reasoning levels a fallback entry may offer; None counts
     as a version too old for custom levels. A configured description never costs a model its place: when
-    the catalog leaves models out and the same rows without their configured descriptions keep more of them,
-    every configured description is left out, while Codex's own text for a model it knows stays. With no byte
+    the same rows without their configured descriptions keep a model the catalog leaves out, every configured
+    description is left out, while Codex's own text for a model it knows stays. With no byte
     limit, configured descriptions are left out the same way when they alone push the body past
     `CODEX_CATALOG_BYTE_LIMIT`, which Codex 0.174 and newer still applies to a catalog it discovers without
     `model_catalog_url`.
@@ -678,9 +678,10 @@ def codex_models_response_json(
     )
     if byte_limit is None:
         return _within_discovery_limit(body, plain)
-    if len(plain.listed) <= len(body.listed):
+    displaced: Final = frozenset(plain.listed) - frozenset(body.listed)
+    if not displaced:
         return body
-    verbose_proxy_logger.warning(_DESCRIPTIONS_LEFT_OUT, len(plain.listed) - len(body.listed), byte_limit)
+    verbose_proxy_logger.warning(_DESCRIPTIONS_LEFT_OUT, len(displaced), byte_limit)
     return plain
 
 
@@ -811,9 +812,10 @@ def _added_models(
 
 
 def _keeping_more(described: _AddedModels, plain: _AddedModels, byte_limit: int | None) -> _AddedModels:
-    if len(plain.kept) <= len(described.kept):
+    displaced: Final = frozenset(plain.kept) - frozenset(described.kept)
+    if not displaced:
         return described
-    verbose_proxy_logger.warning(_DESCRIPTIONS_LEFT_OUT, len(plain.kept) - len(described.kept), byte_limit)
+    verbose_proxy_logger.warning(_DESCRIPTIONS_LEFT_OUT, len(displaced), byte_limit)
     return plain
 
 

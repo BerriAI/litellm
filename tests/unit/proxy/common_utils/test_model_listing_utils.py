@@ -352,3 +352,24 @@ def test_a_team_keys_descriptions_come_from_its_own_rows_when_a_model_group_alia
         )
     ) == {"in-house-coder": "Team copy of the coder", "team-sql-helper": "Team SQL helper"}
 
+
+def test_a_team_copy_without_a_description_shows_the_shared_ones() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "in-house-coder",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"description": "Shared coder"},
+            },
+            {
+                "model_name": "model_name_team-1_copy",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"team_id": "team-1", "team_public_model_name": "in-house-coder"},
+            },
+        ]
+    )
+
+    assert dict(configured_descriptions((("in-house-coder", "in-house-coder"),), router, team_id="team-1")) == {
+        "in-house-coder": "Shared coder"
+    }
+

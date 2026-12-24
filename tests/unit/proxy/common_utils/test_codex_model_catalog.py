@@ -548,6 +548,31 @@ def test_descriptions_stay_when_leaving_them_out_would_keep_no_more_models() -> 
     assert _descriptions(capped.json) == [f"About {model_id}" for model_id in _LIMITED_IDS[:4]]
 
 
+
+def test_a_description_never_costs_its_own_model_its_place_at_the_byte_limit() -> None:
+    plain_rows: Final = tuple(_row(f"model-{index}") for index in range(5))
+    four_plain: Final = codex_models_response_json(plain_rows[:4], stock=_STOCK, instructions=_PROMPT, byte_limit=None)
+    described: Final = tuple(replace(row, description="d" * 91) if row.id == "model-3" else row for row in plain_rows)
+
+    capped: Final = codex_models_response_json(
+        described, stock=_STOCK, instructions=_PROMPT, byte_limit=len(four_plain.json.encode())
+    )
+
+    assert capped.listed == ("model-0", "model-1", "model-2", "model-3")
+
+
+def test_merged_catalog_never_lets_a_description_cost_its_own_model_its_place() -> None:
+    upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
+    plain_rows: Final = tuple(_row(f"model-{index}") for index in range(5))
+    limit: Final = len(
+        merged_codex_catalog(upstream, plain_rows[:4], stock=_STOCK, instructions=_PROMPT, byte_limit=None).encode()
+    )
+    described: Final = tuple(replace(row, description="d" * 91) if row.id == "model-3" else row for row in plain_rows)
+
+    capped: Final = merged_codex_catalog(upstream, described, stock=_STOCK, instructions=_PROMPT, byte_limit=limit)
+
+    assert [entry["slug"] for entry in json.loads(capped)["models"][1:]] == ["model-0", "model-1", "model-2", "model-3"]
+
 def test_merged_catalog_leaves_out_configured_descriptions_before_any_added_model() -> None:
     upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
     plain_rows: Final = tuple(_row(f"model-{index}") for index in range(4))

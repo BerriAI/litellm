@@ -66,21 +66,19 @@ def configured_descriptions(
     team_id: str | None,
     include_all_teams: bool = False,
 ) -> Mapping[str, str]:
-    """response_id -> the first non-empty `model_info.description` among the active deployments a request
-    from `team_id` routes to for the entry's lookup id: the team's own deployments of that public name when it
-    has any, else the deployments named by it, else a `model_group_alias` target's. A wildcard route keeps its
-    own description, and the names it expands to have none. Entries with none are omitted."""
+    """response_id -> the first non-empty `model_info.description` of an active deployment `team_id` may use,
+    read from the team's own deployments of the entry's public name, else the deployments named by it, else a
+    `model_group_alias` target's, each source tried only when the one before has none. A wildcard route keeps
+    its own description, and the names it expands to have none. Entries with none are omitted."""
     if llm_router is None:
         return MappingProxyType({})
     registry: Final = llm_router.registry()
     team_positions: Final[Mapping[tuple[str, str], Sequence[int]]] = (
         MappingProxyType({}) if team_id is None else registry.index("team_model")
     )
+    aliases: Final = frozenset(registry.aliases())
     descriptions: Final = (
-        (
-            response_id,
-            _first_description(_described_deployments(registry, team_positions, lookup_id, team_id, include_all_teams)),
-        )
+        (response_id, _description(registry, team_positions, aliases, lookup_id, team_id, include_all_teams))
         for response_id, lookup_id in entries
     )
     return MappingProxyType(
@@ -110,20 +108,35 @@ def _team_rows(
     )
 
 
-def _described_deployments(
+def _description(
     registry: RouterRegistry,
     team_positions: Mapping[tuple[str, str], Sequence[int]],
+    aliases: frozenset[str],
     lookup_id: str,
     team_id: str | None,
     include_all_teams: bool,
-) -> tuple[DeploymentTypedDict, ...]:
-    candidates: Final = (
-        _team_rows(registry, team_positions, lookup_id, team_id)
-        or tuple(registry.deployments(lookup_id, source="named") or ())
-        or tuple(registry.deployments(lookup_id, source="alias", team_id=team_id) or ())
+) -> str | None:
+    sources: Final = (
+        lambda: _team_rows(registry, team_positions, lookup_id, team_id),
+        lambda: tuple(registry.deployments(lookup_id, source="named") or ()),
+        lambda: (
+            tuple(registry.deployments(lookup_id, source="alias", team_id=team_id) or ())
+            if lookup_id in aliases
+            else ()
+        ),
     )
+    found: Final = (_first_description(_usable(registry, source(), team_id, include_all_teams)) for source in sources)
+    return next((description for description in found if description is not None), None)
+
+
+def _usable(
+    registry: RouterRegistry,
+    deployments: Sequence[DeploymentTypedDict],
+    team_id: str | None,
+    include_all_teams: bool,
+) -> tuple[DeploymentTypedDict, ...]:
     return tuple(
-        deployment for deployment in candidates if include_all_teams or registry.includes(deployment, team_id=team_id)
+        deployment for deployment in deployments if include_all_teams or registry.includes(deployment, team_id=team_id)
     )
 
 
