@@ -909,6 +909,83 @@ async def test_a_containers_own_client_error_keeps_its_only_deployment_in_rotati
     assert route.call_count == 2
 
 
+_CHAT_REPLY: Final = {
+    "id": "chatcmpl-sagemaker",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "my-endpoint",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "SageMaker reply"}, "finish_reason": "stop"}],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize(
+    ("provider", "reply"),
+    [("sagemaker", {"generated_text": "SageMaker reply"}), ("sagemaker_chat", _CHAT_REPLY)],
+)
+async def test_a_request_whose_batch_failed_during_generation_is_retried(
+    respx_mock: respx.MockRouter, provider: str, reply: Mapping[str, object]
+) -> None:
+    route: Final = respx_mock.post(url__startswith=_ENDPOINT_URL).mock(
+        side_effect=[
+            _sagemaker_error_response(
+                424,
+                "ModelError",
+                {
+                    "Message": "Received client error (424) from primary",
+                    "OriginalStatusCode": 424,
+                    "OriginalMessage": '{"error":"Request failed during generation: Server error: ","error_type":"generation"}',
+                },
+            ),
+            httpx.Response(200, json=reply),
+        ]
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "sm",
+                "litellm_params": {"model": f"{provider}/my-endpoint", "aws_region_name": "us-east-1"},
+            }
+        ],
+        num_retries=1,
+        retry_after=0,
+    )
+
+    response: Final = await router.acompletion(model="sm", messages=[{"role": "user", "content": "hi"}])
+
+    assert response.choices[0].message.content == "SageMaker reply"
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_a_key_in_the_models_message_is_masked_without_losing_the_containers_status(
+    respx_mock: respx.MockRouter, sync_mode: bool
+) -> None:
+    respx_mock.post(url__startswith=_ENDPOINT_URL).mock(
+        return_value=_sagemaker_error_response(
+            424,
+            "ModelError",
+            {
+                "Message": "Received client error (422) from primary",
+                "OriginalStatusCode": 422,
+                "OriginalMessage": '{"error":"could not fetch https://files.example/doc?key=sk-secret-123"}',
+            },
+        )
+    )
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        await _complete_sagemaker(sync_mode)
+
+    assert exc_info.value.status_code == 422
+    assert "could not fetch https://files.example/doc?key=" in exc_info.value.message
+    assert "sk-secret-123" not in exc_info.value.message
+
+
 async def _drain_stream(request: Mapping[str, object], sync_mode: bool) -> None:
     if sync_mode:
         _ = tuple(litellm.completion(**request))

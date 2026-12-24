@@ -15,7 +15,7 @@ from litellm import verbose_logger
 from litellm.constants import AWS_ERROR_TYPE_HEADER
 from litellm.litellm_core_utils.aws_event_stream import EventStreamTally
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError
+from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError, mask_sensitive_info
 from litellm.types.utils import GenericStreamingChunk as GChunk
 from litellm.types.utils import LlmProviders, StreamingChatCompletionChunk
 
@@ -245,6 +245,8 @@ _CONTAINER_CLIENT_STATUSES_KEPT: Final = frozenset((400, 413, 422, 429))
 
 def _container_status(original_status_code: int | None) -> int:
     match original_status_code:
+        case httpx.codes.FAILED_DEPENDENCY:
+            return 500
         case int() if original_status_code in _CONTAINER_CLIENT_STATUSES_KEPT:
             return original_status_code
         case int() if httpx.codes.is_client_error(original_status_code):
@@ -294,7 +296,10 @@ def http_error_details(status_code: int, headers: httpx.Headers, body: str) -> t
 def client_error_details(error: Exception) -> tuple[int, str]:
     match error:
         case MaskedHTTPStatusError(text=str() as masked_body) if masked_body:
-            return http_error_details(error.response.status_code, error.response.headers, masked_body)
+            status_code, message = http_error_details(
+                error.response.status_code, error.response.headers, error.response.text or masked_body
+            )
+            return status_code, mask_sensitive_info(message)
         case httpx.HTTPStatusError():
             return _caller_status(error.response.status_code, _error_type(error.response.headers), None, None), str(
                 error

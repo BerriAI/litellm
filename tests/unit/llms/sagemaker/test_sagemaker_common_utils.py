@@ -876,6 +876,8 @@ def _model_error_body(original_status: int) -> Mapping[str, object]:
         (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(409))), 400),
         (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(429))), 429),
         (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(499))), 400),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(424))), 500),
+        (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=424), 500),
         (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=404), 400),
     ],
 )
