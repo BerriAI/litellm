@@ -650,13 +650,21 @@ def set_native_structured_output(
     local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ) -> Callable[[str, NativeStructuredOutputKey], None]:
     def set_flags(model_cost_key: str, native_key: NativeStructuredOutputKey) -> None:
-        flags: Final = {
-            "supports_native_structured_output": native_key == "legacy",
-            "supports_bedrock_native_structured_output": native_key in ("bedrock", "default"),
-            "supports_bedrock_native_structured_output_by_default": native_key == "default",
-        }
-        for flat_key, supported in flags.items():
-            write_cost_map_field(monkeypatch, model_cost_key, flat_key, supported)
+        write_cost_map_field(monkeypatch, model_cost_key, "supports_native_structured_output", native_key == "legacy")
+        if native_key != "legacy":
+            write_cost_map_field(
+                monkeypatch,
+                model_cost_key,
+                "supports_bedrock_native_structured_output_by_default",
+                native_key in ("bedrock", "default"),
+            )
+            return
+        for flat_key in (
+            "supports_bedrock_native_structured_output_by_default",
+            "bedrock_supports_native_structured_output_by_default_v2",
+        ):
+            if flat_key in litellm.model_cost[model_cost_key]:
+                remove_cost_map_field(monkeypatch, model_cost_key, flat_key)
 
     return set_flags
 

@@ -4560,25 +4560,32 @@ _BEDROCK_REGION_PREFIXES: Final = (
 )
 
 _TOKEN_COST_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
+_DERIVED_NATIVE_OUTPUT_FIELDS: Final = frozenset(
+    {"supports_native_structured_output", "supports_bedrock_native_structured_output_by_default"}
+)
 
 
 def _builtin_cost_map() -> dict[str, Mapping[str, object]]:
     return cast(dict[str, Mapping[str, object]], litellm.model_cost)
 
 
-def _without_synthesized_costs(
+def _without_synthesized_fields(
     model_info: Mapping[str, object], key: str, value: Mapping[str, object]
 ) -> Mapping[str, object]:
     """``_get_model_info_helper`` synthesizes ``input_cost_per_token`` / ``output_cost_per_token`` = 0 when the raw
     entry has neither (#30198). Persisting those zeros would turn a name-priced entry into a free one and make
-    ``_is_cost_explicitly_configured`` disable budget enforcement on the next re-registration."""
+    ``_is_cost_explicitly_configured`` disable budget enforcement on the next re-registration.
+
+    It also derives the native structured output flags from the row's other flags. Persisting the derived values
+    would rewrite the flags Bedrock batch reads from the row, so the row keeps the ones it was given."""
     builtin_cost_map: Final = _builtin_cost_map()
     raw_fields: Final = frozenset(builtin_cost_map.get(str(model_info["key"]), builtin_cost_map.get(key, {})))
     return MappingProxyType(
         {
             name: field_value
             for name, field_value in model_info.items()
-            if name not in _TOKEN_COST_FIELDS or name in raw_fields or name in value
+            if name not in _DERIVED_NATIVE_OUTPUT_FIELDS
+            and (name not in _TOKEN_COST_FIELDS or name in raw_fields or name in value)
         }
     )
 
@@ -4938,7 +4945,7 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
     ):
         return Landing(
             key=builtin_model_info["key"],
-            base=dict(_without_synthesized_costs(builtin_model_info, key=key, value=value)),
+            base=dict(_without_synthesized_fields(builtin_model_info, key=key, value=value)),
             matched_builtin=True,
         )
     fallback: Final = _fallback_registration(key=key, provider=provider, value=value)
@@ -4980,9 +4987,28 @@ def _warn_unpriced_cache(unmatched: Mapping[str, Mapping[str, object]], warning_
             )
 
 
+def bedrock_native_output_default(model_info: Mapping[str, object]) -> bool | None:
+    legacy: Final = model_info.get("supports_bedrock_native_structured_output_by_default")
+    if isinstance(legacy, bool):
+        return legacy
+    current: Final = model_info.get("bedrock_supports_native_structured_output_by_default_v2")
+    return current if isinstance(current, bool) else None
+
+
+def bedrock_native_output_flag(model_info: Mapping[str, object]) -> bool | None:
+    opted_in: Final = model_info.get("supports_bedrock_native_structured_output")
+    by_default: Final = bedrock_native_output_default(model_info)
+    if isinstance(by_default, bool):
+        return by_default and opted_in is not False
+    if opted_in is True or model_info.get("supports_native_structured_output") is True:
+        return True
+    return False if opted_in is False else None
+
+
 def native_structured_output_support(model_info: Mapping[str, object]) -> bool | None:
-    if model_info.get("supports_bedrock_native_structured_output_by_default"):
-        return model_info.get("supports_bedrock_native_structured_output") is not False
+    flag: Final = bedrock_native_output_flag(model_info)
+    if isinstance(flag, bool):
+        return flag
     declared: Final = model_info.get("supports_native_structured_output")
     return declared if isinstance(declared, bool) else None
 
@@ -6968,7 +6994,12 @@ def get_optional_params(
                     drop_params=bool(drop_params),
                 )
         elif provider_config is not None:
-            optional_params = provider_config.map_openai_params(
+            from litellm.llms.bedrock.chat.mantle.transformation import AmazonMantleConfig
+
+            route_config: Final = (
+                AmazonMantleConfig(model_info=model_info) if bedrock_route == "mantle" else provider_config
+            )
+            optional_params = route_config.map_openai_params(
                 non_default_params=non_default_params,
                 optional_params=optional_params,
                 model=model,
@@ -7122,7 +7153,7 @@ def get_optional_params(
             drop_params=bool(drop_params),
         )
     elif custom_llm_provider == "bedrock_mantle":
-        optional_params = ProviderConfigManager.get_bedrock_mantle_config(model).map_openai_params(
+        optional_params = ProviderConfigManager.get_bedrock_mantle_config(model, model_info).map_openai_params(
             non_default_params=non_default_params,
             optional_params=optional_params,
             model=model,
@@ -8716,9 +8747,7 @@ def _look_up_model_info(
                 supports_bedrock_native_structured_output=_model_info.get(
                     "supports_bedrock_native_structured_output", None
                 ),
-                supports_bedrock_native_structured_output_by_default=_model_info.get(
-                    "supports_bedrock_native_structured_output_by_default", None
-                ),
+                supports_bedrock_native_structured_output_by_default=bedrock_native_output_default(_model_info),
                 supports_web_search=_model_info.get("supports_web_search", None),
                 supports_service_tier=_model_info.get("supports_service_tier", None),
                 supports_url_context=_model_info.get("supports_url_context", None),
@@ -11419,10 +11448,10 @@ class ProviderConfigManager:
         return go_chat_config(model)
 
     @staticmethod
-    def get_bedrock_mantle_config(model: str) -> BaseConfig:
+    def get_bedrock_mantle_config(model: str, model_info: Mapping[str, object] | None = None) -> BaseConfig:
         from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
 
-        return bedrock_mantle_chat_config(model)
+        return bedrock_mantle_chat_config(model, model_info)
 
     _get_bedrock_mantle_config = get_bedrock_mantle_config
 

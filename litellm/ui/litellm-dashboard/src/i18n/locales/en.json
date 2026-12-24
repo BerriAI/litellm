@@ -14901,6 +14901,8 @@
       "card": {
         "transport": "Transport:",
         "submittedBy": "Submitted by:",
+        "addressHidden": "Address hidden",
+        "addressMayBeCut": "Part of the address may be hidden. Then only a proxy admin can approve.",
         "rejectionReason": "Rejection reason: {{reason}}"
       },
       "errors": {
@@ -14910,6 +14912,7 @@
         "rulesSaved": "Submission rules saved",
         "rulesSaveFailed": "Failed to save submission rules",
         "approved": "MCP server \"{{serverName}}\" approved",
+        "proxyAdminApproves": "A proxy admin has to approve this one. Its name may already be in use, or it has a setting or address your role can't approve.",
         "approveFailed": "Failed to approve MCP server",
         "rejected": "MCP server \"{{serverName}}\" rejected",
         "rejectFailed": "Failed to reject MCP server"
