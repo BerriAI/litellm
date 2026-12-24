@@ -684,6 +684,62 @@ def test_later_request_on_a_profile_that_rejected_budget_thinking_skips_the_doom
     assert bedrock.lookups.call_count == 1
 
 
+async def _acost(model: str, params: Mapping[str, object], *, stream: bool) -> float:
+    response: Final = await litellm.acompletion(**_request(model, stream, params))
+    if not stream:
+        return response._hidden_params["response_cost"]
+    chunks: Final = [chunk async for chunk in response]
+    return response.logging_obj.response_cost_calculator(litellm.stream_chunk_builder(chunks))
+
+
+def _cost(model: str, params: Mapping[str, object], *, asynchronous: bool = False, stream: bool = False) -> float:
+    if asynchronous:
+        return asyncio.run(_acost(model, params, stream=stream))
+    response: Final = litellm.completion(**_request(model, stream, params))
+    if not stream:
+        return response._hidden_params["response_cost"]
+    return response.logging_obj.response_cost_calculator(litellm.stream_chunk_builder(list(response)))
+
+
+BUDGET_THINKING: Final = {"thinking": {"type": "enabled", "budget_tokens": 2048}}
+
+
+@pytest.mark.parametrize(("asynchronous", "stream"), MODES)
+@pytest.mark.parametrize("route", ["bedrock/", "bedrock/converse/"])
+def test_profile_with_no_base_model_is_billed_as_the_model_its_lookup_found(
+    router: respx.MockRouter, route: str, asynchronous: bool, stream: bool
+) -> None:
+    _bedrock(router)
+
+    retried: Final = _cost(f"{route}{HAIKU_PROFILE_ARN}", BUDGET_THINKING, asynchronous=asynchronous, stream=stream)
+    later_without_thinking: Final = _cost(f"{route}{HAIKU_PROFILE_ARN}", {}, asynchronous=asynchronous, stream=stream)
+    named: Final = _cost(f"bedrock/converse/{HAIKU_5_5}", BUDGET_THINKING, asynchronous=asynchronous, stream=stream)
+
+    assert named > 0
+    assert (retried, later_without_thinking) == pytest.approx((named, named))
+
+
+def test_profile_lookup_never_outprices_the_deployment_price_or_base_model_or_the_profile_row(
+    router: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _bedrock(router)
+    profile: Final = f"bedrock/converse/{HAIKU_PROFILE_ARN}"
+    _cost(profile, BUDGET_THINKING)
+    sonnet: Final = _cost(f"bedrock/converse/{SONNET_4_5}", {})
+
+    deployment_price: Final = _cost(profile, {"input_cost_per_token": 0.2, "output_cost_per_token": 0.1})
+    base_model: Final = _cost(profile, {"base_model": SONNET_4_5})
+    profile_row_rates: Final = {"input_cost_per_token": 0.5, "output_cost_per_token": 0.25}
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {**litellm.model_cost, HAIKU_PROFILE_ARN: {"litellm_provider": "bedrock", "mode": "chat", **profile_row_rates}},
+    )
+    profile_row: Final = _cost(profile, {})
+
+    assert (deployment_price, base_model, profile_row) == pytest.approx((0.2 + 0.1, sonnet, 0.5 + 0.25))
+
+
 @pytest.mark.parametrize(
     "params",
     [

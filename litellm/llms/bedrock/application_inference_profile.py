@@ -254,8 +254,12 @@ def _credential_fingerprint(aws_params: Mapping[str, object], bearer_token: str 
     return hashlib.sha256(json.dumps(signing_inputs, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def found_profile_model(model: str, found_models: ProfileLookupCache = FOUND_PROFILE_MODELS) -> str | None:
+    return _model_id(_found_model(found_models, strip_bedrock_routing_prefix(model)))
+
+
 def found_claude_profile_model(model: str, found_models: ProfileLookupCache = FOUND_PROFILE_MODELS) -> str | None:
-    return _claude_only(_model_id(_found_model(found_models, strip_bedrock_routing_prefix(model))))
+    return _claude_only(found_profile_model(model, found_models))
 
 
 def _claude_only(model_id: str | None) -> str | None:
