@@ -3030,30 +3030,47 @@ async def test_previous_response_replays_a_file_spend_logs_stored_whole(monkeypa
     assert _NOTES_DATA_URL.split(",", 1)[1] in sent_body
 
 
-async def test_previous_response_on_a_file_spend_logs_stored_cut_answers_from_the_history_resent_in_input(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "follow_up_input",
+    [
+        pytest.param(
+            [
+                *_notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL}),
+                {"role": "assistant", "content": "Friday."},
+                {"role": "user", "content": "Which day was that again?"},
+            ],
+            id="whole_conversation_resent",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "Answer in one word, like this: what color is the sky?"},
+                {"role": "assistant", "content": "Blue."},
+                {"role": "user", "content": "Which day does Project Heron ship?"},
+            ],
+            id="sample_exchange",
+        ),
+    ],
+)
+async def test_previous_response_on_a_file_spend_logs_stored_cut_refuses_input_that_holds_earlier_replies(
+    follow_up_input: list[dict[str, object]], monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _register_media_reader(monkeypatch)
     response_id: Final = _gemini_response_id("chatcmpl-notes-turn")
     turn_input: Final = _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL})
     stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
 
     with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
-        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
-        await litellm.aresponses(
-            model="gemini/gemini-3.5-flash",
-            input=[
-                *turn_input,
-                {"role": "assistant", "content": "Friday."},
-                {"role": "user", "content": "Which day was that again?"},
-            ],
-            previous_response_id=response_id,
-            api_key="test-gemini-key",
-        )
-        sent_body: Final = route.calls.last.request.content.decode()
+        route: Final = respx.post(url__regex=_ANY_GEMINI_MODEL_URL).mock(return_value=_gemini_answer())
+        with pytest.raises(litellm.BadRequestError, match="without previous_response_id"):
+            await litellm.aresponses(
+                model=_MEDIA_READER,
+                input=follow_up_input,
+                previous_response_id=response_id,
+                api_key="test-gemini-key",
+            )
 
-    assert _NOTES_DATA_URL.split(",", 1)[1] in sent_body
-    assert LITELLM_TRUNCATED_PAYLOAD_FIELD not in sent_body
+    assert not route.called
 
 
 @pytest.mark.parametrize(

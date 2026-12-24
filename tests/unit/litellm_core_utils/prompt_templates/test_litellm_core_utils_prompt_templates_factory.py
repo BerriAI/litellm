@@ -2537,7 +2537,7 @@ async def test_bedrock_process_image_async_factory():
         ("data:image/png;base64", "cannot read this base64 data URL"),
         (
             "data:text/plain;base64,TGluZSAx... (litellm_truncated skipped 9 chars. Full, untruncated data) ...IGVuZA==",
-            "stored it cut",
+            "cut to the MAX_STRING_LENGTH_PROMPT_IN_DB limit",
         ),
     ],
     ids=["comma_inside_the_data", "no_comma", "stored_cut"],

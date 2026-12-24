@@ -686,7 +686,11 @@ def _cut_media_kind(value: object) -> str | None:
         return None
     media: Final = _inline_media(part)
     kind: Final = part.get("type")
-    stored_cut: Final = isinstance(media, str) and _STORED_CUT_MARKER.search(media) is not None
+    stored_cut: Final = (
+        isinstance(media, str)
+        and LITELLM_TRUNCATED_PAYLOAD_FIELD in media
+        and _STORED_CUT_MARKER.search(media) is not None
+    )
     return kind if stored_cut and isinstance(kind, str) else None
 
 

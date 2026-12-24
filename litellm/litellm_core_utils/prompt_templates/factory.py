@@ -5094,9 +5094,9 @@ _parse_mime_type = parse_mime_type
 
 _STORED_CUT_MARKER: Final = re.compile(LITELLM_TRUNCATION_MARKER_PATTERN)
 _STORED_CUT_DATA_URL_MESSAGE: Final = (
-    "Bedrock Converse cannot send this file or image, because LiteLLM stored it cut to the "
-    "MAX_STRING_LENGTH_PROMPT_IN_DB limit when it logged an earlier turn. Send the whole conversation in input "
-    "instead of previous_response_id, or ask the proxy admin to raise MAX_STRING_LENGTH_PROMPT_IN_DB."
+    "Bedrock Converse cannot send this file or image, because it was cut to the MAX_STRING_LENGTH_PROMPT_IN_DB "
+    "limit when LiteLLM stored it in its spend logs. Send the file itself, or ask the proxy admin to raise "
+    "MAX_STRING_LENGTH_PROMPT_IN_DB."
 )
 
 
