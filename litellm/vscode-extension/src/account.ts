@@ -139,12 +139,21 @@ export const budgetLine = (line: BudgetLine): string =>
     ? `${line.name}: ${formatUsd(line.spend)} spent, no limit`
     : `${line.name}: ${formatUsd(line.spend)} of ${formatBudgetLimit(line.maxBudget)}${resetSuffix(line.resetsAt)}`;
 
+export const BUDGET_UNREADABLE = "Your budget could not be read from the gateway";
+
+const budgetSummary = (account: AccountSnapshot | undefined, binding: BudgetLine | undefined): string => {
+  if (account === undefined) {
+    return BUDGET_UNREADABLE;
+  }
+  return binding === undefined ? "No budget limit applies" : `Budget: ${budgetLine(binding)}`;
+};
+
 export const tooltipLines = (view: StatusView): readonly string[] => {
   const binding = view.account === undefined ? undefined : bindingBudget(view.account.budgets);
   return [
     view.account?.userLabel === undefined ? "Signed in to LiteLLM" : `Signed in as ${view.account.userLabel}`,
     ...(view.account?.teamName === undefined ? [] : [`Team: ${view.account.teamName}`]),
-    binding === undefined ? "No budget limit applies" : `Budget: ${budgetLine(binding)}`,
+    budgetSummary(view.account, binding),
     view.organization === undefined ? `Gateway: ${view.gateway}` : `Gateway: ${view.gateway} (set by ${view.organization})`,
     ...(view.lastRequest === undefined ? [] : [lastRequestLine(view.lastRequest)]),
   ];
@@ -155,6 +164,14 @@ const lastRequestLine = (request: LastRequest): string => {
   return `Last request: ${model}, ${request.cost === undefined ? "cost unknown" : formatUsd(request.cost)}`;
 };
 
+type FailedRead = Extract<ApiResult<unknown>, { kind: "failed" }>;
+
+const UNKNOWN_USER: FailedRead = {
+  kind: "failed",
+  failure: { kind: "other", message: "the sign-in does not say which LiteLLM user it belongs to, so the budget was not read" },
+  status: undefined,
+};
+
 export const fetchAccount = async (
   fetchImpl: typeof fetch,
   sessions: SessionAccess,
@@ -163,15 +180,14 @@ export const fetchAccount = async (
 ): Promise<ApiResult<AccountSnapshot>> => {
   const get = (path: string): Promise<ApiResult<unknown>> =>
     gatewayCall(fetchImpl, sessions, root, (apiKey) => ({ method: "GET", url: `${root}${path}`, bearer: apiKey }));
-  const [user, key] = await Promise.all([
-    get("/user/info").then((result) => mapApi(result, parseUserInfo, "/user/info")),
-    session.kind === "key" ? get("/key/info").then((result) => mapApi(result, parseKeyInfo, "/key/info")) : Promise.resolve(undefined),
-  ]);
-  if (user.kind === "failed" && (key === undefined || key.kind === "failed")) {
-    return user;
+  const key = session.kind === "key" ? mapApi(await get("/key/info"), parseKeyInfo, "/key/info") : undefined;
+  const userId = session.kind === "sso" ? session.userId : key?.kind === "ok" ? key.value.userId : undefined;
+  const user =
+    userId === undefined ? undefined : mapApi(await get(`/user/info?user_id=${encodeURIComponent(userId)}`), parseUserInfo, "/user/info");
+  const keyInfo = key?.kind === "ok" ? key.value : undefined;
+  const userInfo = user?.kind === "ok" ? user.value : undefined;
+  if (keyInfo === undefined && userInfo === undefined) {
+    return [user, key].find((result): result is FailedRead => result?.kind === "failed") ?? UNKNOWN_USER;
   }
-  return {
-    kind: "ok",
-    value: buildSnapshot(session, user.kind === "ok" ? user.value : undefined, key?.kind === "ok" ? key.value : undefined),
-  };
+  return { kind: "ok", value: buildSnapshot(session, userInfo, keyInfo) };
 };

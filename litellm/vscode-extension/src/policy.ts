@@ -36,6 +36,7 @@ export interface EffectiveSettings {
   readonly gatewayRoot: string | undefined;
   readonly gatewaySource: GatewaySource | undefined;
   readonly signIn: SignInMode;
+  readonly signInFromPolicy: boolean;
   readonly connectCopilotSeat: boolean;
   readonly lockedGateway: string | undefined;
   readonly organization: string | undefined;
@@ -109,7 +110,9 @@ export const readRegistryPolicy = async (run: RunCommand, regExe: string): Promi
 
 const isSignInMode = (value: unknown): value is SignInMode => value === "sso" || value === "key";
 
-type Field<T> = { readonly value: T | undefined; readonly warning: string | undefined };
+type Field<T> = { readonly value: T | undefined; readonly problem: string | undefined };
+
+const MAX_SHOWN_VALUE = 80;
 
 const field = <T>(
   document: Record<string, unknown>,
@@ -118,10 +121,12 @@ const field = <T>(
   expected: string,
 ): Field<T> => {
   if (!(key in document)) {
-    return { value: undefined, warning: undefined };
+    return { value: undefined, problem: undefined };
   }
   const value = document[key];
-  return accepts(value) ? { value, warning: undefined } : { value: undefined, warning: `${key} must be ${expected}, ignoring it` };
+  return accepts(value)
+    ? { value, problem: undefined }
+    : { value: undefined, problem: `${key} must be ${expected}, not ${String(JSON.stringify(value)).slice(0, MAX_SHOWN_VALUE)}` };
 };
 
 const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
@@ -147,9 +152,19 @@ export const parsePolicy = (text: string): PolicyLoad => {
   const unknownKeys = Object.keys(document)
     .filter((key) => !KNOWN_KEYS.has(key))
     .map((key) => `${key} is not a LiteLLM policy key, ignoring it`);
-  const warnings = [gatewayUrl, signIn, lockConnection, connectCopilotSeat, hideModels, organization]
-    .map((parsed) => parsed.warning)
-    .filter((warning): warning is string => warning !== undefined);
+  const lockWithoutGateway =
+    lockConnection.value === true && gatewayUrl.value === undefined && gatewayUrl.problem === undefined
+      ? [`${POLICY_KEYS.lockConnection} is true but ${POLICY_KEYS.gatewayUrl} is missing`]
+      : [];
+  const problems = [
+    ...[gatewayUrl, signIn, lockConnection, connectCopilotSeat, hideModels, organization]
+      .map((parsed) => parsed.problem)
+      .filter((problem): problem is string => problem !== undefined),
+    ...lockWithoutGateway,
+  ];
+  if (problems.length > 0) {
+    return { kind: "broken", reason: problems.join(" and ") };
+  }
   return {
     kind: "loaded",
     policy: {
@@ -160,7 +175,7 @@ export const parsePolicy = (text: string): PolicyLoad => {
       hideModelsOutsideGateway: hideModels.value,
       organization: organization.value?.trim(),
     },
-    warnings: [...warnings, ...unknownKeys],
+    warnings: unknownKeys,
   };
 };
 
@@ -192,6 +207,7 @@ export const effectiveSettings = (load: PolicyLoad, user: UserSettings, location
     gatewayRoot: gateway,
     gatewaySource: policyGateway !== undefined ? "policy" : ownGateway !== undefined ? "user" : undefined,
     signIn: policy?.signIn ?? (isSignInMode(user.signIn) ? user.signIn : "sso"),
+    signInFromPolicy: policy?.signIn !== undefined,
     connectCopilotSeat: policy?.connectCopilotSeat ?? (typeof user.connectCopilotSeat === "boolean" ? user.connectCopilotSeat : true),
     lockedGateway: policy?.lockConnection === true ? policyGateway : undefined,
     organization: policy?.organization,
@@ -236,9 +252,6 @@ export const policyLogLines = (path: string, load: PolicyLoad): readonly string[
       return [
         `Loaded the managed policy at ${path}`,
         ...load.warnings.map((warning) => `Managed policy: ${warning}`),
-        ...(load.policy.lockConnection === true && load.policy.gatewayUrl === undefined
-          ? ["Managed policy: litellm.lockConnection needs litellm.gatewayUrl, so the connection is not locked"]
-          : []),
         ...(load.policy.hideModelsOutsideGateway === true ? [HIDE_MODELS_NOTE] : []),
       ];
   }

@@ -13,13 +13,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Publish to the Marketplace
+  build:
+    name: Build the extension package
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/vscode-extension-v')
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
     timeout-minutes: 15
     defaults:
       run:
@@ -47,6 +46,9 @@ jobs:
       - name: Unit tests
         run: npm test
 
+      - name: Check the commit is on main
+        run: bash scripts/check-on-main.sh "$GITHUB_SHA"
+
       - name: Check the tag matches the package version
         if: github.event_name == 'push'
         env:
@@ -58,8 +60,40 @@ jobs:
             exit 1
           fi
 
-      - name: Check the commit is on main
-        run: bash scripts/check-on-main.sh "$GITHUB_SHA"
+      - name: Package the extension
+        run: npx vsce package --no-dependencies
+
+      - name: Upload the VSIX
+        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        with:
+          name: litellm-vscode-vsix
+          path: litellm/vscode-extension/*.vsix
+          if-no-files-found: error
+
+  publish:
+    name: Publish to the Marketplace
+    needs: build
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/vscode-extension-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 10
+
+    steps:
+      - name: Set up Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Download the VSIX
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: litellm-vscode-vsix
+          path: vsix
 
       - name: Publish to the Visual Studio Marketplace
-        run: npx vsce publish --oidc --no-dependencies
+        env:
+          NPM_CONFIG_IGNORE_SCRIPTS: "true"
+        run: npx --yes @vscode/vsce@4.0.0 publish --oidc --packagePath vsix/*.vsix

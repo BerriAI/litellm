@@ -26,8 +26,12 @@ const context: FailureContext = {
 describe("classifyHttpFailure", () => {
   it("maps each gateway error the extension has a fix for", () => {
     const cases: readonly (readonly [number, string, GatewayFailure])[] = [
-      [401, envelope("Authentication Error - Expired Key", "expired_key", 401), { kind: "signed_out", expired: true }],
-      [401, envelope("Authentication Error, Invalid proxy server token passed", "auth_error", 401), { kind: "signed_out", expired: false }],
+      [401, envelope("Authentication Error - Expired Key", "expired_key", 401), { kind: "signed_out", expired: true, reason: "Authentication Error - Expired Key" }],
+      [
+        401,
+        envelope("Authentication Error, Invalid proxy server token passed", "auth_error", 401),
+        { kind: "signed_out", expired: false, reason: "Authentication Error, Invalid proxy server token passed" },
+      ],
       [401, envelope(NOT_CONNECTED, "authentication_error", 401), { kind: "copilot_not_connected", credential: "copilot-seat" }],
       [401, envelope(REJECTED, "authentication_error", 401), { kind: "copilot_not_connected", credential: "copilot-seat" }],
       [
@@ -44,10 +48,18 @@ describe("classifyHttpFailure", () => {
       [403, envelope("key not allowed", "key_model_access_denied", 403), { kind: "model_not_allowed", scope: "key" }],
       [403, envelope("user not allowed", "user_model_access_denied", 403), { kind: "model_not_allowed", scope: "user" }],
       [403, envelope("agent not allowed", "agent_model_access_denied", 403), { kind: "model_not_allowed", scope: "other" }],
-      [401, envelope("Authentication Error, user 'u-1' no longer exists.", "auth_error", 401), { kind: "signed_out", expired: false }],
-      [401, envelope("Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.", "auth_error", 401), { kind: "signed_out", expired: false }],
-      [401, envelope("Invalid proxy server token passed.", "token_not_found_in_db", 401), { kind: "signed_out", expired: false }],
-      [401, '{"detail":"Unauthorized"}', { kind: "signed_out", expired: false }],
+      [
+        401,
+        envelope("Authentication Error, user 'u-1' no longer exists.", "auth_error", 401),
+        { kind: "signed_out", expired: false, reason: "Authentication Error, user 'u-1' no longer exists." },
+      ],
+      [
+        401,
+        envelope("Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.", "auth_error", 401),
+        { kind: "signed_out", expired: false, reason: "Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin." },
+      ],
+      [401, envelope("Invalid proxy server token passed.", "token_not_found_in_db", 401), { kind: "signed_out", expired: false, reason: "Invalid proxy server token passed." }],
+      [401, '{"detail":"Unauthorized"}', { kind: "signed_out", expired: false, reason: "Unauthorized" }],
     ];
     cases.forEach(([status, body, expected]) => expect(classifyHttpFailure(status, body)).toEqual(expected));
   });
@@ -71,7 +83,7 @@ describe("classifyThrown", () => {
   it("maps the OpenAI SDK's errors from the chat stream", () => {
     const expired = APIError.generate(401, { error: { message: "Expired Key", type: "expired_key", param: null, code: "401" } }, undefined, new Headers());
     const midStream = new APIError(undefined, { message: NOT_CONNECTED, type: "authentication_error" }, undefined, new Headers());
-    expect(classifyThrown(expired)).toEqual({ kind: "signed_out", expired: true });
+    expect(classifyThrown(expired)).toEqual({ kind: "signed_out", expired: true, reason: "Expired Key" });
     expect(classifyThrown(midStream)).toEqual({ kind: "copilot_not_connected", credential: "copilot-seat" });
   });
 
@@ -90,7 +102,7 @@ describe("classifyThrown", () => {
 describe("describeFailure", () => {
   it("gives each failure one plain-language message and the one button that fixes it", () => {
     const cases: readonly (readonly [GatewayFailure, string, string | undefined, string | undefined])[] = [
-      [{ kind: "signed_out", expired: true }, "You were signed out of LiteLLM. Your chat is kept", "Sign in again", Commands.signIn],
+      [{ kind: "signed_out", expired: true, reason: undefined }, "You were signed out of LiteLLM. Your chat is kept", "Sign in again", Commands.signIn],
       [
         { kind: "copilot_not_connected", credential: "copilot-seat" },
         "claude-sonnet-4-5 runs on a GitHub Copilot seat that is not connected",
@@ -162,5 +174,27 @@ describe("a provider key the gateway itself holds", () => {
       expect(classifyHttpFailure(401, envelope("Authentication Error", type, 401)).kind).toBe("signed_out"),
     );
     expect(classifyHttpFailure(401, '{"detail":"Not authenticated"}').kind).toBe("signed_out");
+  });
+});
+
+describe("a 401 from a gateway older than v1.101.0", () => {
+  it("shows an upstream provider's 401 with a null, empty, or None type as the gateway's message", () => {
+    [null, "", "None"].forEach((type) => {
+      const body = { error: { message: "litellm.AuthenticationError: OpenAIException - Incorrect API key provided", type, param: null, code: 401 } };
+      expect(classifyHttpFailure(401, JSON.stringify(body))).toEqual({
+        kind: "other",
+        message: "litellm.AuthenticationError: OpenAIException - Incorrect API key provided",
+      });
+      expect(classifyThrown(APIError.generate(401, body, undefined, new Headers()))).toMatchObject({ kind: "other" });
+    });
+  });
+
+  it("still treats a body with only detail and no error envelope as signed out", () => {
+    expect(classifyThrown(APIError.generate(401, { detail: "Not authenticated" }, undefined, new Headers()))).toMatchObject({ kind: "signed_out" });
+  });
+
+  it("still recognizes a Copilot connection error with no type", () => {
+    const body = JSON.stringify({ error: { message: NOT_CONNECTED, type: null } });
+    expect(classifyHttpFailure(401, body)).toEqual({ kind: "copilot_not_connected", credential: "copilot-seat" });
   });
 });

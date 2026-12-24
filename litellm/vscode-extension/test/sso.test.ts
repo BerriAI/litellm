@@ -6,6 +6,7 @@ import {
   HTTPS_REQUIRED_REASON,
   STALE_PAGE,
   allowsSsoTransport,
+  noSsoNext,
   refreshSession,
   revokeSession,
   runSsoSignIn,
@@ -295,12 +296,16 @@ describe("runSsoSignIn", () => {
     );
   });
 
-  it("explains that an older gateway without the discovery document needs a key or an upgrade", async () => {
+  it("reports a gateway without SSO apart from other discovery failures, so sign-in can ask for a key", async () => {
     const old = await startGateway(() => ({ status: 404, body: { detail: "Not Found" } }));
-    expect(await runSsoSignIn(deps(approvingBrowser), old.root, new AbortController().signal)).toMatchObject({
-      kind: "failed",
-      reason: expect.stringContaining('set litellm.signIn to "key"'),
-    });
+    expect(await runSsoSignIn(deps(approvingBrowser), old.root, new AbortController().signal)).toEqual({ kind: "no_sso" });
+    const broken = await startGateway(() => ({ status: 500, body: { detail: "boom" } }));
+    expect(await runSsoSignIn(deps(approvingBrowser), broken.root, new AbortController().signal)).toMatchObject({ kind: "failed" });
+  });
+
+  it("asks for a virtual key on a gateway without SSO, unless the policy requires SSO", () => {
+    expect(noSsoNext(false)).toEqual({ kind: "ask_for_key", prompt: "This gateway has no SSO sign-in, so paste a LiteLLM virtual key instead" });
+    expect(noSsoNext(true)).toEqual({ kind: "ask_admin", message: expect.stringContaining("Ask your admin") });
   });
 
   it("does not follow a redirect that would replay the code and verifier somewhere else", async () => {

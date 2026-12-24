@@ -724,14 +724,18 @@ describe("fallback errors on the extension's own session", () => {
 });
 
 describe("a session the gateway no longer accepts", () => {
-  it("clears a revoked virtual key on the first 401 and offers to sign in again from the chat", async () => {
+  it("clears a revoked virtual key on the first 401 and says why the gateway rejected it", async () => {
     const client = fakeGateway(modelGroups, () => gatewayError(401, "auth_error", "Authentication Error, Key is blocked."));
     const sessions = new FakeSessions("sk-revoked", "never-used", "key");
     const { provider, errors } = harness({ gateway: client, sessions });
-    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow("You were signed out of LiteLLM. Your chat is kept");
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(
+      "Your LiteLLM key was rejected: Authentication Error, Key is blocked.",
+    );
     expect(sessions.renewals).toEqual([]);
     expect(sessions.ended).toEqual(["sk-revoked"]);
-    expect(errors).toEqual([SIGNED_OUT_NOTICE]);
+    expect(errors).toEqual([
+      { message: "Your LiteLLM key was rejected: Authentication Error, Key is blocked.", action: { label: "Sign in again", command: Commands.signIn } },
+    ]);
     expect(client.streamRequests).toHaveLength(1);
   });
 
@@ -815,7 +819,7 @@ describe("a session the gateway no longer accepts", () => {
     const { provider, errors } = harness({ gateway: fakeGateway({ kind: "http_error", status: 401, body }), sessions });
     expect(await provider.provideLanguageModelChatInformation(prepare(undefined), token())).toEqual([]);
     expect(sessions.ended).toEqual(["sk-blocked"]);
-    expect(errors).toEqual([SIGNED_OUT_NOTICE]);
+    expect(errors.map((notice) => notice.message)).toEqual(["Your LiteLLM key was rejected: Authentication Error, Key is blocked."]);
   });
 });
 
@@ -924,13 +928,16 @@ describe("a mid-chat rejection with the real session store", () => {
     provider.onDidChangeLanguageModelChatInformation(() => fired.push(1));
     const target = model({ route: sessionRoute });
 
-    await expect(collect(provider, target).run).rejects.toThrow("You were signed out of LiteLLM. Your chat is kept");
+    await expect(collect(provider, target).run).rejects.toThrow("Your LiteLLM key was rejected: Authentication Error, Key is blocked.");
     expect(await sessions.session(SESSION_ROOT)).toBeUndefined();
     expect(fired).toEqual([]);
 
     await expect(collect(provider, target).run).rejects.toThrow("You were signed out of LiteLLM. Your chat is kept");
     expect(client.streamRequests).toHaveLength(1);
-    expect(errors).toEqual([SIGNED_OUT_NOTICE, SIGNED_OUT_NOTICE]);
+    expect(errors.map((notice) => notice.message)).toEqual([
+      "Your LiteLLM key was rejected: Authentication Error, Key is blocked.",
+      SIGNED_OUT_NOTICE.message,
+    ]);
 
     await sessions.save(SESSION_ROOT, { kind: "key", apiKey: "sk-new" });
     expect(fired).toHaveLength(1);
@@ -1085,5 +1092,24 @@ describe("listing a hand-added group as 0.1.0 did", () => {
       harness({ gateway: client }).provider.provideLanguageModelChatInformation(prepare({ baseUrl: "http://127.0.0.1:4000", apiKey: "sk" }), token()),
     ).rejects.toBe(networkError);
     expect(sessionLists).toEqual([]);
+  });
+});
+
+describe("a 401 envelope without a gateway auth type from an older gateway", () => {
+  it.each(["sso", "key"] as const)("keeps the %s session and shows the upstream message raw", async (mode) => {
+    const client = fakeGateway(modelGroups, () =>
+      APIError.generate(
+        401,
+        { error: { message: "litellm.AuthenticationError: OpenAIException - Incorrect API key provided", type: null, param: "None", code: "401" } },
+        undefined,
+        new Headers(),
+      ),
+    );
+    const sessions = new FakeSessions("token", "renewed", mode);
+    const { provider, errors } = harness({ gateway: client, sessions });
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(/Incorrect API key provided/);
+    expect(sessions.renewals).toEqual([]);
+    expect(sessions.ended).toEqual([]);
+    expect(errors).toEqual([]);
   });
 });

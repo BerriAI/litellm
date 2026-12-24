@@ -225,7 +225,7 @@ export class SessionManager implements SessionAccess {
 export type SessionCall<T> =
   | { readonly kind: "signed_out"; readonly renewalFailed: boolean }
   | { readonly kind: "renewal_unavailable"; readonly reason: string }
-  | { readonly kind: "done"; readonly value: T; readonly apiKey: string };
+  | { readonly kind: "done"; readonly value: T; readonly apiKey: string; readonly mode: StoredSession["kind"] };
 
 
 export const callWithSession = async <T>(
@@ -243,12 +243,12 @@ export const callWithSession = async <T>(
   }
   const value = await call(first.apiKey, first.mode);
   if (first.mode !== "sso" || !rejectedAsExpired(value)) {
-    return { kind: "done", value, apiKey: first.apiKey };
+    return { kind: "done", value, apiKey: first.apiKey, mode: first.mode };
   }
   const renewed = await sessions.renewAfterRejection(root, first.apiKey);
   switch (renewed.kind) {
     case "ok":
-      return { kind: "done", value: await call(renewed.apiKey, renewed.mode), apiKey: renewed.apiKey };
+      return { kind: "done", value: await call(renewed.apiKey, renewed.mode), apiKey: renewed.apiKey, mode: renewed.mode };
     case "renewal_unavailable":
       return renewed;
     case "signed_out":

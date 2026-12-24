@@ -5,6 +5,7 @@ import { Commands } from "./ids";
 import { formatUsd } from "./models";
 
 export interface ErrorEnvelope {
+  readonly present: boolean;
   readonly message: string | undefined;
   readonly type: string | undefined;
 }
@@ -12,7 +13,7 @@ export interface ErrorEnvelope {
 export type AccessScope = "team" | "key" | "user" | "org" | "project" | "other";
 
 export type GatewayFailure =
-  | { readonly kind: "signed_out"; readonly expired: boolean }
+  | { readonly kind: "signed_out"; readonly expired: boolean; readonly reason: string | undefined }
   | { readonly kind: "copilot_not_connected"; readonly credential: string }
   | { readonly kind: "budget_exceeded"; readonly spend: number | undefined; readonly maxBudget: number | undefined }
   | { readonly kind: "model_not_allowed"; readonly scope: AccessScope }
@@ -87,10 +88,10 @@ export const classifyFailure = (status: number | undefined, envelope: ErrorEnvel
     return { kind: "model_not_allowed", scope: ACCESS_SCOPES.get(type) ?? "other" };
   }
   if (type === "expired_key") {
-    return { kind: "signed_out", expired: true };
+    return { kind: "signed_out", expired: true, reason: message };
   }
-  if (status === 401 && (type === undefined || GATEWAY_AUTH_TYPES.has(type))) {
-    return { kind: "signed_out", expired: false };
+  if (status === 401 && (!envelope.present || (type !== undefined && GATEWAY_AUTH_TYPES.has(type)))) {
+    return { kind: "signed_out", expired: false, reason: message };
   }
   return { kind: "other", message: summary };
 };
@@ -98,7 +99,9 @@ export const classifyFailure = (status: number | undefined, envelope: ErrorEnvel
 export const envelopeFromBody = (body: string): ErrorEnvelope => {
   const parsed = parseJson(body);
   const error = isRecord(parsed) ? parsed.error : undefined;
-  return isRecord(error) ? { message: optionalString(error.message), type: optionalString(error.type) } : { message: undefined, type: undefined };
+  return isRecord(error)
+    ? { present: true, message: optionalString(error.message), type: optionalString(error.type) }
+    : { present: error !== undefined, message: undefined, type: undefined };
 };
 
 export const isExpiredKeyBody = (status: number, body: string): boolean => status === 401 && envelopeFromBody(body).type === "expired_key";
@@ -107,8 +110,9 @@ export const classifyHttpFailure = (status: number, body: string): GatewayFailur
   classifyFailure(status, envelopeFromBody(body), summarizeErrorBody(body));
 
 const envelopeFromApiError = (error: APIError): ErrorEnvelope => ({
+  present: error.error !== undefined && error.error !== null,
   message: isRecord(error.error) ? optionalString(error.error.message) : undefined,
-  type: error.type ?? undefined,
+  type: isRecord(error.error) ? optionalString(error.error.type) : undefined,
 });
 
 export const classifyThrown = (error: unknown): GatewayFailure | undefined => {
@@ -162,6 +166,11 @@ export const SIGNED_OUT_NOTICE: FailureNotice = {
   message: "You were signed out of LiteLLM. Your chat is kept",
   action: { label: "Sign in again", command: Commands.signIn },
 };
+
+export const keyRejectedNotice = (reason: string | undefined): FailureNotice => ({
+  message: reason === undefined ? "Your LiteLLM key was rejected" : `Your LiteLLM key was rejected: ${reason}`,
+  action: { label: "Sign in again", command: Commands.signIn },
+});
 
 export const unreachableNotice = (gateway: string): FailureNotice => ({
   message: `Could not reach ${gateway}. Check your VPN. The request was not sent anywhere else`,

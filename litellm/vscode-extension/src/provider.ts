@@ -4,12 +4,14 @@ import { GITHUB_COPILOT_PROVIDER, hasUnconnectedCopilotSeat, type CopilotApi } f
 import {
   SIGNED_OUT_NOTICE,
   classifyHttpFailure,
+  keyRejectedNotice,
   renewalUnavailableNotice,
   classifyThrown,
   copilotFallbackIn,
   describeFailure,
   fallbackWarning,
   namesCopilotError,
+  type FailureNotice,
   type GatewayFailure,
   type Notifier,
 } from "./failures";
@@ -35,7 +37,7 @@ import {
   type ModelPrices,
 } from "./models";
 import { lockRefusal, sessionRouteRefusal, type EffectiveSettings } from "./policy";
-import { callWithSession, type SessionAccess, type SessionChange } from "./session";
+import { callWithSession, type SessionAccess, type SessionChange, type StoredSession } from "./session";
 import { NO_STREAM_FACTS, observeChunk, observeChunks, responseParts, type ResponsePart, type StreamFacts } from "./stream";
 
 export type SessionRoute = { readonly kind: "session"; readonly gatewayRoot: string };
@@ -80,11 +82,16 @@ export interface ProviderDeps {
   readonly onDidChangeInputs: (listener: (change: InputChange) => void) => Subscription;
 }
 
+interface UsedCredential {
+  readonly apiKey: string;
+  readonly mode: StoredSession["kind"];
+}
+
 type StreamOpening = { readonly kind: "opened"; readonly stream: ChatStream } | { readonly kind: "rejected"; readonly error: unknown };
 
 type OpenedStream =
-  | { readonly kind: "opened"; readonly stream: ChatStream; readonly sessionKey: string | undefined }
-  | { readonly kind: "rejected"; readonly error: unknown; readonly sessionKey: string | undefined }
+  | { readonly kind: "opened"; readonly stream: ChatStream; readonly credential: UsedCredential }
+  | { readonly kind: "rejected"; readonly error: unknown; readonly credential: UsedCredential }
   | { readonly kind: "signed_out" }
   | { readonly kind: "renewal_unavailable"; readonly reason: string }
   | { readonly kind: "refused"; readonly message: string };
@@ -147,8 +154,18 @@ const modelsFrom = (result: ModelGroupsResult, route: ModelRoute): LiteLLMModel[
   return describeModels(result.groups).map((descriptor) => toModel(descriptor, route, groupPrices));
 };
 
-const isSessionRejection = (result: ModelGroupsResult): boolean =>
-  result.kind === "http_error" && result.status === 401 && classifyHttpFailure(result.status, result.body).kind === "signed_out";
+const sessionRejection = (result: ModelGroupsResult): Extract<GatewayFailure, { kind: "signed_out" }> | undefined => {
+  if (result.kind !== "http_error" || result.status !== 401) {
+    return undefined;
+  }
+  const failure = classifyHttpFailure(result.status, result.body);
+  return failure.kind === "signed_out" ? failure : undefined;
+};
+
+const isSessionRejection = (result: ModelGroupsResult): boolean => sessionRejection(result) !== undefined;
+
+const signedOutNotice = (mode: StoredSession["kind"], reason: string | undefined): FailureNotice =>
+  mode === "key" ? keyRejectedNotice(reason) : SIGNED_OUT_NOTICE;
 
 const toVscodePart = (part: ResponsePart): vscode.LanguageModelResponsePart => {
   switch (part.kind) {
@@ -285,16 +302,13 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       }
       return [];
     }
-    if (isSessionRejection(called.value)) {
-      await this.endRejectedSession(root, called.apiKey);
+    const rejection = sessionRejection(called.value);
+    if (rejection !== undefined) {
+      await this.deps.sessions.endSession(root, called.apiKey);
+      this.deps.notifier.error(signedOutNotice(called.mode, rejection.reason));
       return [];
     }
     return modelsFrom(called.value, { kind: "session", gatewayRoot: root });
-  }
-
-  private async endRejectedSession(root: string, apiKey: string): Promise<void> {
-    await this.deps.sessions.endSession(root, apiKey);
-    this.deps.notifier.error(SIGNED_OUT_NOTICE);
   }
 
   private openWith(config: GatewayConfig, body: ChatCompletionCreateParamsStreaming, signal: AbortSignal): Promise<StreamOpening> {
@@ -339,7 +353,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     if (called.kind !== "done") {
       return called;
     }
-    return { ...called.value, sessionKey: called.apiKey };
+    return { ...called.value, credential: { apiKey: called.apiKey, mode: called.mode } };
   }
 
   private async respond(
@@ -388,7 +402,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       this.deps.notifier.warning(fallbackWarning(model.id));
     }
     if (relayed.kind === "failed") {
-      throw await this.thrownError(model, route, relayed.error, opened.sessionKey);
+      throw await this.thrownError(model, route, relayed.error, opened.credential);
     }
   }
 
@@ -397,23 +411,29 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       case "refused":
         return new Error(opened.message);
       case "signed_out":
-        return this.surface(model, { kind: "signed_out", expired: false });
+        return this.surface(model, { kind: "signed_out", expired: false, reason: undefined });
       case "renewal_unavailable":
         return this.surface(model, { kind: "renewal_unavailable", reason: opened.reason });
       case "rejected":
-        return this.thrownError(model, route, opened.error, opened.sessionKey);
+        return this.thrownError(model, route, opened.error, opened.credential);
     }
   }
 
-  private async thrownError(model: LiteLLMModel, route: SessionRoute, error: unknown, sessionKey: string | undefined): Promise<unknown> {
+  private async thrownError(model: LiteLLMModel, route: SessionRoute, error: unknown, credential: UsedCredential): Promise<unknown> {
     const failure = classifyThrown(error);
     if (failure === undefined || failure.kind === "other") {
       return error;
     }
-    if (failure.kind === "signed_out" && sessionKey !== undefined) {
-      await this.deps.sessions.endSession(route.gatewayRoot, sessionKey);
+    if (failure.kind !== "signed_out") {
+      return this.surface(model, failure);
     }
-    return this.surface(model, failure);
+    await this.deps.sessions.endSession(route.gatewayRoot, credential.apiKey);
+    return this.notify(signedOutNotice(credential.mode, failure.reason));
+  }
+
+  private notify(notice: FailureNotice): Error {
+    this.deps.notifier.error(notice);
+    return new Error(notice.message);
   }
 
   private surface(model: LiteLLMModel, failure: GatewayFailure): Error {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  BUDGET_UNREADABLE,
   bindingBudget,
   budgetLine,
   buildSnapshot,
@@ -123,10 +124,16 @@ describe("status bar text and tooltip", () => {
     ]);
     expect(tooltipLines({ gateway: ROOT, organization: undefined, account: undefined, lastRequest: { model: "m", answeredBy: undefined, cost: undefined } })).toEqual([
       "Signed in to LiteLLM",
-      "No budget limit applies",
+      "Your budget could not be read from the gateway",
       `Gateway: ${ROOT}`,
       "Last request: m, cost unknown",
     ]);
+  });
+
+  it("says no budget limit applies only when the budget was read and has no limit", () => {
+    const unlimited = { userLabel: "priya@example.com", teamName: undefined, budgets: [line("user", 12, undefined)] };
+    expect(tooltipLines({ gateway: ROOT, organization: undefined, account: unlimited, lastRequest: undefined })).toContain("No budget limit applies");
+    expect(tooltipLines({ gateway: ROOT, organization: undefined, account: undefined, lastRequest: undefined })).toContain(BUDGET_UNREADABLE);
   });
 
   it("names the model that answered when a fallback answered instead of the one picked", () => {
@@ -167,18 +174,28 @@ describe("fetchAccount", () => {
   it("reads /user/info for an SSO session and adds /key/info only for a virtual key", async () => {
     const ssoFetch = answering({ "/user/info": userInfoBody, "/key/info": keyInfoBody });
     const ssoResult = await fetchAccount(ssoFetch.fetch, fixedSession("a"), ROOT, sso);
-    expect(ssoFetch.urls).toEqual([`${ROOT}/user/info`]);
+    expect(ssoFetch.urls).toEqual([`${ROOT}/user/info?user_id=u-1`]);
     expect(ssoResult.kind === "ok" && ssoResult.value.budgets.map((budget) => budget.scope)).toEqual(["user", "team"]);
 
     const keyFetch = answering({ "/user/info": userInfoBody, "/key/info": keyInfoBody });
     const keyResult = await fetchAccount(keyFetch.fetch, fixedSession("sk"), ROOT, keySession);
-    expect(keyFetch.urls.sort()).toEqual([`${ROOT}/key/info`, `${ROOT}/user/info`]);
+    expect(keyFetch.urls).toEqual([`${ROOT}/key/info`, `${ROOT}/user/info?user_id=u-1`]);
     expect(keyResult.kind === "ok" && keyResult.value.budgets.map((budget) => budget.scope)).toEqual(["user", "team", "key"]);
   });
 
   it("still shows the key's budget when the key has no user row", async () => {
     const result = await fetchAccount(answering({ "/key/info": keyInfoBody }).fetch, fixedSession("sk"), ROOT, keySession);
     expect(result.kind === "ok" && result.value.budgets.map((budget) => budget.scope)).toEqual(["key"]);
+  });
+
+  it("never asks /user/info without the caller's own user id, which an admin would answer with every user", async () => {
+    const unknownUser = answering({ "/user/info": userInfoBody });
+    const result = await fetchAccount(unknownUser.fetch, fixedSession("a"), ROOT, { ...sso, userId: undefined });
+    expect(unknownUser.urls).toEqual([]);
+    expect(result).toMatchObject({ kind: "failed" });
+    const keyWithoutUser = answering({ "/key/info": { info: { ...keyInfoBody.info, user_id: null } }, "/user/info": userInfoBody });
+    await fetchAccount(keyWithoutUser.fetch, fixedSession("sk"), ROOT, keySession);
+    expect(keyWithoutUser.urls).toEqual([`${ROOT}/key/info`]);
   });
 
   it("fails when the gateway gives no budget at all", async () => {

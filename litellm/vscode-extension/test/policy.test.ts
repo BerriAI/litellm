@@ -121,26 +121,33 @@ describe("parsePolicy", () => {
     expect(parsePolicy(`\uFEFF${rolloutPolicy}`)).toMatchObject({ kind: "loaded", policy: { gatewayUrl: "https://litellm.corp.example.com", lockConnection: true } });
   });
 
-  it("drops a wrong-typed value with a warning and keeps the rest", () => {
-    const load = parsePolicy(
-      JSON.stringify({
-        "litellm.gatewayUrl": "litellm.corp.example.com",
-        "litellm.signIn": "password",
-        "litellm.lockConnection": "yes",
-        "litellm.connectCopilotSeat": true,
-        "litellm.telemetry": false,
-      }),
-    );
-    expect(load).toEqual({
-      kind: "loaded",
-      policy: expect.objectContaining({ gatewayUrl: undefined, signIn: undefined, lockConnection: undefined, connectCopilotSeat: true }),
-      warnings: [
-        "litellm.gatewayUrl must be an http or https URL, ignoring it",
-        'litellm.signIn must be "sso" or "key", ignoring it',
-        "litellm.lockConnection must be true or false, ignoring it",
-        "litellm.telemetry is not a LiteLLM policy key, ignoring it",
-      ],
+  it("fails closed on a bad value of a known key and names the key, while an unknown key only logs", () => {
+    expect(
+      parsePolicy(
+        JSON.stringify({
+          "litellm.gatewayUrl": "https://litellm.corp.example.com",
+          "litellm.lockConnection": "true",
+          "litellm.telemetry": false,
+        }),
+      ),
+    ).toEqual({ kind: "broken", reason: 'litellm.lockConnection must be true or false, not "true"' });
+    expect(parsePolicy(JSON.stringify({ "litellm.gatewayUrl": "litellm.corp.example.com", "litellm.signIn": "password" }))).toEqual({
+      kind: "broken",
+      reason: 'litellm.gatewayUrl must be an http or https URL, not "litellm.corp.example.com" and litellm.signIn must be "sso" or "key", not "password"',
     });
+    expect(parsePolicy(JSON.stringify({ "litellm.gatewayUrl": "https://litellm.corp.example.com", "litellm.telemetry": false }))).toEqual({
+      kind: "loaded",
+      policy: expect.objectContaining({ gatewayUrl: "https://litellm.corp.example.com" }),
+      warnings: ["litellm.telemetry is not a LiteLLM policy key, ignoring it"],
+    });
+  });
+
+  it("blocks instead of unlocking when a bad value would have dropped the lock", () => {
+    const user: UserSettings = { gatewayUrl: "https://mine.example.com", signIn: "key", connectCopilotSeat: true };
+    const typo = parsePolicy(JSON.stringify({ "litellm.gatewayUrl": "htps://litellm.corp.example.com", "litellm.lockConnection": true }));
+    expect(effectiveSettings(typo, user, "/etc/litellm/vscode-policy.json").blocked).toMatch(
+      /^Your organization's LiteLLM policy at \/etc\/litellm\/vscode-policy.json could not be read \(litellm.gatewayUrl must be an http or https URL/,
+    );
   });
 });
 
@@ -162,6 +169,7 @@ describe("effectiveSettings", () => {
       gatewayRoot: "https://litellm.corp.example.com",
       gatewaySource: "policy",
       signIn: "sso",
+      signInFromPolicy: true,
       connectCopilotSeat: false,
       lockedGateway: "https://litellm.corp.example.com",
       organization: "Platform Engineering",
@@ -202,6 +210,7 @@ describe("effectiveSettings", () => {
       gatewayRoot: undefined,
       gatewaySource: undefined,
       signIn: "sso",
+      signInFromPolicy: false,
       connectCopilotSeat: true,
       lockedGateway: undefined,
       organization: undefined,
@@ -209,12 +218,15 @@ describe("effectiveSettings", () => {
     });
   });
 
-  it("does not lock anything when the policy locks the connection without naming a gateway", () => {
+  it("blocks a policy that locks the connection without naming a gateway", () => {
     const load = parsePolicy(JSON.stringify({ "litellm.lockConnection": true }));
-    expect(effectiveSettings(load, user, "/etc/litellm/vscode-policy.json").lockedGateway).toBeUndefined();
-    expect(load.kind === "loaded" && policyLogLines("/etc/litellm/vscode-policy.json", load)).toContain(
-      "Managed policy: litellm.lockConnection needs litellm.gatewayUrl, so the connection is not locked",
-    );
+    expect(load).toEqual({ kind: "broken", reason: "litellm.lockConnection is true but litellm.gatewayUrl is missing" });
+    expect(effectiveSettings(load, user, "/etc/litellm/vscode-policy.json").blocked).toBeDefined();
+  });
+
+  it("says when the policy pins SSO, so a gateway without SSO is not quietly switched to a key", () => {
+    expect(effectiveSettings(parsePolicy('{"litellm.signIn": "sso"}'), user, "/p").signInFromPolicy).toBe(true);
+    expect(effectiveSettings({ kind: "absent" }, user, "/p").signInFromPolicy).toBe(false);
   });
 });
 
@@ -262,9 +274,13 @@ describe("policyLogLines", () => {
   });
 
   it("logs each ignored value and a broken file", () => {
-    expect(policyLogLines("/p", parsePolicy('{"litellm.signIn": 1}'))).toEqual([
+    expect(policyLogLines("/p", parsePolicy('{"litellm.gatewayUrl": "https://litellm.corp.example.com", "litellm.extra": 1}'))).toEqual([
       "Loaded the managed policy at /p",
-      'Managed policy: litellm.signIn must be "sso" or "key", ignoring it',
+      "Managed policy: litellm.extra is not a LiteLLM policy key, ignoring it",
+    ]);
+    expect(policyLogLines("/p", parsePolicy('{"litellm.signIn": 1}'))).toEqual([
+      'Your organization\'s LiteLLM policy at /p could not be read (litellm.signIn must be "sso" or "key", not 1). Ask your admin to fix it',
+      "LiteLLM sends nothing to any gateway until the policy can be read",
     ]);
     expect(policyLogLines("/p", parsePolicy("nope"))).toEqual([
       "Your organization's LiteLLM policy at /p could not be read (it is not valid JSON). Ask your admin to fix it",

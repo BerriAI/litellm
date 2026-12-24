@@ -34,7 +34,22 @@ export interface SsoSession extends TokenEndpoints {
 
 export type SsoResult<T> = { readonly kind: "ok"; readonly value: T } | { readonly kind: "failed"; readonly reason: string };
 
-export type SignInResult = SsoResult<SsoSession> | { readonly kind: "cancelled" };
+export type SignInResult = SsoResult<SsoSession> | { readonly kind: "cancelled" } | { readonly kind: "no_sso" };
+
+export type Discovery = SsoResult<CliAuthContract> | { readonly kind: "no_sso" };
+
+export type NoSsoNext = { readonly kind: "ask_for_key"; readonly prompt: string } | { readonly kind: "ask_admin"; readonly message: string };
+
+export const NO_SSO_KEY_PROMPT = "This gateway has no SSO sign-in, so paste a LiteLLM virtual key instead";
+
+export const noSsoNext = (ssoRequiredByPolicy: boolean): NoSsoNext =>
+  ssoRequiredByPolicy
+    ? {
+        kind: "ask_admin",
+        message:
+          'This gateway has no SSO sign-in, but your organization\'s LiteLLM policy requires SSO. Ask your admin to turn on SSO sign-in on the gateway or to set litellm.signIn to "key" in the policy',
+      }
+    : { kind: "ask_for_key", prompt: NO_SSO_KEY_PROMPT };
 
 export type RefreshResult =
   | { readonly kind: "ok"; readonly session: SsoSession }
@@ -168,9 +183,12 @@ export const validateContract = (body: unknown, root: string, url: string): SsoR
   };
 };
 
-export const discoverCliAuth = async (fetchImpl: typeof fetch, root: string, signal?: AbortSignal): Promise<SsoResult<CliAuthContract>> => {
+export const discoverCliAuth = async (fetchImpl: typeof fetch, root: string, signal?: AbortSignal): Promise<Discovery> => {
   const url = `${root}${CLI_AUTH_DISCOVERY_PATH}`;
   const result = await sendRequest(fetchImpl, { method: "GET", url, signal });
+  if (result.kind === "http_error" && result.status === 404) {
+    return { kind: "no_sso" };
+  }
   if (result.kind === "http_error") {
     return failed(`${url} answered ${result.status}. This gateway does not support SSO sign-in from VS Code, so upgrade it or set litellm.signIn to "key"`);
   }

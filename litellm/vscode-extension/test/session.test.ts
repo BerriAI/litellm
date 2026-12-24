@@ -348,7 +348,7 @@ describe("callWithSession", () => {
       calls.push(apiKey);
       return apiKey === "first" ? "expired" : "ok";
     }, (value) => value === "expired");
-    expect(result).toEqual({ kind: "done", value: "ok", apiKey: "second" });
+    expect(result).toEqual({ kind: "done", value: "ok", apiKey: "second", mode: "sso" });
     expect(calls).toEqual(["first", "second"]);
   });
 
@@ -358,13 +358,13 @@ describe("callWithSession", () => {
       calls.push(apiKey);
       return "expired";
     }, () => true);
-    expect(result).toEqual({ kind: "done", value: "expired", apiKey: "second" });
+    expect(result).toEqual({ kind: "done", value: "expired", apiKey: "second", mode: "sso" });
     expect(calls).toEqual(["first", "second"]);
   });
 
   it("does not retry a virtual key and reports signed out when renewal ends the session", async () => {
     const keyAccess = sessions("key", "second");
-    expect(await callWithSession(keyAccess, ROOT, async () => "expired", () => true)).toEqual({ kind: "done", value: "expired", apiKey: "first" });
+    expect(await callWithSession(keyAccess, ROOT, async () => "expired", () => true)).toEqual({ kind: "done", value: "expired", apiKey: "first", mode: "key" });
     expect(keyAccess.renewals).toEqual([]);
     expect(await callWithSession(sessions("sso", undefined), ROOT, async () => "expired", () => true)).toEqual({ kind: "signed_out", renewalFailed: true });
   });

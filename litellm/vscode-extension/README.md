@@ -42,7 +42,7 @@ A complete example
 
 `litellm.gatewayUrl` is the gateway every developer signs in to, so nobody types a URL. `litellm.signIn` is `sso` for browser sign-in or `key` for a pasted virtual key. `litellm.lockConnection` makes the extension talk only to that gateway, and a provider group someone adds by hand for any other address is refused with a message that names your organization and the allowed URL. `litellm.connectCopilotSeat` turns the offer to connect a GitHub Copilot seat after sign-in on or off. `litellm.organization` is the name shown as "set by ..." next to the gateway in the status bar tooltip
 
-Policy values win over the user's own settings. On macOS and Linux the extension picks up a changed file right away. On Windows it reads the registry value when VS Code starts and on `LiteLLM: Refresh Models`, and a reload of the VS Code window always picks up a change. A value of the wrong type is ignored and the reason is written to the LiteLLM output channel (`LiteLLM: Show Log`). A policy that is there but cannot be read, is not valid JSON (a trailing comma counts), or is not a JSON object stops the extension from sending anything to any gateway, and every model list and request says so, until an admin fixes it. That way a broken push never quietly unlocks the connection. A file saved with a UTF-8 byte order mark reads fine
+Policy values win over the user's own settings. On macOS and Linux a change to the file is picked up at once when its folder already existed when VS Code started, and otherwise the next time a VS Code window gets focus or within a minute. On Windows a change to the registry value is picked up the next time a VS Code window gets focus or within a minute. `LiteLLM: Refresh Models` and a reload of the window always read the policy again. A policy that is there but cannot be read, is not valid JSON (a trailing comma counts), is not a JSON object, or has a bad value for one of the keys above (for example `"litellm.lockConnection": "true"` as a string, or `litellm.lockConnection` without `litellm.gatewayUrl`) stops the extension from sending anything to any gateway, and every model list and request says which key is wrong and why, until an admin fixes it. A key the extension does not know is only noted in the LiteLLM output channel (`LiteLLM: Show Log`). That way a broken push never quietly unlocks the connection. A file saved with a UTF-8 byte order mark reads fine
 
 `litellm.hideModelsOutsideGateway` is accepted, but an extension cannot hide the models VS Code and GitHub ship with. Hide them through your GitHub Copilot organization policy or VS Code's own enterprise policies, which your MDM tool can push too. VS Code does not let third-party extensions add entries to its enterprise policy list, which is why this extension reads its own file
 
@@ -68,7 +68,8 @@ The chat keeps your conversation and shows what happened in plain words, and a n
 
 | What happened | What you see | Button |
 | --- | --- | --- |
-| Sign-in ended, was revoked, or the key was blocked | You were signed out of LiteLLM. Your chat is kept | Sign in again |
+| SSO sign-in ended or was revoked | You were signed out of LiteLLM. Your chat is kept | Sign in again |
+| Virtual key blocked or revoked | Your LiteLLM key was rejected, with the gateway's reason | Sign in again |
 | Copilot seat not connected | The model runs on a GitHub Copilot seat that is not connected | Connect Copilot seat |
 | Budget reached | You have used $X of $Y. Resets on the reset date | View my usage |
 | Model not allowed | Your team or key cannot use the model on this gateway | Pick a model |
@@ -88,7 +89,7 @@ Without that setting the extension checks your Copilot connection itself wheneve
 
 ## Requirements
 
-VS Code 1.115 or newer and a LiteLLM AI Gateway you can reach. SSO sign-in needs a gateway on LiteLLM v1.99.0 or newer, which serves `/.well-known/litellm-cli-auth`
+VS Code 1.115 or newer and a LiteLLM AI Gateway you can reach. SSO sign-in needs a gateway on LiteLLM v1.99.0 or newer, which serves `/.well-known/litellm-cli-auth`. On an older gateway without it, `LiteLLM: Sign In` asks for a virtual key instead, unless the policy requires SSO. Connect GitHub Copilot seat needs LiteLLM v1.107.0 or newer
 
 ## Development
 

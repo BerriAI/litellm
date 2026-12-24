@@ -61,8 +61,11 @@ const statusFor = (sessions: SwitchableSessions, blocked: string | undefined = u
   const settings = effectiveSettings({ kind: "absent" }, { gatewayUrl: ROOT, signIn: "key", connectCopilotSeat: true }, "/etc/litellm/vscode-policy.json");
   const controller = new StatusController({
     fetch: async (input) => {
-      reads.push(new URL(String(input)).pathname);
-      return new Response('{"detail":"Not Found"}', { status: 404 });
+      const path = new URL(String(input)).pathname;
+      reads.push(path);
+      return path === "/key/info"
+        ? new Response(JSON.stringify({ info: { user_id: "u-1", spend: 1, max_budget: 10 } }))
+        : new Response('{"detail":"Not Found"}', { status: 404 });
     },
     settings: { current: () => ({ ...settings, blocked }) },
     sessions,
@@ -106,7 +109,7 @@ describe("StatusController", () => {
 
     sessions.current = { kind: "key", apiKey: "sk-second" };
     await controller.refresh();
-    expect(item.text).toBe("LiteLLM");
+    expect(item.text).toBe("LiteLLM $1.00 / $10");
     expect(item.tooltip).not.toContain("Last request");
   });
 

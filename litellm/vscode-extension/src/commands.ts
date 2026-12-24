@@ -17,7 +17,7 @@ import type { LiteLLMChatProvider } from "./provider";
 import { pickModel, retryGateway, type RecoveryDeps } from "./recovery";
 import type { SessionManager } from "./session";
 import type { SettingsState } from "./settings";
-import { SIGN_IN_TIMEOUT_MS, runSsoSignIn, type SignInResult } from "./sso";
+import { SIGN_IN_TIMEOUT_MS, noSsoNext, runSsoSignIn, type SignInResult } from "./sso";
 import type { StatusController } from "./status";
 
 export interface CommandDeps {
@@ -94,11 +94,25 @@ const offerCopilotSeat = async (deps: CommandDeps): Promise<void> => {
   }
 };
 
+const signInWithoutSso = async (deps: CommandDeps, root: string): Promise<boolean> => {
+  const next = noSsoNext(deps.settings.current().signInFromPolicy);
+  deps.log.info(`${root} has no SSO sign-in (its /.well-known/litellm-cli-auth answered 404)`);
+  switch (next.kind) {
+    case "ask_for_key":
+      return signInWithKey(deps, root, next.prompt);
+    case "ask_admin":
+      void vscode.window.showErrorMessage(next.message);
+      return false;
+  }
+};
+
 const signInWithSso = async (deps: CommandDeps, root: string): Promise<boolean> => {
   const result = await runSso(deps, root);
   switch (result.kind) {
     case "cancelled":
       return false;
+    case "no_sso":
+      return signInWithoutSso(deps, root);
     case "failed": {
       deps.log.error(`SSO sign-in to ${root} failed: ${result.reason}`);
       const picked = await vscode.window.showErrorMessage(`LiteLLM sign-in failed: ${result.reason}`, "Try again");
@@ -114,10 +128,10 @@ const signInWithSso = async (deps: CommandDeps, root: string): Promise<boolean> 
   }
 };
 
-const signInWithKey = async (deps: CommandDeps, root: string): Promise<boolean> => {
+const signInWithKey = async (deps: CommandDeps, root: string, prompt = `Paste your LiteLLM virtual key for ${root}`): Promise<boolean> => {
   const key = await vscode.window.showInputBox({
     title: "Sign in to LiteLLM",
-    prompt: `Paste your LiteLLM virtual key for ${root}`,
+    prompt,
     password: true,
     ignoreFocusOut: true,
     validateInput: (value) => (value.trim() === "" ? "Paste a virtual key" : undefined),
