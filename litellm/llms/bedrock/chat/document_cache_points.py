@@ -21,6 +21,12 @@ class _Stripped:
     settled: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class _Placed:
+    message: MessageBlock
+    for_previous_answer: ContentBlock | None = None
+
+
 def place_document_cache_points(
     messages: Sequence[MessageBlock], model: str, model_info: Mapping[str, object] | None
 ) -> tuple[MessageBlock, ...]:
@@ -36,14 +42,20 @@ def place_document_cache_points(
     if bedrock_converse_supports_cache_point_after_non_pdf_document(model, model_info):
         _warn_when_the_model_is_unidentified(messages, model, model_info)
         return tuple(messages)
-    placed: Final = reduce(_with_message_placed, messages, ())
-    if any(map(_refuses_a_cache_point, messages)):
-        verbose_logger.debug(
-            "Bedrock refuses a cachePoint right after a non-PDF document on %s, so litellm moved it to a message end "
-            "or dropped it",
-            model,
-        )
-    return placed
+    if not any(map(_refuses_a_cache_point, messages)):
+        return tuple(messages)
+    verbose_logger.debug(
+        "Bedrock refuses a cachePoint right after a non-PDF document on %s, so litellm moved it to a message end "
+        "or dropped it",
+        model,
+    )
+    placed: Final = tuple(map(_placed, messages))
+    return tuple(
+        _with_point_from_the_next_message(entry.message, placed[index + 1].for_previous_answer)
+        if index + 1 < len(placed)
+        else entry.message
+        for index, entry in enumerate(placed)
+    )
 
 
 def _warn_when_the_model_is_unidentified(
@@ -69,23 +81,26 @@ def _warn_once(model: str) -> None:
 
 
 def _refuses_a_cache_point(message: MessageBlock) -> bool:
-    return bool(reduce(_with_block_stripped, tuple(message["content"]), _Stripped((), ())).refused)
+    blocks: Final = message["content"]
+    first: Final = next((index for index, block in enumerate(blocks) if "cachePoint" in block), None)
+    return first is not None and first > 0 and _is_non_pdf_document(blocks[first - 1])
 
 
-def _with_message_placed(placed: tuple[MessageBlock, ...], message: MessageBlock) -> tuple[MessageBlock, ...]:
-    content: Final = tuple(message["content"])
-    stripped: Final = reduce(_with_block_stripped, content, _Stripped((), ()))
-    if not stripped.refused:
-        return (*placed, message)
-    point: Final = stripped.refused[0]
-    kept: Final = _with_content(message, stripped.blocks)
+def _placed(message: MessageBlock) -> _Placed:
+    if not _refuses_a_cache_point(message):
+        return _Placed(message)
+    stripped: Final = reduce(_with_block_stripped, tuple(message["content"]), _Stripped((), ()))
     if stripped.settled:
-        return (*placed, kept)
+        return _Placed(_with_content(message, stripped.blocks))
     if _takes_cache_point_at_end(stripped.blocks):
-        return (*placed, _with_content(message, (*stripped.blocks, point)))
-    if placed and placed[-1]["role"] == "assistant" and _takes_cache_point_at_end(tuple(placed[-1]["content"])):
-        return (*placed[:-1], _with_content(placed[-1], (*placed[-1]["content"], point)), kept)
-    return (*placed, kept)
+        return _Placed(_with_content(message, (*stripped.blocks, stripped.refused[0])))
+    return _Placed(_with_content(message, stripped.blocks), stripped.refused[0])
+
+
+def _with_point_from_the_next_message(message: MessageBlock, point: ContentBlock | None) -> MessageBlock:
+    if point is None or message["role"] != "assistant" or not _takes_cache_point_at_end(message["content"]):
+        return message
+    return _with_content(message, (*message["content"], point))
 
 
 def _with_block_stripped(stripped: _Stripped, block: ContentBlock) -> _Stripped:

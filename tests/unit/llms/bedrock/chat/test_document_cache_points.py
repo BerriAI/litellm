@@ -11,6 +11,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import RequestObject
+from tests.unit.conftest import remove_cost_map_field
 
 _CLAUDE: Final = "us.anthropic.claude-sonnet-4-6"
 _NOVA: Final = "us.amazon.nova-2-lite-v1:0"
@@ -179,7 +180,7 @@ _FLAG: Final = "bedrock_supports_converse_cache_point_after_non_pdf_document"
 
 
 def _routed_body(respx_mock: respx.MockRouter, model: str, model_info: Mapping[str, object]) -> RequestObject:
-    route: Final = respx_mock.post(_converse_url(model.replace(":", "%3A").replace("/", "%2F"))).mock(
+    route: Final = respx_mock.post(_converse_url(model.removeprefix("nova/").replace(":", "%3A").replace("/", "%2F"))).mock(
         return_value=httpx.Response(200, json=_REPLY)
     )
     router: Final = litellm.Router(
@@ -242,14 +243,6 @@ def test_a_claude_id_missing_from_the_cost_map_still_moves_a_refused_cache_point
     assert _block_kinds(body) == [["text", "document"]]
 
 
-def test_a_mapped_model_outside_claude_and_nova_moves_a_refused_cache_point(
-    respx_mock: respx.MockRouter, local_model_cost_map: None
-) -> None:
-    body: Final = _routed_body(respx_mock, _LLAMA, {"supports_bedrock_converse_cache_point": True})
-
-    assert _block_kinds(body) == [["text", "document"]]
-
-
 def test_an_unidentified_profile_arn_warns_once_how_to_fix_a_refused_cache_point(
     respx_mock: respx.MockRouter, local_model_cost_map: None, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -264,9 +257,27 @@ def test_an_unidentified_profile_arn_warns_once_how_to_fix_a_refused_cache_point
     assert arn in warnings[0] and "application inference profile" in warnings[0]
 
 
-def test_a_mapped_glm_model_keeps_its_cache_point_where_the_client_put_it(
-    respx_mock: respx.MockRouter, local_model_cost_map: None
+@pytest.mark.parametrize(
+    ("model", "model_info"),
+    [
+        pytest.param("us.zai.glm-5.4", {}, id="glm"),
+        pytest.param(_LLAMA, {"supports_bedrock_converse_cache_point": True}, id="llama_with_cache_points"),
+        pytest.param(f"nova/{_NOVA}", {}, id="nova_route"),
+    ],
+)
+def test_a_model_outside_claude_keeps_its_cache_point_where_the_client_put_it(
+    model: str, model_info: Mapping[str, object], respx_mock: respx.MockRouter, local_model_cost_map: None
 ) -> None:
-    body: Final = _routed_body(respx_mock, "us.zai.glm-5.4", {})
+    body: Final = _routed_body(respx_mock, model, model_info)
+
+    assert _block_kinds(body) == [["text", "document", "cachePoint"]]
+
+
+def test_a_nova_row_from_a_cost_map_older_than_the_flag_keeps_its_cache_point(
+    respx_mock: respx.MockRouter, local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remove_cost_map_field(monkeypatch, _NOVA, _FLAG)
+
+    body: Final = _completion_body(respx_mock, [{"role": "user", "content": [_QUESTION, _file("text/plain")]}], _NOVA)
 
     assert _block_kinds(body) == [["text", "document", "cachePoint"]]

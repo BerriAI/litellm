@@ -1559,23 +1559,23 @@ def bedrock_converse_supports_cache_point_after_non_pdf_document(
     """Whether Converse takes a cachePoint right after a non-PDF document with no earlier cachePoint in its message.
 
     ``bedrock_supports_converse_cache_point_after_non_pdf_document`` decides, the deployment's ``model_info`` first
-    and then the price map, which sets it to true where Bedrock accepts it, as Nova does. A mapped model without it
-    is taken to answer 400, as Claude does. An unmapped model keeps its cachePoints where the caller put them
-    unless its id names Claude, so an application inference profile ARN with no ``base_model`` never loses caching.
+    and then the price map, which sets it where it was checked live (true for Nova). Where no row states it, only a
+    model whose id names Claude, which answers 400, is taken to refuse it, the way the tool cache point setting falls
+    back on the Nova name, so a cost map older than this flag or a family nobody checked keeps its request as sent.
     """
+    entries: Final = (
+        *_cache_point_flag_entries(model, model_info),
+        *(entry for entry in _bedrock_price_map_entries(model) if entry is not None),
+    )
     declared: Final = next(
         (
             entry.get(BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG) is True
-            for entry in _cache_point_flag_entries(model, model_info)
+            for entry in entries
             if entry.get(BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG) is not None
         ),
         None,
     )
-    if declared is not None:
-        return declared
-    if any(entry is not None for entry in _bedrock_price_map_entries(model)):
-        return False
-    return not _is_claude(model)
+    return declared if declared is not None else not _is_claude(model)
 
 
 _BEDROCK_INVOKE_BODY_FLAGS: Final = frozenset({"supports_bedrock_invoke_messages", "supports_bedrock_invoke_prompt"})
