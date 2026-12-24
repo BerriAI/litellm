@@ -3755,14 +3755,18 @@ async def test_backfill_team_member_budget_entries_empty_members():
 
 
 @pytest.mark.parametrize("strict_organization_membership", [True, False])
-@pytest.mark.parametrize("sent_email", [" User1@example.com ", " user1@example.com "])
+@pytest.mark.parametrize("sent_email", [" User1@example.com ", " user1@example.com ", " USER1@example.com "])
 def test_bulk_member_add_row_reports_the_user_added_by_a_spaced_email_only_under_strict_organization_membership(
     strict_organization_membership: bool, sent_email: str
 ) -> None:
     added_user: Final = LiteLLM_UserTable(user_id="user-1", user_email="User1@example.com")
     rows: Final = _create_results_from_response(
         [Member(role="user", user_email=sent_email)],
-        TeamAddMemberResponse(team_id="team-1", updated_users=[added_user], updated_team_memberships=[]),
+        TeamAddMemberResponse(
+            team_id="team-1",
+            updated_users=[LiteLLM_UserTable(user_id="user-3"), added_user],
+            updated_team_memberships=[],
+        ),
         strict_organization_membership,
     )
     assert [row.updated_user for row in rows] == [added_user.model_dump() if strict_organization_membership else None]
@@ -3782,6 +3786,46 @@ def test_bulk_member_add_row_for_a_spaced_email_prefers_the_user_stored_in_the_l
         True,
     )
     assert [row.updated_user for row in rows] == [same_case_user.model_dump()]
+
+
+@pytest.mark.parametrize(
+    ("other_members", "written_user_ids"),
+    [
+        ([{"user_email": " USER1@example.com "}], ["user-2"]),
+        ([{"user_id": "user-2"}], ["user-2"]),
+        ([{"user_id": "user-3"}, {"user_id": "user-2", "user_email": "USER1@example.com"}], ["user-3", "user-2"]),
+    ],
+    ids=["named_by_its_spaced_email", "named_by_its_user_id", "named_by_its_user_id_beside_a_user_with_the_same_email"],
+)
+def test_bulk_member_add_row_for_a_skipped_spaced_email_names_no_user_that_another_member_names(
+    other_members: list[dict[str, str]], written_user_ids: list[str]
+) -> None:
+    rows: Final = _create_results_from_response(
+        [Member(role="user", user_email=" user1@example.com ")]
+        + [Member(role="user", **other_member) for other_member in other_members],
+        TeamAddMemberResponse(
+            team_id="team-1",
+            updated_users=[
+                LiteLLM_UserTable(user_id=user_id, user_email="USER1@example.com") for user_id in written_user_ids
+            ],
+            updated_team_memberships=[],
+        ),
+        True,
+    )
+    assert rows[0].updated_user is None
+
+
+def test_bulk_member_add_row_for_a_user_id_sent_with_a_spaced_email_names_no_user_by_that_email() -> None:
+    rows: Final = _create_results_from_response(
+        [Member(role="user", user_id="user-9", user_email=" user1@example.com ")],
+        TeamAddMemberResponse(
+            team_id="team-1",
+            updated_users=[LiteLLM_UserTable(user_id="user-1", user_email="User1@example.com")],
+            updated_team_memberships=[],
+        ),
+        True,
+    )
+    assert [row.updated_user for row in rows] == [None]
 
 
 @pytest.mark.asyncio

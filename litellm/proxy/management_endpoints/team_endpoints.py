@@ -5116,8 +5116,8 @@ def _updated_user_named_by(
     """The updated user this member names.
 
     On an organization's team, strict organization membership matches a member named by an email sent with spaces
-    around it to the user stored under the trimmed email, in the letter case sent before any other, so there that
-    email is tried the same way when nothing matches the member as sent.
+    around it to the user stored under the trimmed email, so there that email is tried when nothing matches the
+    member as sent.
     """
     as_sent: Final = next(
         (
@@ -5131,12 +5131,29 @@ def _updated_user_named_by(
     if as_sent is not None or not match_trimmed_email or member.user_id is not None or member.user_email is None:
         return as_sent
     trimmed_email: Final = member.user_email.strip()
-    same_letters: Final = tuple(
-        user
-        for user in updated_users
-        if user.user_email is not None and user.user_email.lower() == trimmed_email.lower()
+    return next((user for user in updated_users if user.user_email == trimmed_email), None)
+
+
+def _updated_user_stored_in_another_letter_case(
+    member: Member, updated_users_no_member_names: Sequence[LiteLLM_UserTable]
+) -> LiteLLM_UserTable | None:
+    """The updated user a member named by email alone was matched to in another letter case.
+
+    The add prefers the user stored in the letter case sent. When that user was already on the team, a user stored
+    in another letter case can still be in the updated users because another member names it, so only updated users
+    that no member names are looked at.
+    """
+    if member.user_id is not None or member.user_email is None:
+        return None
+    trimmed_email: Final = member.user_email.strip().lower()
+    return next(
+        (
+            user
+            for user in updated_users_no_member_names
+            if user.user_email is not None and user.user_email.lower() == trimmed_email
+        ),
+        None,
     )
-    return next((user for user in same_letters if user.user_email == trimmed_email), next(iter(same_letters), None))
 
 
 def _create_results_from_response(
@@ -5148,10 +5165,25 @@ def _create_results_from_response(
     Convert TeamAddMemberResponse into individual TeamMemberAddResult objects
     """
     results: Final[list[TeamMemberAddResult]] = []
+    named_users: Final = tuple(
+        _updated_user_named_by(member, response.updated_users, match_trimmed_emails) for member in members
+    )
+    named_user_ids: Final = frozenset(member.user_id for member in members if member.user_id is not None) | frozenset(
+        user.user_id for user in named_users if user is not None
+    )
+    updated_users_no_member_names: Final = (
+        tuple(user for user in response.updated_users if user.user_id not in named_user_ids)
+        if match_trimmed_emails
+        else ()
+    )
 
-    for member in members:
-        named_user = _updated_user_named_by(member, response.updated_users, match_trimmed_emails)
-        updated_user = named_user.model_dump() if named_user is not None else None
+    for member, named_user in zip(members, named_users, strict=True):
+        row_user = (
+            named_user
+            if named_user is not None
+            else _updated_user_stored_in_another_letter_case(member, updated_users_no_member_names)
+        )
+        updated_user = row_user.model_dump() if row_user is not None else None
 
         # Find corresponding updated team membership
         updated_team_membership = None
