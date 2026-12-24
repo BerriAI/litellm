@@ -2810,25 +2810,40 @@ def _pre_text_cut_then_streamed_answer(request: httpx.Request) -> httpx.Response
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shares_logging", [False, True], ids=["sdk_logging", "proxy_logging"])
 async def test_a_cut_answered_from_the_cache_logs_cost_breakdowns_that_add_up_to_their_bills(
-    priced_cut_and_fallback: None, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    shares_logging: bool, priced_cut_and_fallback: None, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _charge_fixed_margins({"openai": _FIXED_MARGIN}, monkeypatch)
     monkeypatch.setattr(litellm, "cache", Cache(type="local"))
     _ = await _cut_then_fall_back(
-        _pre_text_cut_then_streamed_answer, _OPENAI_FALLBACK, 0, False, respx_mock, monkeypatch, cache_responses=True
+        _pre_text_cut_then_streamed_answer,
+        _OPENAI_FALLBACK,
+        0,
+        shares_logging,
+        respx_mock,
+        monkeypatch,
+        cache_responses=True,
     )
     calls_before_replay: Final = respx_mock.calls.call_count
 
     replay: Final = await _cut_then_fall_back(
-        _pre_text_cut_then_streamed_answer, _OPENAI_FALLBACK, 0, False, respx_mock, monkeypatch, cache_responses=True
+        _pre_text_cut_then_streamed_answer,
+        _OPENAI_FALLBACK,
+        0,
+        shares_logging,
+        respx_mock,
+        monkeypatch,
+        cache_responses=True,
     )
 
     logged: Final = (replay.billed, *replay.exports.payloads)
+    cached_answer_bill: Final = _priced(_FALLBACK_USAGE, _FALLBACK_PRICES) + _FIXED_MARGIN
     assert respx_mock.calls.call_count == calls_before_replay + 1
-    assert [(payload.get("cost_breakdown") or {}).get("total_cost", 0.0) for payload in logged] == [
+    assert [(payload.get("cost_breakdown") or {}).get("total_cost") for payload in logged] == [
         pytest.approx(payload["response_cost"]) for payload in logged
     ]
+    assert replay.client_usage.cost == pytest.approx(cached_answer_bill + replay.billed["response_cost"])
 
 
 def _provider_billed_mcp_cuts(bill: _ProviderBill, cut_models: frozenset[str]) -> Callable[[httpx.Request], httpx.Response]:

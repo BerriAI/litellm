@@ -4488,6 +4488,8 @@ class Logging(LiteLLMLoggingBaseClass):
         priced_cost: Final = self.model_call_details.get("response_cost")
         if not (isinstance(partial_usage, Usage) and isinstance(partial_cost, float) and isinstance(own_usage, Usage)):
             return _BilledUsage(own_usage)
+        if self.model_call_details.get("cache_hit") is True:
+            self.cost_breakdown = _cache_hit_cost_breakdown(self.cost_breakdown)
         own_cost: Final = (
             self._less_fixed_margin_paid_by_cuts(priced_cost) if isinstance(priced_cost, (int, float)) else None
         )
