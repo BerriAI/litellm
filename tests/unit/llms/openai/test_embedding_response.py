@@ -2,6 +2,7 @@ import importlib
 import json
 import sys
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Final
 
@@ -148,7 +149,11 @@ def test_embedding_response_dict_equals_the_sdk_parse_without_meteorjson(monkeyp
     assert fast == _sdk_parse(content)
 
 
-def test_sync_embedding_keeps_the_response_body_out_of_the_opentelemetry_raw_request_span() -> None:
+def test_sync_embedding_keeps_the_response_body_out_of_the_opentelemetry_raw_request_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logging_executor: Final = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(litellm.utils, "executor", logging_executor)
     exporter: Final = InMemorySpanExporter()
     provider: Final = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -176,6 +181,7 @@ def test_sync_embedding_keeps_the_response_body_out_of_the_opentelemetry_raw_req
             num_retries=0,
             litellm_logging_obj=logging_obj,
         )
+    logging_executor.shutdown(wait=True)
     provider.force_flush()
 
     raw_spans: Final = [span for span in exporter.get_finished_spans() if span.name == RAW_REQUEST_SPAN_NAME]
