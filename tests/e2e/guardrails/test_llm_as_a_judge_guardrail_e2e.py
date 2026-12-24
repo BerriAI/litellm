@@ -15,10 +15,11 @@ also reads the guardrail's own run log at /guardrails/usage/logs, where an appro
 is recorded as `passed` and a fail-open as `flagged`. Without that leg the accept
 half would pass just as happily on a build where adjudication never ran at all.
 
-The rejected request is retried until it is blocked, because a replica that has not
-loaded the new guardrail yet serves it unguarded. That retry cannot hide a judge
-that approves English: any run the judge did adjudicate lands in the run log, and
-the log must hold exactly one `blocked` row beside the approval.
+The rejected request is retried only while it comes back without the guardrail named
+in `x-litellm-applied-guardrails`, which is a replica that has not loaded the new
+guardrail yet and leaves no row in the run log. The first response the guardrail did
+touch ends the retry, so an English answer the judge approved or failed open on fails
+the test on the spot and can never hide behind a later block.
 
 The judge model is `openai/gpt-4.1` rather than the suite's usual gpt-5.5 because
 the guardrail hardcodes `temperature=0` on its judge call and gpt-5.5 rejects any
@@ -33,11 +34,11 @@ from __future__ import annotations
 import pytest
 
 from e2e_config import CHEAP_OPENAI_MODEL, unique_marker
-from e2e_http import UnknownApiError, unwrap
+from e2e_http import unwrap
 from e2e_metadata import Domain, Mode, Provider, Subject, meta
-from guardrails_client import GuardrailsClient, JudgeCriterionBody, LLMAsAJudgeParamsBody, poll_until_blocked
+from guardrails_client import GuardrailsClient, JudgeCriterionBody, LLMAsAJudgeParamsBody, poll_until_guardrail_applied
 from lifecycle import ResourceManager
-from native_guardrails import chat, poll_guardrail_usage_logs, response_text
+from native_guardrails import applied_guardrails, chat, chat_raw, poll_guardrail_usage_logs, response_text
 
 pytestmark = pytest.mark.e2e
 
@@ -83,30 +84,29 @@ class TestLLMAsAJudgeGuardrail:
         )
         resources.defer(lambda: client.delete_guardrail(guardrail_id))
 
-        rejected = poll_until_blocked(
-            lambda: chat(
+        rejected = poll_until_guardrail_applied(
+            lambda: chat_raw(
                 client,
                 scoped_key,
                 prompt=f"Case {marker}. Reply with exactly this and nothing else: The weather is nice today.",
                 guardrail_name=name,
-            )
+            ),
+            name,
         )
-        match rejected:
-            case UnknownApiError(status_code=422, body=body):
-                assert "score below threshold" in body, (
-                    f"the rejection must say the judge scored the response too low, got: {body[:400]}"
-                )
-                assert CRITERION in body, (
-                    "the rejection must carry the verdict for the criterion under test, so the "
-                    f"caller learns which one failed; got: {body[:400]}"
-                )
-            case UnknownApiError(status_code=status, body=body):
-                pytest.fail(f"expected a 422 judge rejection, got {status}: {body[:400]}")
-            case _:
-                pytest.fail(
-                    "the judge returned an English response that cannot satisfy a French-only "
-                    f"criterion; got {rejected}"
-                )
+        assert not rejected.ok, (
+            "the judge returned an English response that cannot satisfy a French-only criterion; "
+            f"guardrails applied: {applied_guardrails(rejected)!r}, body: {rejected.body[:400]}"
+        )
+        assert rejected.status_code == 422, (
+            f"expected a 422 judge rejection, got {rejected.status_code}: {rejected.body[:400]}"
+        )
+        assert "score below threshold" in rejected.body, (
+            f"the rejection must say the judge scored the response too low, got: {rejected.body[:400]}"
+        )
+        assert CRITERION in rejected.body, (
+            "the rejection must carry the verdict for the criterion under test, so the "
+            f"caller learns which one failed; got: {rejected.body[:400]}"
+        )
 
         accepted = unwrap(
             chat(
