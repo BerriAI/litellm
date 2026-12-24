@@ -48,6 +48,7 @@ from litellm.proxy.management_helpers.model_quota_policy import REQUIRE_BOTH_LIM
 from litellm.proxy.utils import PrismaClient
 from litellm.router import Router
 from litellm.router_api import ApplyResult, ChangeSet
+from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
 from litellm.types.router import (
     SPECIAL_MODEL_INFO_PARAMS,
     Deployment,
@@ -10239,6 +10240,46 @@ class TestTeamMemberAutoRouterWrites:
         database.transaction.litellm_proxymodeltable.update.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_write_slot_reads_a_row_holding_an_encrypted_format_checked_param(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.management_endpoints.model_management_endpoints import _auto_router_capability_slot
+        from litellm.proxy.management_helpers.auto_router_permissions import (
+            MemberAutoRouterWrite,
+            validate_member_auto_router_config,
+        )
+
+        plain_row: Final = self._row()
+        row: Final = plain_row.model_copy(
+            update={
+                "litellm_params": {**plain_row.litellm_params, "daily_reset_time": encrypt_value_helper(value="09:30")}
+            }
+        )
+        database: Final = self._database(self._team(), row)
+        grant: Final = MemberAutoRouterWrite(
+            actor=UserAPIKeyAuth(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER, models=["allowed"]),
+            team_id="member-team",
+            model_id=row.model_id,
+            public_name="personal-router",
+            updated_at=None,
+            config=validate_member_auto_router_config({"tiers": {"SIMPLE": "allowed"}}),
+            default_model="allowed",
+        )
+
+        monkeypatch.setattr(proxy_server, "llm_router", self._catalog())
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+
+        async with _auto_router_capability_slot(
+            database, effective_params={}, model_id=grant.model_id, member_write=grant
+        ) as table:
+            await table.update(where={"model_id": row.model_id}, data={"updated_by": "owner"})
+
+        database.transaction.litellm_proxymodeltable.update.assert_awaited_once_with(
+            where={"model_id": row.model_id}, data={"updated_by": "owner"}
+        )
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("access", ["allowed", "opt-out", "limited-key"])
     async def test_create_entry_requires_opt_in_and_appends_only_its_router(self, access: str) -> None:
         from litellm.proxy._types import ProxyException
@@ -12784,3 +12825,211 @@ async def test_rename_judged_on_the_locked_row_not_the_stale_read(monkeypatch: p
         ):
             pytest.fail("a stale write reached the table")
     assert exc_info.value.status_code == 409
+
+
+_STORED_ROW_ID: Final = "stored-format-checked-param"
+_FORMAT_CHECKED_PARAMS: Final = (
+    pytest.param("provider_affinity_header", "x-session-id", id="12-char-affinity-header"),
+    pytest.param("provider_affinity_header", "x-session-affinity", id="18-char-affinity-header"),
+    pytest.param("daily_reset_time", "09:30", id="daily-reset-time"),
+)
+
+
+async def _use_stored_row_with(monkeypatch: pytest.MonkeyPatch, param: str, value: str) -> MagicMock:
+    """Stores a model the way POST /model/new does, with ``param`` encrypted, in a fake database.
+
+    The model table answers every read with what was last written to it, so the reload each endpoint triggers
+    runs the real reconcile against the stored ciphertext. ``supported_db_objects`` limits that reload to models,
+    the same way a proxy configured with it would."""
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy import utils as proxy_utils
+    from litellm.proxy.management_endpoints import model_management_endpoints
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "stored-row-salt")
+    row: Final = await model_management_endpoints.add_model_to_db(
+        model_params=Deployment(
+            model_name="gpt-4o-mini",
+            litellm_params={"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>", param: value},
+            model_info={"id": _STORED_ROW_ID},
+        ),
+        user_api_key_dict=_ADMIN,
+        prisma_client=MagicMock(),
+        should_create_model_in_db=False,
+    )
+    assert row.litellm_params[param] != value
+    table: Final = {row.model_id: row}  # mutable-ok: the fake database's model table
+
+    async def find_unique(where: Mapping[str, str]) -> LiteLLM_ProxyModelTable | None:
+        stored = table.get(where["model_id"])
+        return None if stored is None else stored.model_copy(deep=True)
+
+    async def find_many() -> list[LiteLLM_ProxyModelTable]:
+        return [stored.model_copy(deep=True) for stored in table.values()]
+
+    async def update(where: Mapping[str, str], data: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
+        table[where["model_id"]] = LiteLLM_ProxyModelTable(**{**table[where["model_id"]].model_dump(), **data})
+        return table[where["model_id"]].model_copy(deep=True)
+
+    async def delete(where: Mapping[str, str]) -> LiteLLM_ProxyModelTable:
+        return table.pop(where["model_id"])
+
+    prisma: Final = MagicMock()
+    prisma.db.query_raw = AsyncMock(return_value=[])
+    prisma.db.litellm_config.find_many = AsyncMock(return_value=[])
+    prisma.db.litellm_config.find_first = AsyncMock(return_value=None)
+    prisma.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
+    prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(side_effect=find_unique)
+    prisma.db.litellm_proxymodeltable.find_many = AsyncMock(side_effect=find_many)
+    prisma.db.litellm_proxymodeltable.update = AsyncMock(side_effect=update)
+    prisma.db.litellm_proxymodeltable.delete = AsyncMock(side_effect=delete)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_server.ProxyConfig())
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"supported_db_objects": ["models"], "disable_model_info_refresh": True}
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[]))
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", asyncio.Lock())
+    monkeypatch.setattr(proxy_utils, "litellm_config_cache", DualCache())
+    await model_management_endpoints.clear_cache()
+    return prisma
+
+
+def _served_stored_row() -> Mapping[str, object] | None:
+    from litellm.proxy import proxy_server
+
+    assert proxy_server.llm_router is not None
+    return proxy_server.llm_router.registry().deployment_dict(_STORED_ROW_ID)
+
+
+@pytest.mark.parametrize(("param", "value"), _FORMAT_CHECKED_PARAMS)
+@pytest.mark.asyncio
+async def test_stored_model_with_an_encrypted_format_checked_param_can_be_deleted(
+    monkeypatch: pytest.MonkeyPatch, param: str, value: str
+) -> None:
+    from litellm.proxy.management_endpoints.model_management_endpoints import ModelInfoDelete, delete_model
+
+    prisma: Final = await _use_stored_row_with(monkeypatch, param, value)
+    assert _served_stored_row() is not None
+
+    result: Final = await delete_model(model_info=ModelInfoDelete(id=_STORED_ROW_ID), user_api_key_dict=_ADMIN)
+
+    assert result == {"message": f"Model: {_STORED_ROW_ID} deleted successfully"}
+    prisma.db.litellm_proxymodeltable.delete.assert_awaited_once_with(where={"model_id": _STORED_ROW_ID})
+    assert _served_stored_row() is None
+
+
+@pytest.mark.parametrize("endpoint", ["patch", "post"])
+@pytest.mark.parametrize(("param", "value"), _FORMAT_CHECKED_PARAMS)
+@pytest.mark.asyncio
+async def test_stored_model_with_an_encrypted_format_checked_param_can_be_updated(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, param: str, value: str
+) -> None:
+    prisma: Final = await _use_stored_row_with(monkeypatch, param, value)
+    stored_row: Final = await prisma.db.litellm_proxymodeltable.find_unique(where={"model_id": _STORED_ROW_ID})
+    assert stored_row is not None
+    stored_params: Final = dict(stored_row.litellm_params)
+    new_rpm: Final = updateLiteLLMParams(rpm=7)
+
+    await (
+        patch_model(
+            model_id=_STORED_ROW_ID, patch_data=PatchModelRequest(litellm_params=new_rpm), user_api_key_dict=_ADMIN
+        )
+        if endpoint == "patch"
+        else update_model(
+            model_params=updateDeployment(litellm_params=new_rpm, model_info=ModelInfo(id=_STORED_ROW_ID)),
+            user_api_key_dict=_ADMIN,
+        )
+    )
+
+    written: Final = json.loads(prisma.db.litellm_proxymodeltable.update.await_args.kwargs["data"]["litellm_params"])
+    assert written == {**stored_params, "rpm": 7}
+    served: Final = _served_stored_row()
+    assert served is not None
+    assert {name: served["litellm_params"][name] for name in ("api_key", param, "rpm")} == {
+        "api_key": "<API_KEY>",
+        param: value,
+        "rpm": 7,
+    }
+
+
+@pytest.mark.parametrize("blocked", [True, False])
+@pytest.mark.parametrize(("param", "value"), _FORMAT_CHECKED_PARAMS)
+@pytest.mark.asyncio
+async def test_stored_model_with_an_encrypted_format_checked_param_can_be_blocked_and_unblocked(
+    monkeypatch: pytest.MonkeyPatch, blocked: bool, param: str, value: str
+) -> None:
+    from starlette.requests import Request
+
+    from litellm.proxy._types import BlockModelRequest
+    from litellm.proxy.management_endpoints.model_management_endpoints import block_model, unblock_model
+
+    await _use_stored_row_with(monkeypatch, param, value)
+
+    result: Final = await (block_model if blocked else unblock_model)(
+        data=BlockModelRequest(model_id=_STORED_ROW_ID),
+        http_request=Request(scope={"type": "http"}),
+        user_api_key_dict=_ADMIN,
+        litellm_changed_by=None,
+    )
+
+    assert result is not None
+    assert result.blocked is blocked
+    served: Final = _served_stored_row()
+    assert served is not None
+    assert served["model_info"]["blocked"] is blocked
+    assert served["litellm_params"][param] == value
+
+
+@pytest.mark.asyncio
+async def test_stored_row_keeps_every_string_param_as_its_ciphertext(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every string param is stored as ciphertext, so a format check on any of them must not stop the row loading."""
+    from typing import get_args
+
+    from litellm.proxy.management_endpoints.model_management_endpoints import get_db_model
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "stored-row-salt")
+    stored: Final = {
+        name: encrypt_value_helper(value="x-session-affinity")
+        for name, field in LiteLLM_Params.model_fields.items()
+        if str in get_args(field.annotation)
+    }
+    prisma: Final = MagicMock()
+    prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(
+        return_value=LiteLLM_ProxyModelTable(
+            model_id=_STORED_ROW_ID,
+            model_name="gpt-4o-mini",
+            litellm_params={**stored, "model": encrypt_value_helper(value="openai/gpt-4o-mini")},
+            model_info={"id": _STORED_ROW_ID},
+        )
+    )
+
+    deployment: Final = await get_db_model(model_id=_STORED_ROW_ID, prisma_client=prisma)
+
+    assert deployment is not None
+    assert {"daily_reset_time", "provider_affinity_header"} <= stored.keys()
+    assert {name: deployment.litellm_params[name] for name in stored} == stored
+
+
+@pytest.mark.asyncio
+async def test_stored_row_with_a_wrongly_typed_param_is_still_rejected() -> None:
+    from pydantic import ValidationError
+
+    from litellm.proxy.management_endpoints.model_management_endpoints import get_db_model
+
+    prisma: Final = MagicMock()
+    prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(
+        return_value=LiteLLM_ProxyModelTable(
+            model_id=_STORED_ROW_ID,
+            model_name="gpt-4o-mini",
+            litellm_params={"model": "openai/gpt-4o-mini", "max_retries": ["not", "a", "number"]},
+            model_info={"id": _STORED_ROW_ID},
+        )
+    )
+
+    with pytest.raises(ValidationError) as exc_info:
+        await get_db_model(model_id=_STORED_ROW_ID, prisma_client=prisma)
+
+    assert [failure["loc"] for failure in exc_info.value.errors()] == [("litellm_params", "max_retries")]
