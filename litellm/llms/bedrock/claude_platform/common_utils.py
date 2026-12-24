@@ -115,7 +115,7 @@ class BedrockClaudePlatformMixin(BaseAWSLLM):
     def _claude_platform_api_key(api_key: str | None, auth_params: AwsAuthParams) -> str | None:
         if api_key:
             return api_key
-        if auth_params.carries_credential():
+        if auth_params.names_sigv4_identity():
             return None
         return get_secret_str("ANTHROPIC_AWS_API_KEY")
 

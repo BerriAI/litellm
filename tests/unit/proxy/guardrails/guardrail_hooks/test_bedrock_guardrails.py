@@ -6188,15 +6188,12 @@ async def test_apply_guardrail_debug_log_masks_signed_request_headers():
 
 @pytest.mark.asyncio
 async def test_bearer_token_never_runs_the_sigv4_credential_chain(monkeypatch):
-    """The guardrail's AWS profile does not exist, so resolving SigV4 credentials
+    """The host's AWS profile does not exist, so resolving SigV4 credentials
     raises; with a bearer token configured the guardrail must still run, since
     the bearer token alone signs the request."""
     monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-bearer-token-12345")
-    guardrail = BedrockGuardrail(
-        guardrailIdentifier="test-guardrail",
-        guardrailVersion="DRAFT",
-        aws_profile_name="litellm-no-such-aws-profile",
-    )
+    monkeypatch.setenv("AWS_PROFILE_NAME", "litellm-no-such-aws-profile")
+    guardrail = BedrockGuardrail(guardrailIdentifier="test-guardrail", guardrailVersion="DRAFT")
     mock_response = MagicMock()
     mock_response.status_code = 200
     mock_response.json.return_value = {"action": "NONE", "assessments": []}

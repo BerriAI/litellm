@@ -98,7 +98,7 @@ def _without_chat_completions_route(model: str) -> str:
 def resolve_bedrock_bearer_token(api_key: str | None, auth_params: AwsAuthParams) -> str | None:
     if api_key:
         return api_key
-    if auth_params.carries_credential():
+    if auth_params.names_sigv4_identity():
         return None
     return get_secret_str("AWS_BEARER_TOKEN_BEDROCK")
 

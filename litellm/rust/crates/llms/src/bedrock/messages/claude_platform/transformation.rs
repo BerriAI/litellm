@@ -106,7 +106,7 @@ impl MessagesAuth for BedrockClaudePlatformMessagesConfig {
 
     /// Python's order: an API key goes out as `x-api-key` unless the caller forwarded one, and
     /// the call is sent unsigned. Without a key the Bedrock bearer token, then SigV4, authenticate it.
-    /// The env key and bearer token are read only when the call carries no AWS credential of its own.
+    /// The env key and bearer token are read only when the call names no AWS credential, role, or profile of its own.
     fn validate_environment(
         &self,
         headers: Headers,
@@ -123,7 +123,7 @@ impl MessagesAuth for BedrockClaudePlatformMessagesConfig {
         )
         .ok_or_else(|| Error::Auth(ClaudePlatformParams::WORKSPACE.missing(PROVIDER)))?;
         let headers = with_header(headers, WORKSPACE_HEADER, workspace);
-        let host_credentials_apply = !params.aws.carries_credential();
+        let host_credentials_apply = !params.aws.names_sigv4_identity();
         let key = resolve_non_empty(
             api_key.filter(|key| !key.is_empty()),
             env,
@@ -487,6 +487,8 @@ mod tests {
     #[case::static_keys(json!({"workspace_id": "w", "aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"}))]
     #[case::session_token(json!({"workspace_id": "w", "aws_session_token": "caller-session"}))]
     #[case::web_identity(json!({"workspace_id": "w", "aws_web_identity_token": "caller-oidc"}))]
+    #[case::role(json!({"workspace_id": "w", "aws_role_name": "arn:aws:iam::123456789012:role/r"}))]
+    #[case::profile(json!({"workspace_id": "w", "aws_profile_name": "caller-profile"}))]
     fn a_call_carrying_aws_credentials_signs_with_them_over_the_host_key_and_bearer(
         #[case] fields: Value,
     ) {
@@ -504,7 +506,7 @@ mod tests {
 
     #[rstest]
     #[case::blank_keys(json!({"workspace_id": "w", "aws_access_key_id": "", "aws_secret_access_key": ""}))]
-    #[case::role_alone(json!({"workspace_id": "w", "aws_role_name": "arn:aws:iam::123456789012:role/r"}))]
+    #[case::region_alone(json!({"workspace_id": "w", "aws_region_name": "us-west-2"}))]
     fn a_call_without_its_own_aws_credential_still_uses_the_host_key(#[case] fields: Value) {
         let environment = validated(
             &[],

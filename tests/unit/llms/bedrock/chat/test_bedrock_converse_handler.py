@@ -219,9 +219,10 @@ def test_bearer_token_auth_serves_when_boto3_resolves_no_sigv4_credentials(monke
 
 @pytest.mark.parametrize("configured_through", ["env_var", "api_key"])
 def test_bearer_token_auth_never_runs_the_sigv4_credential_chain(monkeypatch, configured_through):
-    """The deployment's AWS profile does not exist, so resolving SigV4 credentials
+    """The host's AWS profile does not exist, so resolving SigV4 credentials
     raises; a bearer-token deployment must still serve the request, since the
     bearer token alone signs it."""
+    monkeypatch.setenv("AWS_PROFILE_NAME", "litellm-no-such-aws-profile")
     if configured_through == "env_var":
         monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "bedrock-bearer-token")
     else:
@@ -230,7 +231,7 @@ def test_bearer_token_auth_never_runs_the_sigv4_credential_chain(monkeypatch, co
 
     response = BedrockConverseLLM().completion(
         **_completion_kwargs(
-            optional_params={"maxTokens": 16, "aws_profile_name": "litellm-no-such-aws-profile"},
+            optional_params={"maxTokens": 16},
             litellm_params={},
             client=client,
             api_key="bedrock-bearer-token" if configured_through == "api_key" else None,
@@ -263,6 +264,26 @@ def test_the_call_s_own_aws_keys_sign_converse_before_the_env_bearer_token(
     )
 
     assert client.post.call_args.kwargs["headers"]["Authorization"].startswith(expected_authorization)
+
+
+@pytest.mark.parametrize(
+    "call_identity",
+    [{"aws_role_name": "arn:aws:iam::123456789012:role/caller-role"}, {"aws_profile_name": "caller-profile"}],
+    ids=["call_names_role", "call_names_profile"],
+)
+def test_a_call_naming_its_own_role_or_profile_signs_converse_before_the_env_bearer_token(monkeypatch, call_identity):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+    client = _sync_client_returning_converse_response()
+
+    with patch.object(BedrockConverseLLM, "get_credentials", return_value=RESOLVED_CREDENTIALS) as get_credentials:
+        BedrockConverseLLM().completion(
+            **_completion_kwargs(optional_params={"maxTokens": 16, **call_identity}, client=client)
+        )
+
+    assert client.post.call_args.kwargs["headers"]["Authorization"].startswith(
+        f"AWS4-HMAC-SHA256 Credential={RESOLVED_CREDENTIALS.access_key}/"
+    )
+    assert call_identity.items() <= get_credentials.call_args.kwargs.items()
 
 
 def test_session_tags_sign_the_request_and_stay_out_of_the_body(monkeypatch):

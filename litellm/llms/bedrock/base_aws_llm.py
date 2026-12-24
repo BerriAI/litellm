@@ -161,7 +161,7 @@ def bearer_only_rejection(
 def bedrock_bearer_token(api_key: str | None, auth_params: AwsAuthParams) -> str | None:
     if api_key is not None:
         return api_key or None
-    if auth_params.carries_credential():
+    if auth_params.names_sigv4_identity():
         return None
     return get_secret_str("AWS_BEARER_TOKEN_BEDROCK") or None
 

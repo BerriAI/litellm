@@ -261,7 +261,7 @@ impl BaseConfig for AmazonConverseConfig {
     /// without reaching for the environment. An all-whitespace token stays a bearer token
     /// here because Python sends it too: treating it as absent would sign as the host
     /// principal instead, which is the identity swap this branch exists to prevent. A call that
-    /// carries its own AWS credential signs with it before the env bearer token.
+    /// names its own AWS credential, role, or profile signs with it before the env bearer token.
     fn validate_environment(
         &self,
         headers: Headers,
@@ -273,7 +273,7 @@ impl BaseConfig for AmazonConverseConfig {
         let params = AwsParams::from_optional_params(optional_params);
         let bearer = match api_key {
             Some(key) => Some(key.to_string()),
-            None if params.carries_credential() => None,
+            None if params.names_sigv4_identity() => None,
             None => env_lookup(AWS_BEARER_TOKEN_BEDROCK),
         }
         .filter(|token| !token.is_empty());
@@ -928,9 +928,11 @@ mod tests {
     #[case::web_identity(json!({"aws_web_identity_token": "caller-oidc"}), None, Err("eu-central-1".to_string()))]
     #[case::api_key_over_keys(json!({"aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"}), Some("caller-token"), Ok("caller-token".to_string()))]
     #[case::blank_keys(json!({"aws_access_key_id": "", "aws_secret_access_key": ""}), None, Ok("env-token".to_string()))]
-    #[case::role_alone(json!({"aws_role_name": "arn:aws:iam::123456789012:role/r"}), None, Ok("env-token".to_string()))]
+    #[case::role_alone(json!({"aws_role_name": "arn:aws:iam::123456789012:role/r"}), None, Err("eu-central-1".to_string()))]
+    #[case::profile_alone(json!({"aws_profile_name": "caller-profile"}), None, Err("eu-central-1".to_string()))]
+    #[case::region_alone(json!({"aws_region_name": "eu-central-1"}), None, Ok("env-token".to_string()))]
     #[case::no_credential(json!({}), None, Ok("env-token".to_string()))]
-    fn the_env_bearer_token_applies_only_when_the_call_carries_no_aws_credential(
+    fn the_env_bearer_token_applies_only_when_the_call_names_no_aws_identity(
         #[case] optional_params: Value,
         #[case] api_key: Option<&str>,
         #[case] expected: Result<String, String>,

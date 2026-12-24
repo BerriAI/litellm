@@ -86,17 +86,18 @@ def test_transform_image_edit_response_rejects_a_scalar_where_bedrock_sends_a_co
 
 
 def test_prepare_request_bearer_token_never_runs_the_sigv4_credential_chain(monkeypatch: pytest.MonkeyPatch):
-    """The deployment's AWS profile does not exist, so resolving SigV4 credentials
+    """The host's AWS profile does not exist, so resolving SigV4 credentials
     raises; a bearer-token deployment must still sign the request with the
     bearer token alone."""
     bearer_token: Final = "-".join(["bearer", "value", "from", "env"])
     monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", bearer_token)
+    monkeypatch.setenv("AWS_PROFILE_NAME", "litellm-no-such-aws-profile")
 
     request = BedrockImageEdit()._prepare_request(
         model=INPAINT_MODEL,
         image=[io.BytesIO(b"fake-png")],
         prompt="make it warmer",
-        optional_params={"aws_region_name": "us-west-2", "aws_profile_name": "litellm-no-such-aws-profile"},
+        optional_params={"aws_region_name": "us-west-2"},
         api_base=None,
         extra_headers=None,
         logging_obj=Mock(),

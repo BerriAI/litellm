@@ -1017,18 +1017,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
 
         credentials: Final[Credentials | None] = (
             None
-            if bedrock_bearer_token(
-                api_key,
-                AwsAuthParams.model_validate(
-                    {
-                        "aws_access_key_id": aws_access_key_id,
-                        "aws_secret_access_key": aws_secret_access_key,
-                        "aws_session_token": aws_session_token,
-                        "aws_web_identity_token": aws_web_identity_token,
-                    }
-                ),
-            )
-            is not None
+            if bedrock_bearer_token(api_key, AwsAuthParams.model_validate(self.optional_params)) is not None
             else self.get_credentials(
                 aws_access_key_id=aws_access_key_id,
                 aws_secret_access_key=aws_secret_access_key,
