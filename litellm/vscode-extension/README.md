@@ -8,7 +8,7 @@ Use GitHub Copilot Chat through your company's [LiteLLM AI Gateway](https://docs
 2. If your gateway has models that run on a GitHub Copilot seat, click **Connect Copilot seat**. The code is copied to your clipboard and GitHub's device page opens, so paste it and authorize
 3. Open Copilot Chat and pick one of your gateway's models in the model picker. Each model's input and output price per 1M tokens is in the Pricing column of the Language Models editor (`Chat: Manage Language Models`) and in the model's hover
 
-The status bar then shows who is signed in and the budget that runs out first, for example `LiteLLM $63.40 / $200`. Click it to see budget details, connect your Copilot seat, refresh the models, open Get started again, show the log, or sign out
+The status bar then shows who is signed in and the budget that runs out first, for example `LiteLLM $63.40 / $200`. When you signed in to a team it shows the team's budget (and with a virtual key, the key's own budget when that runs out first), since the gateway does not apply your personal budget to team requests unless the admin turned on `apply_user_budget_to_team_keys`. Click it to see budget details, connect your Copilot seat, refresh the models, open Get started again, show the log, or sign out
 
 ## For platform admins
 
@@ -20,7 +20,7 @@ Push one JSON policy to every machine with your MDM tool. The extension reads it
 | Windows | Registry value `Policy` (REG_SZ) under `HKLM\SOFTWARE\Policies\LiteLLM\VSCode` | Administrators |
 | Linux | File `/etc/litellm/vscode-policy.json` | root |
 
-On Windows the policy is a registry value rather than a file, because standard users can create folders under `C:\ProgramData`. Intune and Group Policy can both push a registry value. The extension reads it with Windows PowerShell's registry access, so it still works when registry editing tools are turned off for users. A machine that blocks PowerShell from starting must allow it, or the policy does not apply and the LiteLLM log says so. The value holds the same JSON as the file on the other systems, so one JSON works everywhere. To set it by hand from an elevated PowerShell, with the JSON saved as `vscode-policy.json`
+On Windows the policy is a registry value rather than a file, because standard users can create folders under `C:\ProgramData`. Intune and Group Policy can both push a registry value. The extension reads it with Windows PowerShell's registry access, so it still works when registry editing tools are turned off for users. The script uses only cmdlets, so it also runs in the Constrained Language Mode that AppLocker and WDAC enforce. A machine that blocks PowerShell from starting must allow it, or the policy does not apply and the LiteLLM log says so. When PowerShell cannot start or does not answer within 30 seconds, the policy this window read before stays in force. The value holds the same JSON as the file on the other systems, so one JSON works everywhere. To set it by hand from an elevated PowerShell, with the JSON saved as `vscode-policy.json`
 
 ```powershell
 New-Item -Path 'HKLM:\SOFTWARE\Policies\LiteLLM\VSCode' -Force | Out-Null

@@ -13,7 +13,7 @@ export const REGISTRY_POLICY_TIMING: PolicyCheckTiming = { focusMinimumGapMs: 30
 export const policyCheckTiming = (source: PolicySource): PolicyCheckTiming =>
   source.kind === "file" ? FILE_POLICY_TIMING : REGISTRY_POLICY_TIMING;
 
-const COMMAND_TIMEOUT_MS = 30_000;
+export const COMMAND_TIMEOUT_MS = 30_000;
 
 const MISSING_FILE_CODES: ReadonlySet<string> = new Set(["ENOENT", "ENOTDIR"]);
 
@@ -31,17 +31,25 @@ export const readPolicyFile = async (path: string): Promise<PolicyFileRead> => {
   }
 };
 
-export const runCommand: RunCommand = (file, args) =>
-  new Promise((resolve) => {
-    execFile(file, [...args], { windowsHide: true, timeout: COMMAND_TIMEOUT_MS, encoding: "utf8" }, (error, stdout, stderr) => {
-      if (error !== null && typeof error.code === "string") {
-        resolve({ kind: "not_started", reason: error.message });
-        return;
-      }
-      const exitCode = error === null ? 0 : typeof error.code === "number" ? error.code : -1;
-      resolve({ kind: "exited", exitCode, stdout, stderr: stderr === "" && error !== null ? error.message : stderr });
+export const commandRunner =
+  (timeoutMs: number): RunCommand =>
+  (file, args) =>
+    new Promise((resolve) => {
+      execFile(file, [...args], { windowsHide: true, timeout: timeoutMs, encoding: "utf8" }, (error, stdout, stderr) => {
+        if (error !== null && typeof error.code === "string") {
+          resolve({ kind: "not_started", reason: error.message });
+          return;
+        }
+        if (error !== null && error.killed === true) {
+          resolve({ kind: "timed_out", afterMs: timeoutMs });
+          return;
+        }
+        const exitCode = error === null ? 0 : typeof error.code === "number" ? error.code : -1;
+        resolve({ kind: "exited", exitCode, stdout, stderr: stderr === "" && error !== null ? error.message : stderr });
+      });
     });
-  });
+
+export const runCommand: RunCommand = commandRunner(COMMAND_TIMEOUT_MS);
 
 export const readPolicy = (source: PolicySource, run: RunCommand): Promise<PolicyFileRead> =>
   source.kind === "file" ? readPolicyFile(source.path) : readRegistryPolicy(run, source.powershell);
@@ -57,6 +65,7 @@ export interface PolicyMonitorDeps {
   readonly onWindowFocus: (listener: () => void) => Disposable;
   readonly every: (run: () => void, intervalMs: number) => Disposable;
   readonly onChange: (load: PolicyLoad) => void;
+  readonly onUnchecked: (reason: string) => void;
 }
 
 export class PolicyMonitor implements Disposable {
@@ -77,6 +86,10 @@ export class PolicyMonitor implements Disposable {
   async check(): Promise<boolean> {
     this.lastCheckAt = this.deps.now();
     const next = loadPolicy(await this.deps.read());
+    if (next.kind === "unchecked" && this.current !== undefined && this.current.kind !== "unchecked") {
+      this.deps.onUnchecked(next.reason);
+      return false;
+    }
     if (this.current !== undefined && JSON.stringify(next) === JSON.stringify(this.current)) {
       return false;
     }

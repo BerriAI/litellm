@@ -71,23 +71,33 @@ describe("bindingBudget", () => {
 });
 
 describe("buildSnapshot", () => {
-  it("uses the session's team for an SSO sign-in and names it by its alias", () => {
+  it("uses the session's team for an SSO sign-in, names it by its alias, and leaves the personal budget out", () => {
     const snapshot = buildSnapshot(sso, parseUserInfo(userInfoBody), undefined);
     expect(snapshot).toEqual({
       userLabel: "priya@example.com",
       teamName: "Payments Platform",
-      budgets: [
-        { scope: "user", name: "Your budget", spend: 63.4, maxBudget: 200, resetsAt: "2027-01-01T00:00:00Z" },
-        { scope: "team", name: "Payments Platform team budget", spend: 900, maxBudget: 1000, resetsAt: "2027-01-01T00:00:00Z" },
-      ],
+      budgets: [{ scope: "team", name: "Payments Platform team budget", spend: 900, maxBudget: 1000, resetsAt: "2027-01-01T00:00:00Z" }],
     });
     expect(statusBarText(snapshot)).toBe("LiteLLM $900.00 / $1000");
+  });
+
+  it("does not show a personal budget the gateway does not apply to the team's requests", () => {
+    const personalTen = {
+      ...userInfoBody,
+      user_info: { ...userInfoBody.user_info, spend: 9.5, max_budget: 10 },
+      teams: [{ team_id: "team-payments", team_alias: "Payments Platform", spend: 20, max_budget: 200 }],
+    };
+    const teamSession = buildSnapshot(sso, parseUserInfo(personalTen), undefined);
+    expect(statusBarText(teamSession)).toBe("LiteLLM $20.00 / $200");
+    expect(teamSession.budgets.map((line) => line.scope)).toEqual(["team"]);
+    const noTeam = buildSnapshot({ ...sso, teamId: undefined }, parseUserInfo(personalTen), undefined);
+    expect(statusBarText(noTeam)).toBe("LiteLLM $9.50 / $10");
   });
 
   it("adds the key's own budget and takes the team from the key in key mode", () => {
     const snapshot = buildSnapshot(keySession, parseUserInfo(userInfoBody), parseKeyInfo(keyInfoBody));
     expect(snapshot.teamName).toBe("Payments Platform");
-    expect(snapshot.budgets.map((budget) => budget.name)).toEqual(["Your budget", "Payments Platform team budget", "Key laptop budget"]);
+    expect(snapshot.budgets.map((budget) => budget.name)).toEqual(["Payments Platform team budget", "Key laptop budget"]);
     expect(statusBarText(snapshot)).toBe("LiteLLM $9.50 / $10");
   });
 
@@ -175,12 +185,12 @@ describe("fetchAccount", () => {
     const ssoFetch = answering({ "/user/info": userInfoBody, "/key/info": keyInfoBody });
     const ssoResult = await fetchAccount(ssoFetch.fetch, fixedSession("a"), ROOT, sso);
     expect(ssoFetch.urls).toEqual([`${ROOT}/user/info?user_id=u-1`]);
-    expect(ssoResult.kind === "ok" && ssoResult.value.budgets.map((budget) => budget.scope)).toEqual(["user", "team"]);
+    expect(ssoResult.kind === "ok" && ssoResult.value.budgets.map((budget) => budget.scope)).toEqual(["team"]);
 
     const keyFetch = answering({ "/user/info": userInfoBody, "/key/info": keyInfoBody });
     const keyResult = await fetchAccount(keyFetch.fetch, fixedSession("sk"), ROOT, keySession);
     expect(keyFetch.urls).toEqual([`${ROOT}/key/info`, `${ROOT}/user/info?user_id=u-1`]);
-    expect(keyResult.kind === "ok" && keyResult.value.budgets.map((budget) => budget.scope)).toEqual(["user", "team", "key"]);
+    expect(keyResult.kind === "ok" && keyResult.value.budgets.map((budget) => budget.scope)).toEqual(["team", "key"]);
   });
 
   it("still shows the key's budget when the key has no user row", async () => {

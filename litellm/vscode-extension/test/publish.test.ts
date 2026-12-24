@@ -42,7 +42,7 @@ beforeAll(() => {
   git(origin, "commit", "--quiet", "--allow-empty", "-m", "later work");
   const mainHead = git(origin, "rev-parse", "HEAD");
   git(origin, "checkout", "--quiet", "-b", "unreviewed", reviewed);
-  git(origin, "commit", "--quiet", "--allow-empty", "-m", "tagged without review");
+  git(origin, "commit", "--quiet", "--allow-empty", "-m", "not merged to main");
   const unreviewed = git(origin, "rev-parse", "HEAD");
   git(origin, "checkout", "--quiet", "main");
   commits.value = { reviewed, mainHead, unreviewed };
@@ -70,12 +70,12 @@ const fixture = (): Commits => {
 };
 
 describe("check-on-main.sh", () => {
-  it("lets a tag on a commit that is on main publish, from a depth 1 checkout like CI's", () => {
+  it("lets a commit on main publish, from a depth 1 checkout like CI's", () => {
     expect(checkFromShallowCheckout(fixture().reviewed)).toEqual({ exitCode: 0, output: expect.stringContaining("is on main") });
     expect(checkFromShallowCheckout(fixture().mainHead).exitCode).toBe(0);
   });
 
-  it("stops a tag on a commit that never merged to main", () => {
+  it("stops a commit that never merged to main", () => {
     const { unreviewed } = fixture();
     expect(checkFromShallowCheckout(unreviewed)).toEqual({ exitCode: 1, output: expect.stringContaining(`::error::${unreviewed} is not on main`) });
   });

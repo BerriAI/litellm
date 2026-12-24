@@ -60,7 +60,7 @@ describe("readRegistryPolicy", () => {
     expect(calls).toEqual([
       ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", POWERSHELL_SCRIPT],
     ]);
-    expect(POWERSHELL_SCRIPT).toContain("OpenSubKey('SOFTWARE\\Policies\\LiteLLM\\VSCode')");
+    expect(POWERSHELL_SCRIPT).toContain("'HKLM:\\SOFTWARE\\Policies\\LiteLLM\\VSCode'");
     expect(POWERSHELL_SCRIPT).not.toContain('"');
     expect(effectiveSettings(loadPolicy(read), noUserSettings, "/etc/litellm/vscode-policy.json")).toMatchObject({
       gatewayRoot: "https://litellm.corp.example.com",
@@ -85,11 +85,25 @@ describe("readRegistryPolicy", () => {
 
   it("applies no policy and says why when PowerShell cannot start at all", () => {
     const load = loadPolicy(parsePowerShellPolicy({ kind: "not_started", reason: "spawn powershell.exe ENOENT" }));
-    expect(load).toEqual({ kind: "unchecked", reason: "spawn powershell.exe ENOENT" });
+    expect(load).toEqual({ kind: "unchecked", reason: "PowerShell could not start: spawn powershell.exe ENOENT" });
     expect(effectiveSettings(load, noUserSettings, "HKLM").blocked).toBeUndefined();
     expect(policyLogLines("HKLM\\SOFTWARE\\Policies\\LiteLLM\\VSCode\\Policy", load)).toEqual([
-      "PowerShell could not start (spawn powershell.exe ENOENT), so the managed policy at HKLM\\SOFTWARE\\Policies\\LiteLLM\\VSCode\\Policy was not read and no policy applies. A machine that blocks PowerShell must allow it for the policy to apply",
+      "Could not check the managed policy at HKLM\\SOFTWARE\\Policies\\LiteLLM\\VSCode\\Policy (PowerShell could not start: spawn powershell.exe ENOENT), and it was never read in this window, so no policy applies. A machine that blocks PowerShell must allow it for the policy to apply",
     ]);
+  });
+
+  it("treats a PowerShell read that timed out as unchecked rather than broken", () => {
+    expect(loadPolicy(parsePowerShellPolicy({ kind: "timed_out", afterMs: 30_000 }))).toEqual({
+      kind: "unchecked",
+      reason: "PowerShell did not answer within 30 seconds",
+    });
+  });
+
+  it("uses only cmdlets Constrained Language Mode allows, so AppLocker and WDAC machines can read the policy", () => {
+    const outsideTheGuardedEncodingLine = POWERSHELL_SCRIPT.replace("try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { };", "");
+    expect(outsideTheGuardedEncodingLine).not.toMatch(/::|\.\w+\(/);
+    expect(POWERSHELL_SCRIPT).toMatch(/Test-Path -LiteralPath \$path -ErrorAction Stop/);
+    expect(POWERSHELL_SCRIPT).toMatch(/Get-ItemPropertyValue -LiteralPath \$path -Name Policy -ErrorAction Stop/);
   });
 });
 

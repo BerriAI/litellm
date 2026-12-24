@@ -50,14 +50,18 @@ export const POLICY_REGISTRY_KEY = "HKLM\\SOFTWARE\\Policies\\LiteLLM\\VSCode";
 export const POLICY_REGISTRY_VALUE = "Policy";
 export const DEFAULT_SYSTEM_ROOT = "C:\\Windows";
 export const POWERSHELL_SCRIPT = [
-  "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;",
+  "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { };",
+  "$path = 'HKLM:\\SOFTWARE\\Policies\\LiteLLM\\VSCode';",
   "try {",
-  "$key = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64').OpenSubKey('SOFTWARE\\Policies\\LiteLLM\\VSCode');",
-  "if ($null -eq $key -or $null -eq $key.GetValue('Policy')) { @{ state = 'missing' } | ConvertTo-Json -Compress; exit 0 };",
-  "$kind = $key.GetValueKind('Policy');",
-  "if ($kind -ne [Microsoft.Win32.RegistryValueKind]::String) { @{ state = 'error'; message = ('the Policy value must be a REG_SZ string, not ' + $kind) } | ConvertTo-Json -Compress; exit 0 };",
-  "@{ state = 'value'; value = [string]$key.GetValue('Policy') } | ConvertTo-Json -Compress",
-  "} catch { @{ state = 'error'; message = $_.Exception.Message } | ConvertTo-Json -Compress }",
+  "if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) { @{ state = 'missing' } | ConvertTo-Json -Compress; exit 0 };",
+  "if ((Get-Item -LiteralPath $path -ErrorAction Stop).Property -notcontains 'Policy') { @{ state = 'missing' } | ConvertTo-Json -Compress; exit 0 };",
+  "$value = Get-ItemPropertyValue -LiteralPath $path -Name Policy -ErrorAction Stop;",
+  "if ($value -is [string]) { @{ state = 'value'; value = $value } | ConvertTo-Json -Compress }",
+  "else { @{ state = 'error'; message = 'the Policy value must be a REG_SZ string' } | ConvertTo-Json -Compress }",
+  "} catch {",
+  "if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -or $_.FullyQualifiedErrorId -like 'System.Management.Automation.PSArgumentException,*') { @{ state = 'missing' } | ConvertTo-Json -Compress }",
+  "else { @{ state = 'error'; message = $_.Exception.Message } | ConvertTo-Json -Compress }",
+  "}",
 ].join(" ");
 export const POWERSHELL_ARGS: readonly string[] = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", POWERSHELL_SCRIPT];
 export const HIDE_MODELS_NOTE =
@@ -78,7 +82,8 @@ export type PolicySource = { readonly kind: "file"; readonly path: string } | { 
 
 export type CommandResult =
   | { readonly kind: "exited"; readonly exitCode: number; readonly stdout: string; readonly stderr: string }
-  | { readonly kind: "not_started"; readonly reason: string };
+  | { readonly kind: "not_started"; readonly reason: string }
+  | { readonly kind: "timed_out"; readonly afterMs: number };
 
 export type RunCommand = (file: string, args: readonly string[]) => Promise<CommandResult>;
 
@@ -108,7 +113,10 @@ const lastLine = (text: string): string =>
 
 export const parsePowerShellPolicy = (result: CommandResult): PolicyFileRead => {
   if (result.kind === "not_started") {
-    return { kind: "reader_unavailable", reason: result.reason };
+    return { kind: "reader_unavailable", reason: `PowerShell could not start: ${result.reason}` };
+  }
+  if (result.kind === "timed_out") {
+    return { kind: "reader_unavailable", reason: `PowerShell did not answer within ${result.afterMs / 1000} seconds` };
   }
   const answer = parseJson(lastLine(result.stdout));
   if (result.exitCode !== 0 || !isRecord(answer)) {
@@ -277,7 +285,7 @@ export const policyLogLines = (path: string, load: PolicyLoad): readonly string[
       return [`No managed policy at ${path}`];
     case "unchecked":
       return [
-        `PowerShell could not start (${load.reason}), so the managed policy at ${path} was not read and no policy applies. A machine that blocks PowerShell must allow it for the policy to apply`,
+        `Could not check the managed policy at ${path} (${load.reason}), and it was never read in this window, so no policy applies. A machine that blocks PowerShell must allow it for the policy to apply`,
       ];
     case "broken":
       return [policyBlockedMessage(path, load.reason), "LiteLLM sends nothing to any gateway until the policy can be read"];

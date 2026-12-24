@@ -54,6 +54,7 @@ export class SettingsState implements vscode.Disposable {
         policyLogLines(location, load).forEach((line) => this.log.info(line));
         this.emitter.fire();
       },
+      onUnchecked: (reason) => this.log.warn(`Could not check the managed policy at ${location} (${reason}), so the policy read before still applies`),
     });
     this.subscriptions = [
       this.monitor,

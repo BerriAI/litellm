@@ -104,7 +104,7 @@ export const buildSnapshot = (session: StoredSession, user: UserInfo | undefined
   const team = teamId === undefined ? undefined : user?.teams.find((candidate) => candidate.teamId === teamId);
   const teamName = team?.alias ?? teamId;
   const lines: readonly (BudgetLine | undefined)[] = [
-    user === undefined ? undefined : budget("user", "Your budget", user),
+    user === undefined || teamId !== undefined ? undefined : budget("user", "Your budget", user),
     team === undefined ? undefined : budget("team", `${teamName ?? team.teamId} team budget`, team),
     key === undefined ? undefined : budget("key", key.keyAlias === undefined ? "Key budget" : `Key ${key.keyAlias} budget`, key),
   ];
