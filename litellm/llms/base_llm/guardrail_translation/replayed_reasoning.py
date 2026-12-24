@@ -1,0 +1,549 @@
+import json
+import sys
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from functools import reduce
+from itertools import chain
+from types import MappingProxyType
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Protocol,
+    cast,  # noqa: TID251  # transform entry points take typed JSON, and validating a message union drops its untyped keys
+    runtime_checkable,
+)
+
+from pydantic import TypeAdapter
+
+import litellm
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
+from litellm.llms.anthropic.common_utils import verifies_claude_thinking_signatures
+from litellm.llms.base_llm.guardrail_translation.utils import unappliable_request_rewrite
+from litellm.responses.litellm_completion_transformation.reasoning_items import thinking_block_texts, with_thinking_text
+from litellm.router_api import fallback_chain, fallback_target_name, fallbacks_disabled
+from litellm.types.router import GenericLiteLLMParams
+from litellm.types.utils import LlmProviders
+from litellm.utils import ProviderConfigManager
+
+if TYPE_CHECKING:
+    from litellm.llms.base_llm.chat.transformation import BaseConfig
+    from litellm.types.llms.anthropic import AnthropicMessagesRequest
+    from litellm.types.llms.openai import AllMessageValues, ResponseInputParam, ResponsesAPIOptionalRequestParams
+
+_NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
+_JSON_OBJECTS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_PLACEHOLDER_TEXT: Final = "x"
+_PLACEHOLDER_IMAGE_DATA: Final = "iVBORw0KGgo="
+_UNPROBED_PARAMS: Final = frozenset({"messages", "stream", "stream_options", "user", "metadata", "n"})
+_ROUTING_KEYS: Final = ("model", "custom_llm_provider", "api_base", "base_model")
+
+
+class DeploymentLookup(Protocol):
+    def deployments(
+        self, model_name: str | None = None, *, team_id: str | None = None
+    ) -> Sequence[Mapping[str, object]] | None: ...
+
+
+class FallbackSettings(Protocol):
+    @property
+    def fallbacks(self) -> object: ...
+
+    @property
+    def context_window_fallbacks(self) -> object: ...
+
+    @property
+    def content_policy_fallbacks(self) -> object: ...
+
+
+def proxy_deployments() -> DeploymentLookup | None:
+    if "litellm.proxy.proxy_server" not in sys.modules:
+        return None
+    from litellm.proxy.proxy_server import llm_router
+
+    return llm_router.registry() if llm_router is not None else None
+
+
+def proxy_router_settings() -> FallbackSettings | None:
+    if "litellm.proxy.proxy_server" not in sys.modules:
+        return None
+    from litellm.proxy.proxy_server import llm_router
+
+    return llm_router.settings() if llm_router is not None else None
+
+
+@dataclass(frozen=True, slots=True)
+class ReasoningLookups:
+    deployments: Callable[[], DeploymentLookup | None] = proxy_deployments
+    settings: Callable[[], FallbackSettings | None] = proxy_router_settings
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayedReasoningText:
+    msg_idx: int
+    path: tuple[str | int, ...]
+    field: str
+    text: str
+    signed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _Target:
+    model: str
+    provider: str
+    api_base: str | None
+    litellm_params: Mapping[str, object]
+    model_info: Mapping[str, object]
+
+    def keeps_signed(self, item: ReplayedReasoningText) -> bool:
+        return item.signed and verifies_claude_thinking_signatures(self.provider, self.model, self.api_base)
+
+
+def _optional_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _marker(index: int) -> str:
+    return f"[litellm-replayed-reasoning-{index}]"
+
+
+def _configured_chain(entries: object, group: str) -> Sequence[object]:
+    if not isinstance(entries, list) or not entries:
+        return ()
+    config: Final = cast("Sequence[Mapping[str, list[str]]]", entries)  # cast-ok: the router's own fallback shapes
+    return fallback_chain(config, group)[0] or ()
+
+
+def _fallback_groups(group: str, settings: FallbackSettings) -> tuple[str, ...]:
+    configured: Final = (settings.fallbacks, settings.context_window_fallbacks, settings.content_policy_fallbacks)
+    chains: Final = (_configured_chain(entries, group) for entries in configured)
+    return tuple(name for name in map(fallback_target_name, chain.from_iterable(chains)) if name)
+
+
+def _closure(pending: tuple[str, ...], seen: tuple[str, ...], settings: FallbackSettings) -> tuple[str, ...]:
+    if not pending:
+        return seen
+    if pending[0] in seen:
+        return _closure(pending[1:], seen, settings)
+    return _closure((*pending[1:], *_fallback_groups(pending[0], settings)), (*seen, pending[0]), settings)
+
+
+def _model_groups(request: Mapping[str, object], settings: FallbackSettings | None) -> tuple[str, ...]:
+    model: Final = _optional_str(request.get("model"))
+    if model is None:
+        return ()
+    if fallbacks_disabled(request):
+        return (model,)
+    client_side: Final = tuple(
+        name for name in map(fallback_target_name, as_object_list(request.get("fallbacks")) or ()) if name
+    )
+    requested: Final = (model, *client_side)
+    return requested if settings is None else _closure(requested, (), settings)
+
+
+def _target(litellm_params: Mapping[str, object], model_info: Mapping[str, object]) -> _Target | None:
+    model: Final = _optional_str(litellm_params.get("model"))
+    if model is None:
+        return None
+    try:
+        target_model, provider, _, api_base = litellm.get_llm_provider(
+            model=model,
+            custom_llm_provider=_optional_str(litellm_params.get("custom_llm_provider")),
+            api_base=_optional_str(litellm_params.get("api_base")),
+        )
+    except litellm.BadRequestError:
+        return None
+    return _Target(
+        model=target_model,
+        provider=provider,
+        api_base=api_base,
+        litellm_params=MappingProxyType({**litellm_params, "custom_llm_provider": provider, "api_base": api_base}),
+        model_info=model_info,
+    )
+
+
+def _group_targets(
+    group: str, request: Mapping[str, object], registry: DeploymentLookup | None
+) -> Iterator[_Target | None]:
+    deployments: Final = registry.deployments(group, team_id=get_request_team_id(request)) if registry else None
+    if not deployments:
+        routing: Final = {key: request[key] for key in _ROUTING_KEYS if key in request}
+        yield _target({**(routing if group == request.get("model") else {}), "model": group}, _NO_FIELDS)
+        return
+    for deployment in deployments:
+        yield _target(
+            as_str_mapping(deployment.get("litellm_params")) or _NO_FIELDS,
+            as_str_mapping(deployment.get("model_info")) or _NO_FIELDS,
+        )
+
+
+def _targets(request: Mapping[str, object], lookups: ReasoningLookups) -> tuple[_Target, ...]:
+    registry: Final = lookups.deployments()
+    groups: Final = _model_groups(request, lookups.settings())
+    found: Final = chain.from_iterable(_group_targets(group, request, registry) for group in groups)
+    return tuple(target for target in found if target is not None)
+
+
+def _thinking_text(block: object) -> tuple[str, bool] | None:
+    match block:
+        case {"type": "thinking", "thinking": str(text), "signature": str(signature)} if text and signature:
+            return text, True
+        case {"type": "thinking", "thinking": str(text)} if text:
+            return text, False
+        case _:
+            return None
+
+
+def thinking_texts(msg_idx: int, field: str, blocks: object) -> Iterator[ReplayedReasoningText]:
+    for block_idx, block in enumerate(as_object_list(blocks) or ()):
+        if (found := _thinking_text(block)) is not None:
+            yield ReplayedReasoningText(msg_idx, (field, block_idx), "thinking", found[0], signed=found[1])
+
+
+def _think_chunk_texts(msg_idx: int, content: object) -> Iterator[ReplayedReasoningText]:
+    for part_idx, part in enumerate(as_object_list(content) or ()):
+        match part:
+            case {"type": "thinking", "thinking": object() as items}:
+                for item_idx, item in enumerate(as_object_list(items) or ()):
+                    match item:
+                        case {"type": "text", "text": str(text)} if text:
+                            yield ReplayedReasoningText(
+                                msg_idx, ("content", part_idx, "thinking", item_idx), "text", text
+                            )
+                        case _:
+                            pass
+            case _:
+                pass
+
+
+def _chat_message_texts(msg_idx: int, message: Mapping[str, object]) -> Iterator[ReplayedReasoningText]:
+    if message.get("role") != "assistant":
+        return
+    reasoning_content: Final = _optional_str(message.get("reasoning_content"))
+    if reasoning_content is not None:
+        yield ReplayedReasoningText(msg_idx, (), "reasoning_content", reasoning_content)
+    stored: Final = _optional_str(
+        (as_str_mapping(message.get("provider_specific_fields")) or _NO_FIELDS).get("reasoning_content")
+    )
+    if stored is not None:
+        yield ReplayedReasoningText(msg_idx, ("provider_specific_fields",), "reasoning_content", stored)
+    yield from thinking_texts(msg_idx, "thinking_blocks", message.get("thinking_blocks"))
+    yield from thinking_texts(msg_idx, "content", message.get("content"))
+    yield from _think_chunk_texts(msg_idx, message.get("content"))
+
+
+def _texts_of(
+    entries: Sequence[object], texts_of_entry: Callable[[int, Mapping[str, object]], Iterator[ReplayedReasoningText]]
+) -> tuple[ReplayedReasoningText, ...]:
+    return tuple(
+        chain.from_iterable(
+            texts_of_entry(index, fields) for index, fields in enumerate(map(as_str_mapping, entries)) if fields
+        )
+    )
+
+
+def _replaced(value: object, path: tuple[str | int, ...], field: str, text: str) -> object:
+    if not path:
+        fields: Final = as_str_mapping(value)
+        return value if fields is None else {**fields, field: text}
+    head: Final = path[0]
+    items: Final = as_object_list(value)
+    if isinstance(head, int) and items is not None and head < len(items):
+        return [
+            _replaced(entry, path[1:], field, text) if index == head else entry for index, entry in enumerate(items)
+        ]
+    mapping: Final = as_str_mapping(value)
+    if isinstance(head, str) and mapping is not None and head in mapping:
+        return {**mapping, head: _replaced(mapping[head], path[1:], field, text)}
+    return value
+
+
+def _with_marker(entry: object, item: ReplayedReasoningText, marker: str) -> object:
+    match item.path:
+        case ("encrypted_content", int(block_idx)):
+            fields: Final = as_str_mapping(entry) or _NO_FIELDS
+            encrypted: Final = fields.get("encrypted_content")
+            return (
+                {**fields, "encrypted_content": with_thinking_text(encrypted, block_idx, marker)}
+                if isinstance(encrypted, str)
+                else entry
+            )
+        case _:
+            return _replaced(entry, item.path, item.field, marker)
+
+
+def _marked(entries: Sequence[object], texts: Sequence[ReplayedReasoningText]) -> tuple[Mapping[str, object], ...]:
+    plain: Final = _JSON_OBJECTS.validate_python(json.loads(json.dumps(list(entries), default=str)))
+    marked: Final = reduce(
+        lambda current, indexed: tuple(
+            _with_marker(entry, indexed[1], _marker(indexed[0])) if position == indexed[1].msg_idx else entry
+            for position, entry in enumerate(current)
+        ),
+        enumerate(texts),
+        tuple[object, ...](plain),
+    )
+    return _JSON_OBJECTS.validate_python(marked)
+
+
+def _placeholder_part(part: object) -> object | None:
+    fields: Final = as_str_mapping(part) or _NO_FIELDS
+    text: Final = fields.get("text")
+    match fields.get("type"):
+        case "thinking" | "redacted_thinking":
+            return part
+        case "image_url":
+            return {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_PLACEHOLDER_IMAGE_DATA}"}}
+        case "image":
+            return {
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": _PLACEHOLDER_IMAGE_DATA},
+            }
+        case "tool_use":
+            return {**fields, "input": {}}
+        case "tool_result":
+            return {**fields, "content": _PLACEHOLDER_TEXT}
+        case _ if isinstance(text, str):
+            return {**fields, "text": _PLACEHOLDER_TEXT if text else ""}
+        case _:
+            return None
+
+
+def _placeholder_content(content: object) -> object:
+    parts: Final = as_object_list(content)
+    if parts is not None:
+        return [kept for kept in map(_placeholder_part, parts) if kept is not None]
+    if isinstance(content, str):
+        return _PLACEHOLDER_TEXT if content else ""
+    return content
+
+
+def _placeholder_tool_call(tool_call: object) -> object:
+    fields: Final = as_str_mapping(tool_call)
+    function: Final = as_str_mapping(fields.get("function")) if fields is not None else None
+    if fields is None or function is None:
+        return tool_call
+    return {**fields, "function": {**function, "arguments": "{}"}}
+
+
+def _skeleton_entry(entry: Mapping[str, object]) -> Mapping[str, object]:
+    tool_calls: Final = as_object_list(entry.get("tool_calls"))
+    return {
+        **entry,
+        **({"content": _placeholder_content(entry["content"])} if "content" in entry else {}),
+        **({"tool_calls": list(map(_placeholder_tool_call, tool_calls))} if tool_calls is not None else {}),
+        **({"arguments": "{}"} if entry.get("type") == "function_call" else {}),
+        **({"output": _PLACEHOLDER_TEXT} if entry.get("type") == "function_call_output" else {}),
+    }
+
+
+def _chat_params(config: "BaseConfig", model: str, request: Mapping[str, object]) -> Mapping[str, object]:
+    try:
+        supported: Final = frozenset(map(str, config.get_supported_openai_params(model)))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the config API returns an untyped list
+        picked: Final = {key: value for key, value in request.items() if key in supported - _UNPROBED_PARAMS}
+        return _JSON_OBJECT.validate_python(config.map_openai_params(picked, {}, model, True))  # pyright: ignore[reportUnknownMemberType]  # the config API takes and returns untyped dicts
+    except (litellm.BadRequestError, litellm.UnsupportedParamsError, ValueError, TypeError, KeyError):
+        return _NO_FIELDS
+
+
+def _chat_messages(
+    messages: Sequence[Mapping[str, object]],
+) -> "list[AllMessageValues]":  # mutable-ok: transforms take a list
+    plain: Final = [dict(message) for message in messages]
+    return cast("list[AllMessageValues]", plain)  # cast-ok: the skeleton keeps each message's chat shape
+
+
+async def _chat_body(
+    target: _Target, messages: Sequence[Mapping[str, object]], request: Mapping[str, object]
+) -> object:
+    config: Final = ProviderConfigManager.get_provider_chat_config(
+        model=target.model,
+        provider=LlmProviders(target.provider),
+        base_model=_optional_str(target.litellm_params.get("base_model")),
+    )
+    if config is None:
+        return None
+    return await config.request_body(
+        model=target.model,
+        messages=_chat_messages(messages),
+        optional_params=dict(_chat_params(config, target.model, request)),
+        litellm_params=dict(target.litellm_params),
+    )
+
+
+async def _probe(
+    target: _Target, texts: Sequence[ReplayedReasoningText], build: Callable[[_Target], Awaitable[object]]
+) -> frozenset[int]:
+    try:
+        wire: Final = json.dumps(await build(target), default=str)
+    except Exception:  # noqa: BLE001  # a transform that cannot build this shape fails the real call too, so scan everything
+        return frozenset(index for index, item in enumerate(texts) if not target.keeps_signed(item))
+    return frozenset(
+        index for index, item in enumerate(texts) if _marker(index) in wire and not target.keeps_signed(item)
+    )
+
+
+async def _sent_texts(
+    texts: tuple[ReplayedReasoningText, ...],
+    request: Mapping[str, object],
+    lookups: ReasoningLookups,
+    build: Callable[[_Target], Awaitable[object]],
+) -> tuple[ReplayedReasoningText, ...]:
+    if not texts:
+        return ()
+    probes: Final = [await _probe(target, texts, build) for target in _targets(request, lookups)]
+    sent: Final = frozenset[int]().union(*probes)
+    return tuple(item for index, item in enumerate(texts) if index in sent)
+
+
+async def sent_chat_reasoning(
+    request: Mapping[str, object], messages: Sequence[object], lookups: ReasoningLookups
+) -> tuple[ReplayedReasoningText, ...]:
+    texts: Final = _texts_of(messages, _chat_message_texts)
+    skeleton: Final = tuple(map(_skeleton_entry, _marked(messages, texts))) if texts else ()
+    return await _sent_texts(texts, request, lookups, lambda target: _chat_body(target, skeleton, request))
+
+
+def _assistant_thinking_texts(msg_idx: int, message: Mapping[str, object]) -> Iterator[ReplayedReasoningText]:
+    if message.get("role") == "assistant":
+        yield from thinking_texts(msg_idx, "content", message.get("content"))
+
+
+async def _messages_body(
+    target: _Target, skeleton: Sequence[Mapping[str, object]], request: Mapping[str, object]
+) -> object:
+    from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
+    from litellm.llms.anthropic.messages.native.handler import native_messages_config
+
+    max_tokens: Final = request.get("max_tokens")
+    params: Final = {
+        "max_tokens": max_tokens if isinstance(max_tokens, int) else 1024,
+        **({"thinking": request["thinking"]} if "thinking" in request else {}),
+    }
+    native: Final = native_messages_config(target.model, target.provider, target.model_info, target.api_base)
+    if native is not None:
+        return native.transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # the config API takes an untyped headers dict
+            model=target.model,
+            messages=[dict(message) for message in skeleton],
+            anthropic_messages_optional_request_params=dict(params),
+            litellm_params=GenericLiteLLMParams.model_validate(dict(target.litellm_params)),
+            headers={},
+        )
+    anthropic_request: Final = cast(  # cast-ok: the skeleton keeps each message's Anthropic shape
+        "AnthropicMessagesRequest", {"model": target.model, "messages": [dict(m) for m in skeleton], **params}
+    )
+    chat_request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        anthropic_request,
+        custom_llm_provider=target.provider,
+        api_base=target.api_base,
+        deployment_model_info=target.model_info,
+    )
+    chat_fields: Final = _JSON_OBJECT.validate_python(json.loads(json.dumps(chat_request, default=str)))
+    chat_messages: Final = _JSON_OBJECTS.validate_python(chat_fields.get("messages") or ())
+    return await _chat_body(target, chat_messages, {**chat_fields, "messages": None})
+
+
+async def sent_messages_thinking(
+    request: Mapping[str, object], messages: Sequence[object], lookups: ReasoningLookups
+) -> tuple[ReplayedReasoningText, ...]:
+    texts: Final = _texts_of(messages, _assistant_thinking_texts)
+    skeleton: Final = tuple(map(_skeleton_entry, _marked(messages, texts))) if texts else ()
+    return await _sent_texts(texts, request, lookups, lambda target: _messages_body(target, skeleton, request))
+
+
+def _reasoning_item_texts(item_idx: int, item: Mapping[str, object]) -> Iterator[ReplayedReasoningText]:
+    if item.get("type") != "reasoning":
+        return
+    for part_idx, part in enumerate(as_object_list(item.get("summary")) or ()):
+        match part:
+            case {"text": str(text)} if text:
+                yield ReplayedReasoningText(item_idx, ("summary", part_idx), "text", text)
+            case _:
+                pass
+    for block_idx, text in thinking_block_texts(item.get("encrypted_content")).items():
+        yield ReplayedReasoningText(item_idx, ("encrypted_content", block_idx), "thinking", text, signed=True)
+
+
+async def _responses_body(
+    target: _Target, skeleton: Sequence[Mapping[str, object]], request: Mapping[str, object]
+) -> object:
+    from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+    from litellm.responses.main import will_bridge_to_chat_completions
+
+    plain_items: Final = [dict(item) for item in skeleton]
+    items: Final = cast("ResponseInputParam", plain_items)  # cast-ok: the skeleton keeps each item's Responses shape
+    bridged: Final = will_bridge_to_chat_completions(
+        target.model,
+        target.provider,
+        target.litellm_params.get("use_chat_completions_api") is True,
+        target.model_info,
+        target.api_base,
+    )
+    native: Final = (
+        None
+        if bridged
+        else ProviderConfigManager.get_provider_responses_api_config(
+            provider=target.provider, model=target.model, api_base=target.api_base
+        )
+    )
+    if native is not None:
+        return native.transform_responses_api_request(  # pyright: ignore[reportUnknownMemberType]  # the config API takes an untyped headers dict
+            model=target.model,
+            input=items,
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams.model_validate(dict(target.litellm_params)),
+            headers={},
+        )
+    reasoning: Final = request.get("reasoning")
+    responses_request: Final = cast(  # cast-ok: only the reasoning setting changes how replayed reasoning bridges
+        "ResponsesAPIOptionalRequestParams", {"reasoning": reasoning} if reasoning is not None else {}
+    )
+    bridge: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the bridge returns an untyped dict
+    chat_request: Final[object] = bridge(  # pyright: ignore[reportUnknownVariableType]  # the bridge returns an untyped dict
+        model=target.model, input=items, responses_api_request=responses_request, custom_llm_provider=target.provider
+    )
+    chat_fields: Final = _JSON_OBJECT.validate_python(json.loads(json.dumps(chat_request, default=str)))
+    chat_messages: Final = _JSON_OBJECTS.validate_python(chat_fields.get("messages") or ())
+    return await _chat_body(target, chat_messages, {**chat_fields, "messages": None})
+
+
+async def sent_responses_reasoning(
+    request: Mapping[str, object], input_items: Sequence[object], lookups: ReasoningLookups
+) -> tuple[ReplayedReasoningText, ...]:
+    texts: Final = _texts_of(input_items, _reasoning_item_texts)
+    skeleton: Final = tuple(map(_skeleton_entry, _marked(input_items, texts))) if texts else ()
+    return await _sent_texts(texts, request, lookups, lambda target: _responses_body(target, skeleton, request))
+
+
+@runtime_checkable
+class _ItemAssignable(Protocol):
+    def __setitem__(self, key: str, value: object, /) -> None: ...
+
+
+def _child(container: object, key: str | int) -> object:
+    if isinstance(key, int):
+        items: Final = as_object_list(container)
+        return items[key] if items is not None and key < len(items) else None
+    fields: Final = as_str_mapping(container)
+    return fields.get(key) if fields is not None else None
+
+
+def _write_text(message: object, item: ReplayedReasoningText, text: str) -> bool:
+    parent: Final = reduce(_child, item.path, message)
+    if as_str_mapping(parent) is None or not isinstance(parent, _ItemAssignable):
+        return False
+    parent[item.field] = text
+    return True
+
+
+def write_back_reasoning_texts(
+    messages: Sequence[object],
+    scanned: Sequence[ReplayedReasoningText],
+    responses: Sequence[str],
+    guardrail_name: str | None,
+) -> None:
+    for item, response in zip(scanned, responses, strict=True):
+        if response == item.text:
+            continue
+        if item.signed or not _write_text(messages[item.msg_idx], item, response):
+            raise unappliable_request_rewrite(guardrail_name)

@@ -375,7 +375,7 @@ def _deployment_thinking_capabilities(model_info: object) -> frozenset[str]:
     return declared if "thinking_always_on" in declared else declared - {"supports_between_tools_thinking"}
 
 
-def _native_messages_config(
+def native_messages_config(
     model: str, custom_llm_provider: str | None, model_info: object, api_base: str | None
 ) -> BaseAnthropicMessagesConfig | None:
     native_config: Final = provider_messages_config(model, custom_llm_provider, api_base)
@@ -407,7 +407,7 @@ async def proxy_classifies_tool_uses(model: str, custom_llm_provider: str | None
     return await _proxy_classifies(
         model,
         kwargs.get("safeguards"),
-        _native_messages_config(
+        native_messages_config(
             model, custom_llm_provider, kwargs.get("model_info"), api_base if isinstance(api_base, str) else None
         ),
     )
@@ -916,7 +916,7 @@ def anthropic_messages_handler(
     anthropic_messages_provider_config: Final = (
         ClaudeSubscriptionMessagesConfig()
         if custom_llm_provider == "anthropic" and litellm_params.anthropic_auth_type == "claude_subscription"
-        else _native_messages_config(model, custom_llm_provider, deployment_model_info, api_base)
+        else native_messages_config(model, custom_llm_provider, deployment_model_info, api_base)
     )
     thread: Final[object] = kwargs.get("thread")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # **kwargs of the handler is untyped
     if thread is not None and (

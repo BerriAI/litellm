@@ -5672,6 +5672,7 @@ class GenericGuardrailAPIInputs(TypedDict, total=False):
     stream_holdback_chars: list[
         int
     ]  # trailing chars to withhold from streaming emission per text (word-boundary safety)
+    replayed_reasoning_text_count: ReadOnly[int]  # how many trailing texts are replayed assistant reasoning
 
 
 class ProviderRoutingHints(TypedDict, total=False):

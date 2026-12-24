@@ -17,7 +17,7 @@ This pattern can be replicated for other message formats (e.g., Anthropic).
 import json
 import time
 import uuid
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Union, cast
@@ -44,6 +44,15 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
     StreamTransformSink,
+)
+from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
+    DeploymentLookup,
+    FallbackSettings,
+    ReasoningLookups,
+    proxy_deployments,
+    proxy_router_settings,
+    sent_chat_reasoning,
+    write_back_reasoning_texts,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     MessageTextSlot,
@@ -119,6 +128,14 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
     delivers_ended_stream_rewrites = True
     assembles_streamed_response = True
 
+    def __init__(
+        self,
+        deployment_lookup: Callable[[], DeploymentLookup | None] = proxy_deployments,
+        router_settings: Callable[[], FallbackSettings | None] = proxy_router_settings,
+    ) -> None:
+        super().__init__()
+        self._reasoning_lookups: Final = ReasoningLookups(deployment_lookup, router_settings)
+
     def get_structured_messages(
         self, data: Mapping[str, object], *, keep_tool_errors: bool = False
     ) -> list[AllMessageValues] | None:
@@ -171,6 +188,19 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 scan_only_tool_results=scan_only_tool_results,
                 include_tool_calls=include_tool_calls,
             )
+        request_fields: Final = cast("Mapping[str, object]", data)  # cast-ok: the request body arrives untyped
+        message_items: Final = cast("Sequence[object]", messages)  # cast-ok: request messages arrive untyped
+        reasoning_texts: Final = (
+            await sent_chat_reasoning(request_fields, message_items, self._reasoning_lookups)
+            if not role_out_of_guardrail_scope(
+                "assistant",
+                skip_system_message=skip_system,
+                skip_tool_message=skip_tool,
+                scan_only_tool_results=scan_only_tool_results,
+            )
+            else ()
+        )
+        texts_to_check.extend(item.text for item in reasoning_texts)
 
         structured_messages: Final = self.get_structured_messages(data)
         server_tool_call_tasks: Final = tuple(
@@ -194,7 +224,11 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
         # Step 2: Apply guardrail to all texts and tool calls in batch
         if texts_to_check or tool_calls_with_server_calls:
-            inputs: Final = GenericGuardrailAPIInputs(texts=texts_to_check)
+            inputs: Final = (
+                GenericGuardrailAPIInputs(texts=texts_to_check, replayed_reasoning_text_count=len(reasoning_texts))
+                if reasoning_texts
+                else GenericGuardrailAPIInputs(texts=texts_to_check)
+            )
             if images_to_check:
                 inputs["images"] = images_to_check
             if tool_calls_with_server_calls:
@@ -256,13 +290,20 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             else:
                 # Step 3: Map guardrail responses back to original message structure
                 if guardrailed_texts and texts_to_check:
-                    if len(guardrailed_texts) != len(text_task_mappings):
+                    if len(guardrailed_texts) != len(text_task_mappings) + len(reasoning_texts):
                         raise unappliable_request_rewrite(guardrail_to_apply.guardrail_name)
                     await self._apply_guardrail_responses_to_input_texts(
                         messages=messages,
-                        responses=guardrailed_texts,
+                        responses=guardrailed_texts[: len(text_task_mappings)],
                         task_mappings=text_task_mappings,
                     )
+                    if reasoning_texts:
+                        write_back_reasoning_texts(
+                            message_items,
+                            reasoning_texts,
+                            guardrailed_texts[len(text_task_mappings) :],
+                            guardrail_to_apply.guardrail_name,
+                        )
 
                 # Step 4: Apply guardrailed tool calls back to messages
                 has_server_or_legacy_calls: Final = bool(server_tool_call_tasks or legacy_function_call_tasks)
