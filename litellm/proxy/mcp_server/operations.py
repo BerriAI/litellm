@@ -1303,9 +1303,9 @@ async def _raise_if_initialize_grants_no_mcp_servers(
             user_api_key_auth=user_api_key_auth,
             client_ip=client_ip,
         )
-    from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions
+    from litellm.proxy.mcp_server.artifact_tools import granted_artifact_tools
 
-    if await artifact_tool_definitions(user_api_key_auth):
+    if await granted_artifact_tools(user_api_key_auth):
         return
     no_servers_denial: Final[_McpDeniedDetail] = {
         "error": (
