@@ -2,81 +2,85 @@
 Translates from OpenAI's `/v1/embeddings` to IBM's `/text/embeddings` route.
 """
 
-from typing import Optional, List, Dict, Literal, Union
-from pydantic import BaseModel, Field
+from collections.abc import Mapping
 from functools import cached_property
-from litellm.llms.sap.chat.models import MaskingModuleConfig
+from typing import Final, Literal
 
 import httpx
+from pydantic import Field, TypeAdapter
 
+from litellm.litellm_core_utils.core_helpers import iter_items, require_get, subscript
+from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.embedding.transformation import (
     BaseEmbeddingConfig,
     LiteLLMLoggingObj,
 )
+from litellm.llms.sap.chat.models import MaskingModuleConfig
+from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import AllEmbeddingInputValues
 from litellm.types.utils import EmbeddingResponse
 
 from ..chat.handler import GenAIHubOrchestrationError
 from ..credentials import get_token_creator
 
+_DECODED_JSON: Final = TypeAdapter(object)
 
-class Usage(BaseModel):
+
+class Usage(LiteLLMBaseModel):
     prompt_tokens: int
     total_tokens: int
 
 
-class EmbeddingItem(BaseModel):
+class EmbeddingItem(LiteLLMBaseModel):
     object: Literal["embedding"]
-    embedding: List[float] = Field(
-        ..., description="Vector of floats (length varies by model)."
-    )
+    embedding: list[float] = Field(..., description="Vector of floats (length varies by model).")
     index: int
 
 
-class FinalResult(BaseModel):
+class FinalResult(LiteLLMBaseModel):
     object: Literal["list"]
-    data: List[EmbeddingItem]
+    data: list[EmbeddingItem]
     model: str
     usage: Usage
 
 
-class EmbeddingsResponse(BaseModel):
+class EmbeddingsResponse(LiteLLMBaseModel):
     request_id: str
     final_result: FinalResult
 
 
-class EmbeddingModel(BaseModel):
+class EmbeddingModel(LiteLLMBaseModel):
     name: str
     version: str = "latest"
     params: dict = Field(default_factory=dict)
-    timeout: Optional[int] = Field(default=None, ge=1, le=600)
-    max_retries: Optional[int] = Field(default=None, ge=0, le=5)
+    timeout: int | None = Field(default=None, ge=1, le=600)
+    max_retries: int | None = Field(default=None, ge=0, le=5)
 
 
-class EmbeddingsModelConfig(BaseModel):
+class EmbeddingsModelConfig(LiteLLMBaseModel):
     model: EmbeddingModel
 
 
-class EmbeddingsModules(BaseModel):
+class EmbeddingsModules(LiteLLMBaseModel):
     embeddings: EmbeddingsModelConfig
-    masking: Optional[MaskingModuleConfig] = None
+    masking: MaskingModuleConfig | None = None
 
 
-class EmbeddingInput(BaseModel):
-    text: Union[str, List[str]]
-    type: Optional[Literal["text", "document", "query"]] = None
+class EmbeddingInput(LiteLLMBaseModel):
+    text: str | list[str]
+    type: Literal["text", "document", "query"] | None = None
 
 
-class EmbeddingConfig(BaseModel):
+class EmbeddingConfig(LiteLLMBaseModel):
     modules: EmbeddingsModules
 
 
-class EmbeddingRequest(BaseModel):
+class EmbeddingRequest(LiteLLMBaseModel):
     config: EmbeddingConfig
     input: EmbeddingInput
 
 
-def validate_dict(data: dict, model) -> dict:
+def validate_dict(data: Mapping[str, object], model: type[LiteLLMBaseModel]) -> dict[str, object]:
     return model(**data).model_dump(exclude_unset=True, by_alias=True)
 
 
@@ -85,12 +89,13 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
         super().__init__()
         self._access_token_data = {}
         self.token_creator, self.base_url, self.resource_group = get_token_creator()
+        self._request_authorization: str | None = None
 
     @property
-    def headers(self) -> Dict:
-        access_token = self.token_creator()
+    def headers(self) -> dict[str, str]:
+        access_token: Final = self.token_creator()
         # headers for completions and embeddings requests
-        headers = {
+        headers: Final = {
             "Authorization": access_token,
             "AI-Resource-Group": self.resource_group,
             "Content-Type": "application/json",
@@ -98,30 +103,46 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
         }
         return headers
 
+    def _get_with_current_token(self, client: httpx.Client, path: str) -> httpx.Response:
+        request_headers: Final = self.headers
+        response: Final = client.get(join_api_base(self.base_url, path), headers=request_headers)
+        if response.status_code == 401:
+            self.token_creator.invalidate(request_headers["Authorization"])
+        return response
+
+    def _get_from_ai_core(self, client: httpx.Client, path: str) -> httpx.Response:
+        first_try: Final = self._get_with_current_token(client, path)
+        response: Final = self._get_with_current_token(client, path) if first_try.status_code == 401 else first_try
+        if response.status_code == 401:
+            raise GenAIHubOrchestrationError(status_code=401, message=response.text)
+        return response
+
     @cached_property
     def deployment_url(self) -> str:
         with httpx.Client(timeout=30) as client:
-            valid_deployments = []
-            deployments = client.get(
-                self.base_url + "/lm/deployments", headers=self.headers
-            ).json()
-            for deployment in deployments.get("resources", []):
-                if deployment["scenarioId"] == "orchestration":
-                    config_details = client.get(
-                        self.base_url
-                        + f'/lm/configurations/{deployment["configurationId"]}',
-                        headers=self.headers,
-                    ).json()
-                    if config_details["executableId"] == "orchestration":
+            valid_deployments: Final = []
+            deployments: Final = require_get(
+                _DECODED_JSON.validate_python(self._get_from_ai_core(client, "lm/deployments").json())
+            )
+            for deployment in iter_items(deployments.get("resources", [])):
+                if subscript(deployment, "scenarioId") == "orchestration":
+                    config_details = _DECODED_JSON.validate_python(
+                        self._get_from_ai_core(
+                            client, f"lm/configurations/{subscript(deployment, 'configurationId')}"
+                        ).json()
+                    )
+                    if subscript(config_details, "executableId") == "orchestration":
                         valid_deployments.append(
-                            (deployment["deploymentUrl"], deployment["createdAt"])
+                            (subscript(deployment, "deploymentUrl"), subscript(deployment, "createdAt"))
                         )
             return sorted(valid_deployments, key=lambda x: x[1], reverse=True)[0][0]
 
-    def get_error_class(self, error_message, status_code, headers):
+    def get_error_class(self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers):
+        if status_code == 401 and self._request_authorization is not None:
+            self.token_creator.invalidate(self._request_authorization)
         return GenAIHubOrchestrationError(status_code, error_message)
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         if "text-embedding-3" in model:
             return ["encoding_format", "dimensions"]
         else:
@@ -131,47 +152,62 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         return optional_params
 
-    def validate_environment(self, headers: dict, *args, **kwargs) -> dict:
+    def validate_environment(self, headers: Mapping[str, object], *args: object, **kwargs: object) -> dict[str, str]:
         return self.headers
+
+    def sign_request(
+        self,
+        headers: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        request_data: Mapping[str, object],
+        api_base: str,
+        api_key: str | None = None,
+        model: str | None = None,
+        stream: bool | None = None,
+        fake_stream: bool | None = None,
+    ) -> tuple[dict[str, object], bytes | None]:  # mutable-ok: BaseConfig.sign_request returns a dict
+        authorization: Final = self.headers["Authorization"]
+        self._request_authorization = authorization
+        return {**headers, "Authorization": authorization}, None
 
     def get_complete_url(
         self,
-        api_base: Optional[str],
-        api_key: Optional[str],
+        api_base: str | None,
+        api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
-        stream: Optional[bool] = None,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        stream: bool | None = None,
     ) -> str:
-        url = self.deployment_url.rstrip("/") + "/v2/embeddings"
+        url: Final = join_api_base(self.deployment_url, "v2/embeddings")
         return url
 
     def transform_embedding_request(
         self,
         model: str,
         input: AllEmbeddingInputValues,
-        optional_params: dict,
-        headers: dict,
-    ) -> dict:
-        model_dict = {}
+        optional_params: Mapping[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:
+        model_dict: Final[dict[str, object]] = {}
         model_dict["name"] = model
         model_dict["version"] = optional_params.get("version", "latest")
         model_dict["params"] = optional_params.get("parameters", {})
-        timeout = optional_params.get("timeout", None)
+        timeout: Final = optional_params.get("timeout", None)
         if timeout is not None:
             model_dict["timeout"] = timeout
-        max_retries = optional_params.get("max_retries", None)
+        max_retries: Final = optional_params.get("max_retries", None)
         if max_retries is not None:
             model_dict["max_retries"] = max_retries
-        input_dict = {"text": input}
-        input_type = optional_params.get("type")
+        input_dict: Final[dict[str, object]] = {"text": input}
+        input_type: Final = optional_params.get("type")
         if input_type is not None:
             input_dict["type"] = input_type
         masking = optional_params.get("masking")
@@ -189,9 +225,9 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
         raw_response: httpx.Response,
         model_response: EmbeddingResponse,
         logging_obj: LiteLLMLoggingObj,
-        api_key: Optional[str],
-        request_data: dict,
-        optional_params: dict,
-        litellm_params: dict,
+        api_key: str | None,
+        request_data: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
     ) -> EmbeddingResponse:
         return EmbeddingResponse.model_validate(raw_response.json()["final_result"])

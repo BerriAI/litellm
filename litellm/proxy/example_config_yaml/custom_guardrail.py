@@ -1,15 +1,14 @@
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Dict, Final, Optional, Union
 
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.guardrails.guardrail_helpers import should_proceed_based_on_metadata
-from litellm.types.utils import CallTypesLiteral
+from litellm.types.utils import CallTypesLiteral, LLMResponseTypes
 
 # Global counter for tracking which guardrail was called (for load balancing tests)
-guardrail_lb_call_count: Dict[str, int] = {"A": 0, "B": 0}
+guardrail_lb_call_count: Final[Dict[str, int]] = {"A": 0, "B": 0}
 
 
 class GuardrailForLBTestingA(CustomGuardrail):
@@ -19,13 +18,11 @@ class GuardrailForLBTestingA(CustomGuardrail):
         self,
         user_api_key_dict: UserAPIKeyAuth,
         cache: DualCache,
-        data: dict,
+        data: dict[str, object],
         call_type: CallTypesLiteral,
-    ) -> Optional[Union[Exception, str, dict]]:
+    ) -> Optional[Union[Exception, str, dict[str, object]]]:
         guardrail_lb_call_count["A"] += 1
-        verbose_proxy_logger.info(
-            f"GuardrailForLBTestingA called. Total A calls: {guardrail_lb_call_count['A']}"
-        )
+        verbose_proxy_logger.info("GuardrailForLBTestingA called. Total A calls: %s", guardrail_lb_call_count["A"])
         return data
 
 
@@ -36,13 +33,11 @@ class GuardrailForLBTestingB(CustomGuardrail):
         self,
         user_api_key_dict: UserAPIKeyAuth,
         cache: DualCache,
-        data: dict,
+        data: dict[str, object],
         call_type: CallTypesLiteral,
-    ) -> Optional[Union[Exception, str, dict]]:
+    ) -> Optional[Union[Exception, str, dict[str, object]]]:
         guardrail_lb_call_count["B"] += 1
-        verbose_proxy_logger.info(
-            f"GuardrailForLBTestingB called. Total B calls: {guardrail_lb_call_count['B']}"
-        )
+        verbose_proxy_logger.info("GuardrailForLBTestingB called. Total B calls: %s", guardrail_lb_call_count["B"])
         return data
 
 
@@ -62,7 +57,7 @@ class myCustomGuardrail(CustomGuardrail):
         cache: DualCache,
         data: dict,
         call_type: CallTypesLiteral,
-    ) -> Optional[Union[Exception, str, dict]]:
+    ) -> Optional[Union[Exception, str, dict[str, object]]]:
         """
         Runs before the LLM API call
         Runs on only Input
@@ -70,7 +65,7 @@ class myCustomGuardrail(CustomGuardrail):
         """
 
         # In this guardrail, if a user inputs `litellm` we will mask it and then send it to the LLM
-        _messages = data.get("messages")
+        _messages: Final = data.get("messages")
         if _messages:
             for message in _messages:
                 _content = message.get("content")
@@ -79,9 +74,7 @@ class myCustomGuardrail(CustomGuardrail):
                         _content = _content.replace("litellm", "********")
                         message["content"] = _content
 
-        verbose_proxy_logger.debug(
-            "async_pre_call_hook: Message after masking %s", _messages
-        )
+        verbose_proxy_logger.debug("async_pre_call_hook: Message after masking %s", _messages)
 
         return data
 
@@ -100,7 +93,7 @@ class myCustomGuardrail(CustomGuardrail):
 
         # this works the same as async_pre_call_hook, but just runs in parallel as the LLM API Call
         # In this guardrail, if a user inputs `litellm` we will mask it.
-        _messages = data.get("messages")
+        _messages: Final = data.get("messages")
         if _messages:
             for message in _messages:
                 _content = message.get("content")
@@ -110,9 +103,9 @@ class myCustomGuardrail(CustomGuardrail):
 
     async def async_post_call_success_hook(
         self,
-        data: dict,
+        data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
-        response,
+        response: LLMResponseTypes,
     ):
         """
         Runs on response from LLM API call

@@ -4,25 +4,70 @@ Translation from OpenAI's `/chat/completions` endpoint to IBM WatsonX's `/text/c
 Docs: https://cloud.ibm.com/apidocs/watsonx-ai#text-chat
 """
 
-from typing import Dict, List, Optional, Tuple, Union
+import copy
+from collections.abc import Mapping
+from typing import Final, Protocol
 
+from pydantic import StrictInt, TypeAdapter, ValidationError
+
+import litellm
 from litellm import verbose_logger
+from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.watsonx import (
     WatsonXAIEndpoint,
     WatsonXModelPattern,
 )
+from litellm.types.utils import LlmProviders
 
-from ....utils import _remove_additional_properties, _remove_strict_from_schema
+from ....utils import (
+    _get_model_cost_entry_for_provider_config,  # pyright: ignore[reportPrivateUsage]  # the typed cost map row lookup
+    remove_additional_properties,
+    remove_strict_from_schema,
+)
 from ...openai.chat.gpt_transformation import OpenAIGPTConfig
 from ..common_utils import IBMWatsonXMixin
 
 
+class _HFTemplateFn(Protocol):
+    def __call__(self, *, model: str, messages: list[dict[str, str]]) -> str: ...
+
+
+def _accepts_param(model: str, param: str) -> bool:
+    """Reads `supports_<param>` from the cost map. An unmapped `mistral-large-2512` answers 400 `extra_forbidden`."""
+    values: Final = (
+        _get_model_cost_entry_for_provider_config(key, LlmProviders.WATSONX).get(f"supports_{param}")
+        for key in (f"watsonx/{model}", model)
+    )
+    return next((value for value in values if isinstance(value, bool)), "mistral-large-2512" not in model)
+
+
+_INTEGER_LOGIT_BIAS: Final = TypeAdapter(dict[str | int, StrictInt])
+_MAPPED_PARAMS: Final = TypeAdapter(dict[str, object])
+
+
+def _is_integer_logit_bias(logit_bias: object) -> bool:
+    """IBM answers 400 `json_type_error` for a `logit_bias` value that is not an integer."""
+    try:
+        _INTEGER_LOGIT_BIAS.validate_python(logit_bias)
+    except ValidationError:
+        return False
+    return True
+
+
+def _without_a_logit_bias_to_drop(params: Mapping[str, object], drop_params: bool) -> Mapping[str, object]:
+    drops: Final = (drop_params or litellm.drop_params is True) and not _is_integer_logit_bias(
+        params.get("logit_bias", {})
+    )
+    return {param: value for param, value in params.items() if not (drops and param == "logit_bias")}
+
+
 class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
-    def get_supported_openai_params(self, model: str) -> List:
-        return [
+    def get_supported_openai_params(self, model: str) -> list[str]:
+        params: Final = [
             "temperature",  # equivalent to temperature
             "max_tokens",  # equivalent to max_new_tokens
+            "max_completion_tokens",
             "top_p",  # equivalent to top_p
             "frequency_penalty",  # equivalent to repetition_penalty
             "stop",  # equivalent to stop_sequences
@@ -36,9 +81,15 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
             "presence_penalty",
             "response_format",
             "reasoning_effort",
+            "logit_bias",
+        ]
+        return [
+            param
+            for param in params
+            if param not in ("max_completion_tokens", "logit_bias") or _accepts_param(model, param)
         ]
 
-    def is_tool_choice_option(self, tool_choice: Optional[Union[str, dict]]) -> bool:
+    def is_tool_choice_option(self, tool_choice: object) -> bool:
         if tool_choice is None:
             return False
         if isinstance(tool_choice, str):
@@ -48,76 +99,71 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
     def map_openai_params(
         self,
         non_default_params: dict,
-        optional_params: dict,
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         ## TOOLS ##
         _tools = non_default_params.pop("tools", None)
         if _tools is not None:
             # remove 'additionalProperties' from tools
-            _tools = _remove_additional_properties(_tools)
+            _tools = remove_additional_properties(copy.deepcopy(_tools))  # pyright: ignore[reportUnknownArgumentType]  # tools arrive untyped through the bare-dict params
             # remove 'strict' from tools
-            _tools = _remove_strict_from_schema(_tools)
+            _tools = remove_strict_from_schema(_tools)
         if _tools is not None:
             non_default_params["tools"] = _tools
 
         ## TOOL CHOICE ##
 
-        _tool_choice = non_default_params.pop("tool_choice", None)
+        _tool_choice: Final = non_default_params.pop("tool_choice", None)
         if self.is_tool_choice_option(_tool_choice):
             optional_params["tool_choice_option"] = _tool_choice
         elif _tool_choice is not None:
             optional_params["tool_choice"] = _tool_choice
-        return super().map_openai_params(
-            non_default_params, optional_params, model, drop_params
+        return dict(
+            _without_a_logit_bias_to_drop(
+                _MAPPED_PARAMS.validate_python(
+                    super().map_openai_params(non_default_params, optional_params, model, drop_params)
+                ),
+                drop_params,
+            )
         )
 
     def _get_openai_compatible_provider_info(
-        self, api_base: Optional[str], api_key: Optional[str]
-    ) -> Tuple[Optional[str], Optional[str]]:
-        api_base = api_base or get_secret_str("HOSTED_VLLM_API_BASE")  # type: ignore
-        dynamic_api_key = (
-            api_key or get_secret_str("HOSTED_VLLM_API_KEY") or ""
-        )  # vllm does not require an api key
+        self, api_base: str | None, api_key: str | None
+    ) -> tuple[str | None, str | None]:
+        api_base = api_base or get_secret_str("HOSTED_VLLM_API_BASE")
+        dynamic_api_key = api_key or get_secret_str("HOSTED_VLLM_API_KEY") or ""  # vllm does not require an api key
         return api_base, dynamic_api_key
 
     def get_complete_url(
         self,
-        api_base: Optional[str],
-        api_key: Optional[str],
+        api_base: str | None,
+        api_key: str | None,
         model: str,
         optional_params: dict,
-        litellm_params: dict,
-        stream: Optional[bool] = None,
+        litellm_params: Mapping[str, object],
+        stream: bool | None = None,
     ) -> str:
         url = self._get_base_url(api_base=api_base)
         if model.startswith("deployment/"):
-            deployment_id = "/".join(model.split("/")[1:])
+            deployment_id: Final = "/".join(model.split("/")[1:])
             endpoint = (
-                WatsonXAIEndpoint.DEPLOYMENT_CHAT_STREAM.value
-                if stream
-                else WatsonXAIEndpoint.DEPLOYMENT_CHAT.value
+                WatsonXAIEndpoint.DEPLOYMENT_CHAT_STREAM.value if stream else WatsonXAIEndpoint.DEPLOYMENT_CHAT.value
             )
             endpoint = endpoint.format(deployment_id=deployment_id)
         else:
-            endpoint = (
-                WatsonXAIEndpoint.CHAT_STREAM.value
-                if stream
-                else WatsonXAIEndpoint.CHAT.value
-            )
-        url = url.rstrip("/") + endpoint
+            endpoint = WatsonXAIEndpoint.CHAT_STREAM.value if stream else WatsonXAIEndpoint.CHAT.value
+        url = join_api_base(url, endpoint)
 
         ## add api version
-        url = self._add_api_version_to_url(
-            url=url, api_version=optional_params.pop("api_version", None)
-        )
+        url = self._add_api_version_to_url(url=url, api_version=optional_params.pop("api_version", None))
         return url
 
     @staticmethod
     def _apply_prompt_template_core(
-        model: str, messages: List[Dict[str, str]], hf_template_fn
-    ) -> Optional[str]:
+        model: str, messages: list[dict[str, str]], hf_template_fn: _HFTemplateFn
+    ) -> str | None:
         """Core logic for applying prompt templates"""
         from litellm.litellm_core_utils.prompt_templates.factory import (
             custom_prompt,
@@ -138,7 +184,7 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
             else:
                 hf_model = model
             try:
-                result = hf_template_fn(model=hf_model, messages=messages)
+                result: Final = hf_template_fn(model=hf_model, messages=messages)
                 # Return result if it's truthy (not None and not empty string)
                 # The caller will handle None/empty by falling back to default
                 if result:
@@ -169,15 +215,11 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
         return None
 
     @staticmethod
-    async def aapply_prompt_template(
-        model: str, messages: List[Dict[str, str]]
-    ) -> Optional[str]:
+    async def aapply_prompt_template(model: str, messages: list[dict[str, str]]) -> str | None:
         """Apply prompt template (async version)"""
-        import litellm
         from litellm.litellm_core_utils.prompt_templates.factory import (
             ahf_chat_template,
             custom_prompt,
-            hf_chat_template,
             ibm_granite_pt,
             mistral_instruct_pt,
         )
@@ -195,11 +237,7 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
             else:
                 hf_model = model
             try:
-                # Use sync if cached, async if not
-                if hf_model in litellm.known_tokenizer_config:
-                    result = hf_chat_template(model=hf_model, messages=messages)
-                else:
-                    result = await ahf_chat_template(model=hf_model, messages=messages)
+                result = await ahf_chat_template(model=hf_model, messages=messages)
                 # Return result if it's truthy (not None and not empty string)
                 # The caller (_aconvert_watsonx_messages_core) will handle None/empty by falling back to default
                 if result:
@@ -208,9 +246,7 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
                 # Log the exception for debugging but don't raise it
                 # The caller will fall back to default prompt factory
                 try:
-                    verbose_logger.debug(
-                        f"Failed to apply HuggingFace template for model {hf_model}: {e}"
-                    )
+                    verbose_logger.debug("Failed to apply HuggingFace template for model %s: %s", hf_model, e)
                 except Exception:
                     # If logging fails, silently continue - don't break the flow
                     pass
@@ -237,9 +273,7 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
         return None
 
     @staticmethod
-    def apply_prompt_template(
-        model: str, messages: List[Dict[str, str]]
-    ) -> Optional[str]:
+    def apply_prompt_template(model: str, messages: list[dict[str, str]]) -> str | None:
         """Apply prompt template (sync version)"""
         from litellm.litellm_core_utils.prompt_templates.factory import (
             hf_chat_template,

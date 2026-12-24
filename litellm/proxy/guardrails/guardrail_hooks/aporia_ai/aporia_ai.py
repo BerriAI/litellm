@@ -8,20 +8,21 @@
 import os
 import sys
 
-sys.path.insert(
-    0, os.path.abspath("../..")
-)  # Adds the parent directory to the system path
+sys.path.insert(0, os.path.abspath("../.."))  # Adds the parent directory to the system path
 import json
 import sys
-from typing import TYPE_CHECKING, Any, List, Literal, Optional, Type
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Final, Literal
 
 from fastapi import HTTPException
+from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.core_helpers import decoded_json_object
 from litellm.litellm_core_utils.logging_utils import (
     convert_litellm_response_object_to_str,
 )
@@ -31,46 +32,79 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.utils import LLMResponseTypes
 
-GUARDRAIL_NAME = "aporia"
+GUARDRAIL_NAME: Final = "aporia"
+_DECODED_JSON: Final = TypeAdapter(object)
 
 if TYPE_CHECKING:
-    from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
+    from litellm.types.proxy.guardrails.guardrail_hooks.aporia_ai import AporiaGuardrailConfigModel
+
+
+_KEY_ENV_NAMES: Final = ("APORIA_API_KEY", "APORIO_API_KEY")
+_BASE_ENV_NAMES: Final = ("APORIA_API_BASE", "APORIO_API_BASE")
+
+
+def _reads_legacy_env_names(env_names: tuple[tuple[str, str], ...]) -> bool:
+    legacy_values: Final = tuple(os.environ.get(legacy_name) for _, legacy_name in env_names)
+    if any(legacy_values):
+        return True
+    documented_names_have_values: Final = all(os.environ.get(name) for name, _ in env_names)
+    return not documented_names_have_values and any(value is not None for value in legacy_values)
+
+
+def _env_with_legacy_name(env_name: tuple[str, str], unset_env_names: tuple[tuple[str, str], ...]) -> str:
+    name, legacy_name = env_name
+    if not _reads_legacy_env_names(unset_env_names):
+        value: Final = os.environ.get(name)
+        if not value:
+            raise KeyError(name)
+        return value
+    verbose_proxy_logger.warning(
+        "Reading %s instead of %s because an APORIO_* variable is set. "
+        "The APORIO_* names are deprecated misspellings, so rename them to APORIA_*.",
+        legacy_name,
+        name,
+    )
+    return os.environ[legacy_name]
 
 
 class AporiaGuardrail(CustomGuardrail):
-    def __init__(
-        self, api_key: Optional[str] = None, api_base: Optional[str] = None, **kwargs
-    ):
-        self.async_handler = get_async_httpx_client(
-            llm_provider=httpxSpecialProvider.GuardrailCallback
+    @classmethod
+    def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:
+        return [
+            GuardrailEventHooks.during_call,
+            GuardrailEventHooks.post_call,
+        ]
+
+    def __init__(self, api_key: str | None = None, api_base: str | None = None, **kwargs):
+        kwargs.setdefault("supported_event_hooks", list(self.get_supported_event_hooks()))
+        self.async_handler = get_async_httpx_client(llm_provider=httpxSpecialProvider.GuardrailCallback)
+        unset_env_names: Final = tuple(
+            env_name for env_name, value in ((_KEY_ENV_NAMES, api_key), (_BASE_ENV_NAMES, api_base)) if not value
         )
-        self.aporia_api_key = api_key or os.environ["APORIO_API_KEY"]
-        self.aporia_api_base = api_base or os.environ["APORIO_API_BASE"]
+        self.aporia_api_key = api_key or _env_with_legacy_name(_KEY_ENV_NAMES, unset_env_names)
+        self.aporia_api_base = api_base or _env_with_legacy_name(_BASE_ENV_NAMES, unset_env_names)
         super().__init__(**kwargs)
 
     #### CALL HOOKS - proxy only ####
-    def transform_messages(self, messages: List[dict]) -> List[dict]:
-        supported_openai_roles = ["system", "user", "assistant"]
-        default_role = "other"  # for unsupported roles - e.g. tool
-        new_messages = []
-        for m in messages:
-            if m.get("role", "") in supported_openai_roles:
-                new_messages.append(m)
-            else:
-                new_messages.append(
-                    {
-                        "role": default_role,
-                        **{key: value for key, value in m.items() if key != "role"},
-                    }
-                )
-
-        return new_messages
+    def transform_messages(self, messages: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
+        supported_openai_roles: Final = ["system", "user", "assistant"]
+        default_role: Final = "other"  # for unsupported roles - e.g. tool
+        return [
+            m
+            if m.get("role", "") in supported_openai_roles
+            else {
+                "role": default_role,
+                **{key: value for key, value in m.items() if key != "role"},
+            }
+            for m in messages
+        ]
 
     async def prepare_aporia_request(
-        self, new_messages: List[dict], response_string: Optional[str] = None
-    ) -> dict:
-        data: dict[str, Any] = {}
+        self, new_messages: Sequence[Mapping[str, object]] | None, response_string: str | None = None
+    ) -> dict[str, object]:
+        data: Final[dict[str, object]] = {}
         if new_messages is not None:
             data["messages"] = new_messages
         if response_string is not None:
@@ -89,25 +123,21 @@ class AporiaGuardrail(CustomGuardrail):
 
     async def make_aporia_api_request(
         self,
-        request_data: dict,
-        new_messages: List[dict],
-        response_string: Optional[str] = None,
+        request_data: dict[str, object],
+        new_messages: Sequence[Mapping[str, object]],
+        response_string: str | None = None,
     ):
-        data = await self.prepare_aporia_request(
-            new_messages=new_messages, response_string=response_string
-        )
+        data: Final = await self.prepare_aporia_request(new_messages=new_messages, response_string=response_string)
 
-        data.update(
-            self.get_guardrail_dynamic_request_body_params(request_data=request_data)
-        )
+        data.update(self.get_guardrail_dynamic_request_body_params(request_data=request_data))
 
-        _json_data = json.dumps(data)
+        _json_data: Final = json.dumps(data)
 
         """
-        export APORIO_API_KEY=<your key>
+        export APORIA_API_KEY=<your key>
         curl https://gr-prd-trial.aporia.com/some-id \
             -X POST \
-            -H "X-APORIA-API-KEY: $APORIO_API_KEY" \
+            -H "X-APORIA-API-KEY: $APORIA_API_KEY" \
             -H "Content-Type: application/json" \
             -d '{
                 "messages": [
@@ -120,21 +150,20 @@ class AporiaGuardrail(CustomGuardrail):
 '
         """
 
-        response = await self.async_handler.post(
+        response: Final = await self.async_handler.post(
             url=self.aporia_api_base + "/validate",
             data=_json_data,
             headers={
                 "X-APORIA-API-KEY": self.aporia_api_key,
                 "Content-Type": "application/json",
             },
+            timeout=self.timeout,
         )
         verbose_proxy_logger.debug("Aporia AI response: %s", response.text)
         if response.status_code == 200:
             # check if the response was flagged
-            _json_response = response.json()
-            action: str = _json_response.get(
-                "action"
-            )  # possible values are modify, passthrough, block, rephrase
+            _json_response: Final = decoded_json_object(_DECODED_JSON.validate_python(response.json()))
+            action: Final = _json_response.get("action")  # possible values are modify, passthrough, block, rephrase
             if action == "block":
                 raise HTTPException(
                     status_code=400,
@@ -149,7 +178,7 @@ class AporiaGuardrail(CustomGuardrail):
         self,
         data: dict,
         user_api_key_dict: UserAPIKeyAuth,
-        response,
+        response: LLMResponseTypes,
     ):
         from litellm.proxy.common_utils.callback_utils import (
             add_guardrail_to_applied_guardrails_header,
@@ -158,11 +187,11 @@ class AporiaGuardrail(CustomGuardrail):
         """
         Use this for the post call moderation with Guardrails
         """
-        event_type: GuardrailEventHooks = GuardrailEventHooks.post_call
+        event_type: Final[GuardrailEventHooks] = GuardrailEventHooks.post_call
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return
 
-        response_str: Optional[str] = convert_litellm_response_object_to_str(response)
+        response_str: Final[str | None] = convert_litellm_response_object_to_str(response)
         if response_str is not None:
             await self.make_aporia_api_request(
                 request_data=data,
@@ -170,16 +199,12 @@ class AporiaGuardrail(CustomGuardrail):
                 new_messages=data.get("messages", []),
             )
 
-            add_guardrail_to_applied_guardrails_header(
-                request_data=data, guardrail_name=self.guardrail_name
-            )
-
-        pass
+            add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
 
     @log_guardrail_information
     async def async_moderation_hook(
         self,
-        data: dict,
+        data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
         call_type: Literal[
             "completion",
@@ -199,7 +224,7 @@ class AporiaGuardrail(CustomGuardrail):
             should_proceed_based_on_metadata,
         )
 
-        event_type: GuardrailEventHooks = GuardrailEventHooks.during_call
+        event_type: Final[GuardrailEventHooks] = GuardrailEventHooks.during_call
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return
 
@@ -214,7 +239,7 @@ class AporiaGuardrail(CustomGuardrail):
         ):
             return
 
-        new_messages: Optional[List[dict]] = None
+        new_messages: list[Mapping[str, object]] | None = None
         if "messages" in data and isinstance(data["messages"], list):
             new_messages = self.transform_messages(messages=data["messages"])
 
@@ -223,17 +248,12 @@ class AporiaGuardrail(CustomGuardrail):
                 request_data=data,
                 new_messages=new_messages,
             )
-            add_guardrail_to_applied_guardrails_header(
-                request_data=data, guardrail_name=self.guardrail_name
-            )
+            add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
         else:
-            verbose_proxy_logger.warning(
-                "Aporia AI: not running guardrail. No messages in data"
-            )
-            pass
+            verbose_proxy_logger.warning("Aporia AI: not running guardrail. No messages in data")
 
     @staticmethod
-    def get_config_model() -> Optional[Type["GuardrailConfigModel"]]:
+    def get_config_model() -> "type[AporiaGuardrailConfigModel]":
         from litellm.types.proxy.guardrails.guardrail_hooks.aporia_ai import (
             AporiaGuardrailConfigModel,
         )

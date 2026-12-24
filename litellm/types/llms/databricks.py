@@ -1,34 +1,30 @@
-import json
-from typing import Any, Dict, List, Literal, Optional, Union
+from collections.abc import Mapping
+from typing import Literal
 
 from pydantic import BaseModel
 from typing_extensions import (
-    Protocol,
+    NotRequired,
+    ReadOnly,
     Required,
-    Self,
     TypedDict,
-    TypeGuard,
-    get_origin,
-    override,
-    runtime_checkable,
 )
 
-from .openai import ChatCompletionToolCallChunk, ChatCompletionUsageBlock
+from .openai import ChatCompletionUsageBlock, ImageURLObject
 
 
 class GenericStreamingChunk(TypedDict, total=False):
     text: Required[str]
     is_finished: Required[bool]
-    finish_reason: Required[Optional[str]]
-    logprobs: Optional[BaseModel]
-    original_chunk: Optional[BaseModel]
-    usage: Optional[BaseModel]
+    finish_reason: Required[str | None]
+    logprobs: BaseModel | None
+    original_chunk: BaseModel | None
+    usage: BaseModel | None
 
 
 class DatabricksTextContent(TypedDict, total=False):
     type: Literal["text"]
     text: Required[str]
-    citations: Optional[List[Dict[str, Any]]]
+    citations: list[dict[str, object]] | None
 
 
 class DatabricksReasoningSummary(TypedDict):
@@ -39,20 +35,23 @@ class DatabricksReasoningSummary(TypedDict):
 
 class DatabricksReasoningContent(TypedDict, total=False):
     type: Literal["reasoning"]
-    summary: Required[List[DatabricksReasoningSummary]]
-    citations: Optional[List[Dict[str, Any]]]
+    summary: Required[list[DatabricksReasoningSummary]]
+    citations: list[dict[str, object]] | None
 
 
-AllDatabricksContentListValues = Union[
-    DatabricksTextContent, DatabricksReasoningContent
-]
+class DatabricksImageContent(TypedDict):
+    type: ReadOnly[Literal["image_url"]]
+    image_url: ReadOnly[ImageURLObject]
 
-AllDatabricksContentValues = Union[str, List[AllDatabricksContentListValues]]
+
+AllDatabricksContentListValues = DatabricksTextContent | DatabricksReasoningContent | DatabricksImageContent
+
+AllDatabricksContentValues = str | list[AllDatabricksContentListValues]
 
 
 class DatabricksFunction(TypedDict, total=False):
     name: Required[str]
-    description: Union[dict, str]
+    description: dict | str
     parameters: dict
     strict: bool
 
@@ -64,14 +63,23 @@ class DatabricksTool(TypedDict):
 
 class DatabricksMessage(TypedDict, total=False):
     role: Required[str]
-    content: Required[AllDatabricksContentValues]
-    tool_calls: Optional[List[DatabricksTool]]
+    content: ReadOnly[AllDatabricksContentValues | None]
+    tool_calls: list[DatabricksTool] | None
+    reasoning_content: ReadOnly[str | None]
+    reasoning: ReadOnly[str | None]
+
+
+class DatabricksDelta(TypedDict, total=False):
+    role: ReadOnly[str]
+    content: ReadOnly[AllDatabricksContentValues | None]
+    reasoning_content: ReadOnly[str | None]
 
 
 class DatabricksChoice(TypedDict, total=False):
     index: Required[int]
     message: Required[DatabricksMessage]
-    finish_reason: Required[Optional[str]]
+    finish_reason: Required[str | None]
+    logprobs: ReadOnly[Mapping[str, object] | None]
     extra_fields: str
 
 
@@ -80,5 +88,6 @@ class DatabricksResponse(TypedDict):
     object: str
     created: int
     model: str
-    choices: List[DatabricksChoice]
+    choices: list[DatabricksChoice]
     usage: ChatCompletionUsageBlock
+    system_fingerprint: NotRequired[ReadOnly[str | None]]

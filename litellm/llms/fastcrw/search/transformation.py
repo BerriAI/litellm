@@ -8,17 +8,23 @@ or cloud). The search response uses the Firecrawl-compatible envelope
 fastCRW API Reference: https://fastcrw.com/docs/rest-api
 """
 
-from typing import Optional, TypedDict, Union
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Final, TypedDict
 
 import httpx
+from pydantic import ConfigDict, TypeAdapter
 
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.search.transformation import (
     BaseSearchConfig,
     SearchResponse,
     SearchResult,
 )
 from litellm.secret_managers.main import get_secret_str
+
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+_JSON_VALUES: Final = TypeAdapter(Iterable[object], config=ConfigDict(hide_input_in_errors=True))
 
 
 class _FastCRWSearchRequestRequired(TypedDict):
@@ -34,9 +40,7 @@ class FastCRWSearchRequest(_FastCRWSearchRequestRequired, total=False):
     """
 
     limit: int  # Optional - maximum number of results to return
-    sources: list[
-        str
-    ]  # Optional - sources to search ('web', 'images'), default ['web']
+    sources: list[str]  # Optional - sources to search ('web', 'images'), default ['web']
     scrapeOptions: dict  # Optional - options for scraping search results
 
 
@@ -49,47 +53,45 @@ class FastCRWSearchConfig(BaseSearchConfig):
 
     def validate_environment(
         self,
-        headers: dict,
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
-        **kwargs,
-    ) -> dict:
+        headers: dict[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+        **kwargs: object,
+    ) -> dict[str, object]:
         """
         Validate environment and return headers.
         """
-        api_key = api_key or get_secret_str("CRW_API_KEY")
+        api_key = self.resolve_server_api_key(
+            caller_api_key=api_key,
+            caller_api_base=api_base,
+            key_env_vars=("CRW_API_KEY",),
+            base_env_var="CRW_API_BASE",
+            default_api_base=self.FASTCRW_API_BASE,
+        )
         if not api_key:
-            raise ValueError(
-                "CRW_API_KEY is not set. Set `CRW_API_KEY` environment variable."
-            )
+            raise ValueError("CRW_API_KEY is not set. Set `CRW_API_KEY` environment variable.")
         headers["Authorization"] = f"Bearer {api_key}"
         headers["Content-Type"] = "application/json"
         return headers
 
     def get_complete_url(
         self,
-        api_base: Optional[str],
-        optional_params: dict,
-        data: Optional[Union[dict, list[dict]]] = None,
-        **kwargs,
+        api_base: str | None,
+        optional_params: Mapping[str, object],
+        data: Mapping[str, object] | Sequence[Mapping[str, object]] | None = None,
+        **kwargs: object,
     ) -> str:
         """
         Get complete URL for Search endpoint.
         """
-        api_base = api_base or get_secret_str("CRW_API_BASE") or self.FASTCRW_API_BASE
-
-        # Append "/search" to the api base if it's not already there
-        if not api_base.endswith("/search"):
-            api_base = f"{api_base}/search"
-
-        return api_base
+        return ensure_api_route(api_base or get_secret_str("CRW_API_BASE") or self.FASTCRW_API_BASE, "search")
 
     def transform_search_request(
         self,
-        query: Union[str, list[str]],
+        query: str | list[str],
         optional_params: dict,
-        **kwargs,
-    ) -> dict:
+        **kwargs: object,
+    ) -> dict[str, object]:
         """
         Transform Search request to fastCRW API format.
 
@@ -110,7 +112,7 @@ class FastCRWSearchConfig(BaseSearchConfig):
             # fastCRW only supports single string queries, join with spaces
             query = " ".join(query)
 
-        request_data: FastCRWSearchRequest = {
+        request_data: Final[FastCRWSearchRequest] = {
             "query": query,
         }
 
@@ -119,14 +121,11 @@ class FastCRWSearchConfig(BaseSearchConfig):
             request_data["limit"] = optional_params["max_results"]
 
         # Convert to dict before dynamic key assignments
-        result_data = dict(request_data)
+        result_data: Final = dict(request_data)
 
         # pass through all other parameters as-is
         for param, value in optional_params.items():
-            if (
-                param not in self.get_supported_perplexity_optional_params()
-                and param not in result_data
-            ):
+            if param not in self.get_supported_perplexity_optional_params() and param not in result_data:
                 result_data[param] = value
 
         # By default, request markdown content if not explicitly specified
@@ -143,7 +142,7 @@ class FastCRWSearchConfig(BaseSearchConfig):
         self,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
-        **kwargs,
+        **kwargs: object,
     ) -> SearchResponse:
         """
         Transform fastCRW API response to LiteLLM unified SearchResponse format.
@@ -158,21 +157,24 @@ class FastCRWSearchConfig(BaseSearchConfig):
         Returns:
             SearchResponse with standardized format
         """
-        response_json = raw_response.json()
+        response_json: Final = _JSON_OBJECT.validate_python(raw_response.json())
 
-        results = []
+        results: Final[list[SearchResult]] = []
 
-        data = response_json.get("data", [])
+        data: Final = response_json.get("data", [])
 
         if isinstance(data, list):
-            for result in data:
+            for raw_result in _JSON_VALUES.validate_python(data):
+                result = _JSON_OBJECT.validate_python(raw_result)
                 snippet = result.get("markdown") or result.get("description", "")
-                search_result = SearchResult(
-                    title=result.get("title", ""),
-                    url=result.get("url", ""),
-                    snippet=snippet,
-                    date=None,
-                    last_updated=None,
+                search_result = SearchResult.model_validate(
+                    {
+                        "title": result.get("title", ""),
+                        "url": result.get("url", ""),
+                        "snippet": snippet,
+                        "date": None,
+                        "last_updated": None,
+                    }
                 )
                 results.append(search_result)
 

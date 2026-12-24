@@ -1,8 +1,19 @@
+from collections.abc import Coroutine, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from typing import List, Optional
+from concurrent.futures import Future as _Future
+from types import MappingProxyType
+from typing import Final
 
 import litellm
-from litellm._logging import print_verbose
+from litellm._logging import print_verbose, verbose_logger
+from litellm.litellm_core_utils.core_helpers import (
+    iter_items,
+    length_of,
+    require_attributes,
+    unpackable_mapping,
+)
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.types.utils import ModelResponse
 from litellm.utils import get_optional_params
 
 from ..llms.vllm.completion import handler as vllm_handler
@@ -11,25 +22,25 @@ from ..llms.vllm.completion import handler as vllm_handler
 def batch_completion(
     model: str,
     # Optional OpenAI params: see https://platform.openai.com/docs/api-reference/chat/create
-    messages: List = [],
-    functions: Optional[List] = None,
-    function_call: Optional[str] = None,
-    temperature: Optional[float] = None,
-    top_p: Optional[float] = None,
-    n: Optional[int] = None,
-    stream: Optional[bool] = None,
-    stop=None,
-    max_tokens: Optional[int] = None,
-    presence_penalty: Optional[float] = None,
-    frequency_penalty: Optional[float] = None,
-    logit_bias: Optional[dict] = None,
-    user: Optional[str] = None,
-    deployment_id=None,
-    request_timeout: Optional[int] = None,
-    timeout: Optional[int] = 600,
-    max_workers: Optional[int] = 100,
+    messages: list = [],
+    functions: Sequence[object] | None = None,
+    function_call: str | None = None,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    n: int | None = None,
+    stream: bool | None = None,
+    stop: object = None,
+    max_tokens: int | None = None,
+    presence_penalty: float | None = None,
+    frequency_penalty: float | None = None,
+    logit_bias: Mapping[str, object] | None = None,
+    user: str | None = None,
+    deployment_id: object = None,
+    request_timeout: int | None = None,
+    timeout: int | None = 600,
+    max_workers: int | None = 100,
     # Optional liteLLM function params
-    **kwargs,
+    **kwargs: object,
 ):
     """
     Batch litellm.completion function for a given model.
@@ -56,17 +67,23 @@ def batch_completion(
     Returns:
         list: A list of completion results.
     """
-    args = locals()
+    args: Final = MappingProxyType[str, object](locals())
 
-    batch_messages = messages
-    completions = []
+    batch_messages: Final = messages
+    completions: Final[
+        list[
+            _Future[
+                ModelResponse | CustomStreamWrapper | Coroutine[object, object, ModelResponse | CustomStreamWrapper]
+            ]
+        ]
+    ] = []
     model = model
     custom_llm_provider = None
     if model.split("/", 1)[0] in litellm.provider_list:
         custom_llm_provider = model.split("/", 1)[0]
         model = model.split("/", 1)[1]
     if custom_llm_provider == "vllm":
-        optional_params = get_optional_params(
+        optional_params: Final = get_optional_params(
             functions=functions,
             function_call=function_call,
             temperature=temperature,
@@ -92,7 +109,7 @@ def batch_completion(
     # all non VLLM models for batch completion models
     else:
 
-        def chunks(lst, n):
+        def chunks(lst: Sequence[object], n: int) -> Iterator[Sequence[object]]:
             """Yield successive n-sized chunks from lst."""
             for i in range(0, len(lst), n):
                 yield lst[i : i + n]
@@ -100,33 +117,71 @@ def batch_completion(
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             for sub_batch in chunks(batch_messages, 100):
                 for message_list in sub_batch:
-                    kwargs_modified = args.copy()
+                    kwargs_modified = dict(args)
                     kwargs_modified.pop("max_workers")
                     kwargs_modified["messages"] = message_list
-                    original_kwargs = {}
-                    if "kwargs" in kwargs_modified:
-                        original_kwargs = kwargs_modified.pop("kwargs")
-                    future = executor.submit(
-                        litellm.completion, **kwargs_modified, **original_kwargs
-                    )
+                    del kwargs_modified["kwargs"]
+                    future = executor.submit(litellm.completion, **kwargs_modified, **kwargs)
                     completions.append(future)
 
         # Retrieve the results from the futures
         # results = [future.result() for future in completions]
         # return exceptions if any
-        results = []
+        collected: Final[
+            list[
+                ModelResponse
+                | CustomStreamWrapper
+                | Coroutine[object, object, ModelResponse | CustomStreamWrapper]
+                | Exception
+            ]
+        ] = []
         for future in completions:
             try:
-                results.append(future.result())
+                collected.append(future.result())
             except Exception as exc:
-                results.append(exc)
+                collected.append(exc)
+        results = collected
 
     return results
 
 
+def deployments_for(model_list: Sequence[object], model: str) -> tuple[Mapping[str, object], ...]:
+    entries: Final = tuple(unpackable_mapping(entry) for entry in model_list)
+    deployments: Final = tuple(
+        MappingProxyType({**unpackable_mapping(entry["litellm_params"])})
+        for entry in entries
+        if entry["model_name"] == model
+    )
+    if not deployments:
+        raise litellm.BadRequestError(
+            message=f"model_list has no deployment named {model}", model=model, llm_provider=None
+        )
+    if any("model" not in deployment for deployment in deployments):
+        raise litellm.BadRequestError(
+            message=f"every model_list deployment named {model} needs a model in its litellm_params",
+            model=model,
+            llm_provider=None,
+        )
+    return deployments
+
+
+async def acompletion_from_deployments(
+    deployments: Sequence[Mapping[str, object]],
+    request: Mapping[str, object],
+    nested_kwargs: Mapping[str, object],
+) -> ModelResponse | CustomStreamWrapper:
+    *earlier, last = deployments
+    for deployment in earlier:
+        try:
+            return await litellm.acompletion(**{**request, **deployment, **nested_kwargs})
+        except Exception as error:  # noqa: BLE001  # a failed deployment moves the call on to the next one
+            verbose_logger.exception("model_list deployment %s failed: %s", deployment["model"], error)
+    return await litellm.acompletion(**{**request, **last, **nested_kwargs})
+
+
 # send one request to multiple models
 # return as soon as one of the llms responds
-def batch_completion_models(*args, **kwargs):
+def batch_completion_models(*args: object, **kwargs: object):
     """
     Send a request to multiple language models concurrently and return the response
     as soon as one of the models responds.
@@ -148,36 +203,29 @@ def batch_completion_models(*args, **kwargs):
     if "model" in kwargs:
         kwargs.pop("model")
     if "models" in kwargs:
-        models = kwargs["models"]
+        models: Final = kwargs["models"]
         kwargs.pop("models")
         futures = {}
-        with ThreadPoolExecutor(max_workers=len(models)) as executor:
-            for model in models:
-                futures[model] = executor.submit(
-                    litellm.completion, *args, model=model, **kwargs
-                )
+        with ThreadPoolExecutor(max_workers=length_of(models)) as executor:
+            for model in iter_items(models):
+                futures[model] = executor.submit(litellm.completion, *args, model=model, **kwargs)
 
             for model, future in sorted(
-                futures.items(), key=lambda x: models.index(x[0])
+                futures.items(), key=lambda x: require_attributes(models, list[object], "index").index(x[0])
             ):
                 if future.result() is not None:
                     return future.result()
     elif "deployments" in kwargs:
-        deployments = kwargs["deployments"]
+        deployments: Final = kwargs["deployments"]
         kwargs.pop("deployments")
         kwargs.pop("model_list")
-        nested_kwargs = kwargs.pop("kwargs", {})
+        nested_kwargs: Final = kwargs.pop("kwargs", {})
         futures = {}
-        with ThreadPoolExecutor(max_workers=len(deployments)) as executor:
-            for deployment in deployments:
-                for key in kwargs.keys():
-                    if (
-                        key not in deployment
-                    ):  # don't override deployment values e.g. model name, api base, etc.
-                        deployment[key] = kwargs[key]
-                kwargs = {**deployment, **nested_kwargs}
-                futures[deployment["model"]] = executor.submit(
-                    litellm.completion, **kwargs
+        with ThreadPoolExecutor(max_workers=length_of(deployments)) as executor:
+            for index, deployment in enumerate(iter_items(deployments)):
+                futures[index] = executor.submit(
+                    litellm.completion,
+                    **{**kwargs, **unpackable_mapping(deployment), **unpackable_mapping(nested_kwargs)},
                 )
 
             while futures:
@@ -191,9 +239,7 @@ def batch_completion_models(*args, **kwargs):
                         return result
                     except Exception:
                         # if model 1 fails, continue with response from model 2, model3
-                        print_verbose(
-                            "\n\ngot an exception, ignoring, removing from futures"
-                        )
+                        print_verbose("\n\ngot an exception, ignoring, removing from futures")
                         print_verbose(futures)
                         new_futures = {}
                         for key, value in futures.items():
@@ -212,7 +258,9 @@ def batch_completion_models(*args, **kwargs):
     return None  # If no response is received from any model
 
 
-def batch_completion_models_all_responses(*args, **kwargs):
+def batch_completion_models_all_responses(
+    *args: object, **kwargs: object
+) -> Sequence[ModelResponse | CustomStreamWrapper | Coroutine[object, object, ModelResponse | CustomStreamWrapper]]:
     """
     Send a request to multiple language models concurrently and return a list of responses
     from all models that respond.
@@ -251,13 +299,12 @@ def batch_completion_models_all_responses(*args, **kwargs):
     if len(models) == 0:
         return []
 
-    responses = []
+    responses: Final[
+        list[ModelResponse | CustomStreamWrapper | Coroutine[object, object, ModelResponse | CustomStreamWrapper]]
+    ] = []
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(models)) as executor:
-        futures = [
-            executor.submit(litellm.completion, *args, model=model, **kwargs)
-            for model in models
-        ]
+        futures: Final = [executor.submit(litellm.completion, *args, model=model, **kwargs) for model in models]
 
         for future in futures:
             try:
@@ -265,9 +312,7 @@ def batch_completion_models_all_responses(*args, **kwargs):
                 if result is not None:
                     responses.append(result)
             except Exception as e:
-                print_verbose(
-                    f"batch_completion_models_all_responses: model request failed: {str(e)}"
-                )
+                print_verbose(f"batch_completion_models_all_responses: model request failed: {e}")
                 continue
 
     return responses

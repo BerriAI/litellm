@@ -4,16 +4,105 @@ Secret Manager Handler
 Handles retrieving secrets from different secret management systems.
 """
 
+import asyncio
 import base64
 import os
-from typing import Any, Optional
+import threading
+import weakref
+from collections.abc import Mapping
+from typing import Final, Protocol
 
 import litellm
 from litellm._logging import print_verbose
-from litellm.types.secret_managers.main import KeyManagementSystem
+from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+_SYNC_SECRET_MANAGER_LOCK: Final = threading.RLock()
+_GOOGLE_SECRET_MANAGER_LOCK: Final = threading.RLock()
+_LOOP_SYNC_LOCKS: Final[weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+_LOOP_GOOGLE_SECRET_MANAGER_LOCKS: Final[weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
-def _is_base64(s):
+def _get_loop_sync_lock(key_manager: str) -> asyncio.Lock:
+    locks: Final = (
+        _LOOP_GOOGLE_SECRET_MANAGER_LOCKS
+        if key_manager == KeyManagementSystem.GOOGLE_SECRET_MANAGER.value
+        else _LOOP_SYNC_LOCKS
+    )
+    loop: Final = asyncio.get_running_loop()
+    existing: Final = locks.get(loop)
+    if existing is not None:
+        return existing
+    lock: Final = asyncio.Lock()
+    locks[loop] = lock
+    return lock
+
+
+class _AzureKeyVaultSecret(Protocol):
+    @property
+    def value(self) -> str | None: ...
+
+
+class _AzureKeyVaultClient(Protocol):
+    def get_secret(self, name: str) -> _AzureKeyVaultSecret: ...
+
+
+class _GoogleKmsDecryptResponse(Protocol):
+    @property
+    def plaintext(self) -> bytes: ...
+
+
+class _GoogleKmsClient(Protocol):
+    def decrypt(self, request: Mapping[str, object]) -> _GoogleKmsDecryptResponse: ...
+
+
+class _AwsKmsClient(Protocol):
+    def decrypt(self, CiphertextBlob: bytes) -> Mapping[str, bytes]: ...
+
+
+class _GoogleSecretManagerClient(Protocol):
+    def get_secret_from_google_secret_manager(self, secret_name: str) -> str | None: ...
+
+
+class _SyncSecretReader(Protocol):
+    def sync_read_secret(self, secret_name: str) -> str | None: ...
+
+
+class _PrimarySecretReader(Protocol):
+    def sync_read_secret(self, secret_name: str, primary_secret_name: str | None = None) -> str | None: ...
+
+
+class _AsyncOptionalParamsSecretReader(Protocol):
+    async def async_read_secret(
+        self, secret_name: str, optional_params: Mapping[str, object] | None = None
+    ) -> str | None: ...
+
+
+class _InfisicalSecret(Protocol):
+    @property
+    def secret_value(self) -> str | None: ...
+
+
+class _InfisicalClient(Protocol):
+    def get_secret(self, secret_name: str) -> _InfisicalSecret: ...
+
+
+def resolve_secret_manager_type(client: object, key_manager: str) -> str:
+    if (
+        key_manager == KeyManagementSystem.AZURE_KEY_VAULT.value
+        or type(client).__module__ + "." + type(client).__name__ == "azure.keyvault.secrets._client.SecretClient"
+    ):
+        return KeyManagementSystem.AZURE_KEY_VAULT.value
+    if client.__class__.__name__ == "KeyManagementServiceClient":
+        return KeyManagementSystem.GOOGLE_KMS.value
+    return key_manager
+
+
+def _is_base64(s: str) -> bool:
     """Check if a string is valid base64."""
     import binascii
 
@@ -24,11 +113,11 @@ def _is_base64(s):
 
 
 def get_secret_from_manager(
-    client: Any,
+    client: object,
     key_manager: str,
     secret_name: str,
-    key_management_settings: Optional[Any] = None,
-) -> Optional[str]:
+    key_management_settings: KeyManagementSettings | None = None,
+) -> str | None:
     """
     Get a secret from the configured secret manager.
 
@@ -46,65 +135,54 @@ def get_secret_from_manager(
         Exception: For other errors during secret retrieval
     """
     secret = None
+    manager_type: Final = resolve_secret_manager_type(client, key_manager)
 
-    if (
-        key_manager == KeyManagementSystem.AZURE_KEY_VAULT.value
-        or type(client).__module__ + "." + type(client).__name__
-        == "azure.keyvault.secrets._client.SecretClient"
-    ):  # support Azure Secret Client - from azure.keyvault.secrets import SecretClient
-        secret = client.get_secret(secret_name).value
+    if manager_type == KeyManagementSystem.AZURE_KEY_VAULT.value:
+        azure_client: Final = require_attributes(client, _AzureKeyVaultClient, "get_secret")
+        vault_name: Final = "MICROSOFT-CLIENT-SECRET" if secret_name == "MICROSOFT_CLIENT_SECRET" else secret_name
+        secret = azure_client.get_secret(vault_name).value
 
-    elif (
-        key_manager == KeyManagementSystem.GOOGLE_KMS.value
-        or client.__class__.__name__ == "KeyManagementServiceClient"
-    ):
-        encrypted_secret: Any = os.getenv(secret_name)
+    elif manager_type == KeyManagementSystem.GOOGLE_KMS.value:
+        encrypted_secret: Final = os.getenv(secret_name)
         if encrypted_secret is None:
-            raise ValueError(
-                "Google KMS requires the encrypted secret to be in the environment!"
-            )
-        b64_flag = _is_base64(encrypted_secret)
+            raise ValueError("Google KMS requires the encrypted secret to be in the environment!")
+        b64_flag: Final = _is_base64(encrypted_secret)
         if b64_flag is True:  # if passed in as encoded b64 string
-            encrypted_secret = base64.b64decode(encrypted_secret)
-            ciphertext = encrypted_secret
+            ciphertext: Final = base64.b64decode(encrypted_secret)
         else:
             raise ValueError(
                 "Google KMS requires the encrypted secret to be encoded in base64"
             )  # fix for this vulnerability https://huntr.com/bounties/ae623c2f-b64b-4245-9ed4-f13a0a5824ce
-        response = client.decrypt(
+        google_kms_client: Final = require_attributes(client, _GoogleKmsClient, "decrypt")
+        google_kms_response: Final = google_kms_client.decrypt(
             request={
                 "name": litellm._google_kms_resource_name,
                 "ciphertext": ciphertext,
             }
         )
-        secret = response.plaintext.decode(
-            "utf-8"
-        )  # assumes the original value was encoded with utf-8
+        secret = google_kms_response.plaintext.decode("utf-8")  # assumes the original value was encoded with utf-8
 
-    elif key_manager == KeyManagementSystem.AWS_KMS.value:
+    elif manager_type == KeyManagementSystem.AWS_KMS.value:
         """
         Only check the tokens which start with 'aws_kms/'. This prevents latency impact caused by checking all keys.
         """
-        encrypted_value = os.getenv(secret_name, None)
+        encrypted_value: Final = os.getenv(secret_name, None)
         if encrypted_value is None:
-            raise Exception(
-                "AWS KMS - Encrypted Value of Key={} is None".format(secret_name)
-            )
+            raise Exception(f"AWS KMS - Encrypted Value of Key={secret_name} is None")
         # Decode the base64 encoded ciphertext
-        ciphertext_blob = base64.b64decode(encrypted_value)
+        ciphertext_blob: Final = base64.b64decode(encrypted_value)
 
-        # Set up the parameters for the decrypt call
-        params = {"CiphertextBlob": ciphertext_blob}
         # Perform the decryption
-        response = client.decrypt(**params)
+        aws_kms_client: Final = require_attributes(client, _AwsKmsClient, "decrypt")
+        aws_kms_response: Final = aws_kms_client.decrypt(CiphertextBlob=ciphertext_blob)
 
         # Extract and decode the plaintext
-        plaintext = response["Plaintext"]
+        plaintext: Final = aws_kms_response["Plaintext"]
         secret = plaintext.decode("utf-8")
         if isinstance(secret, str):
             secret = secret.strip()
 
-    elif key_manager == KeyManagementSystem.AWS_SECRET_MANAGER.value:
+    elif manager_type == KeyManagementSystem.AWS_SECRET_MANAGER.value:
         from litellm.secret_managers.aws_secret_manager_v2 import (
             AWSSecretsManagerV2,
         )
@@ -120,68 +198,135 @@ def get_secret_from_manager(
             )
             print_verbose(f"get_secret_value_response: [set={secret is not None}]")
 
-    elif key_manager == KeyManagementSystem.GOOGLE_SECRET_MANAGER.value:
+    elif manager_type == KeyManagementSystem.GOOGLE_SECRET_MANAGER.value:
         try:
-            secret = client.get_secret_from_google_secret_manager(secret_name)
-            print_verbose(
-                f"secret from google secret manager: [set={secret is not None}]"
+            google_secret_manager_client: Final = require_attributes(
+                client, _GoogleSecretManagerClient, "get_secret_from_google_secret_manager"
             )
+            with _GOOGLE_SECRET_MANAGER_LOCK:
+                secret = google_secret_manager_client.get_secret_from_google_secret_manager(secret_name)
+            print_verbose(f"secret from google secret manager: [set={secret is not None}]")
             if secret is None:
-                raise ValueError(
-                    f"No secret found in Google Secret Manager for {secret_name}"
-                )
+                raise ValueError(f"No secret found in Google Secret Manager for {secret_name}")
         except Exception as e:
-            print_verbose(f"An error occurred - {str(e)}")
+            print_verbose(f"An error occurred - {e}")
             raise e
 
-    elif key_manager == KeyManagementSystem.HASHICORP_VAULT.value:
+    elif manager_type == KeyManagementSystem.HASHICORP_VAULT.value:
         try:
-            secret = client.sync_read_secret(secret_name=secret_name)
-            if secret is None:
-                raise ValueError(
-                    f"No secret found in Hashicorp Secret Manager for {secret_name}"
+            hashicorp_client: Final = require_attributes(client, _PrimarySecretReader, "sync_read_secret")
+            vault_primary_secret_name: Final = (
+                key_management_settings.primary_secret_name if key_management_settings is not None else None
+            )
+            with _SYNC_SECRET_MANAGER_LOCK:
+                secret = (
+                    hashicorp_client.sync_read_secret(
+                        secret_name=secret_name, primary_secret_name=vault_primary_secret_name
+                    )
+                    if vault_primary_secret_name
+                    else hashicorp_client.sync_read_secret(secret_name=secret_name)
                 )
+            if secret is None:
+                raise ValueError(f"No secret found in Hashicorp Secret Manager for {secret_name}")
         except Exception as e:
-            print_verbose(f"An error occurred - {str(e)}")
+            print_verbose(f"An error occurred - {e}")
             raise e
 
-    elif key_manager == KeyManagementSystem.CYBERARK.value:
+    elif manager_type == KeyManagementSystem.CYBERARK.value:
         try:
-            secret = client.sync_read_secret(secret_name=secret_name)
+            cyberark_client: Final = require_attributes(client, _SyncSecretReader, "sync_read_secret")
+            with _SYNC_SECRET_MANAGER_LOCK:
+                secret = cyberark_client.sync_read_secret(secret_name=secret_name)
             if secret is None:
-                raise ValueError(
-                    f"No secret found in CyberArk Secret Manager for {secret_name}"
-                )
+                raise ValueError(f"No secret found in CyberArk Secret Manager for {secret_name}")
         except Exception as e:
-            print_verbose(f"An error occurred - {str(e)}")
+            print_verbose(f"An error occurred - {e}")
             raise e
 
-    elif key_manager == KeyManagementSystem.CUSTOM.value:
+    elif manager_type == KeyManagementSystem.CUSTOM.value:
         # Check if client is a CustomSecretManager instance
         from litellm.integrations.custom_secret_manager import CustomSecretManager
 
         if isinstance(client, CustomSecretManager):
             secret = client.sync_read_secret(
                 secret_name=secret_name,
-                optional_params=(
-                    key_management_settings.model_dump()
-                    if key_management_settings
-                    else None
-                ),
+                optional_params=(key_management_settings.model_dump() if key_management_settings else None),
             )
             if secret is None:
-                raise ValueError(
-                    f"No secret found in Custom Secret Manager for {secret_name}"
-                )
+                raise ValueError(f"No secret found in Custom Secret Manager for {secret_name}")
         else:
             raise ValueError(
                 f"Custom secret manager client must be an instance of CustomSecretManager, got {type(client).__name__}"
             )
 
-    elif key_manager == "local":
+    elif manager_type == KeyManagementSystem.LOCAL.value:
         secret = os.getenv(secret_name)
 
     else:  # assume the default is infisicial client
-        secret = client.get_secret(secret_name).secret_value
+        infisical_client: Final = require_attributes(client, _InfisicalClient, "get_secret")
+        secret = infisical_client.get_secret(secret_name).secret_value
 
     return secret
+
+
+async def async_get_secret_from_manager(
+    client: object,
+    key_manager: str,
+    secret_name: str,
+    key_management_settings: KeyManagementSettings | None = None,
+) -> str | None:
+    """Async counterpart to ``get_secret_from_manager``.
+
+    Uses native ``async_read_secret`` on secret managers whose async path is fully
+    non-blocking and key-compatible (AWS Secrets Manager v2, CustomSecretManager),
+    and runs synchronous reads off the event loop. Per-loop locks keep waiting callers
+    out of worker threads. Google Secret Manager and the Vault/CyberArk group use
+    separate per-loop and thread locks to serialize reads within each group.
+    """
+    manager_type: Final = resolve_secret_manager_type(client, key_manager)
+    if manager_type == KeyManagementSystem.AWS_SECRET_MANAGER.value:
+        from litellm.secret_managers.aws_secret_manager_v2 import AWS_BOOTSTRAP_ENV_VARS, AWSSecretsManagerV2
+
+        if isinstance(client, AWSSecretsManagerV2):
+            if secret_name in AWS_BOOTSTRAP_ENV_VARS:
+                return client.sync_read_secret(secret_name)
+            primary_secret_name: Final = (
+                key_management_settings.primary_secret_name if key_management_settings is not None else None
+            )
+            aws_secret: Final = await client.async_read_secret(
+                secret_name=secret_name,
+                primary_secret_name=primary_secret_name,
+            )
+            print_verbose(f"get_secret_value_response: [set={aws_secret is not None}]")
+            return aws_secret
+        return None
+
+    if manager_type == KeyManagementSystem.CUSTOM.value:
+        from litellm.integrations.custom_secret_manager import CustomSecretManager
+
+        if isinstance(client, CustomSecretManager):
+            custom_async_client: Final = require_attributes(
+                client, _AsyncOptionalParamsSecretReader, "async_read_secret"
+            )
+            custom_secret: Final = await custom_async_client.async_read_secret(
+                secret_name=secret_name,
+                optional_params=(key_management_settings.model_dump() if key_management_settings else None),
+            )
+            if custom_secret is None:
+                raise ValueError(f"No secret found in Custom Secret Manager for {secret_name}")
+            return custom_secret
+        raise ValueError(
+            f"Custom secret manager client must be an instance of CustomSecretManager, got {type(client).__name__}"
+        )
+
+    if manager_type == KeyManagementSystem.LOCAL.value:
+        return os.getenv(secret_name)
+
+    async with _get_loop_sync_lock(manager_type):
+        return await asyncio.to_thread(
+            get_secret_from_manager,
+            client=client,
+            key_manager=manager_type,
+            secret_name=secret_name,
+            key_management_settings=key_management_settings,
+        )

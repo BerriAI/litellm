@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import json
 import time
-from typing import AsyncIterator, Iterator, Optional
+from collections.abc import AsyncIterator, Iterator
+from typing import Final
 
 import httpx
+from pydantic import TypeAdapter
 
+from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_get, set_item, subscript
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.types.llms.openai import OpenAIChatCompletionChunk
 
 from ...custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+from .reasoning import normalize_stream_event
 
 
 # -------------------------------
@@ -25,6 +29,9 @@ class GenAIHubOrchestrationError(BaseLLMException):
 # -------------------------------
 # Stream parsing helpers
 # -------------------------------
+
+
+_DECODED_JSON: Final = TypeAdapter(object)
 
 
 def _now_ts() -> int:
@@ -46,19 +53,21 @@ class _StreamParser:
     """Normalize orchestration streaming events into OpenAI-like chunks."""
 
     @staticmethod
-    def _from_orchestration_result(evt: dict) -> Optional[OpenAIChatCompletionChunk]:
+    def _from_orchestration_result(evt: object) -> OpenAIChatCompletionChunk | None:
         """
         Accepts orchestration_result shape and maps it to an OpenAI-like *chunk*.
         """
-        orc = evt.get("orchestration_result") or {}
-        if not orc:
+        event: Final = require_get(evt)
+        orc_value: Final = event.get("orchestration_result")
+        if not orc_value:
             return None
+        orc: Final = require_get(orc_value)
 
         return OpenAIChatCompletionChunk.model_validate(
             {
-                "id": orc.get("id") or evt.get("request_id") or "stream-chunk",
+                "id": orc.get("id") or event.get("request_id") or "stream-chunk",
                 "object": orc.get("object") or "chat.completion.chunk",
-                "created": orc.get("created") or evt.get("created") or _now_ts(),
+                "created": orc.get("created") or event.get("created") or _now_ts(),
                 "model": orc.get("model") or "unknown",
                 "choices": [
                     {
@@ -66,13 +75,13 @@ class _StreamParser:
                         "delta": c.get("delta") or {},
                         "finish_reason": c.get("finish_reason"),
                     }
-                    for c in (orc.get("choices") or [])
+                    for c in map(require_get, iter_items(orc.get("choices") or []))
                 ],
             }
         )
 
     @staticmethod
-    def to_openai_chunk(event_obj: dict) -> Optional[OpenAIChatCompletionChunk]:
+    def to_openai_chunk(event_obj: object) -> OpenAIChatCompletionChunk | None:
         """
         Accepts:
           - {"final_result": <openai-style CHUNK>}   (IMPORTANT: this is just another chunk, NOT terminal)
@@ -83,23 +92,23 @@ class _StreamParser:
           - ValueError for in-stream error objects
         """
         # In-stream error per spec (surface as exception)
-        if "code" in event_obj or "error" in event_obj:
+        if json_contains(event_obj, "code") or json_contains(event_obj, "error"):
             raise ValueError(json.dumps(event_obj))
 
         # FINAL RESULT IS *NOT* TERMINAL: treat it as the next chunk
-        if "final_result" in event_obj:
-            fr = event_obj["final_result"] or {}
+        if json_contains(event_obj, "final_result"):
+            fr: Final[object] = subscript(event_obj, "final_result") or {}
             # ensure it looks like an OpenAI chunk
-            if "object" not in fr:
-                fr["object"] = "chat.completion.chunk"
+            if not json_contains(fr, "object"):
+                set_item(fr, "object", "chat.completion.chunk")
             return OpenAIChatCompletionChunk.model_validate(fr)
 
         # Orchestration incremental delta
-        if "orchestration_result" in event_obj:
+        if json_contains(event_obj, "orchestration_result"):
             return _StreamParser._from_orchestration_result(event_obj)
 
         # Already an OpenAI-like chunk
-        if "choices" in event_obj and "object" in event_obj:
+        if json_contains(event_obj, "choices") and json_contains(event_obj, "object"):
             return OpenAIChatCompletionChunk.model_validate(event_obj)
 
         # Unknown / heartbeat / metrics
@@ -117,7 +126,7 @@ class SAPStreamIterator:
 
     def __init__(
         self,
-        response: Iterator,
+        response: Iterator[str],
         event_prefix: str = "data: ",
         final_msg: str = "[DONE]",
     ):
@@ -139,20 +148,18 @@ class SAPStreamIterator:
             if not line:
                 continue
 
-            payload = (
-                line[len(self._prefix) :] if line.startswith(self._prefix) else line
-            )
+            payload = line.removeprefix(self._prefix)
             if payload == self._final:
                 self._safe_close()
                 raise StopIteration
 
             try:
-                obj = json.loads(payload)
+                obj = _DECODED_JSON.validate_python(json.loads(payload))
             except Exception:
                 continue
 
             try:
-                chunk = _StreamParser.to_openai_chunk(obj)
+                chunk = _StreamParser.to_openai_chunk(dict(normalize_stream_event(obj)))
             except ValueError as e:
                 self._safe_close()
                 raise e
@@ -181,7 +188,7 @@ class AsyncSAPStreamIterator:
 
     def __init__(
         self,
-        response: AsyncIterator,
+        response: AsyncIterator[str],
         event_prefix: str = "data: ",
         final_msg: str = "[DONE]",
     ):
@@ -213,19 +220,17 @@ class AsyncSAPStreamIterator:
                 continue
 
             # now = lambda: int(time.time() * 1000)
-            payload = (
-                line[len(self._prefix) :] if line.startswith(self._prefix) else line
-            )
+            payload = line.removeprefix(self._prefix)
             if payload == self._final:
                 await self._aclose()
                 raise StopAsyncIteration
             try:
-                obj = json.loads(payload)
+                obj = _DECODED_JSON.validate_python(json.loads(payload))
             except Exception:
                 continue
 
             try:
-                chunk = _StreamParser.to_openai_chunk(obj)
+                chunk = _StreamParser.to_openai_chunk(dict(normalize_stream_event(obj)))
             except ValueError as e:
                 await self._aclose()
                 raise GenAIHubOrchestrationError(502, str(e))
@@ -250,9 +255,7 @@ class AsyncSAPStreamIterator:
 # LLM handler
 # -------------------------------
 class GenAIHubOrchestration(BaseLLMHTTPHandler):
-    def _add_stream_param_to_request_body(
-        self, data: dict, provider_config: BaseConfig, fake_stream: bool
-    ):
+    def _add_stream_param_to_request_body(self, data: dict, provider_config: BaseConfig, fake_stream: bool):
         if data.get("config", {}).get("stream", None) is not None:
             data["config"]["stream"]["enabled"] = True
         else:
