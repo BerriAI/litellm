@@ -33,6 +33,32 @@
     }
   },
   "providers": {
+    "oathbreaker": {
+      "display_name": "Oathbreaker (`oathbreaker`)",
+      "url": "https://docs.litellm.ai/docs/providers/oathbreaker",
+      "endpoints": {
+        "chat_completions": true,
+        "responses": true,
+        "text_completion": true,
+        "embeddings": false,
+        "image_generations": false,
+        "image_edits": false,
+        "audio_transcriptions": false,
+        "audio_speech": false,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": false,
+        "batches": false,
+        "messages": true,
+        "interactions": true,
+        "systemone": false,
+        "a2a": true,
+        "generateContent": true
+      }
+    },
     "refuseless": {
       "display_name": "Refuseless (`refuseless`)",
       "url": "https://docs.litellm.ai/docs/providers/refuseless",
@@ -267,6 +293,32 @@
         "generateContent": true,
         "skills": true,
         "count_tokens": true
+      }
+    },
+    "anthropic_google_cloud": {
+      "display_name": "Anthropic on Google Cloud (`anthropic_google_cloud`)",
+      "url": "https://docs.litellm.ai/docs/providers/anthropic",
+      "endpoints": {
+        "chat_completions": true,
+        "responses": true,
+        "text_completion": true,
+        "embeddings": false,
+        "image_generations": false,
+        "image_edits": false,
+        "audio_transcriptions": false,
+        "audio_speech": false,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": false,
+        "batches": false,
+        "messages": true,
+        "interactions": true,
+        "systemone": false,
+        "a2a": true,
+        "generateContent": true
       }
     },
     "anthropic_text": {
@@ -535,7 +587,6 @@
         "a2a": true,
         "generateContent": true,
         "vector_stores_search": true,
-        "assistants": true,
         "fine_tuning": true
       }
     },
@@ -1033,6 +1084,32 @@
         "generateContent": false
       }
     },
+    "coreweave": {
+      "display_name": "CoreWeave (`coreweave`)",
+      "url": "https://docs.litellm.ai/docs/providers/coreweave",
+      "endpoints": {
+        "chat_completions": true,
+        "responses": true,
+        "text_completion": true,
+        "embeddings": false,
+        "image_generations": false,
+        "image_edits": false,
+        "audio_transcriptions": false,
+        "audio_speech": false,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": false,
+        "batches": false,
+        "messages": true,
+        "interactions": true,
+        "systemone": false,
+        "a2a": true,
+        "generateContent": true
+      }
+    },
     "coralbricks": {
       "display_name": "CoralBricks (`coralbricks`)",
       "url": "https://docs.litellm.ai/docs/providers/coralbricks",
@@ -1223,7 +1300,7 @@
         "text_completion": true,
         "embeddings": false,
         "image_generations": true,
-        "image_edits": false,
+        "image_edits": true,
         "audio_transcriptions": false,
         "audio_speech": false,
         "rerank": false,
@@ -1249,7 +1326,7 @@
         "text_completion": true,
         "embeddings": false,
         "image_generations": true,
-        "image_edits": false,
+        "image_edits": true,
         "audio_transcriptions": false,
         "audio_speech": false,
         "rerank": false,
@@ -2340,6 +2417,32 @@
         "generateContent": false
       }
     },
+    "eevo": {
+      "display_name": "Eevo (`eevo`)",
+      "url": "https://eevo.io/docs",
+      "endpoints": {
+        "chat_completions": false,
+        "responses": false,
+        "text_completion": false,
+        "embeddings": false,
+        "image_generations": false,
+        "image_edits": false,
+        "audio_transcriptions": false,
+        "audio_speech": false,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": false,
+        "batches": false,
+        "messages": false,
+        "interactions": false,
+        "systemone": true,
+        "a2a": false,
+        "generateContent": false
+      }
+    },
     "eu_jev": {
       "display_name": "eu/jev (`eu_jev`)",
       "url": "https://docs.litellm.ai/docs/pass_through/eu_jev",
@@ -3016,9 +3119,9 @@
       "display_name": "Ollama Chat (`ollama_chat`)",
       "url": "https://docs.litellm.ai/docs/providers/ollama",
       "endpoints": {
-        "chat_completions": false,
-        "responses": false,
-        "text_completion": false,
+        "chat_completions": true,
+        "responses": true,
+        "text_completion": true,
         "embeddings": false,
         "image_generations": false,
         "image_edits": false,
@@ -3031,11 +3134,11 @@
         "realtime": false,
         "video_generations": false,
         "batches": false,
-        "messages": false,
-        "interactions": false,
+        "messages": true,
+        "interactions": true,
         "systemone": false,
-        "a2a": false,
-        "generateContent": false
+        "a2a": true,
+        "generateContent": true
       }
     },
     "oobabooga": {
@@ -3093,7 +3196,6 @@
         "vector_store_files": true,
         "vector_stores_create": true,
         "vector_stores_search": true,
-        "assistants": true,
         "container_files": true,
         "fine_tuning": true,
         "image_variations": true,
@@ -3151,8 +3253,7 @@
         "interactions": false,
         "systemone": false,
         "a2a": false,
-        "generateContent": false,
-        "assistants": true
+        "generateContent": false
       }
     },
     "openrouter": {
@@ -3851,6 +3952,32 @@
         "generateContent": true
       }
     },
+    "cysuo": {
+      "display_name": "Cysuo (`cysuo`)",
+      "url": "https://docs.litellm.ai/docs/providers/cysuo",
+      "endpoints": {
+        "chat_completions": true,
+        "responses": true,
+        "text_completion": true,
+        "embeddings": false,
+        "image_generations": false,
+        "image_edits": false,
+        "audio_transcriptions": false,
+        "audio_speech": false,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": false,
+        "batches": false,
+        "messages": true,
+        "interactions": true,
+        "systemone": false,
+        "a2a": true,
+        "generateContent": true
+      }
+    },
     "snowflake": {
       "display_name": "Snowflake (`snowflake`)",
       "url": "https://docs.litellm.ai/docs/providers/snowflake",
@@ -4158,6 +4285,32 @@
         "messages": false,
         "interactions": false,
         "systemone": false,
+        "a2a": false,
+        "generateContent": false
+      }
+    },
+    "bivia": {
+      "display_name": "Bivia (`bivia`)",
+      "url": "https://docs.articul8.ai/bivia/",
+      "endpoints": {
+        "chat_completions": false,
+        "responses": false,
+        "text_completion": false,
+        "embeddings": false,
+        "image_generations": false,
+        "image_edits": false,
+        "audio_transcriptions": false,
+        "audio_speech": false,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": false,
+        "batches": false,
+        "messages": false,
+        "interactions": false,
+        "systemone": true,
         "a2a": false,
         "generateContent": false
       }
@@ -4776,7 +4929,7 @@
         "ocr": false,
         "search": false,
         "moderations": false,
-        "realtime": false,
+        "realtime": true,
         "video_generations": false,
         "batches": false,
         "messages": false,
@@ -5808,13 +5961,6 @@
       "leftnav_label": "/guardrails/apply_guardrail",
       "provider_json_field": "apply_guardrail",
       "url": "https://docs.litellm.ai/docs/apply_guardrail"
-    },
-    "assistants": {
-      "docs_label": "assistants",
-      "display_name": "OpenAI Assistants API",
-      "leftnav_label": "/assistants",
-      "provider_json_field": "assistants",
-      "url": "https://docs.litellm.ai/docs/assistants"
     },
     "audio_transcription": {
       "docs_label": "audio_transcription",

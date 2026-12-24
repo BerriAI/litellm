@@ -627,51 +627,6 @@ class TestSlackAlerting(unittest.TestCase):
         self.slack_alerting.update_values(alerting_args={"slack_alerting": "True"})
         assert self.slack_alerting.periodic_started == True
 
-    @patch("litellm.integrations.SlackAlerting.slack_alerting.datetime")
-    def test_alert_type_in_formatted_message(self, mock_datetime):
-        # Setup mocks
-        mock_datetime.now.return_value.strftime.return_value = "12:34:56"
-
-        # Import required types
-        from litellm.types.integrations.slack_alerting import AlertType
-
-        # Create a simple test message to check formatting
-        alert_type = AlertType.llm_exceptions
-        level = "Medium"
-        message = "Test alert message"
-        current_time = "12:34:56"
-
-        # Test the specific formatting logic we're interested in
-        alert_type_formatted = f"Alert type: `{alert_type.name}`\n"
-        formatted_message = (
-            f"{alert_type_formatted}\n Level: `{level}`\nTimestamp: `{current_time}`\n\nMessage: {message}"
-        )
-
-        # Verify alert_type is in the formatted message as expected
-        self.assertIn("Alert type: `llm_exceptions`", formatted_message)
-        self.assertIn("Level: `Medium`", formatted_message)
-        self.assertIn("Timestamp: `12:34:56`", formatted_message)
-        self.assertIn("Message: Test alert message", formatted_message)
-
-    def test_original_redis_error_reproduction(self):
-        """Test that reproduces the original Redis serialization error."""
-        # This test verifies that the original error would occur without our fix
-        outage_value = {
-            "alerts": [408],
-            "deployment_ids": {"zapier-multi-provider-gemini-2.5-flash-1ite-vertex"},
-            "last_updated_at": 1760601633.6620142,
-            "major_alert_sent": False,
-            "minor_alert_sent": False,
-            "provider_region_id": "vertex_aius-east1",
-        }
-
-        # This should raise a TypeError due to set not being JSON serializable
-        with self.assertRaises(TypeError) as context:
-            json.dumps(outage_value)
-
-        # Verify the specific error message
-        self.assertIn("Object of type set is not JSON serializable", str(context.exception))
-
     def test_fixed_redis_serialization(self):
         """Test that our fix resolves the Redis serialization error."""
         # Same data that caused the original error
@@ -897,18 +852,95 @@ async def test_send_alert_prefers_slack_webhook_url_over_fallback(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_send_alert_raises_when_no_webhook_url_configured(monkeypatch):
+@pytest.mark.parametrize("saved_webhooks", [None, {AlertType.budget_alerts: ""}], ids=["nothing-saved", "empty-saved"])
+async def test_send_alert_drops_the_alert_without_raising_when_no_webhook_url_is_set(
+    monkeypatch: pytest.MonkeyPatch, saved_webhooks: dict[AlertType, list[str] | str] | None
+) -> None:
     monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
     monkeypatch.delenv("ALERTING_WEBHOOK_URL", raising=False)
     slack_alerting: Final = _slack_alerting_with_env_resolution()
+    slack_alerting.update_values(alert_to_webhook_url=saved_webhooks)
 
-    with pytest.raises(ValueError, match="SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL"):
-        await slack_alerting.send_alert(
-            message="budget crossed",
-            level="High",
-            alert_type=AlertType.budget_alerts,
-            alerting_metadata={},
-        )
+    await slack_alerting.send_alert(
+        message="budget crossed",
+        level="High",
+        alert_type=AlertType.budget_alerts,
+        alerting_metadata={},
+    )
+
+    assert slack_alerting.log_queue == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("saved_webhook", "expected_urls"),
+    [
+        (
+            "https://chat.example.com/hooks/a,https://chat.example.com/hooks/b",
+            ["https://chat.example.com/hooks/a", "https://chat.example.com/hooks/b"],
+        ),
+        (["https://chat.example.com/hooks/a", ""], ["https://chat.example.com/hooks/a"]),
+        (
+            "https://relay.example/hook?targets=https://a.example/x,https://b.example/y",
+            ["https://relay.example/hook?targets=https://a.example/x,https://b.example/y"],
+        ),
+        (
+            "https://chat.example.com/hooks/a,https://chat.example.com/hooks/b?thread=1,2",
+            ["https://chat.example.com/hooks/a", "https://chat.example.com/hooks/b?thread=1,2"],
+        ),
+        (
+            "https://chat.example.com/hooks/a?thread=1, https://chat.example.com/hooks/b",
+            ["https://chat.example.com/hooks/a?thread=1", "https://chat.example.com/hooks/b"],
+        ),
+        ("https://chat.example.com/hooks/a, ", ["https://chat.example.com/hooks/a"]),
+    ],
+    ids=[
+        "comma-joined",
+        "list-with-empty-entry",
+        "url-in-query-string",
+        "query-on-last-url",
+        "query-on-first-url",
+        "trailing-comma",
+    ],
+)
+async def test_send_alert_posts_to_each_url_in_a_saved_webhook(
+    monkeypatch: pytest.MonkeyPatch, saved_webhook: list[str] | str, expected_urls: list[str]
+) -> None:
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://chat.example.com/hooks/default")
+    slack_alerting: Final = _slack_alerting_with_env_resolution()
+    slack_alerting.update_values(alert_to_webhook_url={AlertType.llm_exceptions: saved_webhook})
+
+    await slack_alerting.send_alert(
+        message="call failed", level="High", alert_type=AlertType.llm_exceptions, alerting_metadata={}
+    )
+
+    assert [item["url"] for item in slack_alerting.log_queue] == expected_urls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "saved_webhook", ["", "http***********************hall", "https://[bad"], ids=["empty", "masked", "malformed"]
+)
+async def test_send_alert_uses_the_default_webhook_for_an_alert_type_saved_without_a_usable_webhook(
+    monkeypatch: pytest.MonkeyPatch, saved_webhook: str
+) -> None:
+    default_webhook: Final = "https://chat.example.com/hooks/default"
+    exceptions_webhook: Final = "https://chat.example.com/hooks/exceptions"
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", default_webhook)
+    monkeypatch.delenv("ALERTING_WEBHOOK_URL", raising=False)
+    slack_alerting: Final = _slack_alerting_with_env_resolution()
+    slack_alerting.update_values(
+        alert_to_webhook_url={AlertType.budget_alerts: saved_webhook, AlertType.llm_exceptions: exceptions_webhook}
+    )
+
+    await slack_alerting.send_alert(
+        message="budget crossed", level="High", alert_type=AlertType.budget_alerts, alerting_metadata={}
+    )
+    await slack_alerting.send_alert(
+        message="call failed", level="High", alert_type=AlertType.llm_exceptions, alerting_metadata={}
+    )
+
+    assert [item["url"] for item in slack_alerting.log_queue] == [default_webhook, exceptions_webhook]
 
 
 SLACK_WEBHOOK_URL: Final = "https://hooks.slack.com/services/test"
@@ -1753,3 +1785,90 @@ async def test_key_created_email_reports_failure_when_the_smtp_server_refuses(mo
     )
 
     assert delivered is False
+
+
+@pytest.mark.asyncio
+async def test_key_created_email_carries_the_usable_key_instead_of_its_hash(monkeypatch):
+    sent_html: Final[list[str]] = []
+
+    async def capture_email(receiver_email, subject, html):
+        sent_html.append(html)
+        return True
+
+    monkeypatch.setattr("litellm.proxy.utils.send_email", capture_email)
+
+    delivered = await SlackAlerting(alerting=["email"]).send_key_created_or_user_invited_email(
+        webhook_event=WebhookEvent(
+            event="key_created",
+            event_group=Litellm_EntityType.KEY,
+            event_message="API Key Created",
+            token="hashed-token",
+            spend=0.0,
+            max_budget=None,
+            user_id="alice",
+            user_email="alice@example.com",
+        ),
+        virtual_key="usable-virtual-key",
+    )
+
+    assert delivered is True
+    assert "usable-virtual-key" in sent_html[0]
+    assert "hashed-token" not in sent_html[0]
+
+
+@pytest.mark.asyncio
+async def test_key_created_email_shows_a_custom_key_with_markup_characters_as_typed(monkeypatch):
+    sent_html: Final[list[str]] = []
+
+    async def capture_email(receiver_email, subject, html):
+        sent_html.append(html)
+        return True
+
+    monkeypatch.setattr("litellm.proxy.utils.send_email", capture_email)
+
+    await SlackAlerting(alerting=["email"]).send_key_created_or_user_invited_email(
+        webhook_event=WebhookEvent(
+            event="key_created",
+            event_group=Litellm_EntityType.KEY,
+            event_message="API Key Created",
+            token="hashed-token",
+            spend=0.0,
+            max_budget=None,
+            user_id="alice",
+            user_email="alice@example.com",
+        ),
+        virtual_key="custom<b>&key",
+    )
+
+    assert "custom&lt;b&gt;&amp;key" in sent_html[0]
+    assert "custom<b>&key" not in sent_html[0]
+
+
+@pytest.mark.asyncio
+async def test_key_created_email_leaves_the_key_out_when_the_operator_turns_it_off(monkeypatch):
+    sent_html: Final[list[str]] = []
+
+    async def capture_email(receiver_email, subject, html):
+        sent_html.append(html)
+        return True
+
+    monkeypatch.setattr("litellm.proxy.utils.send_email", capture_email)
+    monkeypatch.setenv("EMAIL_INCLUDE_API_KEY", "false")
+
+    await SlackAlerting(alerting=["email"]).send_key_created_or_user_invited_email(
+        webhook_event=WebhookEvent(
+            event="key_created",
+            event_group=Litellm_EntityType.KEY,
+            event_message="API Key Created",
+            token="hashed-token",
+            spend=0.0,
+            max_budget=None,
+            user_id="alice",
+            user_email="alice@example.com",
+        ),
+        virtual_key="usable-virtual-key",
+    )
+
+    assert "usable-virtual-key" not in sent_html[0]
+    assert "hashed-token" not in sent_html[0]
+    assert "retrieve from dashboard" in sent_html[0]

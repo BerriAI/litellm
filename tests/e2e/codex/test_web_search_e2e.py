@@ -9,7 +9,11 @@ from codex.setups import ModelSetup, require_feature, with_expected_failures
 pytestmark = pytest.mark.e2e
 
 LIVE_WEB_SEARCH: Final = ("--config", 'web_search="live"')
-IDENTITY_MAY_NOT_SEARCH: Final = ("not authorized for this identity", "Access denied for action bedrock-websearch:")
+IDENTITY_MAY_NOT_SEARCH: Final = (
+    "not authorized for this identity",
+    "Access denied for action bedrock-websearch:",
+    '"code": "access_denied"',
+)
 SETUPS_WITHOUT_WEB_SEARCH: Final = with_expected_failures(
     {
         "bedrock_runtime": (

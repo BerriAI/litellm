@@ -23,29 +23,6 @@ from litellm.types.utils import ModelResponse
 from litellm.utils import supports_reasoning
 
 
-@pytest.mark.asyncio
-async def test_mistral_chat_transformation():
-    mistral_config = MistralConfig()
-    result = mistral_config.transform_messages(
-        **{
-            "messages": [
-                {
-                    "content": [
-                        {"type": "text", "text": "Here is a representation of text"},
-                        {
-                            "type": "image_url",
-                            "image_url": "https://images.pexels.com/photos/13268478/pexels-photo-13268478.jpeg",
-                        },
-                    ],
-                    "role": "user",
-                }
-            ],
-            "model": "mistral-medium-latest",
-            "is_async": True,
-        }
-    )
-
-
 @pytest.fixture
 def fixed_reasoning_capabilities(local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> None:
     import litellm
@@ -341,6 +318,42 @@ class TestMistralReasoningSupport:
         for model in models_to_test:
             supported_params = mistral_config.get_supported_openai_params(model)
             assert "reasoning_effort" in supported_params, f"Failed for model: {model}"
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base"),
+    [
+        ("mistral/mistral-medium-latest", "https://api.mistral.ai/v1"),
+        ("codestral/codestral-latest", "https://codestral.mistral.ai/v1"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("token_params", "sent_max_tokens"),
+    [
+        ({"max_completion_tokens": 100}, 100),
+        ({"max_tokens": 50}, 50),
+        ({"max_tokens": 50, "max_completion_tokens": 100}, 100),
+    ],
+)
+def test_token_limit_is_sent_as_max_tokens_and_max_completion_tokens_wins(
+    respx_mock: respx.MockRouter, model: str, api_base: str, token_params: dict[str, int], sent_max_tokens: int
+) -> None:
+    import litellm
+
+    route: Final = respx_mock.post(f"{api_base}/chat/completions").mock(return_value=_chat_completion_reply())
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="mistral-key",
+        max_retries=0,
+        **token_params,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["max_tokens"] == sent_max_tokens
+    # https://docs.mistral.ai/api/endpoint/chat lists only max_tokens, and sending both got a 422 on 2026-12-22
+    assert "max_completion_tokens" not in sent
 
 
 def test_mistral_streaming_chunk_preserves_thinking_blocks():
@@ -2455,3 +2468,46 @@ def test_mistral_streamed_model_length_stop_is_reported_as_length(respx_mock: re
     )
 
     assert [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices[0].finish_reason] == ["length"]
+
+
+def test_mistral_cited_answer_keeps_the_text_on_both_sides_of_a_reference_chunk(respx_mock: respx.MockRouter) -> None:
+    import litellm
+
+    respx_mock.post("https://mock.invalid/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "mistral-medium-latest",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "text", "text": "The sky is blue during the day"},
+                                {"type": "reference", "reference_ids": [0]},
+                                {"type": "text", "text": ". It turns red at sunset"},
+                                {"type": "reference", "reference_ids": [1]},
+                                {"type": "text", "text": "."},
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 12, "total_tokens": 22},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="mistral/mistral-medium-latest",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://mock.invalid/v1",
+        api_key="test-key",
+        max_retries=0,
+    )
+
+    assert response.choices[0].message.content == "The sky is blue during the day. It turns red at sunset."

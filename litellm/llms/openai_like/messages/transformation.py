@@ -46,6 +46,9 @@ class OpenAILikeAnthropicMessagesConfig(AnthropicMessagesConfig):
     def supports_message_threads(self) -> bool:
         return False
 
+    def supports_resumption(self) -> bool:
+        return False
+
     def hoists_wrapped_defer_loading(self, model: str) -> bool:
         return False
 

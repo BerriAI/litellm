@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
 import litellm
-from litellm._internal_context import with_service_target
+from litellm._internal_context import is_tool_error_answered_to_model, with_service_target
 from litellm._logging import print_verbose, verbose_logger
 from litellm.caching.redis_batch import active_request_redis_batches
 from litellm.constants import (
@@ -46,6 +46,10 @@ from litellm.integrations.prometheus_helpers.bounded_prometheus_series_tracker i
     BoundedPrometheusSeriesTracker,
     PrometheusSeriesLimits,
 )
+from litellm.integrations.prometheus_helpers.metrics_export_mode import (
+    DEFAULT_PUSHED_ONLY_GAUGE_TTL_SECONDS,
+    metrics_export_mode,
+)
 from litellm.integrations.prometheus_helpers.shared_prometheus_series_admissions import (
     SharedPrometheusSeriesAdmissions,
 )
@@ -56,6 +60,8 @@ from litellm.litellm_core_utils.batch_utils import (
     job_to_charge_once,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    CONTENT_FILTER_REASONS,
+    as_str_mapping,
     finite_cost,
     float_of,
     get_litellm_metadata_from_kwargs,
@@ -68,6 +74,7 @@ from litellm.litellm_core_utils.core_helpers import (
     without,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import is_registered_custom_provider
+from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.service_tier_utils import (
     get_service_tier_from_standard_logging_payload,
     normalize_requested_service_tier,
@@ -96,6 +103,7 @@ from litellm.types.integrations.prometheus import (
     sanitize_prometheus_label_value,
     validate_prometheus_deployment_and_latency_caller_identity,
 )
+from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, committed_budget_spend_of_row
 from litellm.types.proxy.carried_budget_state import (
     CommittedBudgetSpend,
@@ -108,9 +116,11 @@ from litellm.types.proxy.carried_budget_state import (
 from litellm.types.utils import (
     PROMPT_QUOTING_ROUTING_DECISION_FIELDS,
     CallTypes,
+    ModelResponse,
     StandardLoggingGuardrailInformation,
     StandardLoggingPayload,
     StandardLoggingZeroCostDiagnostic,
+    TextCompletionResponse,
 )
 
 if TYPE_CHECKING:
@@ -124,6 +134,7 @@ if TYPE_CHECKING:
     from prometheus_client import Gauge
     from prometheus_client.metrics import MetricWrapperBase
 
+    from litellm.integrations.prometheus_helpers.otlp_push_metrics import MetricsExporter, OtlpMetricsPusher
     from litellm.proxy.hooks.proxy_track_cost_callback import ChargedFailureRow
     from litellm.proxy.utils import PrismaClient
     from litellm.router import Router
@@ -721,6 +732,11 @@ def _bounded_requested_model_label(requested_model: object, router_originated: b
 _PAYLOADLESS_SUCCESS_CALL_TYPES: Final[frozenset[str]] = frozenset(
     (
         "_arealtime",
+        "acreate_realtime_client_secret",
+        "acreate_realtime_transcription_session",
+        "arealtime_calls",
+        "acreate_realtime_translation_client_secret",
+        "arealtime_translation_calls",
         "aget_interaction",
         "adelete_interaction",
         "acancel_interaction",
@@ -746,6 +762,31 @@ def _success_has_no_payload_by_design(kwargs: Mapping[str, object], response_obj
         and response_obj.usage is None
         and missing_usage_is_expected(response_obj)
     )
+
+
+def _choice_filter_reason(choice: object) -> str | None:
+    fields: Final = as_str_mapping(getattr(choice, "provider_specific_fields", None)) or MappingProxyType({})
+    reasons: Final = (
+        fields.get("block_reason"),
+        fields.get("native_finish_reason"),
+        getattr(choice, "finish_reason", None),
+    )
+    return next((reason for reason in reasons if isinstance(reason, str) and reason in CONTENT_FILTER_REASONS), None)
+
+
+def _incomplete_reason(details: object) -> object:
+    fields: Final = as_str_mapping(details)
+    return getattr(details, "reason", None) if fields is None else fields.get("reason")
+
+
+def _provider_filter_reason(response: object) -> str | None:
+    match response:
+        case ModelResponse() | TextCompletionResponse():
+            return next(filter(None, map(_choice_filter_reason, response.choices)), None)
+        case ResponsesAPIResponse() if _incomplete_reason(response.incomplete_details) == "content_filter":
+            return "content_filter"
+        case _:
+            return None
 
 
 def _latency_per_output_token(
@@ -788,10 +829,11 @@ class PrometheusLogger(CustomLogger):
 
     def __init__(
         self,
+        otlp_metric_exporter: MetricsExporter | None = None,
         **kwargs: object,
     ):
         try:
-            from prometheus_client import Counter, Gauge, Histogram
+            from prometheus_client import REGISTRY, Counter, Gauge, Histogram
 
             # Validate the caller-identity mode before any collector registers so an
             # invalid value cannot leave partially-registered metrics behind in the
@@ -822,18 +864,81 @@ class PrometheusLogger(CustomLogger):
             _custom_buckets: Final = litellm.prometheus_latency_buckets
             self.latency_buckets = tuple(_custom_buckets) if _custom_buckets is not None else LATENCY_BUCKETS
             self._bounded_prometheus_series_tracker = BoundedPrometheusSeriesTracker()
-            _multiproc_dir: Final = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+            _export_mode: Final = metrics_export_mode(litellm.prometheus_metrics_export_mode)
+            # Pushed-only metrics write no multi-process files, so each worker caps and expires its own series
+            _multiproc_dir: Final = None if _export_mode == "otlp" else os.environ.get("PROMETHEUS_MULTIPROC_DIR")
             self._series_cap_tracker = (
                 BoundedPrometheusSeriesTracker()
                 if _multiproc_dir is None
                 else SharedPrometheusSeriesAdmissions(directory=_multiproc_dir)
             )
-            self._series_limits = self._configured_series_limits(multiprocess_mode=_multiproc_dir is not None)
+            _configured_limits: Final = self._configured_series_limits(multiprocess_mode=_multiproc_dir is not None)
+            # A pushed-only gauge idle past the default TTL leaves the push, so it gives up its series slot too
+            self._series_limits = (
+                replace(_configured_limits, ttl_seconds=DEFAULT_PUSHED_ONLY_GAUGE_TTL_SECONDS)
+                if _export_mode == "otlp"
+                and _configured_limits.max_series is not None
+                and _configured_limits.ttl_seconds is None
+                else _configured_limits
+            )
 
-            # Create metric factory functions
-            self._counter_factory = self._create_metric_factory(Counter)
-            self._gauge_factory = self._create_metric_factory(Gauge, shares_overflow_series=False)
-            self._histogram_factory = self._create_metric_factory(Histogram)
+            if _export_mode == "prometheus":
+                self._counter_factory = self._create_metric_factory(Counter)
+                self._gauge_factory = self._create_metric_factory(Gauge, shares_overflow_series=False)
+                self._histogram_factory = self._create_metric_factory(Histogram)
+                self.otlp_metrics_pusher: OtlpMetricsPusher | None = None
+            else:
+                # Imported here because it imports prometheus_client, which the proxy must start without and
+                # which fixes its single or multi-process mode when first imported
+                from litellm.integrations.prometheus_helpers.otlp_push_metrics import (
+                    OtlpMetricsPusher,
+                    PushedSeriesStore,
+                    build_otlp_metric_exporter,
+                    push_interval_seconds,
+                    pushed_metric_classes,
+                )
+                from litellm.integrations.prometheus_helpers.otlp_registry_metrics import RegistryMetricsReader
+
+                _keeps_prometheus: Final = _export_mode == "both"
+                _configured_gauge_ttl: Final = _positive_or_ignored(
+                    "prometheus_metrics_ttl_seconds", litellm.prometheus_metrics_ttl_seconds, _POSITIVE_SERIES_TTL
+                )
+                _push_store: Final = PushedSeriesStore(
+                    gauge_ttl_seconds=_configured_gauge_ttl
+                    if _configured_gauge_ttl is not None or _keeps_prometheus
+                    else DEFAULT_PUSHED_ONLY_GAUGE_TTL_SECONDS
+                )
+                _pushed: Final = pushed_metric_classes(_push_store, keeps_prometheus=_keeps_prometheus)
+                # A pushed-only counter or histogram series lasts one push window, so no TTL may drop it unsent
+                _windowed_limits: Final = (
+                    self._series_limits if _keeps_prometheus else replace(self._series_limits, ttl_seconds=None)
+                )
+                self._counter_factory = self._create_metric_factory(_pushed.counter, limits=_windowed_limits)
+                self._gauge_factory = self._create_metric_factory(_pushed.gauge, shares_overflow_series=False)
+                self._histogram_factory = self._create_metric_factory(_pushed.histogram, limits=_windowed_limits)
+                if not _keeps_prometheus and isinstance(self._series_cap_tracker, BoundedPrometheusSeriesTracker):
+                    # Every push empties the counters and histograms, so the series cap counts one push window
+                    _windowed_tracker: Final = self._series_cap_tracker
+                    _push_store.call_after_drain(
+                        lambda: _windowed_tracker.forget_metrics(
+                            _push_store.windowed_metric_names(), admitted_before=_push_store.window_started_monotonic()
+                        )
+                    )
+                    # A gauge the push expired gives its slot back now, not at the tracker's next idle check
+                    _gauge_ttl: Final = _push_store.gauge_ttl_seconds
+                    if _gauge_ttl is not None:
+                        _push_store.call_after_drain(
+                            lambda: _windowed_tracker.forget_expired(_push_store.expired_gauge_labels(), _gauge_ttl)
+                        )
+                self.otlp_metrics_pusher = OtlpMetricsPusher(
+                    store=_push_store,
+                    exporter=otlp_metric_exporter or build_otlp_metric_exporter(),
+                    interval_seconds=push_interval_seconds(os.environ),
+                    read_registry_metrics=RegistryMetricsReader(
+                        registry=REGISTRY, not_read=lambda: _push_store.metrics.keys() | self.exclude_metrics
+                    ).read,
+                )
+                self.otlp_metrics_pusher.start()
 
             self.litellm_proxy_failed_requests_metric = self._counter_factory(
                 name="litellm_proxy_failed_requests_metric",
@@ -1139,7 +1244,7 @@ class PrometheusLogger(CustomLogger):
 
             self.litellm_overhead_latency_metric = self._histogram_factory(
                 "litellm_overhead_latency_metric",
-                "Latency overhead (milliseconds) added by LiteLLM processing",
+                "Latency overhead (seconds) added by LiteLLM processing",
                 labelnames=self.get_labels_for_metric("litellm_overhead_latency_metric"),
                 buckets=self.latency_buckets,
             )
@@ -1303,6 +1408,15 @@ class PrometheusLogger(CustomLogger):
                     "(missing_pricing_key, pricing_not_applied, cost_calculation_error, unpriced_bedrock_arn)"
                 ),
                 labelnames=self.get_labels_for_metric("litellm_zero_cost_requests_total"),
+            )
+
+            self.litellm_provider_filtered_responses_total = self._counter_factory(
+                name="litellm_provider_filtered_responses_total",
+                documentation=(
+                    "Successful responses whose output the provider's content filter blocked or cut short, "
+                    "by the provider's finish or block reason (content_filter when it gives no known one)"
+                ),
+                labelnames=self.get_labels_for_metric("litellm_provider_filtered_responses_total"),
             )
 
             self.litellm_spend_capture_rate = self._gauge_factory(
@@ -1756,10 +1870,18 @@ class PrometheusLogger(CustomLogger):
 
         return metric_name in self.enabled_metrics
 
+    async def async_close_proxy(self) -> None:
+        if self.otlp_metrics_pusher is not None:
+            await asyncio.to_thread(self.otlp_metrics_pusher.stop)
+
     def _create_metric_factory(
-        self, metric_class: Callable[..., _MetricT], shares_overflow_series: bool = True
+        self,
+        metric_class: Callable[..., _MetricT],
+        shares_overflow_series: bool = True,
+        limits: PrometheusSeriesLimits | None = None,
     ) -> Callable[..., NoOpMetric | _MetricT | _LabeledMetric[_MetricT]]:
         """Create a factory function that returns either a real metric or a no-op metric"""
+        series_limits: Final = self._series_limits if limits is None else limits
 
         def factory(*args: object, **kwargs) -> NoOpMetric | _MetricT | _LabeledMetric[_MetricT]:
             # Extract metric name from the first argument or 'name' keyword argument
@@ -1770,7 +1892,7 @@ class PrometheusLogger(CustomLogger):
 
             original_labelnames: Final = tuple(kwargs.get("labelnames") or ())
             kept: Final = tuple(name for name in original_labelnames if name not in self.exclude_labels)
-            if not original_labelnames or (kept == original_labelnames and not self._series_limits.enabled):
+            if not original_labelnames or (kept == original_labelnames and not series_limits.enabled):
                 return metric_class(*args, **kwargs)
 
             return _LabeledMetric(
@@ -1779,7 +1901,7 @@ class PrometheusLogger(CustomLogger):
                 original_labelnames=original_labelnames,
                 excluded_labels=self.exclude_labels,
                 tracker=self._series_cap_tracker,
-                limits=self._series_limits,
+                limits=series_limits,
                 shares_overflow_series=shares_overflow_series,
             )
 
@@ -2146,6 +2268,14 @@ class PrometheusLogger(CustomLogger):
             enum_values=enum_values,
             label_context=label_context,
         )
+        if not standard_logging_payload.get("cache_hit") and not is_unbilled_non_inference_call_from_params(
+            standard_logging_payload.get("call_type"), as_str_mapping(kwargs.get("litellm_params")), response_obj
+        ):
+            self._increment_provider_filtered_responses_metric(
+                reason=_provider_filter_reason(response_obj),
+                enum_values=enum_values,
+                label_context=label_context,
+            )
 
         # input, output, total token metrics
         self._increment_token_metrics(
@@ -2354,13 +2484,20 @@ class PrometheusLogger(CustomLogger):
         prompt_details: Final = usage_object.get("prompt_tokens_details") or {}
         completion_details: Final = usage_object.get("completion_tokens_details") or {}
 
-        cache_creation_detail_tokens: Final = PrometheusLogger._resolve_cache_write_tokens(prompt_details)
+        is_response_cache_hit: Final = standard_logging_payload.get("cache_hit") is True
+        cache_creation_detail_tokens: Final = (
+            None if is_response_cache_hit else PrometheusLogger._resolve_cache_write_tokens(prompt_details)
+        )
 
         detail_metrics: Final[list[tuple[_MetricLike[PrometheusCounter], DEFINED_PROMETHEUS_METRICS, object]]] = [
             (
                 self.litellm_input_cached_tokens_metric,
                 "litellm_input_cached_tokens_metric",
-                (prompt_details.get("cached_tokens") if isinstance(prompt_details, dict) else None),
+                (
+                    prompt_details.get("cached_tokens")
+                    if isinstance(prompt_details, dict) and not is_response_cache_hit
+                    else None
+                ),
             ),
             (
                 self.litellm_input_cache_creation_tokens_metric,
@@ -2493,6 +2630,7 @@ class PrometheusLogger(CustomLogger):
                     label_context=label_context,
                     amount=float(total_tokens),
                 )
+            return
         else:
             # cache_hit is False - increment cache misses counter
             PrometheusLogger._inc_labeled_counter(
@@ -2503,7 +2641,6 @@ class PrometheusLogger(CustomLogger):
                 label_context=label_context,
             )
 
-        # Provider prompt caching metrics are independent of LiteLLM cache_hit.
         usage_obj: Final = (standard_logging_payload.get("metadata", {}) or {}).get("usage_object")
         if isinstance(usage_obj, dict):
             (
@@ -2780,6 +2917,26 @@ class PrometheusLogger(CustomLogger):
             }
         )
         self.litellm_zero_cost_requests_total.labels(**labels).inc()
+
+    def _increment_provider_filtered_responses_metric(
+        self,
+        reason: str | None,
+        enum_values: UserAPIKeyLabelValues,
+        label_context: PrometheusLabelFactoryContext,
+    ) -> None:
+        if reason is None:
+            return
+        labels: Final = prometheus_label_factory(
+            supported_enum_labels=self.get_labels_for_metric("litellm_provider_filtered_responses_total"),
+            enum_values=enum_values,
+            label_context=label_context,
+        )
+        counter: Final = self.litellm_provider_filtered_responses_total
+        filled: Final = {
+            label: reason if label == PROVIDER_FILTER_REASON_LABEL else value for label, value in labels.items()
+        }
+        series: Final = counter if not filled and not isinstance(counter, _LabeledMetric) else counter.labels(**filled)
+        series.inc()
 
     def set_spend_capture_rate(self, api_provider: str, capture_rate: float | None) -> None:
         labels: Final = prometheus_label_factory(
@@ -3241,6 +3398,8 @@ class PrometheusLogger(CustomLogger):
                     )
                 ),
             )
+            if is_tool_error_answered_to_model(kwargs.get("exception")):
+                self._increment_mcp_tool_call_metrics(standard_logging_payload, enum_values, 0)
             PrometheusLogger._inc_labeled_counter(
                 self,
                 self.litellm_llm_api_failed_requests_metric,
@@ -4847,7 +5006,6 @@ class PrometheusLogger(CustomLogger):
         """
         Initialize API key budget metrics by reusing the generic pagination logic.
         """
-        from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
         from litellm.proxy.management_endpoints.key_management_endpoints import (
             list_key_helper,
         )
@@ -4871,7 +5029,6 @@ class PrometheusLogger(CustomLogger):
                 team_id=None,
                 key_alias=None,
                 key_hash=None,
-                exclude_team_id=UI_SESSION_TOKEN_TEAM_ID,
                 return_full_object=True,
                 organization_id=None,
             )
@@ -5698,7 +5855,7 @@ class PrometheusLogger(CustomLogger):
         otherwise returns None.
         """
         if isinstance(start_time, datetime) and isinstance(end_time, datetime):
-            return (end_time - start_time).total_seconds()
+            return end_time.timestamp() - start_time.timestamp()
         return None
 
     @staticmethod
@@ -5742,6 +5899,11 @@ class PrometheusLogger(CustomLogger):
         from prometheus_client import REGISTRY
 
         from litellm._logging import verbose_proxy_logger
+
+        if metrics_export_mode(litellm.prometheus_metrics_export_mode) == "otlp":
+            verbose_proxy_logger.debug("Operational metrics are pushed over OTLP, /metrics is not mounted")
+            return
+
         from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app, mount_metrics_app
         from litellm.proxy.proxy_server import app
 

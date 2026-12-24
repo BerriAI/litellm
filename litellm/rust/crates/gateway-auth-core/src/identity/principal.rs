@@ -42,4 +42,7 @@ pub(crate) struct Principal<R: Rows> {
     pub(crate) end_user_id: Option<String>,
     pub(crate) end_user: Option<R::EndUser>,
     pub(crate) grants: Grants<R>,
+    /// The user is outside the team and the route does not let them join it, so nothing that
+    /// outlives the request may tie them to the team.
+    pub(crate) join_withheld: bool,
 }
