@@ -2167,6 +2167,33 @@ class TestToolPermissionGuardrailContainerUploads:
         assert litellm_params[PROXY_REJECTED_BEFORE_ROUTING_KEY] is True
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", ["system", "developer"])
+    @pytest.mark.parametrize(("supports_system_message", "outcome"), [(False, "rejected"), (None, "through")])
+    async def test_judges_a_system_message_file_only_where_it_becomes_a_user_message(
+        self, role: str, supports_system_message: bool | None, outcome: str
+    ) -> None:
+        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+        request = {
+            "model": "anthropic/claude-opus-5-6",
+            "messages": [
+                {"role": "user", "content": "Sum the units column."},
+                {"role": role, "content": [{"type": "text", "text": "Here is the sheet."}, _CSV_UPLOAD]},
+            ],
+            **({"supports_system_message": supports_system_message} if supports_system_message is not None else {}),
+        }
+
+        assert await self._outcome(guardrail, request) == outcome
+
+    @pytest.mark.asyncio
+    async def test_marks_the_rejection_as_never_reaching_the_provider(self) -> None:
+        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._deployment_call(guardrail, self._request())
+
+        assert getattr(excinfo.value, PROXY_REJECTED_BEFORE_ROUTING_KEY) is True
+
+    @pytest.mark.asyncio
     async def test_records_the_rejection_for_guardrail_logs(self) -> None:
         guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
         request = {**self._request(), "metadata": {}}

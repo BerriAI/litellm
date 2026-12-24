@@ -36,7 +36,12 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
-from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, DEFAULT_MAX_RECURSE_DEPTH, SEMANTIC_CACHE_POLICY_KEY
+from litellm.constants import (
+    DEFAULT_COOLDOWN_TIME_SECONDS,
+    DEFAULT_MAX_RECURSE_DEPTH,
+    PROXY_REJECTED_BEFORE_ROUTING_KEY,
+    SEMANTIC_CACHE_POLICY_KEY,
+)
 from litellm.exceptions import MissingResponsesMessageRoleError, Timeout, UnknownPreviousResponseError
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
@@ -592,12 +597,18 @@ def _context_chain(error: BaseException, links_left: int = _LONGEST_CONTEXT_CHAI
 
 def _raised_before_provider(error: BaseException) -> bool:
     """A request litellm refused before it reached the provider (a parameter the provider does not
-    take, a malformed priority): neither a failure nor a request of the deployment it picked."""
+    take, a malformed priority, a rejection flagged so): neither a failure nor a request of the
+    deployment it picked."""
     from litellm.exceptions import UnsupportedParamsError
 
     body: Final = getattr(error, "body", None)
-    return isinstance(error, UnsupportedParamsError) or (
-        not getattr(error, "llm_provider", "") and isinstance(body, Mapping) and body.get("param") == "priority"
+    flagged: Final = any(
+        getattr(link, PROXY_REJECTED_BEFORE_ROUTING_KEY, False) is True for link in _context_chain(error)
+    )
+    return (
+        flagged
+        or isinstance(error, UnsupportedParamsError)
+        or (not getattr(error, "llm_provider", "") and isinstance(body, Mapping) and body.get("param") == "priority")
     )
 
 

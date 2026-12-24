@@ -101,6 +101,8 @@ _IMPLICIT_CODE_EXECUTION_NAMES: Final = MappingProxyType(
     {ANTHROPIC_HOSTED_TOOLS.CODE_EXECUTION.value: _CODE_EXECUTION_CALL_NAMES}
 )
 _PIPELINE_METADATA_KEYS: Final = ("metadata", "litellm_metadata")
+_USER_FILE_ROLES: Final = frozenset({"user"})
+_SYSTEM_AS_USER_FILE_ROLES: Final = frozenset({"user", "system", "developer"})
 _GEMINI_TYPED_HOSTED_TOOLS: Final = ("computer_use", "web_search", "web_search_preview")
 _NAMED_CHOICE_TYPES: Final = frozenset({"tool", "function", "custom", "allowed_tools", "any", "auto", "none"})
 _DECODED_ARGUMENTS: Final = TypeAdapter(object)
@@ -108,6 +110,7 @@ _REQUEST_DATA: Final = TypeAdapter(object)
 _ToolTarget: TypeAlias = tuple[str | None, str | None]
 _JudgedCalls: TypeAlias = Mapping[str, tuple[tuple[str, str], ...]]
 _GroupedT = TypeVar("_GroupedT")
+_ErrorT = TypeVar("_ErrorT", bound=Exception)
 
 
 def _snake_case(name: str) -> str:
@@ -269,14 +272,24 @@ def _code_execution_call_names(tool: object) -> tuple[tuple[str, str], ...]:
     return tuple((name, call_name) for call_name in (name, *_CODE_EXECUTION_SUB_TOOL_NAMES))
 
 
-def _user_message_parts(message: object) -> Sequence[object]:
+def _file_roles(data: Mapping[str, object]) -> frozenset[str]:
+    return _USER_FILE_ROLES if data.get("supports_system_message") is not False else _SYSTEM_AS_USER_FILE_ROLES
+
+
+def _parts_in_roles(message: object, roles: frozenset[str]) -> Sequence[object]:
     fields: Final = _object_mapping(message)
-    return (_object_list(fields.get("content")) or ()) if fields is not None and fields.get("role") == "user" else ()
+    return (_object_list(fields.get("content")) or ()) if fields is not None and fields.get("role") in roles else ()
 
 
 def _uploads_files_to_a_container(data: Mapping[str, object]) -> bool:
     messages: Final = _object_list(data.get("messages")) or ()
-    return any(map(becomes_anthropic_container_upload, chain.from_iterable(map(_user_message_parts, messages))))
+    parts: Final = chain.from_iterable(map(partial(_parts_in_roles, roles=_file_roles(data)), messages))
+    return any(map(becomes_anthropic_container_upload, parts))
+
+
+def _rejected_before_the_provider(error: _ErrorT) -> _ErrorT:
+    setattr(error, PROXY_REJECTED_BEFORE_ROUTING_KEY, True)
+    return error
 
 
 def _builds_anthropic_request(data: Mapping[str, object]) -> bool:
@@ -1901,16 +1914,18 @@ class ToolPermissionGuardrail(CustomGuardrail):
             case _ReplaceResponse(message=message, policy_name=policy_name):
                 _mark_rejected_before_the_call(request)
                 requested_model: Final = _requested_model(request)
-                raise ModifyResponseException(
-                    message=message,
-                    model=requested_model,
-                    request_data={**request, "model": requested_model},
-                    guardrail_name=f"pipeline:{policy_name}",
+                raise _rejected_before_the_provider(
+                    ModifyResponseException(
+                        message=message,
+                        model=requested_model,
+                        request_data={**request, "model": requested_model},
+                        guardrail_name=f"pipeline:{policy_name}",
+                    )
                 )
             case _RejectFile(detection_message=detection_message):
                 verbose_proxy_logger.info("Tool Permission Guardrail: %s", detection_message)
                 _mark_rejected_before_the_call(request)
-                violation: Final = _policy_violation(detection_message)
+                violation: Final = _rejected_before_the_provider(_policy_violation(detection_message))
                 enrich_http_exception_with_guardrail_context(violation, self)
                 self._process_error(e=violation, request_data=request, event_type=GuardrailEventHooks.pre_call)
                 return checked
