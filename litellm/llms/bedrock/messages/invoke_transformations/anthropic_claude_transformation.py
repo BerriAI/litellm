@@ -121,6 +121,9 @@ class AmazonAnthropicClaudeMessagesConfig(
     def drops_dangerous_tool_use_beta_without_safeguards(self) -> bool:
         return True
 
+    def adds_interleaved_beta_for_injected_thinking(self) -> bool:
+        return False
+
     def supports_diagnostics(self) -> bool:
         return False
 
@@ -592,7 +595,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         )
         beta_set.update(auto_betas)
 
-        if injected_thinking_for_clear_thinking:
+        if injected_thinking_for_clear_thinking and self.adds_interleaved_beta_for_injected_thinking():
             beta_set.add("interleaved-thinking-2025-05-14")
 
         if anthropic_model_info.is_eager_input_streaming_used(tools):
