@@ -298,14 +298,7 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
             );
         }
     }
-    let catalog_only = matches!(
-        rule,
-        Rule::ResolutionTier
-            | Rule::Bedrock
-            | Rule::SizeTierPerImage
-            | Rule::LowQualityResolution
-            | Rule::RequestedResolution
-    );
+    let catalog_only = rule == Rule::Bedrock;
     let reported = rule == Rule::LowQualityResolution && query.header.reported.is_some();
     if (catalog_only && query.header.source != PriceSource::Catalog) || reported {
         return Unpriced::NotPorted(Kind::Image).into();
@@ -411,6 +404,14 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
                 // any other xAI call is priced by the size and quality keyed row names Python's default
                 // calculator tries, which this handler does not walk
                 return Billed::NotPorted;
+            }
+            // a deployment's row lists the one flat price fal.ai bills ahead of the cost map
+            Rule::RequestedResolution if query.header.source != PriceSource::Catalog => {
+                return if lists_output {
+                    Billed::Charges(vec![returned])
+                } else {
+                    Billed::NotPorted
+                };
             }
             Rule::RequestedResolution => {
                 let units = quote

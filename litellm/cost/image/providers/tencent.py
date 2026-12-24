@@ -9,7 +9,7 @@ from litellm.cost.shared.image_token_cost import (
 from litellm.types.utils import ImageResponse, ModelInfo
 
 
-def _deployment_image_token_pricing(model_info: ModelInfo | None) -> ModelInfo | None:
+def deployment_image_token_pricing(model_info: ModelInfo | None) -> ModelInfo | None:
     if model_info is None or model_info.get("output_cost_per_image_token") is not None:
         return model_info
     output_cost_per_token: Final = model_info.get("output_cost_per_token")
@@ -19,7 +19,7 @@ def _deployment_image_token_pricing(model_info: ModelInfo | None) -> ModelInfo |
     return priced
 
 
-def _deployment_prices_per_image_only(model_info: ModelInfo | None) -> bool:
+def deployment_prices_per_image_only(model_info: ModelInfo | None) -> bool:
     return (
         model_info is not None
         and model_info.get("output_cost_per_image") is not None
@@ -36,9 +36,9 @@ def image_cost_calculator(
     report_token_cost: ImageTokenCostReporter | None = None,
 ) -> float:
     resolved_model_info: Final = resolve_image_model_info(
-        model=model, custom_llm_provider="tencent", model_info=_deployment_image_token_pricing(model_info)
+        model=model, custom_llm_provider="tencent", model_info=deployment_image_token_pricing(model_info)
     )
-    if _deployment_prices_per_image_only(model_info):
+    if deployment_prices_per_image_only(model_info):
         return flat_image_cost(resolved_model_info, image_response)
     token_based_cost: Final = calculate_image_response_cost_from_usage(
         model=model,

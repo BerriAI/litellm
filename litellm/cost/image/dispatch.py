@@ -212,10 +212,25 @@ def _deployment_row(model: str, custom_llm_provider: str, pricing: ModelInfo | N
     return None if pricing is None else dict(resolve_image_model_info(model, custom_llm_provider, pricing))
 
 
+def _lists_volcengine_output_price(pricing: Mapping[str, object]) -> bool:
+    """Whether a deployment's row names an output image price, at the top level or in its Volcengine entry."""
+    entries: Final = _object_map(pricing.get("provider_specific_entry"))
+    return any("output_cost_per_image" in key for key in (*pricing, *_object_map(entries.get("volcengine_image"))))
+
+
+def _object_map(value: object) -> Mapping[str, object]:
+    """``value`` as a string-keyed mapping, empty when it is not one."""
+    return (_IMAGE_REQUEST_PARAMS.validate_python(value) if isinstance(value, Mapping) else None) or {}
+
+
 def _rust_volcengine_image_cost(model: str, image_response: ImageResponse, pricing: ModelInfo | None) -> float | None:
     """The Rust cost core's price for a Volcengine call: each returned image at its own size tier, plus the input
-    images beyond the free ones. None when the deployment sets its own prices, which Python lays over the row."""
-    if pricing is not None:
+    images beyond the free ones. A deployment's row goes with the call when it sets no output image price, since
+    Python reads the deployment's output prices ahead of the merged row's and one row cannot hold that order."""
+    if pricing is not None and (
+        _lists_volcengine_output_price(pricing)
+        or _deployment_prices_images_without_an_output_price(pricing, _VOLCENGINE_OUTPUT_IMAGE_PRICES)
+    ):
         return None
     input_images: Final[object] = (
         None if image_response.usage is None else image_response.usage.model_dump().get("input_images")
@@ -239,6 +254,7 @@ def _rust_volcengine_image_cost(model: str, image_response: ImageResponse, prici
                 for size, layer in zip(sizes, layers, strict=True)
             ],
         },
+        _deployment_row(model, litellm.LlmProviders.VOLCENGINE.value, pricing),
     )
 
 
@@ -249,10 +265,11 @@ def _rust_runwayml_image_cost(
     optional_params: Mapping[str, object] | None,
     size: str | None,
 ) -> float | None:
-    """The Rust cost core's price for a RunwayML call: each returned image at its resolution tier. None when the
-    deployment or a runtime registration sets its own prices, which Python reads ahead of the row."""
-    if pricing is not None or provider_matched_runtime_model_cost_registrations(
-        model, litellm.LlmProviders.RUNWAYML.value
+    """The Rust cost core's price for a RunwayML call: each returned image at its resolution tier, on the
+    deployment's row where it sets prices. None when the deployment sets a flat image price or a runtime
+    registration sets prices, which Python reads ahead of the row's tier prices."""
+    if (pricing is not None and "output_cost_per_image" in pricing) or (
+        provider_matched_runtime_model_cost_registrations(model, litellm.LlmProviders.RUNWAYML.value)
     ):
         return None
     ratio: Final = (optional_params or {}).get("ratio") or image_response.hidden_params.get(
@@ -264,6 +281,7 @@ def _rust_runwayml_image_cost(
         model,
         litellm.LlmProviders.RUNWAYML.value,
         {"returned_images": len(image_response.data or ()), "ratio": ratio or None, "requested_size": size},
+        _deployment_row(model, litellm.LlmProviders.RUNWAYML.value, pricing),
     )
 
 
@@ -319,8 +337,10 @@ def _rust_xai_image_cost(
     n: int,
     params: Mapping[str, object],
     call_type: str | None,
+    row: Mapping[str, object] | None = None,
 ) -> float | None:
-    """The Rust cost core's price for an xAI call the provider reported no cost for."""
+    """The Rust cost core's price for an xAI call the provider reported no cost for, on ``row`` for a deployment
+    that sets its own prices."""
     from litellm.llms.xai.common_utils import xai_reported_cost_in_usd
 
     if xai_reported_cost_in_usd(getattr(image_response.usage, "cost_in_usd_ticks", None)) is not None or n < 0:
@@ -344,6 +364,7 @@ def _rust_xai_image_cost(
             "resolution": resolution,
             "edit": call_type in _IMAGE_EDIT_CALL_TYPES,
         },
+        row,
     )
 
 
@@ -359,10 +380,23 @@ def _xai_image_cost(
     """The cost from the Rust cost core, else from the xAI calculator. None when neither prices the call."""
     from litellm.cost.image.providers.xai import cost_calculator as xai_image_cost_calculator
 
+    # a deployment's flat image price or pixel price is billed ahead of the row's resolution prices
+    own_flat_price: Final = pricing is not None and any(
+        pricing.get(key) is not None
+        for key in ("input_cost_per_pixel", "input_cost_per_image", "output_cost_per_image")
+    )
     rust_cost: Final = (
-        _rust_xai_image_cost(model, image_response, quality, n, optional_params or {}, call_type)
-        if pricing is None
-        else None
+        None
+        if own_flat_price
+        else _rust_xai_image_cost(
+            model,
+            image_response,
+            quality,
+            n,
+            optional_params or {},
+            call_type,
+            _deployment_row(model, litellm.LlmProviders.XAI.value, pricing),
+        )
     )
     if rust_cost is not None:
         return rust_cost
@@ -389,6 +423,18 @@ def _fal_ai_image_cost(
     from litellm.cost.image.providers.fal_ai import fal_ai_reports_billable_units
 
     resolution: Final = (optional_params or {}).get("resolution")
+    own_prices: Final = deployment_pricing(pricing) or {}
+    own_image_price: Final = own_prices.get("output_cost_per_image")
+    if own_prices.get("output_cost_per_billable_unit") is None and own_image_price is not None:
+        # the deployment's flat price per returned image is billed ahead of every cost map price
+        own_cost: Final = rust_image_cost(
+            model,
+            litellm.LlmProviders.FAL_AI.value,
+            {"returned_images": len(image_response.data or ())},
+            {"litellm_provider": litellm.LlmProviders.FAL_AI.value, "output_cost_per_image": own_image_price},
+        )
+        if own_cost is not None:
+            return own_cost
     rust_cost: Final = (
         rust_image_cost(
             model,
@@ -401,7 +447,7 @@ def _fal_ai_image_cost(
                 ),
             },
         )
-        if pricing is None and isinstance(resolution, str)
+        if not own_prices and isinstance(resolution, str)
         else None
     )
     if rust_cost is not None:
@@ -422,9 +468,10 @@ def _rust_token_image_cost(
     infer_full_cache_split: bool = False,
     images: int | None = None,
     row: Mapping[str, object] | None = None,
+    flat: bool = False,
 ) -> float | None:
     """The Rust cost core's price for a call billed on the tokens its response reports, else on each returned image,
-    or on the ``images`` the request asked for where the provider bills those.
+    or on the ``images`` the request asked for where the provider bills those. ``flat`` leaves the tokens out.
     None for a call that ran search grounding, which Python bills on top."""
     if attribute_or_none(image_response.usage, "web_search_requests"):
         return None
@@ -434,7 +481,7 @@ def _rust_token_image_cost(
         custom_llm_provider,
         {
             "returned_images": len(image_response.data or ()),
-            **({} if usage is None else {"tokens": {"usage": billed_usage(usage), "itemized": True}}),
+            **({} if usage is None or flat else {"tokens": {"usage": billed_usage(usage), "itemized": True}}),
             **({} if images is None else {"images": images}),
         },
         row,
@@ -535,11 +582,18 @@ def _tencent_image_cost(
 ) -> float:
     """The cost from the Rust cost core, else from the Tencent calculator: a deployment's own prices and a call
     that stores its cost by token type stay there."""
+    from litellm.cost.image.providers.tencent import deployment_image_token_pricing, deployment_prices_per_image_only
     from litellm.cost.image.providers.tencent import image_cost_calculator as tencent_image_cost_calculator
 
     rust_cost: Final = (
-        _rust_token_image_cost(model, litellm.LlmProviders.TENCENT.value, image_response)
-        if model_info is None and report_token_cost is None
+        _rust_token_image_cost(
+            model,
+            litellm.LlmProviders.TENCENT.value,
+            image_response,
+            row=_deployment_row(model, litellm.LlmProviders.TENCENT.value, deployment_image_token_pricing(model_info)),
+            flat=deployment_prices_per_image_only(model_info),
+        )
+        if report_token_cost is None
         else None
     )
     if rust_cost is not None:

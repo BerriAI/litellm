@@ -85,3 +85,72 @@ def test_token_billed_image_on_a_deployments_own_prices_bills_the_same_from_rust
     cost: Final = ProviderImageGenerationCostCalculator().calculate(request)
 
     assert (cost.total_cost, len(rust_rows)) == (pytest.approx(10 * 0.001 + 30 * 0.002), 1 if rust_enabled else 0)
+
+
+@pytest.mark.parametrize("rust_enabled", [True, False])
+@pytest.mark.parametrize(
+    ("provider", "model", "model_info", "optional_params", "expected"),
+    [
+        pytest.param("fal_ai", "fal-ai/flux-pro/v1.1", {"output_cost_per_image": 0.07}, None, 2 * 0.07, id="fal_ai"),
+        pytest.param(
+            "runwayml",
+            "gen4_image",
+            {"output_cost_per_image_2K": 0.03},
+            {"ratio": "1280:720"},
+            2 * 0.05,
+            id="runwayml_row_without_a_tier_price_bills_the_cost_map_tier",
+        ),
+        pytest.param(
+            "xai", "grok-imagine-image", {"output_cost_per_image_1K": 0.03}, {"resolution": "1k"}, 2 * 0.03, id="xai"
+        ),
+        pytest.param(
+            "tencent", "seedream-image-v5.0-flash", {"output_cost_per_image": 0.04}, None, 2 * 0.04, id="tencent"
+        ),
+        pytest.param(
+            "volcengine",
+            "doubao-seedream-4-0-260415",
+            {"output_cost_per_image": 0.05},
+            None,
+            None,
+            id="volcengine_own_output_price_stays_in_python",
+        ),
+    ],
+)
+def test_image_on_a_deployments_own_prices_bills_the_same_from_rust_and_python(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_enabled: bool,
+    provider: str,
+    model: str,
+    model_info: dict[str, object],
+    optional_params: dict[str, object] | None,
+    expected: float | None,
+) -> None:
+    from litellm.cost.image import dispatch
+
+    rust_rows: Final[list[object]] = []
+    rust_image_cost: Final = dispatch.rust_image_cost
+
+    def priced_by_rust(model: str, provider: str, facts: object, row: object = None) -> float | None:
+        cost: Final = rust_image_cost(model, provider, facts, row) if rust_enabled else None
+        rust_rows.extend([row] if cost is not None else [])
+        return cost
+
+    monkeypatch.setattr(dispatch, "rust_image_cost", priced_by_rust)
+    request: Final = ImageGenerationCostRequest(
+        model=model,
+        custom_llm_provider=provider,
+        completion_response=ImageResponse(data=[ImageObject(url="https://example.com/image")] * 2),
+        model_info=model_info,
+        optional_params=optional_params,
+        quality="low",
+        n=2,
+    )
+
+    cost: Final = ProviderImageGenerationCostCalculator().calculate(request)
+
+    # the Volcengine case sets an output price Python reads ahead of the merged row, so Rust declines it
+    in_rust: Final = rust_enabled and expected is not None
+    assert (cost.total_cost, len(rust_rows)) == (
+        pytest.approx(2 * 0.05 if expected is None else expected),
+        1 if in_rust else 0,
+    )
