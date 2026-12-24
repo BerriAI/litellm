@@ -14,7 +14,11 @@ from litellm.constants import (
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     SERVER_STREAMING_CLASSIFICATION_KEY,
 )
-from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY, PRE_CALL_CONTENT_KEYS
+from litellm.integrations.custom_guardrail import (
+    MCP_SERVER_GUARDRAILS_KEY,
+    PRE_CALL_CONTENT_KEYS,
+    _sync_guardrail_info_to_logging_obj,  # pyright: ignore[reportPrivateUsage]  # share the guardrail logging bridge
+)
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, independent_snapshot
 from litellm.proxy.auth.auth_utils import REQUEST_FALLBACK_FIELDS, ROUTER_SETTINGS_OVERRIDE_FIELD
 from litellm.proxy.litellm_pre_call_utils import UNTRUSTED_ROOT_CONTROL_FIELDS
@@ -257,6 +261,7 @@ async def _scan_once(
         result: Final = await scanner(scan_input)
     except Exception:
         _adopt_scan_metadata(request, scan_input, with_log_records=True)
+        _sync_guardrail_info_to_logging_obj(request, request.get("litellm_logging_obj"))
         raise
     scanned: Final = scan_input if result is None else result
     _adopt_scan_metadata(request, scanned, with_log_records=False)

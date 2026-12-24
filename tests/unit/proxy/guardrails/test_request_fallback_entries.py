@@ -455,3 +455,20 @@ async def test_a_blocking_entry_scan_leaves_its_guardrail_record_on_the_request(
         {"status": "success"},
         {"status": "guardrail_intervened"},
     ]
+
+
+class _LoggingObj:
+    def __init__(self) -> None:
+        self.litellm_params: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: the logger's own params
+        self.model_call_details: Final[dict[str, object]] = {}  # mutable-ok: the logger's own details
+
+
+@pytest.mark.asyncio
+async def test_a_blocking_entry_scan_reaches_the_requests_logger() -> None:
+    logging_obj: Final = _LoggingObj()
+    request: Final = _request(litellm_logging_obj=logging_obj, metadata={}, fallbacks=[_entry("backup", BLOCKED_MESSAGES)])
+    with pytest.raises(ValueError, match="blocked by the fake guardrail"):
+        await scan_request_fallback_entries(request, _BlockingLoggingScanner())
+    assert logging_obj.litellm_params["metadata"] == {
+        "standard_logging_guardrail_information": [{"status": "guardrail_intervened"}]
+    }
