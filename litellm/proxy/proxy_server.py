@@ -18861,9 +18861,13 @@ async def _populate_team_access_on_models(
                 llm_router=llm_router,
                 key_models=cast(Sequence[str], user_api_key_dict.models),  # cast-ok: key.models is a String[] column
             )
-    if user_teams is not None:
+    key_team_id: Final = user_api_key_dict.team_id
+    teams_to_resolve: Final = (
+        [key_team_id] if user_teams is None and user_api_key_dict.user_id is None and key_team_id else user_teams
+    )
+    if teams_to_resolve is not None:
         team_models: Final = await get_all_team_models(
-            user_teams=user_teams,
+            user_teams=teams_to_resolve,
             prisma_client=prisma_client,
             llm_router=llm_router,
         )
