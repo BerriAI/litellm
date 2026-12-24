@@ -5980,6 +5980,48 @@ async def test_e2e_generate_cold_storage_object_key_with_logger_no_s3_path():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "folders"),
+    [
+        pytest.param(
+            {"AZURE_STORAGE_USE_TEAM_PREFIX": "true", "AZURE_STORAGE_USE_KEY_PREFIX": "true"},
+            "analytics/svc_prod/",
+            id="team-and-key",
+        ),
+        pytest.param({"AZURE_STORAGE_USE_KEY_PREFIX": "true"}, "svc_prod/", id="key-only"),
+        pytest.param({}, "", id="neither"),
+    ],
+)
+async def test_cold_storage_key_names_the_team_and_key_folders_the_azure_data_lake_logger_writes_to(
+    monkeypatch, settings, folders
+):
+    """The spend log row's key is the file the Azure Data Lake logger writes, so the Logs page reads the log back
+    from inside the folders that logger's settings turn on"""
+    from litellm.integrations.azure_storage.azure_storage import AzureBlobStorageLogger
+    from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "test-account")
+    monkeypatch.setenv("AZURE_STORAGE_FILE_SYSTEM", "test-container")
+    monkeypatch.delenv("AZURE_STORAGE_USE_TEAM_PREFIX", raising=False)
+    monkeypatch.delenv("AZURE_STORAGE_USE_KEY_PREFIX", raising=False)
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    logger: Final = AzureBlobStorageLogger()
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "azure_storage")
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    for registered in ("success_callback", "failure_callback", "_async_success_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, registered, [])
+
+    metadata: Final = StandardLoggingPayloadSetup.get_standard_logging_metadata(
+        metadata={"user_api_key_team_alias": "analytics", "user_api_key_alias": "svc/prod"},
+        start_time=dt_object(2025, 1, 15, 10, 30, 45, 123456, datetime.timezone.utc),
+        response_id="chatcmpl-test-12345",
+    )
+
+    assert metadata["cold_storage_object_key"] == f"{folders}2025-01-15/time-10-30-45-123456_chatcmpl-test-12345.json"
+
+
+@pytest.mark.asyncio
 async def test_e2e_generate_cold_storage_object_key_not_configured():
     """
     Test end-to-end generation of cold storage object key when cold storage is not configured.

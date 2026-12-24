@@ -8565,10 +8565,12 @@ class StandardLoggingPayloadSetup:
 
         # Generate cold storage object key if cold storage is configured
         if start_time is not None and response_id is not None:
+            aliases: Final = as_str_mapping(clean_metadata) or {}
             cold_storage_object_key: Final = StandardLoggingPayloadSetup._generate_cold_storage_object_key(
                 start_time=start_time,
                 response_id=response_id,
-                team_alias=clean_metadata.get("user_api_key_team_alias"),
+                team_alias=aliases.get("user_api_key_team_alias"),
+                key_alias=aliases.get("user_api_key_alias"),
             )
             if cold_storage_object_key:
                 clean_metadata["cold_storage_object_key"] = cold_storage_object_key
@@ -8786,7 +8788,8 @@ class StandardLoggingPayloadSetup:
     def _generate_cold_storage_object_key(
         start_time: dt_object,
         response_id: str,
-        team_alias: str | None = None,
+        team_alias: object = None,
+        key_alias: object = None,
     ) -> str | None:
         """
         Generate cold storage object key in the same format as S3Logger.
@@ -8794,7 +8797,8 @@ class StandardLoggingPayloadSetup:
         Args:
             start_time: The start time of the request
             response_id: The response ID
-            team_alias: Optional team alias for team-based prefixing
+            team_alias: The key's team alias, a folder in the key when the Azure Data Lake logger has team folders on
+            key_alias: The key's alias, a folder in the key when the Azure Data Lake logger has key folders on
 
         Returns:
             Optional[str]: The generated object key or None if cold storage not configured
@@ -8814,6 +8818,7 @@ class StandardLoggingPayloadSetup:
             # Get the actual s3_path from the configured cold storage logger instance
             s3_path = ""  # default value
             partition_granularity: S3PartitionGranularity = "day"
+            folder_prefix = ""  # rebind-ok: set from the Azure Data Lake logger when it is the cold storage logger
 
             # Try to get the actual logger instance from the logger name
             try:
@@ -8830,13 +8835,17 @@ class StandardLoggingPayloadSetup:
 
                 if isinstance(custom_logger, S3V2Logger):
                     partition_granularity = custom_logger.resolve_partition_granularity()
+                if isinstance(custom_logger, AzureBlobStorageLogger):
+                    folder_prefix = custom_logger.log_folder_prefix(  # rebind-ok: the file the logger writes
+                        team_alias=team_alias, key_alias=key_alias
+                    )
             except Exception:
                 # If any error occurs in getting the logger instance, use default empty s3_path
                 pass
 
             s3_object_key: Final = get_s3_object_key(
                 s3_path=s3_path,  # Use actual s3_path from logger configuration
-                prefix="",  # Don't split by team alias for cold storage
+                prefix=folder_prefix,
                 start_time=start_time,
                 s3_file_name=s3_file_name,
                 partition_granularity=partition_granularity,

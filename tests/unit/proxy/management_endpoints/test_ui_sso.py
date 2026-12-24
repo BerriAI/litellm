@@ -5,7 +5,7 @@ import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from types import SimpleNamespace
-from typing import Final
+from typing import Final, Literal
 from urllib.parse import parse_qs, urlparse
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -7403,11 +7403,25 @@ class TestSSOReadinessEndpoint:
                 "microsoft",
                 ["MICROSOFT_CLIENT_SECRET", "MICROSOFT_TENANT"],
             ),
+            (
+                {
+                    "MICROSOFT_CLIENT_ID": "test-microsoft-client-id",
+                    "MICROSOFT_CLIENT_SECRET": "",
+                    "MICROSOFT_TENANT": "test-tenant",
+                },
+                503,
+                "microsoft",
+                ["MICROSOFT_CLIENT_SECRET"],
+            ),
         ],
     )
     async def test_sso_readiness_microsoft_configurations(
-        self, env_vars, expected_status, expected_provider, expected_missing_vars
-    ):
+        self,
+        env_vars: dict[str, str],
+        expected_status: int,
+        expected_provider: str,
+        expected_missing_vars: list[str],
+    ) -> None:
         """Test Microsoft SSO readiness with both fully configured and missing variables"""
         from fastapi.testclient import TestClient
 
@@ -11996,3 +12010,157 @@ async def test_sso_sign_in_with_custom_values_missing_user_id_finds_the_existing
 
     assert getattr(user, "user_id", None) == "idp-new"
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["redirect", "callback"])
+async def test_microsoft_sso_rejects_an_empty_environment_secret(
+    stage: Literal["redirect", "callback"],
+    httpx_transport: object,
+) -> None:
+    redirect_url: Final = "http://localhost:4000/sso/callback"
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/sso/callback",
+            "query_string": b"code=test-code",
+            "headers": [],
+            "scheme": "http",
+            "server": ("localhost", 4000),
+        }
+    )
+    login: Final = (
+        SSOAuthenticationHandler.get_sso_login_redirect(
+            redirect_url=redirect_url, microsoft_client_id="ms-cid", retention_enabled=False
+        )
+        if stage == "redirect"
+        else MicrosoftSSOHandler.get_microsoft_callback_response(
+            request=request, microsoft_client_id="ms-cid", redirect_url=redirect_url
+        )
+    )
+    with (
+        patch.dict(os.environ, {"MICROSOFT_CLIENT_SECRET": "", "MICROSOFT_TENANT": "test-tenant"}, clear=True),
+        respx.mock,
+        pytest.raises(ProxyException) as rejected,
+    ):
+        await login
+
+    assert (rejected.value.param, str(rejected.value.code)) == ("MICROSOFT_CLIENT_SECRET", "500")
+
+
+@pytest.mark.asyncio
+async def test_microsoft_sso_readiness_login_and_callback_read_secret_from_secret_manager_without_env(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: object,
+) -> None:
+    import base64
+
+    from fastapi.responses import RedirectResponse
+    from fastapi.testclient import TestClient
+
+    import litellm
+    from litellm.integrations.custom_secret_manager import CustomSecretManager
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.management_endpoints.ui_sso import MicrosoftSSOHandler, SSOAuthenticationHandler
+    from litellm.proxy.proxy_server import app
+    from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+    class _MapSecretManager(CustomSecretManager):
+        def __init__(self, values: dict[str, str]) -> None:
+            self._values = values
+
+        def sync_read_secret(
+            self,
+            secret_name: str,
+            optional_params: dict[str, object] | None = None,
+            timeout: float | int | None = None,
+        ) -> str | None:
+            return self._values.get(secret_name)
+
+        async def async_read_secret(
+            self,
+            secret_name: str,
+            optional_params: dict[str, object] | None = None,
+            timeout: float | int | None = None,
+        ) -> str | None:
+            return self._values.get(secret_name)
+
+    sm_secret: Final = "sm-unit-ms-secret-value"
+    store: Final = {"MICROSOFT_CLIENT_SECRET": sm_secret}
+    monkeypatch.setattr(litellm, "secret_manager_client", _MapSecretManager(store))
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(
+        litellm,
+        "_key_management_settings",
+        KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+    )
+
+    base_env: Final = {"MICROSOFT_CLIENT_ID": "ms-cid", "MICROSOFT_TENANT": "ms-tenant"}
+    admin_auth: Final = UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN)
+    app.dependency_overrides[user_api_key_auth] = lambda: admin_auth
+    try:
+        client: Final = TestClient(app)
+        with patch.dict(os.environ, base_env, clear=True):
+            readiness: Final = client.get("/sso/readiness")
+            assert readiness.status_code == 200, readiness.text
+            assert sm_secret not in readiness.text
+            assert "MICROSOFT_CLIENT_SECRET" not in os.environ
+
+            redirect: Final = await SSOAuthenticationHandler.get_sso_login_redirect(
+                redirect_url="http://localhost:4000/sso/callback",
+                microsoft_client_id="ms-cid",
+            )
+            assert isinstance(redirect, RedirectResponse)
+            assert "login.microsoftonline.com/ms-tenant" in redirect.headers["location"]
+            assert "MICROSOFT_CLIENT_SECRET" not in os.environ
+
+            seen_token_secrets: list[str] = []
+
+            def _token_handler(request: httpx.Request) -> httpx.Response:
+                auth_header = request.headers.get("authorization", "")
+                if auth_header.startswith("Basic "):
+                    decoded = base64.b64decode(auth_header.split(" ", 1)[1]).decode("utf-8")
+                    _, _, secret_part = decoded.partition(":")
+                    seen_token_secrets.append(secret_part)
+                return httpx.Response(200, json={"access_token": "graph-access-token", "token_type": "Bearer"})
+
+            callback_request: Final = Request(
+                {
+                    "type": "http",
+                    "method": "GET",
+                    "path": "/sso/callback",
+                    "query_string": b"code=test-code&state=test-state",
+                    "headers": [],
+                    "scheme": "http",
+                    "server": ("localhost", 4000),
+                }
+            )
+            with respx.mock:
+                respx.post("https://login.microsoftonline.com/ms-tenant/oauth2/v2.0/token").mock(
+                    side_effect=_token_handler
+                )
+                respx.get("https://graph.microsoft.com/v1.0/me").mock(
+                    return_value=httpx.Response(
+                        200,
+                        json={"id": "oid-1", "mail": "user@example.com", "displayName": "User"},
+                    )
+                )
+                respx.get("https://graph.microsoft.com/v1.0/me/memberOf").mock(
+                    return_value=httpx.Response(200, json={"value": []})
+                )
+                openid, _ = await MicrosoftSSOHandler.get_microsoft_callback_response(
+                    request=callback_request,
+                    microsoft_client_id="ms-cid",
+                    redirect_url="http://localhost:4000/sso/callback",
+                )
+            assert seen_token_secrets == [sm_secret]
+            assert openid.email == "user@example.com"
+            assert "MICROSOFT_CLIENT_SECRET" not in os.environ
+
+        store.clear()
+        with patch.dict(os.environ, {**base_env, "MICROSOFT_CLIENT_SECRET": "env-fallback-secret"}, clear=True):
+            fallback_readiness: Final = client.get("/sso/readiness")
+            assert fallback_readiness.status_code == 200, fallback_readiness.text
+    finally:
+        app.dependency_overrides.clear()
