@@ -727,6 +727,7 @@ def test_samplings_started_after_their_tool_call_returned_stay_within_the_keys_p
     try:
         late_in_flight, late_outcomes = asyncio.run(late_samplings_on_one_session())
     finally:
+        late.go.set()
         provider.release.set()
     assert late_in_flight == 0, late_outcomes
     assert len(late_outcomes) == LATE_SAMPLINGS, late_outcomes
