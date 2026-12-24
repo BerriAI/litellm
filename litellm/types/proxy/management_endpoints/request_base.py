@@ -42,7 +42,7 @@ class LiteLLM_ObjectPermissionBase(LiteLLMPydanticObjectBase):
     @classmethod
     def reject_unsupported_profile_grants(cls, value: object) -> object:
         if cls is LiteLLM_ObjectPermissionBase and (as_str_mapping(value) or {}).get("mcp_auth_profiles") is not None:
-            raise ValueError("mcp_auth_profiles can only be set on keys and teams")
+            raise ValueError("mcp_auth_profiles can only be set on keys, teams and agents")
         return value
 
 

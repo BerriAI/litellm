@@ -186,9 +186,13 @@ class AgentObjectPermission(TypedDict, total=False):
     mcp_auth_profiles: ReadOnly[Mapping[str, str] | None]
 
 
-def _refuse_account_map(permission: object) -> object:
-    if (as_str_mapping(permission) or {}).get("mcp_auth_profiles") is not None:
-        raise ValueError("mcp_auth_profiles can only be set on keys and teams")
+def _sent_account_map(permission: object) -> object:
+    sent: Final = as_str_mapping(permission)
+    if sent is None or "mcp_auth_profiles" not in sent:
+        return permission
+    from litellm.types.proxy.management_endpoints import request_base  # noqa: PLC0415  # cycle
+
+    request_base.parse_account_permission({"mcp_auth_profiles": sent["mcp_auth_profiles"]})
     return permission
 
 
@@ -267,7 +271,7 @@ class AgentConfig(TypedDict, total=False):
     agent_name: Required[str]
     agent_card_params: ReadOnly[AgentCard]
     litellm_params: dict[str, object]  # allow for any future litellm params
-    object_permission: Annotated[AgentObjectPermission, BeforeValidator(_refuse_account_map)]
+    object_permission: Annotated[AgentObjectPermission, BeforeValidator(_sent_account_map)]
     tpm_limit: int | None
     rpm_limit: int | None
     session_tpm_limit: int | None
@@ -285,7 +289,7 @@ class PatchAgentRequest(TypedDict, total=False):
     agent_name: str
     agent_card_params: AgentCard
     litellm_params: dict[str, object]
-    object_permission: Annotated[AgentObjectPermission, BeforeValidator(_refuse_account_map)]
+    object_permission: Annotated[AgentObjectPermission, BeforeValidator(_sent_account_map)]
     tpm_limit: int | None
     rpm_limit: int | None
     session_tpm_limit: int | None

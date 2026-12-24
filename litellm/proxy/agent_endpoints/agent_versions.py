@@ -19,7 +19,16 @@ from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, canonica
 from litellm.proxy.agent_endpoints.agent_transaction import transaction
 from litellm.proxy.agent_endpoints.change_refusal import ALREADY_DECIDED, Refused, UnreadableRevision
 from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
+from litellm.proxy.management_helpers.holder_permissions import (
+    PermissionEdit,
+    save_new_accounts,
+    save_permission_edit,
+)
+from litellm.proxy.management_helpers.object_permission_utils import invalidate_cached_object_permissions
 from litellm.proxy.utils import PrismaClient
+from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.table_repositories import AgentsRepository
 from litellm.types.agents import AgentResponse
 
 if TYPE_CHECKING:
@@ -325,8 +334,73 @@ async def save_version(
         await _append(tx, saved_id, version + 1, kind, actor, None if after is None else after.snapshot())
         return result
 
+    return await _committed(client, save)
+
+
+async def _committed(client: PrismaClient, save: Callable[[PrismaTransaction], Awaitable[T]]) -> T:
+    """``save`` in one transaction, announced after it."""
     async with announced_when_committed():
         outcome: Final = await transaction(client, save)
     if isinstance(outcome, Refused):
         raise HTTPException(status_code=outcome.status, detail=outcome.detail)
     return outcome
+
+
+async def _agent_is_gone(client: PrismaClient, agent_id: str | None) -> bool:
+    """False when the lookup itself fails, so the write's own error is the answer."""
+    try:
+        agents: Final = AgentsRepository(client, use_writer=True).table
+        return await agents.find_unique(where={"agent_id": agent_id}) is None
+    except Exception:  # noqa: BLE001  # only a proven absence turns a failed write into a 404
+        return False
+
+
+async def save_version_and_permission(
+    client: PrismaClient,
+    agent_id: str | None,
+    actor: str,
+    write: Callable[[PrismaClient], Awaitable[AgentResponse]],
+    permission: PermissionEdit | None,
+    new_accounts: Mapping[str, str] | None = None,
+) -> AgentResponse:
+    """``save_version`` of a save that also writes the agent's permission, in one transaction either way.
+
+    ``permission`` edits the row of an existing agent. ``new_accounts`` is the map of the row a new agent's save makes.
+    """
+    if permission is None and new_accounts is None:
+        return await save_version(client, agent_id, actor, write)
+
+    async def save_both(bound: PrismaClient) -> AgentResponse:
+        if permission is not None:  # first, so what ``write`` returns already shows it
+            async with bound.tx() as tx:
+                await save_permission_edit(cast("PrismaTransaction", tx), permission)  # cast-ok: an open transaction
+        saved: Final = await write(bound)
+        async with bound.tx() as tx:
+            made: Final = (saved.object_permission or {}).get("object_permission_id")
+            await save_new_accounts(cast("PrismaTransaction", tx), made, new_accounts)  # cast-ok: an open transaction
+        return saved
+
+    try:
+        result: Final = await (
+            save_version(client, agent_id, actor, save_both)
+            if change_requests_enabled()
+            else _committed(client, lambda tx: save_both(cast("PrismaClient", _InTransaction(tx))))  # cast-ok: as above
+        )
+    except Exception as failure:  # an agent deleted before a map's write is a 404
+        unavailable: Final = isinstance(failure, HTTPException) and failure.status_code == 503
+        named: Final = permission is not None and permission.names_accounts
+        if named and not unavailable and await _agent_is_gone(client, agent_id):
+            raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found") from None
+        raise
+
+    from litellm.proxy.proxy_server import user_api_key_cache
+
+    await invalidate_cached_object_permissions(  # the permission first
+        (
+            None if permission is None else permission.holder.permission_id,
+            (result.object_permission or {}).get("object_permission_id"),
+        ),
+        user_api_key_cache,
+    )
+    await evict_and_broadcast((AuthObject.agent_object_permission(result.agent_id).key,), user_api_key_cache)
+    return result

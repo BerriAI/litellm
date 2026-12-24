@@ -1,4 +1,4 @@
-"""Only keys and teams take an account map, and a refusal never repeats what was sent."""
+"""Only keys, teams and agents take an account map, and a refusal never repeats what was sent."""
 
 from collections.abc import Iterator, Mapping
 from typing import Final
@@ -8,7 +8,7 @@ from integration._support.auth_accounts import LICENSE, Cluster, account_cluster
 from integration._support.client import Gateway, Scenario
 from pydantic import JsonValue
 
-_WHO: Final = "mcp_auth_profiles can only be set on keys and teams"
+_WHO: Final = "mcp_auth_profiles can only be set on keys, teams and agents"
 _SHAPE: Final = "mcp_auth_profiles must map MCP server ids to account ids"
 
 

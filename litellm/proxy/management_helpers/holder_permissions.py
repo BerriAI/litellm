@@ -1,4 +1,4 @@
-"""The object permission of a key or team, and the MCP account it names for each server.
+"""The object permission of a key, team or agent, and the MCP account it names for each server.
 
 An endpoint plans an edit before it writes anything, saves it in its holder's transaction, and shows the maps
 on the way out. Prisma ignores ``mcp_auth_profiles``, so no other write can change a map. An account is never access.
@@ -44,6 +44,7 @@ from litellm.proxy.mcp_server.auth_profile_selection import select_auth_profile
 from litellm.proxy.mcp_server.stored_auth_profiles import load_auth_profiles
 from litellm.proxy.utils import query_raw_rows
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
+from litellm.types.agents import AgentResponse
 from litellm.types.mcp_server.auth_profile import RESERVED_PROFILE_ID, ClientCredentialsAuthProfile, StaticAuthProfile
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
@@ -59,19 +60,21 @@ if TYPE_CHECKING:
 # The same 30 s a team save already gets to wait for its organization; Prisma's default is 5 s.
 PERMISSION_SAVE_TX_TIMEOUT: Final = timedelta(seconds=30)
 
-HolderKind: TypeAlias = Literal["key", "team"]
+HolderKind: TypeAlias = Literal["key", "team", "agent"]
 
 _ACCOUNT_READERS: Final = (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
 _LOCK: Final[Mapping[HolderKind, LiteralString]] = MappingProxyType(
     {
         "key": 'SELECT object_permission_id FROM "LiteLLM_VerificationToken" WHERE token = $1 FOR UPDATE',
         "team": 'SELECT object_permission_id FROM "LiteLLM_TeamTable" WHERE team_id = $1 FOR UPDATE',
+        "agent": 'SELECT object_permission_id FROM "LiteLLM_AgentsTable" WHERE agent_id = $1 FOR UPDATE',
     }
 )
 _LINK: Final[Mapping[HolderKind, LiteralString]] = MappingProxyType(
     {
         "key": 'UPDATE "LiteLLM_VerificationToken" SET object_permission_id = $1 WHERE token = $2',
         "team": 'UPDATE "LiteLLM_TeamTable" SET object_permission_id = $1 WHERE team_id = $2',
+        "agent": 'UPDATE "LiteLLM_AgentsTable" SET object_permission_id = $1 WHERE agent_id = $2',
     }
 )
 
@@ -115,7 +118,7 @@ class _OnTransaction:
 
 @dataclass(frozen=True, slots=True)
 class PermissionHolder:
-    """A key or team. ``id`` is None until its row exists."""
+    """A key, team or agent. ``id`` is None until its row exists."""
 
     kind: HolderKind
     id: str | None = None
@@ -373,6 +376,8 @@ async def _shown_maps(
 def _permission_id(holder: object) -> object:
     if isinstance(holder, LiteLLM_TeamTable):
         return holder.object_permission_id
+    if isinstance(holder, AgentResponse):
+        return (holder.object_permission or {}).get("object_permission_id")
     if isinstance(holder, UserAPIKeyAuth):
         return None if holder.object_permission is None else holder.object_permission.object_permission_id
     info: Final = as_str_mapping(holder)
@@ -424,6 +429,10 @@ def _with_shown_map(
     if isinstance(holder, LiteLLM_TeamTable):
         row: Final = team_permissions.get(identity)
         return holder if row is None else holder.model_copy(update={"object_permission": row})
+    if isinstance(holder, AgentResponse):
+        return holder.model_copy(
+            update={"object_permission": {**(holder.object_permission or {}), "mcp_auth_profiles": maps[identity]}}
+        )
     if isinstance(holder, UserAPIKeyAuth) and holder.object_permission is not None:
         permission: Final = holder.object_permission.model_copy(update={"mcp_auth_profiles": maps[identity]})
         return holder.model_copy(update={"object_permission": permission})
@@ -481,6 +490,12 @@ async def _shown_on(
 
 @overload
 async def show_saved_accounts(
+    client: "PrismaClient", caller: UserAPIKeyAuth, request: _Request, answer: AgentResponse
+) -> AgentResponse: ...
+
+
+@overload
+async def show_saved_accounts(
     client: "PrismaClient", caller: UserAPIKeyAuth, request: _Request, answer: Mapping[str, object]
 ) -> Mapping[str, object]: ...
 
@@ -497,7 +512,7 @@ async def show_saved_accounts(
     """A write's answer, showing the map when the request named accounts. Read on the writer, just written."""
     if isinstance(requested_assignment(request), KeepAssignment):
         return answer
-    if not isinstance(answer, BaseModel):
+    if not isinstance(answer, BaseModel) or isinstance(answer, AgentResponse):
         (shown,) = await _shown_on(client, caller, (answer,), use_writer=True)
         return shown
     # A written team row carries neither its permission nor the type the reads show maps on.

@@ -51,7 +51,7 @@ from litellm.proxy.agent_endpoints.agent_search import (
     global_agent_search_index,
     search_agents,
 )
-from litellm.proxy.agent_endpoints.agent_versions import save_version
+from litellm.proxy.agent_endpoints.agent_versions import save_version, save_version_and_permission
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
     AgentRequestHandler,
     UnrestrictedAgentAccess,
@@ -72,6 +72,13 @@ from litellm.proxy.agent_endpoints.managed_identity import is_unchanged_active_i
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
+from litellm.proxy.management_helpers.holder_permissions import (
+    PermissionHolder,
+    plan_new_accounts,
+    plan_permission_edit,
+    show_accounts,
+    show_saved_accounts,
+)
 from litellm.proxy.mcp_server.ui_session_utils import is_ui_session_credential
 from litellm.proxy.utils import PrismaClient, get_custom_url
 from litellm.repositories.chunked_in import find_many_in
@@ -536,10 +543,11 @@ async def get_agents(
             is_admin=is_admin,
             request_base_url=str(request.base_url),
         )
+        shown: Final = await show_accounts(prisma_client, user_api_key_dict, returned_agents)
 
         if query is None:
-            return returned_agents
-        return await _rank_agents_by_query(query, returned_agents, top_k, user_api_key_dict)
+            return shown
+        return await _rank_agents_by_query(query, shown, top_k, user_api_key_dict)
     except HTTPException:
         raise
     except Exception as e:
@@ -731,6 +739,9 @@ async def create_agent(
                 status_code=400,
                 detail=f"Agent with name {request.get('agent_name')} already exists",
             )
+        new_accounts: Final = await plan_new_accounts(
+            prisma_client, user_api_key_dict, request.get("object_permission")
+        )
 
         # Apply the LiteLLM-fronting merge only when the admin actually
         # provided an agent card. Plain chat/LLM agents register without
@@ -752,13 +763,15 @@ async def create_agent(
             )
             agent_to_create = {**request, "agent_card_params": merged_card}
 
-        result: Final = await save_version(
+        result: Final = await save_version_and_permission(
             prisma_client,
             new_agent_id,
             created_by,
             lambda client: AGENT_REGISTRY.add_agent_to_db(
                 agent=agent_to_create, prisma_client=client, created_by=created_by, agent_id=new_agent_id
             ),
+            None,
+            new_accounts,
         )
 
         agent_name: Final = result.agent_name
@@ -776,7 +789,7 @@ async def create_agent(
         # The caller is a proxy admin (enforced above); litellm_params
         # secrets are still never echoed back in the response.
         return _redact_sensitive_agent_fields(
-            (result,),
+            (await show_saved_accounts(prisma_client, user_api_key_dict, request.get("object_permission"), result),),
             is_admin=True,
             request_base_url=str(http_request.base_url),
         )[0]
@@ -887,7 +900,7 @@ async def get_agent_by_id(
             request_base_url=str(request.base_url),
         )[0]
 
-        return agent
+        return (await show_accounts(prisma_client, user_api_key_dict, (agent,)))[0]
     except HTTPException:
         raise
     except Exception as e:
@@ -961,6 +974,14 @@ async def update_agent(
         )
         reject_legacy_identity(request.get("litellm_params"))
 
+        permission: Final = await plan_permission_edit(
+            prisma_client,
+            user_api_key_dict,
+            PermissionHolder("agent", agent_id, existing_agent.get("object_permission_id")),
+            request.get("object_permission"),
+            request.get("object_permission"),
+        )
+
         # Get the user ID from the API key auth
         updated_by: Final = user_api_key_dict.user_id or "unknown"
 
@@ -985,13 +1006,16 @@ async def update_agent(
             )
             agent_to_update = {**base_request, "agent_card_params": merged_card}
 
-        result: Final = await save_version(
+        unpermitted: Final = agent_to_update.copy()
+        unpermitted.pop("object_permission", None)  # saved by ``permission``
+        result: Final = await save_version_and_permission(
             prisma_client,
             agent_id,
             updated_by,
             lambda client: AGENT_REGISTRY.update_agent_in_db(
-                agent_id=agent_id, agent=agent_to_update, prisma_client=client, updated_by=updated_by
+                agent_id=agent_id, agent=unpermitted, prisma_client=client, updated_by=updated_by
             ),
+            permission,
         )
 
         # deregister in memory
@@ -1004,7 +1028,7 @@ async def update_agent(
         )
 
         return _redact_sensitive_agent_fields(
-            (result,),
+            (await show_saved_accounts(prisma_client, user_api_key_dict, request.get("object_permission"), result),),
             is_admin=True,
             request_base_url=str(http_request.base_url),
         )[0]
@@ -1081,6 +1105,14 @@ async def patch_agent(
         )
         reject_legacy_identity(request.get("litellm_params"))
 
+        permission: Final = await plan_permission_edit(
+            prisma_client,
+            user_api_key_dict,
+            PermissionHolder("agent", agent_id, existing_agent.get("object_permission_id")),
+            request.get("object_permission"),
+            request.get("object_permission"),
+        )
+
         # Get the user ID from the API key auth
         updated_by: Final = user_api_key_dict.user_id or "unknown"
 
@@ -1106,13 +1138,16 @@ async def patch_agent(
             )
             patch_payload = {**base_patch, "agent_card_params": merged_card}
 
-        result: Final = await save_version(
+        unpermitted: Final = patch_payload.copy()
+        unpermitted.pop("object_permission", None)  # saved by ``permission``
+        result: Final = await save_version_and_permission(
             prisma_client,
             agent_id,
             updated_by,
             lambda client: AGENT_REGISTRY.patch_agent_in_db(
-                agent_id=agent_id, agent=patch_payload, prisma_client=client, updated_by=updated_by
+                agent_id=agent_id, agent=unpermitted, prisma_client=client, updated_by=updated_by
             ),
+            permission,
         )
 
         # deregister in memory
@@ -1125,7 +1160,7 @@ async def patch_agent(
         )
 
         return _redact_sensitive_agent_fields(
-            (result,),
+            (await show_saved_accounts(prisma_client, user_api_key_dict, request.get("object_permission"), result),),
             is_admin=True,
             request_base_url=str(http_request.base_url),
         )[0]
