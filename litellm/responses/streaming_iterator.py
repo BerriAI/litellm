@@ -2763,6 +2763,17 @@ def _connection_model_group(litellm_metadata: Mapping[str, object]) -> str | Non
     return model_group if isinstance(model_group, str) else None
 
 
+def _files_copied_to(
+    model_file_id_mapping: Mapping[str, Mapping[str, str]], model_info: object
+) -> Mapping[str, Mapping[str, str]]:
+    model_id: Final = (as_str_mapping(model_info) or {}).get("id")
+    return {
+        file_id: dict(provider_file_ids)
+        for file_id, provider_file_ids in model_file_id_mapping.items()
+        if isinstance(model_id, str) and model_id in provider_file_ids
+    }
+
+
 async def _enforce_frame_project_quota(
     quota_callbacks: Sequence[ProjectQuotaCallback],
     user_api_key_dict: UserAPIKeyAuth | None,
@@ -4829,10 +4840,9 @@ class ManagedResponsesWebSocketHandler:
         self._apply_history(call_kwargs, previous_response_id, current_messages, prior_history)
         self._inject_credentials(call_kwargs, model=model)
         self._model_file_id_mapping = MappingProxyType({**self._model_file_id_mapping, **guarded.model_file_id_mapping})
-        if self._model_file_id_mapping:
-            call_kwargs["model_file_id_mapping"] = {
-                file_id: dict(provider_file_ids) for file_id, provider_file_ids in self._model_file_id_mapping.items()
-            }
+        own_copies: Final = _files_copied_to(self._model_file_id_mapping, self.extra_kwargs.get("model_info"))
+        if own_copies:
+            call_kwargs["model_file_id_mapping"] = own_copies
         if guarded.guardrail_information:
             call_kwargs["litellm_metadata"] = self._metadata_with_turn_guardrails(
                 call_kwargs.get("litellm_metadata"), guarded.guardrail_information

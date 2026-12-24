@@ -724,17 +724,36 @@ class TestManagedWebSocketHandlerIntegration:
             .decode()
             .rstrip("=")
         )
+        uploaded_for_a_only: Final = (
+            base64.urlsafe_b64encode(
+                b"litellm_proxy:application/pdf;unified_id,owned-too;target_model_names,a"
+                b";llm_output_file_id,other-file-on-a;llm_output_file_model_id,deployment-a"
+            )
+            .decode()
+            .rstrip("=")
+        )
         provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
             side_effect=[_provider_turn_answering(()), _provider_turn_answering(())]
         )
 
         async def guard(frame: str) -> GuardedResponsesWsFrame:
-            mapping: Final = {managed_file_id: {"deployment-a": "file-on-a", "deployment-b": "file-on-b"}}
+            mapping: Final = {
+                managed_file_id: {"deployment-a": "file-on-a", "deployment-b": "file-on-b"},
+                uploaded_for_a_only: {"deployment-a": "other-file-on-a"},
+            }
             return GuardedResponsesWsFrame(frame=frame, model_file_id_mapping=mapping if managed_file_id in frame else {})
 
         file_turn: Final = {
             "type": "response.create",
-            "input": [{"role": "user", "content": [{"type": "input_file", "file_id": managed_file_id}]}],
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_file", "file_id": managed_file_id},
+                        {"type": "input_file", "file_id": uploaded_for_a_only},
+                    ],
+                }
+            ],
         }
         await _relay_turns_to(
             monkeypatch,
@@ -752,7 +771,7 @@ class TestManagedWebSocketHandlerIntegration:
         )
 
         sent_file_ids: Final = [tuple(_input_file_ids(call.request)) for call in provider.calls]
-        assert sent_file_ids == [("file-on-b",), ("file-on-b",)]
+        assert sent_file_ids == [("file-on-b", "other-file-on-a"), ("file-on-b", "other-file-on-a")]
 
     @pytest.mark.asyncio
     async def test_next_turn_leaves_out_items_no_later_turn_answers(
