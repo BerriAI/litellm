@@ -90,6 +90,31 @@ def test_none_thinking_mode_survives_tool_results_without_thinking_blocks(
     assert "output_config" not in result["additionalModelRequestFields"]
 
 
+@pytest.mark.parametrize(
+    ("model", "drop_params", "sent_thinking"),
+    [
+        pytest.param("us.anthropic.claude-sonnet-5-6", True, None, id="dropped on sonnet 5.6"),
+        pytest.param("us.anthropic.claude-haiku-5-5", True, {"type": "disabled"}, id="disabled on haiku 5.5"),
+        pytest.param("us.anthropic.claude-sonnet-5-5", True, {"type": "between_tools"}, id="kept on sonnet 5.5"),
+        pytest.param("us.anthropic.claude-sonnet-5-6", False, {"type": "between_tools"}, id="kept without drop"),
+    ],
+)
+def test_between_tools_thinking_the_model_rejects_follows_drop_params(
+    monkeypatch: pytest.MonkeyPatch, model: str, drop_params: bool, sent_thinking: dict[str, str] | None
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonConverseConfig()
+    optional_params: Final = config.map_openai_params({"thinking": {"type": "between_tools"}}, {}, model, drop_params)
+    result: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={"drop_params": drop_params},
+        headers={},
+    )
+    assert result.get("additionalModelRequestFields", {}).get("thinking") == sent_thinking
+
+
 def test_transform_usage():
     usage = ConverseTokenUsageBlock(
         **{

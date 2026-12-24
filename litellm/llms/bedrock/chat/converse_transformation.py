@@ -3112,6 +3112,7 @@ class AmazonConverseConfig(BaseConfig):
             model=model,
             optional_params=optional_params,
             custom_llm_provider="bedrock",
+            drop_params=drop_params,
         )
 
         # Prepare and separate parameters

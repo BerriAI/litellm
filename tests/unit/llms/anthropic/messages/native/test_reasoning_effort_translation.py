@@ -560,3 +560,27 @@ def test_disabled_thinking_becomes_between_tools_or_is_omitted_messages(
     )
 
     assert result.get("thinking") == expected
+
+
+@pytest.mark.parametrize(
+    "model, drop_params, expected",
+    [
+        ("claude-sonnet-5-6", True, None),
+        ("claude-haiku-5-5", True, {"type": "disabled"}),
+        ("claude-sonnet-5-5", True, {"type": "between_tools"}),
+        ("claude-sonnet-5-6", False, {"type": "between_tools"}),
+    ],
+)
+def test_between_tools_thinking_the_model_rejects_follows_drop_params_messages(
+    local_model_cost_map, model, drop_params, expected, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    result = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "thinking": {"type": "between_tools"}},
+        litellm_params=GenericLiteLLMParams(drop_params=drop_params),
+        headers={},
+    )
+
+    assert result.get("thinking") == expected

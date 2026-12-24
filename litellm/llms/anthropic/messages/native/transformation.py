@@ -898,6 +898,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             optional_params=anthropic_messages_optional_request_params,
             custom_llm_provider=self._resolved_provider,
             deployment_capabilities=self._deployment_thinking_capabilities,
+            drop_params=thinking_drop_params,
         )
         dropped_budget: Final = AnthropicModelInfo.translate_legacy_thinking_for_adaptive_model_silently(
             model=model,

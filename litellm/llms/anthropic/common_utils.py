@@ -129,6 +129,11 @@ DROP_DISABLED_THINKING_WARNING: Final = (
     "disabled (the alternative is a provider 400). The model will still think adaptively, its response can contain "
     "thinking blocks, and those thinking tokens are billed as output tokens."
 )
+DROP_BETWEEN_TOOLS_THINKING_WARNING: Final = (
+    "Dropping `thinking={'type': 'between_tools'}` for model=%s (drop_params=True): the model does not support it, "
+    "so the provider would answer 400. LiteLLM sends `disabled` instead when the model can turn thinking off, and "
+    "otherwise the model thinks the way it does by default."
+)
 DROP_SERVER_SIDE_FALLBACK_BETA_WARNING: Final = (
     "Dropping the %s beta for model=%s (drop_params=True): neither its model_info nor the model cost map lists "
     "server-side fallback support for it. Set model_info.supports_server_side_fallback: true on a deployment whose "
@@ -1541,15 +1546,54 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         )
 
     @staticmethod
+    def _drop_unsupported_between_tools_thinking(
+        model: str,
+        optional_params: MutableMapping[str, object],  # mutable-ok: in-place out-param, as in map_disabled_thinking
+        custom_llm_provider: str,
+        deployment_capabilities: Container[str],
+        drop_params: bool,
+    ) -> None:
+        if not (drop_params or litellm.drop_params):
+            return
+        if "supports_between_tools_thinking" in deployment_capabilities or AnthropicModelInfo.supports_model_capability(
+            model, "supports_between_tools_thinking", custom_llm_provider
+        ):
+            return
+        litellm.verbose_logger.warning(DROP_BETWEEN_TOOLS_THINKING_WARNING, model)
+        if "thinking_always_on" not in deployment_capabilities and AnthropicModelInfo.thinks_unless_disabled(
+            model, custom_llm_provider
+        ):
+            optional_params["thinking"] = AnthropicThinkingParam(type="disabled")  # rebind-ok: in-place out-param
+            return
+        optional_params.pop("thinking", None)
+
+    @staticmethod
     def map_disabled_thinking(
         model: str,
         optional_params: MutableMapping[str, object],  # mutable-ok: in-place out-param, as in _maybe_drop_speed_param
         custom_llm_provider: str,
         deployment_capabilities: Container[str] = frozenset(),
+        drop_params: bool = False,
     ) -> None:
-        thinking: Final = optional_params.get("thinking")
-        if not isinstance(thinking, dict) or thinking.get("type") != "disabled":
-            return
+        match optional_params.get("thinking"):
+            case {"type": "between_tools"}:
+                AnthropicModelInfo._drop_unsupported_between_tools_thinking(
+                    model, optional_params, custom_llm_provider, deployment_capabilities, drop_params
+                )
+            case {"type": "disabled"}:
+                AnthropicModelInfo._map_disabled_thinking_on_always_on_model(
+                    model, optional_params, custom_llm_provider, deployment_capabilities
+                )
+            case _:
+                return
+
+    @staticmethod
+    def _map_disabled_thinking_on_always_on_model(
+        model: str,
+        optional_params: MutableMapping[str, object],  # mutable-ok: in-place out-param, as in map_disabled_thinking
+        custom_llm_provider: str,
+        deployment_capabilities: Container[str],
+    ) -> None:
         if "thinking_always_on" not in deployment_capabilities and not AnthropicModelInfo._is_always_on_thinking_model(
             model, custom_llm_provider
         ):

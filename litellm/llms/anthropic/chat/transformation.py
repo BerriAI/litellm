@@ -3133,6 +3133,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             model=model,
             optional_params=optional_params,
             custom_llm_provider=self._resolved_provider,
+            drop_params=drop_params,
         )
         if drop_params and disables_thinking(requested_thinking):
             drop_clear_thinking_edits_for_model(thinking_params, model, self._resolved_provider)
