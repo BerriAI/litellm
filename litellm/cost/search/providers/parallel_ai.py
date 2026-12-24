@@ -83,8 +83,16 @@ def parallel_ai_search_cost(
     optional_params: Mapping[str, object],
     usage: Sequence[Mapping[str, object]] | None,
 ) -> float:
-    request_cost: Final = _request_cost(_effective_mode(optional_params))
+    from litellm.cost.shared.rust_routes import rust_parallel_ai_search_cost
+
+    mode: Final = _effective_mode(optional_params)
     request_count_from_usage: Final = _usage_count(usage, "sku_search") if usage is not None else None
     request_count: Final = request_count_from_usage if request_count_from_usage is not None else 1
     additional_results: Final = _additional_results(optional_params, usage)
+    rust_priced: Final = rust_parallel_ai_search_cost(
+        mode, request_count, additional_results, PARALLEL_AI_ADDITIONAL_RESULT_COST
+    )
+    if rust_priced is not None:
+        return rust_priced[0]
+    request_cost: Final = _request_cost(mode)
     return request_count * request_cost + additional_results * PARALLEL_AI_ADDITIONAL_RESULT_COST

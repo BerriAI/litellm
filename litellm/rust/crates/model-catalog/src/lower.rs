@@ -61,7 +61,7 @@ impl BilledPrices {
 /// - A row whose token tiers price input is `Tiered`. The flat text token prices the tiers replace
 ///   are dropped from `tiers`, and a tier's missing cache and reasoning rates are that tier's
 ///   input and output rate
-/// - Result tiers are left out, the search calculator prices them
+/// - Result tiers are kept beside the flat prices, the search calculator picks one by the result count
 /// - A modality input token price Python could not parse is 0, where a missing one borrows the text rate
 /// - Any other contradiction keeps the price read first
 pub fn billed_prices(wire: &EntryWire) -> BilledPrices {
@@ -181,7 +181,7 @@ fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, 
             let (rates, registered_text_output_from) = tier_prices(wire, &mut problems);
             (with_tier_fallbacks(rates), registered_text_output_from)
         }
-        Tiers::Unread => (Vec::new(), None),
+        Tiers::Unread => (result_tier_prices(wire), None),
     };
     let sourced = flat_prices(flat)
         .chain(tiered)
@@ -200,6 +200,21 @@ fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, 
             .with_registered_text_output_from(registered_text_output_from),
         problems,
     )
+}
+
+/// The result tiers of a search row, which no prompt size picks: the search calculator reads them whatever the
+/// token reading of the row. A row that mixes them with token tiers lists none
+fn result_tier_prices(wire: &EntryWire) -> Vec<Sourced> {
+    let only_result_tiers = wire
+        .tier_rows
+        .iter()
+        .flatten()
+        .all(|row| row.range.is_none() && row.max_results_range.is_some());
+    if only_result_tiers {
+        tier_prices(wire, &mut Vec::new()).0
+    } else {
+        Vec::new()
+    }
 }
 
 /// Python fills a tier's missing cache-read and cache-write rates with that tier's input rate and its
@@ -1150,7 +1165,7 @@ mod tests {
         "input_cost_per_token": 5e-6,
         "cache_read_input_token_cost": 1e-6,
         "tiered_pricing": [{"max_results_range": [0, 25], "input_cost_per_query": 1e-3}]
-    }), 2)]
+    }), 3)]
     #[case::a_ladder_the_catalog_rejects_still_prices(json!({
         "tiered_pricing": [
             {"range": [0, 128000], "input_cost_per_token": 1e-6},
@@ -1247,13 +1262,24 @@ mod tests {
     }
 
     #[rstest]
-    fn billing_leaves_result_tiers_to_the_search_calculator() {
+    fn billing_keeps_result_tiers_for_the_search_calculator() {
         let billed = billed_wire(json!({"tiered_pricing": [
             {"max_results_range": [0, 25], "input_cost_per_query": 5e-3},
             {"max_results_range": [26, 100], "input_cost_per_query": 2.5e-2}
         ]}));
 
-        assert_eq!(rates(billed.for_prompt(1)), []);
+        let query = |over| {
+            Meter::Input(InputUnit::Query {
+                over_results: NonZeroU64::new(over),
+            })
+        };
+        assert_eq!(
+            rates(billed.for_prompt(1)),
+            [
+                (query(0), Band::Base, 5e-3),
+                (query(25), Band::Base, 2.5e-2)
+            ]
+        );
     }
 
     #[rstest]

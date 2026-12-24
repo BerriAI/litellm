@@ -4,20 +4,20 @@ import pytest
 
 import litellm
 from litellm.cost.shared.rust_routes import (
-    rust_ocr_batch_cost,
-    rust_ocr_cost,
     rust_azure_assistant_tools_cost,
     rust_guardrail_cost_by_unit,
     rust_image_cost,
     rust_image_tool_token_cost,
-    rust_returned_image_cost,
-    rust_vector_store_search_cost,
+    rust_ocr_batch_cost,
+    rust_ocr_cost,
     rust_rerank_cost,
+    rust_returned_image_cost,
     rust_search_cost,
     rust_session_meter_cost,
     rust_speech_cost,
     rust_token_kind_cost,
     rust_transcription_cost,
+    rust_vector_store_search_cost,
     rust_video_cost,
 )
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
@@ -82,12 +82,23 @@ def test_transcription_bills_the_billed_seconds_at_the_rows_second_price() -> No
 def test_search_bills_each_query_at_the_rows_query_price() -> None:
     query_price: Final = litellm.model_cost["tavily/search"]["input_cost_per_query"]
 
-    assert rust_search_cost("tavily/search", "tavily", 2, None) == (pytest.approx(2 * query_price), 0.0)
+    assert rust_search_cost("tavily/search", "tavily", 2, 10) == (pytest.approx(2 * query_price), 0.0)
+
+
+@pytest.mark.parametrize(("max_results", "tier"), [(10, 0), (25, 0), (26, 1), (500, 1)])
+def test_search_bills_the_result_tier_max_results_falls_in(max_results: int, tier: int) -> None:
+    tier_price: Final = litellm.model_cost["exa_ai/search"]["tiered_pricing"][tier]["input_cost_per_query"]
+
+    assert rust_search_cost("exa_ai/search", "exa_ai", 2, max_results) == (2 * tier_price, 0.0)
+
+
+def test_search_below_one_result_is_left_to_python() -> None:
+    assert rust_search_cost("firecrawl/search", "firecrawl", 1, 0) is None
 
 
 @pytest.mark.parametrize("provider", ["parallel_ai", "litellm_proxy"])
 def test_search_on_a_provider_priced_from_its_own_usage_is_left_to_python(provider: str) -> None:
-    assert rust_search_cost(f"{provider}/search", provider, 1, None) is None
+    assert rust_search_cost(f"{provider}/search", provider, 1, 10) is None
 
 
 def test_video_bills_generated_seconds_at_the_rows_second_price() -> None:

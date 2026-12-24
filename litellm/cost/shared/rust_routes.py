@@ -190,13 +190,48 @@ def rust_search_cost(
 ) -> tuple[float, float] | None:
     if custom_llm_provider in {"parallel_ai", "litellm_proxy"}:
         return None
-    if max_results is not None and (not isinstance(max_results, int) or isinstance(max_results, bool)):
+    # a lowered tier ladder does not keep where its first tier starts, which decides a count below 1
+    if not isinstance(max_results, int) or isinstance(max_results, bool) or max_results < 1:
         return None
     return _split(
         price_query(
             "search",
             _header(pricing_model, custom_llm_provider),
-            {"queries": number_of_queries, "max_results": 10 if max_results is None else max_results},
+            {"queries": number_of_queries, "max_results": max_results},
+        )
+    )
+
+
+def rust_configured_search_cost(
+    model: str, custom_llm_provider: str | None, number_of_queries: int, cost_per_query: float
+) -> tuple[float, float] | None:
+    """A search on a deployment that sets its own ``input_cost_per_query``, which wins over every row."""
+    if not custom_llm_provider or custom_llm_provider == "parallel_ai":
+        return None
+    return _split(
+        price_query(
+            "search",
+            _header(model, custom_llm_provider),
+            {"queries": number_of_queries, "configured_cost_per_query": cost_per_query},
+        )
+    )
+
+
+def rust_parallel_ai_search_cost(
+    mode: str, searches: int, additional_results: int, additional_result_price: float
+) -> tuple[float, float] | None:
+    """Parallel AI's search cost: its searches at the price of the row its mode names, and each result past the
+    included ones at ``additional_result_price``."""
+    return _split(
+        price_query(
+            "search",
+            _header("parallel_ai/search", "parallel_ai"),
+            {
+                "queries": searches,
+                "additional_results": additional_results,
+                "mode": mode,
+                "additional_result_default": additional_result_price,
+            },
         )
     )
 

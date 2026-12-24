@@ -23,7 +23,7 @@ from litellm.cost.chat.providers import xai as xai_pricing
 from litellm.cost.decisions.calculator import decisions_cost
 from litellm.cost.ocr.calculator import OCRPricing, ocr_cost
 from litellm.cost.rerank.calculator import rerank_cost
-from litellm.cost.search.calculator import search_pricing_model, search_provider_cost_per_query
+from litellm.cost.search.calculator import search_provider_cost_per_query
 from litellm.cost.shared.constants import RERANK_CALL_TYPES as _RERANK_CALL_TYPES
 from litellm.cost.shared.constants import SPEECH_CALL_TYPES as _SPEECH_CALL_TYPES
 from litellm.cost.shared.constants import TRANSCRIPTION_CALL_TYPES as _TRANSCRIPTION_CALL_TYPES
@@ -44,7 +44,6 @@ from litellm.cost.shared.model_resolution import bedrock_pricing_info as _bedroc
 from litellm.cost.shared.rust_routes import (
     rust_ocr_cost,
     rust_rerank_cost,
-    rust_search_cost,
     rust_speech_cost,
     rust_token_kind_cost,
     rust_transcription_cost,
@@ -61,7 +60,6 @@ from litellm.cost.transcription.calculator import (
 from litellm.cost.transcription.providers.groq import transcription_billed_duration
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
 from litellm.litellm_core_utils.core_helpers import (
-    as_str_mapping,
     claude_subscription_covers_cost,
     claude_subscription_usage,
 )
@@ -635,19 +633,6 @@ def _rust_call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
             return rust_ocr_cost(call.model, call.custom_llm_provider, call.response, call.custom_model_info)
         case "transcription" | "atranscription":
             return _rust_transcription_cost(call)
-        case "search" | "asearch":
-            hidden_params: Final = as_str_mapping(getattr(call.response, "_hidden_params", None)) or {}
-            return rust_search_cost(
-                search_pricing_model(
-                    call.model,
-                    call.custom_llm_provider,
-                    hidden_params,
-                    call.response if isinstance(call.response, SearchResponse) else None,
-                ),
-                call.custom_llm_provider,
-                call.number_of_queries or 1,
-                hidden_params.get("max_results"),
-            )
         case "retrieve_batch" | "aretrieve_batch":
             return rust_token_kind_cost(
                 "batch_line",

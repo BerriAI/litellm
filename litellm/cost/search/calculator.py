@@ -15,6 +15,7 @@ from litellm import verbose_logger
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE, NO_HIDDEN_VALUE, SupportsGetWithDefault
 from litellm.cost.shared.model_resolution import configured_search_cost_per_query
 from litellm.cost.shared.response_costs import adjusted_stored_cost, model_is_none_error
+from litellm.cost.shared.rust_routes import rust_configured_search_cost, rust_search_cost
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_attributes
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.llms.base_llm.search.transformation import SearchResponse
@@ -136,10 +137,17 @@ def search_provider_cost_per_query(
 
         return (litellm_proxy_search_cost(optional_params), 0.0)
 
-    model_info: Final = get_model_info(
-        model=search_pricing_model(model, custom_llm_provider, optional_params, search_response),
-        custom_llm_provider=custom_llm_provider,
+    pricing_model: Final = search_pricing_model(model, custom_llm_provider, optional_params, search_response)
+    rust_priced: Final = (
+        rust_search_cost(
+            pricing_model, custom_llm_provider, number_of_queries, (optional_params or {}).get("max_results", 10)
+        )
+        if custom_llm_provider
+        else None
     )
+    if rust_priced is not None:
+        return rust_priced
+    model_info: Final = get_model_info(model=pricing_model, custom_llm_provider=custom_llm_provider)
 
     # Check for tiered pricing (e.g., Exa AI based on max_results)
     tiered_pricing: Final = model_info.get("tiered_pricing")
@@ -199,7 +207,10 @@ def _priced_search_cost(
     number_of_queries: Final = _number_of_queries(optional_params)
     search_model: Final = f"{custom_llm_provider}/search" if custom_llm_provider and "/" not in model else model
     query_cost, output_cost = (
-        (number_of_queries * configured_cost_per_query, 0.0)
+        (
+            rust_configured_search_cost(search_model, custom_llm_provider, number_of_queries, configured_cost_per_query)
+            or (number_of_queries * configured_cost_per_query, 0.0)
+        )
         if configured_cost_per_query is not None
         else search_provider_cost_per_query(
             model=search_model,

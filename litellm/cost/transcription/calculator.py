@@ -113,7 +113,11 @@ def deployment_row_transcription_cost(
         or row.get("tiered_pricing") is not None
     )
     if prices_tokens and transcription_reports_tokens(usage):
-        return generic_cost_per_token(
+        from litellm.cost.shared.rust_routes import rust_token_kind_cost
+
+        return rust_token_kind_cost(
+            "generic_tokens", model, custom_llm_provider, usage, service_tier, data_residency, None, row=dict(row)
+        ) or generic_cost_per_token(
             model=model,
             usage=usage,
             custom_llm_provider=custom_llm_provider,
