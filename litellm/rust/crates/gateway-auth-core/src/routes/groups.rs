@@ -233,7 +233,7 @@ pub fn is_raw_provider_fine_tuning_job_route(route: &str) -> bool {
         .is_some_and(|decoded| decoded.starts_with(MANAGED_ID_PREFIX))
 }
 
-/// `public_routes_reaching_route`: [`grants_route`], and a `public_routes` entry narrower than `/*`
+/// `RouteChecks.public_routes_grant`: [`grants_route`], and a `public_routes` entry narrower than `/*`
 /// (`/models*`, `/models/*`, `/model*`) never makes unversioned Gemini inference keyless.
 pub fn grants_public_route(route: &str, public_route: &str) -> bool {
     (!is_gemini_action(route, UNVERSIONED_MODELS_ROUTE)
