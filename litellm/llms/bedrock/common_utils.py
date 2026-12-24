@@ -2195,6 +2195,16 @@ def bedrock_supports_resumption(model: str, model_info: Mapping[str, object] | N
     return AnthropicModelInfo.supports_model_capability(model, "bedrock_supports_resumption", "bedrock")
 
 
+def targets_govcloud(model: str, aws_region_name: object) -> bool:
+    """AWS GovCloud serves no resumption beta, whatever the model: true when the model id names a
+    GovCloud region, profile, or ARN, or the deployment's ``aws_region_name`` is one."""
+    region, model_id = split_bedrock_region_path(model)
+    named_region: Final = aws_region_name if isinstance(aws_region_name, str) else None
+    return any(
+        candidate is not None and candidate.startswith("us-gov") for candidate in (named_region, region)
+    ) or model_id.startswith(("us-gov.", "arn:aws-us-gov:"))
+
+
 def bedrock_supports_per_turn_effort(model: str, litellm_params: object) -> bool:
     from litellm.llms.anthropic.common_utils import supports_per_turn_effort
     from litellm.utils import deployment_base_model

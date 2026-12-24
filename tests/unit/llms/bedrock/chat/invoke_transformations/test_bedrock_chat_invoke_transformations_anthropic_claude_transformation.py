@@ -1,9 +1,11 @@
-import asyncio, base64, importlib
+import asyncio
+import base64
 import copy
+import importlib
 import json
 import uuid
-from types import MappingProxyType, SimpleNamespace
 from collections.abc import Callable, Mapping
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -1341,15 +1343,51 @@ def test_bedrock_chat_invoke_sends_the_resumption_beta_only_where_the_model_serv
 def test_bedrock_chat_invoke_sends_the_resumption_beta_for_fields_passed_in_extra_body(
     local_model_cost_map, local_beta_headers_config
 ) -> None:
-    result: Final = AmazonAnthropicClaudeConfig().transform_request(
+    config: Final = AmazonAnthropicClaudeConfig()
+    request: Final = config.transform_request(
         model="us.anthropic.claude-haiku-5-5",
         messages=[{"role": "user", "content": "Reply with OK"}],
-        optional_params={"max_tokens": 64, "extra_body": {"resumption": {"type": "enabled"}}},
+        optional_params={"max_tokens": 64},
         litellm_params={},
         headers={},
     )
 
-    assert "resumption-2026-10-08" in result.get("anthropic_beta", [])
+    sent: Final = {
+        **request,
+        **config.transform_extra_body(
+            extra_body={"resumption": {"type": "enabled"}},
+            request=request,
+            model="us.anthropic.claude-haiku-5-5",
+            litellm_params={},
+        ),
+    }
+
+    assert sent["resumption"] == {"type": "enabled"}
+    assert "resumption-2026-10-08" in sent["anthropic_beta"]
+
+
+@pytest.mark.parametrize(
+    ("model", "litellm_params", "kept"),
+    (
+        ("us.anthropic.claude-sonnet-5-6", {"drop_params": True}, False),
+        ("us.anthropic.claude-sonnet-5-6", {}, True),
+        ("us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0", {"drop_params": True}, False),
+        ("us.anthropic.claude-haiku-5-5", {"drop_params": True}, True),
+    ),
+    ids=("unserved_drop_params", "unserved_sent_as_is", "govcloud_drop_params", "served"),
+)
+def test_bedrock_chat_invoke_drops_unserved_resumption_fields_only_under_drop_params(
+    local_model_cost_map, local_beta_headers_config, model: str, litellm_params: dict[str, object], kept: bool
+) -> None:
+    result: Final = AmazonAnthropicClaudeConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Reply with OK"}],
+        optional_params={"max_tokens": 64, "resumption": {"type": "enabled"}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert ("resumption" in result) is kept
 
 
 def test_bedrock_chat_invoke_preserves_display_when_translating_legacy_thinking(

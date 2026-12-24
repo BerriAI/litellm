@@ -9,6 +9,7 @@ from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers
 from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
 from litellm.cost.shared.guardrail_cost import object_mapping
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, iter_items
 from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_anthropic_image_obj,
 )
@@ -24,6 +25,7 @@ from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
     carried_thinking_keys,
     replays_tool_search,
+    requests_resumption,
 )
 from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import (
     AmazonInvokeConfig,
@@ -46,6 +48,7 @@ from litellm.llms.bedrock.common_utils import (
     normalize_tool_input_schema_types_for_bedrock_invoke,
     strip_bedrock_routing_prefix,
     strip_unsupported_bedrock_invoke_output_config_keys,
+    targets_govcloud,
     tools_without_eager_input_streaming,
 )
 from litellm.types.llms.anthropic import (
@@ -264,15 +267,15 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         )
 
         self._convert_document_url_sources_to_base64(_anthropic_request)
+        serves_resumption: Final = self._serves_resumption(
+            model, optional_params.get("aws_region_name") or litellm_params.get("aws_region_name"), litellm_params
+        )
         beta_list: Final = self._compute_bedrock_invoke_beta_headers(
             model=model,
             messages=messages,
             optional_params=optional_params,
             headers=headers,
-            serves_resumption=bedrock_supports_resumption(
-                bedrock_capability_model(model, litellm_params.get("base_model")),
-                deployment_model_info(litellm_params),
-            ),
+            serves_resumption=serves_resumption,
             thinking=_anthropic_request.get("thinking"),
             history_holds_tool_search=replays_tool_search(
                 OBJECT_MAPPING_ADAPTER.validate_python(_anthropic_request).get("messages")
@@ -283,7 +286,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
 
         return dict(
             strip_beta_gated_request_body(
-                _anthropic_request,  # pyright: ignore[reportUnknownArgumentType]  # built by the base signature's bare dict transform
+                self._without_unserved_resumption(_anthropic_request, serves_resumption, litellm_params),  # pyright: ignore[reportUnknownArgumentType]  # built by the base signature's bare dict transform
                 {},
                 drop_params=litellm_params.get("drop_params"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # litellm_params is the base signature's bare dict
                 model=model,
@@ -302,15 +305,41 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         unguarded: Final = AnthropicConfig.transform_extra_body(
             self, extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
         )
+        serves_resumption: Final = self._serves_resumption(model, litellm_params.get("aws_region_name"), litellm_params)
         stripped: Final = strip_beta_gated_request_body(
-            {**request, **unguarded},
+            self._without_unserved_resumption({**request, **unguarded}, serves_resumption, litellm_params),
             {},
             drop_params=litellm_params.get("drop_params"),
             model=model,
             provider="bedrock_invoke",
             supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
         )
-        return {key: stripped[key] for key in unguarded if key in stripped}
+        resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
+        sent_betas: Final = request.get("anthropic_beta")
+        betas: Final = (
+            {
+                "anthropic_beta": sorted(
+                    {*(beta for beta in iter_items(sent_betas) if isinstance(beta, str)), resumption}
+                )
+            }
+            if serves_resumption and requests_resumption(unguarded)
+            else {}
+        )
+        return {**{key: stripped[key] for key in unguarded if key in stripped}, **betas}
+
+    @staticmethod
+    def _serves_resumption(model: str, aws_region_name: object, litellm_params: Mapping[str, object]) -> bool:
+        return not targets_govcloud(model, aws_region_name) and bedrock_supports_resumption(
+            bedrock_capability_model(model, litellm_params.get("base_model")), deployment_model_info(litellm_params)
+        )
+
+    @staticmethod
+    def _without_unserved_resumption(
+        request: Mapping[str, object], serves_resumption: bool, litellm_params: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        if serves_resumption or not drops_unsupported_params(litellm_params.get("drop_params")):
+            return request
+        return {key: value for key, value in request.items() if key not in ("resumption", "server_timeout_minutes")}
 
     @property
     def uses_async_transform_request(self) -> bool:

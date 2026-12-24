@@ -883,6 +883,30 @@ def test_bedrock_invoke_forwards_resumption_only_on_models_that_serve_it(
     assert {key: request.get(key) for key in fields} == (fields if served else dict.fromkeys(fields))  # pyright: ignore[reportUnknownMemberType]  # bare-dict result
 
 
+@pytest.mark.parametrize(
+    ("model", "aws_region_name"),
+    (
+        ("us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0", None),
+        ("us-gov-west-1/anthropic.claude-sonnet-4-5-20250929-v1:0", None),
+        ("anthropic.claude-sonnet-4-5-20250929-v1:0", "us-gov-west-1"),
+    ),
+    ids=("gov_profile", "gov_region_path", "gov_region_param"),
+)
+def test_bedrock_invoke_never_forwards_resumption_to_govcloud(
+    local_model_cost_map: None, local_beta_headers_config: None, model: str, aws_region_name: str | None
+) -> None:
+    request: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+        model=model,
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "resumption": {"type": "enabled"}},
+        litellm_params=GenericLiteLLMParams(aws_region_name=aws_region_name),
+        headers={"anthropic-beta": RESUMPTION_BETA},
+    )
+
+    assert RESUMPTION_BETA not in (request.get("anthropic_beta") or ())  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # bare-dict result
+    assert "resumption" not in request
+
+
 def test_messages_request_params_keep_the_resumption_fields_from_the_body() -> None:
     requested: Final = AnthropicMessagesRequestUtils.get_requested_anthropic_messages_optional_param(
         {"max_tokens": 64, "resumption": {"type": "enabled"}, "server_timeout_minutes": 30, "not_a_param": 1}

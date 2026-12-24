@@ -18,8 +18,9 @@ use litellm_llms::{
     azure_ai::common_utils::{
         CALLABLE_TOKEN_PROVIDER, CALLER_TOKEN_PROVIDER_PARAM, ENTRA_ID_PARAMS,
     },
-    base_llm::messages::context::MessagesModelCapabilities,
+    base_llm::messages::context::{BedrockCapabilities, MessagesModelCapabilities},
     bedrock::chat::invoke_handler::BedrockStreamRaise,
+    bedrock::common_utils::targets_govcloud,
     bedrock::messages::claude_platform::transformation::{
         is_claude_platform_route, is_missing_region, logged_model as claude_platform_logged_model,
     },
@@ -812,16 +813,21 @@ impl MessagesPythonHost {
             )?,
             None if bedrock => {
                 let requested = self.capabilities(py, &model, custom_llm_provider.as_deref())?;
+                let aws_region_name: Option<String> =
+                    argument("aws_region_name")?.and_then(|value| value.extract().ok());
+                let catalog = super::model_catalog::bedrock_capabilities(
+                    py,
+                    &model,
+                    base_model.as_deref(),
+                    argument("model_info")?,
+                )?;
+                let bedrock = BedrockCapabilities {
+                    supports_resumption: catalog.supports_resumption
+                        && !targets_govcloud(&model, aws_region_name.as_deref()),
+                    ..catalog
+                };
                 MessagesModelCapabilities {
-                    bedrock: with_invoke_flags(
-                        super::model_catalog::bedrock_capabilities(
-                            py,
-                            &model,
-                            base_model.as_deref(),
-                            argument("model_info")?,
-                        )?,
-                        &requested,
-                    ),
+                    bedrock: with_invoke_flags(bedrock, &requested),
                     ..requested
                 }
             }

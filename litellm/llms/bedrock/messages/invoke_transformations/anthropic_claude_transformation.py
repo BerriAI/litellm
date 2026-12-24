@@ -51,6 +51,7 @@ from litellm.llms.bedrock.common_utils import (
     normalize_tool_input_schema_types_for_bedrock_invoke,
     strip_unsupported_bedrock_invoke_output_config_keys,
     supports_bedrock_prompt_cache_ttl,
+    targets_govcloud,
     tools_without_eager_input_streaming,
 )
 from litellm.types.llms.anthropic import (
@@ -130,9 +131,13 @@ class AmazonAnthropicClaudeMessagesConfig(
         )
 
     def _serves_resumption(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
-        return self.beta_headers_provider == "bedrock" and bedrock_supports_resumption(
-            bedrock_capability_model(model, getattr(litellm_params, "base_model", None)),
-            _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
+        return (
+            self.beta_headers_provider == "bedrock"
+            and not targets_govcloud(model, getattr(litellm_params, "aws_region_name", None))
+            and bedrock_supports_resumption(
+                bedrock_capability_model(model, getattr(litellm_params, "base_model", None)),
+                _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
+            )
         )
 
     def model_specific_anthropic_betas(self, model: str, litellm_params: GenericLiteLLMParams) -> frozenset[str]:
