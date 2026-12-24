@@ -546,6 +546,15 @@ pub(crate) fn with_logged_tools(
     })
 }
 
+fn drop_resumption_without_beta(body: &mut Body, betas: &[String]) {
+    let resumption = AnthropicBeta::Resumption20261008;
+    if betas.iter().any(|beta| beta == resumption.as_str()) {
+        return;
+    }
+    body.shift_remove("resumption");
+    body.shift_remove("server_timeout_minutes");
+}
+
 fn drop_compaction_without_beta(body: &mut Body, betas: &[String]) {
     if body.contains_key("compaction")
         && !(body.get("compaction").is_some_and(Value::is_object)
@@ -668,6 +677,7 @@ pub(crate) fn transform_anthropic_messages_request(
         );
     }
     drop_compaction_without_beta(&mut body, &betas);
+    drop_resumption_without_beta(&mut body, &betas);
     if context.drops_unsupported_params {
         strip_beta_gated_body(
             &mut body,

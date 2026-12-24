@@ -22,16 +22,16 @@ from litellm.llms.anthropic.messages.native.transformation import (
 )
 from litellm.llms.anthropic.messages.native.utils import AnthropicMessagesRequestUtils
 from litellm.llms.azure_ai.anthropic.messages_transformation import AzureAnthropicMessagesConfig
-from litellm.llms.bedrock_mantle.messages.transformation import BedrockMantleAnthropicMessagesConfig
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
-from litellm.types.llms.anthropic_tool_search import get_tool_search_beta_header
+from litellm.llms.bedrock_mantle.messages.transformation import BedrockMantleAnthropicMessagesConfig
 from litellm.llms.deepseek.messages.transformation import DeepSeekAnthropicMessagesConfig
 from litellm.llms.minimax.messages.transformation import MinimaxMessagesConfig
 from litellm.llms.openai_like.messages.transformation import OpenAILikeAnthropicMessagesConfig
 from litellm.llms.tencent.messages.transformation import TencentAnthropicMessagesConfig
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES, AnthropicFinishReason
+from litellm.types.llms.anthropic_tool_search import get_tool_search_beta_header
 from litellm.types.router import GenericLiteLLMParams
 from tests.unit.llms.anthropic.test_anthropic_wif import write_token_file
 
@@ -814,6 +814,37 @@ def test_bedrock_invoke_messages_request_keeps_the_resumption_fields_with_the_bo
 
     assert RESUMPTION_BETA in request["anthropic_beta"]  # pyright: ignore[reportOperatorIssue]  # bare-dict result
     assert {key: request.get(key) for key in fields} == fields
+
+
+@pytest.mark.parametrize(
+    ("config", "provider", "model"),
+    (
+        (AzureAnthropicMessagesConfig(), "azure_ai", "claude-sonnet-5-5"),
+        (AmazonAnthropicClaudeMessagesConfig(), "bedrock", "us.anthropic.claude-haiku-5-5"),
+    ),
+    ids=("azure_ai", "bedrock"),
+)
+def test_messages_request_drops_the_resumption_fields_when_the_loaded_beta_map_stops_forwarding_the_beta(
+    monkeypatch: pytest.MonkeyPatch, config: AnthropicMessagesConfig, provider: str, model: str
+) -> None:
+    bundled: Final = anthropic_beta_headers_manager.GetAnthropicBetaHeadersConfig.load_local_beta_headers_config()
+    older_map: Final = {**bundled, provider: {**bundled[provider], RESUMPTION_BETA: None}}
+    monkeypatch.setattr(anthropic_beta_headers_manager, "_BETA_HEADERS_CONFIG", older_map)
+
+    request: Final = config.transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+        model=model,
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 64,
+            "resumption": {"type": "enabled"},
+            "server_timeout_minutes": 30,
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={"anthropic-beta": RESUMPTION_BETA},
+    )
+
+    assert {"resumption", "server_timeout_minutes"}.isdisjoint(request)
+    assert RESUMPTION_BETA not in (request.get("anthropic_beta") or ())  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # bare-dict result
 
 
 def test_messages_request_params_keep_the_resumption_fields_from_the_body() -> None:

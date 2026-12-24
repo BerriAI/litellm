@@ -16,6 +16,7 @@ mod server_tools;
 mod stream;
 mod usage;
 
+use litellm_python_compat::truthy::json_truthy;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
@@ -173,6 +174,7 @@ const FUNCTION: &str = "function";
 const STOP: &str = "stop";
 const STOP_REASON: &str = "stop_reason";
 const STOP_DETAILS: &str = "stop_details";
+const INCOMPLETE_CONTENT: &str = "incomplete_content";
 const REFUSAL: &str = "refusal";
 
 /// Python's `map_finish_reason` for the reasons an Anthropic answer stops on. Python warns and
@@ -192,10 +194,12 @@ fn finish_reason(stop_reason: Option<&str>) -> &'static str {
 }
 
 /// `stop_reason_provider_specific_fields`: the stop reason and its details when the answer
-/// names details, else the stop reason alone for one Python keeps raw.
+/// names details, else the stop reason alone for one Python keeps raw, plus the cut-off blocks
+/// of a paused answer.
 fn stop_reason_fields(
     stop_reason: Option<&Value>,
     stop_details: Option<&Value>,
+    incomplete_content: Option<&Value>,
 ) -> Map<String, Value> {
     let named_reason = || {
         (
@@ -203,19 +207,21 @@ fn stop_reason_fields(
             stop_reason.cloned().unwrap_or(Value::Null),
         )
     };
-    match stop_details.filter(|details| !details.is_null()) {
-        Some(details) => {
-            Map::from_iter([named_reason(), (STOP_DETAILS.to_owned(), details.clone())])
-        }
+    let unfinished = incomplete_content
+        .filter(|blocks| json_truthy(blocks))
+        .map(|blocks| (INCOMPLETE_CONTENT.to_owned(), blocks.clone()));
+    let stop = match stop_details.filter(|details| !details.is_null()) {
+        Some(details) => vec![named_reason(), (STOP_DETAILS.to_owned(), details.clone())],
         None if matches!(
             stop_reason.and_then(Value::as_str),
             Some(REFUSAL | "pause_turn" | "server_timeout")
         ) =>
         {
-            Map::from_iter([named_reason()])
+            vec![named_reason()]
         }
-        None => Map::new(),
-    }
+        None => Vec::new(),
+    };
+    stop.into_iter().chain(unfinished).collect()
 }
 
 /// `refusal_params`: a refusal's explanation, when its stop details give a non-empty one.
@@ -236,7 +242,22 @@ mod tests {
 
     use serde::Deserialize;
 
+    use serde_json::json;
+
     use super::*;
+
+    #[rstest::rstest]
+    #[case::paused(json!([{"type": "incomplete_text", "text": "Once upon a"}]), true)]
+    #[case::empty(json!([]), false)]
+    #[case::null(Value::Null, false)]
+    fn a_paused_answer_logs_its_cut_off_blocks(#[case] blocks: Value, #[case] logged: bool) {
+        let fields = stop_reason_fields(
+            Some(&json!("max_tokens")),
+            Some(&json!({"type": "max_tokens"})),
+            Some(&blocks),
+        );
+        assert_eq!(fields.get(INCOMPLETE_CONTENT), logged.then_some(&blocks));
+    }
 
     /// One answer as `fixtures/messages_response.json` holds it: the complete body, the same
     /// answer as stream events, and what Python logged for each, with `created` set to

@@ -173,6 +173,7 @@ from ..common_utils import (
     requests_resumption,
     requests_thinking,
     requires_native_compaction_beta,
+    resumes_a_paused_answer,
     stop_reason_provider_specific_fields,
     strip_advisor_blocks_from_messages,
     tool_search_result_renamed,
@@ -3203,6 +3204,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     drop_params=drop_params,
                     rewrites_tool_use_ids=rewrites_tool_use_ids,
                     keeps_unsigned_thinking=keeps_unsigned_thinking,
+                    resumes_a_paused_answer=resumes_a_paused_answer(optional_params),  # pyright: ignore[reportUnknownArgumentType]  # optional_params is the base config's bare dict
                 ),
                 conversation,
                 messages,

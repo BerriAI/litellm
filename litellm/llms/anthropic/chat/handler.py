@@ -1428,6 +1428,8 @@ class ModelResponseIterator:
                     provider_specific_fields,
                     reasoning_content,
                 ) = self._content_block_delta_helper(chunk=chunk)
+                if chunk.get("replayed") is True:  # pyright: ignore[reportUnknownMemberType]  # the stream event arrives as a bare dict
+                    provider_specific_fields["replayed"] = True
             elif type_chunk == "content_block_start":
                 """
                 event: content_block_start
@@ -1541,6 +1543,8 @@ class ModelResponseIterator:
 
             elif type_chunk == "content_block_stop":
                 ContentBlockStop(**chunk)
+                if chunk.get("incomplete") is True:  # pyright: ignore[reportUnknownMemberType]  # the stream event arrives as a bare dict
+                    provider_specific_fields["incomplete"] = True
                 # check if tool call content block - only for tool_use and server_tool_use blocks
                 if self.current_content_block_type in ("tool_use", "server_tool_use"):
                     is_empty: Final = self.check_empty_tool_call_args()

@@ -493,7 +493,7 @@ impl StreamedMessage {
             self.count(usage);
         }
         let stop_details = delta.get(STOP_DETAILS);
-        for (key, value) in stop_reason_fields(stop_reason, stop_details) {
+        for (key, value) in stop_reason_fields(stop_reason, stop_details, None) {
             self.provider_fields.insert(key, value);
         }
         if let Some(container) = delta

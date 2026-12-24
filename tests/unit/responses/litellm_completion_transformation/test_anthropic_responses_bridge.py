@@ -2565,6 +2565,49 @@ async def test_codex_tool_search_follow_up_text_verbosity_follows_provider_param
     assert allowed == {**without_text, "verbosity": "low"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    ({"resumption": {"type": "enabled"}}, {"server_timeout_minutes": 15}),
+    ids=("resumption", "server_timeout_minutes"),
+)
+async def test_bridged_responses_refuse_resumption_fields_whose_token_the_reply_cannot_carry(
+    monkeypatch: pytest.MonkeyPatch, fields: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    anthropic: Final = _RecordingRawAnthropicMessages()
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=next(iter(fields))):
+        await litellm.aresponses(
+            model=_MODEL,
+            input="Write a long story.",
+            api_key="sk-ant-fake",
+            num_retries=0,
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
+            **fields,
+        )
+
+    assert anthropic.body == ""
+
+
+@pytest.mark.asyncio
+async def test_bridged_responses_drop_resumption_fields_under_drop_params(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    anthropic: Final = _RecordingRawAnthropicMessages()
+
+    await litellm.aresponses(
+        model=_MODEL,
+        input="Write a long story.",
+        api_key="sk-ant-fake",
+        drop_params=True,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
+        resumption={"type": "enabled"},
+        server_timeout_minutes=15,
+    )
+
+    assert {"resumption", "server_timeout_minutes"}.isdisjoint(json.loads(anthropic.body))
+
+
 _FLAT_ALLOWED_WEATHER: Final = {
     "type": "allowed_tools",
     "mode": "required",

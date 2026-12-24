@@ -360,25 +360,27 @@ def is_beta_header_supported(
         provider: Provider name
 
     Returns:
-        True if the header is in the mapping with a non-null value, False otherwise
+        True if the provider's header-only column, else its main column, maps the header to a non-null value
     """
-    config: Final = _load_beta_headers_config()
-    provider = get_provider_name(provider)
-    provider_mapping: Final = config.get(provider, {})
+    return _served_by(_load_beta_headers_config(), beta_header, get_provider_name(provider))  # pyright: ignore[reportUnknownArgumentType]  # the loaded config is the manager's bare dict
 
-    # Header is supported if it's in the mapping and has a non-null value
-    return beta_header in provider_mapping and provider_mapping[beta_header] is not None
+
+def _str_keyed(value: object) -> Mapping[str, object] | None:
+    return value if isinstance(value, Mapping) else None
+
+
+def _served_by(config: Mapping[str, object], beta_header: str, canonical_provider: str) -> bool:
+    columns: Final = (
+        _str_keyed(config.get(name))
+        for name in (f"{canonical_provider}{_HEADER_ONLY_COLUMN_SUFFIX}", canonical_provider)
+    )
+    listing: Final = next((column for column in columns if column is not None and beta_header in column), None)
+    return listing is not None and listing.get(beta_header) is not None
 
 
 def is_beta_header_supported_by_bundled_config(beta_header: str, provider: str) -> bool:
     config: Final = _bundled_beta_headers_config()
-    canonical_provider: Final = _beta_provider_name(provider, config.get("provider_aliases"))
-    cells: Final = tuple(
-        mapping[beta_header]
-        for column in (f"{canonical_provider}{_HEADER_ONLY_COLUMN_SUFFIX}", canonical_provider)
-        if isinstance(mapping := config.get(column), Mapping) and beta_header in mapping
-    )
-    return bool(cells) and cells[0] is not None
+    return _served_by(config, beta_header, _beta_provider_name(provider, config.get("provider_aliases")))
 
 
 def get_provider_beta_header(

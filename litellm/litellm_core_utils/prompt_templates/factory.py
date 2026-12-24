@@ -3496,6 +3496,8 @@ def _iter_tool_exchange_groups(messages: Sequence[Mapping[str, object]]) -> Iter
 
 def sanitize_messages_for_tool_calling(
     messages: list[AllMessageValues],
+    *,
+    keeps_trailing_tool_calls: bool = False,
 ) -> list[AllMessageValues]:
     """
     Sanitize messages for tool calling to handle common issues when modify_params=True:
@@ -3521,7 +3523,9 @@ def sanitize_messages_for_tool_calling(
     """
     if not litellm.modify_params:
         return messages
-    sanitized_messages: Final = _pair_tool_calls_with_results(messages)
+    sanitized_messages: Final = _pair_tool_calls_with_results(
+        messages, keeps_trailing_tool_calls=keeps_trailing_tool_calls
+    )
 
     # Case D: Deduplicate tool results with the same tool_call_id.
     # Anthropic requires exactly one tool_result per tool_use. Session history
@@ -3562,7 +3566,9 @@ def sanitize_messages_for_tool_calling(
     return [msg for idx, msg in enumerate(sanitized_messages) if idx not in duplicates_to_remove]
 
 
-def _pair_tool_calls_with_results(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+def _pair_tool_calls_with_results(
+    messages: Sequence[AllMessageValues], *, keeps_trailing_tool_calls: bool = False
+) -> tuple[AllMessageValues, ...]:
     latest_assistant_tool_call_ids: Final = tuple(
         itertools.accumulate(messages, _tool_call_ids_of_the_latest_assistant, initial=frozenset[object]())
     )
@@ -3576,7 +3582,7 @@ def _pair_tool_calls_with_results(messages: Sequence[AllMessageValues]) -> tuple
         current_message = _sanitize_empty_text_content(current_message)
 
         # Case A: Check if assistant message has tool_calls without following tool results
-        if current_message.get("role") == "assistant":
+        if current_message.get("role") == "assistant" and not (keeps_trailing_tool_calls and i == len(messages) - 1):
             result_messages, messages_consumed = _add_missing_tool_results(current_message, messages, i)
 
             # If dummy tool results were added, extend sanitized_messages and skip consumed messages
@@ -3960,6 +3966,7 @@ def anthropic_messages_pt(
     rewrites_tool_use_ids: bool = True,
     *,
     keeps_unsigned_thinking: bool = False,
+    resumes_a_paused_answer: bool = False,
 ) -> _AnthropicMessageList:
     """
     format messages for anthropic
@@ -3973,7 +3980,7 @@ def anthropic_messages_pt(
     6. Ensure we only accept role, content. (message.name is not supported)
     """
     # Sanitize messages for tool calling issues when modify_params=True
-    messages = sanitize_messages_for_tool_calling(messages)
+    messages = sanitize_messages_for_tool_calling(messages, keeps_trailing_tool_calls=resumes_a_paused_answer)
 
     # Anthropic rejects empty text content blocks with:
     #   "messages: text content blocks must be non-empty"

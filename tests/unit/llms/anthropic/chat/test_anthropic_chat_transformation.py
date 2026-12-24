@@ -11443,6 +11443,57 @@ def test_server_timeout_is_an_unfinished_answer_that_keeps_its_resumption_token(
     assert provider_fields["stop_details"] == stop_details
 
 
+def test_a_paused_answer_keeps_its_cut_off_blocks_next_to_the_resumption_token():
+    stop_details: Final = {"type": "max_tokens", "resumption": {"type": "available", "token": "resume-here"}}
+    cut_off: Final = [{"type": "incomplete_text", "text": "Once upon a"}]
+    body: Final = {
+        **_refusal_message_body("max_tokens", stop_details),
+        "content": [],
+        "incomplete_content": cut_off,
+    }
+
+    result: Final = _transform_message_body(body)
+
+    assert result.choices[0].finish_reason == "length"
+    provider_fields: Final = result.choices[0].message.provider_specific_fields
+    assert provider_fields["incomplete_content"] == cut_off
+    assert provider_fields["stop_details"] == stop_details
+
+
+def test_an_answer_with_no_cut_off_blocks_carries_no_incomplete_content():
+    result: Final = _transform_message_body({**_refusal_message_body("end_turn", None), "incomplete_content": []})
+
+    assert "incomplete_content" not in result.choices[0].message.provider_specific_fields
+
+
+@pytest.mark.parametrize(
+    ("resumption", "roles"),
+    (
+        ({"type": "enabled", "token": "resume-here"}, ["user", "assistant"]),
+        ({"type": "enabled"}, ["user", "assistant", "user"]),
+    ),
+    ids=("resuming", "first_request"),
+)
+def test_modify_params_leaves_a_resumed_trailing_tool_call_unanswered(
+    monkeypatch: pytest.MonkeyPatch, resumption: dict[str, str], roles: list[str]
+):
+    monkeypatch.setattr(litellm, "modify_params", True)
+    tool_call: Final = {"id": "toolu_01", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-sonnet-5-5",
+        messages=[
+            {"role": "user", "content": "What is the weather?"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+        ],
+        optional_params={"max_tokens": 64, "resumption": resumption},
+        litellm_params={},
+        headers={},
+    )
+
+    assert [message["role"] for message in request["messages"]] == roles
+
+
 def test_server_timeout_without_stop_details_keeps_the_native_stop_reason():
     result: Final = _transform_message_body(_refusal_message_body("server_timeout", None))
 

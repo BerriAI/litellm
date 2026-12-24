@@ -3,10 +3,10 @@ import logging
 import re
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from itertools import chain
 from collections.abc import Callable, Mapping
 from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import chain
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -4752,6 +4752,24 @@ def test_streamed_server_timeout_is_an_unfinished_answer_that_keeps_its_resumpti
     provider_fields: Final = assembled.choices[0].message.provider_specific_fields
     assert provider_fields["stop_reason"] == "server_timeout"
     assert provider_fields["stop_details"] == stop_details
+
+
+def test_a_resumed_stream_marks_replayed_text_and_the_cut_off_block():
+    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    replayed: Final = iterator.chunk_parser(
+        {"type": "content_block_delta", "index": 0, "replayed": True, "delta": {"type": "text_delta", "text": "Once"}}
+    )
+    fresh: Final = iterator.chunk_parser(
+        {"type": "content_block_delta", "index": 0, "replayed": False, "delta": {"type": "text_delta", "text": " upon"}}
+    )
+    cut_off: Final = iterator.chunk_parser({"type": "content_block_stop", "index": 0, "incomplete": True})
+
+    assert (replayed.choices[0].delta.content, replayed.choices[0].delta.provider_specific_fields) == (
+        "Once",
+        {"replayed": True},
+    )
+    assert not (fresh.choices[0].delta.provider_specific_fields or {}).get("replayed")
+    assert cut_off.choices[0].delta.provider_specific_fields == {"incomplete": True}
 
 
 def test_streamed_end_turn_carries_no_stop_details():

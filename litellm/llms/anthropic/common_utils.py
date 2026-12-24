@@ -464,6 +464,11 @@ def requests_resumption(optional_params: Mapping[str, object]) -> bool:
     return optional_params.get("resumption") is not None or optional_params.get("server_timeout_minutes") is not None
 
 
+def resumes_a_paused_answer(optional_params: Mapping[str, object]) -> bool:
+    resumption: Final = as_str_mapping(optional_params.get("resumption"))
+    return resumption is not None and resumption.get("token") is not None
+
+
 def anthropic_context_management(context_management: JsonValue) -> JsonValue:
     if not isinstance(context_management, list):
         return context_management
@@ -3970,6 +3975,7 @@ def create_anthropic_model_list_response(
 class StopReasonFields(TypedDict, total=False):
     stop_reason: ReadOnly[object]
     stop_details: ReadOnly[object]
+    incomplete_content: ReadOnly[object]
 
 
 def _is_dict(value: object) -> bool:
@@ -3994,11 +4000,13 @@ _STOP_REASONS_KEPT_RAW: Final = frozenset({"refusal", "pause_turn", "schema_enfo
 def stop_reason_provider_specific_fields(message: Mapping[str, object]) -> Mapping[str, object]:
     stop_reason: Final = message.get("stop_reason")
     stop_details: Final = message.get("stop_details")
+    incomplete_content: Final = message.get("incomplete_content")
+    unfinished: Final = {"incomplete_content": incomplete_content} if incomplete_content else {}
     if stop_details is not None:
-        return {"stop_reason": stop_reason, "stop_details": stop_details}
+        return {"stop_reason": stop_reason, "stop_details": stop_details, **unfinished}
     if stop_reason in _STOP_REASONS_KEPT_RAW:
-        return {"stop_reason": stop_reason}
-    return {}
+        return {"stop_reason": stop_reason, **unfinished}
+    return unfinished
 
 
 class _RefusalStopDetails(TypedDict, total=False):

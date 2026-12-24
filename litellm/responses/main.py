@@ -788,6 +788,7 @@ def previous_response_client_ids(previous_response_id: str | None, kwargs: Mappi
 
 
 _RESPONSES_REQUEST_FIELDS: Final = frozenset(get_type_hints(ResponsesAPIOptionalRequestParams))
+_RESUMPTION_FIELDS_THE_BRIDGED_REPLY_LOSES: Final = frozenset({"resumption", "server_timeout_minutes"})
 _CHAT_SETTINGS_A_TEMPLATE_PASSES_TO_THE_BRIDGED_CALL: Final = frozenset(OPENAI_CHAT_COMPLETION_PARAMS).difference(
     OPENAI_CHAT_COMPLETION_TRANSPORT_PARAMS, _RESPONSES_REQUEST_FIELDS
 )
@@ -828,7 +829,9 @@ def _bridge_kwargs(
     forwarded_keys: Final = _chat_completion_request_fields(allowed_openai_params)
     if responses_api_provider_config is not None:
         return MappingProxyType({key: value for key, value in kwargs.items() if key in forwarded_keys})
-    candidate_keys: Final = _RESPONSES_REQUEST_FIELDS.difference(forwarded_keys, _explicitly_dropped_fields(kwargs))
+    candidate_keys: Final = _RESPONSES_REQUEST_FIELDS.union(_RESUMPTION_FIELDS_THE_BRIDGED_REPLY_LOSES).difference(
+        forwarded_keys, _explicitly_dropped_fields(kwargs)
+    )
     untranslatable: Final = tuple(sorted(key for key in candidate_keys if kwargs.get(key) is not None))
     if untranslatable and not drops_unsupported_params(kwargs.get("drop_params")):
         return _UntranslatableResponsesFields(untranslatable)

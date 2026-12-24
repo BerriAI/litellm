@@ -25,7 +25,8 @@ use super::{
     thinking::{drop_unsupported_effort, translate_thinking, without_dropped_thinking},
 };
 use crate::anthropic::{
-    beta_gated_fields::strip_beta_gated_request, beta_headers::accepted_or_unlisted,
+    beta_gated_fields::strip_beta_gated_request,
+    beta_headers::{accepted_or_unlisted, on_loaded_config},
 };
 use crate::base_llm::messages::{
     context::{MessagesShapeOptions, MessagesTransformContext},
@@ -563,12 +564,14 @@ fn on_provider(betas: BetaSet, provider: BetaProvider) -> BetaSet {
 }
 
 /// Python's `supports_resumption` drop: `resumption` and `server_timeout_minutes` need the
-/// resumption beta, so a host whose beta map has no cell for it would reject them as extra inputs.
+/// resumption beta, so they stay only when this build adds it and the loaded beta map, which filters
+/// the outgoing betas, still forwards it.
 pub(crate) fn without_unserved_resumption(
     request: MessagesRequest,
     provider: BetaProvider,
 ) -> MessagesRequest {
-    if AnthropicBeta::Resumption20261008.on(provider).is_some() {
+    let resumption = AnthropicBeta::Resumption20261008;
+    if resumption.on(provider).is_some() && on_loaded_config(&resumption, provider).is_some() {
         return request;
     }
     MessagesRequest {
