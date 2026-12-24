@@ -235,6 +235,19 @@ def _v3_remembered_block(value: object) -> _RememberedBlock | None:
         return None
 
 
+def _v3_first_remembered(
+    prefixes: tuple[str, ...], values: Iterable[object] | None
+) -> tuple[str, _RememberedBlock] | None:
+    return next(
+        (
+            (prefix, remembered)
+            for prefix, remembered in zip(prefixes, map(_v3_remembered_block, values or ()))
+            if remembered is not None
+        ),
+        None,
+    )
+
+
 #: What one phase logs as `action`, in the labels Straiker's other gateway integrations log.
 _V3LogAction: TypeAlias = Literal["allow", "detect", "block", "degraded", "unknown"]
 
@@ -1668,19 +1681,15 @@ class StraikerGuardrail(CustomGuardrail):
 
     async def _v3_replayed_block(self, scope: str, prefixes: tuple[str, ...]) -> _RememberedBlock | None:
         """The block a conversation already earned, when this request repeats or extends a
-        conversation blocked in the same scope (session or principal) on this Straiker account."""
+        conversation blocked in the same scope (session or principal) on this Straiker account.
+        This worker's own copy is read first, so a block it already holds costs no Redis round trip."""
         if not prefixes:
             return None
-        found: Final = await self._v3_blocked_turns.async_batch_get_cache(
-            [_v3_blocked_turn_key(self._v3_account, scope, prefix) for prefix in prefixes], throttle_redis=False
-        )
-        hit: Final = next(
-            (
-                (prefix, remembered)
-                for prefix, remembered in zip(prefixes, map(_v3_remembered_block, found or ()))
-                if remembered is not None
-            ),
-            None,
+        keys: Final = [_v3_blocked_turn_key(self._v3_account, scope, prefix) for prefix in prefixes]
+        hit: Final = _v3_first_remembered(
+            prefixes, await self._v3_blocked_turns.async_batch_get_cache(keys, local_only=True)
+        ) or _v3_first_remembered(
+            prefixes, await self._v3_blocked_turns.async_batch_get_cache(keys, throttle_redis=False)
         )
         if hit is None:
             return None
