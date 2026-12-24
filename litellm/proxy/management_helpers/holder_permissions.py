@@ -456,6 +456,18 @@ async def show_accounts(
     return await _shown_on(client, caller, holders, use_writer=False)
 
 
+@overload
+async def _shown_on(
+    client: "PrismaClient", caller: UserAPIKeyAuth, holders: Sequence[LiteLLM_TeamTable], *, use_writer: bool
+) -> Sequence[LiteLLM_TeamTable]: ...
+
+
+@overload
+async def _shown_on(
+    client: "PrismaClient", caller: UserAPIKeyAuth, holders: Sequence[object], *, use_writer: bool
+) -> Sequence[object]: ...
+
+
 async def _shown_on(
     client: "PrismaClient", caller: UserAPIKeyAuth, holders: Sequence[object], *, use_writer: bool
 ) -> Sequence[object]:
