@@ -1056,27 +1056,35 @@ mod tests {
         );
     }
 
-    #[test]
-    fn clear_thinking_edit_is_never_forwarded() {
+    #[rstest]
+    #[case::enabled_thinking_carries_interleaved(
+        MessagesModelCapabilities::default(),
+        json!({"type": "enabled", "budget_tokens": 1024}),
+        json!(["context-management-2025-06-27", "interleaved-thinking-2025-05-14"])
+    )]
+    #[case::adaptive_thinking_needs_no_interleaved(
+        adaptive(),
+        json!({"type": "adaptive"}),
+        json!(["context-management-2025-06-27"])
+    )]
+    fn clear_thinking_edit_is_never_forwarded(
+        #[case] capabilities: MessagesModelCapabilities,
+        #[case] thinking: Value,
+        #[case] betas: Value,
+    ) {
         let wire = transformed(
             hello(
                 "anthropic.claude-sonnet-4-5",
                 json!({"max_tokens": 32000, "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}, {"type": "clear_tool_uses_20250919"}]}}),
             ),
-            MessagesModelCapabilities::default(),
+            capabilities,
         );
         assert_eq!(
             wire["context_management"],
             json!({"edits": [{"type": "clear_tool_uses_20250919"}]})
         );
-        assert_eq!(
-            wire["thinking"],
-            json!({"type": "enabled", "budget_tokens": 1024})
-        );
-        assert_eq!(
-            wire["anthropic_beta"],
-            json!(["context-management-2025-06-27"])
-        );
+        assert_eq!(wire["thinking"], thinking);
+        assert_eq!(wire["anthropic_beta"], betas);
     }
 
     #[rstest]

@@ -370,7 +370,7 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
         &outgoing_tools,
         &messages,
     ));
-    if injected_thinking {
+    if injected_thinking && !capabilities.bedrock.supports_adaptive_thinking {
         betas.insert("interleaved-thinking-2025-05-14".into());
     }
     if eager_input_streaming_used(&outgoing_tools)? {
@@ -522,7 +522,7 @@ mod tests {
     #[case::unknown_beta_dropped("not-a-real-beta-2099-01-01", Value::Null)]
     #[case::dangerous_tool_use_dropped_without_safeguards(
         "dangerous-tool-use-2026-09-03,interleaved-thinking-2025-05-14",
-        Value::Null
+        json!(["interleaved-thinking-2025-05-14"])
     )]
     fn user_betas_go_through_the_bedrock_column(#[case] header: &str, #[case] expected: Value) {
         assert_eq!(
@@ -583,7 +583,10 @@ mod tests {
         );
         assert_eq!(
             body["anthropic_beta"],
-            json!(["dangerous-tool-use-2026-09-03"])
+            json!([
+                "dangerous-tool-use-2026-09-03",
+                "interleaved-thinking-2025-05-14"
+            ])
         );
         assert_eq!(body["safeguards"], json!({"mode": "block"}));
     }
