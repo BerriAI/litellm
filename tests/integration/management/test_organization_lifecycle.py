@@ -605,14 +605,18 @@ def test_strict_bulk_create_key_drops_the_team_when_the_org_add_fails(
 
 
 @_STRICT_GROUP
-def test_strict_concurrent_adds_of_one_new_user_to_teams_of_one_org_all_succeed(
-    gateway: Gateway, strict_membership_gateway: Gateway
+@pytest.mark.parametrize("user_exists", [True, False])
+def test_strict_concurrent_adds_of_one_user_to_teams_of_one_org_all_succeed(
+    gateway: Gateway, strict_membership_gateway: Gateway, user_exists: bool
 ) -> None:
     with gateway.scenario() as scenario:
         organization: Final = scenario.organization()
         teams: Final = [scenario.team(organization_id=organization) for _ in range(6)]
-        newcomer: Final = f"integration-{uuid.uuid4().hex}"
-        scenario.cleanups.callback(scenario.delete_user, newcomer)
+        newcomer: Final = (
+            scenario.user(user_role="internal_user") if user_exists else f"integration-{uuid.uuid4().hex}"
+        )
+        if not user_exists:
+            scenario.cleanups.callback(scenario.delete_user, newcomer)
 
         def add(team_id: str) -> httpx.Response:
             return strict_membership_gateway.request(
@@ -733,6 +737,7 @@ def test_strict_refused_organization_member_list_adds_nobody(
             key=actors.org_admin_a_key,
         )
         assert response.status_code == 403, response.text
+        assert "organization you do not administer" in response.text
         assert _org_member_ids(actors.org_a).isdisjoint({actors.newcomer, actors.member_of_org_b})
 
 
