@@ -86,7 +86,6 @@ from litellm.proxy.litellm_pre_call_utils import (
     get_metadata_variable_name,
     move_guardrails_to_metadata,
     normalized_metadata_slot,
-    redact_key_query_param,
     resolve_tenant_otel_destinations,
     strip_caller_system_tags,
 )
@@ -15671,37 +15670,6 @@ async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_ser
 
 
 _QUERY_KEY: Final = "query-key-of-the-caller"
-
-
-@pytest.mark.parametrize(
-    "url, logged",
-    [
-        (
-            f"http://localhost:4000/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse&key={_QUERY_KEY}",
-            f"http://localhost:4000/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse&key={REDACTED_HEADER_VALUE}",
-        ),
-        (
-            f"http://localhost:4000/gemini/v1beta/models?key={_QUERY_KEY}&key={_QUERY_KEY}-2",
-            f"http://localhost:4000/gemini/v1beta/models?key={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}",
-        ),
-        (
-            f"http://localhost:4000/v1beta/models/m:generateContent?k%65y={_QUERY_KEY}",
-            f"http://localhost:4000/v1beta/models/m:generateContent?k%65y={REDACTED_HEADER_VALUE}",
-        ),
-        (
-            f"http://localhost:4000/v1beta/models/m:generateContent?q=a%20b&path=a%3Ab&key={_QUERY_KEY}&flag",
-            f"http://localhost:4000/v1beta/models/m:generateContent?q=a%20b&path=a%3Ab&key={REDACTED_HEADER_VALUE}&flag",
-        ),
-        (
-            "http://localhost:4000/v1beta/models/m:generateContent?alt=sse&apikey=kept&q=a%20b",
-            "http://localhost:4000/v1beta/models/m:generateContent?alt=sse&apikey=kept&q=a%20b",
-        ),
-    ],
-)
-def test_redact_key_query_param_masks_every_key_value_and_leaves_urls_without_one_untouched(
-    url: str, logged: str
-) -> None:
-    assert redact_key_query_param(url) == logged
 
 
 @pytest.mark.asyncio

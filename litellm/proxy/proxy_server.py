@@ -478,6 +478,7 @@ from litellm.litellm_core_utils.sensitive_data_masker import (
     mask_sensitive_keys,
 )
 from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact
+from litellm.litellm_core_utils.url_utils import redact_key_query_param
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
 from litellm.llms.anthropic.messages.context_management.inference_view import (
     InferenceRequestView,
@@ -858,7 +859,6 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_litellm_data_to_request,
     drop_client_set_user_api_key_fields,
     parse_litellm_settings_drop_params,
-    redact_key_query_param,
     request_routing_metadata,
     request_served_model,
     sanitize_for_log,

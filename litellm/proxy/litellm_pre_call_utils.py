@@ -20,7 +20,6 @@ from typing import (
     TypeAlias,
     cast,  # noqa: TID251  # narrows untyped deployment and credential payloads
 )
-from urllib.parse import unquote_plus, urlsplit, urlunsplit
 from weakref import WeakSet
 
 from fastapi import HTTPException, Request, status
@@ -107,6 +106,7 @@ from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.url_utils import (
     is_url_destination_allowed_by_host,
     provider_url_destination_candidates,
+    redact_key_query_param,
 )
 from litellm.llms.anthropic.common_utils import ANTHROPIC_OAUTH_FORWARD_PROVIDERS
 from litellm.llms.anthropic.messages.utils import (
@@ -2418,18 +2418,6 @@ def configured_proxy_key_header() -> str | None:
     settings: Final = as_str_mapping(attribute_or_none(proxy_server, "general_settings"))
     configured: Final = settings.get("litellm_key_header_name") if settings is not None else None
     return configured.lower() if isinstance(configured, str) else None
-
-
-def redact_key_query_param(url: str) -> str:
-    parts: Final = urlsplit(url)
-    segments: Final = tuple(segment.partition("=") for segment in parts.query.split("&"))
-    if not any(unquote_plus(name) == "key" for name, _, _ in segments):
-        return url
-    masked: Final = "&".join(
-        f"{name}={REDACTED_HEADER_VALUE}" if unquote_plus(name) == "key" else f"{name}{equals}{value}"
-        for name, equals, value in segments
-    )
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, masked, parts.fragment))
 
 
 def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:

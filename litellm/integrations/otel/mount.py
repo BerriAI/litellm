@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 from litellm._logging import verbose_logger
 from litellm.constants import BODY_READ_AHEAD_NS
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
+from litellm.litellm_core_utils.url_utils import redact_key_query, redact_key_query_param
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -159,6 +160,39 @@ def _passthrough_span_name_hook(span: "_RenameableSpan | None", scope: Mapping[s
         pass
 
 
+_URL_ATTRIBUTE_MASKS: Final[Mapping[str, Callable[[str], str]]] = MappingProxyType(
+    {
+        "http.url": redact_key_query_param,
+        "http.target": redact_key_query_param,
+        "url.full": redact_key_query_param,
+        "url.query": redact_key_query,
+    }
+)
+
+
+@runtime_checkable
+class _AttributedSpan(Protocol):
+    @property
+    def attributes(self) -> "Mapping[str, object] | None": ...
+
+    def set_attribute(self, key: str, value: str) -> None: ...
+
+
+def _key_masked_url_attributes(attributes: Mapping[str, object]) -> Mapping[str, str]:
+    urls: Final = {
+        key: value for key, value in attributes.items() if key in _URL_ATTRIBUTE_MASKS and isinstance(value, str)
+    }
+    masked: Final = {key: _URL_ATTRIBUTE_MASKS[key](value) for key, value in urls.items()}
+    return {key: value for key, value in masked.items() if value != urls[key]}
+
+
+def _mask_key_query_attributes(span: object) -> None:
+    if not isinstance(span, _AttributedSpan):
+        return
+    for key, value in _key_masked_url_attributes(span.attributes or {}).items():
+        span.set_attribute(key, value)
+
+
 @runtime_checkable
 class _WrapsAnApp(Protocol):
     app: "ASGIApp"
@@ -234,6 +268,7 @@ def instrument_fastapi_app(
             forget_named_trace()
             if span is not None:
                 claim_server_span(span)
+            _mask_key_query_attributes(span)
             _passthrough_span_name_hook(span, scope)
 
         excluded_urls: Final = os.environ.get("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", _DEFAULT_EXCLUDED_URLS)

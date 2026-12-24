@@ -104,7 +104,7 @@ from litellm.litellm_core_utils.realtime_errors import realtime_error_event
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.socket_logging import SocketLogging
-from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_send
+from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_send, redact_key_query_param
 from litellm.llms.anthropic.common_utils import (
     anthropic_accepts_user_id,
     anthropic_upstream_user_id_limit,
@@ -194,7 +194,6 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     passthrough_request_headers,
     prepare_custom_guardrail_billing,
     redact_credential_headers,
-    redact_key_query_param,
     resolve_customer_request_usage,
     strip_client_guardrail_information,
 )

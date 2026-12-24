@@ -40,7 +40,7 @@ from opentelemetry import trace  # noqa: E402
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF  # noqa: E402
 from opentelemetry.trace import SpanKind, StatusCode  # noqa: E402
 
-from litellm.constants import LITELLM_UI_ALLOW_HEADERS  # noqa: E402
+from litellm.constants import LITELLM_UI_ALLOW_HEADERS, REDACTED_HEADER_VALUE  # noqa: E402
 from litellm.types.services import ServiceLoggerPayload, ServiceTypes  # noqa: E402  # optional dependencies are skipped first
 
 from litellm.integrations.otel.model.config import (  # noqa: E402
@@ -786,3 +786,15 @@ def test_url_exclusions_cover_unhandled_error_handlers_after_repeated_mount(
     assert tuple(span.name for span in exporter.get_finished_spans()) == (
         () if path == "/excluded" else ("auth", "error SDK span", "error handler", "GET /included")
     )
+
+
+def test_server_span_urls_mask_a_key_query_value(monkeypatch):
+    provider, exporter = _exporting_provider()
+
+    TestClient(_traced_app(monkeypatch, provider)).get("/success?alt=sse&key=query-key-of-the-caller")
+
+    attributes = _server_spans_by_route(exporter)["/success"].attributes or {}
+    logged = tuple(str(attributes[key]) for key in ("http.url", "http.target", "url.full", "url.query") if key in attributes)
+    assert not any("query-key-of-the-caller" in value for value in logged)
+    assert any(f"alt=sse&key={REDACTED_HEADER_VALUE}" in value for value in logged)
+

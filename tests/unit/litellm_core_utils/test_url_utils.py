@@ -11,6 +11,7 @@ import pytest
 
 import litellm
 from litellm.litellm_core_utils import url_utils
+from litellm.constants import REDACTED_HEADER_VALUE
 from litellm.litellm_core_utils.url_utils import (
     OutboundDNSResolutionError,
     SSRFError,
@@ -23,6 +24,8 @@ from litellm.litellm_core_utils.url_utils import (
     is_local_host,
     is_loopback_host,
     join_api_base,
+    redact_key_query,
+    redact_key_query_param,
     validate_url,
 )
 
@@ -1343,3 +1346,49 @@ def test_validate_url_pins_an_ipv4_address_under_force_ipv4(
     )
 
     assert url_utils.validate_url("http://dual.example/x") == (pinned, "dual.example")
+
+
+_QUERY_KEY: Final = "query-key-of-the-caller"
+
+
+@pytest.mark.parametrize(
+    "url, logged",
+    [
+        (
+            f"http://localhost:4000/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse&key={_QUERY_KEY}",
+            f"http://localhost:4000/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse&key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://localhost:4000/gemini/v1beta/models?key={_QUERY_KEY}&key={_QUERY_KEY}-2",
+            f"http://localhost:4000/gemini/v1beta/models?key={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://localhost:4000/v1beta/models/m:generateContent?k%65y={_QUERY_KEY}",
+            f"http://localhost:4000/v1beta/models/m:generateContent?k%65y={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://localhost:4000/v1beta/models/m:generateContent?q=a%20b&path=a%3Ab&key={_QUERY_KEY}&flag",
+            f"http://localhost:4000/v1beta/models/m:generateContent?q=a%20b&path=a%3Ab&key={REDACTED_HEADER_VALUE}&flag",
+        ),
+        (
+            "http://localhost:4000/v1beta/models/m:generateContent?alt=sse&apikey=kept&q=a%20b",
+            "http://localhost:4000/v1beta/models/m:generateContent?alt=sse&apikey=kept&q=a%20b",
+        ),
+    ],
+)
+def test_redact_key_query_param_masks_every_key_value_and_leaves_urls_without_one_untouched(
+    url: str, logged: str
+) -> None:
+    assert redact_key_query_param(url) == logged
+
+
+@pytest.mark.parametrize(
+    "query, logged",
+    [
+        (f"alt=sse&key={_QUERY_KEY}", f"alt=sse&key={REDACTED_HEADER_VALUE}"),
+        ("alt=sse&apikey=kept", "alt=sse&apikey=kept"),
+    ],
+)
+def test_redact_key_query_masks_a_bare_query_string(query: str, logged: str) -> None:
+    assert redact_key_query(query) == logged
+
