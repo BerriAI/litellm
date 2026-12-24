@@ -1038,6 +1038,16 @@ class TestCiscoAIDefenseRedactionEdgeCases:
         assert data["metadata"]["cisco_ai_defense_chat_output_action"] == message_action
 
     @pytest.mark.asyncio
+    async def test_pass_through_reply_is_returned_without_an_inspection(self) -> None:
+        g: Final = _make_guardrail(event_hook="post_call")
+        reply: Final = {"output": [{"type": "custom_tool_call", "name": "exec", "input": "ls -la"}]}
+        post_mock: Final = AsyncMock(return_value=_safe_response())
+        with _patch_inspection_post(g, post_mock):
+            await g.async_post_call_success_hook(data={}, user_api_key_dict=UserAPIKeyAuth(), response=reply)
+
+        assert post_mock.await_count == 0
+
+    @pytest.mark.asyncio
     async def test_redact_applies_to_all_choices_for_n_gt_1(self):
         from litellm.types.utils import ChatCompletionMessageToolCall, Function
 

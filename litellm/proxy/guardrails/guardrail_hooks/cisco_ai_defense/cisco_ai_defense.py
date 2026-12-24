@@ -424,7 +424,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         response_messages: Final = self._extract_response_messages(response)
         custom_tool_calls: Final = tuple(
             item
-            for item in self._field_list(response, "output")
+            for item in iter_items(getattr(response, "output", None) or ())
             if self._field(item, "type") == "custom_tool_call" and self._field(item, "input")
         )
         if not response_messages and not custom_tool_calls:
