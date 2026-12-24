@@ -440,6 +440,9 @@ class AgenticLoopState:
     code_interpreter_session_scoped: bool | None = field(
         default=None, metadata=wire("_code_interpreter_interception_session_scoped")
     )
+    code_interpreter_session_identity: str | None = field(
+        default=None, metadata=wire("_code_interpreter_interception_session_identity")
+    )
     code_interpreter_converted_stream: bool | None = field(
         default=None, metadata=wire("_code_interpreter_interception_converted_stream")
     )
