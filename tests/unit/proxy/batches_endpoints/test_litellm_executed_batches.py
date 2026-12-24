@@ -766,13 +766,16 @@ def tagged_deployment(answer: str, tags: list[str]) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("row_metadata", [{"tags": ["fast"]}, {"tags": ["fast"], "inherited_tags": []}])
 @pytest.mark.parametrize("key_tags", [["&gpu"], ["!cpu"]])
-async def test_rows_that_set_their_own_tags_stay_on_the_deployments_the_key_tags_allow(key_tags: list[str]) -> None:
+async def test_rows_that_set_their_own_tags_stay_on_the_deployments_the_key_tags_allow(
+    key_tags: list[str], row_metadata: dict[str, object]
+) -> None:
     tagged_router: Final = Router(
         model_list=[tagged_deployment("gpu", ["gpu", "fast"]), tagged_deployment("cpu", ["cpu", "fast"])],
         enable_tag_filtering=True,
     )
-    rows: Final = tuple(chat_row(f"row-{i}", f"hi {i}", litellm_metadata={"tags": ["fast"]}) for i in range(16))
+    rows: Final = tuple(chat_row(f"row-{i}", f"hi {i}", litellm_metadata=row_metadata) for i in range(16))
     harness: Final = make_runner(
         content=jsonl(*rows), user=UserAPIKeyAuth(api_key="sk-batch-key", metadata={"tags": key_tags})
     )
@@ -784,6 +787,25 @@ async def test_rows_that_set_their_own_tags_stay_on_the_deployments_the_key_tags
         for line in harness.uploads.calls[0].lines().values()
     }
     assert served == {"gpu"}
+
+
+async def test_a_row_the_key_tags_refuse_fails_with_the_status_a_direct_call_gets() -> None:
+    tagged_router: Final = Router(
+        model_list=[tagged_deployment("gpu", ["gpu", "fast"]), tagged_deployment("cpu", ["cpu", "fast"])],
+        enable_tag_filtering=True,
+    )
+    harness: Final = make_runner(
+        content=jsonl(chat_row("row-1", "hi", litellm_metadata={"tags": ["cpu"]})),
+        user=UserAPIKeyAuth(api_key="sk-batch-key", metadata={"tags": ["&gpu"]}),
+    )
+    harness.router.acompletion.side_effect = tagged_router.acompletion
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    response: Final = harness.uploads.calls[0].lines()["row-1"]["response"]
+    assert isinstance(response, dict)
+    assert response["status_code"] == 401
+    assert "Not allowed to access model due to tags configuration" in response["body"]["error"]["message"]
 
 
 @pytest.mark.parametrize(

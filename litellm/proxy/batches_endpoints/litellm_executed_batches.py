@@ -26,7 +26,7 @@ from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
-from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth, proxy_exception_status_code
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
@@ -349,7 +349,8 @@ def _validate_endpoint(endpoint: object) -> BatchEndpoint:
 
 def _status_code_of(error: Exception) -> int:
     status_code: Final[object] = getattr(error, "status_code", None)
-    return status_code if isinstance(status_code, int) else 500
+    carried: Final = status_code if isinstance(status_code, int) else 500
+    return int(proxy_exception_status_code(str(error), str(carried)))
 
 
 def _error_body(error: Exception) -> _ErrorBody:
