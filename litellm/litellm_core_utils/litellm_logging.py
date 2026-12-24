@@ -729,14 +729,8 @@ def batch_pricing_model_info(
     if declared is not None or model_id is None:
         return declared
     registered: Final = as_str_mapping(model_cost_table.published().get(model_id)) or {}
-    registered_base_model: Final = registered.get("base_model")
     priced_base_model: Final = base_model_for_pricing(base_model) or base_model_for_pricing(
-        billed_base_model(
-            deployment_model,
-            registered_base_model if isinstance(registered_base_model, str) else None,
-            custom_llm_provider,
-            None,
-        )
+        registered.get("base_model")
     )
     if priced_base_model is None:
         return None
