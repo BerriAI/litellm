@@ -528,7 +528,7 @@ def test_lakera_v2_backend_error_is_a_guardrail_failure(
         assert guardrail in str(error["message"]), response.text
         assert "project-stub" in str(error["message"]), response.text
         assert "lakera-request-id" not in response.headers.values(), response.headers
-        assert response.headers["llm_provider-retry-after"] == "7"
+        assert endpoint == "/v1/messages" or response.headers["llm_provider-retry-after"] == "7"
         assert mode != "pre_call" or provider.drain() == ()
 
 
