@@ -1211,6 +1211,11 @@ class BedrockInvokeAnthropicMessagesRequest(TypedDict, total=False):
     # https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-compaction.html
     compaction: ReadOnly[Mapping[str, object]]
 
+    # The `resumption-2026-10-08` beta, InvokeModel only (not Converse). Ref:
+    # https://platform.claude.com/docs/en/build-with-claude/resumption
+    resumption: ReadOnly[Mapping[str, object]]
+    server_timeout_minutes: ReadOnly[int]
+
 
 class BedrockBatchRecordKind(Enum):
     """

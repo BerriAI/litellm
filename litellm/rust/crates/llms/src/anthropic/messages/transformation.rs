@@ -2422,8 +2422,12 @@ mod tests {
     #[case::resumption(BetaProvider::Anthropic, json!({"resumption": {"type": "enabled"}}), &["resumption-2026-10-08"])]
     #[case::server_timeout_minutes(BetaProvider::Anthropic, json!({"server_timeout_minutes": 30}), &["resumption-2026-10-08"])]
     #[case::null_fields(BetaProvider::Anthropic, json!({"resumption": null, "server_timeout_minutes": null}), &[])]
-    #[case::vertex_ai_has_a_null_cell(BetaProvider::VertexAi, json!({"server_timeout_minutes": 30}), &[])]
-    #[case::bedrock_has_a_null_cell(BetaProvider::Bedrock, json!({"resumption": {"type": "enabled"}}), &[])]
+    #[case::vertex_ai(BetaProvider::VertexAi, json!({"server_timeout_minutes": 30}), &["resumption-2026-10-08"])]
+    #[case::bedrock(BetaProvider::Bedrock, json!({"resumption": {"type": "enabled"}}), &["resumption-2026-10-08"])]
+    #[case::bedrock_mantle(BetaProvider::BedrockMantle, json!({"resumption": {"type": "enabled"}}), &["resumption-2026-10-08"])]
+    #[case::azure_ai(BetaProvider::AzureAi, json!({"resumption": {"type": "enabled"}}), &["resumption-2026-10-08"])]
+    #[case::bedrock_converse_has_a_null_cell(BetaProvider::BedrockConverse, json!({"resumption": {"type": "enabled"}}), &[])]
+    #[case::databricks_has_a_null_cell(BetaProvider::Databricks, json!({"server_timeout_minutes": 30}), &[])]
     fn resumption_fields_add_the_resumption_beta_where_the_beta_map_has_a_cell(
         #[case] provider: BetaProvider,
         #[case] fields: Value,
@@ -2440,8 +2444,16 @@ mod tests {
         BetaProvider::Anthropic,
         json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30})
     )]
-    #[case::vertex_ai(BetaProvider::VertexAi, json!({"resumption": null, "server_timeout_minutes": null}))]
-    #[case::azure_ai(BetaProvider::AzureAi, json!({"resumption": null, "server_timeout_minutes": null}))]
+    #[case::vertex_ai(
+        BetaProvider::VertexAi,
+        json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30})
+    )]
+    #[case::azure_ai(
+        BetaProvider::AzureAi,
+        json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30})
+    )]
+    #[case::bedrock_converse(BetaProvider::BedrockConverse, json!({"resumption": null, "server_timeout_minutes": null}))]
+    #[case::databricks(BetaProvider::Databricks, json!({"resumption": null, "server_timeout_minutes": null}))]
     fn resumption_fields_stay_only_where_the_beta_map_has_a_cell(
         #[case] provider: BetaProvider,
         #[case] expected: Value,

@@ -170,6 +170,7 @@ from ..common_utils import (
     is_malformed_billing_header,
     process_anthropic_headers,
     refusal_params,
+    requests_resumption,
     requests_thinking,
     requires_native_compaction_beta,
     stop_reason_provider_specific_fields,
@@ -2986,6 +2987,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.STRUCTURED_OUTPUT_2025_09_25.value)
         if optional_params.get("speed") == "fast":
             self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.FAST_MODE_2026_02_01.value)
+        if requests_resumption(optional_params):
+            self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value)
         for raw_tool in iter_items(_tools):
             if require_get(raw_tool).get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE:
                 self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.ADVISOR_TOOL_2026_03_01.value)

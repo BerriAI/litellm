@@ -11433,6 +11433,47 @@ def test_schema_enforcement_failure_is_not_reported_as_a_clean_stop():
     assert result.choices[0].message.provider_specific_fields["stop_reason"] == "schema_enforcement_failed"
 
 
+def test_server_timeout_is_an_unfinished_answer_that_keeps_its_resumption_token():
+    stop_details: Final = {"type": "server_timeout", "resumption": {"type": "available", "token": "resume-here"}}
+    result: Final = _transform_message_body(_refusal_message_body("server_timeout", stop_details))
+
+    assert result.choices[0].finish_reason == "length"
+    provider_fields: Final = result.choices[0].message.provider_specific_fields
+    assert provider_fields["stop_reason"] == "server_timeout"
+    assert provider_fields["stop_details"] == stop_details
+
+
+def test_server_timeout_without_stop_details_keeps_the_native_stop_reason():
+    result: Final = _transform_message_body(_refusal_message_body("server_timeout", None))
+
+    assert result.choices[0].finish_reason == "length"
+    assert result.choices[0].message.provider_specific_fields["stop_reason"] == "server_timeout"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    ({"resumption": {"type": "enabled"}}, {"server_timeout_minutes": 30}),
+    ids=("resumption", "server_timeout_minutes"),
+)
+def test_resumption_fields_add_the_resumption_beta_header(fields: dict[str, object]):
+    result_headers: Final = AnthropicConfig().update_headers_with_optional_anthropic_beta(
+        headers={"anthropic-beta": "context-1m-2025-08-07"}, optional_params=dict(fields)
+    )
+
+    assert [beta.strip() for beta in result_headers["anthropic-beta"].split(",")] == [
+        "context-1m-2025-08-07",
+        "resumption-2026-10-08",
+    ]
+
+
+def test_null_resumption_fields_add_no_resumption_beta_header():
+    result_headers: Final = AnthropicConfig().update_headers_with_optional_anthropic_beta(
+        headers={}, optional_params={"resumption": None, "server_timeout_minutes": None}
+    )
+
+    assert "resumption-2026-10-08" not in result_headers.get("anthropic-beta", "")
+
+
 _RAN_SEARCH: Final = {
     "type": "server_tool_use",
     "id": "srvtoolu_ran",

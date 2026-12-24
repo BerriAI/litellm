@@ -504,6 +504,36 @@ def test_vertex_ai_anthropic_inline_tools_beta_survives_the_chat_beta_filter(loc
     assert "inline-tools-2026-09-15" not in filtered_request.get("anthropic_beta", [])
 
 
+@pytest.mark.parametrize(
+    "fields",
+    ({"resumption": {"type": "enabled"}}, {"server_timeout_minutes": 30}),
+    ids=("resumption", "server_timeout_minutes"),
+)
+def test_vertex_ai_anthropic_chat_sends_the_resumption_beta_as_a_header_only(
+    local_beta_headers_config: None, fields: Mapping[str, object]
+) -> None:
+    """Vertex reads resumption-2026-10-08 only from the anthropic-beta header: the same beta in the
+    `anthropic_beta` body field still answers 400 "resumption: Extra inputs are not permitted" (live,
+    global, claude-haiku-5-5, 2026-12-24)."""
+    config: Final = VertexAIAnthropicConfig()
+    headers: Final[dict[str, str]] = {}
+
+    request_data: Final = config.transform_request(
+        model="claude-haiku-5-5",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"max_tokens": 100, "is_vertex_request": True, **fields},
+        litellm_params={},
+        headers=headers,
+    )
+    filtered_headers, filtered_request = update_request_with_filtered_beta(
+        headers=headers, request_data=request_data, provider="vertex_ai"
+    )
+
+    assert "resumption-2026-10-08" in filtered_headers["anthropic-beta"].split(",")
+    assert "resumption-2026-10-08" not in filtered_request.get("anthropic_beta", [])
+    assert {key: filtered_request.get(key) for key in fields} == fields
+
+
 def test_vertex_ai_anthropic_extra_headers_beta_merged_with_auto_betas():
     """Test that extra_headers betas are merged with auto-detected betas
     rather than replacing them."""

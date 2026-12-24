@@ -61,6 +61,7 @@ from ...common_utils import (
     is_malformed_billing_header,
     merge_anthropic_beta_headers,
     optionally_handle_anthropic_oauth,
+    requests_resumption,
     requests_thinking,
     requires_native_compaction_beta,
     strip_advisor_blocks_from_messages,
@@ -1153,9 +1154,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ):
             beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value)
 
-        resumable: Final = optional_params.get("resumption") is not None  # pyright: ignore[reportUnknownMemberType]  # the optional params arrive as a bare dict
-        server_timed: Final = optional_params.get("server_timeout_minutes") is not None  # pyright: ignore[reportUnknownMemberType]  # the optional params arrive as a bare dict
-        if (resumable or server_timed) and is_beta_header_supported_by_bundled_config(
+        if requests_resumption(optional_params) and is_beta_header_supported_by_bundled_config(  # pyright: ignore[reportUnknownArgumentType]  # the optional params arrive as a bare dict
             ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value,
             beta_map_provider or custom_llm_provider,
         ):

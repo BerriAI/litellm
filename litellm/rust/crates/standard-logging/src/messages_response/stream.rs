@@ -723,6 +723,7 @@ mod tests {
     #[case::empty("empty")]
     #[case::refusal("refusal")]
     #[case::pause_turn("pause_turn")]
+    #[case::server_timeout("server_timeout")]
     #[case::citations("citations")]
     #[case::speed("speed")]
     #[case::thinking_estimate("thinking_estimate")]

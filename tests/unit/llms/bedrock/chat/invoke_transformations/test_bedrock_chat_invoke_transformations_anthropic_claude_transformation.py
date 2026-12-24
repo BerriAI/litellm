@@ -1346,6 +1346,30 @@ def test_bedrock_chat_invoke_adds_thinking_display_updates_beta(
     assert ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER in result.get("anthropic_beta", [])
 
 
+@pytest.mark.parametrize(
+    "fields",
+    (
+        {"resumption": {"type": "enabled"}},
+        {"server_timeout_minutes": 30},
+        {"resumption": {"type": "enabled"}, "server_timeout_minutes": 30},
+    ),
+    ids=("resumption", "server_timeout_minutes", "both"),
+)
+def test_bedrock_chat_invoke_sends_the_resumption_fields_with_their_beta(
+    local_model_cost_map, local_beta_headers_config, fields: dict[str, object]
+) -> None:
+    result: Final = AmazonAnthropicClaudeConfig().transform_request(
+        model="us.anthropic.claude-haiku-5-5",
+        messages=[{"role": "user", "content": "Reply with OK"}],
+        optional_params={"max_tokens": 64, **fields},
+        litellm_params={},
+        headers={},
+    )
+
+    assert {key: result.get(key) for key in fields} == fields
+    assert "resumption-2026-10-08" in result.get("anthropic_beta", [])
+
+
 def test_bedrock_chat_invoke_preserves_display_when_translating_legacy_thinking(
     local_model_cost_map, local_beta_headers_config
 ) -> None:

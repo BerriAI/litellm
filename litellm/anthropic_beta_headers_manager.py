@@ -373,8 +373,12 @@ def is_beta_header_supported(
 def is_beta_header_supported_by_bundled_config(beta_header: str, provider: str) -> bool:
     config: Final = _bundled_beta_headers_config()
     canonical_provider: Final = _beta_provider_name(provider, config.get("provider_aliases"))
-    provider_mapping: Final = config.get(canonical_provider, {})
-    return isinstance(provider_mapping, Mapping) and provider_mapping.get(beta_header) is not None
+    cells: Final = tuple(
+        mapping[beta_header]
+        for column in (f"{canonical_provider}{_HEADER_ONLY_COLUMN_SUFFIX}", canonical_provider)
+        if isinstance(mapping := config.get(column), Mapping) and beta_header in mapping
+    )
+    return bool(cells) and cells[0] is not None
 
 
 def get_provider_beta_header(

@@ -40,7 +40,7 @@ pub(super) type Body = Map<String, Value>;
 pub const DEFAULT_BEDROCK_ANTHROPIC_API_VERSION: &str = "bedrock-2023-05-31";
 
 /// Port of Python's `BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS`.
-const BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS: [&str; 17] = [
+const BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS: [&str; 19] = [
     "anthropic_version",
     "max_tokens",
     "messages",
@@ -58,6 +58,8 @@ const BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS: [&str; 17] = [
     "safeguards",
     "context_management",
     "compaction",
+    "resumption",
+    "server_timeout_minutes",
 ];
 
 /// What Python's Mantle subclasses override on `AmazonAnthropicClaudeMessagesConfig`.
@@ -1146,6 +1148,32 @@ mod tests {
             MessagesModelCapabilities::default(),
         );
         assert_eq!(wire.get("compaction").cloned(), expected);
+    }
+
+    #[rstest]
+    #[case::resumption(json!({"resumption": {"type": "enabled"}}))]
+    #[case::server_timeout_minutes(json!({"server_timeout_minutes": 30}))]
+    #[case::both(json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30}))]
+    fn resumption_fields_reach_bedrock_invoke_with_their_beta(#[case] fields: Value) {
+        let wire = transformed(
+            hello("anthropic.claude-3", fields.clone()),
+            MessagesModelCapabilities::default(),
+        );
+        assert!(
+            fields
+                .as_object()
+                .unwrap()
+                .iter()
+                .all(|(key, value)| wire.get(key) == Some(value)),
+            "{wire}"
+        );
+        assert!(
+            wire["anthropic_beta"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("resumption-2026-10-08")),
+            "{wire}"
+        );
     }
 
     #[rstest]

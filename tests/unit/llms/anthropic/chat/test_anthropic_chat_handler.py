@@ -4744,6 +4744,16 @@ def test_streamed_pause_turn_is_an_unfinished_turn_listing_the_query_it_will_run
     assert (pending.status, pending.action.query) == ("in_progress", "next city")
 
 
+def test_streamed_server_timeout_is_an_unfinished_answer_that_keeps_its_resumption_token():
+    stop_details: Final = {"type": "server_timeout", "resumption": {"type": "available", "token": "resume-here"}}
+    assembled: Final = _assemble_stream(_message_stream_events("server_timeout", stop_details))
+
+    assert assembled.choices[0].finish_reason == "length"
+    provider_fields: Final = assembled.choices[0].message.provider_specific_fields
+    assert provider_fields["stop_reason"] == "server_timeout"
+    assert provider_fields["stop_details"] == stop_details
+
+
 def test_streamed_end_turn_carries_no_stop_details():
     assembled: Final = _assemble_stream(_message_stream_events("end_turn", None))
 

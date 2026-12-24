@@ -298,6 +298,12 @@ fn get_anthropic_beta_list(
     if params.get("mcp_servers").is_some_and(json_truthy) {
         betas.insert("mcp-client-2025-04-04".into());
     }
+    if ["resumption", "server_timeout_minutes"]
+        .iter()
+        .any(|field| params.get(*field).is_some_and(|value| !value.is_null()))
+    {
+        betas.insert(AnthropicBeta::Resumption20261008.to_string());
+    }
     if messages.iter().any(|message| {
         message
             .as_object()

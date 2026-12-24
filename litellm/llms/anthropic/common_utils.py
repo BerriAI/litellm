@@ -460,6 +460,10 @@ def requires_native_compaction_beta(
     )
 
 
+def requests_resumption(optional_params: Mapping[str, object]) -> bool:
+    return optional_params.get("resumption") is not None or optional_params.get("server_timeout_minutes") is not None
+
+
 def anthropic_context_management(context_management: JsonValue) -> JsonValue:
     if not isinstance(context_management, list):
         return context_management
@@ -1771,6 +1775,9 @@ class AnthropicModelInfo(BaseLLMModelInfo):
 
         if is_mid_conversation_output_config_used:
             betas.append(ANTHROPIC_MID_CONVERSATION_OUTPUT_CONFIG_BETA_HEADER)
+
+        if optional_params is not None and requests_resumption(optional_params):
+            betas.append(ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value)
 
         tool_change_betas: Final = (
             (ANTHROPIC_MID_CONVERSATION_TOOL_CHANGES_BETA_HEADER,) if is_mid_conversation_tool_change_used else ()
@@ -3981,7 +3988,7 @@ STOP_REASON_FIELDS: Final[TypeAdapter[StopReasonFields]] = TypeAdapter(
     Annotated[StopReasonFields, BeforeValidator(_dict_or_empty)]
 )
 
-_STOP_REASONS_KEPT_RAW: Final = frozenset({"refusal", "pause_turn", "schema_enforcement_failed"})
+_STOP_REASONS_KEPT_RAW: Final = frozenset({"refusal", "pause_turn", "schema_enforcement_failed", "server_timeout"})
 
 
 def stop_reason_provider_specific_fields(message: Mapping[str, object]) -> Mapping[str, object]:
