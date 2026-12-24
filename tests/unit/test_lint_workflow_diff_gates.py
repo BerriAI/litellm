@@ -684,6 +684,7 @@ def test_make_check_runs_the_api_type_sync_on_the_same_tracked_files_as_ci() -> 
         _tracked_paths_matching(make_check_trigger) - _tracked_paths_matching(make_check_exclusions)
     ) | _tracked_paths_matching(make_check_dashboard_trigger)
     assert "pyproject.toml" in ci_selected
+    assert ".github/workflows/pr-lint.yml" in ci_selected
     assert make_check_selected == ci_selected - {".github/workflows/pr-lint.yml"}
 
 
