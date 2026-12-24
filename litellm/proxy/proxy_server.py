@@ -6571,6 +6571,7 @@ class ProxyConfig:
         self._config_models_file_path: str | None = None
         self._bucket_config_read: Mapping[str, object] = MappingProxyType({})
         self._bucket_config_accepted: Mapping[str, object] = MappingProxyType({})
+        self._bucket_credentials_accepted: tuple[CredentialItem, ...] = ()
         self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
         self._bucket_config_unreadable_reason: str | None = None
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
@@ -8352,6 +8353,7 @@ class ProxyConfig:
         ## CREDENTIALS
         credential_list_dict: Final = self.load_credential_list(config=config)
         litellm.credential_list = credential_list_dict
+        self._bucket_credentials_accepted = tuple(credential_list_dict)
 
         ## NON-LLM CONFIGS eg. MCP tools, vector stores, etc.
         await self._init_non_llm_configs(config=config, config_file_path=config_file_path)
@@ -10055,6 +10057,7 @@ class ProxyConfig:
         self._remove_credentials_dropped_by(upload, llm_router)
         await self._reload_bucket_settings(upload, llm_router)
         self._accept_bucket_config(upload.content, location=upload.location)
+        self._bucket_credentials_accepted = upload.credentials
         self._bucket_config_unresolved = upload.unresolved
         if upsert_ids or delete_ids or credential_moved_ids:
             previous_names: Final = _config_model_names(previous, previous)
@@ -11315,7 +11318,9 @@ class ProxyConfig:
             | self._bucket_credentials_kept_in_use
         )
         stored_names: Final = frozenset(cred.credential_name for cred in db_credentials)
-        from_config: Final = {cred.credential_name: cred for cred in credential_list} if reloads_from_bucket else {}
+        from_config: Final = (
+            {cred.credential_name: cred for cred in self._bucket_credentials_accepted} if reloads_from_bucket else {}
+        )
         litellm.credential_list[:] = tuple(
             from_config.get(cred.credential_name, cred)
             if cred.source == "db" and cred.credential_name not in stored_names

@@ -3318,7 +3318,9 @@ async def test_bucket_config_reload_sends_the_files_key_again_once_the_db_no_lon
                 "litellm_credential_name": "luna-vault",
             },
         }
-        bucket: Final = _FakeBucket({"credential_list": [dict(_LUNA_CREDENTIAL)], "model_list": [vault_model]})
+        monkeypatch.setenv("LUNA_FILE_KEY", "luna-file-key")
+        from_environment: Final = {**_LUNA_CREDENTIAL, "credential_values": {"api_key": "os.environ/LUNA_FILE_KEY"}}
+        bucket: Final = _FakeBucket({"credential_list": [from_environment], "model_list": [vault_model]})
         proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
         monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
         monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
@@ -3328,6 +3330,7 @@ async def test_bucket_config_reload_sends_the_files_key_again_once_the_db_no_lon
         emptied_db: Final = MagicMock()
         emptied_db.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
         await proxy_config.get_credentials(prisma_client=emptied_db)
+        key_once_the_db_dropped_it: Final = litellm.credential_list[0].credential_values["api_key"]
         bucket.config = {
             "credential_list": [{**_LUNA_CREDENTIAL, "credential_values": {"api_key": "luna-file-key-edited"}}],
             "model_list": [vault_model],
@@ -3336,7 +3339,7 @@ async def test_bucket_config_reload_sends_the_files_key_again_once_the_db_no_lon
         await proxy_config.reload_bucket_config_models()
         await router.acompletion(model="luna-vault", messages=list(_HI))
 
-    assert authorizations == ["Bearer luna-file-key-edited"]
+    assert (key_once_the_db_dropped_it, authorizations) == ("luna-file-key", ["Bearer luna-file-key-edited"])
 
 
 @pytest.mark.asyncio
