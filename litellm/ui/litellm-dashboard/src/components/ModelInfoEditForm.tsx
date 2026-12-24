@@ -306,6 +306,7 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
           id={id}
           value={(value as string[]) ?? []}
           onValueChange={(next) => onChange(allowed ? next.filter((tag) => allowed.includes(tag)) : next)}
+          creatable={allowed === undefined}
           options={options}
           placeholder={placeholder}
           tokenSeparators={[","]}

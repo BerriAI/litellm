@@ -9,10 +9,12 @@ const Harness = ({
   initial = [],
   options,
   onValueChange,
+  creatable,
 }: {
   initial?: string[];
   options?: TagsInputOption[];
   onValueChange?: (value: string[]) => void;
+  creatable?: boolean;
 }) => {
   const [value, setValue] = useState<string[]>(initial);
   return (
@@ -21,6 +23,7 @@ const Harness = ({
       options={options}
       tokenSeparators={[","]}
       placeholder="tags"
+      creatable={creatable}
       onValueChange={(next) => {
         onValueChange?.(next);
         setValue(next);
@@ -68,6 +71,19 @@ describe("TagsInput", () => {
 
     expect(onValueChange).toHaveBeenLastCalledWith(["acme"]);
     expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("offers and adds only listed options when it does not create tags", async () => {
+    const user = userEvent.setup();
+    const onValueChange = vi.fn();
+    render(<Harness creatable={false} options={[{ label: "acme", value: "acme" }]} onValueChange={onValueChange} />);
+
+    await user.type(screen.getByRole("combobox"), "globex");
+    expect(screen.queryByRole("option", { name: "globex" })).not.toBeInTheDocument();
+    await user.type(screen.getByRole("combobox"), "{Enter},");
+    await user.tab();
+
+    expect(onValueChange).not.toHaveBeenCalled();
   });
 
   it("ignores a value that is already a tag", async () => {

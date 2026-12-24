@@ -112,7 +112,9 @@ describe("ModelInfoEditForm model access groups", () => {
     expect(screen.queryByPlaceholderText("Select existing groups or type to create new ones")).not.toBeInTheDocument();
     const chips = screen.getByLabelText("kept").parentElement as HTMLElement;
     await user.click(within(screen.getByLabelText("dropped")).getByRole("button"));
-    await user.type(within(chips).getByRole("combobox"), "new-group{Enter}");
+    await user.type(within(chips).getByRole("combobox"), "new-group");
+    expect(screen.queryByRole("option", { name: "new-group" })).not.toBeInTheDocument();
+    await user.keyboard("{Enter}");
     await user.click(screen.getByRole("button", { name: /save changes/i }));
 
     await vi.waitFor(() => expect(onSubmit).toHaveBeenCalled());
