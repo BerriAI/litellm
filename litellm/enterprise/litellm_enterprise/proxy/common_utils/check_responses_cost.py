@@ -330,6 +330,10 @@ class CheckResponsesCost:
             via_router=target.deployment is not None,
         )
 
+    async def _fetch_job(self, job: ManagedObjectRow, target: _PollTarget) -> ResponsesAPIResponse:
+        with logging_for(await organization_log_destination(job.org_id)):
+            return await self._fetch_unbilled(target)
+
     async def _expire_stale_rows(self, cutoff: datetime, batch_size: int) -> int:
         """Execute the bounded UPDATE that marks stale rows as 'stale_expired'.
 
@@ -531,8 +535,7 @@ class CheckResponsesCost:
         if job.status not in PENDING_RESPONSE_STATUSES:
             return None
         target: Final = self._poll_target(job)
-        with logging_for(await organization_log_destination(job.org_id)):
-            response: Final = await self._fetch_unbilled(target)
+        response: Final = await self._fetch_job(job, target)
         if response.status not in TERMINAL_RESPONSE_STATUSES:
             return None
         return await self._bill_once(job, target, response)
@@ -583,7 +586,7 @@ class CheckResponsesCost:
                 "response_id", target.response_id
             )
             try:
-                response = await self._fetch_unbilled(target)
+                response = await self._fetch_job(job, target)
 
                 verbose_proxy_logger.debug(f"Response {unified_object_id} status: {response.status}")
                 if response.status in TERMINAL_RESPONSE_STATUSES:

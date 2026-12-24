@@ -1740,9 +1740,10 @@ async def test_settling_from_the_deployment_bills_a_finished_response_once_from_
     assert table.statuses == {"job-settle": "completed"}
 
 
+@pytest.mark.parametrize("settled_by", ("read", "poll"))
 @pytest.mark.asyncio
-async def test_settling_from_the_deployment_logs_its_fetch_for_the_organization_that_owns_the_response(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_the_fetch_that_settles_a_response_is_logged_for_the_organization_that_owns_it(
+    monkeypatch: pytest.MonkeyPatch, settled_by: str
 ):
     entry: Final = {"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "owner-bucket"}}
     owner: Final = LiteLLM_OrganizationTable(
@@ -1767,8 +1768,10 @@ async def test_settling_from_the_deployment_logs_its_fetch_for_the_organization_
         assert (logged_for.org_id, logged_for.organization_metadata) == ("org-owner", owner.metadata)
         return _terminal_response()
 
+    poller: Final = _poller_over(table, _RecordingBilledLogger())
     with logging_for(UserAPIKeyAuth(org_id="org-reader")), patch("litellm.aget_responses", side_effect=fetch):
-        assert await _poller_over(table, _RecordingBilledLogger()).bill_from_deployment("resp_owned") is not None
+        await (poller.bill_from_deployment("resp_owned") if settled_by == "read" else poller.check_responses_cost())
+    assert table.statuses == {"job-owned": "completed"}
 
 
 @pytest.mark.asyncio

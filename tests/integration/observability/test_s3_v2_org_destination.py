@@ -1,4 +1,5 @@
 import hashlib
+import itertools
 import json
 import threading
 import time
@@ -921,37 +922,42 @@ def test_the_bill_of_a_background_response_logs_to_the_bucket_of_its_creators_or
             assert landed == {**{key: {bucket} for key in landed}, **read}
 
 
-def test_a_background_interaction_settled_after_a_restart_logs_to_the_bucket_of_its_creators_organization(
+def test_background_calls_settled_after_a_restart_log_only_to_the_bucket_of_their_creators_organization(
     rig: Rig, tmp_path: Path
 ) -> None:
     with rig.proxy.scenario() as scenario, wire_server(_background) as provider:
         gemini: Final[dict[str, JsonValue]] = {"api_base": provider.url, "api_key": "synthetic-provider-key"}
-        model: Final = scenario.model(model="gemini/gemini-2.5-flash", **gemini)
-        org: Final = scenario.organization(models=[model], metadata={"logging": [_s3_entry("org-owner-bucket")]})
-        created: Final = {
-            bucket: (key, _marker())
-            for bucket, key in (
-                ("org-owner-bucket", scenario.key(organization_id=org, models=[model])),
-                (BUCKET, scenario.key(models=[model])),
-            )
+        calls: Final = {
+            "/v1beta/interactions": scenario.model(model="gemini/gemini-2.5-flash", **gemini),
+            "/v1/responses": scenario.model(api_base=provider.url + "/v1", api_key="synthetic-provider-key"),
         }
-        for key, marker in created.values():
-            answer: Final = rig.proxy.request(  # rebind-ok: one interaction per loop pass
-                "POST", "/v1beta/interactions", {"model": model, "input": marker, "background": True}, key=key
+        models: Final[list[JsonValue]] = list(calls.values())
+        org: Final = scenario.organization(models=models, metadata={"logging": [_s3_entry("org-owner-bucket")]})
+        keys: Final = {
+            "org-owner-bucket": scenario.key(organization_id=org, models=models),
+            BUCKET: scenario.key(models=models),
+        }
+        created: Final = {(path, bucket): _marker() for path, bucket in itertools.product(calls, keys)}
+        for (path, bucket), marker in created.items():
+            answer: Final = rig.proxy.request(  # rebind-ok: one call per loop pass
+                "POST", path, {"model": calls[path], "input": marker, "background": True}, key=keys[bucket]
             )
-            assert (answer.status_code, answer.json()["status"]) == (200, "in_progress"), answer.text
+            assert (answer.status_code, answer.json()["status"]) in ((200, "in_progress"), (200, "queued")), answer.text
         restarted: Final = {
             "DATABASE_URL": str(rig.proxy.database_url),
             "DEFAULT_S3_FLUSH_INTERVAL_SECONDS": "1",
             "BACKGROUND_INTERACTION_COST_POLL_INITIAL_INTERVAL_SECONDS": "1",
+            "PROXY_BATCH_POLLING_INTERVAL": "1",
             "GEMINI_API_BASE": provider.url,
             "GEMINI_API_KEY": "synthetic-provider-key",
         }
         with owned_proxy(rig.proxy, tmp_path, restarted, config=rig.config):
-            for bucket, (key, marker) in created.items():
-                bill: Final = _bill(rig, marker)  # rebind-ok: one interaction per loop pass
-                assert object_value(bill.payload["metadata"])["user_api_key_hash"] == _hashed(key)
-                assert bill.path.split("/", 1)[0] == bucket
+            for (path, bucket), marker in created.items():
+                bill: Final = _bill(rig, marker)  # rebind-ok: one call per loop pass
+                assert object_value(bill.payload["metadata"])["user_api_key_hash"] == _hashed(keys[bucket])
+                status_read: Final = frozenset({"None"} if path == "/v1/responses" else ())  # rebind-ok: same
+                landed: Final = _buckets_by_key(rig, marker, status_read)  # rebind-ok: one call per loop pass
+                assert landed == {key: {bucket} for key in landed}
 
 
 def test_a_replayed_log_goes_to_the_bucket_of_the_organization_it_names(rig: Rig) -> None:
