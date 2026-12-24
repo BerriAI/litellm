@@ -15,6 +15,14 @@ instant after a restart. Hashing rather than randomising keeps a given process's
 stable for its whole life and lets the applied offsets be logged once and reasoned about
 later.
 
+A job that elects an owner is the exception: where the election can run, it drops
+``identity`` and offsets by job id alone. Without Redis there is no election and every
+replica does the work, so the job stays spread like any other. Only one replica does its work, so spreading it wins nothing, and spreading it
+costs correctness, because a lease released when the body returns dedupes for that body's
+runtime rather than for the lock's TTL. Replicas placed further apart than that each find
+the lock free and each run. Sharing one instant per job keeps the burst apart job by job,
+which is what this module is for, while letting the election do the rest.
+
 The offset lives in the trigger rather than in a one-off ``next_run_time`` because a cron
 trigger recomputes each fire from the wall clock and would otherwise snap straight back
 onto the shared instant after its first shifted run.
@@ -51,17 +59,19 @@ from litellm.constants import (
     PTU_ROLLUP_LOCK_TTL_SECONDS,
 )
 from litellm.proxy._types import ScheduledJobStaggerSettings
+from litellm.proxy.common_utils.single_owner_job import SINGLE_OWNER_JOB_IDS
 
 GENERAL_SETTINGS_KEY: Final = "scheduled_job_stagger"
 
 #: Cron schedules LiteLLM picks on the operator's behalf, so shifting them changes nothing the
 #: operator asked for. Every other cron trigger is an operator-supplied crontab, preserved exactly.
 #:
-#: The value is the span over which a second firing would redo work the first already did, which
-#: is how long each job's leader-election lock stays held. Two replicas further apart than that
-#: both find the key free and both run, which for the spend report means the customer gets it
-#: twice. Offsets for these jobs are bounded by it, so widening the window cannot resurrect the
-#: duplicate-work failure this feature exists to avoid.
+#: The value bounds how far apart two replicas may be placed. It is a second line of defence
+#: rather than the mechanism: an id in ``SINGLE_OWNER_JOB_IDS`` gets a pod-invariant offset, so
+#: its replicas share one instant and the election settles it regardless of this bound. That
+#: matters because the bound alone cannot be sized correctly for a job whose lease is released
+#: when its body returns, which dedupes only for that body's runtime rather than for the lock's
+#: TTL, so no non-zero spread would be safe.
 DEFAULT_CRON_DEDUPE_SECONDS: Final = MappingProxyType(
     {
         MONTHLY_SPEND_REPORT_JOB_ID: 3600,
@@ -230,6 +240,7 @@ def _offset_for(
     staggerable: bool,
     settings: ScheduledJobStaggerSettings,
     identity: str,
+    owner_election_available: bool,
 ) -> int:
     override: Final = settings.offsets.get(job_id)
     if override is not None:
@@ -238,7 +249,7 @@ def _offset_for(
         return 0
     return offset_seconds(
         job_id=job_id,
-        identity=identity,
+        identity="" if owner_election_available and job_id in SINGLE_OWNER_JOB_IDS else identity,
         window_seconds=_window_for(job_id=job_id, period_seconds=period_seconds, settings=settings),
     )
 
@@ -249,6 +260,7 @@ def stagger_trigger(
     trigger: Trigger,
     period_seconds: int | None,
     settings: ScheduledJobStaggerSettings,
+    owner_election_available: bool,
     identity: str | None = None,
 ) -> Trigger:
     """
@@ -264,6 +276,7 @@ def stagger_trigger(
         staggerable=True,
         settings=settings,
         identity=identity or resolve_stagger_identity(settings.identity),
+        owner_election_available=owner_election_available,
     )
     return trigger if offset == 0 else _OffsetTrigger(trigger, timedelta(seconds=offset))
 
@@ -272,6 +285,7 @@ def apply_scheduled_job_stagger(
     *,
     scheduler: JobScheduler,
     settings: ScheduledJobStaggerSettings,
+    owner_election_available: bool,
     identity: str | None = None,
 ) -> Mapping[str, int]:
     """
@@ -308,6 +322,7 @@ def apply_scheduled_job_stagger(
                 staggerable=_is_staggerable(job),
                 settings=settings,
                 identity=resolved_identity,
+                owner_election_available=owner_election_available,
             )
             for job in scheduler.get_jobs()
         }

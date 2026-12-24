@@ -11,10 +11,32 @@ from enum import Enum
 from typing import Final, TypeVar
 
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import SINGLE_OWNER_JOB_RENEWAL_DIVISOR
+from litellm.constants import (
+    EXPIRED_UI_SESSION_KEY_CLEANUP_JOB_NAME,
+    MONTHLY_SPEND_REPORT_JOB_ID,
+    PROMETHEUS_FALLBACK_STATS_JOB_ID,
+    PTU_ROLLUP_JOB_ID,
+    SINGLE_OWNER_JOB_RENEWAL_DIVISOR,
+    WEEKLY_SPEND_REPORT_JOB_ID,
+)
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 
 T = TypeVar("T")
+
+#: Scheduler ids of jobs that elect an owner; ``scheduled_job_stagger`` explains why that
+#: matters. Membership is "this job elects an owner", not "a serving pod skips it": the cost
+#: pollers and the budget reset sweep are role-gated while taking no lock.
+SINGLE_OWNER_JOB_IDS: Final = frozenset(
+    {
+        "spend_log_cleanup_job",
+        "key_rotation_job",
+        EXPIRED_UI_SESSION_KEY_CLEANUP_JOB_NAME,
+        PTU_ROLLUP_JOB_ID,
+        WEEKLY_SPEND_REPORT_JOB_ID,
+        MONTHLY_SPEND_REPORT_JOB_ID,
+        PROMETHEUS_FALLBACK_STATS_JOB_ID,
+    }
+)
 
 
 class JobRole(Enum):
@@ -65,6 +87,10 @@ class WhenLockUnavailable(Enum):
     SKIP = "skip"
 
 
+def can_elect_owner(pod_lock_manager: PodLockManager | None) -> bool:
+    return pod_lock_manager is not None and pod_lock_manager.redis_cache is not None
+
+
 async def run_as_single_owner(
     *,
     pod_lock_manager: PodLockManager | None,
@@ -89,7 +115,7 @@ async def run_as_single_owner(
     the run.
     """
     manager: Final = pod_lock_manager
-    if manager is None or manager.redis_cache is None:
+    if manager is None or not can_elect_owner(manager):
         return await run(JobLease.UNGUARDED)
 
     lease: Final = await _acquire(
