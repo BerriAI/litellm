@@ -313,7 +313,12 @@ async def run_with_timeout(
         return {"error": "Timeout exceeded", "exception": timeout_exception}
 
 
-_VOICE_REJECTIONS: Final = (litellm.BadRequestError, litellm.NotFoundError, litellm.UnprocessableEntityError)
+_FAILURES_NO_VOICE_CAUSES: Final = (
+    litellm.Timeout,
+    litellm.RateLimitError,
+    litellm.ServiceUnavailableError,
+    litellm.AuthenticationError,
+)
 
 
 def _default_voice_retry_params(
@@ -330,11 +335,12 @@ async def probe_with_default_voice_retry(
     model_info: Mapping[str, object],
     mode: str | None,
 ) -> Mapping[str, object]:
-    """A voice other than `health_check_voice` that the provider rejects (a 400, 404 or 422) falls back to an
-    "alloy" probe, so it cannot fail a check that passed before."""
+    """A probe that sent a voice other than `health_check_voice` and failed falls back to an "alloy" probe, so the
+    voice cannot fail a check that passed before. A timeout, rate limit, overload, or credential error gets no
+    fallback, since no voice causes it."""
     first: Final = await probe(probe_params)
     retry_params: Final = _default_voice_retry_params(model_info, probe_params, mode)
-    if retry_params is None or not isinstance(first.get("exception"), _VOICE_REJECTIONS):
+    if retry_params is None or "error" not in first or isinstance(first.get("exception"), _FAILURES_NO_VOICE_CAUSES):
         return first
     retried: Final = await probe(retry_params)
     return first if "error" in retried else retried
@@ -1003,7 +1009,8 @@ def update_litellm_params_for_health_check(
     - updates the `model` param with the `health_check_model` if it exists Doc: https://docs.litellm.ai/docs/proxy/health#wildcard-routes
     - sets the `voice` param for `audio_speech` mode to `health_check_voice`, else the `voice` already in the probe
       (a `health_check_params` voice, then the deployment's own), else "alloy". `probe_with_default_voice_retry`
-      probes again with "alloy" when the provider rejects a voice other than `health_check_voice` with a 400, 404 or 422
+      probes again with "alloy" when a probe with a voice other than `health_check_voice` fails for a reason a voice
+      can cause
       Doc: https://docs.litellm.ai/docs/proxy/health#text-to-speech-models
     - for Bedrock models with region routing (bedrock/region/model), strips the litellm routing prefix but preserves the model ID, and pins `custom_llm_provider` to `bedrock` (only when the deployment hasn't already set one, so an explicit `bedrock_converse` survives) so the bare model id still resolves to the provider (e.g. cross-region ids like `us.cohere.embed-v4:0`)
     - asks OpenAI and Azure chat models that support audio output for `modalities` text + audio and a wav
