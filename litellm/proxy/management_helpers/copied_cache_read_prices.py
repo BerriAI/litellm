@@ -1,31 +1,49 @@
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
-from typing import Final, TypeAlias
+from typing import Final, Literal, TypeAlias
+
+from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-from litellm.proxy.management_helpers.copied_cache_read_price_history import EARLIER_SHORT_PROMPT_CACHE_READ_PRICES
+from litellm.proxy.management_helpers.copied_cache_read_price_history import LISTED_SHORT_PROMPT_CACHE_READ_PRICES
 from litellm.proxy.management_helpers.model_runtime_pricing import runtime_pricing
 from litellm.router_rust.surface.registry import cost_map_backend_model
 from litellm.types.router import Deployment
-from litellm.utils import ModelInfoLookupMiss, lookup_catalog_model_info
+from litellm.utils import ModelInfoLookupMiss, lookup_catalog_model_info, potential_model_names_in_lookup_order
 
 _LONG_CONTEXT_CACHE_READ_FIELD: Final = re.compile(r"cache_read_input_token_cost_above_\d+k_tokens")
+_CACHE_READ_FIELD: Final = "cache_read_input_token_cost"
+_TIERS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_TIER_RANGE: Final = TypeAdapter(tuple[object, ...])
 
 CLEAR_COPIED_CACHE_READ_PRICE_BODY: Final = '{"litellm_params": {"cache_read_input_token_cost": null}}'
+
+CopySource: TypeAlias = Literal["cost_map", "earlier_cost_map", "input_price"]
+RateKind: TypeAlias = Literal["short_prompt", "long_context", "tier"]
 
 
 @dataclass(frozen=True, slots=True)
 class CatalogRow:
     key: str
     entry: Mapping[str, object]
-    earlier_short_prompt_prices: frozenset[float] = frozenset()
+    listed_short_prompt_prices: Mapping[str, frozenset[float]] = MappingProxyType({})
 
 
 CatalogLookup: TypeAlias = Callable[[Deployment], CatalogRow | None]
 BilledPricesLookup: TypeAlias = Callable[[Deployment], Mapping[str, object]]
+
+
+@dataclass(frozen=True, slots=True)
+class CacheReadRate:
+    kind: RateKind
+    label: str
+    listed: float
+    still_billed: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,24 +52,43 @@ class CopiedCacheReadPrice:
     model_name: str
     cost_map_key: str
     cache_read_input_token_cost: float
-    matches_current_price: bool
-    long_context_cache_read_rates: Mapping[str, float]
-    still_billed_long_context_rates: Mapping[str, float]
+    source: CopySource
+    listed_by: str
+    rates: tuple[CacheReadRate, ...]
+
+
+def _row_names(key: str) -> tuple[str, ...]:
+    published: Final = model_cost_table.published().get(key)
+    return published.names if isinstance(published, model_cost_table.AliasedCostEntry) else (key,)
+
+
+def _own_names(model: str, provider: str | None) -> tuple[str, ...]:
+    return (model,) if provider is None else potential_model_names_in_lookup_order(model, provider)
 
 
 def loaded_catalog_row(deployment: Deployment) -> CatalogRow | None:
-    info: Final = lookup_catalog_model_info(
-        cost_map_backend_model(deployment),
-        deployment.model_info.pricing_provider or deployment.litellm_params.custom_llm_provider,
-    )
+    model: Final = cost_map_backend_model(deployment)
+    provider: Final = deployment.model_info.pricing_provider or deployment.litellm_params.custom_llm_provider
+    info: Final = lookup_catalog_model_info(model, provider)
     if isinstance(info, ModelInfoLookupMiss):
         return None
     key: Final = info["key"]
     entry: Final = GetModelCostMap.loaded_model_cost_map().get(key)
     if entry is None:
         return None
+    row_names: Final = frozenset(_row_names(key))
+    own_names: Final = (
+        name for name in _own_names(model, provider or info.get("litellm_provider")) if name in row_names
+    )
     return CatalogRow(
-        key=key, entry=entry, earlier_short_prompt_prices=EARLIER_SHORT_PROMPT_CACHE_READ_PRICES.get(key, frozenset())
+        key=key,
+        entry=entry,
+        listed_short_prompt_prices=MappingProxyType(
+            {
+                name: LISTED_SHORT_PROMPT_CACHE_READ_PRICES.get(name, frozenset())
+                for name in dict.fromkeys((key, *own_names))
+            }
+        ),
     )
 
 
@@ -65,17 +102,79 @@ def runtime_billed_prices(deployment: Deployment) -> Mapping[str, object]:
     return MappingProxyType({price.field: price.value for price in pricing.prices})
 
 
-def _long_context_rates_other_than(entry: Mapping[str, object], stored: float) -> Mapping[str, float]:
-    return MappingProxyType(
-        {
-            field: value
-            for field, value in entry.items()
-            if _LONG_CONTEXT_CACHE_READ_FIELD.fullmatch(field)
-            and isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and value != stored
-        }
+def _rate(value: object) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _tiers(entry: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    tiers: Final = entry.get("tiered_pricing")
+    return _TIERS.validate_python(tiers) if isinstance(tiers, (list, tuple)) else ()
+
+
+def _tier_label(tier: Mapping[str, object]) -> str:
+    bounds: Final = tier.get("range")
+    limits: Final = _TIER_RANGE.validate_python(bounds) if isinstance(bounds, (list, tuple)) else ()
+    span: Final = "-".join(format(limit, ".15g") for limit in (_rate(bound) for bound in limits) if limit is not None)
+    return f"tiered_pricing {span} token tier {_CACHE_READ_FIELD}"
+
+
+@dataclass(frozen=True, slots=True)
+class _ListedRate:
+    kind: RateKind
+    label: str
+    where: str | int
+    value: float | None
+
+
+def _listed_rates(entry: Mapping[str, object]) -> tuple[_ListedRate, ...]:
+    flat: Final = _ListedRate("short_prompt", _CACHE_READ_FIELD, _CACHE_READ_FIELD, _rate(entry.get(_CACHE_READ_FIELD)))
+    long_context: Final = tuple(
+        _ListedRate("long_context", field, field, _rate(value))
+        for field, value in entry.items()
+        if _LONG_CONTEXT_CACHE_READ_FIELD.fullmatch(field)
     )
+    tiers: Final = tuple(
+        _ListedRate("tier", _tier_label(tier), index, _rate(tier.get(_CACHE_READ_FIELD)))
+        for index, tier in enumerate(_tiers(entry))
+    )
+    return (flat, *long_context, *tiers)
+
+
+def _billed_rate(billed: Mapping[str, object], where: str | int) -> float | None:
+    if isinstance(where, str):
+        return _rate(billed.get(where))
+    tiers: Final = _tiers(billed)
+    return _rate(tiers[where].get(_CACHE_READ_FIELD)) if where < len(tiers) else None
+
+
+def _still_billed(billed: Mapping[str, object], where: str | int, stored: float) -> float | None:
+    billed_value: Final = _billed_rate(billed, where)
+    return billed_value if billed_value is not None and billed_value != stored else None
+
+
+def _differing_rates(
+    entry: Mapping[str, object], billed: Mapping[str, object], stored: float
+) -> tuple[CacheReadRate, ...]:
+    return tuple(
+        CacheReadRate(
+            kind=rate.kind, label=rate.label, listed=value, still_billed=_still_billed(billed, rate.where, stored)
+        )
+        for rate in _listed_rates(entry)
+        if (value := rate.value) is not None and value != stored
+    )
+
+
+def _source(row: CatalogRow, stored: float, input_price: float | None) -> tuple[CopySource, str] | None:
+    if row.entry.get(_CACHE_READ_FIELD) == stored:
+        return "cost_map", row.key
+    listed_by: Final = next((name for name, prices in row.listed_short_prompt_prices.items() if stored in prices), None)
+    if listed_by is not None:
+        return "earlier_cost_map", listed_by
+    return ("input_price", row.key) if input_price == stored else None
+
+
+def _names_a_replaceable_rate(source: CopySource, rates: tuple[CacheReadRate, ...]) -> bool:
+    return any(source == "input_price" or rate.kind != "short_prompt" for rate in rates)
 
 
 def _copied_cache_read_price(
@@ -87,27 +186,21 @@ def _copied_cache_read_price(
     row: Final = catalog_row(deployment)
     if row is None:
         return None
-    matches_current_price: Final = row.entry.get("cache_read_input_token_cost") == stored
-    if not matches_current_price and stored not in row.earlier_short_prompt_prices:
+    matched: Final = _source(row, stored, deployment.litellm_params.input_cost_per_token)
+    if matched is None:
         return None
-    long_context: Final = _long_context_rates_other_than(row.entry, stored)
-    if not long_context:
+    source, listed_by = matched
+    rates: Final = _differing_rates(row.entry, billed_prices(deployment), stored)
+    if not _names_a_replaceable_rate(source, rates):
         return None
-    billed: Final = billed_prices(deployment)
     return CopiedCacheReadPrice(
         model_id=deployment.model_info.id,
         model_name=deployment.model_info.team_public_model_name or deployment.model_name,
         cost_map_key=row.key,
         cache_read_input_token_cost=stored,
-        matches_current_price=matches_current_price,
-        long_context_cache_read_rates=long_context,
-        still_billed_long_context_rates=MappingProxyType(
-            {
-                field: value
-                for field in long_context
-                if isinstance(value := billed.get(field), (int, float)) and value != stored
-            }
-        ),
+        source=source,
+        listed_by=listed_by,
+        rates=rates,
     )
 
 
@@ -131,37 +224,54 @@ def copied_cache_read_prices(
     return tuple(copied for copied in found if copied is not None)
 
 
-def _joined(rates: Iterable[tuple[str, float]]) -> str:
-    return " and ".join(f"{field}={rate}" for field, rate in rates)
+_ALREADY_BILLED: Final[Mapping[RateKind, str]] = MappingProxyType(
+    {
+        "short_prompt": "Short-prompt cache reads bill at this stored price instead of the cost map's current {rates}.",
+        "long_context": "Cache reads above the long-context threshold already bill at this stored price instead of "
+        "the cost map's {rates}.",
+        "tier": "Cache reads in each tiered_pricing tier already bill at this stored price instead of the cost map's "
+        "{rates}.",
+    }
+)
+_STILL_BILLED: Final[Mapping[RateKind, str]] = MappingProxyType(
+    {
+        "short_prompt": "Short-prompt cache reads still bill {rates}.",
+        "long_context": "Cache reads above the long-context threshold still bill the long-context rate {rates}.",
+        "tier": "Cache reads in tiered_pricing still bill {rates}.",
+    }
+)
+
+
+def _billing_sentences(copied: CopiedCacheReadPrice, kind: RateKind) -> tuple[str, ...]:
+    of_kind: Final = tuple(rate for rate in copied.rates if rate.kind == kind)
+    replaced: Final = " and ".join(f"{rate.label}={rate.listed}" for rate in of_kind if rate.still_billed is None)
+    kept: Final = " and ".join(f"{rate.label}={rate.still_billed}" for rate in of_kind if rate.still_billed is not None)
+    return tuple(
+        template.format(rates=rates)
+        for template, rates in ((_ALREADY_BILLED[kind], replaced), (_STILL_BILLED[kind], kept))
+        if rates
+    )
+
+
+def _origin(copied: CopiedCacheReadPrice) -> str:
+    if copied.source == "input_price":
+        return f"which equals its own input_cost_per_token (cost map row '{copied.cost_map_key}')"
+    if copied.source == "cost_map":
+        return f"which is the short-prompt cache read rate of cost map row '{copied.cost_map_key}'"
+    resolves: Final = (
+        "" if copied.listed_by == copied.cost_map_key else f", a name that now resolves to '{copied.cost_map_key}'"
+    )
+    return f"which cost map name '{copied.listed_by}' listed as its short-prompt cache read rate{resolves}"
 
 
 def _describe(copied: CopiedCacheReadPrice) -> str:
-    source: Final = (
-        f"which is the short-prompt rate of cost map row '{copied.cost_map_key}'"
-        if copied.matches_current_price
-        else f"which cost map row '{copied.cost_map_key}' listed as its short-prompt rate in an earlier release"
-    )
-    replaced: Final = _joined(
-        (field, rate)
-        for field, rate in copied.long_context_cache_read_rates.items()
-        if field not in copied.still_billed_long_context_rates
-    )
-    kept: Final = _joined(copied.still_billed_long_context_rates.items())
-    billing: Final = tuple(
-        sentence
-        for sentence in (
-            "Cache reads above the long-context threshold already bill at this stored price instead of the cost "
-            f"map's {replaced}."
-            if replaced
-            else "",
-            f"Cache reads above the long-context threshold still bill the long-context rate {kept}." if kept else "",
-        )
-        if sentence
+    billing: Final = chain.from_iterable(
+        _billing_sentences(copied, kind) for kind in ("short_prompt", "long_context", "tier")
     )
     return " ".join(
         (
             f"'{copied.model_name}' (id {copied.model_id}) stores cache_read_input_token_cost="
-            f"{copied.cache_read_input_token_cost}, {source}.",
+            f"{copied.cache_read_input_token_cost}, {_origin(copied)}.",
             *billing,
         )
     )
@@ -178,9 +288,10 @@ def warn_on_copied_cache_read_prices(
     verbose_proxy_logger.warning(
         "\n".join(
             (
-                f"Found {len(flagged)} DB model(s) whose cache read price matches a short-prompt cache read price "
-                "from the cost map. Admin UI model edit pages before v1.116.0 saved that price whenever an admin "
-                "edited another price, so each one may be a copy nobody set.",
+                f"Found {len(flagged)} DB model(s) whose cache read price may be a copy that Admin UI model edit "
+                "pages before v1.116.0 saved when an admin edited the model's Input Cost. Those pages saved the "
+                "cache read price they showed, which came from the cost map, or the input price when they showed "
+                "none.",
                 *(_describe(copied) for copied in flagged),
                 "If nobody set a listed price on purpose, clear it with PATCH /model/<id>/update and the body "
                 f"{CLEAR_COPIED_CACHE_READ_PRICE_BODY}, sent with the master key or a proxy admin key.",
