@@ -26,7 +26,7 @@ from litellm.integrations.custom_logger import CustomLogger, Span
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.routing_common_utils import deployment_ids_failed_in_request
 from litellm.litellm_core_utils.token_counter import offload_token_count
-from litellm.llms.bedrock.common_utils import BEDROCK_PROMPT_CACHE_TTL_PROVIDERS, bedrock_route_keeps_prompt_cache_ttl
+from litellm.llms.bedrock.common_utils import bedrock_route_keeps_prompt_cache_ttl, declared_bedrock_prompt_cache_ttl
 from litellm.responses.litellm_completion_transformation.transformation import (
     RESPONSES_TOOL_TYPES_WITHOUT_CHAT_FORM,
     RESPONSES_WEB_SEARCH_TOOL_TYPES,
@@ -239,13 +239,17 @@ def _honors_one_hour_cache_ttl(
     standard_logging_object: StandardLoggingPayload, litellm_params: Mapping[str, object]
 ) -> bool:
     custom_llm_provider: Final = standard_logging_object["custom_llm_provider"]
-    if custom_llm_provider in BEDROCK_PROMPT_CACHE_TTL_PROVIDERS:
+    model_info: Final = as_str_mapping(litellm_params.get("model_info")) or deployment_model_info(litellm_params)
+    if custom_llm_provider == "bedrock":
         return bedrock_route_keeps_prompt_cache_ttl(
             custom_llm_provider,
             standard_logging_object["model"],
             get_base_model_from_metadata({"litellm_params": litellm_params}),
-            as_str_mapping(litellm_params.get("model_info")) or deployment_model_info(litellm_params),
+            model_info,
         )
+    declared: Final = declared_bedrock_prompt_cache_ttl(model_info) if custom_llm_provider == "bedrock_mantle" else None
+    if declared is not None:
+        return declared
     model_map_value: Final = standard_logging_object["model_map_information"]["model_map_value"]
     return model_map_value is not None and (model_map_value.get("cache_creation_input_token_cost_above_1hr") or 0) > 0
 
