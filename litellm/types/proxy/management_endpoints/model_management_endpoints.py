@@ -50,8 +50,9 @@ class ModelGroupInfoProxy(ModelGroupInfo):
     per_user_credentials: tuple[ModelGroupPerUserCredential, ...] | None = Field(
         default=None,
         description=(
-            "The per-user credentials this group's deployments run on, matching /credentials/user_connections, "
-            "so a client can tell which connection the caller needs before calling the model. "
+            "The per-user GitHub Copilot credentials this group's deployments run on, the github_copilot entries of "
+            "/credentials/user_connections, so a client can tell which connection the caller needs before calling "
+            "the model. "
             "Null on listings that do not report them, such as the public model hub"
         ),
     )

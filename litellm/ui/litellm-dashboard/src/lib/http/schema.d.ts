@@ -45050,7 +45050,7 @@ export interface components {
             per_user_credential_required?: boolean | null;
             /**
              * Per User Credentials
-             * @description The per-user credentials this group's deployments run on, matching /credentials/user_connections, so a client can tell which connection the caller needs before calling the model. Null on listings that do not report them, such as the public model hub
+             * @description The per-user GitHub Copilot credentials this group's deployments run on, the github_copilot entries of /credentials/user_connections, so a client can tell which connection the caller needs before calling the model. Null on listings that do not report them, such as the public model hub
              */
             per_user_credentials?: components["schemas"]["ModelGroupPerUserCredential"][] | null;
             /** Providers */

@@ -350,9 +350,10 @@ async def test_load_config_rejects_unknown_mcp_disabled_capability(tmp_path: Pat
         ("\n    litellm-vscode: 2.10", "Quote the version"),
         ("\n    litellm-vscode: two point oh", "which is not a version"),
         ("\n    litellm-vscode: true", "which is not a version"),
+        ("\n    litellm-vscode: -1", "which is not a version"),
         (" litellm-vscode/2.0.0", "must map client names to versions"),
     ],
-    ids=["unquoted_two_part_number", "not_a_version", "boolean", "not_a_mapping"],
+    ids=["unquoted_two_part_number", "not_a_version", "boolean", "negative_number", "not_a_mapping"],
 )
 async def test_load_config_refuses_a_min_client_version_it_cannot_enforce(
     tmp_path: Path, min_client_versions: str, problem: str

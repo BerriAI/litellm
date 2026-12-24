@@ -1265,13 +1265,23 @@ async def test_a_client_older_than_its_configured_minimum_is_refused_with_a_type
     [
         ("litellm-vscode/2.0.0", _VSCODE_MINIMUM),
         ("litellm-vscode/2.1.0 (darwin; arm64)", _VSCODE_MINIMUM),
+        ("litellm-vscode/2.1.0-insiders", _VSCODE_MINIMUM),
         ("OpenAI/Python 1.99.0", _VSCODE_MINIMUM),
         (None, _VSCODE_MINIMUM),
         ("litellm-vscode/0.1.0", {}),
         ("litellm-vscode/0.1.0", {"min_client_versions": {"litellm-vscode": "not a version"}}),
         ("litellm-vscode/0.1.0", {"min_client_versions": "2.0.0"}),
     ],
-    ids=["at_minimum", "newer", "other_client", "no_user_agent", "unset", "unparsable_minimum", "not_a_mapping"],
+    ids=[
+        "at_minimum",
+        "newer",
+        "newer_prerelease_build",
+        "other_client",
+        "no_user_agent",
+        "unset",
+        "unparsable_minimum",
+        "not_a_mapping",
+    ],
 )
 async def test_a_client_its_minimum_does_not_refuse_authenticates_as_before(
     monkeypatch: pytest.MonkeyPatch, user_agent: str | None, general_settings: Mapping[str, object]

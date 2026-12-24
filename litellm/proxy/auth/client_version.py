@@ -2,7 +2,7 @@ import re
 from typing import Final
 
 from fastapi import status
-from packaging.version import InvalidVersion, Version
+from semver import Version
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -18,18 +18,16 @@ def _version(text: str | None) -> Version | None:
     if text is None:
         return None
     try:
-        return Version(text)
-    except InvalidVersion:
+        return Version.parse(text, optional_minor_and_patch=True)
+    except ValueError:
         return None
 
 
 def _configured_version(configured_minimum: object) -> Version | None:
     match configured_minimum:
-        case bool():
+        case bool() | float():
             return None
-        case str():
-            return _version(configured_minimum)
-        case int() | float():
+        case int() | str():
             return _version(str(configured_minimum))
         case _:
             return None
@@ -63,14 +61,12 @@ def _entry_problem(entry: tuple[object, object]) -> str | None:
             return (
                 f"general_settings.{MIN_CLIENT_VERSIONS_SETTING} sets {minimum!r} for {client}, which is not a version"
             )
-        case int():
-            return None
         case float():
             return (
                 f"general_settings.{MIN_CLIENT_VERSIONS_SETTING} sets {client} to the YAML number {minimum}, and YAML "
                 f'drops trailing zeros (2.10 reads as 2.1). Quote the version, such as "{minimum}"'
             )
-        case str() if _version(minimum) is not None:
+        case int() | str() if _configured_version(minimum) is not None:
             return None
         case _:
             return (
