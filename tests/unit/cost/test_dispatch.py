@@ -16952,7 +16952,7 @@ _ROW_OUTPUT_RATE: Final = 5e-06
     [
         pytest.param(_ROW_INPUT_RATE, None, 2 * _ROW_INPUT_RATE, id="unlisted-bills-twice-the-input"),
         pytest.param(_ROW_INPUT_RATE, 3e-06, 3e-06, id="listed-keeps-its-own-price"),
-        pytest.param(0.0, None, _ROW_WRITE_RATE, id="free-input-bills-the-write-rate"),
+        pytest.param(0.0, None, 1.6 * _ROW_WRITE_RATE, id="free-input-bills-the-one-hour-premium-over-the-write-rate"),
     ],
 )
 def test_completion_cost_bills_a_one_hour_write_the_row_has_no_price_for_at_twice_its_input_rate(

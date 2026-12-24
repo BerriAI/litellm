@@ -392,7 +392,7 @@ def calculate_prompt_caching_savings(
 
     Missing reads and unpublished (missing/zero) 5m writes claim no saving or premium;
     explicit zero reads remain free. A 1h write with no price of its own claims the premium
-    it bills at, the larger of twice the input rate and the 5m write rate.
+    it bills at, the larger of twice the input rate and 1.6 times the 5m write rate.
     ``billed_at`` is the request's completion time, so off-peak windows resolve as the
     biller saw them rather than at the later spend write.
     """

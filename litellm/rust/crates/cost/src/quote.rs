@@ -1,5 +1,5 @@
 use crate::call::CallContext;
-use crate::money::UnitPrice;
+use crate::money::{Multiplier, UnitPrice};
 use crate::price::{
     Band, BandEdge, CacheReadFallback, CacheReadMode, CacheTtl, Channel, InputUnit, Meter,
     OffPeakRates, OutputUnit, Price, Prices, ServiceTier, TokenKind, When,
@@ -191,9 +191,11 @@ impl Quote<'_> {
             .or_else(|| self.fallback_rate(&Meter::CACHE_READ))
     }
 
-    /// A row with no one-hour write price bills one at twice its input rate, the premium Anthropic and Bedrock publish
-    /// for a one-hour cache write (https://platform.claude.com/docs/en/about-claude/pricing), and never below its
-    /// five-minute write rate. A row that lists writes as free, or has no input rate, borrows its write rate
+    /// A row with no one-hour write price bills one at twice its input rate, or at 1.6 times its five-minute write
+    /// rate when that is higher, the premiums Anthropic and Bedrock publish (2x input and 1.25x input,
+    /// https://platform.claude.com/docs/en/about-claude/pricing), so it never bills at the five-minute rate. The two
+    /// agree on a row whose write is 1.25x its input, where float rounding must not flip the choice to the write. A
+    /// row that lists writes as free keeps them free
     fn one_hour_write_at_twice_input(&self) -> Option<Rate> {
         let write = self.fallback_rate(&Meter::CACHE_WRITE);
         let lists_writes_as_free = self
@@ -206,10 +208,20 @@ impl Quote<'_> {
                 unit_price: input.unit_price.doubled(),
                 fallback_from: Some(Meter::TEXT_INPUT),
             });
-        match (twice_input, write) {
-            (Some(twice_input), Some(write)) if write.unit_price.get() > twice_input.unit_price.get() => Some(write),
+        let scaled_write = write
+            .zip(Multiplier::new(2.0 / 1.25))
+            .map(|(write, ratio)| Rate {
+                unit_price: write.unit_price * ratio,
+                fallback_from: write.fallback_from,
+            });
+        match (twice_input, scaled_write) {
+            (Some(twice_input), Some(scaled_write))
+                if scaled_write.unit_price.get() > twice_input.unit_price.get() * (1.0 + 1e-9) =>
+            {
+                Some(scaled_write)
+            }
             (Some(twice_input), _) => Some(twice_input),
-            (None, write) => write,
+            (None, scaled_write) => scaled_write,
         }
     }
 
@@ -479,11 +491,11 @@ mod tests {
         10,
         (1.7, None)
     )]
-    #[case::the_write_rate_without_an_input_rate(
+    #[case::scaled_write_rate_without_an_input_rate(
         &[(CACHE_WRITE, Standard, BASE, 1.25)],
         call(),
         10,
-        (1.25, Some(CACHE_WRITE))
+        (2.0, Some(CACHE_WRITE))
     )]
     #[case::free_when_the_row_lists_writes_as_free(
         &[(INPUT, Standard, BASE, 1.0), (CACHE_WRITE, Standard, BASE, 0.0)],
@@ -491,17 +503,23 @@ mod tests {
         10,
         (0.0, Some(CACHE_WRITE))
     )]
-    #[case::the_write_rate_when_the_input_is_free(
+    #[case::scaled_write_rate_when_the_input_is_free(
         &[(INPUT, Standard, BASE, 0.0), (CACHE_WRITE, Standard, BASE, 1.25)],
         call(),
         10,
-        (1.25, Some(CACHE_WRITE))
+        (2.0, Some(CACHE_WRITE))
     )]
-    #[case::never_below_the_write_rate(
+    #[case::scaled_write_rate_when_it_beats_twice_the_input(
         &[(INPUT, Standard, BASE, 1.0), (CACHE_WRITE, Standard, BASE, 2.5)],
         call(),
         10,
-        (2.5, Some(CACHE_WRITE))
+        (4.0, Some(CACHE_WRITE))
+    )]
+    #[case::twice_the_input_when_a_rounded_write_ties_it(
+        &[(INPUT, Standard, BASE, 1e-6), (CACHE_WRITE, Standard, BASE, 1.25e-6)],
+        call(),
+        10,
+        (2e-6, Some(INPUT))
     )]
     fn a_one_hour_write_without_its_own_price_bills_twice_the_input(
         #[case] rates: &[(Meter, ServiceTier, Band, f64)],

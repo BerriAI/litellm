@@ -224,7 +224,7 @@ def test_a_tiered_row_in_an_off_peak_window_borrows_the_tiers_standard_rates() -
     assert (rates.input_cost_per_token, rates.output_cost_per_token) == (1e-7, 2e-7)
     assert rates.cache_read_input_token_cost == 4e-7
     assert rates.cache_creation_input_token_cost == 4e-7
-    assert rates.cache_creation_input_token_cost_by_ttl["1hr"] == 4e-7
+    assert rates.cache_creation_input_token_cost_by_ttl["1hr"] == pytest.approx(1.6 * 4e-7)
     assert rates.output_cost_per_reasoning_token == 1.6e-6
 
 
@@ -1715,10 +1715,10 @@ def test_generic_cost_per_token_tier_without_cache_rates_bills_cache_at_the_tier
 @pytest.mark.parametrize(
     ("cache_rates", "expected_write_rate"),
     [
-        pytest.param({"cache_creation_input_token_cost": 3.0}, 3.0, id="missing-hourly"),
+        pytest.param({"cache_creation_input_token_cost": 3.0}, 1.6 * 3.0, id="missing-hourly"),
         pytest.param(
             {"cache_creation_input_token_cost": 3.0, "cache_creation_input_token_cost_above_1hr": None},
-            3.0,
+            1.6 * 3.0,
             id="null-hourly",
         ),
         pytest.param(
@@ -4244,8 +4244,8 @@ def test_generic_cost_per_token_bills_cache_creation_at_the_input_rate_without_a
             },
             datetime(2026, 9, 14, 12, tzinfo=timezone.utc),
             3e-7,
-            3e-7,
-            id="no-1h-price-never-bills-below-the-off-peak-write-rate",
+            1.6 * 3e-7,
+            id="no-1h-price-scales-an-off-peak-write-rate-above-the-input-premium",
         ),
         pytest.param(
             {
@@ -4257,10 +4257,10 @@ def test_generic_cost_per_token_bills_cache_creation_at_the_input_rate_without_a
                         "cache_creation_input_token_cost": 2.5e-7,
                     }
                 ],
-                "off_peak_pricing": {"hours_utc": "00:00-23:59", "cache_creation_input_token_cost": 3e-7},
+                "off_peak_pricing": {"hours_utc": "00:00-23:59", "cache_creation_input_token_cost": 2e-7},
             },
             datetime(2026, 9, 14, 12, tzinfo=timezone.utc),
-            3e-7,
+            2e-7,
             4e-7,
             id="tiered-no-1h-price-is-twice-the-tier-input-rate",
         ),
