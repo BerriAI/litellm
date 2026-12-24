@@ -873,7 +873,7 @@ _NO_GROUPS: Final[Mapping[str, ModelLimits]] = MappingProxyType({})
 _OPENCODE_CONFIG_ADAPTER: Final = TypeAdapter(Mapping[str, JsonValue])
 _NO_OPENCODE_CONFIG: Final[Mapping[str, JsonValue]] = MappingProxyType({})
 _OPENCODE_RESOLVED_CONFIG_ADAPTER: Final = TypeAdapter(Sequence[Mapping[str, JsonValue]])
-_OPENCODE_ESCAPED_BRACE: Final = re.compile(r"\\u007b", re.IGNORECASE)
+_OPENCODE_SUBSTITUTION: Final = re.compile(r"\{(?:env|file):[^}]*\}")
 _OPENCODE_PREFLIGHT_TIMEOUT_SECONDS: Final = 10.0
 
 
@@ -885,18 +885,27 @@ def _opencode_provider_filtered_out(config: Mapping[str, JsonValue]) -> bool:
     )
 
 
+def _opencode_config_text(config: Mapping[str, JsonValue]) -> str:
+    """`config` as JSON the launch environment can carry: non-ASCII text as it is where that encodes, escaped where not."""
+    text: Final = json.dumps(config, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    try:
+        os.fsencode(text)
+    except UnicodeEncodeError:
+        return json.dumps(config, separators=(",", ":"), allow_nan=False)
+    return text
+
+
 def _survives_a_rewrite(content: str, config: Mapping[str, JsonValue]) -> bool:
     """Whether parsing `content` and writing it back hands OpenCode the same config.
 
-    OpenCode substitutes {env:...} and {file:...} in the raw text, so an escaped brace turns live once
-    rewritten, and a number past a float's range comes back as a token that is not JSON."""
-    if _OPENCODE_ESCAPED_BRACE.search(content) is not None:
-        return False
+    OpenCode substitutes {env:...} and {file:...} in the raw text, so the rewrite must leave exactly the
+    references the text had: an escaped one turns live once rewritten, and one holding non-ASCII text
+    changes when escaped. A number past a float's range comes back as a token that is not JSON."""
     try:
-        json.dumps(config, allow_nan=False)
+        rewritten: Final = _opencode_config_text(config)
     except ValueError:
         return False
-    return True
+    return _OPENCODE_SUBSTITUTION.findall(content) == _OPENCODE_SUBSTITUTION.findall(rewritten)
 
 
 def _inherited_opencode_config(base_env: Mapping[str, str]) -> Mapping[str, JsonValue] | ModelSyncSkipped:
@@ -1031,13 +1040,7 @@ def opencode_provider_config(
         **(inherited_providers if isinstance(inherited_providers, dict) else {}),
         OPENCODE_PROVIDER_ID: provider.model_dump(mode="json", exclude_none=True),
     }
-    config: Final = {**inherited, "provider": providers}
-    text: Final = json.dumps(config, separators=(",", ":"), ensure_ascii=False)
-    try:
-        os.fsencode(text)
-    except UnicodeEncodeError:
-        return json.dumps(config, separators=(",", ":"))
-    return text
+    return _opencode_config_text({**inherited, "provider": providers})
 
 
 def opencode_model_sync_env(
@@ -1062,7 +1065,7 @@ def opencode_model_sync_env(
     inherited: Final = _inherited_opencode_config(base_env)
     if isinstance(inherited, ModelSyncSkipped):
         return inherited
-    if inherited and _opencode_files_define_provider(binary, base_env, run=run):
+    if OPENCODE_CONFIG_CONTENT_ENV in base_env and _opencode_files_define_provider(binary, base_env, run=run):
         return ModelSyncSkipped(
             f"{OPENCODE_CONFIG_CONTENT_ENV} is already set and your OpenCode config defines "
             f"the `{OPENCODE_PROVIDER_ID}` provider"

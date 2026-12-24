@@ -792,6 +792,8 @@ class TestOpencodeModelSync:
             '{"enabled_providers": ["openai"]}',
             '{"disabled_providers": ["litellm"]}',
             '{"username": "\\u007benv:HOME}"}',
+            '{"username": "{env\\u003aHOME}"}',
+            '{"username": "{env:HOME\\u007d"}',
             '{"compaction": {"reserved": 1e400}}',
         ],
     )
@@ -808,10 +810,11 @@ class TestOpencodeModelSync:
             '[{"type": "document", "info": {}}, {"type": "document", "info": {"providers": {"litellm": {}}}}]',
         ],
     )
-    def test_inline_config_beside_the_users_own_litellm_provider_is_left_alone(self, resolved_config):
+    @pytest.mark.parametrize("content", ["{}", '{"skills": {}}'])
+    def test_inline_config_beside_the_users_own_litellm_provider_is_left_alone(self, resolved_config, content):
         listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
         captured, result = self._sync(
-            listing, base_env={"OPENCODE_CONFIG_CONTENT": '{"skills": {}}'}, resolved_config=resolved_config
+            listing, base_env={"OPENCODE_CONFIG_CONTENT": content}, resolved_config=resolved_config
         )
         assert isinstance(result, ModelSyncSkipped)
         assert captured == {"command": ("opencode", "debug", "config")}
