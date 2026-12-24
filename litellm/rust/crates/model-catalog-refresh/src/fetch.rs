@@ -51,12 +51,19 @@ pub struct Failed {
 /// Where a cost map document comes from
 pub trait Source {
     fn fetch(&self) -> impl Future<Output = Result<Fetched, Failed>> + Send;
+
+    /// Fetches from a fallback location when the primary document failed validation.
+    /// Returns `None` when no fallback is configured.
+    fn fetch_fallback(&self) -> impl Future<Output = Option<Result<Fetched, Failed>>> + Send {
+        async { None }
+    }
 }
 
 /// A document behind an http(s), `s3://` or `gs://` URL, fetched with retries
 #[derive(Clone)]
 pub struct RemoteSource {
     url: String,
+    fallback_url: Option<String>,
     client: Client,
     access: Access,
     policy: RetryPolicy,
@@ -71,24 +78,29 @@ impl RemoteSource {
     ) -> Self {
         Self {
             url: url.into(),
+            fallback_url: None,
             client,
             access,
             policy,
         }
     }
-}
 
-impl Source for RemoteSource {
-    async fn fetch(&self) -> Result<Fetched, Failed> {
+    /// Optional fallback URL tried if the primary URL fails
+    pub fn with_fallback_url(mut self, fallback_url: impl Into<String>) -> Self {
+        self.fallback_url = Some(fallback_url.into());
+        self
+    }
+
+    async fn fetch_url(&self, target_url: &str) -> Result<Fetched, Failed> {
         let Self {
-            url,
             client,
             access,
             policy,
+            ..
         } = self;
-        let shown = redact_url(url);
-        let location =
-            Location::parse(url).map_err(|error| Failed::of(&shown, &Rejected::fatal(error), 1))?;
+        let shown = redact_url(target_url);
+        let location = Location::parse(target_url)
+            .map_err(|error| Failed::of(&shown, &Rejected::fatal(error), 1))?;
         let made = AtomicU32::new(0);
         let attempt = || {
             made.fetch_add(1, Ordering::Relaxed);
@@ -122,6 +134,34 @@ impl Source for RemoteSource {
             })
             .await
             .map_err(|rejected| Failed::of(&shown, &rejected, made.load(Ordering::Relaxed)))
+    }
+}
+
+impl Source for RemoteSource {
+    async fn fetch(&self) -> Result<Fetched, Failed> {
+        match self.fetch_url(&self.url).await {
+            Ok(fetched) => Ok(fetched),
+            Err(primary_err) => {
+                let Some(fallback_url) = self.fallback_url.as_deref() else {
+                    return Err(primary_err);
+                };
+                tracing::warn!(
+                    "LiteLLM: primary model cost map fetch failed ({}); falling back to {}",
+                    primary_err.reason,
+                    redact_url(fallback_url),
+                );
+                self.fetch_url(fallback_url).await.map_err(|_| primary_err)
+            }
+        }
+    }
+
+    async fn fetch_fallback(&self) -> Option<Result<Fetched, Failed>> {
+        let fallback_url = self.fallback_url.as_deref()?;
+        tracing::warn!(
+            "LiteLLM: primary model cost map failed validation; falling back to {}",
+            redact_url(fallback_url),
+        );
+        Some(self.fetch_url(fallback_url).await)
     }
 }
 

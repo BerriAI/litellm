@@ -9,7 +9,8 @@ use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{ProvideCredentials, future};
 use litellm_auth_gcp::{GcpAuthFuture, GcpTokenSource};
 use litellm_auth_types::{Error, ErrorDetail};
-use litellm_http::Client;
+use litellm_http::media::PublicDnsResolver;
+use litellm_http::{Client, ClientVariant, HttpClientPool, HttpSettings, Resolution};
 use litellm_model_catalog_refresh::{
     Access, Failed, Fetched, GcsAccess, RemoteSource, RetryPolicy, S3Access, Source,
 };
@@ -780,4 +781,79 @@ async fn a_body_of_exactly_100_mib_is_fetched() {
     ))]);
     let fetched = fetched(&upstream.url(), POLICY).await.unwrap();
     assert_eq!(fetched.body.len(), 100 * 1024 * 1024);
+}
+
+#[rstest]
+#[case::primary_503(
+    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+)]
+#[case::primary_404("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")]
+#[tokio::test]
+async fn a_failing_primary_falls_back_to_the_fallback_url_with_client_user_agent(
+    #[case] primary_reply: &'static str,
+) {
+    let primary = Upstream::serve(vec![
+        Reply::Raw(primary_reply),
+        Reply::Raw(primary_reply),
+        Reply::Raw(primary_reply),
+    ]);
+    let fallback = Upstream::serve(vec![Reply::Raw(OK)]);
+    let settings = HttpSettings {
+        user_agent: Some("litellm-proxy/1.100.0".to_owned()),
+        ..HttpSettings::default()
+    };
+    let config = Resolution::from(&settings).config;
+    let client = HttpClientPool::new(Arc::new(PublicDnsResolver))
+        .build_unpooled(&config, ClientVariant::Provider)
+        .unwrap();
+    let source = RemoteSource::new(primary.url(), client, environment(), POLICY)
+        .with_fallback_url(fallback.url());
+
+    let fetched = source.fetch().await.unwrap();
+    assert_eq!(fetched.body, b"{}");
+    assert!(
+        primary.heads().iter().any(|head| head
+            .to_ascii_lowercase()
+            .contains("user-agent: litellm-proxy/1.100.0")),
+        "primary heads: {:?}",
+        primary.heads()
+    );
+    assert!(
+        fallback.heads().iter().any(|head| head
+            .to_ascii_lowercase()
+            .contains("user-agent: litellm-proxy/1.100.0")),
+        "fallback heads: {:?}",
+        fallback.heads()
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_working_primary_does_not_hit_the_fallback_url() {
+    let primary = Upstream::serve(vec![Reply::Raw(OK)]);
+    let fallback = Upstream::serve(vec![Reply::Raw(OK)]);
+    let source = remote(&primary.url(), environment(), POLICY).with_fallback_url(fallback.url());
+
+    let fetched = source.fetch().await.unwrap();
+    assert_eq!(fetched.body, b"{}");
+    assert_eq!(primary.heads().len(), 1);
+    assert_eq!(fallback.heads().len(), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn when_both_primary_and_fallback_fail_the_primary_error_is_returned() {
+    let fail = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let primary = Upstream::serve(vec![Reply::Raw(fail)]);
+    let fallback = Upstream::serve(vec![Reply::Raw(fail)]);
+    let source = remote(&primary.url(), environment(), POLICY).with_fallback_url(fallback.url());
+
+    let err = source.fetch().await.unwrap_err();
+    assert!(
+        err.reason.contains(&primary.url()),
+        "reason: {}",
+        err.reason
+    );
+    assert_eq!(primary.heads().len(), 1);
+    assert_eq!(fallback.heads().len(), 1);
 }

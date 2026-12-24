@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use litellm_http::{ClientVariant, HttpClientConfig};
 use litellm_model_catalog_refresh::{
-    Access, Failed, Fetched, GcsAccess, Remote, RemoteSource, RetryPolicy, S3Access, Source,
-    redact_url,
+    Access, DEFAULT_REGISTRY_URL, FALLBACK_REGISTRY_URL, Failed, Fetched, GcsAccess, Remote,
+    RemoteSource, RetryPolicy, S3Access, Source, redact_url,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -27,17 +27,20 @@ impl Connection {
         &self.url
     }
 
+    fn build_source(&self, client: litellm_http::Client, policy: RetryPolicy) -> RemoteSource {
+        let mut source = RemoteSource::new(self.url.clone(), client, access_from_env(), policy);
+        if self.url == DEFAULT_REGISTRY_URL {
+            source = source.with_fallback_url(FALLBACK_REGISTRY_URL);
+        }
+        source
+    }
+
     /// On the shared runtime's pooled client, for workers after the fork
     pub(super) fn pooled_source(&self, policy: RetryPolicy) -> PyResult<RemoteSource> {
         let client = crate::http::pool()
             .client(&self.http, ClientVariant::Provider)
             .map_err(crate::http::client_error)?;
-        Ok(RemoteSource::new(
-            self.url.clone(),
-            client,
-            access_from_env(),
-            policy,
-        ))
+        Ok(self.build_source(client, policy))
     }
 
     /// With a client of its own, so an importing process can still fork
@@ -45,39 +48,43 @@ impl Connection {
         let client = crate::http::pool()
             .build_unpooled(&self.http, ClientVariant::Provider)
             .map_err(crate::http::client_error)?;
-        Ok(RemoteSource::new(
-            self.url.clone(),
-            client,
-            access_from_env(),
-            policy,
-        ))
+        Ok(self.build_source(client, policy))
     }
 }
 
 #[pymethods]
 impl CostMapSource {
     #[new]
-    #[pyo3(signature = (url, *, use_http_settings))]
-    fn new(py: Python<'_>, url: String, use_http_settings: bool) -> PyResult<Self> {
-        Ok(Self(Connection {
-            url,
-            http: crate::http::settings_config(py, use_http_settings)?,
-        }))
+    #[pyo3(signature = (url, *, use_http_settings, user_agent = None))]
+    fn new(
+        py: Python<'_>,
+        url: String,
+        use_http_settings: bool,
+        user_agent: Option<String>,
+    ) -> PyResult<Self> {
+        let mut http = crate::http::settings_config(py, use_http_settings)?;
+        if http.user_agent.is_none() {
+            http.user_agent = user_agent;
+        }
+        Ok(Self(Connection { url, http }))
     }
 
     /// The source at `url`, or `None` when the local override or offline mode turns the remote cost map off
     #[staticmethod]
-    #[pyo3(signature = (url, *, local_only, offline, use_http_settings))]
+    #[pyo3(signature = (url, *, local_only, offline, use_http_settings, user_agent = None))]
     fn remote(
         py: Python<'_>,
         url: String,
         local_only: bool,
         offline: bool,
         use_http_settings: bool,
+        user_agent: Option<String>,
     ) -> PyResult<Option<Self>> {
         match Remote::new(url.into(), local_only, offline) {
             Remote::Off => Ok(None),
-            Remote::At(url) => Self::new(py, url.expose().to_owned(), use_http_settings).map(Some),
+            Remote::At(url) => {
+                Self::new(py, url.expose().to_owned(), use_http_settings, user_agent).map(Some)
+            }
         }
     }
 
@@ -264,7 +271,7 @@ mod tests {
         });
         Python::initialize();
         Python::attach(|py| {
-            let source = CostMapSource::new(py, url, false).unwrap();
+            let source = CostMapSource::new(py, url, false, None).unwrap();
             let policy = Bound::new(py, FetchPolicy::new(None, None, None, None).unwrap()).unwrap();
             let outcome = source.fetch_blocking(py, policy.borrow()).unwrap();
             let fetched = outcome.bind(py).cast::<RustFetched>().unwrap().get();
