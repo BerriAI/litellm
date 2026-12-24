@@ -10,7 +10,9 @@ cross-group fallback runs.
 from collections import Counter
 from typing import Final, Optional
 
+import httpx
 import pytest
+import respx
 
 import litellm
 from litellm import Router
@@ -689,3 +691,47 @@ async def test_a_failed_pick_stamps_no_deployment() -> None:
         await router.aembedding(input=["hi"], model="no-such-model")
 
     assert getattr(raised.value, "failed_deployment_id", None) is None
+
+
+@pytest.mark.asyncio
+async def test_a_stream_failing_on_every_order_level_reaches_each_deployment_once(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    failing_stream: Final = (
+        b'data: {"id": "x", "object": "chat.completion.chunk", "created": 1, "model": "m",'
+        b' "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]}\n\n'
+        b'data: {"error": {"message": "down", "type": "server_error", "code": 500}}\n\n'
+    )
+    route: Final = respx_mock.post(url__regex=r"https://(first|second)\.local/v1/chat/completions").mock(
+        side_effect=lambda _request: httpx.Response(
+            200, content=failing_stream, headers={"content-type": "text/event-stream"}
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "k",
+                    "api_base": f"https://{name}.local/v1",
+                    "order": order,
+                },
+                "model_info": {"id": name},
+            }
+            for order, name in enumerate(("first", "second"), start=1)
+        ],
+        routing_strategy="simple-shuffle",
+        num_retries=0,
+        disable_cooldowns=True,
+        enable_weighted_failover=True,
+    )
+
+    stream: Final = await router.acompletion(
+        model="test-model", messages=[{"role": "user", "content": "hi"}], stream=True
+    )
+    with pytest.raises(litellm.APIConnectionError):
+        [chunk async for chunk in stream]
+
+    assert [call.request.url.host for call in route.calls] == ["first.local", "second.local"]

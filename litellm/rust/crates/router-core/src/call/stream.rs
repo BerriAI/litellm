@@ -11,9 +11,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{
-    Failed, FallbackChain, FallbackHop, Level, Lists, Target, Tried, context_window_refusal,
-    counting, ends_call, fallback_lookup, group_members, refused_by_provider,
-    retry_deployment_count,
+    Failed, FallbackChain, FallbackHop, Level, LevelFailures, Lists, Target, Tried,
+    context_window_refusal, counting, ends_call, fallback_lookup, group_members,
+    refused_by_provider, retry_deployment_count,
 };
 use crate::{
     Call, Router, RouterStateSnapshot,
@@ -48,8 +48,8 @@ pub struct StreamOrigin {
     attempted_targets: Vec<FallbackTarget>,
 }
 
-/// A [`StreamOrigin`] as the Python host hands it back. It names the level without the
-/// exclusions the level carried, so a stream that host recovers starts without them.
+/// A [`StreamOrigin`] as the Python host hands it back. It carries the deployments
+/// weighted failover leaves out, and not the ones the attempt's own pick left out.
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Document {
@@ -68,6 +68,7 @@ struct Document {
     routed: Option<String>,
     refused_ids: Vec<String>,
     provider_refused_window: bool,
+    failover_excluded: Vec<String>,
     attempted_targets: Vec<FallbackTarget>,
 }
 
@@ -79,6 +80,7 @@ impl From<Document> for StreamOrigin {
                 order: document.order,
                 params: document.params.map(Arc::new),
                 routed: document.routed,
+                failover_excluded: document.failover_excluded.into(),
                 ..Target::default()
             },
             depth: document.depth,
@@ -402,8 +404,12 @@ impl<H: RouterHost> Call<'_, H> {
             op,
             request,
             at: origin.at(),
-            target: origin.target,
             chain: &mut chain,
+            failures: LevelFailures {
+                first: origin.deployment_id.clone(),
+                ids: origin.deployment_id.into_iter().collect(),
+            },
+            target: origin.target,
         };
         self.fall_back(level, failed).await
     }
@@ -432,6 +438,7 @@ impl<H: RouterHost> Call<'_, H> {
             target: origin.target.clone(),
             at: origin.at(),
             chain: &mut chain,
+            failures: LevelFailures::default(),
         };
         let target = &level.target;
         let (healthy_deployments, all) = self
