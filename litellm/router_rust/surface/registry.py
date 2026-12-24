@@ -644,10 +644,10 @@ def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str 
     warning: Final = (
         f"Deployment '{model_name}' calls the Bedrock application inference profile '{profile_arn}' with no "
         f"{base_model_field} that litellm can price. The profile ARN does not name a model, so litellm records $0 "
-        "spend for these calls until a request whose budget thinking the profile rejects makes litellm look up the "
-        f"model behind it, and bills that model's own rates after. Set {base_model_field} to the cost map id of the "
-        "model the profile was copied from, such as us.<model id> for a copy of a cross-region inference profile, to "
-        "track their cost. base_model also decides which request params litellm sends for that model."
+        "spend for these calls, except on a proxy worker that already looked that model up to retry a request whose "
+        f"budget thinking the profile rejected, which bills the model's own rates. Set {base_model_field} to the cost "
+        "map id of the model the profile was copied from, such as us.<model id> for a copy of a cross-region inference "
+        "profile, to track their cost. base_model also decides which request params litellm sends for that model."
     )
     verbose_router_logger.warning(warning)
     return warning
