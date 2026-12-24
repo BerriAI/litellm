@@ -180,6 +180,23 @@ _convert_image = convert_image
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
 
 
+def _without_ollama_prefix(model: str) -> str:
+    if model.startswith("ollama/") or model.startswith("ollama_chat/"):
+        return model.split("/", 1)[1]
+    return model
+
+
+def _rows_naming(model: str) -> tuple[object, ...]:
+    stripped_model: Final = _without_ollama_prefix(model)
+    names: Final = frozenset(
+        name.lower() for name in (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
+    )
+    return tuple(row for key, row in (*published().items(),) if key.lower() in names)
+
+
+_ROWS_NAMING: Final = VersionCached(_rows_naming, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE)
+
+
 class OllamaModelInfo(BaseLLMModelInfo):
     """
     Dynamic model listing for Ollama server.
@@ -266,18 +283,11 @@ class OllamaModelInfo(BaseLLMModelInfo):
 
     @staticmethod
     def _strip_ollama_model_prefix(model: str) -> str:
-        if model.startswith("ollama/") or model.startswith("ollama_chat/"):
-            return model.split("/", 1)[1]
-        return model
+        return _without_ollama_prefix(model)
 
     @staticmethod
     def _named_rows(model: str) -> tuple[object, ...]:
-        stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
-        names: Final = frozenset(
-            name.lower()
-            for name in (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
-        )
-        return tuple(row for key, row in (*published().items(),) if key.lower() in names)
+        return _ROWS_NAMING(model)
 
     @staticmethod
     def _static_rows(model: str) -> tuple[object, ...]:
