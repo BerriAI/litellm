@@ -1542,7 +1542,7 @@ class ChatCompletionSession(TypedDict, total=False):
     litellm_session_id: object
     instructions: ReadOnly[str | None]
     replays_redacted_turns: ReadOnly[bool]
-    replays_cut_data_urls: ReadOnly[bool]
+    replays_cut_files: ReadOnly[bool]
     replayed_replies: ReadOnly[int]
     previous_response_ids: ReadOnly[tuple[str, ...]]
     """Spend log request ids of the replayed turns, root first, stored on the new turn so a follow-up or a fork
@@ -1564,7 +1564,7 @@ def _redacted_history_error(
     return _previous_response_refused(client_response_ids, message, model, provider)
 
 
-def _cut_data_url_history_error(
+def _cut_file_history_error(
     client_response_ids: tuple[str, ...], model: str, provider: str | None
 ) -> UnresolvablePreviousResponseError:
     message: Final = (
@@ -2247,17 +2247,15 @@ class LiteLLMCompletionResponsesConfig:
         )
         input_stands_alone: Final = input_replaces_history or holds_an_earlier_reply(request_input)
         replays_redacted_turns: Final = bool(chat_completion_session.get("replays_redacted_turns"))
-        replays_cut_data_urls: Final = bool(chat_completion_session.get("replays_cut_data_urls"))
+        replays_cut_files: Final = bool(chat_completion_session.get("replays_cut_files"))
         resent_over_unreplayable_turns: Final = (
-            replays_redacted_turns or replays_cut_data_urls
+            replays_redacted_turns or replays_cut_files
         ) and _resends_the_conversation(request_input, chat_completion_session.get("replayed_replies", 0))
         if previous_response_id and not (input_replaces_history or resent_over_unreplayable_turns):
             if replays_redacted_turns:
                 raise _redacted_history_error(previous_response_client_ids or (previous_response_id,), model, provider)
-            if replays_cut_data_urls:
-                raise _cut_data_url_history_error(
-                    previous_response_client_ids or (previous_response_id,), model, provider
-                )
+            if replays_cut_files:
+                raise _cut_file_history_error(previous_response_client_ids or (previous_response_id,), model, provider)
         _messages: Final = litellm_completion_request.get("messages") or []
         route: Final = CompletionRoute(model=model, custom_llm_provider=provider)
         session_history: Final = _history_for_slices(

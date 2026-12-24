@@ -661,17 +661,27 @@ def _nested_values(value: object) -> tuple[object, ...]:
     return () if items is None else tuple(items)
 
 
-def _is_cut_data_url(value: object) -> bool:
-    return isinstance(value, str) and value.startswith("data:") and LITELLM_TRUNCATED_PAYLOAD_FIELD in value
+def _file_sources(value: object) -> tuple[object, ...]:
+    fields: Final = as_str_mapping(value)
+    if fields is None:
+        return ()
+    image_url: Final = fields.get("image_url")
+    image_url_fields: Final = as_str_mapping(image_url)
+    return (fields.get("file_data"), image_url if image_url_fields is None else image_url_fields.get("url"))
 
 
-def _holds_cut_data_url(proxy_server_request: Mapping[str, object]) -> bool:
+def _is_stored_cut(value: object) -> bool:
+    return isinstance(value, str) and LITELLM_TRUNCATED_PAYLOAD_FIELD in value
+
+
+def _holds_cut_file(proxy_server_request: Mapping[str, object]) -> bool:
     levels: Final = accumulate(
         repeat(None, DEFAULT_MAX_RECURSE_DEPTH),
         lambda level, _: tuple(chain.from_iterable(map(_nested_values, level))),
         initial=(_stored_input(proxy_server_request),),
     )
-    return any(map(_is_cut_data_url, chain.from_iterable(takewhile(bool, levels))))
+    nested: Final = chain.from_iterable(takewhile(bool, levels))
+    return any(map(_is_stored_cut, chain.from_iterable(map(_file_sources, nested))))
 
 
 _STORED_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
@@ -868,7 +878,7 @@ class ResponsesSessionHandler:
             litellm_session_id=None if referenced_turn is None else referenced_turn.get("session_id"),
             instructions=_latest_replayable_instructions(proxy_server_requests),
             replays_redacted_turns=any(map(_is_redacted_request, proxy_server_requests[start.index : replayed_turns])),
-            replays_cut_data_urls=any(map(_holds_cut_data_url, filter(None, replayed_requests))),
+            replays_cut_files=any(map(_holds_cut_file, filter(None, replayed_requests))),
             replayed_replies=_replies_through(start, replayed_turns),
             previous_response_ids=(
                 tuple(

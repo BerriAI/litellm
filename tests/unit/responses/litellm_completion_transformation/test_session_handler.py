@@ -2931,6 +2931,36 @@ _STORED_FILE_INPUTS: Final = (
         ],
         id="function_call_output_file",
     ),
+    pytest.param(
+        [
+            {"role": "user", "content": "Open my notes."},
+            _NOTES_LOOKUP,
+            {
+                "type": "function_call_output",
+                "call_id": "call_notes",
+                "output": [{"type": "input_image", "image_url": _PNG_DATA_URL}],
+            },
+        ],
+        id="function_call_output_image",
+    ),
+    pytest.param(
+        [
+            {"role": "user", "content": "Take a screenshot."},
+            {
+                "type": "computer_call",
+                "call_id": "call_screen",
+                "action": {"type": "screenshot"},
+                "pending_safety_checks": [],
+                "status": "completed",
+            },
+            {
+                "type": "computer_call_output",
+                "call_id": "call_screen",
+                "output": {"type": "computer_screenshot", "image_url": _PNG_DATA_URL},
+            },
+        ],
+        id="computer_call_output_screenshot",
+    ),
 )
 
 
@@ -3003,12 +3033,32 @@ async def test_previous_response_on_a_file_spend_logs_stored_cut_answers_from_th
     assert LITELLM_TRUNCATED_PAYLOAD_FIELD not in sent_body
 
 
-async def test_previous_response_still_replays_long_text_spend_logs_stored_cut(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize(
+    ("turn_input", "replayed_text"),
+    [
+        pytest.param([{"role": "user", "content": _NOTES_TEXT}], "Project Heron ships on Friday", id="long_prompt"),
+        pytest.param(
+            [{"role": "user", "content": [{"type": "input_text", "text": _NOTES_DATA_URL}]}],
+            _NOTES_DATA_URL[:200],
+            id="data_url_written_as_text",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "Open my notes."},
+                _NOTES_LOOKUP,
+                {"type": "function_call_output", "call_id": "call_notes", "output": _NOTES_DATA_URL},
+            ],
+            _NOTES_DATA_URL[:200],
+            id="tool_text_holding_a_data_url",
+        ),
+    ],
+)
+async def test_previous_response_still_replays_text_spend_logs_stored_cut(
+    turn_input: list[dict[str, object]], replayed_text: str, monkeypatch: pytest.MonkeyPatch
+):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     response_id: Final = _gemini_response_id("chatcmpl-notes-turn")
-    stored: Final = _StoredSpendLogs(
-        (_turn_stored_through_spend_logs(response_id, [{"role": "user", "content": _NOTES_TEXT}]),)
-    )
+    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
 
     with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
         route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
@@ -3020,7 +3070,7 @@ async def test_previous_response_still_replays_long_text_spend_logs_stored_cut(m
         )
         sent_body: Final = route.calls.last.request.content.decode()
 
-    assert "Project Heron ships on Friday" in sent_body
+    assert replayed_text in sent_body
 
 
 _TOKYO_REPLY: Final = [{"role": "assistant", "content": "Day 1: Asakusa."}]
