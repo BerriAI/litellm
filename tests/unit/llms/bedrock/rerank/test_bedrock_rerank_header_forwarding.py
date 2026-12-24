@@ -82,7 +82,6 @@ def test_bedrock_rerank_header_forwarding_sync(model):
     forward_client_headers_to_llm_api were not being passed to Bedrock rerank provider.
     """
     client = HTTPHandler()
-    test_api_key = "test-bearer-token-12345"
 
     # Headers that would be set by the proxy when forwarding client headers
     # Using x- prefix headers as those are the ones that get forwarded
@@ -126,7 +125,8 @@ def test_bedrock_rerank_header_forwarding_sync(model):
                 headers=custom_headers,  # This is how proxy passes forwarded headers
                 aws_region_name="us-east-1",
                 aws_bedrock_runtime_endpoint="https://bedrock-runtime.us-east-1.amazonaws.com",
-                api_key=test_api_key,
+                aws_access_key_id="test-access-key",
+                aws_secret_access_key="test-secret-key",
             )
 
             assert isinstance(response, litellm.RerankResponse)
@@ -173,7 +173,6 @@ async def test_bedrock_rerank_header_forwarding_async(model):
     forward_client_headers_to_llm_api were not being passed to Bedrock rerank provider.
     """
     client = AsyncHTTPHandler()
-    test_api_key = "test-bearer-token-12345"
 
     # Headers that would be set by the proxy when forwarding client headers
     # Using x- prefix headers as those are the ones that get forwarded
@@ -216,7 +215,8 @@ async def test_bedrock_rerank_header_forwarding_async(model):
                 headers=custom_headers,  # This is how proxy passes forwarded headers
                 aws_region_name="us-east-1",
                 aws_bedrock_runtime_endpoint="https://bedrock-runtime.us-east-1.amazonaws.com",
-                api_key=test_api_key,
+                aws_access_key_id="test-access-key",
+                aws_secret_access_key="test-secret-key",
             )
 
             assert isinstance(response, litellm.RerankResponse)
@@ -336,7 +336,6 @@ def test_bedrock_rerank_extra_headers_and_headers_merge():
     (passed explicitly) are both included in the final headers sent to the provider.
     """
     client = HTTPHandler()
-    test_api_key = "test-bearer-token-12345"
     model = "bedrock/arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0"
 
     # Headers from proxy (via kwargs["headers"])
@@ -378,7 +377,8 @@ def test_bedrock_rerank_extra_headers_and_headers_merge():
                 extra_headers=explicit_headers,  # Explicitly passed
                 aws_region_name="us-east-1",
                 aws_bedrock_runtime_endpoint="https://bedrock-runtime.us-east-1.amazonaws.com",
-                api_key=test_api_key,
+                aws_access_key_id="test-access-key",
+                aws_secret_access_key="test-secret-key",
             )
 
             assert isinstance(response, litellm.RerankResponse)
@@ -463,6 +463,52 @@ def test_bedrock_rerank_signs_with_sigv4_even_when_bedrock_api_key_is_set(monkey
     assert authorization.startswith("AWS4-HMAC-SHA256"), (
         f"rerank must sign with SigV4, got Authorization={authorization[:30]}"
     )
+
+
+def test_bedrock_rerank_refuses_a_call_whose_only_credential_is_an_api_key():
+    client = HTTPHandler()
+
+    with patch.object(client, "post", return_value=_rerank_http_response()) as mock_post:
+        with pytest.raises(litellm.BadRequestError, match="does not accept a Bedrock API key"):
+            litellm.rerank(
+                model="bedrock/cohere.rerank-v3-5:0",
+                query=test_query,
+                documents=test_documents,
+                client=client,
+                aws_region_name="us-east-1",
+                api_key="caller-token",
+            )
+
+    assert mock_post.call_count == 0
+
+
+def test_bedrock_rerank_signs_a_call_carrying_an_api_key_and_aws_keys_with_its_keys():
+    client = HTTPHandler()
+
+    with patch.object(client, "post", return_value=_rerank_http_response()) as mock_post:
+        litellm.rerank(
+            model="bedrock/cohere.rerank-v3-5:0",
+            query=test_query,
+            documents=test_documents,
+            client=client,
+            aws_region_name="us-east-1",
+            api_key="caller-token",
+            aws_access_key_id="caller-key-id",
+            aws_secret_access_key="caller-secret",
+        )
+
+    assert mock_post.call_args.kwargs["headers"]["Authorization"].startswith(
+        "AWS4-HMAC-SHA256 Credential=caller-key-id/"
+    )
+
+
+def _rerank_http_response() -> Mock:
+    response = Mock()
+    response.status_code = 200
+    response.text = json.dumps(bedrock_rerank_response)
+    response.json = lambda: json.loads(response.text)
+    response.raise_for_status = lambda: None
+    return response
 
 
 @pytest.mark.asyncio

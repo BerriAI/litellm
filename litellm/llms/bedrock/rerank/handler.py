@@ -19,7 +19,7 @@ from litellm.types.llms.bedrock import BedrockPreparedRequest
 from litellm.types.rerank import RerankRequest
 from litellm.types.utils import RerankResponse
 
-from ..base_aws_llm import BaseAWSLLM
+from ..base_aws_llm import BaseAWSLLM, bearer_only_rejection
 from ..common_utils import BedrockError
 from .transformation import BedrockRerankConfig
 
@@ -75,6 +75,12 @@ class BedrockRerankHandler(BaseAWSLLM):
         extra_headers: dict | None = None,
         client: HTTPHandler | AsyncHTTPHandler | None = None,
     ) -> RerankResponse:
+        api_key: Final = optional_params.get("api_key")
+        rejection: Final = bearer_only_rejection(
+            "Bedrock Rerank", "bedrock", api_key if isinstance(api_key, str) else None, optional_params
+        )
+        if rejection is not None:
+            raise rejection
         request_data: Final = RerankRequest(
             model=model,
             query=query,
