@@ -11627,3 +11627,53 @@ def test_unusable_signature_thinking_block_not_duplicated_across_content_and_thi
     assistant_blocks: Final = result["messages"][1]["content"]
     thinking_blocks: Final = [b for b in assistant_blocks if isinstance(b, dict) and b.get("type") == "thinking"]
     assert thinking_blocks == [{"type": "thinking", "thinking": "Step one"}]
+
+
+_INLINE_REDACTED_TOOL_TURN: Final = MappingProxyType(
+    {
+        "role": "assistant",
+        "content": [{"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIwxtE3rAFBa8cr3qpP"}],
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": '{"city": "SF"}'},
+            }
+        ],
+    }
+)
+
+
+def test_inline_redacted_thinking_the_line_never_sends_does_not_keep_thinking_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[
+            {"role": "user", "content": "Check the weather"},
+            dict(_INLINE_REDACTED_TOOL_TURN),
+            {"role": "tool", "tool_call_id": "call_1", "content": "72F"},
+        ],
+        optional_params={"thinking": {"type": "enabled", "budget_tokens": 1024}},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "thinking" not in result
+    assert [block["type"] for block in result["messages"][1]["content"]] == ["tool_use"]
+
+
+def test_non_claude_host_gets_reasoning_content_beside_an_inline_redacted_part() -> None:
+    content: Final = _replayed_assistant_content(
+        AnthropicConfig(),
+        "kimi-k3",
+        {"reasoning_content": _EARLIER_REASONING, "content": [dict(_INLINE_REDACTED_TOOL_TURN)["content"][0]]},
+        _MOONSHOT_ANTHROPIC_PARAMS,
+    )
+
+    assert content == [
+        {"type": "thinking", "thinking": _EARLIER_REASONING},
+        {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}},
+    ]

@@ -2820,14 +2820,14 @@ def _sequence_items(value: object) -> tuple[object, ...]:
 
 
 def has_replayable_thinking_block(message: AllMessageValues, *, keeps_unsigned_thinking: bool = True) -> bool:
-    candidates: Final = (
-        *_sequence_items(message_field(message, "thinking_blocks")),
-        *_sequence_items(message_field(message, "content")),
-    )
+    blocks: Final = (_as_thinking_block(item) for item in _sequence_items(message_field(message, "thinking_blocks")))
     return any(
         _is_replayable_thinking_block(block, keeps_unsigned_thinking=keeps_unsigned_thinking)
-        for item in candidates
-        if (block := _as_thinking_block(item)) is not None
+        for block in blocks
+        if block is not None
+    ) or any(
+        _is_replayable_inline_thinking(part, keeps_unsigned_thinking=keeps_unsigned_thinking)
+        for part in _sequence_items(message_field(message, "content"))
     )
 
 
