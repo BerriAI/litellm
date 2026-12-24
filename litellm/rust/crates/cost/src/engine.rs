@@ -140,7 +140,7 @@ mod parity {
             })),
             "speech" => PriceQuery::Speech(Box::new(SpeechQuery {
                 header,
-                prompt_characters: case["prompt_characters"].as_u64().unwrap_or(0),
+                prompt_characters: Some(case["prompt_characters"].as_u64().unwrap_or(0)),
                 usage: case.get("usage").map_or_else(Default::default, |usage| {
                     let tokens = |key: &str| usage[key].as_u64().unwrap_or(0);
                     crate::query::TokenUsage {

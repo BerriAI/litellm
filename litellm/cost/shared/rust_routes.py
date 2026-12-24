@@ -88,13 +88,17 @@ def rust_speech_cost(
     data_residency: str | None,
     row: Mapping[str, object] | None = None,
 ) -> tuple[float, float] | None:
-    if prompt_characters is None:
-        return None
     return _split(
         price_query(
             "speech",
             _header(model, custom_llm_provider, service_tier, data_residency),
-            {"prompt_characters": prompt_characters, "usage": billed_usage(usage)},
+            # True counts as one character, as it does in the Python product
+            {
+                "prompt_characters": int(prompt_characters)
+                if isinstance(prompt_characters, bool)
+                else prompt_characters,
+                "usage": billed_usage(usage),
+            },
             row,
         )
     )

@@ -19,8 +19,10 @@ const GENERATION: Meter = Meter::Output(OutputUnit::Image(None));
 pub struct SpeechQuery {
     #[cfg_attr(feature = "serde", serde(flatten))]
     pub header: Header,
-    /// Characters the provider billed, or the caller's count of the input text
-    pub prompt_characters: u64,
+    /// Characters the provider billed, or the caller's count of the input text. None when the caller has no count,
+    /// which only a row priced per token bills without
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub prompt_characters: Option<u64>,
     /// The reported tokens, billed when the row prices tokens and no character
     #[cfg_attr(feature = "serde", serde(default))]
     pub usage: TokenUsage,
@@ -73,10 +75,12 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &SpeechQuery) -> PriceOutco
         Some(Metric::Generation) => {
             Billed::Charges(vec![Charge::completion(GENERATION, Quantity::Count(1))])
         }
-        Some(Metric::Character) => Billed::Charges(vec![Charge::prompt(
-            CHARACTER,
-            Quantity::Count(query.prompt_characters),
-        )]),
+        Some(Metric::Character) => match query.prompt_characters {
+            Some(characters) => {
+                Billed::Charges(vec![Charge::prompt(CHARACTER, Quantity::Count(characters))])
+            }
+            None => Billed::NextCandidate,
+        },
         _ => Billed::NextCandidate,
     })
 }
@@ -93,9 +97,22 @@ mod tests {
     fn tts(characters: u64) -> SpeechQuery {
         SpeechQuery {
             header: header(vec![candidate(Provider::Other("openai".into()), "tts-1")]),
-            prompt_characters: characters,
+            prompt_characters: Some(characters),
             usage: crate::testing::usage(6, 2),
         }
+    }
+
+    #[rstest]
+    fn a_character_row_without_a_count_is_not_priced() {
+        let source = TestSource::with_row("tts-1", unit_row(&[(CHARACTER, 0.25)]));
+        let query = SpeechQuery {
+            prompt_characters: None,
+            ..tts(0)
+        };
+        assert!(matches!(
+            price(&source, &query),
+            crate::receipt::PriceOutcome::Unpriced(_)
+        ));
     }
 
     #[rstest]
