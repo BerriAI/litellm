@@ -5,6 +5,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final
+from unittest.mock import ANY
 
 import pytest
 from fastapi import FastAPI, HTTPException, Request
@@ -58,6 +59,12 @@ def _as_stored(data: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _matches(stored: object, wanted: object) -> bool:
+    if isinstance(wanted, dict) and isinstance(stored, datetime):
+        return stored < wanted["lt"]
+    return stored == wanted
+
+
 class _Table:
     def __init__(self, *rows: _Row) -> None:
         self.rows: Final = {row.guardrail_id: row for row in rows}
@@ -73,7 +80,9 @@ class _Table:
 
     async def find_unique(self, where: dict[str, object]) -> _Row | None:
         self._fail("read")
-        return next((row for row in self.rows.values() if all(getattr(row, k) == v for k, v in where.items())), None)
+        return next(
+            (row for row in self.rows.values() if all(_matches(getattr(row, k), v) for k, v in where.items())), None
+        )
 
     async def create(self, data: dict[str, object]) -> _Row:
         self._fail("create")
@@ -346,6 +355,25 @@ def test_nobody_reviews_what_could_be_their_own(monkeypatch: pytest.MonkeyPatch,
         assert (response.status_code, table.writes) == (403, [])
 
 
+@pytest.mark.parametrize("every_team, approved", [(False, 200), (True, 403)], ids=["own-team", "every-team"])
+def test_the_all_teams_setting_leaves_approval_to_a_proxy_admin(
+    monkeypatch: pytest.MonkeyPatch, every_team: bool, approved: int
+) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {"team_guardrails_apply_to_all_teams": every_team})
+    seen: Final = {"expected_updated_at": SAVED.isoformat()}
+    for decision, status in (("approve", approved), ("reject", 200)):
+        client: Final = _client(monkeypatch, _rows(), Permission.GUARDRAIL_APPROVE)
+        response: Final = client.post(f"/guardrails/submissions/waiting/{decision}", params=seen)
+        assert response.status_code == status, response.text
+
+
+def test_a_proxy_admin_approves_with_the_all_teams_setting_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {"team_guardrails_apply_to_all_teams": True})
+    client: Final = _client(monkeypatch, _rows(), role=LitellmUserRoles.PROXY_ADMIN)
+
+    assert client.post("/guardrails/submissions/waiting/approve").status_code == 200
+
+
 def test_a_role_reviews_team_submissions_only(monkeypatch: pytest.MonkeyPatch) -> None:
     table: Final = _Table(_row("waiting", REMOTE, status="pending_review", team_id=None))
     response: Final = _client(monkeypatch, table, Permission.GUARDRAIL_APPROVE).post(
@@ -386,7 +414,12 @@ def test_a_decision_is_saved_only_over_the_row_that_was_read(monkeypatch: pytest
 @pytest.mark.parametrize(
     "method, path, body, where",
     [
-        ("PATCH", "/guardrails/one", {"litellm_params": {"default_on": True}}, {"guardrail_id": "one"}),
+        (
+            "PATCH",
+            "/guardrails/one",
+            {"litellm_params": {"default_on": True}},
+            {"guardrail_id": "one", "updated_at": {"lt": ANY}},
+        ),
         ("POST", "/guardrails/submissions/waiting/approve", None, {"guardrail_id": "waiting"}),
         ("POST", "/guardrails/submissions/waiting/reject", None, {"guardrail_id": "waiting"}),
     ],

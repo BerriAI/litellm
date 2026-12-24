@@ -17,6 +17,7 @@ from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
 from litellm.types.agents import AgentResponse
 from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.prisma_clients import connected_proxy_prisma
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 _BORN: Final = datetime(2026, 1, 2, 3, 4, 5, 678000, tzinfo=UTC)
 _TEAM: Final = """INSERT INTO "LiteLLM_TeamTable" (team_id, members_with_roles, blocked, access_group_ids,
@@ -37,7 +38,7 @@ def _migrated_database() -> Iterator[str]:
 def database(_migrated_database: str, monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setenv("DATABASE_URL", _migrated_database)
     monkeypatch.delenv("DIRECT_URL", raising=False)
-    monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", "true")
+    switch_change_requests(monkeypatch, True)
     with psycopg.connect(_migrated_database) as db:
         db.execute('TRUNCATE "LiteLLM_AgentRevision", "LiteLLM_TeamTable", "LiteLLM_ObjectPermissionTable" CASCADE')
     return _migrated_database
@@ -158,16 +159,14 @@ async def test_a_caller_with_agent_rules_gets_nothing_extra(database: str) -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", [None, "false", ""])
+@pytest.mark.parametrize("value", [None, False])
 async def test_nothing_changes_while_change_requests_are_off(
-    database: str, monkeypatch: pytest.MonkeyPatch, value: str | None
+    database: str, monkeypatch: pytest.MonkeyPatch, value: bool | None
 ) -> None:
     with psycopg.connect(database) as db:
         _team(db, "mine")
         _creation(db, "by-mine", "mine")
-    monkeypatch.delenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS")
-    if value is not None:
-        monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", value)
+    switch_change_requests(monkeypatch, value)
     assert await _listed(database, ("by-mine",), ("mine",)) == []
 
 

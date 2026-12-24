@@ -7,7 +7,7 @@ import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import chain, count
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, TypeVar, cast
@@ -144,6 +144,29 @@ def _guardrail_table(
 
 class GuardrailChangedMeanwhileError(Exception):
     """Someone else saved this guardrail after it was read, so writing the whole row would undo their change."""
+
+
+class GuardrailNotFoundError(Exception):
+    """The guardrail a save was conditioned on was deleted after it was read."""
+
+
+_VERSION_STEP: Final = timedelta(milliseconds=1)
+_SAME_MILLISECOND_ATTEMPTS: Final = 5
+
+
+def _version_now() -> datetime:
+    """Now, cut to the millisecond the ``updated_at`` column keeps."""
+    now: Final = datetime.now(timezone.utc)
+    return now.replace(microsecond=now.microsecond // 1000 * 1000)
+
+
+def _version_after(stored: object) -> datetime:
+    """A version later than ``stored``, so a save never leaves the row at the version someone else read."""
+    now: Final = _version_now()
+    if not isinstance(stored, datetime):
+        return now
+    earliest: Final = (stored if stored.tzinfo else stored.replace(tzinfo=timezone.utc)) + _VERSION_STEP
+    return max(now, earliest)
 
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
@@ -297,13 +320,16 @@ def _team_guardrails_resolve_env_references() -> bool:
     return general_settings_view().get("team_guardrails_resolve_os_environ") is True
 
 
+def team_guardrails_apply_to_all_teams() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("team_guardrails_apply_to_all_teams") is True
+
+
 def _team_scope(team_id: object) -> str | None:
     if not team_id:
         return None
-    from litellm.proxy.proxy_server import general_settings_view
-
-    applies_to_all_teams: Final = general_settings_view().get("team_guardrails_apply_to_all_teams") is True
-    return None if applies_to_all_teams else str(team_id)
+    return None if team_guardrails_apply_to_all_teams() else str(team_id)
 
 
 def _apply_team_origin(callback: CustomGuardrail, team_id: object) -> None:
@@ -628,29 +654,66 @@ class GuardrailRegistry:
             litellm_params: Final[str] = safe_dumps(encrypt_guardrail_litellm_params(litellm_params_dict))
             guardrail_info: Final[str] = safe_dumps(guardrail.get("guardrail_info", {}))
 
-            # Update in DB
-            data: Final[Mapping[str, object]] = {
+            fields: Final[Mapping[str, object]] = {
                 "guardrail_name": guardrail_name,
                 **({} if preserve_activation else {"activated_mounted_class": activation}),
                 "litellm_params": litellm_params,
                 "guardrail_info": guardrail_info,
-                "updated_at": datetime.now(timezone.utc),
             }
-            where: Final = {
-                "guardrail_id": guardrail_id,
-                **({"updated_at": expected_updated_at} if expected_updated_at is not None else {}),
-            }
-            table: Final = _guardrail_table(prisma_client, use_writer=expected_updated_at is not None)
-            updated_guardrail: Final = await table.update(where=where, data=data)
+            updated_guardrail: Final = await (
+                self._save_over_version_read(guardrail_id, fields, prisma_client, expected_updated_at)
+                if expected_updated_at is not None
+                else self._save_over_any_version(guardrail_id, fields, prisma_client)
+            )
             if updated_guardrail is None:
-                if expected_updated_at is not None:
-                    raise GuardrailChangedMeanwhileError
                 raise ValueError(f"Guardrail not found, passed guardrail_id={guardrail_id}")
             return guardrail_from_db_row(updated_guardrail)
-        except GuardrailChangedMeanwhileError:
+        except (GuardrailChangedMeanwhileError, GuardrailNotFoundError):
             raise
         except Exception as e:
             raise Exception(f"Error updating guardrail in DB: {e}")
+
+    @staticmethod
+    async def _save_over_version_read(
+        guardrail_id: str, fields: Mapping[str, object], prisma_client: PrismaClient, read_at: object
+    ) -> "prisma_models.LiteLLM_GuardrailsTable":
+        table: Final = _guardrail_table(prisma_client, use_writer=True)
+        saved: Final = await table.update(
+            where={"guardrail_id": guardrail_id, "updated_at": read_at},
+            data={**fields, "updated_at": _version_after(read_at)},
+        )
+        if saved is not None:
+            return saved
+        if await table.find_unique(where={"guardrail_id": guardrail_id}) is None:
+            raise GuardrailNotFoundError(
+                f"Error updating guardrail in DB: Guardrail not found, passed guardrail_id={guardrail_id}"
+            )
+        raise GuardrailChangedMeanwhileError
+
+    @staticmethod
+    async def _save_over_any_version(
+        guardrail_id: str, fields: Mapping[str, object], prisma_client: PrismaClient
+    ) -> "prisma_models.LiteLLM_GuardrailsTable | None":
+        """Saves whatever is stored at a version later than it, so a version read before this save stops matching."""
+        saved_at: Final = _version_now()
+        saved: Final = await _guardrail_table(prisma_client).update(
+            where={"guardrail_id": guardrail_id, "updated_at": {"lt": saved_at}},
+            data={**fields, "updated_at": saved_at},
+        )
+        if saved is not None:
+            return saved
+        table: Final = _guardrail_table(prisma_client, use_writer=True)
+        for _ in range(_SAME_MILLISECOND_ATTEMPTS):
+            stored = await table.find_unique(where={"guardrail_id": guardrail_id})
+            if stored is None:
+                return None
+            moved_on = await table.update(
+                where={"guardrail_id": guardrail_id, "updated_at": stored.updated_at},
+                data={**fields, "updated_at": _version_after(stored.updated_at)},
+            )
+            if moved_on is not None:
+                return moved_on
+        return await table.update(where={"guardrail_id": guardrail_id}, data={**fields, "updated_at": _version_now()})
 
     @staticmethod
     async def get_all_guardrails_from_db(

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import socket
 import time
 from collections import UserDict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Mapping, MutableMapping, Sequence
@@ -672,6 +673,38 @@ def _page_has_failure(result: PaginatedResult, outcomes_key: str) -> bool:
     return any(isinstance(value, dict) and value.get("tag") != "ok" for value in outcomes.values())
 
 
+def _warn_cursor_rejected(method: str, failed_checks: str, detail: str = "") -> None:
+    if failed_checks:
+        verbose_logger.warning(
+            "MCP pagination cursor rejected on %s for %s: failed checks: %s%s",
+            socket.gethostname(),
+            method,
+            failed_checks,
+            detail,
+        )
+
+
+def _cursor_binding_changed(
+    method: str, state: _ListingState, *, caller_scope: str, snapshot: str, server_ids: tuple[str, ...], now: int
+) -> bool:
+    cursor_ids: Final = tuple(position.server_id for position in state.positions)
+    checks: Final = (
+        ("caller_scope", state.caller_scope != caller_scope),
+        ("snapshot", state.snapshot != snapshot),
+        ("server_ids", cursor_ids != server_ids),
+        ("expired", state.expires_at <= now),
+    )
+    failed: Final = ", ".join(name for name, rejected in checks if rejected)
+    _warn_cursor_rejected(
+        method,
+        failed,
+        f"; caller_scope {state.caller_scope[:8]} -> {caller_scope[:8]}, "
+        f"snapshot {state.snapshot[:8]} -> {snapshot[:8]}, "
+        f"server_ids removed {sorted({*cursor_ids} - {*server_ids})} added {sorted({*server_ids} - {*cursor_ids})}",
+    )
+    return bool(failed)
+
+
 async def paginate_catalog(
     *,
     method: str,
@@ -689,7 +722,7 @@ async def paginate_catalog(
     from litellm.constants import MCP_TOOL_LISTING_MAX_PAGES
     from litellm.proxy.mcp_server.faults.list_outcomes import SERVER_OUTCOMES_META_KEY
     from litellm.proxy.mcp_server.outbound_credentials.result import Error
-    from litellm.proxy.mcp_server.state_tokens import open_state, seal_state
+    from litellm.proxy.mcp_server.state_tokens import StateTokenError, open_state, seal_state
 
     ordered: Final = tuple(sorted(server_ids))
     purpose: Final = "mcp.catalog.list.v1:" + method
@@ -703,16 +736,14 @@ async def paginate_catalog(
     else:
         opened: Final = open_state(cursor, purpose=purpose, now=now)
         if isinstance(opened, Error):
+            _warn_cursor_rejected(method, "expired" if opened.error is StateTokenError.EXPIRED else "")
             raise MCPError(code=INVALID_PARAMS, message=opened.error.value)
         try:
             state = _ListingState.model_validate_json(json.dumps(opened.ok))
         except ValidationError as error:
             raise MCPError(code=INVALID_PARAMS, message="Invalid pagination state; start a fresh listing") from error
-        if (
-            state.caller_scope != caller_scope
-            or state.snapshot != snapshot
-            or tuple(position.server_id for position in state.positions) != ordered
-            or state.expires_at <= now
+        if _cursor_binding_changed(
+            method, state, caller_scope=caller_scope, snapshot=snapshot, server_ids=ordered, now=now
         ):
             raise MCPError(code=INVALID_PARAMS, message="Pagination scope or snapshot changed; start a fresh listing")
 
