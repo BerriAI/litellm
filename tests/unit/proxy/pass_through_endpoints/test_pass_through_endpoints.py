@@ -3,6 +3,7 @@ import base64
 import contextvars
 import copy
 import gzip
+import itertools
 import json
 import logging
 import os
@@ -13423,20 +13424,23 @@ async def test_soniox_upstream_connection_uses_the_proxy_tls_configuration() -> 
     from litellm.llms.custom_httpx.http_handler import get_shared_realtime_ssl_context
     from litellm.llms.soniox.realtime.passthrough import SonioxPassthroughSession
 
-    async def configure() -> SonioxPassthroughSession:
-        return SonioxPassthroughSession('{"model":"stt-rt-v5"}', "wire-fixture", 0.001)
-
-    offered_tls: Final[list[object]] = []
-
-    def unreachable_provider(uri: str, **options: object) -> None:
-        offered_tls.append(options.get("ssl"))
-        raise _websocket_connect_failure("unreachable_host")
-
     proxy_tls: Final = get_shared_realtime_ssl_context()
-    client: Final = _client_websocket(_pending_receive)
+    session: Final = SonioxPassthroughSession(
+        '{"model":"stt-rt-v5"}', "wire-fixture", 0.001, clock=itertools.count(0.0, 1.0).__next__
+    )
+
+    async def configure() -> SonioxPassthroughSession:
+        return session
+
+    def provider_trusting_only_the_proxy_tls(uri: str, **options: object) -> FakeUpstreamConnect:
+        if options.get("ssl") is not proxy_tls:
+            raise _websocket_connect_failure("unreachable_host")
+        return FakeUpstreamConnect(RecordingUpstreamWebSocket())
+
+    client: Final = _client_websocket(AsyncMock(return_value={"type": "websocket.disconnect"}))
     with (
         _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()),
-        patch(f"{_PT_MODULE}._DirectWebSocketConnect", new=unreachable_provider),
+        patch(f"{_PT_MODULE}._DirectWebSocketConnect", new=provider_trusting_only_the_proxy_tls),
     ):
         await websocket_passthrough_request(
             websocket=client,
@@ -13449,8 +13453,7 @@ async def test_soniox_upstream_connection_uses_the_proxy_tls_configuration() -> 
             prepare_session=configure,
         )
 
-    assert len(offered_tls) == 1
-    assert offered_tls[0] is proxy_tls
+    assert session.usage().response_cost > 0
 
 
 async def _run_websocket_connect_failure(
