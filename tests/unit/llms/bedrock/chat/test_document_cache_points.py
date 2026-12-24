@@ -294,3 +294,64 @@ def test_a_claude_deployment_named_with_a_region_path_moves_a_refused_cache_poin
     )
 
     assert _block_kinds(_REQUEST.validate_json(route.calls[0].request.content)) == [["text", "document"]]
+
+
+_ONE_PIXEL_PNG: Final = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+)
+_IMAGE: Final = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_ONE_PIXEL_PNG}"}}
+
+
+@pytest.mark.parametrize(
+    ("content", "expected_kinds"),
+    [
+        pytest.param(
+            [_file("application/pdf"), _QUESTION],
+            [["document", "cachePoint", "text"]],
+            id="marked_pdf_before_the_question_stays_as_sent",
+        ),
+        pytest.param(
+            [_file("text/plain"), _QUESTION, _IMAGE],
+            [["document", "text", "image", "cachePoint"]],
+            id="cache_point_after_a_leading_document_moves_past_a_closing_image",
+        ),
+    ],
+)
+def test_completion_places_cache_points_around_pdfs_and_images(
+    content: Sequence[Mapping[str, object]],
+    expected_kinds: list[list[str]],
+    respx_mock: respx.MockRouter,
+    local_model_cost_map: None,
+) -> None:
+    body: Final = _completion_body(respx_mock, [{"role": "user", "content": content}])
+
+    assert _block_kinds(body) == expected_kinds
+
+
+def test_a_refused_cache_point_moves_to_an_answer_that_ends_in_a_tool_call(
+    respx_mock: respx.MockRouter, local_model_cost_map: None
+) -> None:
+    route: Final = respx_mock.post(_converse_url(_CLAUDE)).mock(return_value=httpx.Response(200, json=_REPLY))
+
+    litellm.completion(
+        model=f"bedrock/converse/{_CLAUDE}",
+        messages=[
+            {"role": "user", "content": "Look it up"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_lookup", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_lookup", "content": "found"},
+            {"role": "user", "content": [_QUESTION, _file("text/plain")]},
+        ],
+        tools=[{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}],
+        client=HTTPHandler(),
+        **_CREDENTIALS,
+    )
+
+    kinds: Final = _block_kinds(_REQUEST.validate_json(route.calls[0].request.content))
+    assert kinds[1] == ["toolUse", "cachePoint"]
+    assert "cachePoint" not in kinds[-1]
