@@ -95572,6 +95572,7 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "bedrock_provider_config": {
+            "supports_converse_unsigned_reasoning_replay": true,
             "supports_converse_cache_point": false,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
@@ -95616,6 +95617,7 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "bedrock_provider_config": {
+            "supports_converse_unsigned_reasoning_replay": true,
             "supports_converse_cache_point": false,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
@@ -95663,6 +95665,7 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "bedrock_provider_config": {
+            "supports_converse_unsigned_reasoning_replay": true,
             "supports_converse_cache_point": false,
             "supports_regex_lookaround": false,
             "token_count_tokenizer": "kimi_k3"
@@ -112262,6 +112265,7 @@
     },
     "moonshotai.kimi-k3.1": {
         "bedrock_provider_config": {
+            "supports_converse_unsigned_reasoning_replay": true,
             "supports_converse_cache_point": false,
             "supports_regex_lookaround": false
         },
@@ -112309,6 +112313,7 @@
     },
     "us.moonshotai.kimi-k3.1": {
         "bedrock_provider_config": {
+            "supports_converse_unsigned_reasoning_replay": true,
             "supports_converse_cache_point": false,
             "supports_regex_lookaround": false
         },
@@ -112356,6 +112361,7 @@
     },
     "global.moonshotai.kimi-k3.1": {
         "bedrock_provider_config": {
+            "supports_converse_unsigned_reasoning_replay": true,
             "supports_converse_cache_point": false,
             "supports_regex_lookaround": false
         },

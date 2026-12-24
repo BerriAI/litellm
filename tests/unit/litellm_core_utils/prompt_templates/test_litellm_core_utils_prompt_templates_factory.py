@@ -1190,6 +1190,43 @@ async def test_bedrock_converse_keeps_replaying_unsigned_reasoning_as_text_to_mo
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("model", "replays", "expected_reasoning"),
+    [
+        pytest.param("us.moonshotai.kimi-k3", False, {"text": _UNSIGNED_REASONING[0]["thinking"]}, id="mapped_off"),
+        pytest.param("us.amazon.nova-pro-v1:0", True, _UNSIGNED_REASONING_BLOCK, id="mapped_on"),
+    ],
+)
+async def test_bedrock_converse_cost_map_flag_decides_unsigned_reasoning_replay_ahead_of_the_model_name(
+    use_async: bool,
+    model: str,
+    replays: bool,
+    expected_reasoning: Mapping[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            **litellm.model_cost[model],
+            "bedrock_provider_config": {
+                **litellm.model_cost[model].get("bedrock_provider_config", {}),
+                "supports_converse_unsigned_reasoning_replay": replays,
+            },
+        },
+    )
+    publish(litellm.model_cost)
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello", "thinking_blocks": list(_UNSIGNED_REASONING)},
+        {"role": "user", "content": "again"},
+    ]
+
+    assert await _converse_assistant_content(messages, model, use_async) == [expected_reasoning, {"text": "hello"}]
+
+
 CONVERSE_EMPTY_USER_MESSAGES: Final = pytest.mark.parametrize(
     "empty_user_message",
     [
