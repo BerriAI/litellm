@@ -1,4 +1,3 @@
-import re
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
@@ -9,7 +8,6 @@ from litellm.llms.vertex_ai.responses.publisher import FIELDS, OBJECTS, VertexRe
 from litellm.types.router import GenericLiteLLMParams
 
 _PUBLISHER_PREFIX: Final = "openai/"
-_GOOGLE_OPENAI_MODEL_ID: Final = re.compile(r"gpt-\d+(\.\d+)?-[a-z]+")
 _HOSTED_TOOL_TYPES: Final = frozenset({"file_search", "code_interpreter", "mcp"})
 _WEB_SEARCH_TOOL_PREFIX: Final = "web_search"
 _CHAT_PARAMS: Final = (
@@ -42,10 +40,7 @@ def is_vertex_openai_responses_model(model: str | None) -> bool:
     if not name.startswith(_PUBLISHER_PREFIX):
         return False
     row: Final = catalog_with_runtime_registrations().get(f"vertex_ai/{name}")
-    mode: Final = None if row is None else row.get("mode")
-    if mode is not None:
-        return mode == "responses"
-    return _GOOGLE_OPENAI_MODEL_ID.fullmatch(name.removeprefix(_PUBLISHER_PREFIX)) is not None
+    return row is not None and row.get("mode") == "responses"
 
 
 def _is_hosted_tool_type(tool_type: object) -> bool:

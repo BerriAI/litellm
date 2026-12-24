@@ -6,6 +6,7 @@ from typing import Final
 
 from pydantic import TypeAdapter
 
+from litellm.llms.vertex_ai.common_utils import containing_multi_region
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.router import GenericLiteLLMParams
 
@@ -28,15 +29,21 @@ class VertexResponsesPublisher:
     def path(self) -> str:
         return f"/publishers/{self.name}/v1"
 
+    def _serving_location(self, location: str | None) -> str | None:
+        if location is None or location in self.locations:
+            return location
+        multi_region: Final = containing_multi_region(location)
+        return multi_region if multi_region in self.locations else None
+
     def served_location(self, requested: str | None) -> str:
         candidate: Final = (
             requested if requested is not None else VertexBase.safe_get_vertex_ai_location(MappingProxyType({}))
         )
-        return candidate if candidate in self.locations else self.locations[0]
+        return self._serving_location(candidate) or self.locations[0]
 
     def refuses_location(self, litellm_params: GenericLiteLLMParams) -> bool:
         location: Final = VertexBase.explicit_vertex_ai_location(FIELDS.validate_python(litellm_params.model_dump()))
-        return location is not None and location not in self.locations
+        return location is not None and self._serving_location(location) is None
 
     def bare_model(self, model: str) -> str:
         return model.removeprefix("vertex_ai/").removeprefix(f"{self.name}/")
