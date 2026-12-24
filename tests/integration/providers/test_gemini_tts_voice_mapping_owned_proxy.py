@@ -229,6 +229,35 @@ def test_audio_speech_health_check_sends_the_configured_voice(
 
 
 @pytest.mark.parametrize(
+    ("deployment_voice", "model_info", "first_voice"),
+    [
+        ({"voice": "Retired-Voice"}, {}, "Retired-Voice"),
+        ({}, {"health_check_params": {"voice": "Unknown-Voice"}}, "Unknown-Voice"),
+    ],
+    ids=["litellm_params", "health_check_params"],
+)
+def test_audio_speech_health_check_falls_back_to_alloy_for_a_rejected_configured_voice(
+    owned: OwnedProxy,
+    shared_wire: Wire,
+    deployment_voice: dict[str, JsonValue],
+    model_info: dict[str, JsonValue],
+    first_voice: str,
+) -> None:
+    with owned.gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model=f"gemini/{BACKEND}",
+            api_base=shared_wire.url,
+            api_key=GEMINI_API_KEY,
+            model_info={"mode": "audio_speech", **model_info},
+            **deployment_voice,
+        )
+        shared_wire.drain()
+        report: Final = _health(owned.gateway, model)
+        assert _counts(report) == (1, 0), report
+        assert [received_voice(request) for request in shared_wire.drain()][:1] == [first_voice]
+
+
+@pytest.mark.parametrize(
     ("voice", "expected"), [("fable", "Umbriel"), ("alloy", NO_VOICE), ("Kore", "Kore")], ids=["fable", "alloy", "Kore"]
 )
 def test_deferred_vertex_live_setup_carries_the_session_voice(owned: OwnedProxy, voice: str, expected: str) -> None:

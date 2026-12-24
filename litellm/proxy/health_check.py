@@ -3,12 +3,11 @@
 import asyncio
 import logging
 import random
-import re
 import sys
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from itertools import chain
 from types import MappingProxyType
@@ -32,7 +31,6 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.health_check_helpers import native_health_check_mode
-from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.routing_common_utils import deployment_model_id_pin, is_model_capability_field
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     StrategyRouterDependency,
@@ -315,6 +313,30 @@ async def run_with_timeout(
         return {"error": "Timeout exceeded", "exception": timeout_exception}
 
 
+def _default_voice_retry_params(
+    model_info: Mapping[str, object], probe_params: Mapping[str, object], mode: str | None
+) -> Mapping[str, object] | None:
+    if mode != "audio_speech" or model_info.get("health_check_voice") or probe_params.get("voice") in (None, "alloy"):
+        return None
+    return {**probe_params, "voice": "alloy"}
+
+
+async def probe_with_default_voice_retry(
+    probe: Callable[[Mapping[str, object]], Awaitable[Mapping[str, object]]],
+    probe_params: Mapping[str, object],
+    model_info: Mapping[str, object],
+    mode: str | None,
+) -> Mapping[str, object]:
+    """A voice other than `health_check_voice` that the provider rejects falls back to an "alloy" probe,
+    so it cannot fail a check that passed before."""
+    first: Final = await probe(probe_params)
+    retry_params: Final = _default_voice_retry_params(model_info, probe_params, mode)
+    if retry_params is None or "error" not in first or isinstance(first.get("exception"), litellm.Timeout):
+        return first
+    retried: Final = await probe(retry_params)
+    return first if "error" in retried else retried
+
+
 def _skips_health_checks(deployment: Mapping[str, object]) -> bool:
     info: Final = deployment.get("model_info")
     return bool(info.get("disable_background_health_check", False)) if isinstance(info, Mapping) else False
@@ -438,18 +460,6 @@ def _as_mapping(value: object) -> Mapping[str, object]:
         return MappingProxyType({})
 
 
-def _probe_voice_tuning(
-    info: Mapping[str, object], child_info: Mapping[str, object], params: Mapping[str, object]
-) -> Mapping[str, object]:
-    if resolve_health_check_mode(child_info, params) != "audio_speech":
-        return {}
-    params_voice: Final = _as_mapping(info.get("health_check_params")).get("voice")
-    return {
-        **({"health_check_voice": info["health_check_voice"]} if "health_check_voice" in info else {}),
-        **({"health_check_params": {"voice": params_voice}} if params_voice else {}),
-    }
-
-
 def _wildcard_child(
     public_name: str, wildcard_id: str, row: Mapping[str, object], configured: Mapping[str, object]
 ) -> Mapping[str, object]:
@@ -457,12 +467,11 @@ def _wildcard_child(
     params: Final = {**_as_mapping(row.get("litellm_params")), **configured}
     info: Final = _as_mapping(row.get("model_info"))
     child_id: Final = uuid.uuid5(_WILDCARD_CHILD_ID_NAMESPACE, f"{wildcard_id}|{params.get('model')}")
-    child_info: Final = {k: v for k, v in info.items() if not _is_probe_tuning(k)}
     return {
         **row,
         "model_name": public_name,
         "litellm_params": dict(params),
-        "model_info": {**child_info, **_probe_voice_tuning(info, child_info, params), "id": str(child_id)},
+        "model_info": {**{k: v for k, v in info.items() if not _is_probe_tuning(k)}, "id": str(child_id)},
     }
 
 
@@ -720,14 +729,19 @@ async def _run_model_health_check(model: dict):
         {**litellm_params, "model_info": {"mode": model_info["mode"]}} if "mode" in model_info else litellm_params
     )
 
-    return await run_with_timeout(
-        litellm.ahealth_check(
-            probe_params,
-            mode=mode,
-            prompt=DEFAULT_HEALTH_CHECK_PROMPT,
-            input=["test from litellm"],
+    return await probe_with_default_voice_retry(
+        lambda params: run_with_timeout(
+            litellm.ahealth_check(
+                dict(params),
+                mode=mode,
+                prompt=DEFAULT_HEALTH_CHECK_PROMPT,
+                input=["test from litellm"],
+            ),
+            timeout,
         ),
-        timeout,
+        _PROBE_PARAMS_ADAPTER.validate_python(probe_params),
+        _MODEL_INFO_ADAPTER.validate_python(model_info),
+        mode,
     )
 
 
@@ -968,44 +982,6 @@ def _same_health_check_model(deployment_model: str | None, probe_params: Mapping
     return (deployment_name, deployment_provider) == (probe_name, probe_provider)
 
 
-def _health_check_model_routes(model: str, probe_params: Mapping[str, object]) -> tuple[str, ...]:
-    provider_param: Final = probe_params.get("custom_llm_provider")
-    try:
-        name, provider = resolve_model_and_provider_for_metadata(
-            model=model, custom_llm_provider=provider_param if isinstance(provider_param, str) else None
-        )
-    except litellm.exceptions.BadRequestError:
-        return (model,)
-    return (model, f"{provider}/{name}")
-
-
-def _deployment_serves_health_check_model(deployment_model: str | None, probe_params: Mapping[str, object]) -> bool:
-    model: Final = probe_params.get("model")
-    if deployment_model is None or "*" not in deployment_model or not isinstance(model, str):
-        return _same_health_check_model(deployment_model, probe_params)
-    pattern: Final = PatternMatchRouter().pattern_to_regex(deployment_model)
-    return any(re.match(pattern, route) is not None for route in _health_check_model_routes(model, probe_params))
-
-
-def _health_check_provider(model: object, custom_llm_provider: object) -> str | None:
-    provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
-    if not isinstance(model, str):
-        return provider
-    try:
-        return resolve_model_and_provider_for_metadata(model=model, custom_llm_provider=provider)[1]
-    except litellm.exceptions.BadRequestError:
-        return provider
-
-
-def _deployment_voice_fits_probe(
-    deployment_model: str | None, deployment_provider: object, probe_params: Mapping[str, object]
-) -> bool:
-    same_provider: Final = _health_check_provider(deployment_model, deployment_provider) == _health_check_provider(
-        probe_params.get("model"), probe_params.get("custom_llm_provider")
-    )
-    return same_provider and _deployment_serves_health_check_model(deployment_model, probe_params)
-
-
 def update_litellm_params_for_health_check(
     model_info: dict, litellm_params: dict, deployment_model: str | None = None
 ) -> dict[str, object]:
@@ -1022,9 +998,9 @@ def update_litellm_params_for_health_check(
       (image, embedding, audio_*, rerank, video, ocr, search, moderation, ...)
       reject unknown fields with 400 "Unknown parameter: 'max_tokens'".
     - updates the `model` param with the `health_check_model` if it exists Doc: https://docs.litellm.ai/docs/proxy/health#wildcard-routes
-    - sets the `voice` param for `audio_speech` mode to `health_check_voice`, else the `health_check_params` voice,
-      else the deployment's own `litellm_params` voice while the probe resolves to the deployment's provider
-      and `deployment_model` serves the probe's model, else "alloy"
+    - sets the `voice` param for `audio_speech` mode to `health_check_voice`, else the `voice` already in the probe
+      (a `health_check_params` voice, then the deployment's own), else "alloy". `probe_with_default_voice_retry`
+      probes again with "alloy" when the provider rejects a voice other than `health_check_voice`
       Doc: https://docs.litellm.ai/docs/proxy/health#text-to-speech-models
     - for Bedrock models with region routing (bedrock/region/model), strips the litellm routing prefix but preserves the model ID, and pins `custom_llm_provider` to `bedrock` (only when the deployment hasn't already set one, so an explicit `bedrock_converse` survives) so the bare model id still resolves to the provider (e.g. cross-region ids like `us.cohere.embed-v4:0`)
     - asks OpenAI and Azure chat models that support audio output for `modalities` text + audio and a wav
@@ -1037,19 +1013,12 @@ def update_litellm_params_for_health_check(
       deployment sets none, so legacy `sagemaker/` probes reach that component the way routed requests do
     """
     incoming_model: Final = _PROBE_PARAMS_ADAPTER.validate_python(litellm_params).get("model")
-    deployment_voice: Final = _PROBE_PARAMS_ADAPTER.validate_python(litellm_params).get("voice")
-    deployment_provider: Final = _PROBE_PARAMS_ADAPTER.validate_python(litellm_params).get("custom_llm_provider")
     base_model_owner: Final = deployment_model or (incoming_model if isinstance(incoming_model, str) else None)
     mode: Final = resolve_health_check_mode(
         model_info,
         litellm_params,  # any-ok: untyped router config dict
     )
     _health_check_params: Final = model_info.get("health_check_params", None)
-    health_check_params_voice: Final = (
-        _PROBE_PARAMS_ADAPTER.validate_python(_health_check_params).get("voice")
-        if isinstance(_health_check_params, dict)
-        else None
-    )
     if isinstance(_health_check_params, dict):
         litellm_params.update(_health_check_params)
     elif _health_check_params is not None:
@@ -1077,20 +1046,10 @@ def update_litellm_params_for_health_check(
     _health_check_model: Final = model_info.get("health_check_model", None)
     if _health_check_model is not None:
         litellm_params["model"] = _health_check_model
-    probe_targets_deployment: Final = _same_health_check_model(
-        base_model_owner, _PROBE_PARAMS_ADAPTER.validate_python(litellm_params)
-    )
     if mode == "audio_speech":
         litellm_params["voice"] = (
             _MODEL_INFO_ADAPTER.validate_python(model_info).get("health_check_voice")
-            or health_check_params_voice
-            or (
-                deployment_voice
-                if _deployment_voice_fits_probe(
-                    base_model_owner, deployment_provider, _PROBE_PARAMS_ADAPTER.validate_python(litellm_params)
-                )
-                else None
-            )
+            or _PROBE_PARAMS_ADAPTER.validate_python(litellm_params).get("voice")
             or "alloy"
         )
 
@@ -1099,7 +1058,7 @@ def update_litellm_params_for_health_check(
     )
     probe_logging_model_info: Final = (
         logging_model_info
-        if probe_targets_deployment
+        if _same_health_check_model(base_model_owner, _PROBE_PARAMS_ADAPTER.validate_python(litellm_params))
         else {key: value for key, value in logging_model_info.items() if key == "id"}
     )
 

@@ -3,6 +3,7 @@ import copy
 import io
 import json
 import logging
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,10 +18,11 @@ from litellm.proxy import health_check as hc_module
 from litellm.proxy.health_check import (
     _is_strategy_router_deployment,
     _resolve_health_check_max_tokens,
+    probe_with_default_voice_retry,
     resolve_health_check_mode,
     update_litellm_params_for_health_check,
 )
-from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
+from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec, recording_service
 
 
 @pytest.mark.asyncio
@@ -849,67 +851,10 @@ def test_health_check_params_lose_to_the_audio_speech_voice_knob():
         pytest.param({}, {}, "alloy", id="no-voice-anywhere"),
         pytest.param({"health_check_voice": ""}, {"voice": ""}, "alloy", id="empty-voices"),
         pytest.param(
-            {"health_check_model": "dashscope/qwen3-tts-flash"}, {"voice": "Puck"}, "Puck", id="same-health-check-model"
-        ),
-        pytest.param(
-            {"health_check_model": "openai/gpt-4o-mini-tts"},
-            {"voice": "Puck"},
-            "alloy",
-            id="deployment-voice-skipped-for-other-model",
-        ),
-        pytest.param(
-            {"health_check_params": {"model": "openai/gpt-4o-mini-tts"}},
-            {"voice": "Puck"},
-            "alloy",
-            id="deployment-voice-skipped-for-params-model",
-        ),
-        pytest.param(
-            {"health_check_model": "openai/gpt-4o-mini-tts", "health_check_params": {"voice": "sage"}},
-            {"voice": "Puck"},
-            "sage",
-            id="params-voice-follows-other-model",
-        ),
-        pytest.param(
-            {"health_check_model": "dashscope/qwen3-tts-flash"},
-            {"model": "dashscope/*", "voice": "Puck"},
-            "Puck",
-            id="wildcard-serves-health-check-model",
-        ),
-        pytest.param(
-            {"health_check_model": "qwen3-tts-flash"},
-            {"model": "dashscope/*", "custom_llm_provider": "dashscope", "voice": "Puck"},
-            "Puck",
-            id="wildcard-serves-bare-health-check-model",
-        ),
-        pytest.param(
-            {"health_check_model": "gpt-4o-mini-tts"},
-            {"model": "dashscope/*", "voice": "Puck"},
-            "alloy",
-            id="deployment-voice-skipped-for-bare-model-outside-wildcard",
-        ),
-        pytest.param(
-            {"health_check_params": {"custom_llm_provider": "openai"}},
-            {"voice": "Puck"},
-            "alloy",
-            id="deployment-voice-skipped-for-params-provider",
-        ),
-        pytest.param(
-            {"health_check_params": {"custom_llm_provider": "dashscope"}},
-            {"custom_llm_provider": "dashscope", "voice": "Puck"},
-            "Puck",
-            id="same-params-provider-keeps-deployment-voice",
-        ),
-        pytest.param(
-            {"health_check_params": {"custom_llm_provider": "dashscope"}},
+            {"health_check_model": "dashscope/qwen-tts"},
             {"voice": "Puck"},
             "Puck",
-            id="params-provider-matching-the-model-keeps-deployment-voice",
-        ),
-        pytest.param(
-            {"health_check_model": "openai/gpt-4o-mini-tts"},
-            {"model": "dashscope/*", "voice": "Puck"},
-            "alloy",
-            id="deployment-voice-skipped-for-model-outside-wildcard",
+            id="voice-follows-health-check-model",
         ),
     ],
 )
@@ -922,6 +867,105 @@ def test_audio_speech_probe_keeps_the_configured_voice(
     )
 
     assert updated["voice"] == expected_voice
+
+
+def _voice_rejection(voice: str) -> ResponseSpec:
+    return ResponseSpec(
+        status=400, body={"error": {"message": f"Invalid voice: {voice}", "type": "invalid_request_error"}}
+    )
+
+
+def _sent_voices(server: RecordingServer) -> list[object]:
+    return [request.body.get("voice") if isinstance(request.body, dict) else None for request in server.requests]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "deployment_voice", "responses", "expected_voices", "expected_error"),
+    [
+        pytest.param({}, "Puck", [_voice_rejection("Puck")], ["Puck", "alloy"], None, id="rejected-deployment-voice"),
+        pytest.param(
+            {},
+            "Puck",
+            [_voice_rejection("Puck"), _voice_rejection("alloy")],
+            ["Puck", "alloy"],
+            "Invalid voice: Puck",
+            id="both-voices-rejected",
+        ),
+        pytest.param({}, "Puck", [], ["Puck"], None, id="accepted-deployment-voice"),
+        pytest.param(
+            {}, "alloy", [_voice_rejection("alloy")], ["alloy"], "Invalid voice: alloy", id="deployment-alloy"
+        ),
+        pytest.param(
+            {"health_check_voice": "Kore"},
+            "Puck",
+            [_voice_rejection("Kore")],
+            ["Kore"],
+            "Invalid voice: Kore",
+            id="health-check-voice-is-not-retried",
+        ),
+        pytest.param(
+            {"health_check_params": {"voice": "Cherry"}},
+            "Puck",
+            [_voice_rejection("Cherry")],
+            ["Cherry", "alloy"],
+            None,
+            id="rejected-health-check-params-voice",
+        ),
+    ],
+)
+async def test_run_model_health_check_retries_a_rejected_configured_voice_with_alloy(
+    model_info: dict[str, object],
+    deployment_voice: str,
+    responses: list[ResponseSpec],
+    expected_voices: list[str],
+    expected_error: str | None,
+) -> None:
+    with recording_service() as server:
+        server.default_response = ResponseSpec(body={})
+        server.expected_requests = len(expected_voices)
+        for response in responses:
+            server.enqueue(response)
+        result: Final = await hc_module._run_model_health_check(
+            {
+                "litellm_params": {
+                    "model": "openai/tts-1",
+                    "api_base": server.base_url,
+                    "api_key": "test-key",
+                    "voice": deployment_voice,
+                },
+                "model_info": {"mode": "audio_speech", **model_info},
+            }
+        )
+
+    assert _sent_voices(server) == expected_voices
+    assert ("error" in result) == (expected_error is not None), result
+    assert expected_error is None or expected_error in str(result["error"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "first"),
+    [
+        pytest.param(
+            "audio_speech", {"error": "Timeout exceeded", "exception": litellm.Timeout("slow", "m", "p")}, id="timeout"
+        ),
+        pytest.param("chat", {"error": "Invalid voice: Puck"}, id="not-speech"),
+    ],
+)
+async def test_probe_with_default_voice_retry_skips_timeouts_and_other_modes(
+    mode: str, first: dict[str, object]
+) -> None:
+    sent: Final[list[Mapping[str, object]]] = []
+
+    async def probe(params: Mapping[str, object]) -> Mapping[str, object]:
+        sent.append(params)
+        return first
+
+    reported: Final = await probe_with_default_voice_retry(probe, {"model": "openai/tts-1", "voice": "Puck"}, {}, mode)
+
+    assert [params["voice"] for params in sent] == ["Puck"]
+    assert reported == first
 
 
 @pytest.mark.parametrize(
