@@ -2586,9 +2586,7 @@ def _responses_ws_frame_guard(
         try:
             turn_auth: Final = (
                 rejected_frame_auth
-                if turn_end_user_auth is None
-                or frame_end_user is None
-                or frame_end_user == user_api_key_dict.end_user_id
+                if turn_end_user_auth is None or frame_end_user is None
                 else await turn_end_user_auth(rejected_frame_auth, frame_end_user, model)
             )
         except Exception as e:
@@ -2684,11 +2682,13 @@ _END_USER_TOKEN_FIELDS: Final = MappingProxyType(
 )
 
 
-def _frames_may_name_end_user(request: Request, user_api_key_dict: UserAPIKeyAuth, query_end_user: str | None) -> bool:
-    """HTTP reads the end user from the body only when no header names one, and the JWT's end user wins over the
-    body's, while a body ``user`` overrides the query string's"""
-    return get_end_user_id_from_request_body({}, safe_get_request_headers(request)) is None and (
-        user_api_key_dict.end_user_id is None or user_api_key_dict.end_user_id == query_end_user
+def _frames_may_name_end_user(request: Request, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    """A socket that opened with an end user keeps it for every turn, wherever it came from, since the socket cannot
+    tell a client's ``?user=`` from one its auth bound. A header that named an end user the proxy then dropped keeps
+    the frames from naming one too, as HTTP keeps the body's ``user`` behind any header"""
+    return (
+        user_api_key_dict.end_user_id is None
+        and get_end_user_id_from_request_body({}, safe_get_request_headers(request)) is None
     )
 
 
@@ -2696,8 +2696,9 @@ async def _turn_auth_for_end_user(
     request: Request, user_api_key_dict: UserAPIKeyAuth, raw_end_user_id: str, model: object
 ) -> UserAPIKeyAuth:
     """Admits a turn as HTTP ``/v1/responses`` admits a body's ``user``. An id ``validate_end_user_id_in_db`` drops
-    keeps the socket's auth. Otherwise the end user's model allowlist, budget and per-model caps are checked where
-    HTTP checks them, and only those, since the socket was admitted for the key once"""
+    keeps the socket's auth. Otherwise the end user's model allowlist, budget and per-model caps are checked wherever
+    HTTP checks a body's end user, which custom auth does only with ``custom_auth_run_common_checks``, and only those,
+    since the socket was admitted for the key once"""
     from litellm.proxy.auth.user_api_key_auth import (
         is_no_auth_dev_mode,
         lookup_end_user_and_apply_budget,
@@ -2734,15 +2735,12 @@ async def _turn_auth_for_end_user(
         proxy_logging_obj=proxy_logging_obj,
     )
     settings: Final = general_settings_view()
-    runs_common_checks: Final = not is_no_auth_dev_mode(master_key, settings) and (
+    checks_body_end_user: Final = not is_no_auth_dev_mode(master_key, settings) and (
         user_custom_auth is None or settings.get("custom_auth_run_common_checks", False) is True
     )
-    runs_post_custom_auth_checks: Final = (
-        user_custom_auth is not None and getattr(litellm, "enable_post_custom_auth_checks", False) is True
-    )
-    if not isinstance(model, str) or not (runs_common_checks or runs_post_custom_auth_checks):
+    if not isinstance(model, str) or not checks_body_end_user:
         return turn_auth
-    if runs_common_checks and end_user_object is not None and end_user_object.models:
+    if end_user_object is not None and end_user_object.models:
         can_customer_access_model(
             model=model, end_user_object=end_user_object, llm_router=llm_router, valid_token=turn_auth
         )
@@ -3186,7 +3184,7 @@ async def _responses_websocket_session(
             refused_turns.add,
             turn_end_user_auth=(
                 partial(_turn_auth_for_end_user, request)
-                if _frames_may_name_end_user(request, user_api_key_dict, websocket.query_params.get("user"))
+                if _frames_may_name_end_user(request, user_api_key_dict)
                 else None
             ),
         ),
