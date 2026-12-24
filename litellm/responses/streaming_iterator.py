@@ -3403,7 +3403,9 @@ def _other_frames_still_unanswered(
         (index for index, lane in enumerate(other_frame_lanes) if lane == stream_id),
         0 if stream_id is None and other_frame_lanes else None,
     )
-    return other_frame_lanes if answered is None else (*other_frame_lanes[:answered], *other_frame_lanes[answered + 1 :])
+    return (
+        other_frame_lanes if answered is None else (*other_frame_lanes[:answered], *other_frame_lanes[answered + 1 :])
+    )
 
 
 def _ws_event_error(event: Mapping[str, object]) -> object:
