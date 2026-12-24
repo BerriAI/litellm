@@ -2736,6 +2736,60 @@ def test_v2_model_info_without_new_filters_returns_everything(client, auth_as, a
     assert len(payload["data"]) == 3
 
 
+@pytest.mark.parametrize(
+    ("params", "enriched_ids"),
+    [
+        ({"page": 2, "size": 1}, ["sales-wildcard"]),
+        ({"page": 2, "size": 1, "sortBy": "model_name"}, ["sales-1"]),
+        ({"page": 2, "size": 1, "sortBy": "costs"}, ["sales-1", "sales-wildcard", "plain-1"]),
+    ],
+)
+def test_v2_model_info_enriches_the_returned_page_unless_the_sort_reads_enriched_fields(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    access_group_router: None,
+    monkeypatch: pytest.MonkeyPatch,
+    params: Mapping[str, int | str],
+    enriched_ids: list[str],
+) -> None:
+    seen: Final[list[str]] = []
+
+    def enrich(model: Mapping[str, Mapping[str, str]], **kw: object) -> dict[str, object]:
+        seen.append(model["model_info"]["id"])
+        return {**model, "enriched": True}
+
+    monkeypatch.setattr(proxy_server, "_enrich_model_info_with_litellm_data", enrich)
+    with auth_as():
+        payload: Final[Mapping[str, list[dict[str, object]] | int]] = client.get("/v2/model/info", params=params).json()
+    rows: Final = payload["data"]
+    assert isinstance(rows, list)
+    assert [row.get("enriched") for row in rows] == [True], payload
+    assert payload["total_count"] == 3
+    assert seen == enriched_ids, "cost-map enrichment must run for the returned page only, not every deployment"
+
+
+def test_v2_model_info_debug_log_omits_credentials_of_rows_outside_the_page(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    access_group_router: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    header_value: Final = "-".join(["opaque", "upstream", "token"])
+    proxy_server.llm_model_list[0]["litellm_params"]["extra_headers"] = {"X-Auth-Token": header_value}
+    logged: Final[list[str]] = []
+
+    def record(msg: str, *args: object, **kw: object) -> None:
+        logged.append(msg % args)
+
+    monkeypatch.setattr(proxy_server.verbose_proxy_logger, "debug", record)
+    with auth_as():
+        payload: Final[dict[str, list[dict[str, dict[str, str]]]]] = client.get(
+            "/v2/model/info", params={"page": 2, "size": 1}
+        ).json()
+    assert [row["model_info"]["id"] for row in payload["data"]] == ["sales-wildcard"], payload
+    assert header_value not in "\n".join(logged), "rows left unmasked for a later page must not reach the debug log"
+
+
 def test_v2_model_info_access_group_filters_rows_and_total(client, auth_as, access_group_router):
     """The table pages off total_count, so the filter must shrink the total, not only the page."""
     with auth_as():

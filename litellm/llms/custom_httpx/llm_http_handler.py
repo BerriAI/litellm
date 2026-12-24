@@ -2979,14 +2979,17 @@ class BaseLLMHTTPHandler:
             return "native_output_rebuild"
         from litellm.llms.anthropic.common_utils import (
             is_anthropic_missing_leading_thinking_error,
+            is_anthropic_thinking_binding_mismatch_error,
             is_anthropic_thinking_strip_error,
             is_anthropic_tool_use_id_pattern_error,
             is_claude_strict_tools_rejection,
         )
 
-        strips_thinking: Final = is_anthropic_thinking_strip_error(
-            error_text
-        ) or is_anthropic_missing_leading_thinking_error(error_text)
+        strips_thinking: Final = (
+            is_anthropic_thinking_strip_error(error_text)
+            or is_anthropic_missing_leading_thinking_error(error_text)
+            or is_anthropic_thinking_binding_mismatch_error(error_text)
+        )
         triggers: Final = tuple(
             name
             for name, matched in (
@@ -3118,9 +3121,14 @@ class BaseLLMHTTPHandler:
                     )
                     else None
                 )
-                hit_max_attempt = len(recovered_errors) + 1 == max_attempts
+                counted_retries = provider_config.counted_anthropic_messages_http_error_retries(recovered_errors)
+                hit_max_attempt = counted_retries + 1 == max_attempts
                 should_retry = provider_config.should_retry_anthropic_messages_on_http_error(
-                    e=e, litellm_params=litellm_params_dict, request_body=request_body, caller_messages=caller_messages
+                    e=e,
+                    litellm_params=litellm_params_dict,
+                    request_body=request_body,
+                    caller_messages=caller_messages,
+                    earlier_errors=recovered_errors,
                 )
                 if rebuild_body is None and (hit_max_attempt or not should_retry):
                     raise self._handle_error(e=e, provider_config=provider_config)
@@ -3141,12 +3149,26 @@ class BaseLLMHTTPHandler:
                 if rebuild_body is not None:
                     request_body.clear()
                     request_body.update(rebuild_body())
-                    for recovered_error in recovered_errors:
+                    for recovered_index, recovered_error in enumerate(recovered_errors):
                         provider_config.transform_anthropic_messages_request_on_http_error(
-                            e=recovered_error, request_data=request_body
+                            e=recovered_error,
+                            request_data=request_body,
+                            final_retry=provider_config.counted_anthropic_messages_http_error_retries(
+                                recovered_errors[:recovered_index]
+                            )
+                            + 2
+                            == max_attempts,
+                            earlier_errors=recovered_errors[:recovered_index],
+                            caller_messages=caller_messages,
                         )
                 else:
-                    provider_config.transform_anthropic_messages_request_on_http_error(e=e, request_data=request_body)
+                    provider_config.transform_anthropic_messages_request_on_http_error(
+                        e=e,
+                        request_data=request_body,
+                        final_retry=counted_retries + 2 == max_attempts,
+                        earlier_errors=recovered_errors,
+                        caller_messages=caller_messages,
+                    )
                     recovered_errors = (*recovered_errors, e)
                 headers, signed_json_body = await run_off_loop_if_aws(
                     provider_config,

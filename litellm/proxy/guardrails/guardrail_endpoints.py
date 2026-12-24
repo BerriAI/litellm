@@ -2626,7 +2626,6 @@ class TestCustomCodeGuardrailResponse(LiteLLMBaseModel):
     tags=["Guardrails"],
     response_model=TestCustomCodeGuardrailResponse,
 )
-@role_route(Permission.GUARDRAIL_TEST)
 async def test_custom_code_guardrail(
     request: TestCustomCodeGuardrailRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -2704,7 +2703,7 @@ async def test_custom_code_guardrail(
     ```
     """
 
-    if not may(user_api_key_dict, Permission.GUARDRAIL_TEST):
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
         raise HTTPException(
             status_code=403,
             detail="Admin access required to test custom code guardrails",

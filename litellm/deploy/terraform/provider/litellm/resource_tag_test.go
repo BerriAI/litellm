@@ -1,13 +1,17 @@
 package litellm
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"testing"
 
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
 func tagInfoBody(name string) string {
@@ -157,6 +161,174 @@ func TestResourceLiteLLMTagRead_404ClearsID(t *testing.T) {
 	}
 }
 
+func TestResourceLiteLLMTagRead_ModelMaxBudget(t *testing.T) {
+	const configured = `{"gpt-4":{"budget_duration":"1d","max_budget":10}}`
+	const changed = `{"gpt-4":{"budget_duration":"1d","max_budget":77}}`
+	for _, tc := range []struct {
+		name, budgetTable, prior, want string
+	}{
+		{"changed outside Terraform", `{"model_max_budget":` + changed + `}`, configured, changed},
+		{"imported", `{"model_max_budget":` + changed + `}`, "", changed},
+		{"null", `{"model_max_budget":null}`, configured, ""},
+		{"empty object", `{"model_max_budget":{}}`, configured, ""},
+		{"omitted", `{}`, configured, ""},
+		{"no budget", `null`, configured, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"prod":{"name":"prod","litellm_budget_table":%s}}`, tc.budgetTable)
+			}))
+			defer srv.Close()
+
+			d := schema.TestResourceDataRaw(t, resourceLiteLLMTag().Schema, map[string]interface{}{
+				"name": "prod", "model_max_budget": tc.prior,
+			})
+			d.SetId("prod")
+
+			if err := resourceLiteLLMTagRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+			if got := d.Get("model_max_budget"); got != tc.want {
+				t.Fatalf("model_max_budget after read = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResourceLiteLLMTagRead_BudgetID(t *testing.T) {
+	for _, tc := range []struct {
+		name, budgetTable, want string
+	}{
+		{"budget still linked", `{"budget_id":"linked-budget"}`, "linked-budget"},
+		{"budget replaced outside Terraform", `{"budget_id":"other-budget"}`, "other-budget"},
+		{"budget removed outside Terraform", `null`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"prod":{"name":"prod","litellm_budget_table":%s}}`, tc.budgetTable)
+			}))
+			defer srv.Close()
+
+			d := schema.TestResourceDataRaw(t, resourceLiteLLMTag().Schema, map[string]interface{}{
+				"name": "prod", "budget_id": "linked-budget",
+			})
+			d.SetId("prod")
+
+			if err := resourceLiteLLMTagRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+			if got := d.Get("budget_id"); got != tc.want {
+				t.Fatalf("budget_id after read = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResourceLiteLLMTagRead_InlineLimitsRemovedOutsideTerraform(t *testing.T) {
+	for _, tc := range []struct {
+		name, budgetTable string
+	}{
+		{"limits cleared on the budget", `{"budget_id":"proxy-created-budget","max_budget":null,"soft_budget":null,"max_parallel_requests":null,"tpm_limit":null,"rpm_limit":null,"budget_duration":null}`},
+		{"budget deleted", `null`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"prod":{"name":"prod","litellm_budget_table":%s}}`, tc.budgetTable)
+			}))
+			defer srv.Close()
+
+			res := resourceLiteLLMTag()
+			config := map[string]interface{}{
+				"name": "prod", "max_budget": 10.0, "soft_budget": 5.0, "max_parallel_requests": 3,
+				"tpm_limit": 1000, "rpm_limit": 7, "budget_duration": "30d",
+			}
+			d := schema.TestResourceDataRaw(t, res.Schema, config)
+			d.SetId("prod")
+			d.Set("budget_id", "proxy-created-budget")
+
+			if err := resourceLiteLLMTagRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+			diff, err := res.Diff(context.Background(), d.State(), terraform.NewResourceConfigRaw(config), nil)
+			if err != nil {
+				t.Fatalf("diff failed: %v", err)
+			}
+			for _, key := range []string{"max_budget", "soft_budget", "max_parallel_requests", "tpm_limit", "rpm_limit", "budget_duration"} {
+				if diff == nil || diff.Attributes[key] == nil {
+					t.Errorf("%s was removed on the proxy and is still configured, want a planned change", key)
+				}
+			}
+		})
+	}
+}
+
+func TestResourceLiteLLMTagRead_LeavesAbsentBudgetAttributesUnset(t *testing.T) {
+	for _, budgetTable := range []string{`null`, `{"budget_id":"proxy-created-budget","max_budget":null,"rpm_limit":null}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"prod":{"name":"prod","litellm_budget_table":%s}}`, budgetTable)
+		}))
+
+		d := schema.TestResourceDataRaw(t, resourceLiteLLMTag().Schema, map[string]interface{}{"name": "prod"})
+		d.SetId("prod")
+		if err := resourceLiteLLMTagRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+			t.Fatalf("read failed: %v", err)
+		}
+		srv.Close()
+
+		attrs := d.State().Attributes
+		keys := []string{"max_budget", "soft_budget", "max_parallel_requests", "tpm_limit", "rpm_limit", "budget_duration", "model_max_budget"}
+		if budgetTable == `null` {
+			keys = append(keys, "budget_id")
+		}
+		for _, key := range keys {
+			if value, ok := attrs[key]; ok {
+				t.Errorf("budget table %s: %s in state = %q, want it unset", budgetTable, key, value)
+			}
+		}
+	}
+}
+
+func TestResourceLiteLLMTag_PlanAfterRead(t *testing.T) {
+	const configured = `{"gpt-4":{"max_budget":10.0,"budget_duration":"1d"}}`
+	for _, tc := range []struct {
+		name, remoteModelMaxBudget, configured string
+		wantModelMaxBudgetDiff                 bool
+	}{
+		{"same budget in another key order and number format", `{"gpt-4":{"budget_duration":"1d","max_budget":10}}`, configured, false},
+		{"budget changed outside Terraform", `{"gpt-4":{"budget_duration":"1d","max_budget":77}}`, configured, true},
+		{"budget cleared outside Terraform", "", configured, true},
+		{"empty object configured and no budget on the proxy", "", "{}", false},
+		{"empty object configured and a budget on the proxy", `{"gpt-4":{"max_budget":77}}`, "{}", true},
+		{"left out of the config and a budget on the proxy", `{"gpt-4":{"max_budget":77}}`, "", false},
+		{"aliases and numeric strings the proxy rewrote on update", `{"gpt-4":{"max_budget":10,"budget_duration":"1d","rpm_limit":7}}`, `{"gpt-4":{"budget_limit":"10","time_period":"1d","rpm_limit":"7"}}`, false},
+		{"aliased budget changed outside Terraform", `{"gpt-4":{"max_budget":77,"budget_duration":"1d"}}`, `{"gpt-4":{"budget_limit":"10","time_period":"1d"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := resourceLiteLLMTag()
+			prior := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+				"name": "prod", "budget_id": "proxy-created-budget", "model_max_budget": tc.remoteModelMaxBudget,
+			})
+			prior.SetId("prod")
+
+			config := map[string]interface{}{"name": "prod"}
+			if tc.configured != "" {
+				config["model_max_budget"] = tc.configured
+			}
+			diff, err := res.Diff(context.Background(), prior.State(), terraform.NewResourceConfigRaw(config), nil)
+			if err != nil {
+				t.Fatalf("diff failed: %v", err)
+			}
+
+			if got := diff != nil && diff.Attributes["model_max_budget"] != nil; got != tc.wantModelMaxBudgetDiff {
+				t.Errorf("model_max_budget has diff = %v, want %v", got, tc.wantModelMaxBudgetDiff)
+			}
+			if diff != nil && diff.Attributes["budget_id"] != nil {
+				t.Errorf("budget_id left out of the config must keep the proxy-created ID, got diff %+v", diff.Attributes["budget_id"])
+			}
+		})
+	}
+}
+
 // The proxy wraps its internal 404 into a 500 whose detail mentions "Tags not found".
 func TestResourceLiteLLMTagRead_WrappedNotFoundClearsID(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -216,6 +388,75 @@ func TestResourceLiteLLMTagUpdate(t *testing.T) {
 	}
 }
 
+func tagRawConfig(attrs map[string]string) cty.Value {
+	raw := map[string]cty.Value{"budget_id": cty.NullVal(cty.String), "model_max_budget": cty.NullVal(cty.String)}
+	for key, value := range attrs {
+		raw[key] = cty.StringVal(value)
+	}
+	return cty.ObjectVal(raw)
+}
+
+func TestResourceLiteLLMTagUpdate_SendsOnlyConfiguredBudgetAttributes(t *testing.T) {
+	const linkedBudgetLimits = `{"gpt-4":{"budget_duration":"1d","max_budget":10}}`
+	for _, tc := range []struct {
+		name               string
+		config             map[string]string
+		wantBudgetID       interface{}
+		wantModelMaxBudget interface{}
+	}{
+		{"neither configured", map[string]string{}, nil, nil},
+		{"only budget_id configured", map[string]string{"budget_id": "shared-budget"}, "shared-budget", nil},
+		{
+			"model_max_budget configured", map[string]string{"model_max_budget": `{"gpt-4":{"max_budget":20}}`},
+			nil, map[string]interface{}{"gpt-4": map[string]interface{}{"max_budget": float64(20)}},
+		},
+		{"empty model_max_budget configured", map[string]string{"model_max_budget": "{}"}, nil, map[string]interface{}{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var updatePayload map[string]interface{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/tag/update" {
+					if err := json.NewDecoder(r.Body).Decode(&updatePayload); err != nil {
+						t.Errorf("failed to decode update payload: %v", err)
+					}
+				}
+				w.Write([]byte(`{"prod":{"name":"prod"}}`))
+			}))
+			defer srv.Close()
+
+			res := resourceLiteLLMTag()
+			prior := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+				"name": "prod", "budget_id": "shared-budget", "model_max_budget": linkedBudgetLimits,
+			})
+			prior.SetId("prod")
+			state := prior.State()
+			config := map[string]interface{}{"name": "prod", "description": "Updated description"}
+			for key, value := range tc.config {
+				config[key] = value
+			}
+			diff, err := res.Diff(context.Background(), state, terraform.NewResourceConfigRaw(config), nil)
+			if err != nil {
+				t.Fatalf("diff failed: %v", err)
+			}
+			diff.RawConfig = tagRawConfig(tc.config)
+
+			if _, diags := res.Apply(context.Background(), state, diff, NewClient(srv.URL, "test-key", true)); diags.HasError() {
+				t.Fatalf("apply failed: %+v", diags)
+			}
+
+			if updatePayload["description"] != "Updated description" {
+				t.Fatalf("expected the description update to be sent, got %v", updatePayload)
+			}
+			if got := updatePayload["budget_id"]; got != tc.wantBudgetID {
+				t.Errorf("budget_id in update payload = %v, want %v", got, tc.wantBudgetID)
+			}
+			if got := updatePayload["model_max_budget"]; !reflect.DeepEqual(got, tc.wantModelMaxBudget) {
+				t.Errorf("model_max_budget in update payload = %v, want %v", got, tc.wantModelMaxBudget)
+			}
+		})
+	}
+}
+
 func TestResourceLiteLLMTagDelete(t *testing.T) {
 	var deletePayload map[string]interface{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -241,5 +482,39 @@ func TestResourceLiteLLMTagDelete(t *testing.T) {
 	}
 	if d.Id() != "" {
 		t.Fatalf("expected ID cleared after delete, got %q", d.Id())
+	}
+}
+
+func TestResourceLiteLLMTag_FirstBudgetFieldPlansUnknownBudgetID(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		priorBudgetID string
+		config        map[string]interface{}
+		wantUnknown   bool
+	}{
+		{"first inline limit on a tag without a budget", "", map[string]interface{}{"name": "prod", "max_budget": 5.0}, true},
+		{"limit changed on a tag that has a budget", "proxy-created-budget", map[string]interface{}{"name": "prod", "max_budget": 5.0}, false},
+		{"no budget field configured", "", map[string]interface{}{"name": "prod", "description": "changed"}, false},
+		{"empty per-model budget on a tag without a budget", "", map[string]interface{}{"name": "prod", "model_max_budget": "{}"}, false},
+		{"first per-model budget on a tag without a budget", "", map[string]interface{}{"name": "prod", "model_max_budget": `{"gpt-4":{"max_budget":10}}`}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := resourceLiteLLMTag()
+			priorAttrs := map[string]interface{}{"name": "prod"}
+			if tc.priorBudgetID != "" {
+				priorAttrs["budget_id"] = tc.priorBudgetID
+			}
+			prior := schema.TestResourceDataRaw(t, res.Schema, priorAttrs)
+			prior.SetId("prod")
+
+			diff, err := res.Diff(context.Background(), prior.State(), terraform.NewResourceConfigRaw(tc.config), nil)
+			if err != nil {
+				t.Fatalf("diff failed: %v", err)
+			}
+			got := diff != nil && diff.Attributes["budget_id"] != nil && diff.Attributes["budget_id"].NewComputed
+			if got != tc.wantUnknown {
+				t.Errorf("budget_id known after apply = %v, want %v", got, tc.wantUnknown)
+			}
+		})
 	}
 }
