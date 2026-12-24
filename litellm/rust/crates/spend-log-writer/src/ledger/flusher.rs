@@ -2,7 +2,13 @@
 //! as the Python `update_spend_logs` does them. Database failures are classified by
 //! `litellm_db::Error::kind`, as every other Rust database caller does.
 
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    pin::Pin,
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
 
 use litellm_db::{Error, ErrorKind};
 use litellm_error::Report;
@@ -78,13 +84,28 @@ fn request_id(write: &SpendLogWrite) -> &str {
 pub struct SpendLogFlusher<S> {
     store: S,
     settings: WriterSettings,
+    /// The delivery ids of the charges written with no log by a pass that then failed. No stored
+    /// row tells a replay such a charge was written, so the replay skips these.
+    unlogged: Mutex<BTreeSet<String>>,
+}
+
+/// The delivery id of a charge written with no log.
+fn unlogged_id(write: &SpendLogWrite) -> Option<&str> {
+    match (&write.log, &write.delivery) {
+        (None, Some(delivery)) => Some(&delivery.delivery_id),
+        _ => None,
+    }
 }
 
 type Isolation<'a> = Pin<Box<dyn Future<Output = Result<usize, Error>> + Send + 'a>>;
 
 impl<S: LedgerStore> SpendLogFlusher<S> {
     pub fn new(store: S, settings: WriterSettings) -> Self {
-        Self { store, settings }
+        Self {
+            store,
+            settings,
+            unlogged: Mutex::default(),
+        }
     }
 
     pub fn settings(&self) -> &WriterSettings {
@@ -112,6 +133,7 @@ impl<S: LedgerStore> SpendLogFlusher<S> {
         let retries = self.settings.write_retries;
         for attempt in 0..=retries {
             let Err(error) = self.write_once(rows, retention).await else {
+                self.forget(rows);
                 return Ok(());
             };
             if !is_transient(&error) {
@@ -135,6 +157,39 @@ impl<S: LedgerStore> SpendLogFlusher<S> {
             tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
         }
         Ok(())
+    }
+
+    /// Commits `writes`, leaving out the charges with no log that an earlier attempt at the pass
+    /// already committed.
+    async fn insert(&self, writes: &[SpendLogWrite]) -> Result<usize, Error> {
+        let pending: Vec<SpendLogWrite> = {
+            let unlogged = self.unlogged.lock().unwrap_or_else(PoisonError::into_inner);
+            writes
+                .iter()
+                .filter(|write| unlogged_id(write).is_none_or(|id| !unlogged.contains(id)))
+                .cloned()
+                .collect()
+        };
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let written = self.store.insert(&pending).await?;
+        self.unlogged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(pending.iter().filter_map(unlogged_id).map(str::to_owned));
+        Ok(written)
+    }
+
+    /// Drops the remembered charges of `rows`, which a finished pass will not replay.
+    fn forget(&self, rows: &[QueuedSpendLog]) {
+        let mut unlogged = self.unlogged.lock().unwrap_or_else(PoisonError::into_inner);
+        if unlogged.is_empty() {
+            return;
+        }
+        for delivery in rows.iter().filter_map(delivery) {
+            unlogged.remove(&delivery.delivery_id);
+        }
     }
 
     async fn write_once(
@@ -194,7 +249,7 @@ impl<S: LedgerStore> SpendLogFlusher<S> {
         if charges.is_empty() {
             return Ok(());
         }
-        match self.store.insert(&charges).await {
+        match self.insert(&charges).await {
             Ok(_) => Ok(()),
             Err(error) if is_rejected_row(&error) => {
                 tracing::error!(
@@ -210,7 +265,7 @@ impl<S: LedgerStore> SpendLogFlusher<S> {
 
     fn isolate<'a>(&'a self, writes: &'a [SpendLogWrite], failure_budget: usize) -> Isolation<'a> {
         Box::pin(async move {
-            let error = match self.store.insert(writes).await {
+            let error = match self.insert(writes).await {
                 Ok(_) => return Ok(failure_budget),
                 Err(error) => error,
             };
@@ -393,6 +448,32 @@ mod tests {
         let calls = flusher.store.calls();
         assert_eq!(calls.written, ["0", "good"]);
         assert_eq!(calls.charges_kept, ["rejected"]);
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_pass_keeps_the_charge_of_a_rejected_row_once() {
+        let flusher = SpendLogFlusher::new(
+            FakeStore::new(Box::new(|writes, call| {
+                if !charges_only(writes) && request_ids(writes).iter().any(|id| id == "rejected") {
+                    return Some(sqlstate("22P02"));
+                }
+                (call == 3).then(connect_error)
+            })),
+            WriterSettings {
+                write_batch_max_rows: 1,
+                ..WriterSettings::default()
+            },
+        );
+        let pass = [charged("rejected"), charged("good")];
+
+        flusher.write(&pass, None).await.expect("the replay writes");
+
+        let calls = flusher.store.calls();
+        assert_eq!(calls.charges_kept, ["rejected"]);
+        assert_eq!(calls.written, ["good"]);
+        drop(calls);
+        assert!(flusher.unlogged.lock().expect("unlogged lock").is_empty());
     }
 
     #[rstest]
