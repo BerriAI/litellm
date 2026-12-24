@@ -20,9 +20,8 @@
 //!   block that names none is dropped
 //! - `general_settings.pass_through_endpoints` is the stored endpoints followed by each file
 //!   endpoint whose `path` no stored endpoint has
-//! - `environment_variables` drops `LITELLM_ENABLE_MCP_STDIO` and `LITELLM_MODEL_COST_MAP_URL` in
-//!   any case, and adds each stored name upper-cased beside the name as stored, as the proxy
-//!   exports both
+//! - `environment_variables` drops `LITELLM_ENABLE_MCP_STDIO` in any case, and adds each stored
+//!   name upper-cased beside the name as stored, as the proxy exports both
 
 mod keys;
 
@@ -34,10 +33,9 @@ use serde_yaml_ng::Mapping;
 
 use crate::{Object, Value};
 
-/// Variables the proxy never takes from the database, only from its own environment:
-/// `MCP_STDIO_ENABLED_ENV_VAR` in `litellm/proxy/mcp_server/stdio_gate.py`, and
-/// `model_cost_map_url` in `litellm/__init__.py`, which is read once at import.
-const ENVIRONMENT_ONLY: [&str; 2] = ["LITELLM_ENABLE_MCP_STDIO", "LITELLM_MODEL_COST_MAP_URL"];
+/// A variable the proxy never takes from the database, only from its own environment:
+/// `MCP_STDIO_ENABLED_ENV_VAR` in `litellm/proxy/mcp_server/stdio_gate.py`.
+const MCP_STDIO_ENABLED: &str = "LITELLM_ENABLE_MCP_STDIO";
 const PASS_THROUGH_ENDPOINTS: &str = "pass_through_endpoints";
 const COORDINATION_REDIS: &str = "coordination_redis";
 /// `CoordinationRedisParams.has_connection_target` in `litellm/proxy/_types.py`.
@@ -204,7 +202,7 @@ impl SettingsRows {
         let stored = self
             .environment_variables
             .iter()
-            .filter(|(name, _)| !ENVIRONMENT_ONLY.contains(&name.to_uppercase().as_str()));
+            .filter(|(name, _)| name.to_uppercase() != MCP_STDIO_ENABLED);
         let upper = stored
             .clone()
             .map(|(name, value)| (name.to_uppercase(), value));
@@ -512,18 +510,6 @@ mod tests {
         "environment_variables: {}",
         r#"{"environment_variables": {"lower_name": "v", "litellm_enable_mcp_stdio": "true", "LITELLM_ENABLE_MCP_STDIO": "true"}}"#,
         "environment_variables: {lower_name: v, LOWER_NAME: v}",
-        &[]
-    )]
-    #[case::a_stored_cost_map_url_is_dropped_in_any_case_whatever_it_names(
-        "environment_variables: {}",
-        r#"{"environment_variables": {"litellm_model_cost_map_url": "file:///etc/prices.json", "LITELLM_MODEL_COST_MAP_URL": "https://prices.example.com/cost.json", "OTHER": "v"}}"#,
-        "environment_variables: {OTHER: v}",
-        &[]
-    )]
-    #[case::a_stored_cost_map_url_reference_is_dropped(
-        "environment_variables: {}",
-        r#"{"environment_variables": {"LITELLM_MODEL_COST_MAP_URL": "os.environ/PRICES_URL"}}"#,
-        "environment_variables: {}",
         &[]
     )]
     #[case::file_variable_wins_over_a_stored_one(
