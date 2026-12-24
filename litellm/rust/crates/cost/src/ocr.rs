@@ -27,7 +27,7 @@ pub struct OcrQuery {
     /// `pages_processed_annotation`
     #[cfg_attr(feature = "serde", serde(default))]
     pub annotation_pages: u64,
-    /// Credits the provider billed, for rows priced per credit. A fraction of a credit is dropped, which Python bills
+    /// Credits the provider billed, for rows priced per credit. A count that is not a whole number answers `NotPorted`, so Python bills the fraction
     #[cfg_attr(feature = "serde", serde(default))]
     pub credits: Option<f64>,
     /// A batch output line, priced by `ocr_batch_cost`
@@ -37,7 +37,7 @@ pub struct OcrQuery {
 
 pub(crate) fn price<S: RowSource>(source: &S, query: &OcrQuery) -> PriceOutcome {
     let header = &query.header;
-    if header.reported.is_some() {
+    if header.reported.is_some() || query.credits.is_some_and(|credits| !whole(credits)) {
         return Unpriced::NotPorted(Kind::Ocr).into();
     }
     let deployment = match &header.source {
@@ -120,6 +120,11 @@ fn rate(layers: &[&Prices], meter: &Meter, batch: bool) -> Option<Rate> {
     })
 }
 
+/// A credit count the `u64` charge quantity holds exactly
+fn whole(credits: f64) -> bool {
+    credits >= 0.0 && credits.fract() == 0.0 && credits <= u64::MAX as f64
+}
+
 /// `None` where `ocr_cost` raises, on a page-priced row whose response reports no pages
 fn charges(query: &OcrQuery, priced: impl Fn(&Meter) -> bool) -> Option<Vec<Charge>> {
     if let (Some(credits), true) = (query.credits, priced(&CREDIT)) {
@@ -164,7 +169,7 @@ mod tests {
 
     use super::{ANNOTATION, CREDIT, OcrQuery, PAGE, price};
     use crate::price::{Meter, ServiceTier};
-    use crate::query::Provider;
+    use crate::query::{Kind, Provider};
     use crate::receipt::{PriceOutcome, Unpriced};
     use crate::testing::{BASE, TestRow, TestSource, candidate, header, prices};
 
@@ -220,6 +225,18 @@ mod tests {
             panic!("expected a priced OCR call");
         };
         assert_eq!(receipt.total, expected);
+    }
+
+    #[rstest]
+    #[case::half_a_credit(0.5)]
+    #[case::a_credit_and_a_half(1.5)]
+    #[case::negative(-1.0)]
+    #[case::not_a_number(f64::NAN)]
+    fn credits_that_are_not_a_whole_count_stay_in_python(#[case] credits: f64) {
+        assert!(matches!(
+            total(&[(PAGE, 0.5), (CREDIT, 0.25)], Some(1), 0, Some(credits)),
+            PriceOutcome::Unpriced(Unpriced::NotPorted(Kind::Ocr))
+        ));
     }
 
     #[rstest]
