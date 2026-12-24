@@ -4367,7 +4367,10 @@ class LiteLLMCompletionResponsesConfig:
         thinking block is signed over what came before it. Such a turn becomes
         one reasoning item per run of thinking blocks and one message item per
         text, in the order written, so a client that sends the output back
-        returns every block to its place. ``None`` when no thinking follows text.
+        returns every block to its place. A block written after text keeps
+        ``text_offset`` as 0, since its text sits in the message items before it,
+        which tells the request builders it does not open the turn. ``None`` when
+        no thinking follows text.
         """
         match reasoning_items, message_items:
             case [reasoning], [
@@ -4386,7 +4389,10 @@ class LiteLLMCompletionResponsesConfig:
         text_counts: Final = tuple(accumulate(bool(text) for text, _ in written))
         runs: Final = tuple(
             tuple(
-                {key: value for key, value in block.items() if key != "text_offset"}
+                {
+                    **{key: value for key, value in block.items() if key != "text_offset"},
+                    **({"text_offset": 0} if texts_before else {}),
+                }
                 for count, (_, block) in zip(text_counts, written)
                 if count == texts_before and block is not None
             )

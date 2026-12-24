@@ -2779,7 +2779,17 @@ async def test_thinking_streamed_after_text_opens_a_new_reasoning_item_after_the
     ] == [
         ("reasoning", [{"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-over-nothing"}]),
         ("message", plan),
-        ("reasoning", [{"type": "thinking", "thinking": "Linz or Graz? Linz.", "signature": "sig-over-the-plan"}]),
+        (
+            "reasoning",
+            [
+                {
+                    "type": "thinking",
+                    "thinking": "Linz or Graz? Linz.",
+                    "signature": "sig-over-the-plan",
+                    "text_offset": 0,
+                }
+            ],
+        ),
         ("message", "Checking Linz now."),
     ]
     assert [(item.id, item.type) for item in done_items] == [(item.id, item.type) for item in completed]
