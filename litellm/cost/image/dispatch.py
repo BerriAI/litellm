@@ -12,6 +12,7 @@ from litellm.cost.shared.image_pricing import default_image_cost_calculator, pri
 from litellm.cost.shared.image_token_cost import ImageTokenCostReporter, prices_tokens, resolve_image_model_info
 from litellm.cost.shared.rate_keys import deployment_pricing
 from litellm.cost.shared.rust_routes import rust_image_cost, rust_returned_image_cost
+from litellm.litellm_core_utils.core_helpers import get_provider_response_headers_from_hidden_params
 from litellm.types.utils import CallTypes, ImageObject, ImageResponse, ModelInfo
 from litellm.utils import provider_matched_runtime_model_cost_registrations
 
@@ -340,6 +341,43 @@ def _xai_image_cost(
     )
 
 
+def _fal_ai_image_cost(
+    model: str,
+    image_response: ImageResponse,
+    optional_params: Mapping[str, object] | None,
+    pricing: ModelInfo | None,
+) -> float:
+    """The cost from the Rust cost core, which prices each returned image at the requested resolution, else from
+    the fal.ai calculator: a deployment's own prices, billable units, and the size keyed rows stay there."""
+    from litellm.cost.image.providers.fal_ai import cost_calculator as fal_ai_image_cost_calculator
+    from litellm.cost.image.providers.fal_ai import fal_ai_reports_billable_units
+
+    resolution: Final = (optional_params or {}).get("resolution")
+    rust_cost: Final = (
+        rust_image_cost(
+            model,
+            litellm.LlmProviders.FAL_AI.value,
+            {
+                "returned_images": len(image_response.data or ()),
+                "resolution": resolution,
+                "reports_billable_units": fal_ai_reports_billable_units(
+                    get_provider_response_headers_from_hidden_params(image_response)
+                ),
+            },
+        )
+        if pricing is None and isinstance(resolution, str)
+        else None
+    )
+    if rust_cost is not None:
+        return rust_cost
+    return fal_ai_image_cost_calculator(
+        model=model,
+        image_response=image_response,
+        optional_params=optional_params,
+        model_info=pricing,
+    )
+
+
 def _model_priced_image_cost(
     custom_llm_provider: str | None,
     model: str,
@@ -480,16 +518,7 @@ class CostCalculatorUtils:
                 report_token_cost=report_token_cost,
             )
         elif custom_llm_provider == litellm.LlmProviders.FAL_AI.value:
-            from litellm.cost.image.providers.fal_ai import (
-                cost_calculator as fal_ai_image_cost_calculator,
-            )
-
-            return fal_ai_image_cost_calculator(
-                model=model,
-                image_response=completion_response,
-                optional_params=optional_params,
-                model_info=pricing,
-            )
+            return _fal_ai_image_cost(model, completion_response, optional_params, pricing)
         elif custom_llm_provider == litellm.LlmProviders.RUNWAYML.value:
             return _runwayml_image_cost(
                 model,
