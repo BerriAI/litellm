@@ -139,12 +139,22 @@ def _invalid_previous_response_id(
 def _malformed_bridge_field(
     name: str, expected: str, value: object, model: str, provider: str | None
 ) -> BadRequestError:
-    message: Final = invalid_type_message(name, value, expected)
+    wrong_value: Final = name == "truncation" and isinstance(value, str)
+    message: Final = (
+        f"Invalid value for '{name}': expected {expected}"
+        if wrong_value
+        else invalid_type_message(name, value, expected)
+    )
     return BadRequestError(
         message=message,
         model=model,
         llm_provider=provider or "",
-        body={"message": message, "type": "invalid_request_error", "param": name, "code": "invalid_type"},
+        body={
+            "message": message,
+            "type": "invalid_request_error",
+            "param": name,
+            "code": "invalid_value" if wrong_value else "invalid_type",
+        },
     )
 
 
