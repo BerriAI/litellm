@@ -38,7 +38,7 @@ def _rust_first_listed_unit_cost(
     and else on the cost map row. None for a count or a price the typed query cannot hold, which Python bills."""
     from litellm.cost.shared.rust_routes import rust_image_cost
 
-    if type(image_count) is not int or image_count < 0 or height < 0 or width < 0:
+    if type(image_count) is not int or min(image_count, height, width) < 0:
         return None
     own_prices: Final = {
         key: value for key in _IMAGE_UNIT_PRICE_KEYS if (value := (deployment_cost_info or {}).get(key)) is not None
