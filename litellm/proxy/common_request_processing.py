@@ -58,6 +58,7 @@ from litellm.constants import (
     CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS,
     CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS,
     CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS,
+    CREDENTIAL_HEADER_NAMES,
     DD_TRACER_STREAMING_CHUNK_YIELD_RESOURCE,
     DEFAULT_MAX_RECURSE_DEPTH,
     IMAGE_CALL_TYPES,
@@ -2150,7 +2151,13 @@ def _headers_the_failure_carries(failure: Exception) -> Mapping[str, object]:
         if has_attributes(failure, _CarriesProviderResponseHeaders, "litellm_response_headers")
         else None
     )
-    return get_response_headers(dict(provider_headers)) if provider_headers else {}
+    return get_response_headers(_without_credential_headers(provider_headers)) if provider_headers else {}
+
+
+def _without_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
+    return MappingProxyType(
+        {name: value for name, value in headers.items() if name.lower() not in CREDENTIAL_HEADER_NAMES}
+    )
 
 
 def relayed_failure_headers(failure: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers

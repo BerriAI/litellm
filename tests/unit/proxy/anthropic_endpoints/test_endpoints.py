@@ -1739,7 +1739,14 @@ async def test_messages_error_relays_the_provider_request_id() -> None:
             model="anthropic.claude-sonnet-4-5-20250929-v1:0",
             original_exception=bedrock_service_error(
                 "com.amazon.coral.service#UnknownOperationException",
-                httpx.Headers({"x-amzn-RequestId": "bedrock-request-1"}),
+                httpx.Headers(
+                    {
+                        "x-amzn-RequestId": "bedrock-request-1",
+                        "Set-Cookie": "gateway-session=1",
+                        "Authorization": "Bearer upstream",
+                        "x-api-key": "upstream-key",
+                    }
+                ),
             ),
             custom_llm_provider="bedrock",
         )
@@ -1759,6 +1766,7 @@ async def test_messages_error_relays_the_provider_request_id() -> None:
 
     assert response.status_code == 502
     assert response.headers.get("llm_provider-x-amzn-requestid") == "bedrock-request-1"
+    assert not {"llm_provider-set-cookie", "llm_provider-authorization", "llm_provider-x-api-key"} & set(response.headers)
 
 
 _UPSTREAM_MESSAGE: Final = MappingProxyType(
