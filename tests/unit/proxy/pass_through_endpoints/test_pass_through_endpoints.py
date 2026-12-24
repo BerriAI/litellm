@@ -16330,7 +16330,16 @@ def test_pass_through_logging_kwargs_carry_the_request_url_with_the_query_key_ma
 
 
 @pytest.mark.asyncio
-async def test_pass_through_logs_the_upstream_url_with_its_key_query_masked(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "incoming_query, logged_query",
+    [
+        ("key=query-key-of-the-caller&pageSize=5", f"key={REDACTED_HEADER_VALUE}&pageSize=5"),
+        ("x=%23&key=query-key-of-the-caller", f"x=%23&key={REDACTED_HEADER_VALUE}"),
+    ],
+)
+async def test_pass_through_logs_the_upstream_url_with_its_key_query_masked(
+    monkeypatch: pytest.MonkeyPatch, incoming_query: str, logged_query: str
+) -> None:
     import litellm
     from litellm.integrations.custom_logger import CustomLogger
 
@@ -16346,9 +16355,8 @@ async def test_pass_through_logs_the_upstream_url_with_its_key_query_masked(monk
     monkeypatch.setattr(litellm, "input_callback", [logged])
 
     await _run_pass_through_and_capture_wire_url(
-        target="https://upstream.example.test/v1beta/models",
-        incoming_query="key=query-key-of-the-caller&pageSize=5",
+        target="https://upstream.example.test/v1beta/models", incoming_query=incoming_query
     )
 
-    assert logged.api_bases == [f"https://upstream.example.test/v1beta/models?key={REDACTED_HEADER_VALUE}&pageSize=5"]
+    assert logged.api_bases == [f"https://upstream.example.test/v1beta/models?{logged_query}"]
 

@@ -15589,7 +15589,11 @@ _QUERY_KEY: Final = "query-key-of-the-caller"
         ),
         (
             f"http://localhost:4000/v1beta/models/m:generateContent?k%65y={_QUERY_KEY}",
-            f"http://localhost:4000/v1beta/models/m:generateContent?key={REDACTED_HEADER_VALUE}",
+            f"http://localhost:4000/v1beta/models/m:generateContent?k%65y={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://localhost:4000/v1beta/models/m:generateContent?q=a%20b&path=a%3Ab&key={_QUERY_KEY}&flag",
+            f"http://localhost:4000/v1beta/models/m:generateContent?q=a%20b&path=a%3Ab&key={REDACTED_HEADER_VALUE}&flag",
         ),
         (
             "http://localhost:4000/v1beta/models/m:generateContent?alt=sse&apikey=kept&q=a%20b",

@@ -2302,16 +2302,9 @@ async def pass_through_request(
                         media_type="application/json",
                     )
 
-        requested_query_params_str = None
-        if requested_query_params:
-            requested_query_params_str = "&".join(f"{k}={v}" for k, v in requested_query_params.items())
-
-        logging_url = str(url)
-        if requested_query_params_str:
-            if "?" in str(url):
-                logging_url = str(url) + "&" + requested_query_params_str
-            else:
-                logging_url = str(url) + "?" + requested_query_params_str
+        logging_url: Final = redact_key_query_param(
+            str(url.copy_merge_params(requested_query_params or {}))  # pyright: ignore[reportUnknownArgumentType]  # requested_query_params keeps its legacy untyped dict annotation
+        )
 
         outgoing_body: Final = cast("Mapping[str, object] | None", _parsed_body)  # cast-ok: json
         outbound_headers, upstream_body = _filtered_upstream_request(
@@ -2330,7 +2323,7 @@ async def pass_through_request(
             api_key="",
             additional_args={
                 "complete_input_dict": upstream_body,
-                "api_base": redact_key_query_param(logging_url),
+                "api_base": logging_url,
                 "headers": redact_credential_headers(outbound_headers),
             },
         )

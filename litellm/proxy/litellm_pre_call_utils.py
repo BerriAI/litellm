@@ -20,7 +20,7 @@ from typing import (
     TypeAlias,
     cast,  # noqa: TID251  # narrows untyped deployment and credential payloads
 )
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
 from weakref import WeakSet
 
 from fastapi import HTTPException, Request, status
@@ -2417,11 +2417,12 @@ def configured_proxy_key_header() -> str | None:
 
 def redact_key_query_param(url: str) -> str:
     parts: Final = urlsplit(url)
-    pairs: Final = parse_qsl(parts.query, keep_blank_values=True)
-    if not any(name == "key" for name, _ in pairs):
+    segments: Final = tuple(segment.partition("=") for segment in parts.query.split("&"))
+    if not any(unquote_plus(name) == "key" for name, _, _ in segments):
         return url
-    masked: Final = urlencode(
-        tuple((name, REDACTED_HEADER_VALUE if name == "key" else value) for name, value in pairs), safe="*"
+    masked: Final = "&".join(
+        f"{name}={REDACTED_HEADER_VALUE}" if unquote_plus(name) == "key" else f"{name}{equals}{value}"
+        for name, equals, value in segments
     )
     return urlunsplit((parts.scheme, parts.netloc, parts.path, masked, parts.fragment))
 
