@@ -4198,6 +4198,7 @@ class ResponsesWebSocketStreaming:
 _RESPONSE_CREATE_PARAMS: Final[frozenset[str]] = (
     get_openai_response_types().ResponsesAPIRequestParams.__required_keys__
     | get_openai_response_types().ResponsesAPIRequestParams.__optional_keys__
+    | {"drop_params"}
 )
 
 _MANAGED_WS_SKIP_KWARGS: Final[frozenset[str]] = frozenset(

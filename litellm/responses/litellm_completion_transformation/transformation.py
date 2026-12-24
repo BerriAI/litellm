@@ -289,7 +289,20 @@ def _is_echoable(name: str, value: object) -> bool:
     return True
 
 
-def _echoable_request_params(request: Mapping[str, object]) -> _EchoedResponsesRequestParams:
+_FIELDS_THE_BRIDGE_CHECKS: Final = MappingProxyType(
+    {"instructions": "a string", "truncation": "'auto' or 'disabled'", "text": "an object"}
+)
+
+
+def malformed_bridge_fields(request: Mapping[str, object]) -> tuple[tuple[str, str, object], ...]:
+    return tuple(
+        (name, expected, request[name])
+        for name, expected in _FIELDS_THE_BRIDGE_CHECKS.items()
+        if name in request and not _is_echoable(name, request[name])
+    )
+
+
+def echoable_request_params(request: Mapping[str, object]) -> _EchoedResponsesRequestParams:
     echoable: Final = {
         name: request[name]
         for name in _EchoedResponsesRequestParams.__optional_keys__
@@ -301,7 +314,7 @@ def _echoable_request_params(request: Mapping[str, object]) -> _EchoedResponsesR
 def echoed_reasoning(
     request: Mapping[str, object],
 ) -> dict[str, object] | None:  # mutable-ok: assigned to ResponsesAPIResponse.reasoning, a dict field
-    reasoning: Final = _echoable_request_params(request).get("reasoning")
+    reasoning: Final = echoable_request_params(request).get("reasoning")
     return None if reasoning is None else {"effort": None, "summary": None, **reasoning}
 
 
@@ -4406,7 +4419,7 @@ class LiteLLMCompletionResponsesConfig:
         finish_reason: Final = choices[0].finish_reason if choices else None
         paused_turn: Final = bool(choices) and LiteLLMCompletionResponsesConfig._is_paused_turn(choices[0])
 
-        echoed: Final = _echoable_request_params(responses_api_request)
+        echoed: Final = echoable_request_params(responses_api_request)
         chat_usage: Final = getattr(chat_completion_response, "usage", None)
         incomplete_details: Final = (
             None

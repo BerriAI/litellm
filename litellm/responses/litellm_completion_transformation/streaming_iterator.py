@@ -55,6 +55,7 @@ from litellm.responses.litellm_completion_transformation.tool_search_results imp
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
+    echoable_request_params,
     echoed_reasoning,
     hosted_tool_results_of,
 )
@@ -109,6 +110,7 @@ from litellm.types.utils import (
 from litellm.types.utils import Delta as ChatCompletionDelta
 
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_ECHOED_WHEN_REQUESTED: Final = frozenset({"temperature", "text", "truncation", "user", "metadata"})
 
 
 def _int_or_zero(value: object) -> int:
@@ -910,7 +912,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if self._cached_response_id is None:
             self._cached_response_id = f"resp_{uuid.uuid4()}"
 
-        response_created_event_data: Final = dict[str, object](
+        echoed: Final = echoable_request_params(self.responses_api_request)
+        return dict[str, object](
             {
                 "id": self._cached_response_id,
                 "object": "response",
@@ -918,7 +921,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 "status": "in_progress",
                 "error": None,
                 "incomplete_details": None,
-                "instructions": self.responses_api_request.get("instructions", None),
+                "instructions": echoed.get("instructions"),
                 "max_output_tokens": None,
                 "model": self.model,
                 "output": [],
@@ -926,32 +929,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 "previous_response_id": None,
                 "reasoning": echoed_reasoning(self.responses_api_request) or {"effort": None, "summary": None},
                 "store": True,
+                "tool_choice": LiteLLMCompletionResponsesConfig.transform_tool_choice_for_responses_api_response(
+                    self.responses_api_request.get("tool_choice")
+                ),
+                "tools": echoed.get("tools", []),
+                "top_p": echoed.get("top_p", 1.0),
+                **{name: value for name, value in echoed.items() if name in _ECHOED_WHEN_REQUESTED},
             }
         )
-        if "temperature" in self.responses_api_request:
-            response_created_event_data["temperature"] = self.responses_api_request["temperature"]
-        if "text" in self.responses_api_request:
-            response_created_event_data["text"] = self.responses_api_request["text"]
-        response_created_event_data["tool_choice"] = (
-            LiteLLMCompletionResponsesConfig.transform_tool_choice_for_responses_api_response(
-                self.responses_api_request.get("tool_choice")
-            )
-        )
-        if "tools" in self.responses_api_request:
-            response_created_event_data["tools"] = self.responses_api_request["tools"]
-        else:
-            response_created_event_data["tools"] = []
-        if "top_p" in self.responses_api_request:
-            response_created_event_data["top_p"] = self.responses_api_request["top_p"]
-        else:
-            response_created_event_data["top_p"] = 1.0
-        if "truncation" in self.responses_api_request:
-            response_created_event_data["truncation"] = self.responses_api_request["truncation"]
-        if "user" in self.responses_api_request:
-            response_created_event_data["user"] = self.responses_api_request["user"]
-        if "metadata" in self.responses_api_request:
-            response_created_event_data["metadata"] = self.responses_api_request["metadata"]
-        return response_created_event_data
 
     def create_response_created_event(self) -> ResponseCreatedEvent:
         """

@@ -2960,3 +2960,53 @@ async def test_a_refusal_right_after_thinking_written_after_text_completes_as_it
         ["output_text"],
         ["refusal"],
     ]
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize(
+    ("field", "requested", "echoed"),
+    [
+        ("user", 5, None),
+        ("user", ["a"], None),
+        ("user", {"a": 1}, None),
+        ("user", True, None),
+        ("truncation", "foo", None),
+        ("instructions", 5, None),
+        ("text", "plain", None),
+        ("user", "alice", "alice"),
+        ("truncation", "auto", "auto"),
+        ("instructions", "be brief", "be brief"),
+        ("text", {"format": {"type": "text"}}, {"format": {"type": "text"}}),
+        ("temperature", 0.5, 0.5),
+        ("top_p", 0.9, 0.9),
+        ("metadata", {"team": "search"}, {"team": "search"}),
+        (
+            "tools",
+            [{"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}],
+            [{"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}],
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_streamed_bridge_turn_echoes_only_request_fields_a_response_can_hold(
+    sync_mode: bool, field: str, requested: object, echoed: object
+) -> None:
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-5-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper([_chunk("Hello"), _chunk(" there", finish_reason="stop")]),
+        request_input="Say hello.",
+        responses_api_request={field: requested},
+        custom_llm_provider="anthropic",
+        litellm_metadata={},
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    assert [event.type for event in events[:2]] == ["response.created", "response.in_progress"]
+    assert events[-1].type == "response.completed"
+    assert _event_text(events, ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA) == "Hello there"
+    assert events[-1].response.output[0].content[0].text == "Hello there"
+    assert [event.model_dump(mode="json", exclude_none=True)["response"].get(field) for event in events[:2]] == [
+        echoed,
+        echoed,
+    ]

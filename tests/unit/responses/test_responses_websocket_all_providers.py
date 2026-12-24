@@ -8509,3 +8509,70 @@ class TestNativeWebSocketEncryptedContentAffinity:
         )
 
         assert await handler.bidirectional_forward() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("drop_params", "upstream_calls", "last_frame"), [(True, 1, "response.completed"), (False, 0, "error")])
+async def test_managed_socket_frame_drop_params_drops_a_malformed_field_as_http_does(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    drop_params: bool,
+    upstream_calls: int,
+    last_frame: str,
+) -> None:
+    import litellm
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    api_base: Final = "http://provider.example/v1"
+    chunk: Final = {"id": "chatcmpl-frame", "created": 1, "model": "chat-model", "object": "chat.completion.chunk"}
+    sse: Final = (
+        {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "BANANA"}, "finish_reason": None}]},
+        {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {**chunk, "choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}},
+    )
+    upstream: Final = respx_mock.post(api_base + "/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            text="".join(f"data: {json.dumps(frame)}\n\n" for frame in sse) + "data: [DONE]\n\n",
+        )
+    )
+    websocket: Final = MagicMock()
+    websocket.send_text = AsyncMock()
+    handler: Final = ManagedResponsesWebSocketHandler(
+        websocket=websocket,
+        model="openai/chat_completions/chat-model",
+        logging_obj=Logging(
+            model="openai/chat_completions/chat-model",
+            messages=[],
+            stream=True,
+            call_type="aresponses",
+            start_time=0,
+            litellm_call_id="test-id",
+            function_id="test-func",
+        ),
+        api_key="test-key",
+        api_base=api_base,
+    )
+
+    await handler._process_response_create(
+        json.dumps(
+            {
+                "type": "response.create",
+                "input": "Reply with exactly the word BANANA.",
+                "instructions": 5,
+                "drop_params": drop_params,
+            }
+        )
+    )
+
+    frames: Final = [json.loads(call.args[0]) for call in websocket.send_text.await_args_list]
+    assert frames[-1]["type"] == last_frame
+    assert upstream.call_count == upstream_calls
+    if drop_params:
+        assert [message["role"] for message in json.loads(upstream.calls.last.request.content)["messages"]] == ["user"]
+    else:
+        assert (frames[-1]["status"], frames[-1]["error"]["param"]) == (400, "instructions")

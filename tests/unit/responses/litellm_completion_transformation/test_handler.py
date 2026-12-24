@@ -168,6 +168,117 @@ async def test_responses_chat_bridge_requires_roles_only_for_messages(
         assert result.model_dump()["output"][0]["content"][0]["text"] == content
 
 
+_MALFORMED_BRIDGE_FIELDS: Final = [
+    pytest.param("instructions", 5, "invalid_type", id="numeric_instructions"),
+    pytest.param("instructions", ["be brief"], "invalid_type", id="list_instructions"),
+    pytest.param("truncation", "foo", "invalid_value", id="unknown_truncation"),
+    pytest.param("truncation", 1, "invalid_type", id="numeric_truncation"),
+    pytest.param("text", "plain", "invalid_type", id="string_text"),
+]
+
+
+def _bridged_chat_reply(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, api_base: str) -> respx.Route:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    return respx_mock.post(api_base + "/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-malformed",
+                "created": 1,
+                "model": "chat-model",
+                "object": "chat.completion",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "BANANA"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            },
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize(("field", "value", "code"), _MALFORMED_BRIDGE_FIELDS)
+async def test_bridged_turn_refuses_a_malformed_field_before_calling_the_provider(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    asynchronous: bool,
+    stream: bool,
+    field: str,
+    value: object,
+    code: str,
+) -> None:
+    api_base: Final = "http://provider.example/v1"
+    upstream: Final = _bridged_chat_reply(respx_mock, monkeypatch, api_base)
+    request: Final = {
+        "model": "openai/chat_completions/chat-model",
+        "api_base": api_base,
+        "api_key": "test-key",
+        "input": "Reply with exactly the word BANANA.",
+        "stream": stream,
+        field: value,
+    }
+
+    with pytest.raises(litellm.BadRequestError) as refused:
+        await litellm.aresponses(**request) if asynchronous else litellm.responses(**request)
+
+    assert (refused.value.status_code, refused.value.type, refused.value.param, refused.value.code) == (
+        400,
+        "invalid_request_error",
+        field,
+        code,
+    )
+    assert upstream.call_count == 0
+
+
+@pytest.mark.parametrize(("field", "value", "code"), _MALFORMED_BRIDGE_FIELDS)
+def test_bridged_turn_leaves_out_a_malformed_field_under_drop_params(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, field: str, value: object, code: str
+) -> None:
+    api_base: Final = "http://provider.example/v1"
+    upstream: Final = _bridged_chat_reply(respx_mock, monkeypatch, api_base)
+
+    result: Final = litellm.responses(
+        model="openai/chat_completions/chat-model",
+        api_base=api_base,
+        api_key="test-key",
+        input="Reply with exactly the word BANANA.",
+        drop_params=True,
+        **{field: value},
+    )
+
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert upstream.call_count == 1
+    assert [message["role"] for message in sent["messages"]] == ["user"]
+    assert "response_format" not in sent
+    assert result.output[0].content[0].text == "BANANA"
+    assert result.model_dump(exclude_none=True).get(field) in (None, {})
+
+
+
+def test_drop_params_keeps_the_valid_fields_sent_beside_a_malformed_one(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api_base: Final = "http://provider.example/v1"
+    upstream: Final = _bridged_chat_reply(respx_mock, monkeypatch, api_base)
+
+    litellm.responses(
+        model="openai/chat_completions/chat-model",
+        api_base=api_base,
+        api_key="test-key",
+        input="Reply with exactly the word BANANA.",
+        drop_params=True,
+        truncation="foo",
+        instructions="Always answer with the single word APPLE.",
+        text={"format": {"type": "json_schema", "name": "answer", "schema": {"type": "object"}}},
+    )
+
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert sent["messages"][0] == {"role": "system", "content": "Always answer with the single word APPLE."}
+    assert sent["response_format"]["type"] == "json_schema"
+
 _UPSTREAM_PARAM_CASES: Final = [
     pytest.param("max_tokens", "max_output_tokens", id="renamed_by_the_bridge"),
     pytest.param("max_completion_tokens", "max_output_tokens", id="renamed_twice"),
