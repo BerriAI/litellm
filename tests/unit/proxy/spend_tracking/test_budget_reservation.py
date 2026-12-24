@@ -3314,6 +3314,32 @@ def test_a_decisions_route_reserves_at_the_decisions_rates_the_call_is_billed_at
     assert hold == pytest.approx(input_tokens * input_rate + DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK * output_rate)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body"), DECISIONS_ROUTE_BODIES)
+async def test_a_decisions_route_counts_its_judged_text_whatever_else_the_body_carries(
+    decisions_priced_model: str, route: str, body: dict[str, object]
+) -> None:
+    request: Final = {"model": decisions_priced_model, **body}
+    with_extra_field: Final = {**request, "query": ""}
+
+    counts: Final = await count_request_input_tokens(
+        request_body=with_extra_field,
+        route=route,
+        llm_router=None,
+        team_id=None,
+        raw_body=json.dumps(with_extra_field).encode(),
+    )
+
+    assert counts[decisions_priced_model] == count_input_tokens_for_model(
+        request_body=request, model=decisions_priced_model, decisions=True
+    )
+    assert estimate_request_max_cost(
+        request_body=with_extra_field, route=route, llm_router=None, input_token_counts=None
+    ) == estimate_request_max_cost(
+        request_body=with_extra_field, route=route, llm_router=None, input_token_counts=counts
+    )
+
+
 def test_a_chat_route_on_a_decisions_priced_model_still_reserves_at_the_plain_rates(
     decisions_priced_model: str,
 ) -> None:

@@ -88,7 +88,6 @@ _INPUT_SIZE_FIELDS: Final = (
 )
 
 _DECISIONS_TEXT_FIELDS: Final = ("input", "state", "questions")
-_OTHER_ROUTE_INPUT_FIELDS: Final = ("messages", "prompt", "query", "contents")
 _DECISIONS_UNSIZED_MEDIA_FIELDS: Final = ("images", "assets", "audio", "videos", "documents")
 _DECISIONS_UNSIZED_PART_TYPES: Final = frozenset({"input_image", "input_file"})
 
@@ -107,17 +106,17 @@ async def count_input_tokens(
     raw_body: bytes | None,
     models: Sequence[str],
     served_models: Sequence[str] = (),
+    decisions: bool = False,
 ) -> Mapping[str, int]:
     """Input-token count per model, sharing one native count across models that
     select the same tokenizer. Inline Gemini audio counts at the highest audio rate of
-    `served_models`, the models routing can send it to, else of the counted model."""
+    `served_models`, the models routing can send it to, else of the counted model. ``decisions`` marks a
+    Decisions or SystemOne body, counted by its judged text and questions."""
     tokenizers: Final[tuple[tuple[str, RustTokenizer | None], ...]] = tuple(
         (model, rust_tokenizer(model)) for model in models
     )
     groups: Final[tuple[RustTokenizer | None, ...]] = tuple(dict.fromkeys(tokenizer for _, tokenizer in tokenizers))
-    counted_raw_body: Final = (
-        None if holds_compaction_summary(request_body.get("input")) or _is_decisions_body(request_body) else raw_body
-    )
+    counted_raw_body: Final = None if decisions or holds_compaction_summary(request_body.get("input")) else raw_body
     group_counts: Final = [
         await _count_group(
             request_body=request_body,
@@ -125,6 +124,7 @@ async def count_input_tokens(
             tokenizer=tokenizer,
             models=tuple(model for model, selected in tokenizers if selected == tokenizer),
             served_models=served_models,
+            decisions=decisions,
         )
         for tokenizer in groups
     ]
@@ -139,15 +139,19 @@ async def _count_group(
     tokenizer: RustTokenizer | None,
     models: tuple[str, ...],
     served_models: Sequence[str],
+    decisions: bool,
 ) -> Mapping[str, int]:
     async def python() -> Mapping[str, int]:
         if _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS:
-            return _count_input_tokens_for_models(request_body=request_body, models=models, served_models=served_models)
+            return _count_input_tokens_for_models(
+                request_body=request_body, models=models, served_models=served_models, decisions=decisions
+            )
         return await asyncio.to_thread(
             _count_input_tokens_for_models,
             request_body=request_body,
             models=models,
             served_models=served_models,
+            decisions=decisions,
         )
 
     if tokenizer is None or raw_body is None:
@@ -183,6 +187,7 @@ def _count_input_tokens_for_models(
     request_body: dict[str, object],
     models: Sequence[str],
     served_models: Sequence[str] = (),
+    decisions: bool = False,
 ) -> Mapping[str, int]:
     return MappingProxyType(
         {
@@ -190,7 +195,7 @@ def _count_input_tokens_for_models(
             for model in models
             if (
                 tokens := count_input_tokens_for_model(
-                    request_body=request_body, model=model, served_models=served_models
+                    request_body=request_body, model=model, served_models=served_models, decisions=decisions
                 )
             )
             is not None
@@ -285,12 +290,12 @@ def _as_object(value: object) -> object:
     return value
 
 
-def count_input_tokens_for_model(request_body: dict, model: str, served_models: Sequence[str] = ()) -> int | None:
+def count_input_tokens_for_model(
+    request_body: dict, model: str, served_models: Sequence[str] = (), decisions: bool = False
+) -> int | None:
     try:
-        if "questions" in request_body and _is_decisions_body(
-            body := REQUEST_BODY_FIELDS.validate_python(request_body)
-        ):
-            return _count_decisions_tokens(body, model)
+        if decisions:
+            return _count_decisions_tokens(REQUEST_BODY_FIELDS.validate_python(request_body), model)
         if "messages" in request_body:
             messages: Final = _as_object(request_body.get("messages"))
             try:
@@ -377,26 +382,30 @@ def _sized_by_chat_counter(part: Mapping[str, object]) -> bool:
     return part.get("type") == "text" or _is_inline_pdf_file(part)
 
 
-def _is_decisions_body(request_body: Mapping[str, object]) -> bool:
-    return "questions" in request_body and not any(field in request_body for field in _OTHER_ROUTE_INPUT_FIELDS)
-
-
 def _count_decisions_tokens(request_body: Mapping[str, object], model: str) -> int | None:
-    """Tokens of the text a Decisions or SystemOne body is judged on and of its questions. ``None`` when the body
-    carries media, which has no size here."""
+    """Tokens of the text a Decisions or SystemOne body is judged on and of its questions, each counted as the JSON
+    the provider is sent. ``None`` when the body carries media, which has no size here."""
     if any(map(request_body.get, _DECISIONS_UNSIZED_MEDIA_FIELDS)) or _holds_unsized_part(request_body.get("input")):
         return None
-    return sum(_count_text_tokens(model=model, text=request_body.get(field)) for field in _DECISIONS_TEXT_FIELDS)
+    return sum(
+        _count_text_tokens(model=model, text=value if isinstance(value, str) else json.dumps(value))
+        for value in map(request_body.get, _DECISIONS_TEXT_FIELDS)
+        if value is not None
+    )
 
 
 _JSON_ARRAY: Final = TypeAdapter(Sequence[object])
 
 
-def _holds_unsized_part(value: object) -> bool:
-    if isinstance(value, Mapping):
-        node: Final = REQUEST_BODY_FIELDS.validate_python(value)
-        return node.get("type") in _DECISIONS_UNSIZED_PART_TYPES or any(map(_holds_unsized_part, node.values()))
-    return isinstance(value, list | tuple) and any(map(_holds_unsized_part, _JSON_ARRAY.validate_python(value)))
+def _holds_unsized_part(decisions_input: object) -> bool:
+    parts: Final = chain.from_iterable(
+        _json_array(str_keyed(message).get("content")) for message in _json_array(decisions_input)
+    )
+    return any(str_keyed(part).get("type") in _DECISIONS_UNSIZED_PART_TYPES for part in parts)
+
+
+def _json_array(value: object) -> Sequence[object]:
+    return _JSON_ARRAY.validate_python(value) if isinstance(value, list | tuple) else ()
 
 
 def _count_text_tokens(model: str, text: object) -> int:

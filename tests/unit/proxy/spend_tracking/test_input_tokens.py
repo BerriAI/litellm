@@ -761,11 +761,8 @@ DECISIONS_BODY: Final = {
 }
 
 
-def _question_tokens(questions: object) -> int:
-    return sum(
-        litellm.token_counter(model=CL100K_MODEL, text=json.dumps(question))
-        for question in (questions if isinstance(questions, list) else [questions])
-    )
+def _sent_tokens(value: object) -> int:
+    return litellm.token_counter(model=CL100K_MODEL, text=value if isinstance(value, str) else json.dumps(value))
 
 
 @pytest.mark.asyncio
@@ -774,12 +771,10 @@ async def test_a_decisions_body_counts_the_judged_text_and_its_questions(
     body: dict[str, object], judged_field: str
 ) -> None:
     counts: Final = await count_input_tokens(
-        request_body=body, raw_body=json.dumps(body).encode(), models=(CL100K_MODEL,)
+        request_body=body, raw_body=json.dumps(body).encode(), models=(CL100K_MODEL,), decisions=True
     )
 
-    assert counts[CL100K_MODEL] == litellm.token_counter(
-        model=CL100K_MODEL, text=str(body[judged_field])
-    ) + _question_tokens(body["questions"])
+    assert counts[CL100K_MODEL] == _sent_tokens(body[judged_field]) + _sent_tokens(body["questions"])
 
 
 @pytest.mark.parametrize("body", [SYSTEMONE_BODY, DECISIONS_BODY])
@@ -789,7 +784,7 @@ def test_a_decisions_body_with_media_this_counter_cannot_size_is_left_uncounted(
 ) -> None:
     with_media: Final = {**body, media_field: [{"content_type": "application/octet-stream", "base64": "AAAA"}]}
 
-    assert count_input_tokens_for_model(request_body=with_media, model=CL100K_MODEL) is None
+    assert count_input_tokens_for_model(request_body=with_media, model=CL100K_MODEL, decisions=True) is None
 
 
 @pytest.mark.parametrize(
@@ -809,6 +804,39 @@ def test_a_questions_field_on_another_routes_body_leaves_its_count_unchanged(bod
     )
 
 
+@pytest.mark.parametrize("extra_field", ["messages", "prompt", "query", "contents"])
+def test_a_decisions_body_carrying_another_routes_field_still_counts_what_it_sends(extra_field: str) -> None:
+    assert count_input_tokens_for_model(
+        request_body={**SYSTEMONE_BODY, extra_field: ""}, model=CL100K_MODEL, decisions=True
+    ) == count_input_tokens_for_model(request_body=SYSTEMONE_BODY, model=CL100K_MODEL, decisions=True)
+
+
+def test_a_json_state_counts_as_the_json_text_the_provider_is_sent() -> None:
+    state: Final = [None] * 2_000
+
+    assert count_input_tokens_for_model(
+        request_body={**SYSTEMONE_BODY, "state": state}, model=CL100K_MODEL, decisions=True
+    ) == _sent_tokens(state) + _sent_tokens(SYSTEMONE_BODY["questions"])
+
+
+def test_json_data_that_names_a_type_of_its_own_is_counted_as_text() -> None:
+    body: Final = {
+        **DECISIONS_BODY,
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_json", "data": {"type": ["string", "null"], "kind": {"type": "input_image"}}}
+                ],
+            }
+        ],
+    }
+
+    assert count_input_tokens_for_model(request_body=body, model=CL100K_MODEL, decisions=True) == _sent_tokens(
+        body["input"]
+    ) + _sent_tokens(body["questions"])
+
+
 @pytest.mark.parametrize(
     "part",
     [
@@ -822,4 +850,4 @@ def test_a_decisions_input_holding_an_image_or_file_part_is_left_uncounted(part:
         "input": [{"role": "user", "content": [{"type": "input_text", "text": "is this a refund?"}, part]}],
     }
 
-    assert count_input_tokens_for_model(request_body=body, model=CL100K_MODEL) is None
+    assert count_input_tokens_for_model(request_body=body, model=CL100K_MODEL, decisions=True) is None

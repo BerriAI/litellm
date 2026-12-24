@@ -1433,7 +1433,7 @@ def _bound(
     document: Final = _BoundDocument(
         models=tuple(
             _BoundModel(
-                counted_input=_model_input_tokens(request_body, model, input_token_counts),
+                counted_input=_model_input_tokens(request_body, model, input_token_counts, route),
                 **_output_caps(body, route, shapes.serving, llm_router),
                 shapes=tuple(_offset_shape(shape, offset) for shape in shapes.shapes),
             )
@@ -1745,6 +1745,7 @@ async def count_request_input_tokens(
         raw_body=raw_body,
         models=tuple(dict.fromkeys(chain.from_iterable(counted_models.values()))),
         served_models=served_models,
+        decisions=_is_decisions_route(route),
     )
     chat_pdf_files: Final = (
         inline_pdf_file_count(request_body.get("messages"))
@@ -1764,11 +1765,11 @@ def _largest_count(counts: Mapping[str, int], names: Sequence[str], chat_pdf_fil
 
 
 def _model_input_tokens(
-    request_body: dict[str, object], model: str, input_token_counts: Mapping[str, int | None] | None
+    request_body: dict[str, object], model: str, input_token_counts: Mapping[str, int | None] | None, route: str
 ) -> int | None:
     if input_token_counts is not None and model in input_token_counts:
         return input_token_counts[model]
-    return count_input_tokens_for_model(request_body=request_body, model=model)
+    return count_input_tokens_for_model(request_body=request_body, model=model, decisions=_is_decisions_route(route))
 
 
 DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK: Final = BOUND_DEFAULT_MAX_OUTPUT_TOKENS
