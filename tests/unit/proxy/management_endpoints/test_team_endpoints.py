@@ -17139,6 +17139,42 @@ def _wire_new_team_prisma(mock_db_client):
     return mock_db_client.db.litellm_teamtable.create
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("created_during_the_lookup", [False, True], ids=["after-the-lookup", "during-the-lookup"])
+async def test_new_team_is_readable_at_once_after_its_id_was_looked_up_and_missing(
+    created_during_the_lookup: bool,
+    mock_db_client: MagicMock,
+    mock_admin_auth: UserAPIKeyAuth,
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    team_id: Final = "team-defaults"
+    monkeypatch.setattr(auth_checks, "db_cache_expiry", 3600)
+    _wire_new_team_prisma(mock_db_client)
+    cache: Final = UserApiKeyCache()
+
+    async def create_the_team() -> None:
+        rust_auth_stores.team.during_writer_read = None
+        await new_team(
+            data=NewTeamRequest(team_id=team_id),
+            http_request=MagicMock(spec=Request),
+            user_api_key_dict=mock_admin_auth,
+        )
+
+    if created_during_the_lookup:
+        rust_auth_stores.team.during_writer_read = create_the_team
+    with pytest.raises(auth_checks.TeamNotFoundError):
+        await auth_checks.get_team_object(team_id, mock_db_client, cache, check_db_only=True)
+    if not created_during_the_lookup:
+        await create_the_team()
+    rust_auth_stores.team.rows[team_id] = LiteLLM_TeamTable(team_id=team_id)
+
+    assert (await auth_checks.get_team_object(team_id, mock_db_client, cache)).team_id == team_id
+
+
 @pytest.mark.parametrize("operation", ["create", "update"])
 @pytest.mark.asyncio
 @pytest.mark.parametrize("required", ["X-Tenant-ID", ["Bad Header"], [123]])

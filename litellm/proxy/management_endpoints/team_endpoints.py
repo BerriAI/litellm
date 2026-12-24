@@ -124,6 +124,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     get_team_object,
     get_user_object,
     invalidate_team_member_spend_state,
+    remember_created_team,
     resolve_effective_team_member_budget,
     team_max_budget_alert_emails_error,
 )
@@ -2379,6 +2380,7 @@ async def new_team(
             )
             affected_access_groups: Final = await reconcile_team_access_group_membership(tx, team_row.team_id)
 
+        remember_created_team(data.team_id)
         await invalidate_access_group_caches(affected_access_groups)
         created_member_budget_id: Final = (
             _team_metadata_value(data_json.get("metadata"), "team_member_budget_id") if created_member_budget else None

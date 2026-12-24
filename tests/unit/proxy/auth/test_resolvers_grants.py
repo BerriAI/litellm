@@ -11,7 +11,12 @@ from litellm.proxy._types import (
     LiteLLM_UserTable,
     ProxyException,
 )
-from litellm.proxy.auth.auth_checks import TeamNotFoundError, UserNotFoundError, forget_missing_user
+from litellm.proxy.auth.auth_checks import (
+    TeamNotFoundError,
+    UserNotFoundError,
+    forget_missing_team,
+    forget_missing_user,
+)
 from litellm.proxy.auth.resolvers.grants import (
     GrantResolver,
     LookupDegraded,
@@ -58,6 +63,33 @@ async def test_session_grants_recheck_a_recently_missing_user(
         assert outcome == (ResolvedGrants(row, None, None, user_id) if user_exists else UserGone(user_id=user_id))
     finally:
         forget_missing_user(user_id)
+
+
+@pytest.mark.parametrize("team_exists", (True, False), ids=("created-on-another-worker", "still-missing"))
+async def test_session_grants_recheck_a_recently_missing_team(
+    team_exists: bool, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+) -> None:
+    monkeypatch.setattr("time.time", lambda: 1_700_000_000.0)
+    user_id: Final = "session-user"
+    team_id: Final = "session-team-after-miss"
+    rust_auth_stores.user.rows[user_id] = LiteLLM_UserTable(
+        user_id=user_id, user_role="internal_user", teams=[team_id]
+    ).model_dump(mode="json")
+    resolver: Final = GrantResolver(cast("PrismaClient", SimpleNamespace(db=SimpleNamespace())), UserApiKeyCache())
+    forget_missing_team(team_id)
+    try:
+        assert await resolver.resolve(UserLookup(user_id=user_id), team_id=team_id) == TeamGone(team_id=team_id)
+        if team_exists:
+            rust_auth_stores.team.rows[team_id] = LiteLLM_TeamTableCachedObj(team_id=team_id)
+
+        outcome: Final = await resolver.resolve(UserLookup(user_id=user_id), team_id=team_id)
+
+        found: Final = outcome.team_object if isinstance(outcome, ResolvedGrants) else None
+        assert (found.team_id if found is not None else outcome) == (
+            team_id if team_exists else TeamGone(team_id=team_id)
+        )
+    finally:
+        forget_missing_team(team_id)
 
 
 class _Loaders:

@@ -28,6 +28,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import (
     TeamNotFoundError,
+    forget_missing_team,
     forget_missing_user,
     get_team_membership,
     get_team_object,
@@ -269,6 +270,7 @@ class GrantResolver:
             return ResolvedGrants(user_object, None, membership, effective_user_id)
         if user_object is not None and team_id not in user_object.teams:
             return NotAMember(user_id=user_object.user_id, team_id=team_id)
+        forget_missing_team(team_id)
         try:
             team_object: Final = await self._load_team(
                 team_id=team_id,
