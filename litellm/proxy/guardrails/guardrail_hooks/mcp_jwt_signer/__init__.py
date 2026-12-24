@@ -84,8 +84,10 @@ def _get_optional_str_list(
     validated: Final = _get_validated_param(
         litellm_params, optional_params, key, _STR_OR_STR_LIST_ADAPTER, "a string or a list of strings"
     )
-    if not validated:
+    if validated is None:
         return None
+    if validated == "":
+        return []
     return [validated] if isinstance(validated, str) else list(validated)
 
 
