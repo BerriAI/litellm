@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 import litellm
 from litellm import completion, verbose_logger
 from litellm._logging import session_id_var, trace_id_var
+from litellm.caching.caching_handler import LLMCachingHandler
 from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
@@ -68,6 +69,7 @@ from litellm.types.utils import (
     PromptTokensDetailsWrapper,
     StandardLoggingPayload,
     StreamingChoices,
+    TextCompletionResponse,
     Usage,
 )
 from litellm.utils import ModelResponseListIterator
@@ -1019,6 +1021,59 @@ async def test_a_stream_that_sends_usage_builds_its_response_once_and_logs_the_p
     assert await asyncio.to_thread(recorder.logged.wait, 5)
     assert [_usage_of(response).prompt_tokens for response in recorder.responses] == [5]
     assert building_threads.qsize() == 1, f"the finished stream was built {building_threads.qsize()} times"
+
+
+class _RecordingCacheHandler(LLMCachingHandler):
+    def __init__(self) -> None:
+        super().__init__(original_function=completion, request_kwargs={}, start_time=datetime.datetime(2026, 12, 18))
+        self.written: Final[queue.SimpleQueue[object]] = queue.SimpleQueue()
+
+    async def add_streaming_response_to_cache(
+        self, processed_chunk: ModelResponse | TextCompletionResponse | ModelResponseStream
+    ) -> None:
+        self.written.put(processed_chunk)
+
+
+@pytest.mark.asyncio
+async def test_an_async_stream_caches_its_answer_under_its_own_request_when_the_next_round_takes_over() -> None:
+    from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+
+    logging_obj: Final = Logging(
+        model="hosted_vllm/m",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.datetime(2026, 12, 18, 12, 0, 0),
+        litellm_call_id="cache-own-round",
+        function_id="cache-own-round",
+    )
+    logging_obj.update_environment_variables(
+        model="hosted_vllm/m", user=None, optional_params={}, litellm_params={"litellm_call_id": "cache-own-round"}
+    )
+    own_round: Final = _RecordingCacheHandler()
+    next_round: Final = _RecordingCacheHandler()
+    logging_obj.llm_caching_handler = own_round
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                ModelResponseStream(
+                    id="c1", choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content="ok"))]
+                ),
+                ModelResponseStream(id="c1", choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+            ]
+        ),
+        model="hosted_vllm/m",
+        custom_llm_provider="hosted_vllm",
+        logging_obj=logging_obj,
+    )
+
+    received: Final = [chunk async for chunk in wrapper]
+    logging_obj.llm_caching_handler = next_round
+    await asyncio.gather(*tuple(_PENDING_CACHE_WRITES))
+    await drain_logging_tasks()
+
+    assert received
+    assert (own_round.written.qsize(), next_round.written.qsize()) == (1, 0)
 
 
 @pytest.mark.parametrize("sync_mode", [False])
