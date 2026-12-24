@@ -42,6 +42,47 @@ pub struct SearchQuery {
     /// `PARALLEL_AI_ADDITIONAL_RESULT_COST`, which Parallel AI bills each additional result at
     #[cfg_attr(feature = "serde", serde(default))]
     pub additional_result_default: Option<UnitPrice>,
+    /// The query prices of a row the caller resolved for this call, which bill instead of any row here
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub resolved: Option<ResolvedQueryPrices>,
+}
+
+/// One `tiered_pricing` entry of a search row as the row wrote it
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+pub struct ResultTier {
+    pub max_results_range: [f64; 2],
+    pub input_cost_per_query: f64,
+}
+
+/// The query prices of one row, read the way `search_provider_cost_per_query` reads them: the first tier whose
+/// range holds the requested result count, the last listed tier when none does, and the flat price for a row
+/// with no tiers. The tiers keep the order and the ranges the row wrote, which a lowered ladder does not
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+pub struct ResolvedQueryPrices {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cost_per_query: f64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub tiers: Vec<ResultTier>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub requested_results: f64,
+}
+
+impl ResolvedQueryPrices {
+    /// What `queries` bill: nothing at a price below zero or one that is not a number
+    fn billed(&self, queries: u64) -> Usd {
+        let rate = self
+            .tiers
+            .iter()
+            .find(|tier| {
+                tier.max_results_range[0] <= self.requested_results
+                    && self.requested_results <= tier.max_results_range[1]
+            })
+            .or(self.tiers.last())
+            .map_or(self.cost_per_query, |tier| tier.input_cost_per_query);
+        Usd::new(queries as f64 * rate).unwrap_or(Usd::ZERO)
+    }
 }
 
 /// `_pricing_model`: the generic `<provider>/search` name becomes `<provider>/search-<mode>` when that row exists,
@@ -110,6 +151,9 @@ fn parallel_ai<S: RowSource>(source: &S, query: &SearchQuery) -> PriceOutcome {
 }
 
 pub(crate) fn price<S: RowSource>(source: &S, query: &SearchQuery) -> PriceOutcome {
+    if let Some(resolved) = &query.resolved {
+        return metered::stated(source, &query.header, resolved.billed(query.queries));
+    }
     if query
         .header
         .candidates
@@ -186,7 +230,7 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::{ADDITIONAL_RESULT, QUERY, SearchQuery, price};
+    use super::{ADDITIONAL_RESULT, QUERY, ResolvedQueryPrices, ResultTier, SearchQuery, price};
     use crate::money::UnitPrice;
     use crate::price::{InputUnit, Meter};
     use crate::query::{AdjustmentPolicy, Header, Provider};
@@ -214,7 +258,45 @@ mod tests {
             additional_result_default: None,
             configured_cost_per_query: None,
             mode: None,
+            resolved: None,
         }
+    }
+
+    const UNSORTED_WITH_A_GAP: [ResultTier; 2] = [
+        ResultTier {
+            max_results_range: [26.0, 100.0],
+            input_cost_per_query: 0.025,
+        },
+        ResultTier {
+            max_results_range: [5.0, 20.0],
+            input_cost_per_query: 0.005,
+        },
+    ];
+
+    #[rstest]
+    #[case::a_flat_row(&[], 10.0, 0.5, 0.5)]
+    #[case::the_first_tier_holding_the_count(&UNSORTED_WITH_A_GAP, 26.0, 0.5, 0.025)]
+    #[case::a_later_tier(&UNSORTED_WITH_A_GAP, 5.0, 0.5, 0.005)]
+    #[case::a_count_in_a_gap_bills_the_last_listed_tier(&UNSORTED_WITH_A_GAP, 22.5, 0.5, 0.005)]
+    #[case::a_count_below_every_tier_bills_the_last_listed_tier(&UNSORTED_WITH_A_GAP, 0.0, 0.5, 0.005)]
+    #[case::a_price_below_zero_bills_nothing(&[], 10.0, -0.5, 0.0)]
+    #[case::a_price_that_is_not_a_number_bills_nothing(&[], 10.0, f64::NAN, 0.0)]
+    fn a_resolved_row_bills_its_own_query_prices(
+        #[case] tiers: &[ResultTier],
+        #[case] requested_results: f64,
+        #[case] cost_per_query: f64,
+        #[case] expected: f64,
+    ) {
+        let source = TestSource::with_row("exa_ai/search", unit_row(&[(QUERY, 9.0)]));
+        let resolved = SearchQuery {
+            resolved: Some(ResolvedQueryPrices {
+                cost_per_query,
+                tiers: tiers.to_vec(),
+                requested_results,
+            }),
+            ..query(3, None, 0)
+        };
+        assert_eq!(total_of(price(&source, &resolved)), 3.0 * expected);
     }
 
     #[rstest]

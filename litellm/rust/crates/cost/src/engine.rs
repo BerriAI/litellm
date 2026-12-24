@@ -125,6 +125,7 @@ mod parity {
                     .as_f64()
                     .and_then(UnitPrice::new),
                 configured_cost_per_query: None,
+                resolved: None,
             })),
             "rerank" => PriceQuery::Rerank(Box::new(RerankQuery {
                 header,

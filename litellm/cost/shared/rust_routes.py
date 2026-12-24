@@ -194,34 +194,29 @@ def rust_transcription_cost(
     )
 
 
-def rust_search_cost(
-    pricing_model: str, custom_llm_provider: str, number_of_queries: int, max_results: object
+def rust_resolved_search_cost(
+    model: str,
+    custom_llm_provider: str | None,
+    number_of_queries: int,
+    cost_per_query: object,
+    tiers: Sequence[Mapping[str, object]] = (),
+    requested_results: float = 0.0,
 ) -> tuple[float, float] | None:
-    if custom_llm_provider in {"parallel_ai", "litellm_proxy"}:
-        return None
-    # a lowered tier ladder does not keep where its first tier starts, which decides a count below 1
-    if not isinstance(max_results, int) or isinstance(max_results, bool) or max_results < 1:
-        return None
+    """A search billed at the query prices of the row the caller resolved: ``tiers`` is the row's
+    ``tiered_pricing`` as written, read at ``requested_results``, and ``cost_per_query`` the flat price of a row
+    with no tiers. A deployment's own ``input_cost_per_query`` is such a flat price."""
     return _split(
         price_query(
             "search",
-            _header(pricing_model, custom_llm_provider),
-            {"queries": number_of_queries, "max_results": max_results},
-        )
-    )
-
-
-def rust_configured_search_cost(
-    model: str, custom_llm_provider: str | None, number_of_queries: int, cost_per_query: float
-) -> tuple[float, float] | None:
-    """A search on a deployment that sets its own ``input_cost_per_query``, which wins over every row."""
-    if not custom_llm_provider or custom_llm_provider == "parallel_ai":
-        return None
-    return _split(
-        price_query(
-            "search",
-            _header(model, custom_llm_provider),
-            {"queries": number_of_queries, "configured_cost_per_query": cost_per_query},
+            _header(model, custom_llm_provider or ""),
+            {
+                "queries": max(int(number_of_queries), 0),
+                "resolved": {
+                    "cost_per_query": cost_per_query or 0.0,
+                    "tiers": list(tiers),
+                    "requested_results": float(requested_results),
+                },
+            },
         )
     )
 

@@ -25,7 +25,7 @@ from litellm.cost.search.providers.exa_ai import (
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE, NO_HIDDEN_VALUE, SupportsGetWithDefault
 from litellm.cost.shared.model_resolution import configured_search_cost_per_query, raw_cost_map_entry
 from litellm.cost.shared.response_costs import adjusted_stored_cost, model_is_none_error
-from litellm.cost.shared.rust_routes import rust_configured_search_cost, rust_search_cost
+from litellm.cost.shared.rust_routes import rust_resolved_search_cost
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -203,14 +203,6 @@ def search_provider_cost_per_query(
             exa_ai_list_price(base_price, params, _exa_rates(pricing_model), exa_ai_returned_results(search_response)),
             0.0,
         )
-    rust_priced: Final = (
-        rust_search_cost(pricing_model, custom_llm_provider, number_of_queries, params.get("max_results", 10))
-        if custom_llm_provider and not is_exa and not price_fields
-        else None
-    )
-    if rust_priced is not None:
-        return rust_priced
-
     live_price: Final = raw_cost_map_entry(pricing_model) if price_fields else None
     model_info: Final = (
         _QUERY_PRICE.validate_python(live_price)
@@ -223,27 +215,33 @@ def search_provider_cost_per_query(
             exa_ai_list_price(flat_price, params, _exa_rates(pricing_model), exa_ai_returned_results(search_response)),
             0.0,
         )
-    # Check for tiered pricing (e.g., Exa AI based on max_results)
-    tiered_pricing: Final = model_info.get("tiered_pricing")
-    if tiered_pricing and price_fields != frozenset({"input_cost_per_query"}):
-        max_results: Final = exa_ai_requested_results(params) if is_exa else params.get("max_results", 10)
-        if not isinstance(max_results, (int, float)):
-            raise TypeError("max_results must be numeric for tiered search pricing")
+    # a price registered on the flat field alone replaces the row's tiers
+    tiered_pricing: Final = (
+        model_info.get("tiered_pricing") if price_fields != frozenset({"input_cost_per_query"}) else None
+    ) or ()
+    max_results: Final = exa_ai_requested_results(params) if is_exa else params.get("max_results", 10)
+    if tiered_pricing and not isinstance(max_results, (int, float)):
+        raise TypeError("max_results must be numeric for tiered search pricing")
+    priced: Final = rust_resolved_search_cost(
+        pricing_model,
+        custom_llm_provider,
+        1 if is_exa else number_of_queries,
+        flat_price,
+        tiered_pricing,
+        max_results if isinstance(max_results, (int, float)) else 0.0,
+    )
+    if priced is None:
+        raise ValueError(f"the query prices of {pricing_model} could not be read")
+    return priced
 
-        for tier in tiered_pricing:
-            range_min, range_max = tier["max_results_range"]
-            if range_min <= max_results <= range_max:
-                cost_per_query = tier["input_cost_per_query"]
-                break
-        else:
-            # Fallback to highest tier if out of range
-            cost_per_query = tiered_pricing[-1]["input_cost_per_query"]
-    else:
-        # Simple flat rate
-        cost_per_query = float(model_info.get("input_cost_per_query") or 0.0)
 
-    total_cost: Final = (1 if is_exa else number_of_queries) * cost_per_query
-    return (total_cost, 0.0)  # (input_cost, output_cost)
+def _configured_search_cost(
+    model: str, custom_llm_provider: str | None, number_of_queries: int, cost_per_query: float
+) -> tuple[float, float]:
+    priced: Final = rust_resolved_search_cost(model, custom_llm_provider, number_of_queries, cost_per_query)
+    if priced is None:
+        raise ValueError(f"the configured query price of {model} could not be read")
+    return priced
 
 
 def _adds_operator_exa_surcharges(pricing_model: str, price_fields: frozenset[str]) -> bool:
@@ -296,10 +294,7 @@ def _priced_search_cost(
     number_of_queries: Final = 1 if custom_llm_provider == "exa_ai" else _number_of_queries(optional_params)
     search_model: Final = f"{custom_llm_provider}/search" if custom_llm_provider and "/" not in model else model
     query_cost, output_cost = (
-        (
-            rust_configured_search_cost(search_model, custom_llm_provider, number_of_queries, configured_cost_per_query)
-            or (number_of_queries * configured_cost_per_query, 0.0)
-        )
+        _configured_search_cost(search_model, custom_llm_provider, number_of_queries, configured_cost_per_query)
         if configured_cost_per_query is not None
         else search_provider_cost_per_query(
             model=search_model,
