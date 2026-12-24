@@ -27,6 +27,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     ModelCostMapReloaded,
     ModelCostMapReloadUnavailable,
     fetch_registration_document,
+    get_model_cost_map,
     get_model_cost_map_provenance,
     git_blob_id,
     install_model_cost_map,
@@ -156,6 +157,20 @@ def test_shipped_backup_marks_claude_4_6_plus_adaptive_not_4_0():
         "claude-opus-4-5",
     ]:
         assert "supports_adaptive_thinking" not in backup[non_adaptive], non_adaptive
+
+
+def test_a_replaced_backup_file_is_the_local_map_that_serves(monkeypatch: pytest.MonkeyPatch):
+    """Operators overwrite the backup file in their image and set
+    ``LITELLM_LOCAL_MODEL_COST_MAP=True`` for offline pricing, so the map that
+    serves must be that file, not the document compiled into the extension."""
+    body: Final = _document_with(**{"gpt-4o": {"litellm_provider": "openai", "input_cost_per_token": 9.99e-06}})
+    monkeypatch.setattr(GetModelCostMap, "read_local_model_cost_map_bytes", staticmethod(lambda: body))
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
+    rows: Final = get_model_cost_map(url="http://127.0.0.1:9/unused.json")
+
+    assert rows["gpt-4o"]["input_cost_per_token"] == 9.99e-06
+    assert GetModelCostMap.loaded_model_cost_map()["gpt-4o"]["input_cost_per_token"] == 9.99e-06
 
 
 # ---------------------------------------------------------------------------
