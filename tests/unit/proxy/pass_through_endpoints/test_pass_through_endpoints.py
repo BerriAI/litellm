@@ -1257,6 +1257,47 @@ async def test_sync_keeps_serving_a_broken_route_whose_id_changed_in_the_same_sa
 
 
 @pytest.mark.asyncio
+async def test_sync_keeps_serving_a_broken_route_beside_a_working_route_on_the_same_path_with_other_methods(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from starlette.routing import Match
+
+    from litellm.proxy import proxy_server
+
+    reads: Final[dict[str, object]] = {"path": "/sync-split", "target": "http://example.com", "methods": ["GET"]}
+    writes: Final[dict[str, object]] = {**reads, "methods": ["POST"]}
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    try:
+        _registered_pass_through_routes.clear()
+        app: Final = FastAPI()
+        monkeypatch.setattr(proxy_server, "app", app)
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+        monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+        await initialize_pass_through_endpoints([dict(reads), dict(writes)])
+        broken_reads: Final = {**reads, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}
+
+        registry_sizes: Final = []
+        for _ in range(3):
+            await initialize_pass_through_endpoints([dict(broken_reads), dict(writes)])
+            registry_sizes.append(len(_registered_pass_through_routes))
+
+        served_methods: Final = [
+            method
+            for method in ("GET", "POST")
+            if any(
+                route.matches({"type": "http", "path": "/sync-split", "method": method})[0] is Match.FULL
+                for route in app.router.routes
+            )
+        ]
+        assert (served_methods, registry_sizes) == (["GET", "POST"], [2, 2, 2])
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
+@pytest.mark.asyncio
 async def test_sync_does_not_grow_the_registry_when_a_broken_route_shares_its_path_with_a_working_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

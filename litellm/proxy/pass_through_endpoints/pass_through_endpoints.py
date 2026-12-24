@@ -19,6 +19,9 @@ from collections.abc import (
     MutableMapping,
     Sequence,
 )
+from collections.abc import (
+    Set as AbstractSet,
+)
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
 from datetime import datetime
@@ -5225,14 +5228,44 @@ class PassThroughRouteFailure:
     error: Exception
 
 
+def _route_methods(route: _RegisteredPassThroughRoute) -> frozenset[str]:
+    methods: Final = route["methods"]
+    return frozenset(methods) if isinstance(methods, (list, tuple)) else frozenset()
+
+
+def _served_methods(
+    routes: Mapping[str, _RegisteredPassThroughRoute], visited: AbstractSet[str]
+) -> Mapping[tuple[str | None, str], frozenset[str]]:
+    slots: Final = frozenset((route["path"], route["type"]) for key, route in routes.items() if key in visited)
+    return MappingProxyType(
+        {
+            slot: frozenset[str]().union(
+                *(
+                    _route_methods(route)
+                    for key, route in routes.items()
+                    if key in visited and (route["path"], route["type"]) == slot
+                )
+            )
+            for slot in slots
+        }
+    )
+
+
+def _is_served(
+    route: _RegisteredPassThroughRoute, served_methods: Mapping[tuple[str | None, str], frozenset[str]]
+) -> bool:
+    served: Final = served_methods.get((route["path"], route["type"]))
+    return served is not None and _route_methods(route) <= served
+
+
 def _owned_route_keys(
     endpoint: Mapping[str, object] | PassThroughGenericEndpoint,
     registered_routes: Mapping[str, _RegisteredPassThroughRoute],
-    served_paths: frozenset[str | None],
+    served_methods: Mapping[tuple[str | None, str], frozenset[str]],
 ) -> frozenset[str]:
     """
     The registry keys a route that failed to register keeps: those under its id, plus those on its path
-    when nothing registered that path this sync (the route may have been saved under another id, or none).
+    with a method nothing registered there this sync (the route may have been saved under another id, or none).
     """
     endpoint_id, path = (
         (endpoint.id, endpoint.path)
@@ -5243,7 +5276,7 @@ def _owned_route_keys(
         key
         for key, route in registered_routes.items()
         if (endpoint_id is not None and route["endpoint_id"] == endpoint_id)
-        or (route["path"] == path and path not in served_paths)
+        or (route["path"] == path and not _is_served(route, served_methods))
     )
 
 
@@ -5325,12 +5358,10 @@ async def initialize_pass_through_endpoints(
         )
         for endpoint in combined_pass_through_endpoints
     ]
-    served_paths: Final = frozenset(
-        route["path"] for key, route in _registered_pass_through_routes.items() if key in visited_endpoints
-    )
+    served_methods: Final = _served_methods(_registered_pass_through_routes, visited_endpoints)
     kept_route_keys: Final = frozenset(visited_endpoints).union(
         *(
-            _owned_route_keys(endpoint, registered_routes, served_paths)
+            _owned_route_keys(endpoint, registered_routes, served_methods)
             for endpoint, failure in failures
             if failure is not None
         )
