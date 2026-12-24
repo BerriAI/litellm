@@ -1222,7 +1222,8 @@ async def update_credential(
         host_changed: Final = old_host is None or old_host != new_host
         was_claude: Final = _is_claude_code_connection(decrypted_stored_credential)
         same_claude_mode: Final = was_claude and _is_claude_code_connection(decrypted_credential(merged_credential))
-        if not same_claude_mode and (was_claude or not still_per_user or host_changed):
+        same_copilot_host: Final = still_per_user and not host_changed and not was_claude
+        if not same_claude_mode and not same_copilot_host:
             await _purge_user_connections_for_credential(credential_name)
 
         return {"success": True, "message": "Credential updated successfully"}
