@@ -4132,14 +4132,15 @@ async def _execute_mcp_server_tool_call(
         if virtual_tool_result is not None:
             return virtual_tool_result
 
-        # Create a body date for logging
-        body_data: Final = {"name": params.name, "arguments": params.arguments}
         # Set trace/session id from raw_headers so spend logs and logging_obj stay consistent (same as A2A)
         chain_id: Final = get_chain_id_from_headers(raw_headers)
-        if chain_id:
-            body_data["litellm_trace_id"] = chain_id
-            body_data["litellm_session_id"] = chain_id
-            body_data.update(sent_session_kwargs({"metadata": {"headers": raw_headers}}))
+        chain_ids: Final = {
+            "litellm_trace_id": chain_id,
+            "litellm_session_id": chain_id,
+            **sent_session_kwargs({"metadata": {"headers": raw_headers}}),
+        }
+        # Create a body date for logging
+        body_data: Final = {"name": params.name, "arguments": params.arguments, **(chain_ids if chain_id else {})}
 
         request: Final = build_synthetic_mcp_request(
             path="/mcp/tools/call",
