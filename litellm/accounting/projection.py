@@ -22,7 +22,7 @@ from litellm.proxy.route_llm_request import spend_endpoint
 from litellm.proxy.spend_tracking.compression_savings import extract_compression_saved_tokens
 from litellm.proxy.spend_tracking.customer_cache_cost import recorded_customer_cache_cost
 from litellm.proxy.spend_tracking.savings import extract_cache_creation_tokens, extract_cache_read_tokens
-from litellm.types.utils import BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN
+from litellm.types.utils import MODEL_USAGE_INTERNAL_CALL_ORIGINS
 
 _FIELDS: Final = TypeAdapter(dict[str, object])
 _STRINGS: Final = TypeAdapter(tuple[str, ...])
@@ -347,7 +347,7 @@ def _capped(contribution: Contribution) -> Contribution:
 def _model_contributions(row: Mapping[str, object], metadata: Mapping[str, object]) -> tuple[Contribution, ...]:
     date: Final = _date(row)
     origin: Final = metadata.get(INTERNAL_CALL_ORIGIN_METADATA_KEY)
-    if date is None or (origin and origin != BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN):
+    if date is None or (origin and origin not in MODEL_USAGE_INTERNAL_CALL_ORIGINS):
         return ()
     model: Final = _text(row.get("model")) or "unknown"
     caller: Final = not origin

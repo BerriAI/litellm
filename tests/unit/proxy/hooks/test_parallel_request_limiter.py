@@ -12,11 +12,13 @@ from typing import Final
 import pytest
 
 from litellm.caching.caching import DualCache
+from litellm.caching._embedding_router import build_router_embedding_metadata
 from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     REALTIME_SESSION_SLOT_RELEASED_KEY,
     SEMANTIC_CACHE_EMBEDDING_MARKER,
+    SEMANTIC_CACHE_EMBEDDING_MARKER_METADATA_KEY,
     SEMANTIC_CACHE_EMBEDDING_METADATA_KEY,
     USAGE_ONLY_SETTLEMENT_KEY,
 )
@@ -926,15 +928,18 @@ async def test_a_rejected_realtime_attempt_does_not_free_a_slot_it_never_took():
     assert after_socket_close["current_requests"] == 0, after_socket_close
 
 
-def _semantic_cache_embedding_row(api_key: str, flag: object = SEMANTIC_CACHE_EMBEDDING_MARKER) -> dict[str, object]:
+def _semantic_cache_embedding_row(
+    api_key: str, forged_flags: Mapping[str, object] | None = None
+) -> dict[str, object]:
+    request_metadata: Final = {"user_api_key": api_key, "global_max_parallel_requests": 10}
     return {
         "call_type": CallTypes.aembedding.value,
         "litellm_params": {
-            "metadata": {
-                "user_api_key": api_key,
-                "global_max_parallel_requests": 10,
-                SEMANTIC_CACHE_EMBEDDING_METADATA_KEY: flag,
-            }
+            "metadata": (
+                build_router_embedding_metadata({"metadata": request_metadata})
+                if forged_flags is None
+                else {**request_metadata, **forged_flags}
+            )
         },
     }
 
@@ -957,18 +962,18 @@ async def _log_semantic_cache_embedding(
     handler: PROXY_MaxParallelRequestsHandler,
     api_key: str,
     outcome: str,
-    flag: object = SEMANTIC_CACHE_EMBEDDING_MARKER,
+    forged_flags: Mapping[str, object] | None = None,
 ) -> None:
     if outcome == "success":
         await handler.async_log_success_event(
-            kwargs=_semantic_cache_embedding_row(api_key, flag),
+            kwargs=_semantic_cache_embedding_row(api_key, forged_flags),
             response_obj=EmbeddingResponse(usage=Usage(prompt_tokens=9, completion_tokens=0, total_tokens=9)),
             start_time=FROZEN_INSTANT,
             end_time=FROZEN_INSTANT,
         )
         return
     await handler.async_log_failure_event(
-        kwargs={**_semantic_cache_embedding_row(api_key, flag), "exception": TimeoutError("embedding timed out")},
+        kwargs={**_semantic_cache_embedding_row(api_key, forged_flags), "exception": TimeoutError("embedding timed out")},
         response_obj=None,
         start_time=FROZEN_INSTANT,
         end_time=FROZEN_INSTANT,
@@ -1002,9 +1007,19 @@ async def test_a_semantic_cache_embedding_inside_a_request_keeps_that_requests_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "failure"])
-@pytest.mark.parametrize("flag", [True, SEMANTIC_CACHE_EMBEDDING_MARKER.value], ids=["json-true", "marker-string"])
+@pytest.mark.parametrize(
+    "forged_flags",
+    [
+        {SEMANTIC_CACHE_EMBEDDING_METADATA_KEY: True},
+        {
+            SEMANTIC_CACHE_EMBEDDING_METADATA_KEY: True,
+            SEMANTIC_CACHE_EMBEDDING_MARKER_METADATA_KEY: SEMANTIC_CACHE_EMBEDDING_MARKER.value,
+        },
+    ],
+    ids=["json-true", "marker-string"],
+)
 async def test_a_request_whose_metadata_names_the_cache_embedding_flag_still_counts_and_releases(
-    outcome: str, flag: object
+    outcome: str, forged_flags: Mapping[str, object]
 ):
     api_key: Final = hash_token("request-sending-the-cache-embedding-flag")
     handler: Final = PROXY_MaxParallelRequestsHandler(
@@ -1013,7 +1028,7 @@ async def test_a_request_whose_metadata_names_the_cache_embedding_flag_still_cou
     admit: Final = _admit_with_one_parallel_slot(handler, api_key)
 
     await admit()
-    await _log_semantic_cache_embedding(handler, api_key, outcome, flag)
+    await _log_semantic_cache_embedding(handler, api_key, outcome, forged_flags)
 
     assert await handler.internal_usage_cache.async_get_cache(
         key=_minute_bucket(api_key), litellm_parent_otel_span=None

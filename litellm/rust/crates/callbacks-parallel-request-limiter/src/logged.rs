@@ -22,8 +22,9 @@ use crate::{
     state::RateLimitedModel,
 };
 
-/// The one internal call origin that still consumes the caller's token limits.
-const COMPACTION_ORIGIN: &str = "autorouter_compaction";
+/// The internal call origins that still consume the caller's token limits, since the caller's own request makes
+/// them in the foreground.
+const CHARGED_ORIGINS: [&str; 2] = ["autorouter_compaction", "semantic_cache_embedding"];
 
 /// A usage object, by its Python class.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -400,10 +401,14 @@ impl LoggedCall {
             .is_some_and(|call_type| EMBEDDING_CALL_TYPES.contains(&call_type))
     }
 
-    /// Background evaluations are exempt from the caller's token limits; foreground compaction is
-    /// caller traffic and is charged.
+    /// Background evaluations are exempt from the caller's token limits; foreground compaction and
+    /// the semantic cache's embedding are caller traffic and are charged.
     fn exempt(&self) -> bool {
-        json_truthy(&self.origin) && self.origin.as_str() != Some(COMPACTION_ORIGIN)
+        json_truthy(&self.origin)
+            && !self
+                .origin
+                .as_str()
+                .is_some_and(|origin| CHARGED_ORIGINS.contains(&origin))
     }
 
     fn targets(&self) -> TargetFacts {
@@ -754,11 +759,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_unmodeled_response_charges_its_combined_usage() {
+    #[rstest]
+    #[case::compaction("autorouter_compaction")]
+    #[case::semantic_cache_embedding("semantic_cache_embedding")]
+    fn an_unmodeled_response_charges_its_combined_usage(#[case] origin: &str) {
         let call = LoggedCall {
             call_type: Some("_aresponses_websocket".to_owned()),
-            origin: json!("autorouter_compaction"),
+            origin: json!(origin),
             metadata: members(json!({"user_api_key_team_id": "team-a", "session_id": 7})),
             response: LoggedObject::Other,
             combined: LoggedObject::Usage {
@@ -779,6 +786,20 @@ mod tests {
                 cached_tokens: 0,
             })
         );
+    }
+
+    #[test]
+    fn a_background_evaluation_is_exempt_from_the_callers_token_limits() {
+        let call = LoggedCall {
+            call_type: Some("acompletion".to_owned()),
+            origin: json!("shadow_eval_judge"),
+            combined: LoggedObject::Usage {
+                usage: chat(json!({"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7})),
+            },
+            ..LoggedCall::default()
+        };
+        let facts = call.success_facts(&Resolved::default(), TokenRateLimitType::Total, true);
+        assert!(facts.exempt);
     }
 
     #[rstest]

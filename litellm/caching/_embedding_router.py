@@ -17,17 +17,23 @@ from typing import TYPE_CHECKING, Final
 
 import litellm
 from litellm.constants import (
+    INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    KUBERNETES_POD_ROUTING_KEY,
     SEMANTIC_CACHE_EMBEDDING_MARKER,
+    SEMANTIC_CACHE_EMBEDDING_MARKER_METADATA_KEY,
     SEMANTIC_CACHE_EMBEDDING_METADATA_KEY,
     SEMANTIC_CACHE_EMBEDDING_TIMEOUT_SECONDS,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.initialize_dynamic_callback_params import initialize_standard_callback_dynamic_params
 from litellm.litellm_core_utils.internal_call_metadata import (
     IO_TOKEN_RESERVATION_KEYS,
+    MODEL_ACCESS_GROUP_METADATA_KEY,
     SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY,
     SOCKET_TURN_TPM_RESERVATION_ID_KEY,
     without_budget_reservation,
 )
+from litellm.types.utils import SEMANTIC_CACHE_EMBEDDING_CALL_ORIGIN, StandardCallbackDynamicParams
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -37,17 +43,33 @@ _PARENT_CALL_RESERVATION_KEYS: Final = IO_TOKEN_RESERVATION_KEYS | {
     SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY,
 }
 _PARENT_DEPLOYMENT_KEYS: Final = frozenset(
-    {"model_group", "deployment", "model_info", "api_base", "deployment_model_name"}
+    {
+        "model_group",
+        "model_group_alias",
+        "deployment",
+        "model_info",
+        "api_base",
+        "deployment_model_name",
+        KUBERNETES_POD_ROUTING_KEY,
+    }
 )
+_PARENT_ACCESS_GROUP_KEYS: Final = frozenset({MODEL_ACCESS_GROUP_METADATA_KEY})
 _PARENT_GUARDRAIL_RESULT_KEYS: Final = frozenset({"standard_logging_guardrail_information", "applied_guardrails"})
 _PARENT_LOGGING_RECORD_ID_KEYS: Final = frozenset(
     {"generation_id", "id", "run_id", "parent_run_id", "dotted_order", "span_id", "step_id", "gcs_log_id"}
 )
+_PARENT_TRACE_UPDATE_KEYS: Final = frozenset({"update_trace_keys"})
+_PARENT_ROUTING_DECISION_KEYS: Final = frozenset(
+    {"routing_decision", "autorouter_savings", "autorouter_savings_estimate"}
+)
 _PARENT_CALL_ONLY_KEYS: Final = (
     _PARENT_CALL_RESERVATION_KEYS
     | _PARENT_DEPLOYMENT_KEYS
+    | _PARENT_ACCESS_GROUP_KEYS
     | _PARENT_GUARDRAIL_RESULT_KEYS
     | _PARENT_LOGGING_RECORD_ID_KEYS
+    | _PARENT_TRACE_UPDATE_KEYS
+    | _PARENT_ROUTING_DECISION_KEYS
 )
 
 
@@ -74,16 +96,38 @@ def _proxy_stamped_metadata(request_kwargs: Mapping[str, object]) -> Mapping[str
     return as_str_mapping(request_kwargs.get("metadata")) or {}
 
 
+def _auth_without_matched_access_groups(auth: object) -> object:
+    auth_fields: Final = as_str_mapping(auth)
+    if auth_fields is not None:
+        return {k: v for k, v in auth_fields.items() if k != "matched_model_access_groups"}
+    model_copy: Final[object] = getattr(auth, "model_copy", None)
+    if getattr(auth, "matched_model_access_groups", None) is None or not callable(model_copy):
+        return auth
+    return model_copy(update={"matched_model_access_groups": None})
+
+
 def build_router_embedding_metadata(request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
-    """The proxy-stamped request metadata minus the parent call's reservations, deployment, guardrail
-    results and logging record ids, flagged as a cache embedding.
+    """The proxy-stamped request metadata minus the parent call's reservations, deployment, matched access
+    groups, guardrail results, logging record ids and routing decision, marked as the request's own cache
+    embedding sub-call.
 
     ``/v1/messages`` and ``/v1/responses`` stamp ``litellm_metadata`` and leave ``metadata`` to the caller.
     """
     forwarded: Final = without_budget_reservation(_proxy_stamped_metadata(request_kwargs))
-    return {k: v for k, v in forwarded.items() if k not in _PARENT_CALL_ONLY_KEYS} | {
-        SEMANTIC_CACHE_EMBEDDING_METADATA_KEY: SEMANTIC_CACHE_EMBEDDING_MARKER
+    return {
+        k: _auth_without_matched_access_groups(v) if k == "user_api_key_auth" else v
+        for k, v in forwarded.items()
+        if k not in _PARENT_CALL_ONLY_KEYS
+    } | {
+        SEMANTIC_CACHE_EMBEDDING_METADATA_KEY: True,
+        SEMANTIC_CACHE_EMBEDDING_MARKER_METADATA_KEY: SEMANTIC_CACHE_EMBEDDING_MARKER,
+        INTERNAL_CALL_ORIGIN_METADATA_KEY: SEMANTIC_CACHE_EMBEDDING_CALL_ORIGIN,
     }
+
+
+def build_embedding_logging_params(request_kwargs: Mapping[str, object]) -> StandardCallbackDynamicParams:
+    """The request's own logging settings, so the cache embedding logs where and how its request does."""
+    return initialize_standard_callback_dynamic_params(dict(request_kwargs))
 
 
 def resolve_embedding_max_input_tokens(

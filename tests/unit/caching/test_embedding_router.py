@@ -8,8 +8,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import Request
+from pydantic import TypeAdapter
 
 import litellm
+from litellm.accounting.projection import project
+from litellm.accounting.snapshot import build_accounting_payload
 from litellm.caching._embedding_router import (
     build_router_embedding_metadata,
     resolve_embedding_max_input_tokens,
@@ -24,11 +27,21 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY,
     SOCKET_TURN_TPM_RESERVATION_ID_KEY,
 )
-from litellm.litellm_core_utils.litellm_logging import Logging, get_standard_logging_object_payload
+from litellm.litellm_core_utils.litellm_logging import (
+    Logging,
+    get_standard_logging_object_payload,
+    request_model_access_groups_from_litellm_params,
+)
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction
 from litellm.proxy.hooks.parallel_request_limiter_v3 import socket_turn_reservation_id
 from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+from litellm.proxy.proxy_server import proxy_logging_obj
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.proxy.utils import PrismaClient
 from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+from litellm.types.utils import EmbeddingResponse, Usage
 from litellm.utils import get_base_model_from_metadata
 
 AUTHENTICATED_KEY: Final = "hashed-key-a"
@@ -56,12 +69,20 @@ def _proxy_request(path: str) -> MagicMock:
 
 
 async def _proxied_request_kwargs(
-    path: str, body: Mapping[str, object], budget_reservation: dict[str, object] | None = None
+    path: str,
+    body: Mapping[str, object],
+    budget_reservation: dict[str, object] | None = None,
+    matched_model_access_groups: list[str] | None = None,
 ) -> dict[str, object]:
     return await add_litellm_data_to_request(
         data=copy.deepcopy(dict(body)),
         request=_proxy_request(path),
-        user_api_key_dict=UserAPIKeyAuth(api_key=AUTHENTICATED_KEY, team_id="team-a", budget_reservation=budget_reservation),
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key=AUTHENTICATED_KEY,
+            team_id="team-a",
+            budget_reservation=budget_reservation,
+            matched_model_access_groups=matched_model_access_groups,
+        ),
         proxy_config=MagicMock(),
         general_settings={},
         version="test-version",
@@ -78,7 +99,8 @@ def _assert_charged_to_authenticated_key(embedding_metadata: Mapping[str, object
     assert embedding_metadata["user_api_key_hash"] == AUTHENTICATED_KEY
     assert embedding_metadata["user_api_key_team_id"] == "team-a"
     assert FORGED_KEY not in embedding_metadata.values()
-    assert embedding_metadata["semantic-cache-embedding"] is SEMANTIC_CACHE_EMBEDDING_MARKER
+    assert embedding_metadata["semantic-cache-embedding"] is True
+    assert embedding_metadata["semantic-cache-embedding-marker"] is SEMANTIC_CACHE_EMBEDDING_MARKER
 
 
 def test_resolve_returns_router_when_model_is_a_deployment():
@@ -125,10 +147,16 @@ def test_build_metadata_forwards_sdk_metadata_without_a_proxy_stamp():
         "user_api_key": "sk-x",
         "user_api_key_team_id": "team-1",
         "trace_id": "t-1",
-        "semantic-cache-embedding": SEMANTIC_CACHE_EMBEDDING_MARKER,
+        "semantic-cache-embedding": True,
+        "semantic-cache-embedding-marker": SEMANTIC_CACHE_EMBEDDING_MARKER,
+        "internal_call_origin": "semantic_cache_embedding",
     }
     assert metadata == {"user_api_key": "sk-x", "user_api_key_team_id": "team-1", "trace_id": "t-1"}
-    assert build_router_embedding_metadata({"model": "m"}) == {"semantic-cache-embedding": SEMANTIC_CACHE_EMBEDDING_MARKER}
+    assert build_router_embedding_metadata({"model": "m"}) == {
+        "semantic-cache-embedding": True,
+        "semantic-cache-embedding-marker": SEMANTIC_CACHE_EMBEDDING_MARKER,
+        "internal_call_origin": "semantic_cache_embedding",
+    }
 
 
 @pytest.mark.asyncio
@@ -229,6 +257,8 @@ async def test_build_metadata_leaves_the_parent_deployment_to_the_parent(path: s
         "model_info": {"id": "chat-deployment", "base_model": "chat-base-model"},
         "api_base": "https://chat.example",
         "deployment_model_name": "chat-model",
+        "model_group_alias": "chat-alias",
+        "kubernetes_pod_routing": {"pod": "chat-pod"},
     }
     request_kwargs[stamped_bucket] = {**request_kwargs[stamped_bucket], **parent_deployment}
 
@@ -255,6 +285,7 @@ async def test_build_metadata_gives_the_embedding_its_own_logging_records_in_the
         "span_id": "parent-span",
         "step_id": "parent-step",
         "gcs_log_id": "parent-log",
+        "update_trace_keys": ["output"],
     }
     trace_ids: Final = {"trace_id": "shared-trace", "existing_trace_id": "shared-trace", "parent_observation_id": "root"}
     request_kwargs: Final = await _proxied_request_kwargs(path, {**body, stamped_bucket: {**parent_record_ids, **trace_ids}})
@@ -362,6 +393,145 @@ async def test_build_metadata_leaves_the_parent_guardrail_charge_to_the_parent(p
     assert not payload["guardrail_information"]
     assert not payload["metadata"].get("applied_guardrails")
     assert request_kwargs[stamped_bucket]["applied_guardrails"] == ["priced-guardrail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "body"), HTTP_ROUTE_BODIES, ids=HTTP_ROUTE_IDS)
+async def test_build_metadata_leaves_the_parent_routing_decision_and_savings_to_the_parent(
+    path: str, body: Mapping[str, object]
+):
+    request_kwargs: Final = await _proxied_request_kwargs(path, body)
+    stamped_bucket: Final = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
+    routing_decision: Final = {"router_model_name": "auto-router", "routed_model": "gpt-5.4-mini"}
+    request_kwargs[stamped_bucket] = {
+        **request_kwargs[stamped_bucket],
+        "routing_decision": routing_decision,
+        "autorouter_savings": 0.25,
+        "autorouter_savings_estimate": {"version": 1, "status": "estimated", "reason": "uncached_usage"},
+    }
+    now: Final = datetime.datetime.now()
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs={
+            "litellm_call_id": "cache-embedding-call",
+            "model": "text-embedding-3-small",
+            "response_cost": 1.4e-07,
+            "litellm_params": {"metadata": dict(build_router_embedding_metadata(request_kwargs))},
+        },
+        init_response_obj={},
+        start_time=now,
+        end_time=now,
+        logging_obj=Logging(
+            model="text-embedding-3-small",
+            messages=[],
+            stream=False,
+            call_type="aembedding",
+            start_time=0,
+            litellm_call_id="cache-embedding-call",
+            function_id="cache-embedding",
+        ),
+        status="success",
+    )
+
+    assert payload is not None
+    assert payload["metadata"].get("routing_decision") is None
+    assert payload["autorouter_savings"] is None
+    assert payload["autorouter_savings_estimate"] is None
+    assert request_kwargs[stamped_bucket]["routing_decision"] == routing_decision
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "body"), HTTP_ROUTE_BODIES, ids=HTTP_ROUTE_IDS)
+async def test_build_metadata_leaves_the_parent_access_group_debit_to_the_parent(path: str, body: Mapping[str, object]):
+    request_kwargs: Final = await _proxied_request_kwargs(path, body, matched_model_access_groups=["grp"])
+    stamped_bucket: Final = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
+    now: Final = datetime.datetime.now()
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs={
+            "litellm_call_id": "cache-embedding-call",
+            "model": "text-embedding-3-small",
+            "response_cost": 1.4e-07,
+            "litellm_params": {"metadata": dict(build_router_embedding_metadata(request_kwargs))},
+        },
+        init_response_obj={},
+        start_time=now,
+        end_time=now,
+        logging_obj=Logging(
+            model="text-embedding-3-small",
+            messages=[],
+            stream=False,
+            call_type="aembedding",
+            start_time=0,
+            litellm_call_id="cache-embedding-call",
+            function_id="cache-embedding",
+        ),
+        status="success",
+    )
+
+    assert request_model_access_groups_from_litellm_params({"metadata": request_kwargs[stamped_bucket]}) == ("grp",)
+    assert payload is not None
+    assert not payload["request_model_access_groups"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "body"), HTTP_ROUTE_BODIES, ids=HTTP_ROUTE_IDS)
+async def test_a_cache_embedding_row_adds_spend_and_tokens_but_no_request(path: str, body: Mapping[str, object]):
+    request_kwargs: Final = await _proxied_request_kwargs(path, body)
+    started: Final = datetime.datetime(2026, 12, 23, tzinfo=datetime.timezone.utc)
+    payload: Final = get_logging_payload(
+        kwargs={
+            "model": "text-embedding-3-small",
+            "custom_llm_provider": "openai",
+            "call_type": "aembedding",
+            "litellm_call_id": "cache-embedding-call",
+            "litellm_params": {"metadata": dict(build_router_embedding_metadata(request_kwargs))},
+        },
+        response_obj=EmbeddingResponse(
+            model="text-embedding-3-small", usage=Usage(prompt_tokens=8, completion_tokens=0, total_tokens=8)
+        ),
+        start_time=started,
+        end_time=started,
+    )
+    row: Final = {**payload, "spend": 1.6e-07, "request_duration_ms": 25}
+
+    legacy: Final = await DBSpendUpdateWriter()._common_add_spend_log_transaction_to_daily_transaction(
+        row, PrismaClient(database_url="postgresql://unused", proxy_logging_obj=proxy_logging_obj), "team"
+    )
+    projected: Final = project(
+        TypeAdapter(dict[str, object]).validate_json(
+            json.dumps(
+                build_accounting_payload(
+                    row,
+                    entities={"api_key": payload["api_key"], "team": "team-a"},
+                    model_access_groups=(),
+                    windows=(),
+                    router=lambda: None,
+                ),
+                default=str,
+            )
+        )
+    )
+
+    assert legacy is not None
+    assert (legacy["spend"], legacy["prompt_tokens"], legacy["api_requests"], legacy["successful_requests"]) == (
+        pytest.approx(1.6e-07),
+        8,
+        0,
+        0,
+    )
+    team_daily: Final = dict(next(item for item in projected if item.table == "LiteLLM_DailyTeamSpend").increments)
+    assert (team_daily["spend"], team_daily["prompt_tokens"], team_daily["api_requests"]) == (
+        pytest.approx(1.6e-07),
+        8,
+        0,
+    )
+    model_daily: Final = dict(next(item for item in projected if item.table == "LiteLLM_DailyModelUsage").increments)
+    assert model_daily["spend"] == pytest.approx(1.6e-07)
+    model_usage: Final = build_model_usage_transaction(row)
+    assert model_usage is not None
+    assert model_usage.spend == pytest.approx(1.6e-07)
+
 
 def test_resolve_max_input_tokens_prefers_configured_over_deployment():
     router = MagicMock()

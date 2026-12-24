@@ -38,6 +38,7 @@ from litellm.types.semantic_cache import semantic_similarity_override
 from litellm.types.utils import EmbeddingResponse
 
 from ._embedding_router import (
+    build_embedding_logging_params,
     build_router_embedding_metadata,
     resolve_embedding_max_input_tokens,
     resolve_embedding_router,
@@ -259,6 +260,7 @@ class QdrantSemanticCache(BaseCache):
                 input=embedding_input,
                 cache={"no-store": True, "no-cache": True},
                 metadata=build_router_embedding_metadata(request_kwargs),
+                **build_embedding_logging_params(request_kwargs),
                 timeout=self.embedding_timeout,
                 num_retries=0,
             )
@@ -267,6 +269,7 @@ class QdrantSemanticCache(BaseCache):
             input=embedding_input,
             cache={"no-store": True, "no-cache": True},
             metadata=build_router_embedding_metadata(request_kwargs),
+            **build_embedding_logging_params(request_kwargs),
             timeout=self.embedding_timeout,
             num_retries=0,
         )
@@ -288,6 +291,7 @@ class QdrantSemanticCache(BaseCache):
                 input=embedding_input,
                 cache={"no-store": True, "no-cache": True},
                 metadata=build_router_embedding_metadata(request_kwargs),
+                **build_embedding_logging_params(request_kwargs),
                 timeout=self.embedding_timeout,
                 num_retries=0,
             )
@@ -297,6 +301,7 @@ class QdrantSemanticCache(BaseCache):
                 input=embedding_input,
                 cache={"no-store": True, "no-cache": True},
                 metadata=build_router_embedding_metadata(request_kwargs),
+                **build_embedding_logging_params(request_kwargs),
                 timeout=self.embedding_timeout,
                 num_retries=0,
             )

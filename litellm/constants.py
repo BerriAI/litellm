@@ -1868,6 +1868,7 @@ ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY: Final = "_litellm_router_usage_counted
 USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY: Final = "_litellm_usage_based_routing_counted_tokens"
 INTERNAL_CALL_ORIGIN_METADATA_KEY: Final = "internal_call_origin"
 SEMANTIC_CACHE_EMBEDDING_METADATA_KEY: Final = "semantic-cache-embedding"
+SEMANTIC_CACHE_EMBEDDING_MARKER_METADATA_KEY: Final = "semantic-cache-embedding-marker"
 
 
 class SemanticCacheEmbedding(str, Enum):

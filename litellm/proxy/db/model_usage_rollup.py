@@ -20,7 +20,7 @@ from litellm.constants import (
 from litellm.proxy._types import DB_RETRY_SAFE_ERROR_TYPES, SpendLogsPayload
 from litellm.proxy.db.model_insights_tasks import load_model_insight_tasks
 from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL, rollup_lock_timeout_setting
-from litellm.types.utils import BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN
+from litellm.types.utils import MODEL_USAGE_INTERNAL_CALL_ORIGINS
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -117,7 +117,7 @@ def date_from_start_time(start_time: datetime | str) -> str | None:
 def build_model_usage_transaction(payload: SpendLogsPayload) -> ModelUsageTransaction | None:
     date: Final = date_from_start_time(payload["startTime"])
     origin: Final = _internal_call_origin(payload["metadata"])
-    if date is None or (origin and origin != BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN):
+    if date is None or (origin and origin not in MODEL_USAGE_INTERNAL_CALL_ORIGINS):
         return None
     model: Final = payload["model"] or "unknown"
     successful: Final = payload["status"] == "success"
