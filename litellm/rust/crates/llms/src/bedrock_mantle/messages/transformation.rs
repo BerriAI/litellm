@@ -833,9 +833,9 @@ impl MessagesDialect for BedrockMantleMessagesConfig {
     fn logged_params(
         &self,
         params: MessagesOptionalParams,
-        context: &MessagesTransformContext,
+        _context: &MessagesTransformContext,
     ) -> Result<MessagesOptionalParams, Error> {
-        with_logged_tools(params, context)
+        with_logged_tools(params)
     }
 
     fn native_output_fallback(
@@ -1483,7 +1483,9 @@ mod tests {
     #[rstest]
     #[case::bedrock_mantle(&BEDROCK_MANTLE_MESSAGES_CONFIG)]
     #[case::bedrock_mantle_route(&BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG)]
-    fn mantle_logs_the_tools_the_invoke_transform_shapes(#[case] config: &dyn BaseMessagesConfig) {
+    fn mantle_logs_the_tools_the_invoke_transform_shapes_with_their_cache_ttls(
+        #[case] config: &dyn BaseMessagesConfig,
+    ) {
         let request: MessagesRequest = serde_json::from_value(request(
             "claude-test",
             json!({"tools": [{
@@ -1506,7 +1508,7 @@ mod tests {
                 "name": "litellm_unnamed_tool_0",
                 "description": "d",
                 "input_schema": {"type": "object"},
-                "cache_control": {"type": "ephemeral"},
+                "cache_control": {"type": "ephemeral", "ttl": "1h"},
             }])
         );
     }

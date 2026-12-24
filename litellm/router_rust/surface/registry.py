@@ -105,7 +105,10 @@ from litellm.litellm_core_utils.routing_common_utils import (
     team_may_use_deployment,
     warn_on_ignored_model_capability_flags,
     warn_on_ignored_nested_model_info,
+    warn_on_non_bool_bedrock_prompt_cache_ttl,
     warn_on_provider_credential_mismatch,
+    warn_on_unflagged_bedrock_prompt_cache_ttl_price,
+    warn_on_unpriced_bedrock_prompt_cache_ttl,
     with_admin_api_key_secret_reference,
     without_model_capability_flags,
 )
@@ -1663,6 +1666,9 @@ class HostRegistry(HostModelInfo):
             )
             return None
         warn_on_unpriced_bedrock_application_profile(deployment)
+        warn_on_unpriced_bedrock_prompt_cache_ttl(deployment)
+        warn_on_unflagged_bedrock_prompt_cache_ttl_price(deployment)
+        warn_on_non_bool_bedrock_prompt_cache_ttl(deployment)
         for pattern in deployment.litellm_params.tag_regex or []:
             try:
                 re.compile(pattern)
@@ -1708,6 +1714,9 @@ class HostRegistry(HostModelInfo):
             model_name=deployment.model_name, model_info=deployment.model_info.model_dump()
         )
         warn_on_unpriced_bedrock_application_profile(deployment)
+        warn_on_unpriced_bedrock_prompt_cache_ttl(deployment)
+        warn_on_unflagged_bedrock_prompt_cache_ttl_price(deployment)
+        warn_on_non_bool_bedrock_prompt_cache_ttl(deployment)
         served: Final = with_admin_api_key_secret_reference(without_model_capability_flags(deployment))
         build.pending = served  # rebind-ok: the build's state, which each step advances
         build.stored = served.to_json(exclude_none=True)  # rebind-ok: the build's state, which each step advances

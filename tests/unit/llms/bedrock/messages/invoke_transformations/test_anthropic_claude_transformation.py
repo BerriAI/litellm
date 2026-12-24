@@ -1,7 +1,7 @@
 import copy
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Final
@@ -34,7 +34,12 @@ from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_trans
     AmazonAnthropicClaudeMessagesConfig,
 )
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
-from tests.unit.conftest import write_cost_map_field
+from tests.unit.conftest import (
+    BEDROCK_TTL_PROBE,
+    ONE_HOUR_CACHE_WRITE_PRICE,
+    REGIONAL_ROW_TTL_VERDICTS,
+    write_cost_map_field,
+)
 
 REASONING_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
 
@@ -67,12 +72,12 @@ def test_remove_ttl_from_cache_control():
         ]
     }
 
-    cfg._remove_ttl_from_cache_control(request)
+    sanitized: Final = cfg._remove_ttl_from_cache_control(request)
 
     # Verify ttl is removed but cache_control remains
-    assert "cache_control" in request["messages"][0]["content"][0]
-    assert "ttl" not in request["messages"][0]["content"][0]["cache_control"]
-    assert request["messages"][0]["content"][0]["cache_control"]["type"] == "ephemeral"
+    assert "cache_control" in sanitized["messages"][0]["content"][0]
+    assert "ttl" not in sanitized["messages"][0]["content"][0]["cache_control"]
+    assert sanitized["messages"][0]["content"][0]["cache_control"]["type"] == "ephemeral"
 
     # Test case 2: Message with multiple content items
     request2 = {
@@ -95,10 +100,10 @@ def test_remove_ttl_from_cache_control():
         ]
     }
 
-    cfg._remove_ttl_from_cache_control(request2)
+    sanitized2: Final = cfg._remove_ttl_from_cache_control(request2)
 
     # Verify ttl is removed from all items
-    for item in request2["messages"][0]["content"]:
+    for item in sanitized2["messages"][0]["content"]:
         if "cache_control" in item:
             assert "ttl" not in item["cache_control"]
 
@@ -118,20 +123,18 @@ def test_remove_ttl_from_cache_control():
         ]
     }
 
-    cfg._remove_ttl_from_cache_control(request3)
+    sanitized3: Final = cfg._remove_ttl_from_cache_control(request3)
 
     # Verify cache_control is unchanged
-    assert request3["messages"][0]["content"][0]["cache_control"]["type"] == "ephemeral"
+    assert sanitized3["messages"][0]["content"][0]["cache_control"]["type"] == "ephemeral"
 
     # Test case 4: Empty messages (should not raise error)
     request4 = {"messages": []}
-    cfg._remove_ttl_from_cache_control(request4)
-    assert request4 == {"messages": []}
+    assert cfg._remove_ttl_from_cache_control(request4) == {"messages": []}
 
     # Test case 5: Request without messages key (should not raise error)
     request5 = {}
-    cfg._remove_ttl_from_cache_control(request5)
-    assert request5 == {}
+    assert cfg._remove_ttl_from_cache_control(request5) == {}
 
 
 def test_normalize_custom_field_on_tools():
@@ -477,15 +480,15 @@ def test_remove_ttl_from_cache_control_processes_tools(local_model_cost_map):
         "messages": [],
     }
 
-    cfg._remove_ttl_from_cache_control(request, model="anthropic.claude-3-5-sonnet-20241022-v2:0")
+    sanitized: Final = cfg._remove_ttl_from_cache_control(request, model="anthropic.claude-3-5-sonnet-20241022-v2:0")
 
     # Tool ttl should be stripped
-    assert "ttl" not in request["tools"][0]["cache_control"]
-    assert request["tools"][0]["cache_control"]["type"] == "ephemeral"
+    assert "ttl" not in sanitized["tools"][0]["cache_control"]
+    assert sanitized["tools"][0]["cache_control"]["type"] == "ephemeral"
     # Tool without cache_control should be unchanged
-    assert "cache_control" not in request["tools"][1]
+    assert "cache_control" not in sanitized["tools"][1]
     # System ttl should also be stripped
-    assert "ttl" not in request["system"][0]["cache_control"]
+    assert "ttl" not in sanitized["system"][0]["cache_control"]
 
 
 def test_remove_ttl_from_cache_control_preserves_tools_ttl_for_claude_4_5(local_model_cost_map):
@@ -513,11 +516,188 @@ def test_remove_ttl_from_cache_control_preserves_tools_ttl_for_claude_4_5(local_
         ],
     }
 
-    cfg._remove_ttl_from_cache_control(request, model="us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+    sanitized: Final = cfg._remove_ttl_from_cache_control(request, model="us.anthropic.claude-sonnet-4-5-20250929-v1:0")
 
     # Both tools and system should preserve ttl for Claude 4.5
-    assert request["tools"][0]["cache_control"]["ttl"] == "1h"
-    assert request["system"][0]["cache_control"]["ttl"] == "1h"
+    assert sanitized["tools"][0]["cache_control"]["ttl"] == "1h"
+    assert sanitized["system"][0]["cache_control"]["ttl"] == "1h"
+
+
+_HOUR: Final = {"type": "ephemeral", "ttl": "1h"}
+_FIVE_MINUTES: Final = {"type": "ephemeral", "ttl": "5m"}
+_UNTIMED: Final = {"type": "ephemeral"}
+_KEPT_TTLS: Final = (_HOUR, _HOUR, _FIVE_MINUTES, _UNTIMED, _UNTIMED, _HOUR, _HOUR)
+_STRIPPED_TTLS: Final = (_UNTIMED,) * 7
+_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
+
+
+@pytest.mark.parametrize(
+    ("model_info", "map_rows", "sent"),
+    [
+        pytest.param(dict(ONE_HOUR_CACHE_WRITE_PRICE), {}, _STRIPPED_TTLS, id="deployment-hour-price-alone"),
+        pytest.param({_TTL_FLAG: True}, {}, _KEPT_TTLS, id="deployment-declares-support"),
+        pytest.param(
+            {_TTL_FLAG: False, **ONE_HOUR_CACHE_WRITE_PRICE},
+            {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE},
+            _STRIPPED_TTLS,
+            id="deployment-declares-none-over-the-map-price",
+        ),
+        pytest.param(None, {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE}, _KEPT_TTLS, id="map-prices-the-hour"),
+        pytest.param(None, {BEDROCK_TTL_PROBE: {_TTL_FLAG: True}}, _KEPT_TTLS, id="map-flag-without-price"),
+        pytest.param(
+            None,
+            {BEDROCK_TTL_PROBE: {_TTL_FLAG: False, **ONE_HOUR_CACHE_WRITE_PRICE}},
+            _STRIPPED_TTLS,
+            id="map-flag-off-over-its-price",
+        ),
+        pytest.param(None, {}, _STRIPPED_TTLS, id="neither"),
+    ],
+)
+def test_bedrock_invoke_keeps_cache_ttls_where_the_deployment_or_the_map_supports_them(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    model_info: Mapping[str, object] | None,
+    map_rows: Mapping[str, Mapping[str, object]],
+    sent: tuple[object, ...],
+) -> None:
+    from litellm.types.router import GenericLiteLLMParams
+
+    map_bedrock_rows(map_rows)
+
+    body: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=f"us.{BEDROCK_TTL_PROBE}",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Hello", "cache_control": dict(_FIVE_MINUTES)},
+                    {"type": "text", "text": "again", "cache_control": dict(_UNTIMED)},
+                    {"type": "text", "text": "later", "cache_control": {"type": "ephemeral", "ttl": "2h"}},
+                ],
+            },
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}]},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "cache_control": dict(_HOUR),
+                        "content": [{"type": "text", "text": "Sunny", "cache_control": {**_HOUR, "scope": "global"}}],
+                    }
+                ],
+            },
+        ],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 64,
+            "system": [{"type": "text", "text": "You are terse.", "cache_control": dict(_HOUR)}],
+            "tools": [
+                {"name": "lookup", "input_schema": {"type": "object"}, "cache_control": {**_HOUR, "scope": "global"}}
+            ],
+        },
+        litellm_params=GenericLiteLLMParams(model_info=None if model_info is None else dict(model_info)),
+        headers={},
+    )
+
+    [tool_result] = body["messages"][2]["content"]
+    blocks: Final = (
+        *body["tools"],
+        *body["system"],
+        *body["messages"][0]["content"],
+        tool_result,
+        *tool_result["content"],
+    )
+    assert tuple(block.get("cache_control") for block in blocks) == sent
+
+
+@pytest.mark.parametrize(("map_rows", "kept"), REGIONAL_ROW_TTL_VERDICTS)
+def test_bedrock_invoke_route_reads_the_regional_row_before_the_base_row(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    map_rows: Mapping[str, Mapping[str, object]],
+    kept: bool,
+) -> None:
+    from litellm.types.router import GenericLiteLLMParams
+
+    map_bedrock_rows(map_rows)
+
+    body: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=f"invoke/us.{BEDROCK_TTL_PROBE}",
+        messages=[{"role": "user", "content": [{"type": "text", "text": "Hello", "cache_control": dict(_HOUR)}]}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 64,
+            "system": [{"type": "text", "text": "You are terse.", "cache_control": dict(_HOUR)}],
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    sent: Final = _HOUR if kept else _UNTIMED
+    assert (body["system"][0]["cache_control"], body["messages"][0]["content"][0]["cache_control"]) == (sent, sent)
+
+
+_TTL_PROBE_REPLY: Final = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": BEDROCK_TTL_PROBE,
+    "content": [{"type": "text", "text": "ok"}],
+    "stop_reason": "end_turn",
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+
+
+def _sent_tool_system_and_message_cache_controls(request: httpx.Request) -> tuple[object, ...]:
+    body: Final = REASONING_BODY_ADAPTER.validate_json(request.content)
+    return (
+        body["tools"][0]["cache_control"],
+        body["system"][0]["cache_control"],
+        body["messages"][0]["content"][0]["cache_control"],
+    )
+
+
+async def test_a_router_retry_on_a_bedrock_deployment_that_takes_ttls_sends_the_callers_ttls_after_one_that_drops_them(
+    respx_mock: respx.Router,
+    monkeypatch: pytest.MonkeyPatch,
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    map_bedrock_rows({BEDROCK_TTL_PROBE: {}, f"us.{BEDROCK_TTL_PROBE}": {}})
+    upstream: Final = respx_mock.post(url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/.*").mock(
+        side_effect=[
+            httpx.Response(429, json={"message": "Too many requests, please wait before trying again."}),
+            httpx.Response(200, json=_TTL_PROBE_REPLY),
+        ]
+    )
+    deployment: Final = {
+        "model": f"bedrock/invoke/us.{BEDROCK_TTL_PROBE}",
+        "api_key": "test-bedrock-api-key",
+        "aws_region_name": "us-east-1",
+    }
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "claude-ttl", "litellm_params": {**deployment, "order": 1}, "model_info": {"id": "drops"}},
+            {
+                "model_name": "claude-ttl",
+                "litellm_params": {**deployment, "order": 2},
+                "model_info": {"id": "keeps", _TTL_FLAG: True},
+            },
+        ],
+        num_retries=0,
+    )
+    tools: Final = [{"name": "lookup", "input_schema": {"type": "object"}, "cache_control": dict(_HOUR)}]
+    system: Final = [{"type": "text", "text": "You are terse.", "cache_control": dict(_HOUR)}]
+    messages: Final = [{"role": "user", "content": [{"type": "text", "text": "Hello", "cache_control": dict(_HOUR)}]}]
+    sent: Final = copy.deepcopy((tools, system, messages))
+
+    response: Final = await router.aanthropic_messages(
+        model="claude-ttl", messages=messages, system=system, tools=tools, max_tokens=64
+    )
+
+    assert response["content"] == _TTL_PROBE_REPLY["content"]
+    assert [_sent_tool_system_and_message_cache_controls(call.request) for call in upstream.calls] == [
+        (_UNTIMED, _UNTIMED, _UNTIMED),
+        (_HOUR, _HOUR, _HOUR),
+    ]
+    assert (tools, system, messages) == sent
 
 
 def test_remove_scope_from_cache_control():
@@ -554,15 +734,15 @@ def test_remove_scope_from_cache_control():
         ],
     }
 
-    cfg._remove_ttl_from_cache_control(request)
+    sanitized: Final = cfg._remove_ttl_from_cache_control(request)
 
     # Verify scope is removed from system
-    assert "scope" not in request["system"][0]["cache_control"]
-    assert request["system"][0]["cache_control"]["type"] == "ephemeral"
+    assert "scope" not in sanitized["system"][0]["cache_control"]
+    assert sanitized["system"][0]["cache_control"]["type"] == "ephemeral"
 
     # Verify scope is removed from messages
-    assert "scope" not in request["messages"][0]["content"][0]["cache_control"]
-    assert request["messages"][0]["content"][0]["cache_control"]["type"] == "ephemeral"
+    assert "scope" not in sanitized["messages"][0]["content"][0]["cache_control"]
+    assert sanitized["messages"][0]["content"][0]["cache_control"]["type"] == "ephemeral"
 
 
 def test_bedrock_messages_strips_output_config():

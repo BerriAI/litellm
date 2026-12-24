@@ -33,6 +33,7 @@ const OUTPUT_CONFIG: &str = "supports_output_config";
 const PER_TURN_CONTROL: &str = "supports_per_turn_control";
 const PER_TURN_EFFORT: &str = "supports_per_turn_effort";
 const SERVER_SIDE_FALLBACK: &str = "supports_server_side_fallback";
+const PROMPT_CACHE_TTL: &str = "bedrock_supports_prompt_cache_ttl";
 const PROMPT_CACHE_TTL_PRICE: &str = "cache_creation_input_token_cost_above_1hr";
 const BACKSTOP_PREFIXES: [&str; 4] = [
     "bedrock/converse/",
@@ -233,11 +234,14 @@ pub fn bedrock_model_capabilities(
             .and_then(|info| info.get("bedrock_output_config_effort_ceiling"))
             .and_then(|ceiling| EffortLevel::deserialize(ceiling).ok()),
         supports_output_config: probe.factory(OUTPUT_CONFIG),
-        supports_prompt_cache_ttl: [model, bedrock_base_model(model)].iter().any(|name| {
-            catalog
-                .get(name)
-                .and_then(|fields| fields.get(PROMPT_CACHE_TTL_PRICE))
-                .is_some_and(|price| !price.is_null())
+        supports_prompt_cache_ttl: declared(PROMPT_CACHE_TTL).unwrap_or_else(|| {
+            [
+                strip_bedrock_routing_prefix(model),
+                bedrock_base_model(model),
+            ]
+            .iter()
+            .find_map(|name| catalog.get(name).and_then(prompt_cache_ttl_verdict))
+            .unwrap_or(false)
         }),
         supports_tool_search: probe.supports("supports_tool_search"),
         supports_per_turn_control: declared(PER_TURN_CONTROL)
@@ -262,6 +266,19 @@ pub fn bedrock_model_capabilities(
         },
         ..BedrockCapabilities::default()
     }
+}
+
+/// A cost map row's verdict on Bedrock taking a `ttl` on prompt `cache_control`: its
+/// `bedrock_supports_prompt_cache_ttl` when that is a bool, else yes when it prices the 1h cache
+/// write, else none, so the next row decides. A deployment's `model_info` decides only through the
+/// bool, which `declared` reads.
+fn prompt_cache_ttl_verdict(fields: &Fields) -> Option<bool> {
+    flag(Some(fields), PROMPT_CACHE_TTL).or_else(|| {
+        fields
+            .get(PROMPT_CACHE_TTL_PRICE)
+            .is_some_and(|price| !price.is_null())
+            .then_some(true)
+    })
 }
 
 fn bedrock_model(model: &str) -> &str {
@@ -472,11 +489,11 @@ fn normalized_names(name: &str) -> [String; 6] {
 mod tests {
     use litellm_model_catalog::{BUNDLED_REGISTRY, Catalog};
     use rstest::{fixture, rstest};
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     use super::{
         anthropic_model_capabilities, bedrock_model_capabilities, messages_route_capabilities,
-        native_output_by_default,
+        native_output_by_default, prompt_cache_ttl_verdict,
     };
     use crate::base_llm::messages::context::{BedrockCapabilities, NativeOutputSupport};
     use litellm_llms_types::formats::messages::EffortLevel;
@@ -993,6 +1010,107 @@ mod tests {
         assert_eq!(
             bedrock_model_capabilities(&bundled, model, None, &lookup)
                 .supports_server_side_fallback,
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::declared_on(json!({"bedrock_supports_prompt_cache_ttl": true}), Some(true))]
+    #[case::declared_off_over_the_hour_price(
+        json!({"bedrock_supports_prompt_cache_ttl": false, "cache_creation_input_token_cost_above_1hr": 6e-06}),
+        Some(false)
+    )]
+    #[case::hour_price(json!({"cache_creation_input_token_cost_above_1hr": 6e-06}), Some(true))]
+    #[case::null_hour_price(json!({"cache_creation_input_token_cost_above_1hr": null}), None)]
+    #[case::non_bool_flag_reads_the_hour_price(
+        json!({"bedrock_supports_prompt_cache_ttl": "false", "cache_creation_input_token_cost_above_1hr": 6e-06}),
+        Some(true)
+    )]
+    #[case::silent(json!({"cache_creation_input_token_cost": 3.75e-06}), None)]
+    fn prompt_cache_ttl_verdict_reads_the_flag_then_the_hour_price(
+        #[case] fields: Value,
+        #[case] expected: Option<bool>,
+    ) {
+        assert_eq!(
+            prompt_cache_ttl_verdict(fields.as_object().expect("an object")),
+            expected
+        );
+    }
+
+    const TTL_CATALOG: &str = r#"{
+        "anthropic.claude-ttl-probe-9": {
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+            "cache_creation_input_token_cost_above_1hr": 6e-06
+        },
+        "anthropic.claude-ttl-flagged-9": {"litellm_provider": "bedrock", "mode": "chat", "bedrock_supports_prompt_cache_ttl": true},
+        "eu.anthropic.claude-ttl-probe-9": {"litellm_provider": "bedrock", "mode": "chat", "cache_creation_input_token_cost": 3.75e-06},
+        "us.anthropic.claude-ttl-probe-9": {"litellm_provider": "bedrock", "mode": "chat", "bedrock_supports_prompt_cache_ttl": false},
+        "us.anthropic.claude-ttl-regional-9": {"litellm_provider": "bedrock", "mode": "chat", "bedrock_supports_prompt_cache_ttl": true},
+        "eu.anthropic.claude-ttl-regional-9": {
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+            "cache_creation_input_token_cost_above_1hr": 6e-06
+        }
+    }"#;
+
+    #[rstest]
+    #[case::unmapped("bedrock/invoke/us.anthropic.claude-ttl-unmapped-9", None, false)]
+    #[case::unmapped_declared_on(
+        "bedrock/invoke/us.anthropic.claude-ttl-unmapped-9",
+        Some(true),
+        true
+    )]
+    #[case::hour_price("bedrock/anthropic.claude-ttl-probe-9", None, true)]
+    #[case::hour_price_declared_off("bedrock/anthropic.claude-ttl-probe-9", Some(false), false)]
+    #[case::flag_without_price("bedrock/invoke/anthropic.claude-ttl-flagged-9", None, true)]
+    #[case::declared_off_wins_over_the_row_flag(
+        "bedrock/invoke/anthropic.claude-ttl-flagged-9",
+        Some(false),
+        false
+    )]
+    #[case::silent_regional_row_reads_its_base(
+        "bedrock/eu.anthropic.claude-ttl-probe-9",
+        None,
+        true
+    )]
+    #[case::regional_flag_off_wins_over_the_base_price(
+        "bedrock/us.anthropic.claude-ttl-probe-9",
+        None,
+        false
+    )]
+    #[case::declared_on_wins_over_the_regional_flag(
+        "bedrock/us.anthropic.claude-ttl-probe-9",
+        Some(true),
+        true
+    )]
+    #[case::routed_regional_flag_off_wins_over_the_base_price(
+        "bedrock/invoke/us.anthropic.claude-ttl-probe-9",
+        None,
+        false
+    )]
+    #[case::routed_regional_flag_on_without_a_base_row(
+        "bedrock/invoke/us.anthropic.claude-ttl-regional-9",
+        None,
+        true
+    )]
+    #[case::routed_regional_hour_price_without_a_base_row(
+        "bedrock/converse/eu.anthropic.claude-ttl-regional-9",
+        None,
+        true
+    )]
+    fn prompt_cache_ttl_reads_the_deployment_verdict_then_the_first_row_with_one(
+        #[case] model: &str,
+        #[case] declared: Option<bool>,
+        #[case] expected: bool,
+    ) {
+        let catalog = Catalog::parse(TTL_CATALOG.as_bytes()).unwrap().value;
+        let lookup = |capability: &str| {
+            declared.filter(|_| capability == "bedrock_supports_prompt_cache_ttl")
+        };
+
+        assert_eq!(
+            bedrock_model_capabilities(&catalog, model, None, &lookup).supports_prompt_cache_ttl,
             expected
         );
     }

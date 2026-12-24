@@ -390,18 +390,12 @@ def _raise_provider_refusal(refusal: AnthropicError, request: Mapping[str, objec
         raise
 
 
-def _shape_bedrock_tools(tools: object, model: str) -> None:
-    """Python's Bedrock invoke transform shapes the caller's own tool dicts in place, so its logs show them shaped."""
+def _shape_bedrock_tools(tools: object) -> None:
+    """Python's Bedrock invoke transform shapes the caller's own tool dicts in place, so its logs show them shaped.
+    It drops the cache_control fields Bedrock refuses only on copies, so those stay on the caller's tools here too."""
     if not isinstance(tools, list):
         return
-    from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
-        AmazonAnthropicClaudeMessagesConfig,
-    )
-
     body: Final[dict[str, object]] = {"tools": tools}  # mutable-ok: the Bedrock transform helpers shape it in place
-    AmazonAnthropicClaudeMessagesConfig()._remove_ttl_from_cache_control(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the transform's own in-place step
-        anthropic_messages_request=body, model=model
-    )
     normalize_custom_field_on_tools(body)
     normalize_tool_input_schema_types_for_bedrock_invoke(body)
     ensure_bedrock_anthropic_messages_tool_names(body)
@@ -414,7 +408,7 @@ def body_params(
     own tool dicts in place."""
     fields: Final = _with_native_advisor_models(_body_fields(request), request)
     if shapes_invoke_tools:
-        _shape_bedrock_tools(fields.get("tools"), str(request["model"]).removeprefix("bedrock/"))
+        _shape_bedrock_tools(fields.get("tools"))
     if not detectors.cache_control_injection(NativeCall(args=(), kwargs=request, base={})):
         return {**fields, "messages": request["messages"]} if hooked else fields
     messages, system, tools = _prompt_cached(request, asynchronous, hooked)

@@ -30,11 +30,12 @@ from litellm.llms.bedrock.common_utils import (
     strip_bedrock_routing_prefix,
     strip_bedrock_throughput_suffix,
 )
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from litellm import completion
 from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
 from litellm.utils import bedrock_native_output_default
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
+from tests.unit.conftest import BEDROCK_TTL_PROBE, ONE_HOUR_CACHE_WRITE_PRICE
 from unittest.mock import patch
 
 # --------------------------------------------------------------------------- #
@@ -492,6 +493,140 @@ def test_bedrock_converse_resolves_tool_schema_defs_falls_back_to_the_name_for_a
     model: str, expected: bool
 ) -> None:
     assert bedrock_converse_resolves_tool_schema_defs(model) is expected
+
+
+_CONFIGURED_TTL_MODEL: Final = "anthropic.claude-ttl-configured-9"
+
+
+@pytest.mark.parametrize(
+    ("rows", "model_info", "deployment_model", "expected"),
+    [
+        pytest.param({}, None, None, False, id="no-verdict-anywhere"),
+        pytest.param({}, {"bedrock_supports_prompt_cache_ttl": True}, None, True, id="deployment-declares-support"),
+        pytest.param({}, dict(ONE_HOUR_CACHE_WRITE_PRICE), None, False, id="deployment-hour-price-is-silent"),
+        pytest.param(
+            {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE},
+            {"bedrock_supports_prompt_cache_ttl": False},
+            None,
+            False,
+            id="deployment-declares-none-over-the-map-price",
+        ),
+        pytest.param(
+            {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE},
+            {"bedrock_supports_prompt_cache_ttl": "false"},
+            None,
+            True,
+            id="non-bool-deployment-flag-is-silent",
+        ),
+        pytest.param(
+            {
+                f"us.{BEDROCK_TTL_PROBE}": {"bedrock_supports_prompt_cache_ttl": False},
+                BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE,
+            },
+            None,
+            None,
+            False,
+            id="model-row-declares-none-over-the-base-price",
+        ),
+        pytest.param(
+            {BEDROCK_TTL_PROBE: {"bedrock_supports_prompt_cache_ttl": True}},
+            None,
+            None,
+            True,
+            id="base-row-flag-without-price",
+        ),
+        pytest.param(
+            {BEDROCK_TTL_PROBE: {"bedrock_supports_prompt_cache_ttl": False, **ONE_HOUR_CACHE_WRITE_PRICE}},
+            None,
+            None,
+            False,
+            id="row-flag-off-over-its-own-price",
+        ),
+        pytest.param(
+            {BEDROCK_TTL_PROBE: {"bedrock_supports_prompt_cache_ttl": False}},
+            dict(ONE_HOUR_CACHE_WRITE_PRICE),
+            None,
+            False,
+            id="deployment-hour-price-leaves-it-to-the-map",
+        ),
+        pytest.param(
+            {_CONFIGURED_TTL_MODEL: ONE_HOUR_CACHE_WRITE_PRICE},
+            None,
+            _CONFIGURED_TTL_MODEL,
+            True,
+            id="configured-model-row-decides-when-the-model-rows-are-silent",
+        ),
+        pytest.param(
+            {
+                BEDROCK_TTL_PROBE: {"bedrock_supports_prompt_cache_ttl": False},
+                _CONFIGURED_TTL_MODEL: ONE_HOUR_CACHE_WRITE_PRICE,
+            },
+            None,
+            _CONFIGURED_TTL_MODEL,
+            False,
+            id="model-rows-decide-before-the-configured-model",
+        ),
+    ],
+)
+def test_bedrock_cache_point_ttl_support_takes_the_deployment_verdict_then_the_first_map_row_with_one(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    rows: Mapping[str, Mapping[str, object]],
+    model_info: Mapping[str, object] | None,
+    deployment_model: str | None,
+    expected: bool,
+) -> None:
+    from litellm.llms.bedrock.common_utils import bedrock_cache_point_ttl_supported
+
+    map_bedrock_rows(rows)
+
+    assert bedrock_cache_point_ttl_supported(f"us.{BEDROCK_TTL_PROBE}", deployment_model, model_info) is expected
+
+
+def test_with_bedrock_cache_controls_rewrites_copies_and_keeps_the_callers_request_and_its_non_block_entries() -> None:
+    from litellm.llms.bedrock.common_utils import with_bedrock_cache_controls
+
+    hour: Final = {"type": "ephemeral", "ttl": "1h"}
+    request: Final = {
+        "tools": [{"name": "lookup", "cache_control": dict(hour)}, {"name": "plain"}],
+        "system": ["You are terse.", {"type": "text", "text": "Be brief.", "cache_control": dict(hour)}],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [{"type": "text", "text": "Sunny", "cache_control": dict(hour)}],
+                    }
+                ],
+            }
+        ],
+        "max_tokens": 8,
+    }
+    as_sent: Final = json.loads(json.dumps(request))
+
+    rewritten: Final = with_bedrock_cache_controls(
+        request, lambda cache_control: {key: value for key, value in cache_control.items() if key != "ttl"}
+    )
+
+    assert rewritten == {
+        "tools": [{"name": "lookup", "cache_control": {"type": "ephemeral"}}, {"name": "plain"}],
+        "system": ["You are terse.", {"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}}],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [{"type": "text", "text": "Sunny", "cache_control": {"type": "ephemeral"}}],
+                    }
+                ],
+            }
+        ],
+        "max_tokens": 8,
+    }
+    assert request == as_sent
 
 
 def test_deprecated_is_claude_4_5_on_bedrock_warns_and_matches_new_name(monkeypatch):

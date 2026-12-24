@@ -1,8 +1,9 @@
+import functools
 from collections.abc import Mapping, MutableMapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast, overload
 
 import httpx
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
@@ -51,6 +52,7 @@ from litellm.llms.bedrock.common_utils import (
     strip_unsupported_bedrock_invoke_output_config_keys,
     supports_bedrock_prompt_cache_ttl,
     tools_without_eager_input_streaming,
+    with_bedrock_cache_controls,
 )
 from litellm.types.llms.anthropic import (
     ANTHROPIC_BETA_HEADER_VALUES,
@@ -71,6 +73,15 @@ else:
 
 _MODEL_INFO: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 _MESSAGE_LIST: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+_SCOPE: Final = frozenset({"scope"})
+_SCOPE_AND_TTL: Final = frozenset({"scope", "ttl"})
+
+
+def _bedrock_cache_control(cache_control: Mapping[str, object], keeps_ttl: bool) -> Mapping[str, object]:
+    dropped: Final = _SCOPE if keeps_ttl and cache_control.get("ttl") in ("5m", "1h") else _SCOPE_AND_TTL
+    if dropped.isdisjoint(cache_control):
+        return cache_control
+    return {key: value for key, value in cache_control.items() if key not in dropped}
 
 
 class AmazonAnthropicClaudeMessagesConfig(
@@ -186,64 +197,47 @@ class AmazonAnthropicClaudeMessagesConfig(
             stream=stream,
         )
 
+    @overload
     def _remove_ttl_from_cache_control(
-        self, anthropic_messages_request: Mapping[str, object], model: str | None = None
-    ) -> None:
+        self,
+        anthropic_messages_request: Mapping[str, JsonValue],
+        model: str | None = None,
+        model_info: Mapping[str, object] | None = None,
+    ) -> Mapping[str, JsonValue]: ...
+
+    @overload
+    def _remove_ttl_from_cache_control(
+        self,
+        anthropic_messages_request: Mapping[str, object],
+        model: str | None = None,
+        model_info: Mapping[str, object] | None = None,
+    ) -> Mapping[str, object]: ...
+
+    def _remove_ttl_from_cache_control(
+        self,
+        anthropic_messages_request: Mapping[str, object],
+        model: str | None = None,
+        model_info: Mapping[str, object] | None = None,
+    ) -> Mapping[str, object]:
         """
-        Remove unsupported fields from cache_control for Bedrock.
+        The request with only the cache_control fields Bedrock supports, on copies of the blocks whose control
+        changes, so the caller's own tools, system and messages keep theirs.
 
         Bedrock only supports `type` and `ttl` in cache_control. It does NOT support:
         - `scope` (e.g., "global") - always removed
-        - `ttl` - removed for older models; Claude 4.5+ supports "5m" and "1h"
+        - `ttl` - "5m" and "1h" kept where `supports_bedrock_prompt_cache_ttl` says the model takes them, else removed
 
-        Processes `tools`, `system`, and `messages` content blocks.
+        Processes `tools`, `system`, `messages` content blocks and the blocks inside each `tool_result`.
 
         Args:
-            anthropic_messages_request: The request dictionary to modify in-place
+            anthropic_messages_request: The request, left unchanged
             model: The model name to check if it supports ttl
+            model_info: The deployment's model_info, whose bedrock_supports_prompt_cache_ttl bool wins over the cost map
         """
-        supports_ttl = False
-        if model:
-            supports_ttl = self._supports_prompt_cache_ttl(model)
-
-        def _sanitize_cache_control(cache_control: object) -> None:
-            if not isinstance(cache_control, dict):
-                return
-            # Bedrock doesn't support scope (e.g., "global" for cross-request caching)
-            cache_control.pop("scope", None)
-            # Remove ttl for models that don't support it
-            if "ttl" in cache_control:
-                ttl: Final = cache_control["ttl"]
-                if supports_ttl and ttl in ["5m", "1h"]:
-                    return
-                cache_control.pop("ttl", None)
-
-        def _process_content_list(content: Sequence[object]) -> None:
-            for item in content:
-                if isinstance(item, dict) and "cache_control" in item:
-                    _sanitize_cache_control(item["cache_control"])
-
-        # Process tools
-        tools: Final = anthropic_messages_request.get("tools")
-        if isinstance(tools, list):
-            for tool in tools:
-                if isinstance(tool, dict) and "cache_control" in tool:
-                    _sanitize_cache_control(tool["cache_control"])
-
-        # Process system (list of content blocks)
-        if "system" in anthropic_messages_request:
-            system: Final = anthropic_messages_request["system"]
-            if isinstance(system, list):
-                _process_content_list(system)
-
-        # Process messages
-        messages: Final = anthropic_messages_request.get("messages")
-        if isinstance(messages, list):
-            for message in messages:
-                if isinstance(message, dict) and "content" in message:
-                    content = message["content"]
-                    if isinstance(content, list):
-                        _process_content_list(content)
+        keeps_ttl: Final = self._supports_prompt_cache_ttl(model, model_info) if model else False
+        return with_bedrock_cache_controls(
+            anthropic_messages_request, functools.partial(_bedrock_cache_control, keeps_ttl=keeps_ttl)
+        )
 
     def _supports_extended_thinking_on_bedrock(self, model: str) -> bool:
         """
@@ -418,9 +412,9 @@ class AmazonAnthropicClaudeMessagesConfig(
         ]
         return any(pattern in model_lower for pattern in opus_4_5_patterns)
 
-    def _supports_prompt_cache_ttl(self, model: str) -> bool:
+    def _supports_prompt_cache_ttl(self, model: str, model_info: Mapping[str, object] | None = None) -> bool:
         """Whether Bedrock accepts a ``ttl`` on prompt ``cache_control`` for ``model``."""
-        return supports_bedrock_prompt_cache_ttl(model)
+        return supports_bedrock_prompt_cache_ttl(model, model_info)
 
     def _supports_tool_search_on_bedrock(self, model: str) -> bool:
         """
@@ -793,9 +787,6 @@ class AmazonAnthropicClaudeMessagesConfig(
             drop_params=drop_params,
         )
 
-        # 4. Remove `ttl` field from cache_control in messages (Bedrock doesn't support it for older models)
-        self._remove_ttl_from_cache_control(anthropic_messages_request=anthropic_messages_request, model=model)
-
         # 5. Route structured-output params (`output_format` /
         # `output_config.format`) to native enforcement or the inline-schema
         # fallback, then strip `output_config` keys the model does not accept.
@@ -822,6 +813,16 @@ class AmazonAnthropicClaudeMessagesConfig(
         normalize_custom_field_on_tools(anthropic_messages_request)
         normalize_tool_input_schema_types_for_bedrock_invoke(anthropic_messages_request)
         ensure_bedrock_anthropic_messages_tool_names(anthropic_messages_request)
+
+        # 5c. Runs after the in-place tool shaping above and works on copies, so the caller's own objects keep their
+        # cache_control ttls for a retry on another deployment
+        anthropic_messages_request.update(
+            self._remove_ttl_from_cache_control(
+                anthropic_messages_request=anthropic_messages_request,
+                model=model,
+                model_info=_MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
+            )
+        )
 
         # 6. AUTO-INJECT beta headers based on features used
         filtered_betas: Final = self._get_bedrock_invoke_anthropic_beta_headers(

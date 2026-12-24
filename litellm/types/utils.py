@@ -241,6 +241,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_native_structured_output: bool | None
     supports_bedrock_native_structured_output: ReadOnly[bool | None]
     supports_bedrock_native_structured_output_by_default: ReadOnly[bool | None]
+    bedrock_supports_prompt_cache_ttl: ReadOnly[bool | None]
     supports_parallel_function_calling: bool | None
     supports_web_search: bool | None
     supports_service_tier: ReadOnly[bool | None]
@@ -4478,6 +4479,7 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "bedrock_supports_native_structured_output_by_default_v2",
         "supports_per_turn_control",
         "supports_per_turn_effort",
+        "bedrock_supports_prompt_cache_ttl",
         "supports_logprobs",
         "supports_server_side_fallback",
         "supports_pdf_input",
