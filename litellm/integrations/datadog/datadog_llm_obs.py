@@ -8,14 +8,15 @@ API Reference: https://docs.datadoghq.com/llm_observability/setup/api/?tab=examp
 
 import asyncio
 import json
+import math
 import os
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
@@ -25,6 +26,7 @@ from litellm.cost.shared.cache_tokens import (
     extract_cache_creation_tokens,
     extract_cache_read_tokens,
 )
+from litellm.cost.shared.decisions_pricing import DECISIONS_CALL_TYPES
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.integrations.datadog.datadog_handler import (
     get_datadog_base_url_from_env,
@@ -79,6 +81,7 @@ _EMPTY_MESSAGE: Final[Message] = {"role": "", "content": ""}
 _MAX_PARSED_TOOL_ARGUMENT_CHARS: Final = 256 * 1024
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
 _DECODED_RESPONSE: Final = TypeAdapter(object)
+_DecisionAnswers: TypeAlias = dict[str, dict[str, object]] | tuple[dict[str, object], ...]
 _SAFE_REDACTED_MESSAGE_ROLES: Final = frozenset(
     {"agent", "assistant", "developer", "function", "model", "system", "tool", "user"}
 )
@@ -135,6 +138,37 @@ def _router_span_fields(
             and not (redact_prompt_text and record_field in PROMPT_QUOTING_ROUTING_DECISION_FIELDS)
         }
     )
+
+
+class _DecidedResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    answers: _DecisionAnswers
+
+
+def _decision_answers(standard_logging_payload: StandardLoggingPayload) -> _DecisionAnswers:
+    if standard_logging_payload.get("call_type") not in DECISIONS_CALL_TYPES:
+        return ()
+    try:
+        return _DecidedResponse.model_validate(standard_logging_payload.get("response")).answers
+    except ValidationError:
+        return ()
+
+
+def _answers_by_question(answers: _DecisionAnswers) -> Mapping[str, Mapping[str, object]]:
+    if not isinstance(answers, tuple):
+        return answers
+    names: Final = tuple(name for answer in answers if isinstance(name := answer.get("name"), str))
+    positions: Final = tuple(str(position) for position in range(len(answers)))
+    return dict(zip(names if len(frozenset(names)) == len(answers) else positions, answers, strict=True))
+
+
+def _decision_confidence(standard_logging_payload: StandardLoggingPayload) -> Mapping[str, float]:
+    return {
+        question: confidence
+        for question, answer in _answers_by_question(_decision_answers(standard_logging_payload)).items()
+        if isinstance(confidence := answer.get("confidence"), (int, float)) and math.isfinite(confidence)
+    }
 
 
 def _guardrail_entries(guardrail_information: object) -> tuple[Mapping[str, object], ...]:
@@ -951,6 +985,9 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         for now this handles logging /chat/completions responses
         """
 
+        if answers := _decision_answers(standard_logging_payload):
+            return (Message(role="assistant", content=safe_dumps(answers)),)
+
         response_obj = standard_logging_payload.get("response")
         if response_obj is None:
             return ()
@@ -1101,6 +1138,9 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         standard_logging_metadata: Final = (
             _metadata_without_prompt_carriers(raw_metadata) if redact_prompt_text else raw_metadata
         )
+        decision_confidence: Final = (
+            _EMPTY_MAPPING if redact_prompt_text else _decision_confidence(standard_logging_payload)
+        )
         return {
             "model_name": standard_logging_payload.get("model", "unknown"),
             "model_provider": standard_logging_payload.get("custom_llm_provider", "unknown"),
@@ -1119,6 +1159,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             "spend_metrics": dict(self._get_spend_metrics(standard_logging_payload)),
             **standard_logging_metadata,
             **(router_fields or _EMPTY_MAPPING),
+            **({"decision_confidence": decision_confidence} if decision_confidence else _EMPTY_MAPPING),
             **(
                 {"_dd": {**_mapping_field(standard_logging_metadata, "_dd"), "cost_tags": list(cost_tags)}}
                 if cost_tags
