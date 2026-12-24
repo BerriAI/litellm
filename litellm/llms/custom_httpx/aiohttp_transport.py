@@ -20,6 +20,7 @@ from typing_extensions import ReadOnly, Self, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.llms.custom_httpx.aws_signature_rejection import rejects_aws_signature
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -140,6 +141,20 @@ def _abort_unreleased_connection(response: ClientResponse) -> None:
     transport: Final = None if connection is None else connection.transport
     if transport is not None:
         transport.abort()
+
+
+def _retire_signature_rejected_connection(response: ClientResponse) -> None:
+    if not rejects_aws_signature(response.status, response.headers):
+        return
+    connection: Final = response.connection
+    if connection is None:
+        pooled: Final = response._protocol  # pyright: ignore[reportPrivateUsage]  # aiohttp pooled it inside start()
+        if pooled is not None:
+            pooled.close()
+        return
+    protocol: Final = connection.protocol
+    if protocol is not None:
+        protocol.force_close()
 
 
 class AiohttpResponseStream(httpx.AsyncByteStream):
@@ -518,6 +533,7 @@ class LiteLLMAiohttpTransport(AiohttpTransport):
                 # Re-raise if it's a different RuntimeError
                 raise
 
+        _retire_signature_rejected_connection(response)
         stream: Final = AiohttpResponseStream(response)
         _anchor_transport_to(stream, self)
         return httpx.Response(
