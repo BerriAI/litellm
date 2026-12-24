@@ -939,6 +939,80 @@ def _without_paused_turn_thinking(input_items: Sequence[Mapping[str, object]]) -
     )
 
 
+_REPLAYED_TOOL_CALL_ITEM_TYPES: Final = _TOOL_CALL_ITEM_TYPES | {"web_search_call", "tool_search_call"}
+
+
+def _is_unreplayed_tool_step(input_item: Mapping[str, object]) -> bool:
+    item_type: Final = input_item.get("type")
+    return (
+        isinstance(item_type, str)
+        and item_type.endswith("_call")
+        and item_type not in _REPLAYED_TOOL_CALL_ITEM_TYPES
+        and input_item.get("content") is None
+    )
+
+
+def _turns_with_an_unreplayed_tool_step(
+    turns: Sequence[int], input_items: Sequence[Mapping[str, object]]
+) -> frozenset[int]:
+    return frozenset(turn for turn, item in zip(turns, input_items, strict=True) if _is_unreplayed_tool_step(item))
+
+
+def _is_reasoning_only_message(message: object) -> bool:
+    fields: Final = as_str_mapping(message) or {}
+    return (
+        fields.get("role") == "assistant"
+        and fields.get("content") is None
+        and not fields.get("tool_calls")
+        and bool(fields.get("reasoning_content") or fields.get("thinking_blocks"))
+    )
+
+
+def _reasoning_run_as_one_message_with_its_newest_block(run: Sequence[object]) -> ChatCompletionResponseMessage:
+    reasoning: Final = tuple(filter(None, map(as_str_mapping, run)))
+    texts: Final = tuple(str(text) for text in (message.get("reasoning_content") for message in reasoning) if text)
+    blocks: Final = tuple(
+        chain.from_iterable(as_object_list(message.get("thinking_blocks")) or () for message in reasoning)
+    )
+    return cast(  # cast-ok: a reasoning-only assistant message built from the ones it replaces
+        ChatCompletionResponseMessage,
+        {
+            "role": "assistant",
+            "content": None,
+            **({"reasoning_content": "\n".join(texts)} if texts else {}),
+            **({"thinking_blocks": list(blocks[-1:])} if blocks else {}),
+        },
+    )
+
+
+def _with_only_the_newest_thinking_block_per_step_of_the_last_turn(
+    messages: Sequence[_MessageT],
+) -> Sequence[_MessageT]:
+    """
+    A turn can hold a tool step that is not replayed, such as code execution or
+    remote MCP. Claude wrote its thinking blocks on both sides of that step and
+    rejects them side by side, so each run of reasoning messages in that turn
+    becomes one message with only its newest block.
+    """
+    turn_length: Final = sum(
+        1 for _ in takewhile(lambda message: message_field(message, "role") == "assistant", reversed(messages))
+    )
+    turn: Final = messages[len(messages) - turn_length :]
+    return (
+        *messages[: len(messages) - turn_length],
+        *chain.from_iterable(
+            (
+                cast(  # cast-ok: a run of reasoning messages as one reasoning message
+                    _MessageT, _reasoning_run_as_one_message_with_its_newest_block(tuple(run))
+                ),
+            )
+            if is_reasoning
+            else run
+            for is_reasoning, run in groupby(turn, _is_reasoning_only_message)
+        ),
+    )
+
+
 SessionMessage: TypeAlias = (
     AllMessageValues
     | GenericChatCompletionMessage
@@ -2313,9 +2387,14 @@ class LiteLLMCompletionResponsesConfig:
         elif isinstance(input, list):
             existing_tool_call_ids: Final[set[str]] = set()
             late_hosted_tool_results: Final = _late_hosted_tool_results_by_search_id(input)
-            for _input in _without_superseded_hosted_searches(
+            input_items: Final = _without_superseded_hosted_searches(
                 _without_paused_turn_thinking(input), late_hosted_tool_results
-            ):
+            )
+            turns: Final = tuple(accumulate(int(_starts_a_turn(item)) for item in input_items))
+            turns_with_an_unreplayed_tool_step: Final = (
+                _turns_with_an_unreplayed_tool_step(turns, input_items) if replay_reasoning else frozenset[int]()
+            )
+            for turn, _input in zip(turns, input_items, strict=True):
                 chat_completion_messages = (
                     LiteLLMCompletionResponsesConfig._transform_responses_api_input_item_to_chat_completion_message(
                         input_item=_input,
@@ -2329,6 +2408,14 @@ class LiteLLMCompletionResponsesConfig:
                         use_tool_call_cache=use_tool_call_cache,
                     )
                 )
+
+                if turn in turns_with_an_unreplayed_tool_step and (
+                    _input.get("type") == "reasoning" or _is_unreplayed_tool_step(_input)
+                ):
+                    messages[:] = _with_only_the_newest_thinking_block_per_step_of_the_last_turn(
+                        (*messages, *chat_completion_messages)
+                    )
+                    continue
 
                 if LiteLLMCompletionResponsesConfig._is_input_item_function_call(input_item=_input):
                     call_id_raw = _input.get("call_id") or _input.get("id") or ""

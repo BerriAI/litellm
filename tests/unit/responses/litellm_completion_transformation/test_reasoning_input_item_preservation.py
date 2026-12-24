@@ -287,6 +287,74 @@ class TestEncryptedReasoningRoundTrip:
         assert [message["thinking_blocks"] for message in assistants] == step_blocks
         assert [len(message["tool_calls"]) for message in assistants] == [1, 1]
 
+    @pytest.mark.parametrize(
+        "hosted_step",
+        [
+            pytest.param(
+                {
+                    "type": "code_interpreter_call",
+                    "id": "srvtoolu_1",
+                    "code": "print(2 + 2)",
+                    "container_id": "cntr_1",
+                    "status": "completed",
+                    "outputs": [{"type": "logs", "logs": "4"}],
+                },
+                id="code_execution",
+            ),
+            pytest.param(
+                {
+                    "type": "mcp_call",
+                    "id": "mcptoolu_1",
+                    "server_label": "deepwiki",
+                    "name": "read_wiki_structure",
+                    "arguments": "{}",
+                    "output": "docs",
+                },
+                id="remote_mcp",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("turn_shape", ["blocks_before_step", "text_before_step", "blocks_around_step"])
+    def test_hosted_step_before_a_client_tool_call_replays_only_the_newest_block(
+        self, hosted_step: dict[str, object], turn_shape: str
+    ) -> None:
+        hosted_turn_blocks: Final = [
+            {"type": "thinking", "thinking": "", "signature": f"sig-hosted-{position}"} for position in range(2)
+        ]
+        client_turn_blocks: Final = [
+            {"type": "thinking", "thinking": "", "signature": f"sig-client-{position}"} for position in range(2)
+        ]
+
+        def reasoning(item_id: str, blocks: list[dict[str, str]]) -> dict[str, object]:
+            return {"type": "reasoning", "id": item_id, "summary": [], "encrypted_content": json.dumps(blocks)}
+
+        messages: Final = _transform_input(
+            [
+                {"role": "user", "content": "Add 2 and 2, then record the result."},
+                *{
+                    "blocks_before_step": [reasoning("rs_1", hosted_turn_blocks), hosted_step],
+                    "text_before_step": [
+                        reasoning("rs_1", hosted_turn_blocks),
+                        {"type": "message", "role": "assistant", "content": "Adding them."},
+                        hosted_step,
+                    ],
+                    "blocks_around_step": [
+                        reasoning("rs_1", hosted_turn_blocks[:1]),
+                        hosted_step,
+                        reasoning("rs_2", hosted_turn_blocks[1:]),
+                    ],
+                }[turn_shape],
+                {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": '{"sum": 4}'},
+                {"type": "function_call_output", "call_id": "call_1", "output": "recorded"},
+                reasoning("rs_3", client_turn_blocks),
+                {"type": "function_call", "call_id": "call_2", "name": "record_result", "arguments": '{"sum": 4}'},
+                {"type": "function_call_output", "call_id": "call_2", "output": "recorded"},
+            ]
+        )
+        assistants: Final = [message for message in messages if message["role"] == "assistant"]
+        assert [message["thinking_blocks"] for message in assistants] == [hosted_turn_blocks[-1:], client_turn_blocks]
+        assert [[call["id"] for call in message["tool_calls"]] for message in assistants] == [["call_1"], ["call_2"]]
+
     def test_merge_keeps_only_the_newest_block(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
             [
