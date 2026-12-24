@@ -426,6 +426,7 @@ class RouteChecks:
         """
         Checks if Non Proxy Admin User is allowed to access the route
         """
+        from .auth_utils import request_dispatched_to_pass_through_endpoint  # noqa: PLC0415  # import cycle
 
         # Check user has defined custom admin routes
         RouteChecks.custom_admin_only_route_check(
@@ -443,7 +444,7 @@ class RouteChecks:
                 valid_token=valid_token,
                 jwt_team_allowed_routes=RouteChecks._jwt_team_allowed_routes(valid_token=valid_token),
             )
-        elif RouteChecks.is_llm_api_route(route=route):
+        elif not request_dispatched_to_pass_through_endpoint(request) and RouteChecks.is_llm_api_route(route=route):
             pass
         elif RouteChecks.is_info_route(route=route):
             # check if user allowed to call an info route
