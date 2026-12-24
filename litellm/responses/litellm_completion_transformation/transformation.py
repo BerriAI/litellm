@@ -2845,18 +2845,6 @@ class LiteLLMCompletionResponsesConfig:
         )
 
     @staticmethod
-    def _ensure_tool_call_output_has_corresponding_tool_call(
-        messages: list[AllMessageValues | GenericChatCompletionMessage],
-    ) -> bool:
-        """
-        If any tool call output is present, ensure there is a corresponding tool call/tool_use block
-        """
-        for message in messages:
-            if message.get("role") == "tool":
-                return True
-        return False
-
-    @staticmethod
     def _find_previous_assistant_idx(
         messages: Sequence[
             AllMessageValues
@@ -3568,15 +3556,6 @@ class LiteLLMCompletionResponsesConfig:
             Dictionary with transformed file structure for Chat Completion
         """
         return _responses_file_part(item)
-
-    @staticmethod
-    def _transform_input_image_item_to_image_item(
-        item: Mapping[str, object],
-    ) -> ChatCompletionImageObject:
-        """
-        Transform a Responses API input_image item to a Chat Completion image item
-        """
-        return _responses_image_part(item)
 
     @staticmethod
     def _transform_responses_api_content_to_chat_completion_content(
