@@ -24,6 +24,7 @@ from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentCaller
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 
 def _key_row(auth: UserAPIKeyAuth) -> dict[str, object]:
@@ -578,6 +579,20 @@ class TestAgentRequestHandler:
                 proxy_admin, registry.get_agent_list(), no_grant_anywhere, _single_context
             )
         } == {"alpha", "beta"}
+
+    @pytest.mark.parametrize("value", [None, False])
+    async def test_accessible_agents_leaves_the_history_alone_while_change_requests_are_off(
+        self, monkeypatch: pytest.MonkeyPatch, value: bool | None
+    ) -> None:
+        switch_change_requests(monkeypatch, value)
+        registry: Final = _registry_with("alpha", "beta")
+        member: Final = UserAPIKeyAuth(user_id="alice", team_id="team-a", user_role=LitellmUserRoles.INTERNAL_USER)
+
+        async def open_team(_: UserAPIKeyAuth) -> AgentAccess:
+            return UnrestrictedAgentAccess()
+
+        # A plain object has no database to ask, so any query here would raise.
+        assert await accessible_agents(member, registry.get_agent_list(), open_team, _single_context, object()) == ()
 
     async def test_accessible_agents_lists_only_granted_agents(self):
         """A grant for one agent lists that agent and hides the ungranted one."""
@@ -1443,7 +1458,9 @@ async def test_empty_owner_team_id_does_not_restrict_agent_access(
 
     assert owner_teams.unreadable is False
     assert tuple(team.team_id for team in owner_teams.teams) == ("team-open",)
-    assert await AgentRequestHandler.resolve_key_team_agent_access(personal_key_owner_teams) == UnrestrictedAgentAccess()
+    assert (
+        await AgentRequestHandler.resolve_key_team_agent_access(personal_key_owner_teams) == UnrestrictedAgentAccess()
+    )
     assert all(call.kwargs["team_id"] == "team-open" for call in team_loader.await_args_list)
 
 
@@ -1777,9 +1794,7 @@ async def test_personal_key_agent_billing_uses_fresh_membership_for_strict_polic
             ),
         )
 
-    async def _get_team_membership(
-        user_id: str, team_id: str, **kwargs: object
-    ) -> LiteLLM_TeamMembership:
+    async def _get_team_membership(user_id: str, team_id: str, **kwargs: object) -> LiteLLM_TeamMembership:
         database_value: Final = bool(kwargs.get("check_db_only"))
         return LiteLLM_TeamMembership(
             user_id=user_id,
@@ -2147,9 +2162,7 @@ async def test_strict_personal_key_agent_access_reads_owner_teams_from_the_datab
         return LiteLLM_TeamTable(
             team_id=team_id,
             object_permission_id=f"perm-{team_id}",
-            object_permission=LiteLLM_ObjectPermissionTable(
-                object_permission_id=f"perm-{team_id}", agents=["agent-a"]
-            ),
+            object_permission=LiteLLM_ObjectPermissionTable(object_permission_id=f"perm-{team_id}", agents=["agent-a"]),
         )
 
     monkeypatch.setattr(auth_checks, "get_team_object", _get_team_object)

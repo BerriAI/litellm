@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use litellm_cost::money::UnitPrice;
+use litellm_cost::money::{DiscountMultiplier, Multiplier, UnitPrice};
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -52,19 +52,46 @@ attributes! {
     alias_of: String,
     /// Other names this entry is served under.
     aliases: Vec<String>,
+    /// What a Claude model does on every API that serves it.
+    anthropic_chat_model_config: AnthropicChatModelCostMapConfig,
+    /// What depends on the Anthropic API serving the model.
+    anthropic_provider_config: AnthropicProviderCostMapConfig,
     audio_transcription_config: String,
     bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_strict_tools: bool,
     bedrock_invoke_takes_openai_chat_body: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
     bedrock_output_config_effort_ceiling: EffortLevel,
+    /// What depends on Amazon Bedrock serving the model.
+    bedrock_provider_config: BedrockProviderCostMapConfig,
+    /// Whether Bedrock Converse serves the ultrafast service tier for this model.
+    bedrock_supports_converse_ultrafast_service_tier: bool,
+    bedrock_supports_tool_call_streaming: bool,
     comment: String,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
     default_reasoning_effort: EffortLevel,
     /// Date the provider deprecates the model, YYYY-MM-DD.
     deprecation_date: IsoDate,
+    elevenlabs_supports_realtime_dialogue: bool,
+    /// What depends on Fireworks AI serving the model.
+    fireworks_ai_provider_config: FireworksAiProviderCostMapConfig,
     gemini_audio_only_live: bool,
+    /// What a Gemini model does on every API that serves it.
+    gemini_chat_model_config: GeminiChatModelCostMapConfig,
+    /// Largest `imageSize` tier the model generates. A row without it tops out at 4K.
+    gemini_max_image_size: GeminiImageSize,
     gemini_native_audio: bool,
+    /// What depends on Google AI Studio serving the model.
+    gemini_provider_config: GeminiProviderCostMapConfig,
+    /// What a Gemini Live model does on every API that serves it.
+    gemini_realtime_model_config: GeminiRealtimeModelCostMapConfig,
+    gemini_requires_thought_signature: bool,
+    gemini_supports_function_call_id: bool,
+    gemini_supports_integer_enums: bool,
+    gemini_supports_penalty_parameters: bool,
+    gemini_supports_response_json_schema: bool,
+    gemini_uses_thinking_level: bool,
+    gemini_uses_v1alpha_api: bool,
     input_cost_per_token_cache_hit: UnitPrice,
     /// Databricks units, not USD.
     input_dbu_cost_per_token: Dbu,
@@ -82,8 +109,14 @@ attributes! {
     metadata: BTreeMap<String, Value>,
     /// Input tokens billed per request even when the prompt is shorter.
     min_billed_input_tokens: u64 as Count,
+    mistral_supports_expressiveness: bool,
+    mistral_supports_phoneme_hints: bool,
     /// Primary API surface / task type of the model.
     mode: Mode,
+    /// What an OpenAI model does on every API that serves it.
+    openai_chat_model_config: OpenaiChatModelCostMapConfig,
+    /// What depends on the OpenAI API serving the model.
+    openai_provider_config: OpenaiProviderCostMapConfig,
     /// Databricks units, not USD.
     output_dbu_cost_per_token: Dbu,
     /// Embedding dimension for embedding models.
@@ -143,6 +176,9 @@ attributes! {
     use_openai_responses_path: bool,
     uses_embed_content: bool,
     vertex_ai_audio_api: VertexAiAudioApi,
+    /// What depends on Vertex AI serving the model.
+    vertex_ai_provider_config: VertexAiProviderCostMapConfig,
+    vertex_ai_supports_speaker_labels_with_custom_vocabulary: bool,
     /// Whether web search is billed per query or per prompt.
     web_search_billing_unit: WebSearchBillingUnit,
     /// USD cost per call of the GA web_search tool, keyed by search context size, where it differs from search_context_cost_per_query.
@@ -159,6 +195,254 @@ pub struct TokenCountModel {
     pub litellm_provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
+}
+
+/// Declares one provider's `<provider>_chat_model_config` object: the keys only that provider's models have.
+/// An unknown key is an error, which `#[serde(flatten)]` of a shared struct could not keep.
+macro_rules! chat_model_config {
+    ($(#[$doc:meta])* $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
+        $(#[$doc])*
+        #[macro_rules_attribute::apply(crate::wire_type)]
+        #[derive(Default)]
+        #[allow(non_snake_case)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            $(
+                #[serde(skip_serializing_if = "Option::is_none")]
+                pub $field: Option<$ty>,
+            )*
+        }
+    };
+}
+
+/// Declares one provider's `<provider>_provider_config` object: the keys only the API serving the model has.
+/// An unknown key is an error, which `#[serde(flatten)]` of a shared struct could not keep.
+macro_rules! provider_config {
+    ($(#[$doc:meta])* $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
+        $(#[$doc])*
+        #[macro_rules_attribute::apply(crate::wire_type)]
+        #[derive(Default)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            $(
+                #[serde(skip_serializing_if = "Option::is_none")]
+                pub $field: Option<$ty>,
+            )*
+        }
+    };
+}
+
+chat_model_config! {
+    /// A row's `gemini_chat_model_config`. An absent key leaves that behavior to the row's flat field or the model name.
+    GeminiChatModelCostMapConfig {
+        max_image_size: GeminiImageSize,
+        requires_thought_signature: bool,
+        supports_continuation: bool,
+        supports_function_call_id: bool,
+        supports_image_size: bool,
+        supports_integer_enums: bool,
+        supports_media_in_tool_response: bool,
+        supports_part_media_resolution: bool,
+        supports_penalty_parameters: bool,
+        supports_response_json_schema: bool,
+        uses_thinking_level: bool,
+        cache_read_input_audio_token_cost: UnitPrice,
+        cache_read_input_audio_token_cost_priority: UnitPrice,
+        cache_read_input_token_cost_above_200k_tokens_priority: UnitPrice,
+        input_cost_per_audio_token_batches: UnitPrice,
+        input_cost_per_audio_token_priority: UnitPrice,
+        input_cost_per_character: UnitPrice,
+        input_cost_per_image: UnitPrice,
+        input_cost_per_image_token: UnitPrice,
+        input_cost_per_token_above_200k_tokens_batches: UnitPrice,
+        input_cost_per_token_above_200k_tokens_priority: UnitPrice,
+        input_cost_per_video_per_second: UnitPrice,
+        input_cost_per_video_token: UnitPrice,
+        output_cost_per_image: UnitPrice,
+        output_cost_per_reasoning_token: UnitPrice,
+        output_cost_per_token_above_200k_tokens_batches: UnitPrice,
+        output_cost_per_token_above_200k_tokens_priority: UnitPrice,
+    }
+}
+
+/// A row's `gemini_realtime_model_config`. An absent key leaves that behavior to the row's flat field or the model name.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Default)]
+#[serde(deny_unknown_fields)]
+pub struct GeminiRealtimeModelCostMapConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_only_live: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_audio: Option<bool>,
+}
+
+provider_config! {
+    /// A row's `gemini_provider_config`. An absent key leaves that behavior to the row's flat field or the model name.
+    GeminiProviderCostMapConfig {
+        cache_read_input_token_cost_above_200k_tokens_flex: UnitPrice,
+        input_cost_per_audio_per_second_above_128k_tokens: UnitPrice,
+        input_cost_per_character_above_128k_tokens: UnitPrice,
+        input_cost_per_image_above_128k_tokens: UnitPrice,
+        input_cost_per_video_per_second_above_128k_tokens: UnitPrice,
+        output_cost_per_character_above_128k_tokens: UnitPrice,
+        supports_logprobs: bool,
+        supports_search_tools_with_functions: bool,
+        supports_speech_metadata: bool,
+        supports_url_context: bool,
+        uses_v1alpha_api: bool,
+    }
+}
+
+provider_config! {
+    /// A row's `vertex_ai_provider_config`. An absent key leaves that behavior to the row's flat field.
+    VertexAiProviderCostMapConfig {
+        audio_api: VertexAiAudioApi,
+        input_cost_per_audio_token_above_200k_tokens: UnitPrice,
+        input_cost_per_audio_token_above_200k_tokens_batches: UnitPrice,
+        input_cost_per_audio_token_above_200k_tokens_flex: UnitPrice,
+        input_cost_per_audio_token_above_200k_tokens_priority: UnitPrice,
+        input_cost_per_video_per_second_above_15s_interval: UnitPrice,
+        input_cost_per_video_per_second_above_8s_interval: UnitPrice,
+        regional_endpoint_uplift_multiplier: Multiplier,
+        supported_audio_formats: Vec<AudioFormat>,
+        supports_logprobs: bool,
+        supports_search_tools_with_functions: bool,
+        supports_speaker_labels_with_custom_vocabulary: bool,
+        supports_speech_metadata: bool,
+        supports_url_context: bool,
+        uses_embed_content: bool,
+    }
+}
+
+chat_model_config! {
+    /// A row's `anthropic_chat_model_config`. An absent key leaves that behavior to the row's flat field.
+    AnthropicChatModelCostMapConfig {
+        supports_adaptive_thinking: bool,
+        supports_between_tools_thinking: bool,
+        supports_forced_tool_use: bool,
+        supports_legacy_thinking: bool,
+        supports_output_config: bool,
+        supports_per_turn_effort: bool,
+        thinking_always_on: bool,
+        thinking_on_by_default: bool,
+        cache_creation_input_token_cost_above_100k_tokens: UnitPrice,
+        cache_creation_input_token_cost_above_1hr: UnitPrice,
+        cache_creation_input_token_cost_above_1hr_above_100k_tokens: UnitPrice,
+        cache_creation_input_token_cost_above_1hr_above_200k_tokens: UnitPrice,
+        cache_creation_input_token_cost_above_200k_tokens: UnitPrice,
+        cache_read_input_token_cost_above_100k_tokens: UnitPrice,
+        input_cost_per_second: UnitPrice,
+        input_cost_per_token_above_100k_tokens: UnitPrice,
+        output_cost_per_token_above_100k_tokens: UnitPrice,
+    }
+}
+
+provider_config! {
+    /// A row's `anthropic_provider_config`. An absent key leaves that behavior to the row's flat field.
+    AnthropicProviderCostMapConfig {
+        supports_compaction: bool,
+        supports_fast_mode: bool,
+        supports_speed: bool,
+        supports_thinking_cache_preservation: bool,
+    }
+}
+
+provider_config! {
+    /// A row's `bedrock_provider_config`. An absent key leaves that behavior to the row's flat field.
+    BedrockProviderCostMapConfig {
+        converse_reasoning_signer: String,
+        converse_supports_strict_tools: bool,
+        cost_per_second: UnitPrice,
+        guardrail_cost_per_unit: BTreeMap<String, UnitPrice>,
+        invoke_takes_openai_chat_body: bool,
+        output_config_effort_ceiling: EffortLevel,
+        supports_all_json_schema_keywords: bool,
+        supports_chat_completions_minimal_reasoning_effort: bool,
+        supports_compaction: bool,
+        supports_converse_cache_point: bool,
+        supports_converse_reasoning_effort_block: bool,
+        supports_converse_tool_result_images: bool,
+        supports_converse_ultrafast_service_tier: bool,
+        supports_embedding_image_input: bool,
+        supports_image_input: bool,
+        supports_invoke_messages: bool,
+        supports_invoke_prompt: bool,
+        supports_logit_bias: bool,
+        supports_native_structured_output_by_default: bool,
+        supports_openai_prompt_cache_breakpoint: bool,
+        supports_parallel_tool_use_config: bool,
+        supports_regex_lookaround: bool,
+        supports_runtime_chat_completions_inline_reasoning: bool,
+        supports_runtime_chat_completions_response_format: bool,
+        supports_runtime_chat_completions_tools_with_reasoning: bool,
+        supports_stop_sequences: bool,
+        supports_thinking_cache_preservation: bool,
+        supports_tool_cache_point: bool,
+        supports_tool_call_streaming: bool,
+        supports_tool_schema_defs: bool,
+        token_count_model: TokenCountModel,
+        token_count_tokenizer: TokenCountTokenizer,
+        use_openai_responses_path: bool,
+    }
+}
+
+provider_config! {
+    /// A row's `fireworks_ai_provider_config`. An absent key leaves that behavior to the row's flat field.
+    FireworksAiProviderCostMapConfig {
+    }
+}
+
+chat_model_config! {
+    /// A row's `openai_chat_model_config`. An absent key leaves that behavior to the row's flat field.
+    OpenaiChatModelCostMapConfig {
+        reasoning_contexts: Vec<String>,
+        reasoning_modes: Vec<String>,
+        cache_creation_input_token_cost_above_12hr: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_above_272k_tokens: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_above_272k_tokens_batches: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_above_272k_tokens_flex: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_above_272k_tokens_ultrafast: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_batches: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_flex: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_priority: UnitPrice,
+        cache_creation_input_token_cost_above_12hr_ultrafast: UnitPrice,
+        cache_creation_input_token_cost_above_272k_tokens: UnitPrice,
+        cache_creation_input_token_cost_above_272k_tokens_flex: UnitPrice,
+        cache_creation_input_token_cost_above_272k_tokens_priority: UnitPrice,
+        cache_creation_input_token_cost_flex: UnitPrice,
+        cache_creation_input_token_cost_priority: UnitPrice,
+        cache_read_input_token_cost_above_272k_tokens: UnitPrice,
+        cache_read_input_token_cost_above_272k_tokens_flex: UnitPrice,
+        cache_read_input_token_cost_above_272k_tokens_priority: UnitPrice,
+        input_cost_per_token_above_272k_tokens: UnitPrice,
+        input_cost_per_token_above_272k_tokens_flex: UnitPrice,
+        input_cost_per_token_above_272k_tokens_priority: UnitPrice,
+        output_cost_per_token_above_272k_tokens: UnitPrice,
+        output_cost_per_token_above_272k_tokens_flex: UnitPrice,
+        output_cost_per_token_above_272k_tokens_priority: UnitPrice,
+    }
+}
+
+provider_config! {
+    /// A row's `openai_provider_config`. An absent key leaves that behavior to the row's flat field.
+    OpenaiProviderCostMapConfig {
+        background_completion_window_discount_multiplier_2h: DiscountMultiplier,
+        background_completion_window_discount_multiplier_8h: DiscountMultiplier,
+        cache_creation_input_token_cost_above_272k_tokens_batches: UnitPrice,
+        cache_creation_input_token_cost_above_272k_tokens_decisions: UnitPrice,
+        cache_creation_input_token_cost_decisions: UnitPrice,
+        cache_read_input_image_token_cost_batches: UnitPrice,
+        cache_read_input_token_cost_above_272k_tokens_decisions: UnitPrice,
+        cache_read_input_token_cost_decisions: UnitPrice,
+        fedramp_uplift_multiplier: Multiplier,
+        input_cost_per_token_above_272k_tokens_decisions: UnitPrice,
+        input_cost_per_token_decisions: UnitPrice,
+        output_cost_per_token_above_272k_tokens_decisions: UnitPrice,
+        output_cost_per_token_decisions: UnitPrice,
+        regional_processing_uplift_multiplier_eu: Multiplier,
+        regional_processing_uplift_multiplier_us: Multiplier,
+    }
 }
 
 /// Free grounded search requests per period, shared across the models of one group.
@@ -213,6 +497,22 @@ pub enum TokenCountToolTemplate {
     Grok41,
     #[serde(rename = "grok-4.3")]
     Grok43,
+}
+
+/// A Gemini `imageConfig.imageSize` tier.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, Hash)]
+pub enum GeminiImageSize {
+    #[serde(rename = "512")]
+    Tier512,
+    #[serde(rename = "1K")]
+    Tier1K,
+    #[serde(rename = "2K")]
+    Tier2K,
+    #[serde(rename = "4K")]
+    Tier4K,
+    #[serde(rename = "8K")]
+    Tier8K,
 }
 
 /// Whether web search is billed per query or per prompt.
@@ -369,6 +669,158 @@ mod tests {
     #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
     #[case::invoke_chat_body("bedrock_invoke_takes_openai_chat_body", json!(true), true)]
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
+    #[case::gemini_thinking_level("gemini_uses_thinking_level", json!(false), true)]
+    #[case::gemini_thinking_level_not_a_flag("gemini_uses_thinking_level", json!("yes"), false)]
+    #[case::elevenlabs_realtime_dialogue("elevenlabs_supports_realtime_dialogue", json!(true), true)]
+    #[case::elevenlabs_realtime_dialogue_not_a_flag("elevenlabs_supports_realtime_dialogue", json!("yes"), false)]
+    #[case::mistral_expressiveness("mistral_supports_expressiveness", json!(false), true)]
+    #[case::mistral_phoneme_hints_not_a_flag("mistral_supports_phoneme_hints", json!("yes"), false)]
+    #[case::gemini_max_image_size("gemini_max_image_size", json!("8K"), true)]
+    #[case::gemini_max_image_size_unknown_tier("gemini_max_image_size", json!("16K"), false)]
+    #[case::anthropic_chat_model_config("anthropic_chat_model_config", json!({"supports_adaptive_thinking": true, "thinking_always_on": false}), true)]
+    #[case::anthropic_chat_model_config_empty("anthropic_chat_model_config", json!({}), true)]
+    #[case::anthropic_chat_model_config_provider_key("anthropic_chat_model_config", json!({"supports_mid_conversation_system": true}), false)]
+    #[case::anthropic_chat_model_config_openai_key("anthropic_chat_model_config", json!({"reasoning_modes": ["pro"]}), false)]
+    #[case::anthropic_chat_model_config_not_a_flag("anthropic_chat_model_config", json!({"supports_output_config": "yes"}), false)]
+    #[case::anthropic_chat_model_config_key_every_model_has("anthropic_chat_model_config", json!({"supports_vision": true}), false)]
+    #[case::anthropic_chat_model_config_not_an_object("anthropic_chat_model_config", json!(true), false)]
+    #[case::anthropic_provider_config("anthropic_provider_config", json!({"supports_compaction": true, "supports_fast_mode": false}), true)]
+    #[case::anthropic_provider_config_key_every_provider_has("anthropic_provider_config", json!({"supports_prompt_caching": true}), false)]
+    #[case::anthropic_provider_config_empty("anthropic_provider_config", json!({}), true)]
+    #[case::anthropic_provider_config_flat_name("anthropic_provider_config", json!({"supports_anthropic_compaction": true}), false)]
+    #[case::anthropic_provider_config_model_key("anthropic_provider_config", json!({"supports_vision": true}), false)]
+    #[case::bedrock_provider_config("bedrock_provider_config", json!({"converse_reasoning_signer": "oai", "output_config_effort_ceiling": "high", "supports_tool_cache_point": true, "token_count_model": {"model": "claude-x"}, "token_count_tokenizer": "kimi_k3", "use_openai_responses_path": true}), true)]
+    #[case::bedrock_provider_config_empty("bedrock_provider_config", json!({}), true)]
+    #[case::bedrock_provider_config_unknown_effort("bedrock_provider_config", json!({"output_config_effort_ceiling": "highest"}), false)]
+    #[case::bedrock_provider_config_unknown_tokenizer("bedrock_provider_config", json!({"token_count_tokenizer": "other"}), false)]
+    #[case::bedrock_provider_config_count_model_without_a_model("bedrock_provider_config", json!({"token_count_model": {"region": "us-east-1"}}), false)]
+    #[case::bedrock_provider_config_flat_name("bedrock_provider_config", json!({"supports_bedrock_tool_cache_point": true}), false)]
+    #[case::bedrock_provider_config_model_key("bedrock_provider_config", json!({"supports_vision": true}), false)]
+    #[case::bedrock_provider_config_not_an_object("bedrock_provider_config", json!("converse"), false)]
+    #[case::fireworks_ai_provider_config_empty("fireworks_ai_provider_config", json!({}), true)]
+    #[case::fireworks_ai_provider_config_key_every_provider_has("fireworks_ai_provider_config", json!({"supports_tool_choice": true}), false)]
+    #[case::fireworks_ai_provider_config_other_key("fireworks_ai_provider_config", json!({"supports_fast_mode": true}), false)]
+    #[case::openai_chat_model_config("openai_chat_model_config", json!({"reasoning_contexts": ["all_turns"], "reasoning_modes": ["standard", "pro"]}), true)]
+    #[case::openai_chat_model_config_empty("openai_chat_model_config", json!({}), true)]
+    #[case::openai_chat_model_config_provider_key("openai_chat_model_config", json!({"supports_prompt_cache_breakpoint": true}), false)]
+    #[case::openai_chat_model_config_anthropic_key("openai_chat_model_config", json!({"thinking_always_on": true}), false)]
+    #[case::openai_chat_model_config_mode_not_a_list("openai_chat_model_config", json!({"reasoning_modes": "pro"}), false)]
+    #[case::openai_chat_model_config_key_every_model_has("openai_chat_model_config", json!({"reasoning_effort_levels": ["low", "high"]}), false)]
+    #[case::openai_provider_config_key_every_provider_has("openai_provider_config", json!({"supports_tool_search": true}), false)]
+    #[case::openai_provider_config_empty("openai_provider_config", json!({}), true)]
+    #[case::openai_provider_config_not_a_price("openai_provider_config", json!({"input_cost_per_token_decisions": "free"}), false)]
+    #[case::anthropic_chat_model_config_prices("anthropic_chat_model_config", json!({"cache_creation_input_token_cost_above_1hr": 6e-6}), true)]
+    #[case::anthropic_chat_model_config_price_written_as_whole_number("anthropic_chat_model_config", json!({"input_cost_per_second": 0}), true)]
+    #[case::anthropic_chat_model_config_negative_price("anthropic_chat_model_config", json!({"input_cost_per_second": -1e-6}), false)]
+    #[case::anthropic_chat_model_config_price_every_model_has("anthropic_chat_model_config", json!({"input_cost_per_token": 3e-6}), false)]
+    #[case::anthropic_chat_model_config_openai_price("anthropic_chat_model_config", json!({"cache_creation_input_token_cost_above_12hr": 6e-6}), false)]
+    #[case::openai_chat_model_config_prices("openai_chat_model_config", json!({"output_cost_per_token_above_272k_tokens": 2e-5, "cache_creation_input_token_cost_above_12hr": 4e-6}), true)]
+    #[case::anthropic_chat_model_config_openai_tier_price("anthropic_chat_model_config", json!({"input_cost_per_token_above_272k_tokens": 6e-6}), false)]
+    #[case::openai_chat_model_config_gemini_price("openai_chat_model_config", json!({"output_cost_per_reasoning_token": 6e-6}), false)]
+    #[case::gemini_chat_model_config_anthropic_tier_price("gemini_chat_model_config", json!({"input_cost_per_token_above_100k_tokens": 6e-6}), false)]
+    #[case::openai_chat_model_config_anthropic_price("openai_chat_model_config", json!({"cache_creation_input_token_cost_above_1hr": 6e-6}), false)]
+    #[case::gemini_chat_model_config_prices("gemini_chat_model_config", json!({"input_cost_per_token_above_200k_tokens_priority": 4e-6, "output_cost_per_image": 0.04}), true)]
+    #[case::gemini_chat_model_config_provider_price("gemini_chat_model_config", json!({"cache_read_input_token_cost_above_200k_tokens_flex": 1e-7}), false)]
+    #[case::openai_provider_config_prices("openai_provider_config", json!({"fedramp_uplift_multiplier": 1.1, "input_cost_per_token_decisions": 1e-6}), true)]
+    #[case::openai_provider_config_completion_window_discounts("openai_provider_config", json!({"background_completion_window_discount_multiplier_2h": 0.7, "background_completion_window_discount_multiplier_8h": 0.6}), true)]
+    #[case::openai_provider_config_completion_window_uplift("openai_provider_config", json!({"background_completion_window_discount_multiplier_2h": 1.1}), false)]
+    #[case::openai_provider_config_completion_window_free("openai_provider_config", json!({"background_completion_window_discount_multiplier_8h": 0}), false)]
+    #[case::openai_provider_config_multiplier_below_one("openai_provider_config", json!({"fedramp_uplift_multiplier": 0.9}), false)]
+    #[case::openai_provider_config_model_price("openai_provider_config", json!({"input_cost_per_token": 1e-6}), false)]
+    #[case::vertex_ai_provider_config_prices("vertex_ai_provider_config", json!({"regional_endpoint_uplift_multiplier": 1.1}), true)]
+    #[case::bedrock_provider_config_prices("bedrock_provider_config", json!({"cost_per_second": 0.001, "guardrail_cost_per_unit": {"contentPolicyUnits": 0.00015}}), true)]
+    #[case::bedrock_provider_config_guardrail_price_not_a_table("bedrock_provider_config", json!({"guardrail_cost_per_unit": 0.00015}), false)]
+    #[case::openai_provider_config_bedrock_key("openai_provider_config", json!({"use_openai_responses_path": true}), false)]
+    #[case::gemini_chat_model_config("gemini_chat_model_config", json!({"supports_image_size": true, "uses_thinking_level": false}), true)]
+    #[case::gemini_chat_model_config_max_image_size("gemini_chat_model_config", json!({"max_image_size": "8K"}), true)]
+    #[case::gemini_chat_model_config_max_image_size_unknown_tier("gemini_chat_model_config", json!({"max_image_size": "8k"}), false)]
+    #[case::gemini_chat_model_config_realtime_key("gemini_chat_model_config", json!({"native_audio": true}), false)]
+    #[case::gemini_chat_model_config_embedding_key("gemini_chat_model_config", json!({"supports_multimodal": true}), false)]
+    #[case::gemini_chat_model_config_image_output_price("gemini_chat_model_config", json!({"output_cost_per_image_token": 3e-5}), false)]
+    #[case::openai_chat_model_config_image_price("openai_chat_model_config", json!({"input_cost_per_pixel": 1e-8}), false)]
+    #[case::gemini_realtime_model_config("gemini_realtime_model_config", json!({"native_audio": true, "audio_only_live": false}), true)]
+    #[case::gemini_realtime_model_config_empty("gemini_realtime_model_config", json!({}), true)]
+    #[case::gemini_realtime_model_config_chat_key("gemini_realtime_model_config", json!({"supports_vision": true}), false)]
+    #[case::gemini_realtime_model_config_price("gemini_realtime_model_config", json!({"input_cost_per_token": 1e-6}), false)]
+    #[case::gemini_chat_model_config_empty("gemini_chat_model_config", json!({}), true)]
+    #[case::gemini_chat_model_config_unknown_key("gemini_chat_model_config", json!({"uses_thinking": false}), false)]
+    #[case::gemini_chat_model_config_not_a_flag("gemini_chat_model_config", json!({"uses_thinking_level": "yes"}), false)]
+    #[case::gemini_chat_model_config_not_an_object("gemini_chat_model_config", json!(true), false)]
+    #[case::gemini_provider_config("gemini_provider_config", json!({"uses_v1alpha_api": true}), true)]
+    #[case::gemini_provider_config_model_key("gemini_provider_config", json!({"uses_thinking_level": true}), false)]
+    #[case::vertex_ai_provider_config("vertex_ai_provider_config", json!({"audio_api": "lyria_predict"}), true)]
+    #[case::gemini_chat_model_config_flat_named_key(
+        "gemini_chat_model_config",
+        json!({"supports_part_media_resolution": true, "supports_media_in_tool_response": false}),
+        true
+    )]
+    #[case::gemini_chat_model_config_provider_key(
+        "gemini_chat_model_config",
+        json!({"supports_logprobs": false}),
+        false
+    )]
+    #[case::gemini_provider_config_shared_key(
+        "gemini_provider_config",
+        json!({"supports_speech_metadata": false, "supports_url_context": true}),
+        true
+    )]
+    #[case::gemini_provider_config_vertex_key(
+        "gemini_provider_config",
+        json!({"uses_embed_content": true}),
+        false
+    )]
+    #[case::vertex_ai_provider_config_shared_key(
+        "vertex_ai_provider_config",
+        json!({"supports_speech_metadata": true, "supports_logprobs": true}),
+        true
+    )]
+    #[case::vertex_ai_provider_config_speaker_labels_with_custom_vocabulary(
+        "vertex_ai_provider_config",
+        json!({"supports_speaker_labels_with_custom_vocabulary": true}),
+        true
+    )]
+    #[case::vertex_ai_provider_config_audio_formats(
+        "vertex_ai_provider_config",
+        json!({"supported_audio_formats": ["mp3", "wav"], "uses_embed_content": true}),
+        true
+    )]
+    #[case::vertex_ai_provider_config_unknown_audio_format(
+        "vertex_ai_provider_config",
+        json!({"supported_audio_formats": ["flac_x"]}),
+        false
+    )]
+    #[case::gemini_chat_model_config_key_every_model_has(
+        "gemini_chat_model_config",
+        json!({"supports_vision": true}),
+        false
+    )]
+    #[case::gemini_chat_model_config_tool_choice_is_provider(
+        "gemini_chat_model_config",
+        json!({"supports_tool_choice": true}),
+        false
+    )]
+    #[case::gemini_provider_config_key_every_provider_has(
+        "gemini_provider_config",
+        json!({"supports_tool_choice": true}),
+        false
+    )]
+    #[case::gemini_provider_config_model_capability(
+        "gemini_provider_config",
+        json!({"supports_vision": true}),
+        false
+    )]
+    #[case::vertex_ai_provider_config_key_every_provider_has(
+        "vertex_ai_provider_config",
+        json!({"supports_assistant_prefill": false}),
+        false
+    )]
+    #[case::gemini_chat_model_config_effort_every_model_has(
+        "gemini_chat_model_config",
+        json!({"default_reasoning_effort": "medium"}),
+        false
+    )]
+    #[case::vertex_ai_provider_config_unknown_api("vertex_ai_provider_config", json!({"audio_api": "lyria"}), false)]
+    #[case::vertex_ai_provider_config_gemini_key("vertex_ai_provider_config", json!({"uses_v1alpha_api": true}), false)]
     #[case::deprecation_source("deprecation_source", json!("https://developers.openai.com/api/docs/deprecations"), true)]
     #[case::deprecation_source_not_a_url_string("deprecation_source", json!(7), false)]
     #[case::thinking_on_by_default("thinking_on_by_default", json!(true), true)]

@@ -1,5 +1,6 @@
 """``CustomLogger`` adapter on the OpenTelemetry span engine."""
 
+import json
 import sys
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -26,7 +27,7 @@ from opentelemetry.trace import TracerProvider as ApiTracerProvider
 from typing_extensions import TypedDict, Unpack
 
 import litellm
-from litellm._internal_context import without_request_parent_otel_span
+from litellm._internal_context import nested_failure_spares_request_span, without_request_parent_otel_span
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.otel.emitter import SpanEmitter, stamp_error
@@ -35,6 +36,7 @@ from litellm.integrations.otel.model.baggage import promoted_baggage
 from litellm.integrations.otel.model.config import (
     DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS,
     ExcludedServicesScope,
+    ExporterOwner,
     OpenTelemetryV2Config,
     excluded_db_systems_from,
     is_otel_v2_enabled,
@@ -64,6 +66,7 @@ from litellm.integrations.otel.model.utils import as_str_mapping, to_ns
 from litellm.integrations.otel.plumbing.context import (
     active_phase,
     active_phase_span,
+    destination_backends,
     inbound_user_id,
     is_recordable_span,
     mcp_message_transport_span,
@@ -120,6 +123,7 @@ def _span_error_from_exception(
     *,
     status_code: int | None = None,
     traceback_str: str | None = None,
+    capture_content: bool = False,
 ) -> SpanError:
     """A ``SpanError`` for a proxy-level failure that never produced a
     ``StandardLoggingPayload`` (auth / validation / malformed-body rejections),
@@ -127,10 +131,22 @@ def _span_error_from_exception(
     failed LLM call does. ``status_code`` pins ``error.code`` to the real response
     status, matching v1's SERVER-span behavior."""
     from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+    from litellm.litellm_core_utils.provider_error_fields import (
+        redact_prompt_fields_from_provider_error,
+    )
 
     info: Final = StandardLoggingPayloadSetup.get_error_information(
         original_exception=exception,
         traceback_str=traceback_str,
+    )
+    provider_fields: Final = info.get("provider_specific_fields")
+    serialized_provider_fields: Final = (
+        json.dumps(
+            provider_fields if capture_content else redact_prompt_fields_from_provider_error(provider_fields),
+            default=str,
+        )
+        if provider_fields
+        else None
     )
     return SpanError(
         error_type=info.get("error_class") or info.get("error_code") or None,
@@ -138,6 +154,7 @@ def _span_error_from_exception(
         code=str(status_code) if status_code is not None else (info.get("error_code") or None),
         stack_trace=info.get("traceback") or None,
         llm_provider=info.get("llm_provider") or None,
+        provider_specific_fields=serialized_provider_fields,
     )
 
 
@@ -580,7 +597,11 @@ class OpenTelemetryV2(CustomLogger):
         rejected at the gate or blocked by a pre-call guardrail before any upstream
         call — so there is nothing to record and no phantom span.
         """
-        call: Final = LLMCallEvent.from_dict(kwargs)
+        call: Final = LLMCallEvent.from_dict(
+            kwargs,
+            langfuse_defaults="langfuse" in self.config.mapper_names
+            or ExporterOwner.LANGFUSE_OTEL in destination_backends(),
+        )
         call_id: Final = call.call_id
         # ``pop`` is the dedup: this method runs from both the success and failure
         # paths, and whichever fires first removes the carrier and closes the span.
@@ -891,7 +912,12 @@ class OpenTelemetryV2(CustomLogger):
                 yield span
             except Exception as exc:
                 if is_recordable_span(span):
-                    stamp_error(span, _span_error_from_exception(exc), record_event=False, set_status=False)
+                    stamp_error(
+                        span,
+                        _span_error_from_exception(exc, capture_content=self._capture_span_content()),
+                        record_event=False,
+                        set_status=False,
+                    )
                 raise
 
     def add_phase_event(self, name: str, attributes: Mapping[str, str | int] | None = None) -> None:
@@ -943,7 +969,9 @@ class OpenTelemetryV2(CustomLogger):
         already_stamped: Final = Error.TYPE in (getattr(span, "attributes", None) or ())
         stamp_error(
             span,
-            _span_error_from_exception(exception, status_code=status_code),
+            _span_error_from_exception(
+                exception, status_code=status_code, capture_content=self._capture_span_content()
+            ),
             record_event=not already_stamped,
         )
 
@@ -967,9 +995,14 @@ class OpenTelemetryV2(CustomLogger):
         call aimed its error at the ``initialize`` request's finished span and the
         SDK dropped it, leaving the POST that actually failed unmarked."""
         span: Final = mcp_message_transport_span() or request_root_span() or user_api_key_dict.parent_otel_span
-        if span is None or not is_recordable_span(span):
+        if span is None or not is_recordable_span(span) or nested_failure_spares_request_span():
             return
-        stamp_error(span, _span_error_from_exception(original_exception, traceback_str=traceback_str))
+        stamp_error(
+            span,
+            _span_error_from_exception(
+                original_exception, traceback_str=traceback_str, capture_content=self._capture_span_content()
+            ),
+        )
         return
 
     def emit_guardrail_span(self, entry: "StandardLoggingGuardrailInformation") -> None:

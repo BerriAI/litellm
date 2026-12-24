@@ -16,6 +16,7 @@ from litellm.cost.dispatch import cost_per_token
 from litellm.cost.ocr.calculator import ocr_model_info
 from litellm.cost.shared.cost_request import CostRequest, ResolvedCandidate
 from litellm.cost.shared.model_resolution import (
+    own_provider_row,
     pricing_provider_for_cost_candidate,
     request_api_base,
     request_api_key,
@@ -89,6 +90,7 @@ def token_cost(
         else model
     )
     is_vertex: Final = custom_llm_provider == "vertex_ai"
+    deployment_row: Final = own_provider_row(request.deployment_model_info, candidate_provider)
     api_base: Final = request_api_base(request.litellm_logging_obj, request.response_api_base)
     api_key: Final = request_api_key(request.litellm_logging_obj)
     request_rates: Final = partial(
@@ -100,6 +102,7 @@ def token_cost(
         custom_cost_per_second=request.custom_cost_per_second,
         custom_cost_per_token=request.custom_cost_per_token,
         requested_model_info_override=request.model_info_override,
+        deployment_row=deployment_row,
         prompt_characters=(
             vertex_prompt_characters(request.messages, prompt_characters) if is_vertex else prompt_characters
         ),
@@ -115,6 +118,7 @@ def token_cost(
         bedrock_model_info=request.bedrock_model_info,
         api_base=api_base,
         api_key=api_key,
+        completion_window=request.completion_window,
     )
     prompt_cost, completion_cost = request_rates(
         prompt_tokens=prompt_tokens,
@@ -159,6 +163,7 @@ def token_cost(
         usage=request.usage,
         standard_built_in_tools_params=request.standard_built_in_tools_params,
         custom_llm_provider=custom_llm_provider,
+        deployment_row=request.deployment_model_info,
     ) + anthropic_advisor_cost(
         request.usage,
         candidate_provider,
@@ -192,6 +197,7 @@ def token_cost(
         bedrock_model_info=request.deployment_model_info or request.bedrock_model_info,
         api_base=api_base,
         api_key=api_key,
+        completion_window=request.completion_window,
     )
 
 

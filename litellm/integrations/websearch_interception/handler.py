@@ -412,8 +412,30 @@ def _tool_choice_naming_litellm_web_search(
     }
 
 
+def _forces_responses_web_search(tool_choice: object) -> bool:
+    choice: Final = _as_str_mapping(tool_choice)
+    return choice is not None and is_web_search_tool_responses(choice)
+
+
+def _responses_tool_choice_naming_litellm_web_search(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    if _forces_responses_web_search(kwargs.get("tool_choice")):
+        return MappingProxyType({"tool_choice": {"type": "function", "name": LITELLM_WEB_SEARCH_TOOL_NAME}})
+    return _tool_choice_naming_litellm_web_search(kwargs, is_web_search_tool_responses)
+
+
 def _kept_allowed_tools_tool_choice(optional_params: Mapping[str, object]) -> Mapping[str, object]:
     return allowed_tools_tool_choice_kept_on_follow_up(optional_params.get("tool_choice"))
+
+
+def _responses_tool_choice_once_a_search_ran(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    tool_choice: Final = optional_params.get("tool_choice")
+    if _forces_responses_web_search(tool_choice):
+        return MappingProxyType({"tool_choice": "auto"})
+    if tool_choice == "required":
+        # "required" can still be met by a tool of the client's own; with only the search left it would search forever
+        client_tools: Final = _tools_without_search(optional_params.get("tools"), is_web_search_tool_responses)
+        return MappingProxyType({"tool_choice": "required" if client_tools else "auto"})
+    return _kept_allowed_tools_tool_choice(optional_params)
 
 
 def _auto_keeping_parallel_tool_use_limit(tool_choice: object, auto_choice: str | Mapping[str, str]) -> object:
@@ -926,7 +948,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         converted_kwargs: Final = {
             **_kept_on_the_responses_agentic_loop(kwargs, tools),
             "tools": converted_tools,
-            **_tool_choice_naming_litellm_web_search(kwargs, is_web_search_tool_responses),
+            **_responses_tool_choice_naming_litellm_web_search(kwargs),
         }
 
         if kwargs.get("stream"):
@@ -1653,7 +1675,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                 if k
                 not in {"tools", "tool_choice", "stream", "model_alias_map", "stream_response", "custom_prompt_dict"}
             },
-            **_kept_allowed_tools_tool_choice(_OPTIONAL_PARAMS.validate_python(optional_params)),
+            **_responses_tool_choice_once_a_search_ran(_OPTIONAL_PARAMS.validate_python(optional_params)),
         }
 
         kwargs_for_followup: Final = {

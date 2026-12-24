@@ -3,7 +3,7 @@ use litellm_config::{LitellmRole, RbacRole, UnregisteredJwtClientBehavior as Beh
 use serde_json::{Map, Value};
 
 use crate::{
-    Affiliation, AuthHost, Error, Holder, JwtDenial, Named, Rows, Token,
+    Affiliation, AuthHost, Error, Holder, JwtDenial, Named, Rows, TeamDenial, Token,
     authn::jwt::{
         self, Claims, JwtRequest, JwtSettings, KeyOrigin, MappedJwt,
         mapping::{self, Mapping, Pending, Resolved},
@@ -355,10 +355,19 @@ async fn resolve_jwt_principal<H: AuthHost>(
             }
             to_joined_team(found)
         }
-        None => to_joined_team(
+        None => match (
             team::single_team_fallback(host, user_teams, user_id.as_deref(), team_id_upsert)
                 .await?,
-        ),
+            &claimed.unreadable_claim,
+        ) {
+            (None, Some(team_id)) => {
+                return Err(TeamDenial::TeamNotFound {
+                    team_id: team_id.clone(),
+                }
+                .into());
+            }
+            (fallback, _) => to_joined_team(fallback),
+        },
         Some(selected) => (Some(selected), selected_team, selected_membership),
     };
     let member_id = user.as_ref().map(|user| user.user_id.as_str());
@@ -369,7 +378,9 @@ async fn resolve_jwt_principal<H: AuthHost>(
     };
     let team = bind_team_member(host, team, user_id.as_deref()).await?;
     let grants = match (provisioned, &user, grant_team.as_ref().or(team.as_ref())) {
-        (Some(_), Some(user), Some(team)) if !team.members.contains(&user.user_id) => {
+        (Some(_), Some(user), Some(team))
+            if !team.members.contains(&user.user_id) && policy.team_grants_route(&target) =>
+        {
             grants.with(Grant::AddTeamMember {
                 user_id: user.user_id.clone(),
                 team_id: team.team_id.clone(),
@@ -604,6 +615,8 @@ mod tests {
 
     static POST: http::Method = http::Method::POST;
     const CHAT: &str = "/chat/completions";
+    const FINE_TUNING_JOB_BY_PROVIDER_ID: &str = "/v1/fine_tuning/jobs/ftjob-abc123";
+    const GEMINI_GENERATE_CONTENT: &str = "/v1beta/models/gemini-2.5-flash:generateContent";
     const TOKEN: &str = "opaque";
 
     fn config() -> JwtAuthSettings {
@@ -974,6 +987,77 @@ mod tests {
             expected.as_ref().map(|team| *team)
         );
         assert_eq!(calls(&host), expected_calls);
+    }
+
+    fn unreadable_claim_denied() -> Result<Option<&'static str>, Error> {
+        Err(JwtDenial::Team(TeamDenial::TeamNotFound {
+            team_id: "new".to_owned(),
+        })
+        .into())
+    }
+
+    const CLAIMS_NEW: &str = r#"{"sub": "u1", "dept": "new"}"#;
+    const DEFAULTS_TO_NEW: &str = r#"{"sub": "u1"}"#;
+
+    #[rstest]
+    #[case::no_team(CLAIMS_NEW, TeamRead::Unreadable, true, &[], unreadable_claim_denied(), &[])]
+    #[case::one_team(
+        CLAIMS_NEW, TeamRead::Unreadable, true, &["home"], Ok(Some("home")),
+        &["team home upsert", "membership u1 home", "add_member u1 home"]
+    )]
+    #[case::two_teams(CLAIMS_NEW, TeamRead::Unreadable, true, &["home", "other"], unreadable_claim_denied(), &[])]
+    #[case::only_team_gone(
+        CLAIMS_NEW, TeamRead::Unreadable, true, &["gone"], unreadable_claim_denied(), &["team gone upsert"]
+    )]
+    #[case::absent_claim_without_a_team(CLAIMS_NEW, TeamRead::Absent, true, &[], Ok(None), &[])]
+    #[case::unreadable_claim_without_upsert(CLAIMS_NEW, TeamRead::Unreadable, false, &[], Ok(None), &[])]
+    #[case::default_team_without_a_team(DEFAULTS_TO_NEW, TeamRead::Unreadable, true, &[], unreadable_claim_denied(), &[])]
+    #[case::default_team_with_one_team(
+        DEFAULTS_TO_NEW, TeamRead::Unreadable, true, &["home"], Ok(Some("home")),
+        &["team home upsert", "membership u1 home", "add_member u1 home"]
+    )]
+    #[tokio::test]
+    async fn team_claim_fallback_runs_a_claimed_team_it_cannot_create_only_on_the_users_own_team(
+        #[case] token: &str,
+        #[case] claimed: TeamRead<String>,
+        #[case] team_id_upsert: bool,
+        #[case] user_teams: &[&str],
+        #[case] expected: Result<Option<&str>, Error>,
+        #[case] fallback_calls: &[&str],
+    ) {
+        let host = ScriptedHost {
+            teams: HashMap::from([
+                ("new", Ok(claimed)),
+                ("home", team("home")),
+                ("other", team("other")),
+            ]),
+            users: HashMap::from([("u1", user("u1", "internal_user", user_teams))]),
+            ..host(serde_json::from_str(token).unwrap())
+        };
+        let settings = settings(JwtAuthSettings {
+            team_id_jwt_field: Some("dept".into()),
+            team_id_default: Some("new".to_owned()),
+            team_claim_fallback: true,
+            ..config()
+        });
+        let provisioning = Some(Provisioning {
+            user_id_upsert: true,
+            team_id_upsert,
+        });
+        let identity = authorize_with(&host, request(CHAT), &settings, provisioning).await;
+        assert_eq!(team_id_of(&identity), expected.as_ref().map(|team| *team));
+        let claim_read = if team_id_upsert {
+            "team new upsert"
+        } else {
+            "team new"
+        };
+        let claim_calls = [
+            "managed_agent",
+            claim_read,
+            "team new",
+            "resolve_user u1 team=- upsert",
+        ];
+        assert_eq!(calls(&host), [&claim_calls[..], fallback_calls].concat());
     }
 
     #[tokio::test]
@@ -2063,6 +2147,13 @@ mod tests {
             route: "/key/generate".to_owned(),
         }).into())
     )]
+    #[case::fine_tuning_job_read_by_provider_id(
+        json!({"sub": "u1", "groups": ["t1"]}),
+        None,
+        "t2",
+        FINE_TUNING_JOB_BY_PROVIDER_ID,
+        Ok(Some("t2"))
+    )]
     #[case::default_team_is_not_a_claimed_team(
         json!({"sub": "u1"}),
         Some("t9"),
@@ -2104,6 +2195,77 @@ mod tests {
                 format!("resolve_user u1 team={header}"),
             ]
         );
+    }
+
+    #[rstest]
+    #[case::chat(CHAT)]
+    #[case::fine_tuning_job_read_by_provider_id(FINE_TUNING_JOB_BY_PROVIDER_ID)]
+    #[tokio::test]
+    async fn a_token_with_several_teams_acts_as_the_first_one_a_team_route_allows(
+        #[case] route: &'static str,
+    ) {
+        let host = ScriptedHost {
+            teams: HashMap::from([("t1", team("t1")), ("t2", team("t2"))]),
+            users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
+            ..host(json!({"sub": "u1", "groups": ["t1", "t2"]}))
+        };
+        let settings = settings(JwtAuthSettings {
+            team_ids_jwt_field: Some("groups".into()),
+            ..config()
+        });
+
+        let identity = authorize_with(&host, request(route), &settings, None).await;
+
+        assert_eq!(team_id_of(&identity), Ok(Some("t1")));
+    }
+
+    #[rstest]
+    #[case::chat(CHAT, true)]
+    #[case::fine_tuning_job_read_by_provider_id(FINE_TUNING_JOB_BY_PROVIDER_ID, false)]
+    #[tokio::test]
+    async fn a_user_joins_the_selected_team_only_on_a_route_the_team_routes_grant(
+        #[case] route: &'static str,
+        #[case] joins: bool,
+    ) {
+        let host = ScriptedHost {
+            teams: HashMap::from([("t1", team("t1"))]),
+            users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
+            ..host(json!({"sub": "u1", "groups": ["t1"]}))
+        };
+        let settings = settings(JwtAuthSettings {
+            team_ids_jwt_field: Some("groups".into()),
+            ..config()
+        });
+
+        let identity = authorize_with(&host, request(route), &settings, PROVISIONED).await;
+
+        assert_eq!(team_id_of(&identity), Ok(Some("t1")));
+        assert_eq!(calls(&host).contains(&"add_member u1 t1".to_owned()), joins);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_user_joins_a_singular_claim_team_on_a_route_outside_the_team_routes() {
+        let host = ScriptedHost {
+            teams: HashMap::from([("t1", team("t1"))]),
+            users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
+            ..host(json!({"sub": "u1", "team": "t1"}))
+        };
+        let settings = settings(JwtAuthSettings {
+            team_id_jwt_field: Some("team".into()),
+            ..config()
+        });
+
+        let identity = authorize_with(
+            &host,
+            request(GEMINI_GENERATE_CONTENT),
+            &settings,
+            PROVISIONED,
+        )
+        .await;
+
+        assert_eq!(team_id_of(&identity), Ok(Some("t1")));
+        assert!(calls(&host).contains(&"add_member u1 t1".to_owned()));
     }
 
     #[rstest]
@@ -2160,6 +2322,13 @@ mod tests {
         CHAT,
         Some("t3"),
         &["managed_agent", "alias eng", "resolve_user u1 team=t3"]
+    )]
+    #[case::fine_tuning_job_read_by_provider_id_picks_the_member_team(
+        config(),
+        json!({"sub": "u1"}),
+        FINE_TUNING_JOB_BY_PROVIDER_ID,
+        Some("t1"),
+        &["managed_agent", "resolve_user u1 team=-", "team t1", "membership u1 t1"]
     )]
     #[case::route_outside_team_allowed_routes_picks_no_team(
         JwtAuthSettings { team_allowed_routes: Box::new(["openai_routes".to_owned()]), ..config() },

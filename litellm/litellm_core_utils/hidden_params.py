@@ -129,17 +129,28 @@ def get_hidden_params(obj: object) -> MutableMapping[str, object] | None:
 
 
 _PROVIDER_HEADERS: Final = TypeAdapter(Mapping[str, object])
+_FIREWORKS_ROUTER_HEADER_PREFIX: Final = "llm_provider-x-firerouter-"
 
 
-def provider_headers(obj: object) -> Mapping[str, object]:
+def fireworks_provider_headers(obj: object) -> Mapping[str, object]:
+    """The FireRouter response headers a translated route keeps from the response it was translated from."""
     headers: Final = (get_hidden_params(obj) or {}).get("additional_headers")
-    return dict(_PROVIDER_HEADERS.validate_python(headers)) if isinstance(headers, Mapping) else {}
+    if not isinstance(headers, Mapping):
+        return {}
+    return {
+        name: value
+        for name, value in _PROVIDER_HEADERS.validate_python(headers).items()
+        if name.startswith(_FIREWORKS_ROUTER_HEADER_PREFIX)
+    }
 
 
-def provider_headers_hidden_params(obj: object) -> Mapping[str, object]:
-    """The hidden params a bridged response keeps from the response it was translated from."""
-    headers: Final = provider_headers(obj)
+def fireworks_provider_headers_hidden_params(obj: object) -> Mapping[str, object]:
+    headers: Final = fireworks_provider_headers(obj)
     return {"additional_headers": headers} if headers else {}
+
+
+class PricedAtStreamEnd:
+    """A translated stream whose cost and callback time are only known once it has been read."""
 
 
 def recorded_model_prefix(obj: object) -> str | None:

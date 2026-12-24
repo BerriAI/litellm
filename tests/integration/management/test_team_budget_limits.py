@@ -19,14 +19,16 @@ are pinned as enforced below. The `models` subset guard reads
 `user_api_key_dict`, no relation include needed.
 """
 
+import asyncio
 import uuid
-from typing import Any, Dict, Optional
+from datetime import timedelta
+from typing import Any, Dict, Final, Optional
 
 import pytest
 
 from litellm.proxy.utils import hash_token
 
-from tests.integration._support.actors import Actor
+from tests.integration._support.actors import Actor, ActorSet, GatewayClient, ManagementDatabase, ScratchResources
 from tests.integration._support.actors import create_scratch_org, create_scratch_team
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -100,6 +102,18 @@ _ORG_MODEL_SCENARIOS = [
         {"models": ["any-model-at-all"]},
         200,
     ),
+    (
+        "org_models/no_default_models_accepted",
+        ["allowed-model"],
+        {"models": ["no-default-models"]},
+        200,
+    ),
+    (
+        "org_models/no_default_models_does_not_excuse_other_models",
+        ["allowed-model"],
+        {"models": ["no-default-models", "forbidden-model"]},
+        400,
+    ),
 ]
 
 
@@ -135,6 +149,34 @@ async def test_check_org_team_limits_models_subset(
 
     rows = await db.db.litellm_teamtable.find_many(where={"team_id": team_id})
     assert len(rows) == (1 if expected_status == 200 else 0)
+
+
+@pytest.mark.parametrize(
+    "team_models,status",
+    [(["no-default-models"], 200), (["no-default-models", "forbidden-model"], 400)],
+)
+async def test_team_update_to_no_default_models_passes_the_org_model_check(
+    team_models: list[str],
+    status: int,
+    gateway_client: GatewayClient,
+    db: ManagementDatabase,
+    resources: ScratchResources,
+    actors: ActorSet,
+) -> None:
+    org_id: Final = await create_scratch_org(db, resources.prefix, models=["allowed-model"])
+    team_id: Final = await create_scratch_team(
+        db, resources.tag("team"), organization_id=org_id, models=["allowed-model"]
+    )
+
+    updated: Final = await gateway_client.post(
+        "/team/update",
+        headers={"Authorization": f"Bearer {actors.keys[Actor.PROXY_ADMIN].cleartext}"},
+        json={"team_id": team_id, "models": team_models},
+    )
+
+    assert updated.status_code == status, updated.text
+    row: Final = await db.db.litellm_teamtable.find_unique(where={"team_id": team_id})
+    assert row.models == (team_models if status == 200 else ["allowed-model"])
 
 
 # ---------------------------------------------------------------------------
@@ -434,3 +476,58 @@ async def test_proxy_admin_remove_budget_cap_allowed(gateway_client, db, resourc
     row = await db.db.litellm_teamtable.find_unique(where={"team_id": team_id})
     assert row is not None
     assert row.max_budget is None, "proxy admin should be able to remove the cap"
+
+
+_WAITERS_BEHIND: Final = (
+    "WITH RECURSIVE wait_chain(pid) AS (VALUES ($1::int) UNION "
+    "SELECT a.pid FROM wait_chain JOIN pg_stat_activity a ON wait_chain.pid = ANY(pg_blocking_pids(a.pid))) "
+    "SELECT (count(*) - 1)::int AS n FROM wait_chain"
+)
+
+
+async def _until_queued_behind(db, holder_pid: int, waiters: int, or_done: "asyncio.Task[Any] | None" = None) -> None:
+    deadline: Final = asyncio.get_running_loop().time() + 30
+    while asyncio.get_running_loop().time() < deadline:
+        (row,) = await db.db.query_raw(_WAITERS_BEHIND, holder_pid)
+        if row["n"] >= waiters or (or_done is not None and or_done.done()):
+            return
+        await asyncio.sleep(0.05)
+    pytest.fail(f"{waiters} team update(s) never queued behind the held team row")
+
+
+async def test_overlapping_updates_cannot_overallocate_org_guaranteed_tpm(db, resources, actors):
+    """Org guarantees 1000 TPM, teams hold 600 and 300. Raising them to 690 and 400 asks for 1090. The first
+    update is held at its write while the second one is sent, so both read the totals before either stores."""
+    headers = {"Authorization": f"Bearer {actors.keys[Actor.PROXY_ADMIN].cleartext}"}
+    guaranteed = {"tpm_limit_type": "guaranteed_throughput"}
+    org_id = await create_scratch_org(db, resources.prefix, tpm_limit=1000, suffix="overlap-org")
+    first_team, second_team = resources.tag("overlap-a"), resources.tag("overlap-b")
+    await create_scratch_team(db, first_team, organization_id=org_id, tpm_limit=600, metadata=guaranteed)
+    await create_scratch_team(db, second_team, organization_id=org_id, tpm_limit=300, metadata=guaranteed)
+
+    def raise_limit(team_id: str, tpm_limit: int) -> "asyncio.Task[Any]":
+        return asyncio.create_task(
+            asyncio.to_thread(
+                db.gateway.request,
+                "POST",
+                "/team/update",
+                {"team_id": team_id, "tpm_limit": tpm_limit, "metadata": guaranteed},
+                headers=headers,
+            )
+        )
+
+    async with db.db.tx(timeout=timedelta(seconds=60)) as held:
+        (holder,) = await held.query_raw(
+            'SELECT pg_backend_pid() AS pid FROM "LiteLLM_TeamTable" WHERE team_id = $1 FOR UPDATE', first_team
+        )
+        first = raise_limit(first_team, 690)
+        await _until_queued_behind(db, holder["pid"], 1)
+        second = raise_limit(second_team, 400)
+        await _until_queued_behind(db, holder["pid"], 2, or_done=second)
+
+    responses = await asyncio.gather(first, second)
+    rows = await db.db.litellm_teamtable.find_many(where={"organization_id": org_id})
+    stored = {row.team_id: row.tpm_limit for row in rows}
+    assert [response.status_code for response in responses] == [200, 400], [response.text for response in responses]
+    assert "greater than organization TPM limit=1000" in responses[1].text
+    assert stored == {first_team: 690, second_team: 300}, f"stored {stored} against the org's 1000"

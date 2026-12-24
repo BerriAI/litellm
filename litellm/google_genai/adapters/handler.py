@@ -5,7 +5,11 @@ from openai.types.chat import ChatCompletionStreamOptionsParam
 from typing_extensions import TypedDict
 
 import litellm
-from litellm.litellm_core_utils.hidden_params import provider_headers, provider_headers_hidden_params
+from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
+from litellm.litellm_core_utils.hidden_params import (
+    fireworks_provider_headers,
+    fireworks_provider_headers_hidden_params,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.types.google_genai.adapters import GenerateContentCompletionKwargs
 from litellm.types.router import GenericLiteLLMParams
@@ -40,13 +44,19 @@ def _adapter_stream_options(requested: object) -> ChatCompletionStreamOptionsPar
 
 
 def _generate_content_response(
-    completion_response: object, adapter_kwargs: Mapping[str, object]
+    completion_response: object, adapter_kwargs: Mapping[str, object], *, logged_by_inner_completion: bool = False
 ) -> dict[str, object]:  # mutable-ok: the generateContent body the handlers already return
     outer_logging_obj: Final = adapter_kwargs.get("litellm_logging_obj")
-    bridged_headers: Final = provider_headers(completion_response)
+    bridged_headers: Final = fireworks_provider_headers(completion_response)
     if isinstance(outer_logging_obj, LiteLLMLoggingObj):
         outer_logging_obj.record_bridged_provider_headers(bridged_headers)
-    return GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(cast(ModelResponse, completion_response))
+        if logged_by_inner_completion:
+            outer_logging_obj.record_success_logged_by_inner_completion(
+                get_hidden_params_dict(completion_response).get("response_cost")
+            )
+    return GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(
+        cast(ModelResponse, completion_response)  # cast-ok: acompletion returned a non-stream response
+    )
 
 
 class GenerateContentToCompletionHandler:
@@ -143,11 +153,14 @@ class GenerateContentToCompletionHandler:
                     completion_response
                 )
                 if transformed_stream is not None:
-                    return GoogleGenAISSEStream(transformed_stream, provider_headers_hidden_params(completion_response))
+                    bridged: Final = fireworks_provider_headers_hidden_params(completion_response)
+                    return GoogleGenAISSEStream(transformed_stream, bridged)
                 raise ValueError("Failed to transform streaming response")
         else:
             # Transform completion response back to generate_content format
-            return _generate_content_response(completion_response, kwargs)
+            return _generate_content_response(
+                completion_response, kwargs, logged_by_inner_completion=custom_logging_obj is None
+            )
 
     @staticmethod
     def generate_content_handler(
@@ -205,4 +218,6 @@ class GenerateContentToCompletionHandler:
                 raise ValueError("Failed to transform streaming response")
         else:
             # Transform completion response back to generate_content format
-            return _generate_content_response(completion_response, kwargs)
+            return _generate_content_response(
+                completion_response, kwargs, logged_by_inner_completion=custom_logging_obj is None
+            )

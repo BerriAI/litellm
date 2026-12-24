@@ -1,6 +1,9 @@
 import React from "react";
+import { useFormContext, useWatch } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
+import type { MountedFormValues } from "../common_components/MountedFormField";
 import i18n from "@/i18n/i18n";
+import { CustomPricingWarning } from "@/components/model-edit/CustomPricingWarning";
 import { MultiSelect } from "@/components/shared/MultiSelect";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
@@ -103,17 +106,17 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
 }) => {
   const { t } = useTranslation();
   const [jsonRules] = React.useState(() => ({ litellm: createJsonRules(), modelInfo: createJsonRules() }));
-  const [customPricing, setCustomPricing] = React.useState(false);
-  const [pricingModel, setPricingModel] = React.useState<"per_token" | "per_second">("per_token");
+  const { control: formControl } = useFormContext<MountedFormValues>();
+  const customPricing = useWatch({ control: formControl, name: "custom_pricing" }) === true;
+  const pricingModel =
+    useWatch({ control: formControl, name: "pricing_model" }) === "per_second" ? "per_second" : "per_token";
   const [showCacheControl, setShowCacheControl] = React.useState(false);
   const ptuCostAttributionEnabled = usePtuCostAttributionEnabled();
 
   const handlePricingModelChange =
     (onChange: (value: string) => void) =>
-    (value: "per_token" | "per_second" | null): void => {
-      if (value === null) return;
-      onChange(value);
-      setPricingModel(value);
+    (value: string | null): void => {
+      if (value !== null) onChange(value);
     };
 
   return (
@@ -131,16 +134,10 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
               className="mb-4"
             >
               {(control) => (
-                <Switch
-                  id={control.id}
-                  checked={control.value === true}
-                  onCheckedChange={(checked) => {
-                    control.onChange(checked);
-                    setCustomPricing(checked);
-                  }}
-                />
+                <Switch id={control.id} checked={control.value === true} onCheckedChange={control.onChange} />
               )}
             </MountedFormField>
+            {customPricing && <CustomPricingWarning className="mb-4" />}
 
             <MountedFormField
               name="vector_store_ids"
@@ -338,7 +335,7 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
                   {(control) => (
                     <Select
                       items={PRICING_MODEL_ITEMS.map((item) => ({ value: item.value, label: t(item.labelKey) }))}
-                      value={(control.value as "per_token" | "per_second" | undefined) ?? "per_token"}
+                      value={pricingModel}
                       onValueChange={handlePricingModelChange(control.onChange)}
                     >
                       <SelectTrigger id={control.id} onBlur={control.onBlur} className="w-full">
