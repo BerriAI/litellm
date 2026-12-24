@@ -7191,6 +7191,11 @@ def test_addressed_response_id_never_reaches_the_provider():
     )
 
 
+CONFIGURED_BEDROCK_BATCH_VALUES: Final[Mapping[str, object]] = MappingProxyType(
+    {"bedrock_tags": [{"key": "team", "value": "configured-value"}], "aws_bedrock_control_plane_regional_fallback": False}
+)
+
+
 def test_bedrock_batch_params_never_reach_the_provider():
     """A Bedrock managed-batch deployment carries aws_batch_role_arn / s3_* /
     bedrock_tags in its litellm_params, and the same deployment also serves chat.
@@ -7205,8 +7210,7 @@ def test_bedrock_batch_params_never_reach_the_provider():
     transformations that read them.
     """
     configured = {
-        field: ([{"key": "team", "value": "configured-value"}] if field == "bedrock_tags" else "configured-value")
-        for field in bedrock_batch_litellm_params
+        field: CONFIGURED_BEDROCK_BATCH_VALUES.get(field, "configured-value") for field in bedrock_batch_litellm_params
     }
     kwargs = {"a_real_provider_specific_param": 1, **configured}
 
