@@ -248,6 +248,7 @@ from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
     TokenDataCheckedFields,
+    drop_choice_logprobs,
     drop_token_ids,
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
     without_hidden_token_data,
@@ -849,6 +850,17 @@ def _drop_built_stream_token_ids(request_data: Mapping[str, object]) -> None:
         logging_obj.drops_stream_token_ids = True
 
 
+def _drop_cached_chat_logprobs(chunk: object, request_data: Mapping[str, object]) -> None:
+    """A cached chat reply spells the text it was stored with, which the guardrail on this request may rewrite"""
+    logging_obj: Final = request_data.get("litellm_logging_obj")
+    if (
+        isinstance(chunk, ModelResponseStream)
+        and isinstance(logging_obj, Logging)
+        and _replays_cached_response(logging_obj)
+    ):
+        drop_choice_logprobs(chunk)
+
+
 def _drop_token_ids_ahead_of_chunk_check(
     callback: CustomLogger, chunk: object, request_data: Mapping[str, object]
 ) -> object:
@@ -856,6 +868,7 @@ def _drop_token_ids_ahead_of_chunk_check(
         return chunk
     kept: Final = _without_token_id_only_choices(chunk)
     _drop_stream_chunk_token_ids(chunk)
+    _drop_cached_chat_logprobs(kept, request_data)
     _drop_built_stream_token_ids(request_data)
     return kept
 
@@ -6486,6 +6499,7 @@ class ProxyLogging:
                 served_chunks.append(chunk)
                 if drops_token_ids:
                     _drop_stream_chunk_token_ids(served_chunks[-1])
+                    _drop_cached_chat_logprobs(served_chunks[-1], request_data)
                 yield chunk
         except (GeneratorExit, asyncio.CancelledError):
             await ProxyLogging._close_guarded_layers(guarded_layers)

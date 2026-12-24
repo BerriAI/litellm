@@ -3678,3 +3678,44 @@ def test_stream_chunk_builder_keeps_each_chat_choice_its_own_logprobs() -> None:
         ["Yes", " sure"],
         ["No", " way"],
     ]
+
+
+@pytest.mark.parametrize("empty", [{}, {"content": None}, {"content": []}])
+def test_stream_chunk_builder_adds_no_logprobs_to_a_chat_stream_that_sent_none(empty: dict[str, object]) -> None:
+    response: Final = stream_chunk_builder(
+        chunks=[_logprobs_chunk({**_logprobs_choice(0, "Yes", -0.1), "logprobs": empty})]
+    )
+
+    assert "logprobs" not in response.model_dump()["choices"][0]
+
+
+def test_stream_chunk_builder_omits_chat_logprobs_it_cannot_read() -> None:
+    unreadable: Final = {**_logprobs_choice(0, " sure", -0.7), "logprobs": {"content": [{"token": " sure"}]}}
+
+    response: Final = stream_chunk_builder(
+        chunks=[_logprobs_chunk(_logprobs_choice(0, "Yes", -0.1)), _logprobs_chunk(unreadable)]
+    )
+
+    assert response.choices[0].message.content == "Yes sure"
+    assert "logprobs" not in response.model_dump()["choices"][0]
+
+
+def test_stream_chunk_builder_drops_chat_logprobs_when_a_guardrail_may_rewrite_the_stream() -> None:
+    logging_obj: Final = Logging(
+        model="my-model",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="completion",
+        start_time=None,
+        litellm_call_id="call-1",
+        function_id="fn-1",
+    )
+    logging_obj.drops_stream_token_ids = True
+
+    response: Final = stream_chunk_builder(
+        chunks=[_logprobs_chunk(_logprobs_choice(0, "Yes", -0.1)), _logprobs_chunk(_finish_choice(0))],
+        logging_obj=logging_obj,
+    )
+
+    assert response.choices[0].message.content == "Yes"
+    assert response.model_dump()["choices"][0].get("logprobs") is None

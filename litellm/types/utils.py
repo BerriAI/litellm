@@ -1333,6 +1333,13 @@ def _sdk_logprobs_as_dict(logprobs: object) -> object:
     return logprobs.model_dump(exclude_unset=True)
 
 
+class RebuiltStreamLogprobs(ChoiceLogprobs):
+    """Logprobs joined from a stream's chunks. They spell the text the provider sent, so a replay, which may carry
+    text a guardrail rewrote, leaves them out."""
+
+    model_config = ConfigDict(frozen=True, defer_build=False)
+
+
 CHOICE_LOGPROBS_OR_JSON: Final[TypeAdapter[ChoiceLogprobs | JsonValue]] = TypeAdapter(
     Annotated[
         ChoiceLogprobs | JsonValue,

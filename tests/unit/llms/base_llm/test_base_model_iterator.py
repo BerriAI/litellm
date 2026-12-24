@@ -529,3 +529,39 @@ async def test_stream_usage_survives_sse_lines_that_carry_no_data(
 
     usages: Final = [usage for chunk in chunks if (usage := getattr(chunk, "usage", None))]
     assert [(usage.prompt_tokens, usage.completion_tokens) for usage in usages] == [(74, 52)]
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_a_replayed_stream_does_not_spell_the_text_a_guardrail_masked(copied: bool) -> None:
+    chunk: Final = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "my-model",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"role": "assistant", "content": "secret"},
+                "logprobs": {"content": [{"token": "secret", "bytes": None, "logprob": -0.1, "top_logprobs": []}]},
+                "finish_reason": "stop",
+            }
+        ],
+    }
+    rebuilt: Final = litellm.stream_chunk_builder(chunks=[chunk])
+    masked: Final = rebuilt.model_copy(deep=True) if copied else rebuilt
+    masked.choices[0].message.content = "[MASKED]"
+
+    replayed: Final = convert_model_response_to_streaming(masked)
+
+    assert replayed.choices[0].delta.content == "[MASKED]"
+    assert "secret" not in replayed.model_dump_json()
+
+
+def test_a_provider_response_replayed_as_a_stream_keeps_its_logprobs() -> None:
+    logprobs: Final = {
+        "content": [{"token": "Yes", "bytes": None, "logprob": -0.1, "top_logprobs": []}],
+        "refusal": None,
+    }
+    response: Final = ModelResponse(choices=[Choices(message=Message(content="Yes"), logprobs=logprobs)])
+
+    assert convert_model_response_to_streaming(response).model_dump()["choices"][0]["logprobs"] == logprobs

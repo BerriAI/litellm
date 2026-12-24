@@ -22,6 +22,7 @@ from litellm.types.utils import (
     Message,
     ModelResponse,
     ModelResponseStream,
+    RebuiltStreamLogprobs,
     StreamingChoices,
 )
 
@@ -75,12 +76,13 @@ def convert_model_response_to_streaming(
     try:
         streaming_choices: Final[list[StreamingChoices]] = []
         for choice in model_response.choices:
+            logprobs = stored_attribute(choice, "logprobs")
             streaming_choices.append(
                 StreamingChoices(
                     index=choice.index,
                     delta=_streaming_delta(cast(Choices, choice).message),
                     finish_reason=choice.finish_reason,
-                    logprobs=stored_attribute(choice, "logprobs"),
+                    logprobs=None if isinstance(logprobs, RebuiltStreamLogprobs) else logprobs,
                 )
             )
         processed_chunk: Final = ModelResponseStream(

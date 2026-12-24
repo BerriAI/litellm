@@ -53,6 +53,7 @@ from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import (
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
     CallTypes,
+    RebuiltStreamLogprobs,
     StandardCallbackDynamicParams,
     StandardLoggingRecoveredProviderError,
 )
@@ -626,6 +627,19 @@ def _token_data_outputs(response: object) -> tuple[_TokenDataOutput, ...]:
         for holder in _token_data_holders(response)
         if _carries_token_data(holder)
     )
+
+
+def carries_rebuilt_stream_logprobs(response: object) -> bool:
+    return any(
+        isinstance(stream_item_field(choice, "logprobs"), RebuiltStreamLogprobs)
+        for choice in stream_item_items(response, "choices")
+    )
+
+
+def drop_choice_logprobs(response: object) -> None:
+    for choice in stream_item_items(response, "choices"):
+        if _carries_logprobs(choice):
+            _set_field(choice, "logprobs", None)
 
 
 def _drop_token_data(holder: object) -> None:

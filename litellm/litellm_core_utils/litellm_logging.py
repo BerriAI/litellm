@@ -220,6 +220,8 @@ from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
     DEEPCOPY_REFUSALS,
     call_details_for_callbacks,
+    carries_rebuilt_stream_logprobs,
+    drop_choice_logprobs,
     fully_redacted_response_obj_for_custom_logger,
     keeps_mcp_tool_arguments,
     logged_content_fingerprint,
@@ -3192,6 +3194,8 @@ class Logging(LiteLLMLoggingBaseClass):
         if run.hook_input.content is None:
             return run.details, run.result
         masked_reply: Final = _guardrail_masked_reply(run)
+        if masked_reply and carries_rebuilt_stream_logprobs(run.hook_input.unhooked_result):
+            drop_choice_logprobs(run.result)
         hooked_result: Final = run.result if masked_reply else run.hook_input.unhooked_result
         logged_reply: Final = self._loggable_reply(run.result) if masked_reply else None
         logged_details: Final = run.details if logged_reply is None else _with_logged_reply(run.details, logged_reply)

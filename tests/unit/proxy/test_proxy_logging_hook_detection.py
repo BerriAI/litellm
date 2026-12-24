@@ -12,12 +12,14 @@ import litellm
 from litellm.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.utils import ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.utils import CallTypesLiteral, ModelResponseStream
+from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
+from litellm.types.utils import CachingDetails, CallTypesLiteral, Delta, ModelResponseStream, StreamingChoices
 
 
 def test_has_post_call_response_headers_callbacks_ignores_empty_callbacks(
@@ -992,6 +994,75 @@ async def test_post_call_stream_keeps_token_ids_when_no_guardrail_runs_on_the_re
 class _ChecksEachChunkText(CustomGuardrail):
     async def async_post_call_streaming_hook(self, user_api_key_dict, response):
         return None
+
+
+def _cached_logprobs_chunk_and_request(cache_hit: bool) -> tuple[ModelResponseStream, dict[str, object]]:
+    logging_obj: Final = Logging(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=None,
+        litellm_call_id="cached-logprobs",
+        function_id="cached-logprobs",
+    )
+    logging_obj.caching_details = CachingDetails(cache_hit=True, cache_duration_ms=1.0) if cache_hit else None
+    logprobs: Final = {"content": [{"token": "zebra", "bytes": None, "logprob": -0.1, "top_logprobs": []}]}
+    chunk: Final = ModelResponseStream(
+        choices=[StreamingChoices(index=0, delta=Delta(content="zebra"), logprobs=logprobs, finish_reason="stop")]
+    )
+    return chunk, {"model": "m", "metadata": {}, "litellm_logging_obj": logging_obj}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail_runs", "cache_hit", "keeps_logprobs"), [(True, True, False), (False, True, True), (True, False, True)]
+)
+async def test_a_cached_stream_a_guardrail_masks_is_served_without_its_logprobs(
+    monkeypatch: pytest.MonkeyPatch, guardrail_runs: bool, cache_hit: bool, keeps_logprobs: bool
+) -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="output-filter",
+        blocked_words=[BlockedWord(keyword="zebra", action=ContentFilterAction("MASK"))],
+        event_hook="post_call",
+        default_on=guardrail_runs,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    chunk, request_data = _cached_logprobs_chunk_and_request(cache_hit)
+
+    async def replayed() -> AsyncGenerator[ModelResponseStream, None]:
+        yield chunk
+
+    served: Final = [
+        item
+        async for item in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            response=replayed(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", request_route="/chat/completions"),
+            request_data=request_data,
+        )
+    ]
+
+    text: Final = "".join(item.choices[0].delta.content or "" for item in served)
+    assert ("zebra" in text) is not guardrail_runs
+    assert any(getattr(item.choices[0], "logprobs", None) for item in served) is keeps_logprobs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_hit", [True, False])
+async def test_a_per_chunk_check_serves_a_cached_stream_without_its_logprobs(
+    monkeypatch: pytest.MonkeyPatch, cache_hit: bool
+) -> None:
+    check: Final = _ChecksEachChunkText(guardrail_name="chunk-check", event_hook="post_call", default_on=True)
+    monkeypatch.setattr(litellm, "callbacks", [check])
+    chunk, request_data = _cached_logprobs_chunk_and_request(cache_hit)
+
+    served: Final = await ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_hook(
+        data=request_data,
+        response=chunk,
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", request_route="/chat/completions"),
+    )
+
+    assert (getattr(served.choices[0], "logprobs", None) is None) is cache_hit
 
 
 async def _per_chunk_hook_token_ids(monkeypatch, guardrail_default_on: bool) -> tuple[object, bool]:

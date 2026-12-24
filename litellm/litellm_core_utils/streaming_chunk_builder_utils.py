@@ -38,7 +38,11 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,  # pyright: ignore[reportUnknownVariableType]  # response param accepts an untyped dict
 )
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
-from litellm.litellm_core_utils.redact_messages import drop_token_ids
+from litellm.litellm_core_utils.redact_messages import (
+    carries_rebuilt_stream_logprobs,
+    drop_choice_logprobs,
+    drop_token_ids,
+)
 from litellm.litellm_core_utils.token_counter import usage_tokenizer_model
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -46,6 +50,7 @@ from litellm.types.llms.openai import (
     ChatCompletionAudioDelta,
 )
 from litellm.types.utils import (
+    CHOICE_LOGPROBS_OR_JSON,
     CacheCreationTokenDetails,
     ChatCompletionAudioResponse,
     ChatCompletionCustomToolCallPayload,
@@ -53,6 +58,7 @@ from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
+    ChoiceLogprobs,
     Choices,
     CompletionTokensDetails,
     CompletionTokensDetailsWrapper,
@@ -65,6 +71,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     PromptTokensDetailsWrapper,
+    RebuiltStreamLogprobs,
     ServerToolUse,
     StreamingChoices,
     TextChoices,
@@ -644,6 +651,7 @@ class ChunkProcessor:
             ),
             message={"role": ChunkProcessor._get_role_from_chunks(chunks), "content": ""},
             provider_specific_fields=dict(provider_specific_fields) if provider_specific_fields is not None else None,
+            logprobs=_joined_choice_logprobs(choices),
             **_streamed_vllm_choice_fields(choices),
         )
 
@@ -721,6 +729,7 @@ class ChunkProcessor:
                             "provider_specific_fields": (
                                 dict(single_choice_fields) if single_choice_fields is not None else None
                             ),
+                            "logprobs": _joined_choice_logprobs(_first_choices(chunks)),
                             **_streamed_vllm_choice_fields(_first_choices(chunks)),
                         }
                     ]
@@ -1780,6 +1789,24 @@ def _first_choices(chunks: Iterable[object]) -> tuple[object, ...]:
     return tuple(next(iter(object_items(_field_of(chunk, "choices"))), None) for chunk in chunks)
 
 
+def _as_choice_logprobs(logprobs: object) -> ChoiceLogprobs | None:
+    try:
+        parsed: Final = CHOICE_LOGPROBS_OR_JSON.validate_python(logprobs)
+    except ValidationError:
+        return None
+    return parsed if isinstance(parsed, ChoiceLogprobs) else None
+
+
+def _joined_choice_logprobs(choices: Iterable[object]) -> RebuiltStreamLogprobs | None:
+    sent: Final = tuple(logprobs for choice in choices if (logprobs := _field_of(choice, "logprobs")) is not None)
+    parts: Final = tuple(part for part in map(_as_choice_logprobs, sent) if part is not None)
+    if not parts or len(parts) < len(sent):
+        return None
+    content: Final = _joined_or_none(part.content for part in parts)
+    refusal: Final = _joined_or_none(part.refusal for part in parts)
+    return RebuiltStreamLogprobs(content=content, refusal=refusal) if content or refusal else None
+
+
 def _choice_extras(choice: object) -> Mapping[str, object]:
     if isinstance(choice, BaseModel):
         return choice.model_extra or {}
@@ -2156,6 +2183,8 @@ def stream_chunk_builder(
     if response is not None and getattr(logging_obj, "drops_stream_token_ids", False) is True:
         for choice in response.choices:
             drop_token_ids(choice)
+        if carries_rebuilt_stream_logprobs(response):
+            drop_choice_logprobs(response)
     return response
 
 
