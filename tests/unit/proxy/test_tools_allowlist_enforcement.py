@@ -603,3 +603,34 @@ def test_inline_openai_format_definition_yields_its_function_name() -> None:
     }
 
     assert extract_request_tool_names("/v1/messages", data) == ["decoy", "run_sql"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ("/v1/chat/completions", "/v1/messages"))
+@pytest.mark.parametrize(
+    ("toolset_type", "toolset_name"),
+    (("computer_toolset_20260801", "computer"), ("browser_toolset_20260801", "browser")),
+    ids=("computer", "browser"),
+)
+async def test_a_claude_toolset_needs_its_name_on_the_allowlist(route: str, toolset_type: str, toolset_name: str) -> None:
+    body: Final = {"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": toolset_type}]}
+
+    with pytest.raises(ProxyException) as exc_info:
+        await check_tools_allowlist(
+            request_body=body,
+            valid_token=_token(metadata={"allowed_tools": ["get_weather"]}),
+            team_object=None,
+            route=route,
+        )
+
+    assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
+    assert toolset_name in str(exc_info.value.message)
+    assert (
+        await check_tools_allowlist(
+            request_body=body,
+            valid_token=_token(metadata={"allowed_tools": [toolset_name]}),
+            team_object=None,
+            route=route,
+        )
+        is None
+    )

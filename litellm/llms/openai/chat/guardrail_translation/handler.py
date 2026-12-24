@@ -50,6 +50,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     blocked_chat_stream_usage,
     choice_payload,
     choice_refusal,
+    client_toolset_name,
     effective_scan_only_tool_results_for_guardrail,
     effective_scan_tool_calls_as_text_for_guardrail,
     effective_skip_system_message_for_guardrail,
@@ -335,13 +336,15 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
     def extract_request_tool_names(self, data: Mapping[str, object]) -> list[str]:
         """Extract tool names from OpenAI chat completions request (tools[].function.name, functions[].name,
-        and the tools a replayed tool_search_output loads)."""
+        the name a Claude toolset's calls carry, and the tools a replayed tool_search_output loads)."""
         names: Final[list[str]] = []
         for tool in list_field(data, "tools"):
             if isinstance(tool, dict) and tool.get("type") == "function":
                 fn = tool.get("function")
                 if isinstance(fn, dict) and fn.get("name"):
                     names.append(str(fn["name"]))
+            elif isinstance(tool, dict) and (toolset_name := client_toolset_name(tool)) is not None:
+                names.append(toolset_name)
         for fn in list_field(data, "functions"):
             if isinstance(fn, dict) and fn.get("name"):
                 names.append(str(fn["name"]))

@@ -2190,6 +2190,7 @@ class CustomGuardrail(CustomLogger):
                 input=input_data,
                 responses_api_request=data,
                 member_name=qualified_member_name,
+                hosted_tool_calls_as_text=True,
             )
             return cast(list[AllMessageValues], messages)
 

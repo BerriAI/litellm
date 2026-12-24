@@ -203,6 +203,7 @@ from .claude_hosted_tools import (
     claude_tool_calls_to_replay,
     claude_tools_for_openai_hosted_tools,
     first_unrunnable_computer_call,
+    hosted_tool_call_texts,
     is_claude_code_execution_use,
     latest_claude_container,
     openai_computer_call_for,
@@ -966,20 +967,29 @@ def _without_paused_turn_thinking(input_items: Sequence[Mapping[str, object]]) -
 _REPLAYED_TOOL_CALL_ITEM_TYPES: Final = _TOOL_CALL_ITEM_TYPES | {"web_search_call", "tool_search_call"}
 
 
-def _is_unreplayed_tool_step(input_item: Mapping[str, object]) -> bool:
+def _is_unreplayed_tool_step(
+    input_item: Mapping[str, object], replayed_claude_tool_calls: frozenset[ClaudeHostedToolCall]
+) -> bool:
     item_type: Final = input_item.get("type")
     return (
         isinstance(item_type, str)
         and item_type.endswith("_call")
         and item_type not in _REPLAYED_TOOL_CALL_ITEM_TYPES
+        and item_type not in replayed_claude_tool_calls
         and input_item.get("content") is None
     )
 
 
 def _turns_with_an_unreplayed_tool_step(
-    turns: Sequence[int], input_items: Sequence[Mapping[str, object]]
+    turns: Sequence[int],
+    input_items: Sequence[Mapping[str, object]],
+    replayed_claude_tool_calls: frozenset[ClaudeHostedToolCall],
 ) -> frozenset[int]:
-    return frozenset(turn for turn, item in zip(turns, input_items, strict=True) if _is_unreplayed_tool_step(item))
+    return frozenset(
+        turn
+        for turn, item in zip(turns, input_items, strict=True)
+        if _is_unreplayed_tool_step(item, replayed_claude_tool_calls)
+    )
 
 
 def _is_reasoning_only_message(message: object) -> bool:
@@ -1321,13 +1331,17 @@ def _dropped_item_keys(item_cache_control: bool, tool_call_provider_fields: bool
     )
 
 
-def _without_claude_hosted_tool_calls(
-    input: str | ResponseInputParam, replayed: frozenset[ClaudeHostedToolCall]
-) -> str | ResponseInputParam:
-    if not isinstance(input, list):
-        return input
-    dropped: Final = _CLAUDE_HOSTED_TOOL_CALL_ITEM_TYPES - replayed
-    return [item for item in input if message_field(item, "type") not in dropped]
+def _unreplayed_hosted_tool_call_messages(
+    input_item: Mapping[str, object], hosted_tool_calls_as_text: bool
+) -> tuple[GenericChatCompletionMessage, ...]:
+    texts: Final = hosted_tool_call_texts(input_item) if hosted_tool_calls_as_text else ()
+    if not texts:
+        return ()
+    return (
+        GenericChatCompletionMessage(
+            role="assistant", content=[ChatCompletionTextObject(type="text", text=text) for text in texts]
+        ),
+    )
 
 
 def _computer_call_output_ids(input: str | ResponseInputParam) -> frozenset[str]:
@@ -2243,6 +2257,7 @@ class LiteLLMCompletionResponsesConfig:
         replayed_claude_tool_calls: frozenset[ClaudeHostedToolCall] = frozenset(),
         use_tool_call_cache: bool = True,
         request_has_remote_mcp: bool | None = None,
+        hosted_tool_calls_as_text: bool = False,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2292,6 +2307,11 @@ class LiteLLMCompletionResponsesConfig:
         items are dropped, and when ``replay_reasoning`` is on, the screenshot a
         dropped ``computer_call`` got back reaches the model as a user turn.
 
+        ``hosted_tool_calls_as_text`` belongs to guardrail scans: a dropped
+        ``computer_call`` or ``code_interpreter_call`` then comes back as an
+        assistant message whose text parts are the text the item carries, in
+        the order ``hosted_tool_call_text_paths`` lists it.
+
         ``use_tool_call_cache`` off keeps a tool output from gaining the
         assistant tool call this process cached for it. Guardrail write-back
         turns it off to convert one output alone when an earlier input item
@@ -2319,7 +2339,7 @@ class LiteLLMCompletionResponsesConfig:
         )
         dumped_input: Final = with_compaction_items_as_params(input_items)
         since_compaction: Final = _input_to_read(dumped_input, only_since_compaction, native_compaction)
-        read_input: Final = _without_claude_hosted_tool_calls(since_compaction, replayed_claude_tool_calls)
+        read_input: Final = since_compaction
         sent_input: Final = _without_item_keys(
             read_input, _dropped_item_keys(item_cache_control, tool_call_provider_fields)
         )
@@ -2343,6 +2363,8 @@ class LiteLLMCompletionResponsesConfig:
                 if request_has_remote_mcp is None
                 else request_has_remote_mcp
             ),
+            replayed_claude_tool_calls=replayed_claude_tool_calls,
+            hosted_tool_calls_as_text=hosted_tool_calls_as_text,
         )
         try:
             converted: Final = (
@@ -2602,6 +2624,8 @@ class LiteLLMCompletionResponsesConfig:
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
         request_has_remote_mcp: bool = False,
+        replayed_claude_tool_calls: frozenset[ClaudeHostedToolCall] = frozenset(),
+        hosted_tool_calls_as_text: bool = False,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -2637,11 +2661,14 @@ class LiteLLMCompletionResponsesConfig:
                 if not replay_reasoning
                 else frozenset(turns)
                 if request_has_remote_mcp
-                else _turns_with_an_unreplayed_tool_step(turns, input_items)
+                else _turns_with_an_unreplayed_tool_step(turns, input_items, replayed_claude_tool_calls)
             )
+            dropped_hosted_tool_calls: Final = _CLAUDE_HOSTED_TOOL_CALL_ITEM_TYPES - replayed_claude_tool_calls
             for turn, _input in zip(turns, input_items, strict=True):
                 chat_completion_messages = (
-                    LiteLLMCompletionResponsesConfig._transform_responses_api_input_item_to_chat_completion_message(
+                    _unreplayed_hosted_tool_call_messages(_input, hosted_tool_calls_as_text)
+                    if _input.get("type") in dropped_hosted_tool_calls
+                    else LiteLLMCompletionResponsesConfig._transform_responses_api_input_item_to_chat_completion_message(
                         input_item=_input,
                         late_hosted_tool_results=late_hosted_tool_results,
                         replay_reasoning=replay_reasoning,
@@ -2655,11 +2682,15 @@ class LiteLLMCompletionResponsesConfig:
                 )
 
                 if turn in turns_with_an_unreplayed_tool_step and (
-                    _input.get("type") == "reasoning" or _is_unreplayed_tool_step(_input)
+                    _input.get("type") == "reasoning" or _is_unreplayed_tool_step(_input, replayed_claude_tool_calls)
                 ):
                     messages[_last_assistant_turn_start(messages) :] = _with_only_the_newest_thinking_block_per_step(
                         (*messages[_last_assistant_turn_start(messages) :], *chat_completion_messages)
                     )
+                    continue
+
+                if _input.get("type") in dropped_hosted_tool_calls:
+                    messages.extend(chat_completion_messages)
                     continue
 
                 if LiteLLMCompletionResponsesConfig._is_input_item_function_call(input_item=_input):

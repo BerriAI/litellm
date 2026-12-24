@@ -8,6 +8,7 @@ from litellm.exceptions import UnsupportedParamsError
 from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
     claude_computer_member_call,
     openai_computer_call,
+    with_computer_calls_as_declared,
 )
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 
@@ -162,3 +163,49 @@ def test_computer_call_claude_cannot_run_is_dropped_under_drop_params() -> None:
     )
 
     assert [message.get("role") for message in request["messages"]] == ["user"]
+
+
+def _assistant_calling_computer(arguments: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "computer", "arguments": json.dumps(arguments)}}
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("arguments", "sent_call"),
+    [
+        (
+            {"action": "left_click", "coordinate": [1, 2]},
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "left_click", "arguments": json.dumps({"coordinate": [1, 2]})},
+                "provider_specific_fields": {"toolset_name": "computer"},
+            },
+        ),
+        (
+            {"action": "lookup_order", "order": 7},
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "computer", "arguments": json.dumps({"action": "lookup_order", "order": 7})},
+            },
+        ),
+    ],
+    ids=["computer_action", "action_the_toolset_lacks"],
+)
+def test_a_toolset_request_rewrites_only_saved_calls_whose_action_the_toolset_runs(
+    arguments: Mapping[str, object], sent_call: Mapping[str, object]
+) -> None:
+    request: Final = {
+        "tools": [{"type": "computer_toolset_20260801"}],
+        "messages": [{"role": "user", "content": "go"}, _assistant_calling_computer(arguments)],
+    }
+
+    sent: Final = with_computer_calls_as_declared(request)
+
+    assert sent["messages"][1]["tool_calls"] == [sent_call]

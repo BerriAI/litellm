@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import partial
 from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import (
@@ -2617,6 +2618,31 @@ def _results_of_earlier_server_tool_uses(
     )
 
 
+def _split_results_of_earlier_turns(
+    assistant_content: Sequence[AnthropicMessagesAssistantMessageValues], unanswered_ids: Container[object]
+) -> tuple[tuple[AnthropicMessagesAssistantMessageValues, ...], tuple[AnthropicMessagesAssistantMessageValues, ...]]:
+    """
+    Anthropic starts a reply with the results of hosted steps it ran after an
+    earlier reply, so those results lead the turn wherever the history put them.
+    """
+    answers_earlier_turn: Final = tuple(map(partial(_answers_earlier_turn, unanswered_ids), assistant_content))
+    return (
+        tuple(block for block, answers in zip(assistant_content, answers_earlier_turn) if answers),
+        tuple(block for block, answers in zip(assistant_content, answers_earlier_turn) if not answers),
+    )
+
+
+def _answers_earlier_turn(unanswered_ids: Container[object], block: object) -> bool:
+    fields: Final = as_str_mapping(block)
+    tool_use_id: Final = fields.get("tool_use_id") if fields is not None else None
+    return (
+        fields is not None
+        and _is_server_tool_result(fields)
+        and isinstance(tool_use_id, str)
+        and tool_use_id in unanswered_ids
+    )
+
+
 def _has_str_tool_ids(block: Mapping[str, object]) -> bool:
     return isinstance(block.get("id", ""), str) and isinstance(block.get("tool_use_id", ""), str)
 
@@ -4595,6 +4621,9 @@ def anthropic_messages_pt(
             tuple(itertools.chain.from_iterable(map(_server_tool_results_of, messages[assistant_turn_start:msg_i]))),
         )
         if assistant_content or late_server_tool_results:
+            carried_late_results, rest_of_turn = _split_results_of_earlier_turns(
+                assistant_content, unanswered_server_tool_use_ids
+            )
             new_messages.append(
                 {
                     "role": "assistant",
@@ -4602,7 +4631,8 @@ def anthropic_messages_pt(
                         *cast(  # cast-ok: Anthropic's own result blocks, replayed as it returned them
                             "tuple[AnthropicMessagesAssistantMessageValues, ...]", late_server_tool_results
                         ),
-                        *_without_repeated_thinking(assistant_content, _thinking_identity),
+                        *carried_late_results,
+                        *_without_repeated_thinking(rest_of_turn, _thinking_identity),
                     ],
                 }
             )

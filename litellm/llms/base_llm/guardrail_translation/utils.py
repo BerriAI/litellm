@@ -16,7 +16,7 @@ from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
-from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
+from litellm.types.llms.anthropic import ANTHROPIC_CLIENT_TOOLSET_PREFIXES, ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
 from litellm.types.llms.gemini import GEMINI_SEARCH_TOOL_ID_PREFIX
 from litellm.types.llms.openai import AllMessageValues, ResponseAPIUsage
@@ -464,7 +464,27 @@ def anthropic_tool_names(tool: object) -> tuple[str, ...]:
         return ()
     function: Final = _dict_or_none(fields.get("function")) if fields.get("type") == "function" else None
     function_name: Final = function.get("name") if function is not None else None
-    return tuple(name for name in (fields.get("name"), function_name) if isinstance(name, str) and name)
+    return tuple(
+        name
+        for name in (fields.get("name"), function_name, client_toolset_name(fields))
+        if isinstance(name, str) and name
+    )
+
+
+def client_toolset_name(tool: object) -> str | None:
+    """The name a Claude computer or browser toolset acts under, which its tool calls carry as ``toolset_name``."""
+    fields: Final = _dict_or_none(tool)
+    tool_type: Final = fields.get("type") if fields is not None else None
+    if not isinstance(tool_type, str):
+        return None
+    return next(
+        (
+            prefix.removesuffix("_toolset_")
+            for prefix in ANTHROPIC_CLIENT_TOOLSET_PREFIXES
+            if tool_type.startswith(prefix)
+        ),
+        None,
+    )
 
 
 def _inline_tool_definition(block: object) -> object | None:

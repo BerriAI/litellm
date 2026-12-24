@@ -107,6 +107,13 @@ from litellm.llms.openai.responses.guardrail_translation.tool_merge import (
     merge_guardrailed_tools,
 )
 from litellm.responses.additional_tools import additional_tools_in_input, additional_tools_items
+from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
+    HostedToolTextPath,
+    hosted_tool_call_text_paths,
+    hosted_tool_call_texts,
+    hosted_tool_call_value_at,
+    with_hosted_tool_call_texts,
+)
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     compaction_summary,
     output_compaction_summary,
@@ -178,6 +185,12 @@ class _CompactionSummaryPosition:
 
 
 @dataclass(frozen=True, slots=True)
+class _ComputerActionTextPosition:
+    output_index: int
+    text_index: int
+
+
+@dataclass(frozen=True, slots=True)
 class _ReasoningSummaryPosition:
     output_index: int
     summary_index: int
@@ -201,7 +214,7 @@ class _ProviderThinkingBlockPosition:
     block_index: int
 
 
-_AnswerPosition: TypeAlias = _MessageContentPosition | _CompactionSummaryPosition
+_AnswerPosition: TypeAlias = _MessageContentPosition | _CompactionSummaryPosition | _ComputerActionTextPosition
 _ReasoningPosition: TypeAlias = _ReasoningSummaryPosition | _ReasoningContentPosition | _ThinkingBlockPosition
 _OutputItemPosition: TypeAlias = _AnswerPosition | _ReasoningPosition
 _ReasoningTextPosition: TypeAlias = _ReasoningPosition | _ProviderThinkingBlockPosition
@@ -497,6 +510,8 @@ def _rewritten_compaction_item(item: Mapping[str, object], rewritten: object) ->
 def _rewritten_input_item(item: Mapping[str, object], rewritten: object) -> Mapping[str, object] | None:
     if compaction_summary(item) is not None:
         return _rewritten_compaction_item(item, rewritten)
+    if hosted_tool_call_text_paths(item):
+        return _rewritten_hosted_tool_call(item, rewritten)
     field: Final = _item_rewrite_field(item)
     if field is None or not isinstance(rewritten, Mapping):
         return None
@@ -514,6 +529,20 @@ def _rewritten_input_item(item: Mapping[str, object], rewritten: object) -> Mapp
     if converted_value is None:
         return None
     return {**item, field: converted_value}
+
+
+def _rewritten_hosted_tool_call(item: Mapping[str, object], rewritten: object) -> Mapping[str, object] | None:
+    content: Final = rewritten.get("content") if isinstance(rewritten, Mapping) else None
+    texts: Final = (
+        (content,)
+        if isinstance(content, str)
+        else tuple(_tool_output_part_text(part) or "" for part in as_object_list(content) or ())
+    )
+    return with_hosted_tool_call_texts(item, texts)
+
+
+def _computer_action_text_paths(item: object) -> tuple[HostedToolTextPath, ...]:
+    return hosted_tool_call_text_paths(item) if stream_item_field(item, "type") == "computer_call" else ()
 
 
 def _is_tool_call_item(item: object) -> bool:
@@ -864,7 +893,7 @@ def _is_reasoning_event(event: object) -> bool:
 def _carries_whole_output_item(event: _StreamEventFields) -> bool:
     event_type: Final = _stream_event_field(event, "type")
     if event_type == "response.output_item.added":
-        return stream_item_field(_stream_event_field(event, "item"), "type") == "reasoning"
+        return stream_item_field(_stream_event_field(event, "item"), "type") in ("reasoning", "computer_call")
     return event_type == "response.output_item.done"
 
 
@@ -1101,6 +1130,7 @@ def _input_item_provenance(
             replay_tool_search=True,
             member_name=qualified_member_name,
             use_tool_call_cache=first_index_supplying.get(_tool_output_call_id(item), index) == index,
+            hosted_tool_calls_as_text=True,
         )
         for index, item in enumerate(raw_input)
     )
@@ -1110,6 +1140,7 @@ def _input_item_provenance(
             responses_api_request=request_params,
             replay_tool_search=True,
             member_name=qualified_member_name,
+            hosted_tool_calls_as_text=True,
         )
     )
     if full_conversion != tuple(expected_messages):
@@ -1124,6 +1155,7 @@ def _input_item_provenance(
                 responses_api_request=request_params,
                 replay_tool_search=True,
                 member_name=qualified_member_name,
+                hosted_tool_calls_as_text=True,
             )
         )
         for start, end in units
@@ -1698,6 +1730,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             responses_api_request=data,
             replay_tool_search=True,
             member_name=qualified_member_name,
+            hosted_tool_calls_as_text=True,
         )
         return cast(list[AllMessageValues], messages) if messages else None
 
@@ -1986,6 +2019,11 @@ class OpenAIResponsesHandler(BaseTranslation):
                 texts_to_check.append(text)
                 task_mappings.append((msg_idx, content_idx))
             return
+        hosted_texts: Final = hosted_tool_call_texts(message)
+        if hosted_texts:
+            texts_to_check.extend(hosted_texts)
+            task_mappings.extend((msg_idx, text_idx) for text_idx in range(len(hosted_texts)))
+            return
         content: Final = message.get("content", None)
         if content is None:
             return
@@ -2035,6 +2073,12 @@ class OpenAIResponsesHandler(BaseTranslation):
             encrypted_content = _summarized_encrypted_content(item)
             if encrypted_content is not None:
                 _assignable(item)["encrypted_content"] = with_compaction_summary(encrypted_content, guardrail_response)
+                continue
+
+            hosted_paths = hosted_tool_call_text_paths(item)
+            if hosted_paths:
+                if content_idx_optional is not None and content_idx_optional < len(hosted_paths):
+                    self._write_hosted_tool_call_text(item, hosted_paths[content_idx_optional], guardrail_response)
                 continue
 
             field = _scanned_text_field(item)
@@ -2619,6 +2663,16 @@ class OpenAIResponsesHandler(BaseTranslation):
             OpenAIResponsesHandler._write_event_field(part, field, text)
 
     @staticmethod
+    def _write_computer_action_text(item: object, text_index: int, text: str) -> None:
+        paths: Final = _computer_action_text_paths(item)
+        if 0 <= text_index < len(paths):
+            OpenAIResponsesHandler._write_hosted_tool_call_text(item, paths[text_index], text)
+
+    @staticmethod
+    def _write_hosted_tool_call_text(item: object, path: HostedToolTextPath, text: str) -> None:
+        OpenAIResponsesHandler._write_event_field(hosted_tool_call_value_at(item, path[:-1]), str(path[-1]), text)
+
+    @staticmethod
     def _write_compaction_summary(item: object, summary: str) -> None:
         encrypted_content: Final = stream_item_field(item, "encrypted_content")
         if isinstance(encrypted_content, str):
@@ -2760,6 +2814,11 @@ class OpenAIResponsesHandler(BaseTranslation):
             for position, rewritten in item_rewrites:
                 if isinstance(position, _REASONING_POSITION_TYPES):
                     OpenAIResponsesHandler._write_reasoning_rewrite(item, position, rewritten)
+            return
+        if stream_item_field(item, "type") == "computer_call":
+            for position, rewritten in item_rewrites:
+                if isinstance(position, _ComputerActionTextPosition):
+                    OpenAIResponsesHandler._write_computer_action_text(item, position.text_index, rewritten)
             return
         content: Final = stream_item_items(item, "content")
         for position, rewritten in item_rewrites:
@@ -3101,6 +3160,14 @@ class OpenAIResponsesHandler(BaseTranslation):
             task_mappings.append(_CompactionSummaryPosition(output_idx))
             return
 
+        computer_action_paths: Final = _computer_action_text_paths(output_item)
+        if computer_action_paths:
+            texts_to_check.extend(str(hosted_tool_call_value_at(output_item, path)) for path in computer_action_paths)
+            task_mappings.extend(
+                _ComputerActionTextPosition(output_idx, text_idx) for text_idx in range(len(computer_action_paths))
+            )
+            return
+
         # Handle both GenericResponseOutputItem and dict
         content: Sequence[object] | None = None
         if isinstance(output_item, BaseModel):
@@ -3163,6 +3230,8 @@ class OpenAIResponsesHandler(BaseTranslation):
             match position:
                 case _CompactionSummaryPosition():
                     self._write_compaction_summary(output_item, guardrail_response)
+                case _ComputerActionTextPosition():
+                    self._write_computer_action_text(output_item, position.text_index, guardrail_response)
                 case _MessageContentPosition():
                     self._write_part_text(
                         stream_item_items(output_item, "content"), position.content_index, guardrail_response

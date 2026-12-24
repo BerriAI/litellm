@@ -1,5 +1,7 @@
 import json
 from collections.abc import Callable, Mapping, Sequence
+from functools import reduce
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
@@ -52,6 +54,22 @@ COMPUTER_MEMBERS_WITHOUT_AN_OPENAI_ACTION: Final = (
     "left_mouse_up",
     "cursor_position",
     "hold_key",
+)
+_COMPUTER_MEMBERS: Final = frozenset(
+    {
+        "screenshot",
+        "wait",
+        "type",
+        "key",
+        "left_click",
+        "right_click",
+        "middle_click",
+        "double_click",
+        "mouse_move",
+        "left_click_drag",
+        "scroll",
+        *COMPUTER_MEMBERS_WITHOUT_AN_OPENAI_ACTION,
+    }
 )
 SCROLL_PIXELS_PER_WHEEL_CLICK: Final = 100
 REPLAYED_WAIT_SECONDS: Final = 1
@@ -524,7 +542,7 @@ def _native_computer_action(tool_call: object) -> tuple[str, Mapping[str, object
     ):
         return None
     match loads_json_object(arguments):
-        case {"action": str() as action, **member_input}:
+        case {"action": str() as action, **member_input} if action in _COMPUTER_MEMBERS:
             return action, member_input
         case _:
             return None
@@ -664,3 +682,64 @@ def _claude_scroll(scroll_x: int, scroll_y: int) -> Mapping[str, object]:
         "scroll_direction": forward_direction if distance >= 0 else backward_direction,
         "scroll_amount": max(1, round(abs(distance) / SCROLL_PIXELS_PER_WHEEL_CLICK)),
     }
+
+
+HostedToolTextPath: TypeAlias = tuple[str | int, ...]
+
+
+def hosted_tool_call_text_paths(item: object) -> tuple[HostedToolTextPath, ...]:
+    match message_field(item, "type"):
+        case "computer_call":
+            return (*_text_path_if_set(item, ("action", "text")), *_listed_text_paths(item, "actions", "text"))
+        case "code_interpreter_call":
+            return (*_text_path_if_set(item, ("code",)), *_listed_text_paths(item, "outputs", "logs"))
+        case _:
+            return ()
+
+
+def hosted_tool_call_texts(item: object) -> tuple[str, ...]:
+    return tuple(str(hosted_tool_call_value_at(item, path)) for path in hosted_tool_call_text_paths(item))
+
+
+def hosted_tool_call_value_at(item: object, path: HostedToolTextPath) -> object:
+    if not path:
+        return item
+    key: Final = path[0]
+    if isinstance(key, str):
+        return hosted_tool_call_value_at(message_field(item, key), path[1:])
+    entries: Final = parts_of(item)
+    return hosted_tool_call_value_at(entries[key], path[1:]) if key < len(entries) else None
+
+
+def with_hosted_tool_call_texts(item: Mapping[str, object], texts: Sequence[str]) -> Mapping[str, object] | None:
+    paths: Final = hosted_tool_call_text_paths(item)
+    if len(paths) != len(texts):
+        return None
+    return as_str_mapping(
+        reduce(lambda rebuilt, change: _with_value_at(rebuilt, change[0], change[1]), zip(paths, texts), item)
+    )
+
+
+def _text_path_if_set(item: object, path: HostedToolTextPath) -> tuple[HostedToolTextPath, ...]:
+    value: Final = hosted_tool_call_value_at(item, path)
+    return (path,) if isinstance(value, str) and value else ()
+
+
+def _listed_text_paths(item: object, list_field: str, text_field: str) -> tuple[HostedToolTextPath, ...]:
+    return tuple(
+        chain.from_iterable(
+            _text_path_if_set(item, (list_field, index, text_field))
+            for index in range(len(parts_of(message_field(item, list_field))))
+        )
+    )
+
+
+def _with_value_at(value: object, path: HostedToolTextPath, new_value: str) -> object:
+    if not path:
+        return new_value
+    key: Final = path[0]
+    if isinstance(key, str):
+        fields: Final = _fields(value) or {}
+        return {**fields, key: _with_value_at(fields.get(key), path[1:], new_value)}
+    entries: Final = parts_of(value)
+    return [*entries[:key], _with_value_at(entries[key], path[1:], new_value), *entries[key + 1 :]]

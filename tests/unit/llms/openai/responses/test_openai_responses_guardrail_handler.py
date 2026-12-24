@@ -26,6 +26,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel
 from openai.types.responses.response_function_web_search import ActionSearch
 from openai.types.responses import (
+    ResponseComputerToolCall,
     ResponseFunctionWebSearch,
     ResponseCustomToolCall,
     ResponseCustomToolCallInputDeltaEvent,
@@ -8724,3 +8725,156 @@ def test_a_refusal_done_event_alone_supplies_the_text_to_scan() -> None:
     done_event: Final = {"type": "response.refusal.done", "output_index": 0, "content_index": 0, "refusal": refusal}
 
     assert OpenAIResponsesHandler().get_streaming_string_so_far([done_event]) == refusal
+
+
+_PERSIMMON_MASKING_FILTER: Final = BlockedWord(keyword="persimmon", action=ContentFilterAction.MASK)
+_PERSIMMON_BLOCKING_FILTER: Final = BlockedWord(keyword="persimmon", action=ContentFilterAction.BLOCK)
+_TYPED_PERSIMMON: Final = {"type": "type", "text": "a persimmon"}
+_RESENT_HOSTED_TOOL_ITEMS: Final = (
+    pytest.param(
+        {
+            "type": "code_interpreter_call",
+            "id": "ci_1",
+            "code": "print('a persimmon')",
+            "container_id": "cntr_1",
+            "status": "completed",
+            "outputs": [{"type": "logs", "logs": "a persimmon"}],
+        },
+        id="code_interpreter_call",
+    ),
+    pytest.param(
+        {
+            "type": "computer_call",
+            "id": "cu_1",
+            "call_id": "call_1",
+            "status": "completed",
+            "pending_safety_checks": [],
+            "action": _TYPED_PERSIMMON,
+        },
+        id="computer_call",
+    ),
+    pytest.param(
+        {
+            "type": "computer_call",
+            "id": "cu_2",
+            "call_id": "call_2",
+            "status": "completed",
+            "pending_safety_checks": [],
+            "actions": [{"type": "click", "button": "left", "x": 1, "y": 2}, _TYPED_PERSIMMON],
+        },
+        id="batched_computer_call",
+    ),
+)
+
+
+def _request_resending(item: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "model": "claude-sonnet-5-5",
+        "input": [{"type": "message", "role": "user", "content": "go on"}, copy.deepcopy(dict(item))],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("item", _RESENT_HOSTED_TOOL_ITEMS)
+async def test_an_input_guardrail_blocks_text_inside_a_resent_hosted_tool_item(item: Mapping[str, object]) -> None:
+    content_filter: Final = ContentFilterGuardrail(guardrail_name="block", blocked_words=[_PERSIMMON_BLOCKING_FILTER])
+
+    with pytest.raises(HTTPException) as blocked:
+        await OpenAIResponsesHandler().process_input_messages(_request_resending(item), content_filter)
+
+    assert blocked.value.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("item", _RESENT_HOSTED_TOOL_ITEMS)
+async def test_an_input_guardrail_masks_a_resent_hosted_tool_item_in_place(item: Mapping[str, object]) -> None:
+    content_filter: Final = ContentFilterGuardrail(guardrail_name="mask", blocked_words=[_PERSIMMON_MASKING_FILTER])
+
+    result: Final = await OpenAIResponsesHandler().process_input_messages(_request_resending(item), content_filter)
+
+    rewritten: Final = json.dumps(result["input"][1], sort_keys=True)
+    assert "persimmon" not in rewritten
+    assert rewritten.replace("[KEYWORD_REDACTED]", "persimmon") == json.dumps(item, sort_keys=True)
+
+
+def _computer_call_typing(field: str) -> dict[str, object]:
+    return {
+        "id": "cu_1",
+        "call_id": "call_1",
+        "type": "computer_call",
+        "status": "completed",
+        "pending_safety_checks": [],
+        field: _TYPED_PERSIMMON if field == "action" else [{"type": "screenshot"}, _TYPED_PERSIMMON],
+    }
+
+
+def _typed_texts(item: object) -> list[object]:
+    fields: Final = item if isinstance(item, dict) else item.model_dump()
+    actions: Final = [fields["action"]] if fields.get("action") else fields["actions"]
+    return [action.get("text") for action in actions if action.get("type") == "type"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["action", "actions"])
+async def test_an_output_guardrail_masks_the_text_a_computer_call_types(field: str) -> None:
+    content_filter: Final = ContentFilterGuardrail(guardrail_name="mask", blocked_words=[_PERSIMMON_MASKING_FILTER])
+    response: Final = ResponsesAPIResponse(
+        id="resp_1",
+        created_at=1,
+        model="claude-sonnet-5-5",
+        object="response",
+        status="completed",
+        output=[ResponseComputerToolCall.model_validate(_computer_call_typing(field))],
+    )
+
+    result: Final = await OpenAIResponsesHandler().process_output_response(response, content_filter, request_data={})
+
+    assert _typed_texts(result.output[0]) == ["a [KEYWORD_REDACTED]"]
+
+
+@pytest.mark.asyncio
+async def test_an_output_guardrail_blocks_the_text_a_computer_call_types() -> None:
+    content_filter: Final = ContentFilterGuardrail(guardrail_name="block", blocked_words=[_PERSIMMON_BLOCKING_FILTER])
+    response: Final = ResponsesAPIResponse(
+        id="resp_1",
+        created_at=1,
+        model="claude-sonnet-5-5",
+        object="response",
+        status="completed",
+        output=[ResponseComputerToolCall.model_validate(_computer_call_typing("action"))],
+    )
+
+    with pytest.raises(HTTPException) as blocked:
+        await OpenAIResponsesHandler().process_output_response(response, content_filter, request_data={})
+
+    assert blocked.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_computer_call_carries_the_masked_text_in_every_event() -> None:
+    content_filter: Final = ContentFilterGuardrail(guardrail_name="mask", blocked_words=[_PERSIMMON_MASKING_FILTER])
+    events: Final = [
+        {"type": "response.output_item.added", "output_index": 0, "item": _computer_call_typing("action")},
+        {"type": "response.output_item.done", "output_index": 0, "item": _computer_call_typing("action")},
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1",
+                "created_at": 1,
+                "model": "claude-sonnet-5-5",
+                "output": [_computer_call_typing("action")],
+                "status": "completed",
+            },
+        },
+    ]
+
+    await OpenAIResponsesHandler().process_output_streaming_response(
+        responses_so_far=events,
+        guardrail_to_apply=content_filter,
+        litellm_logging_obj=None,
+        deliver_ended_stream_rewrites=True,
+    )
+
+    assert [_typed_texts(item) for item in (events[0]["item"], events[1]["item"], events[2]["response"]["output"][0])] == [
+        ["a [KEYWORD_REDACTED]"]
+    ] * 3
