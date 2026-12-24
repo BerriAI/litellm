@@ -1290,6 +1290,33 @@ def test_public_wildcard_children_do_not_carry_the_wildcard_base_model():
     assert "modalities" not in _probe_request(children[0])
 
 
+@pytest.mark.parametrize(
+    ("probe_voice_info", "expected_voice"),
+    [
+        pytest.param({"health_check_voice": "alloy"}, "alloy", id="health-check-voice"),
+        pytest.param({"health_check_params": {"voice": "sage", "model": "openai/gpt-4o-mini-tts"}}, "sage", id="params-voice"),
+        pytest.param({}, "marin", id="wildcard-voice"),
+    ],
+)
+def test_public_wildcard_children_keep_the_wildcard_probe_voice(
+    probe_voice_info: dict[str, object], expected_voice: str
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "tts/*",
+                "litellm_params": {"model": "openai/*", "voice": "marin"},
+                "model_info": {"id": "wildcard", "mode": "audio_speech", **probe_voice_info},
+            }
+        ]
+    )
+
+    children: Final = public_wildcard_children(["tts/tts-1"], router, None)
+
+    assert [_probe_request(child)["voice"] for child in children] == [expected_voice]
+    assert all(_probe_request(child)["model"] == "openai/tts-1" for child in children)
+
+
 def test_public_wildcard_children_check_an_alias_target_only_a_wildcard_serves_under_the_alias():
     target: Final = "bedrock/us.anthropic.claude-haiku-4-5"
     router: Final = litellm.Router(

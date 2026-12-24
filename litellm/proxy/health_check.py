@@ -438,6 +438,14 @@ def _as_mapping(value: object) -> Mapping[str, object]:
         return MappingProxyType({})
 
 
+def _probe_voice_tuning(info: Mapping[str, object]) -> Mapping[str, object]:
+    params_voice: Final = _as_mapping(info.get("health_check_params")).get("voice")
+    return {
+        **({"health_check_voice": info["health_check_voice"]} if "health_check_voice" in info else {}),
+        **({"health_check_params": {"voice": params_voice}} if params_voice else {}),
+    }
+
+
 def _wildcard_child(
     public_name: str, wildcard_id: str, row: Mapping[str, object], configured: Mapping[str, object]
 ) -> Mapping[str, object]:
@@ -449,7 +457,11 @@ def _wildcard_child(
         **row,
         "model_name": public_name,
         "litellm_params": dict(params),
-        "model_info": {**{k: v for k, v in info.items() if not _is_probe_tuning(k)}, "id": str(child_id)},
+        "model_info": {
+            **{k: v for k, v in info.items() if not _is_probe_tuning(k)},
+            **_probe_voice_tuning(info),
+            "id": str(child_id),
+        },
     }
 
 
