@@ -1008,15 +1008,28 @@ class TestModelManagementAuthChecks:
         )
 
     @pytest.mark.parametrize(
-        "requested",
-        [{}, {"access_groups": None}, {"access_groups": []}, {"access_groups": ["b"]}, {"access_groups": ["b", "a"]}],
+        ("requested", "existing"),
+        [
+            ({}, ["a", "b"]),
+            ({"access_groups": None}, ["a", "b"]),
+            ({"access_groups": []}, ["a", "b"]),
+            ({"access_groups": ["b"]}, ["a", "b"]),
+            ({"access_groups": ["b", "a"]}, ["a", "b"]),
+            ({"access_groups": ""}, None),
+            ({"access_groups": "ab"}, "ab"),
+            ({"access_groups": [7]}, [7]),
+            ({"access_groups": {"my-tag": True}}, None),
+            ({"team_id": "other_team", "access_groups": []}, ["a"]),
+        ],
     )
-    def test_team_admin_may_keep_or_remove_a_models_access_groups(self, requested: dict[str, object]):
+    def test_team_admin_may_keep_or_remove_a_models_access_groups(
+        self, requested: dict[str, object], existing: object
+    ):
         assert (
             ModelManagementAuthChecks.can_user_add_access_groups(
                 model_info=ModelInfo.model_validate({"id": "m", "team_id": "test_team", **requested}),
                 user_api_key_dict=self.team_admin_user,
-                existing_model_info=ModelInfo(id="m", team_id="test_team", access_groups=["a", "b"]),
+                existing_model_info=ModelInfo(id="m", team_id="test_team", access_groups=existing),
             )
             is True
         )
@@ -1024,16 +1037,18 @@ class TestModelManagementAuthChecks:
     @pytest.mark.parametrize(
         ("requested", "existing"),
         [
-            (["my-tag"], None),
-            (["a", "my-tag"], ["a"]),
-            ("ab", ["a", "b"]),
-            ([7], ["7"]),
+            ({"access_groups": ["my-tag"]}, None),
+            ({"access_groups": ["a", "my-tag"]}, ["a"]),
+            ({"access_groups": "ab"}, ["a"]),
+            ({"access_groups": [7]}, ["7"]),
+            ({"team_id": "other_team"}, ["a"]),
+            ({"team_id": "other_team", "access_groups": ["a"]}, ["a"]),
         ],
     )
-    def test_team_admin_cannot_add_a_model_to_an_access_group(self, requested: object, existing: object):
+    def test_team_admin_cannot_add_a_model_to_an_access_group(self, requested: dict[str, object], existing: object):
         with pytest.raises(ProxyException, match="Only a proxy admin can add a model to an access group") as exc_info:
             ModelManagementAuthChecks.can_user_add_access_groups(
-                model_info=ModelInfo(id="m", team_id="test_team", access_groups=requested),
+                model_info=ModelInfo.model_validate({"id": "m", "team_id": "test_team", **requested}),
                 user_api_key_dict=self.team_admin_user,
                 existing_model_info=ModelInfo(id="m", team_id="test_team", access_groups=existing),
             )
@@ -1071,7 +1086,13 @@ class TestModelManagementAuthChecks:
             mock_prisma.db.litellm_proxymodeltable.create.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_patch_model_refuses_a_team_admin_adding_an_access_group_before_writing(self):
+    @pytest.mark.parametrize(
+        "requested",
+        [{"access_groups": ["a", "my-tag"]}, {"team_id": "other_team"}],
+    )
+    async def test_patch_model_refuses_a_team_admin_adding_an_access_group_before_writing(
+        self, requested: dict[str, object]
+    ):
         from litellm.proxy.management_endpoints.model_management_endpoints import (
             patch_model,
         )
@@ -1103,7 +1124,7 @@ class TestModelManagementAuthChecks:
             with pytest.raises(ProxyException) as exc_info:
                 await patch_model(
                     model_id=model_id,
-                    patch_data=updateDeployment(model_info=ModelInfo(id=model_id, access_groups=["a", "my-tag"])),
+                    patch_data=updateDeployment(model_info=ModelInfo.model_validate({"id": model_id, **requested})),
                     user_api_key_dict=self.team_admin_user,
                 )
             assert exc_info.value.code == "403"

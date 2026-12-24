@@ -35,7 +35,7 @@ from typing import (
 )
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, TypeAdapter, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -2969,16 +2969,29 @@ def _canonical_session_tags(tags: Sequence[AwsSessionTag]) -> tuple[tuple[str, s
     return tuple(sorted((tag["Key"], tag["Value"]) for tag in tags))
 
 
-_ACCESS_GROUP_NAMES: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[StrictStr, ...] | None)
-
-
-def _declared_access_groups(model_info: ModelInfo | None) -> frozenset[str] | None:
+def _access_groups_value(model_info: ModelInfo | None) -> object:
     extra: Final = model_info.model_extra if model_info is not None else None
-    declared: Final = _STR_OBJECT_DICT.validate_python(extra).get("access_groups") if extra else None
+    return _STR_OBJECT_DICT.validate_python(extra).get("access_groups") if extra else None
+
+
+def _access_group_names(value: object) -> frozenset[str] | None:
+    if isinstance(value, str):
+        return frozenset(value)
     try:
-        return frozenset(_ACCESS_GROUP_NAMES.validate_python(declared) or ())
+        items: Final = _OBJECT_LIST.validate_python(value)
     except ValidationError:
-        return None
+        return frozenset()
+    names: Final = tuple(item for item in items if isinstance(item, str))
+    return frozenset(names) if len(names) == len(items) else None
+
+
+def _moves_to_another_team(model_info: ModelInfo | None, existing_model_info: ModelInfo | None) -> bool:
+    return (
+        model_info is not None
+        and existing_model_info is not None
+        and model_info.team_id is not None
+        and model_info.team_id != existing_model_info.team_id
+    )
 
 
 class ModelManagementAuthChecks:
@@ -3092,8 +3105,14 @@ class ModelManagementAuthChecks:
     ) -> Literal[True]:
         if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
             return True
-        declared: Final = _declared_access_groups(model_info)
-        if declared is not None and declared <= (_declared_access_groups(existing_model_info) or frozenset()):
+        stored: Final = _access_groups_value(existing_model_info)
+        requested: Final = _access_groups_value(model_info)
+        written: Final = stored if requested is None else requested
+        kept: Final = None if _moves_to_another_team(model_info, existing_model_info) else stored
+        written_names: Final = _access_group_names(written)
+        if written == kept or (
+            written_names is not None and written_names <= (_access_group_names(kept) or frozenset())
+        ):
             return True
         raise ProxyException(
             message=(
