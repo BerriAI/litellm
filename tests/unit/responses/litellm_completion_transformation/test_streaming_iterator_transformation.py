@@ -3125,6 +3125,58 @@ _STREAMED_CODE_EXECUTION_TURNS: Final = (
 )
 
 
+_STREAMED_PARALLEL_CODE_CALLS: Final = (
+    pytest.param(
+        (
+            _signed_thinking("sig-plan"),
+            _bash_run("first", "python3 -c 'print(17**5 % 1000)'"),
+            _bash_run("second", "python3 -c 'print(23**4 % 997)'"),
+            _bash_run_result("first", "857\n"),
+            _bash_run_result("second", "717\n"),
+            _signed_thinking("sig-check"),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="parallel-bash-calls-then-thinking",
+    ),
+    pytest.param(
+        (
+            _signed_thinking("sig-plan"),
+            _script_created("write")[0],
+            _bash_run("first", "python3 -c 'print(17**5 % 1000)'"),
+            _script_created("write")[1],
+            _bash_run_result("first", "857\n"),
+            _signed_thinking("sig-check"),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="parallel-editor-and-bash-calls",
+    ),
+    pytest.param(
+        (
+            _signed_thinking("sig-plan"),
+            _bash_run("first", "python3 -c 'print(17**5 % 1000)'"),
+            _bash_run("second", "python3 -c 'print(23**4 % 997)'"),
+            _bash_run_result("second", "717\n"),
+            _bash_run_result("first", "857\n"),
+            _signed_thinking("sig-check"),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="parallel-results-in-the-opposite-order",
+    ),
+    pytest.param(
+        (
+            _written_text("Running both. "),
+            _bash_run("first", "python3 -c 'print(17**5 % 1000)'"),
+            _bash_run("second", "python3 -c 'print(23**4 % 997)'"),
+            _bash_run_result("first", "857\n"),
+            _bash_run_result("second", "717\n"),
+            _written_text("Both are in."),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="parallel-calls-without-thinking",
+    ),
+)
+
+
 def _claude_stream_events(written: tuple[dict[str, object], ...]) -> tuple[dict[str, object], ...]:
     def block_events(index: int, block: dict[str, object]) -> tuple[dict[str, object], ...]:
         match block:
@@ -3313,6 +3365,7 @@ def _reasoning_and_messages(output: Iterable[object]) -> list[tuple[str, object]
             id="code-step-and-the-call-only",
         ),
         pytest.param(_STREAMED_RUN_BEFORE_THE_LOOKUP, id="text-then-code-step-at-the-end"),
+        *_STREAMED_PARALLEL_CODE_CALLS,
     ],
 )
 @pytest.mark.asyncio
@@ -3559,6 +3612,10 @@ _STREAMED_EVERY_CODE_STEP_CELLS: Final = (
         MappingProxyType({}),
         _SCRIPT_RUN_BETWEEN_TEXTS_BEFORE_THINKING,
         id="code-steps-between-texts-before-thinking",
+    ),
+    *(
+        pytest.param("anthropic/claude-opus-5-6", {"effort": "high"}, MappingProxyType({}), *case.values, id=case.id)
+        for case in _STREAMED_PARALLEL_CODE_CALLS
     ),
 )
 

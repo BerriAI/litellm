@@ -32,11 +32,12 @@ class _ServerToolCall(BaseModel):
 
 
 @dataclass(frozen=True, slots=True)
-class CodeExecutionStep:
-    id: str
+class CodeExecutionBlock:
+    step_id: str
     text_offset: int
     thinking_offset: int
-    blocks: tuple[Mapping[str, object], Mapping[str, object]]
+    block_offset: int
+    block: Mapping[str, object]
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,8 +71,54 @@ def code_execution_positions(provider_specific_fields: object) -> tuple[Anthropi
     return tuple(filter(None, map(_position, as_object_list(fields.get(CODE_EXECUTION_POSITIONS_FIELD)) or ())))
 
 
-def code_execution_steps(provider_specific_fields: object) -> tuple[CodeExecutionStep, ...]:
-    positions: Final = code_execution_positions(provider_specific_fields)
+def complete_position(
+    position: AnthropicCodeExecutionPosition, order: int, text_offset: int | None = None
+) -> AnthropicCodeExecutionPosition:
+    """
+    An older entry records only where the ``server_tool_use`` sat, and its
+    result followed it right away. ``text_offset`` moves the step and its
+    result to that place.
+    """
+    block_offset: Final = position.get("block_offset", 2 * order)
+    return AnthropicCodeExecutionPosition(
+        id=position["id"],
+        text_offset=position["text_offset"] if text_offset is None else text_offset,
+        thinking_offset=position["thinking_offset"],
+        block_offset=block_offset,
+        result_text_offset=position.get("result_text_offset", position["text_offset"])
+        if text_offset is None
+        else text_offset,
+        result_thinking_offset=position.get("result_thinking_offset", position["thinking_offset"]),
+        result_block_offset=position.get("result_block_offset", block_offset + 1),
+    )
+
+
+def _step_blocks(
+    position: AnthropicCodeExecutionPosition, use: Mapping[str, object], result: Mapping[str, object]
+) -> tuple[CodeExecutionBlock, CodeExecutionBlock]:
+    return (
+        CodeExecutionBlock(
+            step_id=position["id"],
+            text_offset=position["text_offset"],
+            thinking_offset=position["thinking_offset"],
+            block_offset=position.get("block_offset", 0),
+            block=use,
+        ),
+        CodeExecutionBlock(
+            step_id=position["id"],
+            text_offset=position.get("result_text_offset", position["text_offset"]),
+            thinking_offset=position.get("result_thinking_offset", position["thinking_offset"]),
+            block_offset=position.get("result_block_offset", 0),
+            block=result,
+        ),
+    )
+
+
+def code_execution_blocks(provider_specific_fields: object) -> tuple[CodeExecutionBlock, ...]:
+    positions: Final = tuple(
+        complete_position(position, order)
+        for order, position in enumerate(code_execution_positions(provider_specific_fields))
+    )
     if not positions:
         return ()
     fields: Final = as_str_mapping(provider_specific_fields) or {}
@@ -85,16 +132,12 @@ def code_execution_steps(provider_specific_fields: object) -> tuple[CodeExecutio
         for result in filter(None, map(as_str_mapping, as_object_list(fields.get("tool_results")) or ()))
         if is_code_execution_result(result)
     }
-    return tuple(
-        CodeExecutionStep(
-            id=position["id"],
-            text_offset=position["text_offset"],
-            thinking_offset=position["thinking_offset"],
-            blocks=(uses[position["id"]], results[position["id"]]),
-        )
+    finished: Final = tuple(
+        _step_blocks(position, uses[position["id"]], results[position["id"]])
         for position in positions
         if position["id"] in uses and position["id"] in results
     )
+    return tuple(chain.from_iterable(finished))
 
 
 def text_offset_of(block: Mapping[str, object]) -> int:
@@ -103,49 +146,55 @@ def text_offset_of(block: Mapping[str, object]) -> int:
 
 
 def blocks_in_written_order(
-    thinking: Sequence[tuple[int, Mapping[str, object]]], steps: Sequence[CodeExecutionStep]
+    thinking: Sequence[tuple[int, Mapping[str, object]]], code_blocks: Sequence[CodeExecutionBlock]
 ) -> tuple[Mapping[str, object], ...]:
     keyed: Final = chain(
-        (((index, 1, 0), (block,)) for index, block in thinking),
-        (((step.thinking_offset, 0, order), step.blocks) for order, step in enumerate(steps)),
+        (((index, 1, 0), block) for index, block in thinking),
+        (((code.thinking_offset, 0, code.block_offset), code.block) for code in code_blocks),
     )
-    return tuple(chain.from_iterable(blocks for _, blocks in sorted(keyed, key=itemgetter(0))))
+    return tuple(block for _, block in sorted(keyed, key=itemgetter(0)))
 
 
 def _piece_at(
     cut: int,
     text: str,
     thinking: Sequence[tuple[int, int, Mapping[str, object]]],
-    steps: Sequence[CodeExecutionStep],
+    code_blocks: Sequence[CodeExecutionBlock],
     text_length: int,
 ) -> WrittenPiece:
     return WrittenPiece(
         text=text,
         blocks=blocks_in_written_order(
             tuple((index, block) for index, at, block in thinking if at == cut),
-            tuple(step for step in steps if min(step.text_offset, text_length) == cut),
+            tuple(code for code in code_blocks if min(code.text_offset, text_length) == cut),
         ),
     )
 
 
 def turn_in_written_order(
-    content: str, thinking_blocks: Sequence[Mapping[str, object]], steps: Sequence[CodeExecutionStep]
+    content: str, thinking_blocks: Sequence[Mapping[str, object]], code_blocks: Sequence[CodeExecutionBlock]
 ) -> tuple[WrittenPiece, ...] | None:
     """
     Claude signs each thinking block over every block written before it, its
-    code execution steps included, and reads a turn without a step it ran as one
-    that never ran it. Splits the turn into the text written between segments,
-    where a segment is the thinking blocks and code steps written with no text
-    between them, so every step goes back once at its place: with the thinking
-    written there, or on its own. ``None`` when the turn ran no code step.
+    code execution calls and results included, and reads a turn without a step
+    it ran as one that never ran it. Splits the turn into the text written
+    between segments, where a segment is the thinking blocks and code blocks
+    written with no text between them, so every code block goes back once at
+    its place: with the thinking written there, or on its own. ``None`` when the
+    turn ran no code step.
     """
-    if not steps:
+    if not code_blocks:
         return None
     text_length: Final = len(content)
     thinking_at: Final = tuple(accumulate((min(text_offset_of(block), text_length) for block in thinking_blocks), max))
-    cuts: Final = tuple(sorted(frozenset((*thinking_at, *(min(step.text_offset, text_length) for step in steps)))))
+    cuts: Final = tuple(
+        sorted(frozenset((*thinking_at, *(min(code.text_offset, text_length) for code in code_blocks))))
+    )
     thinking: Final = tuple((index, at, block) for index, (at, block) in enumerate(zip(thinking_at, thinking_blocks)))
     return (
-        *(_piece_at(cut, content[start:cut], thinking, steps, text_length) for start, cut in zip((0, *cuts), cuts)),
+        *(
+            _piece_at(cut, content[start:cut], thinking, code_blocks, text_length)
+            for start, cut in zip((0, *cuts), cuts)
+        ),
         WrittenPiece(text=content[cuts[-1] :], blocks=()),
     )

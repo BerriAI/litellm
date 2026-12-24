@@ -189,7 +189,7 @@ from litellm.types.utils import (
 )
 
 from .client_tool_search import client_tool_search_chat_tool
-from .code_execution_steps import WrittenPiece, code_execution_steps, turn_in_written_order
+from .code_execution_steps import WrittenPiece, code_execution_blocks, turn_in_written_order
 from .compaction_items import (
     carries_only_compaction,
     compaction_output_item,
@@ -4732,7 +4732,7 @@ class LiteLLMCompletionResponsesConfig:
             filter(None, map(as_str_mapping, as_object_list(getattr(message, "thinking_blocks", None)) or ()))
         )
         with_code_steps: Final = turn_in_written_order(
-            content or "", thinking_blocks, code_execution_steps(message.provider_specific_fields)
+            content or "", thinking_blocks, code_execution_blocks(message.provider_specific_fields)
         )
         if with_code_steps is not None:
             return with_code_steps
@@ -4841,6 +4841,7 @@ class LiteLLMCompletionResponsesConfig:
                         if text
                     ],
                     "encrypted_content": encode_thinking_blocks(run, late_results if index == first_run else ()),
+                    **({} if any(map(_is_thinking_block, run)) else {"summary": []}),
                 }
             )
             for index, run in enumerate(runs)

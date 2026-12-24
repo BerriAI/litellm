@@ -1341,6 +1341,66 @@ _EVERY_CODE_STEP_CELLS: Final = (
         ),
         id="code-steps-between-texts-before-thinking",
     ),
+    pytest.param(
+        "anthropic/claude-opus-5-6",
+        _HIGH_EFFORT,
+        MappingProxyType({}),
+        (
+            _thinking("sig-plan"),
+            _bash("first", "python3 -c 'print(17**5 % 1000)'"),
+            _bash("second", "python3 -c 'print(23**4 % 997)'"),
+            _bash_result("first", "857\n"),
+            _bash_result("second", "717\n"),
+            _thinking("sig-check"),
+            _INVENTORY_LOOKUP,
+        ),
+        id="parallel-bash-calls-then-thinking",
+    ),
+    pytest.param(
+        "anthropic/claude-opus-5-6",
+        _HIGH_EFFORT,
+        MappingProxyType({}),
+        (
+            _thinking("sig-plan"),
+            _editor_create("write"),
+            _bash("first", "python3 -c 'print(17**5 % 1000)'"),
+            _editor_created("write"),
+            _bash_result("first", "857\n"),
+            _thinking("sig-check"),
+            _INVENTORY_LOOKUP,
+        ),
+        id="parallel-editor-and-bash-calls",
+    ),
+    pytest.param(
+        "anthropic/claude-opus-5-6",
+        _HIGH_EFFORT,
+        MappingProxyType({}),
+        (
+            _thinking("sig-plan"),
+            _bash("first", "python3 -c 'print(17**5 % 1000)'"),
+            _bash("second", "python3 -c 'print(23**4 % 997)'"),
+            _bash_result("second", "717\n"),
+            _bash_result("first", "857\n"),
+            _thinking("sig-check"),
+            _INVENTORY_LOOKUP,
+        ),
+        id="parallel-results-in-the-opposite-order",
+    ),
+    pytest.param(
+        "anthropic/claude-sonnet-4-6",
+        None,
+        MappingProxyType({}),
+        (
+            _text("Running both. "),
+            _bash("first", "python3 -c 'print(17**5 % 1000)'"),
+            _bash("second", "python3 -c 'print(23**4 % 997)'"),
+            _bash_result("first", "857\n"),
+            _bash_result("second", "717\n"),
+            _text("Both are in."),
+            _INVENTORY_LOOKUP,
+        ),
+        id="parallel-calls-without-thinking",
+    ),
 )
 
 
@@ -1379,6 +1439,55 @@ async def test_a_code_execution_turn_without_thinking_goes_out_as_its_texts_and_
         ("reasoning", [], [_bash("calc", "echo $((37 * 91 + 12))"), _bash_result("calc", "3379\n")]),
         ("message", ["It is 3379."], None),
         ("code_interpreter_call", [], None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_code_only_reasoning_item_carries_the_empty_summary_a_streamed_one_does() -> None:
+    server: Final = _ScriptedClaudeTurn((*_RUN_BEFORE_THE_LOOKUP, _text("It is 3379.")), stop_reason="end_turn")
+
+    output: Final = await _claude_turn_then_follow_up(server, "anthropic/claude-sonnet-4-6", None)
+
+    assert getattr(output[1], "type", None) == "reasoning"
+    assert output[1].model_dump()["summary"] == []
+
+
+def test_a_code_execution_place_an_older_proxy_recorded_still_puts_the_step_back() -> None:
+    turn: Final = litellm.ModelResponse(
+        choices=[
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "thinking_blocks": [_thinking("sig-plan"), _thinking("sig-check")],
+                    "tool_calls": [
+                        {
+                            "id": "toolu_inventory",
+                            "type": "function",
+                            "function": {"name": "get_inventory", "arguments": '{"sku": "SKU-3379"}'},
+                        }
+                    ],
+                    "provider_specific_fields": {
+                        "server_tool_calls": [_bash_call("calc", '{"command": "echo 3379"}')],
+                        "tool_results": [_bash_result("calc", "3379\n")],
+                        "code_execution_positions": [{"id": "srvtoolu_calc", "text_offset": 0, "thinking_offset": 1}],
+                    },
+                },
+            }
+        ]
+    )
+
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input=[_CALCULATION], responses_api_request={}, chat_completion_response=turn
+    ).output
+
+    assert json.loads(getattr(output[0], "encrypted_content", "")) == [
+        _thinking("sig-plan"),
+        _bash("calc", "echo 3379"),
+        _bash_result("calc", "3379\n"),
+        _thinking("sig-check"),
     ]
 
 

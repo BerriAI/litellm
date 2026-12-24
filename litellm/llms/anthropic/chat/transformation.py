@@ -267,17 +267,33 @@ def _is_thinking_block(block: Mapping[str, object]) -> bool:
     return block.get("type") in ("thinking", "redacted_thinking")
 
 
+def _is_server_tool_block(block: Mapping[str, object]) -> bool:
+    block_type: Final = block.get("type")
+    return block_type == "server_tool_use" or (isinstance(block_type, str) and block_type.endswith("_tool_result"))
+
+
 def _code_execution_positions(completion_response: Mapping[str, object]) -> tuple[AnthropicCodeExecutionPosition, ...]:
     content: Final = tuple(filter(None, map(as_str_mapping, as_object_list(completion_response.get("content")) or ())))
-    finished_ids: Final = frozenset(
-        block.get("tool_use_id") for block in content if block.get("type") in ANTHROPIC_CODE_EXECUTION_RESULT_TYPES
-    )
-    text_before: Final = accumulate(content, _text_length_through, initial=0)
-    thinking_before: Final = accumulate((int(_is_thinking_block(block)) for block in content), initial=0)
+    text_before: Final = tuple(accumulate(content, _text_length_through, initial=0))
+    thinking_before: Final = tuple(accumulate((int(_is_thinking_block(block)) for block in content), initial=0))
+    server_blocks_before: Final = tuple(accumulate((int(_is_server_tool_block(block)) for block in content), initial=0))
+    result_at: Final = {
+        block.get("tool_use_id"): index
+        for index, block in enumerate(content)
+        if block.get("type") in ANTHROPIC_CODE_EXECUTION_RESULT_TYPES
+    }
     return tuple(
-        AnthropicCodeExecutionPosition(id=str(block["id"]), text_offset=text, thinking_offset=thinking)
-        for block, text, thinking in zip(content, text_before, thinking_before)
-        if block.get("type") == "server_tool_use" and block.get("id") in finished_ids
+        AnthropicCodeExecutionPosition(
+            id=str(block["id"]),
+            text_offset=text_before[index],
+            thinking_offset=thinking_before[index],
+            block_offset=server_blocks_before[index],
+            result_text_offset=text_before[result],
+            result_thinking_offset=thinking_before[result],
+            result_block_offset=server_blocks_before[result],
+        )
+        for index, block in enumerate(content)
+        if block.get("type") == "server_tool_use" and (result := result_at.get(block.get("id"))) is not None
     )
 
 

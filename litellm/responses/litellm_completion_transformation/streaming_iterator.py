@@ -33,10 +33,11 @@ from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_tex
 from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, close_async_stream, first_output_arrived
 from litellm.main import stream_chunk_builder
 from litellm.responses.litellm_completion_transformation.code_execution_steps import (
-    CodeExecutionStep,
+    CodeExecutionBlock,
     blocks_in_written_order,
+    code_execution_blocks,
     code_execution_positions,
-    code_execution_steps,
+    complete_position,
 )
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_output_item
 from litellm.responses.litellm_completion_transformation.compaction_trigger import CompactionSummaryStream
@@ -70,7 +71,7 @@ from litellm.responses.streaming_iterator import (
     stamp_responses_usage_cost,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
-from litellm.types.llms.anthropic import CODE_EXECUTION_POSITIONS_FIELD, AnthropicCodeExecutionPosition
+from litellm.types.llms.anthropic import CODE_EXECUTION_POSITIONS_FIELD
 from litellm.types.llms.openai import (
     PART_UNION_TYPES,
     BaseLiteLLMOpenAIResponseObject,
@@ -1343,7 +1344,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                             "type": "reasoning",
                             "summary": [],
                             "encrypted_content": encode_thinking_blocks(
-                                blocks_in_written_order((), self._code_steps_of(step_ids))
+                                blocks_in_written_order((), self._code_blocks_of(step_ids))
                             ),
                         }
                     ),
@@ -1353,9 +1354,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._closed_item_output_indexes[item_id] = output_index
         self._closed_reasoning_ids.append(item_id)
 
-    def _code_steps_of(self, step_ids: Sequence[str]) -> tuple[CodeExecutionStep, ...]:
+    def _code_blocks_of(self, step_ids: Sequence[str]) -> tuple[CodeExecutionBlock, ...]:
         return tuple(
-            step for step in code_execution_steps(self._accumulated_provider_specific_fields) if step.id in step_ids
+            code
+            for code in code_execution_blocks(self._accumulated_provider_specific_fields)
+            if code.step_id in step_ids
         )
 
     def _split_where_the_stream_split(self, response: ModelResponse) -> ModelResponse:
@@ -1406,12 +1409,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if not positions or fields is None:
             return {}
         streamed: Final = [
-            AnthropicCodeExecutionPosition(
-                id=position["id"],
-                text_offset=self._streamed_code_step_cuts[position["id"]],
-                thinking_offset=position["thinking_offset"],
-            )
-            for position in positions
+            complete_position(position, order, self._streamed_code_step_cuts[position["id"]])
+            for order, position in enumerate(positions)
             if position["id"] in self._streamed_code_step_cuts
         ]
         return {"provider_specific_fields": {**fields, CODE_EXECUTION_POSITIONS_FIELD: streamed}}
@@ -1506,13 +1505,13 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             }
             for block in thinking_blocks
         ]
-        code_steps: Final = self._code_steps_of(self._open_reasoning_code_steps)
+        code_blocks: Final = self._code_blocks_of(self._open_reasoning_code_steps)
         return encode_thinking_blocks(
             (
                 blocks_in_written_order(
-                    tuple(enumerate(marked_thinking, start=self._thinking_blocks_before_reasoning())), code_steps
+                    tuple(enumerate(marked_thinking, start=self._thinking_blocks_before_reasoning())), code_blocks
                 )
-                if code_steps
+                if code_blocks
                 else marked_thinking
             ),
             self._late_hosted_tool_results(),

@@ -6227,8 +6227,24 @@ def test_a_streamed_turn_records_where_claude_ran_each_code_execution_step(json_
     assistant: Final = litellm.stream_chunk_builder(chunks=chunks, messages=[]).choices[0].message
 
     assert assistant.provider_specific_fields["code_execution_positions"] == [
-        {"id": "srvtoolu_write", "text_offset": len("Creating it. "), "thinking_offset": 1},
-        {"id": "srvtoolu_run", "text_offset": len("Creating it. Running it. "), "thinking_offset": 1},
+        {
+            "id": "srvtoolu_write",
+            "text_offset": len("Creating it. "),
+            "thinking_offset": 1,
+            "block_offset": 0,
+            "result_text_offset": len("Creating it. "),
+            "result_thinking_offset": 1,
+            "result_block_offset": 1,
+        },
+        {
+            "id": "srvtoolu_run",
+            "text_offset": len("Creating it. Running it. "),
+            "thinking_offset": 1,
+            "block_offset": 2,
+            "result_text_offset": len("Creating it. Running it. "),
+            "result_thinking_offset": 1,
+            "result_block_offset": 3,
+        },
     ]
 
 

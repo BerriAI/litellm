@@ -14479,6 +14479,18 @@ def test_a_turn_goes_back_to_anthropic_with_thinking_and_text_where_claude_wrote
     assert replayed[1]["content"] == list(written)
 
 
+def _recorded_step(step: str, text_before: int, thinking_before: int, server_blocks_before: int) -> dict[str, object]:
+    return {
+        "id": step,
+        "text_offset": text_before,
+        "thinking_offset": thinking_before,
+        "block_offset": server_blocks_before,
+        "result_text_offset": text_before,
+        "result_thinking_offset": thinking_before,
+        "result_block_offset": server_blocks_before + 1,
+    }
+
+
 _SCRIPT_WRITTEN: Final = (
     {
         "type": "server_tool_use",
@@ -14522,16 +14534,16 @@ _SCRIPT_RUN: Final = (
                 _INVENTORY_CALL,
             ),
             [
-                {"id": "srvtoolu_write", "text_offset": len("Creating it. "), "thinking_offset": 1},
-                {"id": "srvtoolu_run", "text_offset": len("Creating it. Running it. "), "thinking_offset": 1},
+                _recorded_step("srvtoolu_write", len("Creating it. "), 1, 0),
+                _recorded_step("srvtoolu_run", len("Creating it. Running it. "), 1, 2),
             ],
             id="steps-between-texts",
         ),
         pytest.param(
             (*_SCRIPT_WRITTEN, *_SCRIPT_RUN, _REDACTED_AFTER_TEXT, _THINKING_AFTER_TEXT, _INVENTORY_CALL),
             [
-                {"id": "srvtoolu_write", "text_offset": 0, "thinking_offset": 0},
-                {"id": "srvtoolu_run", "text_offset": 0, "thinking_offset": 0},
+                _recorded_step("srvtoolu_write", 0, 0, 0),
+                _recorded_step("srvtoolu_run", 0, 0, 2),
             ],
             id="steps-before-thinking",
         ),
