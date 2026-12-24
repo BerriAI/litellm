@@ -536,10 +536,11 @@ class MCPJWTSigner(CustomGuardrail):
         else:
             self._private_key = _generate_rsa_key_pair()
             self._persistent_key = False
-            verbose_proxy_logger.info(
-                "MCPJWTSigner: auto-generated RSA-2048 keypair (set %s to use your own key)",
-                self.SIGNING_KEY_ENV,
-            )
+            if config_error is None:
+                verbose_proxy_logger.info(
+                    "MCPJWTSigner: auto-generated RSA-2048 keypair (set %s to use your own key)",
+                    self.SIGNING_KEY_ENV,
+                )
 
         self._public_key: _SigningPublicKey = self._private_key.public_key()
         self._kid = _compute_kid(self._public_key)
@@ -606,6 +607,8 @@ class MCPJWTSigner(CustomGuardrail):
             raise ValueError(f"MCPJWTSigner: max_act_chain_depth must be > 0, got {resolved_max_depth}")
         self.max_act_chain_depth: int = resolved_max_depth
         self.config_error: str | None = config_error
+        if config_error is not None:
+            return
 
         verbose_proxy_logger.info(
             "MCPJWTSigner initialized: issuer=%s audience=%s ttl=%ds kid=%s verify=%s channel_token=%s debug=%s",
@@ -1066,8 +1069,8 @@ class MCPJWTSigner(CustomGuardrail):
             raise HTTPException(
                 status_code=500,
                 detail={
-                    "error": f"MCPJWTSigner guardrail '{self.guardrail_name}' signs nothing until its configuration "
-                    f"is fixed: {self.config_error}"
+                    "error": f"MCPJWTSigner guardrail '{self.guardrail_name}' signs nothing until a proxy admin fixes "
+                    "its configuration. The proxy log says which setting is wrong."
                 },
             )
 

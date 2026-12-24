@@ -10,11 +10,12 @@ Tests cover:
 """
 
 import base64
+import logging
 import datetime
 import json
 import pathlib
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any, Dict, Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1717,6 +1718,8 @@ def test_initialize_guardrail_accepts_only_pre_mcp_call_mode(monkeypatch: pytest
         "post_call",
         [],
         Mode(tags={}, default=[]),
+        Mode(tags={"prod": "pre_mcp_call"}),
+        Mode(tags={}, default="pre_mcp_call"),
     )
     for invalid_mode in rejected_modes:
         bad_params = LitellmParams(guardrail="mcp_jwt_signer", mode=invalid_mode, default_on=False)
@@ -2526,6 +2529,18 @@ def _stored_signer_row(**options: object) -> Guardrail:
     }
 
 
+@pytest.fixture
+def proxy_log(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixture]:
+    from litellm._logging import verbose_proxy_logger
+
+    caplog.set_level(logging.INFO, logger=verbose_proxy_logger.name)
+    verbose_proxy_logger.addHandler(caplog.handler)
+    try:
+        yield caplog
+    finally:
+        verbose_proxy_logger.removeHandler(caplog.handler)
+
+
 _INVALID_STORED_OPTIONS: Final = pytest.mark.parametrize(
     ("option", "value"), [("debug_headers", "enabled"), ("audience", []), ("a2a_target_header", "bad header")]
 )
@@ -2536,7 +2551,7 @@ _INVALID_STORED_OPTIONS: Final = pytest.mark.parametrize(
 @_INVALID_STORED_OPTIONS
 @pytest.mark.parametrize("load", ["db", "config"])
 async def test_signer_loaded_with_an_invalid_option_refuses_to_sign_and_publishes_no_key(
-    load: str, option: str, value: object
+    proxy_log: pytest.LogCaptureFixture, load: str, option: str, value: object
 ) -> None:
     from fastapi import HTTPException
 
@@ -2558,7 +2573,8 @@ async def test_signer_loaded_with_an_invalid_option_refuses_to_sign_and_publishe
         )
 
     assert (listing_exc.value.status_code, a2a_exc.value.status_code) == (500, 500)
-    assert option in str(listing_exc.value.detail)
+    assert option not in str(listing_exc.value.detail)
+    assert option in proxy_log.text
     assert await _published_discovery() == ([], None)
 
 
@@ -2650,7 +2666,7 @@ async def test_admin_write_with_an_invalid_signer_option_is_rejected_before_it_i
 @pytest.mark.usefixtures("_clean_signer_state")
 @_INVALID_STORED_OPTIONS
 async def test_db_poll_of_a_signer_row_turned_invalid_refuses_to_sign_like_a_fresh_instance(
-    option: str, value: object
+    proxy_log: pytest.LogCaptureFixture, option: str, value: object
 ) -> None:
     from fastapi import HTTPException
 
@@ -2661,6 +2677,8 @@ async def test_db_poll_of_a_signer_row_turned_invalid_refuses_to_sign_like_a_fre
     handler.sync_guardrail_from_db(_stored_signer_row())
     caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice")
     assert "Authorization" in await _signer_mod.inject_mcp_jwt_headers_for_upstream(caller, for_list_tools=True)
+    assert "MCPJWTSigner initialized" in proxy_log.text
+    proxy_log.clear()
 
     handler.sync_guardrail_from_db(_stored_signer_row(**{option: value}))
     handler.sync_guardrail_from_db(_stored_signer_row(**{option: value}))
@@ -2668,7 +2686,9 @@ async def test_db_poll_of_a_signer_row_turned_invalid_refuses_to_sign_like_a_fre
     with pytest.raises(HTTPException) as listing_exc:
         await _signer_mod.inject_mcp_jwt_headers_for_upstream(caller, for_list_tools=True)
     assert listing_exc.value.status_code == 500
-    assert option in str(listing_exc.value.detail)
+    assert option not in str(listing_exc.value.detail)
+    assert option in proxy_log.text
+    assert "MCPJWTSigner initialized" not in proxy_log.text
     assert len(_signer_mod.get_active_mcp_jwt_signers()) == 1
     assert await _published_discovery() == ([], None)
 
@@ -2714,7 +2734,7 @@ def test_config_signer_with_an_unusable_signing_key_stops_startup_when_invalid_g
 @_UNUSABLE_SIGNING_KEYS
 @pytest.mark.parametrize("load", ["db", "config"])
 async def test_signer_with_an_unusable_signing_key_refuses_to_sign_and_publishes_no_key(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, load: str, key: str
+    monkeypatch: pytest.MonkeyPatch, proxy_log: pytest.LogCaptureFixture, tmp_path: pathlib.Path, load: str, key: str
 ) -> None:
     from fastapi import HTTPException
 
@@ -2734,7 +2754,8 @@ async def test_signer_with_an_unusable_signing_key_refuses_to_sign_and_publishes
         )
 
     assert listing_exc.value.status_code == 500
-    assert "MCP_JWT_SIGNING_KEY" in str(listing_exc.value.detail)
+    assert "MCP_JWT_SIGNING_KEY" not in str(listing_exc.value.detail)
+    assert "MCP_JWT_SIGNING_KEY" in proxy_log.text
     assert str(tmp_path) not in str(listing_exc.value.detail)
     assert await _published_discovery() == ([], None)
 

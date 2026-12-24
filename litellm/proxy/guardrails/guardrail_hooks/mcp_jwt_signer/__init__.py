@@ -177,7 +177,7 @@ def _checked_guardrail_name(litellm_params: "LitellmParams", guardrail: "Guardra
 
     mode: Final = litellm_params.mode
     hooks: Final = configured_event_hooks(mode)
-    if not hooks or any(hook not in _SUPPORTED_MODES for hook in hooks):
+    if not isinstance(mode, (str, list)) or not hooks or any(hook not in _SUPPORTED_MODES for hook in hooks):
         raise ValueError(
             f"MCPJWTSigner guardrail '{guardrail_name}' has mode={mode!r} but must use mode='pre_mcp_call'."
         )
