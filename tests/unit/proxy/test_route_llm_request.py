@@ -1449,6 +1449,26 @@ async def test_route_request_leaves_user_config_extra_body_model_alone_on_embedd
 
 
 @pytest.mark.asyncio
+async def test_route_request_leaves_user_config_extra_body_alone_on_generate_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    data: Final = {
+        "model": "gpt-3.5-turbo",
+        "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+        "user_config": {"model_list": [_user_config_deployment(extra_body=_PINEAPPLE_BODY)]},
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_USER_CONFIG_BASE}/chat/completions").mock(
+            return_value=_chat_completion_response("gpt-3.5-turbo")
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "agenerate_content"))
+
+    assert upstream.call_count == 1
+
+
+@pytest.mark.asyncio
 async def test_route_request_drops_user_config_extra_body_messages_under_drop_params(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -161,8 +161,6 @@ _CHAT_PARAM_ROUTE_TYPES: Final = frozenset(
         "atext_completion",
         "aresponses",
         "anthropic_messages",
-        "agenerate_content",
-        "agenerate_content_stream",
     }
 )
 _ConfigPath: TypeAlias = tuple[str | int, ...]
