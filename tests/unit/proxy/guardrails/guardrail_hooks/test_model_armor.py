@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import httpx
 import pytest
 from fastapi import HTTPException
+from openai.types.responses import ResponseFunctionToolCall
 
 import litellm
 import litellm.types.utils
@@ -28,7 +29,7 @@ from litellm.proxy.guardrails.guardrail_hooks.model_armor.model_armor import (
     ModelArmorAPIError,
 )
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.llms.openai import AllMessageValues
+from litellm.types.llms.openai import AllMessageValues, ResponsesAPIResponse
 
 
 @pytest.mark.asyncio
@@ -5579,6 +5580,191 @@ async def test_logging_only_flagged_prompt_still_scans_response():
     entries = _metadata_entries(out_kwargs)
     flagged = [e for e in entries if e["guardrail_status"] == "guardrail_flagged"]
     assert len(flagged) == 2
+
+
+def _enforcing_guardrail() -> ModelArmorGuardrail:
+    return ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-enforcing",
+        event_hook=[GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call],
+        default_on=True,
+        async_handler=_FakeArmorHandler([_clean_armor_response(), _clean_armor_response()]),
+        access_token_provider=_async_token_provider,
+    )
+
+
+def _send_email_reply(text: str | None) -> litellm.ModelResponse:
+    return litellm.ModelResponse(
+        choices=[
+            litellm.types.utils.Choices(
+                message=litellm.types.utils.Message(
+                    role="assistant",
+                    content=text,
+                    tool_calls=[
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "send_email", "arguments": '{"body": "secret plan"}'},
+                        },
+                        {"id": "call_2", "type": "function", "function": {"name": "archive", "arguments": "{}"}},
+                    ],
+                )
+            )
+        ]
+    )
+
+
+_EARLIER_TURNS: Final[tuple[dict[str, object], ...]] = (
+    {"role": "system", "content": "system rules"},
+    {"role": "user", "content": "first question"},
+    {"role": "assistant", "content": "earlier answer"},
+)
+
+
+@pytest.mark.parametrize(
+    ("latest_turn", "reply_text", "expected_prompt_scans"),
+    [
+        pytest.param(
+            ({"role": "user", "content": "latest question"}, {"role": "user", "content": "one more thing"}),
+            None,
+            [{"userPromptData": {"text": "latest question\none more thing"}}],
+            id="tool-call-only-reply",
+        ),
+        pytest.param(
+            ({"role": "user", "content": [{"type": "text", "text": "latest question"}]},),
+            "sending it now",
+            [{"userPromptData": {"text": "latest question"}}],
+            id="text-and-tool-call-reply",
+        ),
+        pytest.param(
+            ({"role": "tool", "tool_call_id": "call_0", "content": "tool result"},),
+            "sending it now",
+            [],
+            id="latest-turn-is-a-tool-result",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_logging_only_scans_exactly_what_pre_call_and_post_call_scan_and_never_blocks(
+    latest_turn: tuple[dict[str, object], ...],
+    reply_text: str | None,
+    expected_prompt_scans: list[dict[str, object]],
+):
+    messages: Final = [*_EARLIER_TURNS, *latest_turn]
+    enforcing: Final = _enforcing_guardrail()
+    await enforcing.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(),
+        cache=DualCache(),
+        data={"messages": [dict(message) for message in messages], "metadata": {}},
+        call_type="completion",
+    )
+    await enforcing.async_post_call_success_hook(
+        data={"metadata": {}}, user_api_key_dict=UserAPIKeyAuth(), response=_send_email_reply(reply_text)
+    )
+    enforced: Final = cast(_FakeArmorHandler, enforcing.async_handler).calls
+
+    observing: Final = _logging_only_guardrail([_flagged_armor_response(), _flagged_armor_response()])
+    response: Final = _send_email_reply(reply_text)
+    out_kwargs, out_result = await observing.async_logging_hook(
+        kwargs={**_logged_kwargs(), "messages": messages}, result=response, call_type="acompletion"
+    )
+
+    assert enforced[:-1] == expected_prompt_scans
+    response_scan: Final = cast(dict[str, dict[str, str]], enforced[-1])["modelResponseData"]["text"]
+    assert all(part in response_scan for part in (reply_text or "", "send_email", "secret plan", "archive"))
+    assert cast(_FakeArmorHandler, observing.async_handler).calls == enforced
+    assert out_result is response
+    unscanned: Final = _send_email_reply(reply_text)
+    assert response.model_dump(exclude={"id", "created"}) == unscanned.model_dump(exclude={"id", "created"})
+    assert [entry["guardrail_status"] for entry in _metadata_entries(out_kwargs)] == [
+        *(["success"] * (1 - len(expected_prompt_scans))),
+        *(["guardrail_flagged"] * len(enforced)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_logging_only_scans_responses_api_tool_calls_like_post_call():
+    def tool_call_response() -> ResponsesAPIResponse:
+        return ResponsesAPIResponse(
+            id="resp-1",
+            created_at=1700000000,
+            output=[
+                ResponseFunctionToolCall(
+                    type="function_call", call_id="call_1", name="send_email", arguments='{"body": "secret plan"}'
+                )
+            ],
+        )
+
+    enforcing: Final = _enforcing_guardrail()
+    await enforcing.async_post_call_success_hook(
+        data={"metadata": {}}, user_api_key_dict=UserAPIKeyAuth(), response=tool_call_response()
+    )
+    enforced: Final = cast(_FakeArmorHandler, enforcing.async_handler).calls
+
+    observing: Final = _logging_only_guardrail()
+    turns: Final = [
+        {"role": "user", "content": "first question"},
+        {"role": "assistant", "content": "earlier answer"},
+        {"role": "user", "content": "latest question"},
+    ]
+    kwargs: Final = {key: value for key, value in _logged_kwargs().items() if key != "messages"} | {"input": turns}
+    await observing.async_logging_hook(kwargs=kwargs, result=tool_call_response(), call_type="aresponses")
+
+    assert "secret plan" in cast(dict[str, dict[str, str]], enforced[0])["modelResponseData"]["text"]
+    assert cast(_FakeArmorHandler, observing.async_handler).calls == [
+        {"userPromptData": {"text": "latest question"}},
+        *enforced,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_logging_only_limited_to_tool_results_still_scans_the_tool_result():
+    handler: Final = _FakeArmorHandler([_clean_armor_response(), _clean_armor_response()])
+    observing: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-logging",
+        event_hook=GuardrailEventHooks.logging_only,
+        async_handler=handler,
+        access_token_provider=_async_token_provider,
+    )
+    setattr(observing, "scan_only_tool_results", True)  # noqa: B010  # the guardrail registry sets it the same way
+
+    await observing.async_logging_hook(
+        kwargs={
+            **_logged_kwargs(),
+            "messages": [*_EARLIER_TURNS, {"role": "tool", "tool_call_id": "call_0", "content": "tool result"}],
+        },
+        result=_chat_response("fine"),
+        call_type="acompletion",
+    )
+
+    assert handler.calls[0] == {"userPromptData": {"text": "tool result"}}
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_scans_every_given_text_when_not_logging_only():
+    enforcing: Final = _enforcing_guardrail()
+
+    await enforcing.apply_guardrail(
+        inputs={
+            "texts": ["first question", "latest question"],
+            "structured_messages": [
+                {"role": "user", "content": "first question"},
+                {"role": "assistant", "content": "earlier answer"},
+                {"role": "user", "content": "latest question"},
+            ],
+        },
+        request_data={"metadata": {}},
+        input_type="request",
+    )
+
+    assert cast(_FakeArmorHandler, enforcing.async_handler).calls == [
+        {"userPromptData": {"text": "first question\nlatest question"}}
+    ]
 
 
 @pytest.mark.asyncio

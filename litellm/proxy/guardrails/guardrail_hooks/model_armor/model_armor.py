@@ -29,7 +29,11 @@ from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
 )
-from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
+from litellm.litellm_core_utils.prompt_templates.common_utils import get_last_user_message
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    choice_refusal,
+    effective_scan_only_tool_results_for_guardrail,
+)
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
@@ -976,12 +980,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if self.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call) is not True:
             return
 
-        # Extract content from response
-        content: Final = (
-            self._responses_api_response_text(response)
-            if isinstance(response, ResponsesAPIResponse)
-            else self._extract_content_from_response(response)
-        )
+        content: Final = self._response_content(response)
         if not content:
             verbose_proxy_logger.debug("Model Armor: No text content to process in response, skipping guardrail")
             return
@@ -1163,6 +1162,28 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 tool_calls_to_check=tool_calls,
             )
         return "".join((*texts, *(json.dumps(tool_call) for tool_call in tool_calls)))
+
+    def _response_content(self, response: object) -> str:
+        return (
+            self._responses_api_response_text(response)
+            if isinstance(response, ResponsesAPIResponse)
+            else self._extract_content_from_response(response)
+        )
+
+    def _logged_content(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        texts: str,
+    ) -> str:
+        if input_type == "request":
+            messages: Final = inputs.get("structured_messages")
+            return (get_last_user_message(messages) or "") if messages else texts
+        response: Final = request_data.get("response")
+        if isinstance(response, (litellm.ModelResponse, ResponsesAPIResponse)):
+            return self._response_content(response)
+        return texts
 
     def _extract_streaming_content(self, assembled_response: object) -> str:
         """Text to scan from an assembled stream, for every endpoint shape this hook serves."""
@@ -1453,8 +1474,14 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         input_type: Literal["request", "response"],
         logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> GenericGuardrailAPIInputs:
+        logging_only: Final = self._event_hook_is_event_type(GuardrailEventHooks.logging_only)
         unique_texts: Final = tuple(dict.fromkeys(text for text in inputs.get("texts") or () if text.strip()))
-        content: Final = "\n".join(unique_texts)
+        texts: Final = "\n".join(unique_texts)
+        content: Final = (
+            self._logged_content(inputs, request_data, input_type, texts)
+            if logging_only and not effective_scan_only_tool_results_for_guardrail(self)
+            else texts
+        )
         if not content:
             return inputs
 
@@ -1475,13 +1502,12 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 end_time=error_end_time,
                 duration=error_end_time - start_time,
             )
-            return fails_open_on_error or self._event_hook_is_event_type(GuardrailEventHooks.logging_only)
+            return fails_open_on_error or logging_only
 
         fails_on_a_skipped_filter: Final = input_type == "response" and self._event_hook_is_event_type(
             GuardrailEventHooks.post_mcp_call
         )
 
-        logging_only: Final = self._event_hook_is_event_type(GuardrailEventHooks.logging_only)
         mask: Final = input_type == "response" and self.mask_response_content and not logging_only
 
         async def scanned(text: str, *, rescan: bool = False) -> _ModelArmorResponse:
