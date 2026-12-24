@@ -5076,11 +5076,15 @@
         "unattributed": "各路由器记录与已记录的节省额相差 {{amount}}（例如启用按路由器跟踪之前的历史数据），因此无法进行基线比较",
         "actualSpend": {
           "label": "自动路由实际费用",
-          "tooltip": "所选时间范围内复杂度路由和 Switchyard 路由的自动路由费用（包含分类费用），不含自适应和质量路由。基准费用为此费用加上记录的节省金额。"
+          "tooltip": "所选时间范围内复杂度路由和 Switchyard 路由的自动路由费用（包含分类费用），不含自适应和质量路由。基准费用为参与比较的请求费用加上记录的节省金额。"
         },
         "llmSpend": "LLM 费用",
         "classificationCost": "分类成本",
         "breakdownUnavailable": "部分用量产生于启用分类成本跟踪之前，暂无成本明细。",
+        "comparedSpend": {
+          "label": "参与比较的请求费用",
+          "tooltip": "没有节省估算的请求计入实际费用，但不参与比较。基准费用为此费用加上记录的节省金额。"
+        },
         "baselineSpend": "预计基准费用"
       },
       "caching": {
