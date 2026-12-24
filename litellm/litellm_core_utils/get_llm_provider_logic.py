@@ -402,6 +402,12 @@ def _get_llm_provider(
                     elif endpoint == "https://api.featherless.ai/v1":
                         custom_llm_provider = "featherless_ai"
                         dynamic_api_key = get_secret_str("FEATHERLESS_AI_API_KEY")
+                    elif endpoint in (
+                        "api.tokenfactory.nebius.com/v1",
+                        "api.studio.nebius.ai/v1",
+                    ) and _is_default_https_origin(api_base):
+                        custom_llm_provider = "nebius"  # rebind-ok: endpoint inference, like every branch
+                        dynamic_api_key = litellm.NebiusConfig.get_api_key(api_key)
                     elif endpoint == litellm.NscaleConfig.API_BASE_URL:
                         custom_llm_provider = "nscale"
                         dynamic_api_key = litellm.NscaleConfig.get_api_key()
@@ -763,8 +769,8 @@ def _get_openai_compatible_provider_info(
         api_base = api_base or get_secret("LLAMA_API_BASE") or "https://api.llama.com/compat/v1"
         dynamic_api_key = api_key or get_secret_str("LLAMA_API_KEY")
     elif custom_llm_provider == "nebius":
-        api_base = api_base or get_secret("NEBIUS_API_BASE") or "https://api.studio.nebius.ai/v1"
-        dynamic_api_key = api_key or get_secret_str("NEBIUS_API_KEY")
+        api_base = litellm.NebiusConfig.get_api_base(api_base)
+        dynamic_api_key = litellm.NebiusConfig.get_api_key(api_key)
     elif custom_llm_provider == "ollama":
         api_base = api_base or get_secret("OLLAMA_API_BASE") or "http://localhost:11434"
         dynamic_api_key = api_key or get_secret_str("OLLAMA_API_KEY")

@@ -7265,6 +7265,7 @@ def get_optional_params(
             optional_params=optional_params,
             model=model,
             drop_params=bool(drop_params),
+            reasoning_effort_rounding=_reasoning_effort_rounding(model_info),
         )
     elif custom_llm_provider == "azure":
         _azure_detection_model: Final = base_model or model
@@ -12324,6 +12325,8 @@ class ProviderConfigManager:
             from litellm.llms.deepseek.common_utils import DeepSeekModelInfo
 
             return DeepSeekModelInfo()
+        elif LlmProviders.NEBIUS == provider:
+            return litellm.NebiusConfig()
         elif LlmProviders.OPENROUTER == provider:
             from litellm.llms.openrouter.common_utils import OpenRouterModelInfo
 
