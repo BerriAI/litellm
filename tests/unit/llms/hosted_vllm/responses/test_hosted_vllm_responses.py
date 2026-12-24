@@ -453,3 +453,117 @@ def test_hosted_vllm_responses_forwards_the_input_unchanged_unless_a_system_firs
     body: Final = _sent_body(route)
     assert body["instructions"] == "You are terse."
     assert body["input"] == input_value
+
+
+class TestConvertAgentMessages:
+    _PLAIN_AGENT_MESSAGE = {
+        "type": "agent_message",
+        "author": "security-discovery-agent",
+        "recipient": "security-review-agent",
+        "content": [{"type": "input_text", "text": "发现问题，请继续分析。"}],
+    }
+    _ENCRYPTED_AGENT_MESSAGE = {
+        "type": "agent_message",
+        "author": "agent-a",
+        "recipient": "agent-b",
+        "content": [{"type": "encrypted_content", "encrypted_content": "BASE64CIPHERTEXT=="}],
+    }
+    _USER_MSG = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "readable?"}]}
+
+    def test_plain_agent_message_becomes_assistant_message(self):
+        config: Final = HostedVLLMResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams(convert_agent_messages=True)
+        result: Final = config.transform_responses_api_request(
+            model="Qwen/Qwen3-8B",
+            input=[self._PLAIN_AGENT_MESSAGE, self._USER_MSG],
+            response_api_optional_request_params={},
+            litellm_params=params,
+            headers={},
+        )
+        sent_input: Final = result["input"]
+        assert isinstance(sent_input, list)
+        assert sent_input[0]["type"] == "message"
+        assert sent_input[0]["role"] == "assistant"
+        assert "发现问题" in sent_input[0]["content"][0]["text"]
+        assert sent_input[1] == self._USER_MSG
+
+    def test_encrypted_agent_message_raises_bad_request(self):
+        config: Final = HostedVLLMResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams(convert_agent_messages=True)
+        with pytest.raises(litellm.BadRequestError):
+            config.transform_responses_api_request(
+                model="Qwen/Qwen3-8B",
+                input=[self._ENCRYPTED_AGENT_MESSAGE, self._USER_MSG],
+                response_api_optional_request_params={},
+                litellm_params=params,
+                headers={},
+            )
+
+    def test_without_flag_agent_message_passes_through_unmodified(self):
+        config: Final = HostedVLLMResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams()
+        result: Final = config.transform_responses_api_request(
+            model="Qwen/Qwen3-8B",
+            input=[self._PLAIN_AGENT_MESSAGE, self._USER_MSG],
+            response_api_optional_request_params={},
+            litellm_params=params,
+            headers={},
+        )
+        sent_input: Final = result["input"]
+        assert isinstance(sent_input, list)
+        assert sent_input[0]["type"] == "agent_message"
+
+    def test_string_input_is_unchanged_even_with_flag(self):
+        config: Final = HostedVLLMResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams(convert_agent_messages=True)
+        result: Final = config.transform_responses_api_request(
+            model="Qwen/Qwen3-8B",
+            input="tell me something",
+            response_api_optional_request_params={},
+            litellm_params=params,
+            headers={},
+        )
+        assert result["input"] == "tell me something"
+
+    def test_image_blocks_in_agent_message_are_dropped_text_survives(self):
+        config: Final = HostedVLLMResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams(convert_agent_messages=True)
+        agent_msg: Final = {
+            "type": "agent_message",
+            "content": [
+                {"type": "input_text", "text": "Look at this:"},
+                {"type": "input_image", "image_url": "https://example.com/img.png", "detail": "high"},
+            ],
+        }
+        result: Final = config.transform_responses_api_request(
+            model="Qwen/Qwen3-8B",
+            input=[agent_msg, self._USER_MSG],
+            response_api_optional_request_params={},
+            litellm_params=params,
+            headers={},
+        )
+        sent_input: Final = result["input"]
+        assert isinstance(sent_input, list)
+        content: Final = sent_input[0]["content"]
+        assert isinstance(content, tuple)
+        assert len(content) == 1
+        assert content[0] == {"type": "output_text", "text": "Look at this:"}
+
+    def test_image_only_agent_message_is_dropped_entirely(self):
+        config: Final = HostedVLLMResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams(convert_agent_messages=True)
+        agent_msg: Final = {
+            "type": "agent_message",
+            "content": [{"type": "input_image", "file_id": "file-abc123"}],
+        }
+        result: Final = config.transform_responses_api_request(
+            model="Qwen/Qwen3-8B",
+            input=[agent_msg, self._USER_MSG],
+            response_api_optional_request_params={},
+            litellm_params=params,
+            headers={},
+        )
+        sent_input: Final = result["input"]
+        assert isinstance(sent_input, list)
+        assert len(sent_input) == 1
+        assert sent_input[0] == self._USER_MSG

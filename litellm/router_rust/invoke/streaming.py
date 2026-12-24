@@ -3029,6 +3029,8 @@ def _responses_continuation_request(
         _raise_original_mid_stream_error(e)
     if _mid_stream_error_before_output(e):
         return None
+    if not attempt.core.enable_mid_stream_fallback_continuation:
+        _raise_original_mid_stream_error(e)
     if isinstance(e.original_exception, litellm_exceptions.ContentPolicyViolationError):
         _raise_original_mid_stream_error(e)
     cut_deployment_id: Final = (get_hidden_params(source_iterator) or {}).get("model_id")

@@ -64,6 +64,15 @@ def _json_object(value: object) -> "Mapping[str, object] | None":
     return value if isinstance(value, dict) else None
 
 
+def _is_encrypted_block(block: object) -> bool:
+    mapping: Final = as_str_mapping(block)
+    return mapping is not None and bool(mapping.get("encrypted_content"))
+
+
+def _carries_encrypted_content(item: "Mapping[str, object]") -> bool:
+    return any(_is_encrypted_block(block) for block in as_object_list(item.get("content")) or ())
+
+
 def _agent_message_text(item: "Mapping[str, object]") -> str:
     content: Final = as_object_list(item.get("content"))
     if content is None:
@@ -73,15 +82,6 @@ def _agent_message_text(item: "Mapping[str, object]") -> str:
         for block in map(_json_object, content)
         if block is not None
     )
-
-
-def _is_encrypted_block(block: object) -> bool:
-    mapping: Final = as_str_mapping(block)
-    return mapping is not None and bool(mapping.get("encrypted_content"))
-
-
-def _carries_encrypted_content(item: "Mapping[str, object]") -> bool:
-    return any(_is_encrypted_block(block) for block in as_object_list(item.get("content")) or ())
 
 
 def _normalize_agent_message_item(item: "Mapping[str, object]") -> "_RewrittenAssistantMessageItem | None":
@@ -133,6 +133,20 @@ def _normalize_input_item(item: object, keep_encrypted_agent_messages: bool) -> 
     if item_type == LOCAL_SHELL_CALL_INPUT_ITEM_TYPE:
         return _normalize_local_shell_call_item(mapping), LOCAL_SHELL_CALL_INPUT_ITEM_TYPE
     return item, None
+
+
+def has_encrypted_agent_messages(input: "str | ResponseInputParam") -> bool:
+    """Return True when input contains at least one ``agent_message`` item with
+    an ``encrypted_content`` block.  Used to surface a clear error before
+    silently dropping or corrupting encrypted items."""
+    if not isinstance(input, list):
+        return False
+    return any(
+        (m := as_str_mapping(item)) is not None
+        and m.get("type") == AGENT_MESSAGE_INPUT_ITEM_TYPE
+        and _carries_encrypted_content(m)
+        for item in input
+    )
 
 
 def normalize_codex_input_items(

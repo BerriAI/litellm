@@ -78,7 +78,15 @@ def fallback_ok(
 
 
 def build(make_core: MakeCore, **arguments: object) -> RouterCore:  # kwargs-ok: the router's constructor arguments
-    return make_core(**{"model_list": GROUPS_AB, "fallbacks": [{"a": ["b"]}], "num_retries": 0, **arguments})
+    return make_core(
+        **{
+            "model_list": GROUPS_AB,
+            "fallbacks": [{"a": ["b"]}],
+            "num_retries": 0,
+            "enable_mid_stream_fallback_continuation": True,
+            **arguments,
+        }
+    )
 
 
 async def open_stream(core: RouterCore, **request: object) -> object:  # kwargs-ok: request kwargs
@@ -418,6 +426,34 @@ async def test_after_text_a_json_schema_output_format_raises_the_primary_error(
     with pytest.raises(litellm.RateLimitError, match="stream cut"):
         await collect_event_types(stream)
     assert host.deployments_called() == ["a"]
+
+
+@pytest.mark.parametrize("flag", (False, None))
+async def test_after_text_without_the_continuation_flag_the_primary_error_is_raised_and_no_fallback_is_called(
+    make_core: MakeCore, host: ScriptedHost, flag: bool | None
+) -> None:
+    host.answer("openai/a", responses_stream(Event(CREATED), Event(TEXT_DELTA), error=cut("hel")))
+    host.answer("openai/b", fallback_ok())
+    flag_arguments: Final = {} if flag is None else {"enable_mid_stream_fallback_continuation": flag}
+    core = make_core(model_list=GROUPS_AB, fallbacks=[{"a": ["b"]}], num_retries=0, **flag_arguments)
+    stream = await open_stream(core)
+    seen: list[str] = []
+    with pytest.raises(litellm.RateLimitError, match="stream cut"):
+        async for event in stream:  # pyright: ignore[reportGeneralTypeIssues]  # an async stream
+            seen.append(getattr(event, "type", ""))
+    assert seen == [CREATED, TEXT_DELTA]
+    assert host.deployments_called() == ["a"]
+
+
+async def test_before_output_without_the_continuation_flag_the_fallback_still_answers(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", responses_stream(Event(CREATED), error=cut()))
+    host.answer("openai/b", fallback_ok())
+    core = make_core(model_list=GROUPS_AB, fallbacks=[{"a": ["b"]}], num_retries=0)
+    types = await collect_event_types(await open_stream(core))
+    assert types[-1] == COMPLETED
+    assert host.deployments_called() == ["a", "b"]
 
 
 async def test_after_text_the_primarys_events_stay_and_the_fallbacks_follow(

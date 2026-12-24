@@ -275,7 +275,11 @@ def _primary_cut_after_text(shared_logging: LiteLLMLoggingObj) -> object:
 
 def _core_falling_back(host: ScriptedHost) -> object:
     return rust_core(
-        host, model_list=[deployment("a", "a"), deployment("b", "b")], fallbacks=[{"a": ["b"]}], num_retries=0
+        host,
+        model_list=[deployment("a", "a"), deployment("b", "b")],
+        fallbacks=[{"a": ["b"]}],
+        num_retries=0,
+        enable_mid_stream_fallback_continuation=True,
     )
 
 
