@@ -20,16 +20,11 @@ one. A process stopped between the two would otherwise leave no credential at al
 after a renewal already spent the refresh token that could have minted another.
 """
 
-import hashlib
 import os
 import threading
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Final, Protocol, TypeAlias
-
-from pydantic import ConfigDict, ValidationError
-
-from litellm.types.llms.base_model import LiteLLMBaseModel
 
 KEYRING_SERVICE: Final = "litellm-cli"
 KEYRING_ACCOUNT: Final = "credential"
@@ -159,42 +154,16 @@ def _forget(api: KeyringApi, account: str) -> None:
         api.delete_password(KEYRING_SERVICE, account)
 
 
-class _StagedWrite(LiteLLMBaseModel):
-    """A secret parked before the live entry is replaced, with a fingerprint of the entry it replaces.
+def _newest(live: str | None, staged: str | None) -> SecretFound | SecretMissing:
+    """The live entry, or the staged one when a write was stopped between the live entry's delete and its add.
 
-    The fingerprint is what tells an unfinished write apart from a later one that went to the live
-    entry alone, such as a login by a litellm version that predates staging.
+    While the live entry is still there it wins, even over a staged secret, because the token file only
+    describes the login that reached the live entry, and a staged one from a stopped `lite login` to
+    another proxy would hide that login behind metadata it does not match.
     """
-
-    model_config = ConfigDict(frozen=True)
-
-    replaces: str | None
-    secret: str
-
-
-def _fingerprint(blob: str | None) -> str | None:
-    return None if blob is None else hashlib.sha256(blob.encode()).hexdigest()
-
-
-def _parse_staged_write(raw: str | None) -> _StagedWrite | None:
-    if raw is None:
-        return None
-    try:
-        return _StagedWrite.model_validate_json(raw)
-    except ValidationError:
-        return None
-
-
-def _newest(live: str | None, staged: _StagedWrite | None) -> SecretFound | SecretMissing:
-    """The live entry, unless a staged write never got to replace it.
-
-    That is the case while the live entry is gone or still holds what the staged write replaces,
-    and then the staged secret is the newest one this machine saved, possibly the only one left
-    after a renewal spent the refresh token behind the live entry.
-    """
-    if staged is not None and (live is None or _fingerprint(live) == staged.replaces):
-        return SecretFound(staged.secret)
-    return SecretMissing() if live is None else SecretFound(live)
+    if live is not None:
+        return SecretFound(live)
+    return SecretMissing() if staged is None else SecretFound(staged)
 
 
 def _store(api: KeyringApi, account: str, value: str) -> SecretWrite:
@@ -235,7 +204,7 @@ class KeyringVault:
             staged: Final = api.get_password(KEYRING_SERVICE, KEYRING_STAGING_ACCOUNT)
         except Exception:  # noqa: BLE001  # backends raise outside keyring.errors; never break the SDK
             return KeyringUnreachable()
-        return _newest(live, _parse_staged_write(staged))
+        return _newest(live, staged)
 
     def write(self, blob: str) -> SecretWrite:
         """Store the secret, reporting stored only once the keychain hands the same bytes back.
@@ -246,10 +215,11 @@ class KeyringVault:
         that really stored the credential, and the caller is about to drop its own copy on our word.
 
         The secret is staged and read back before the live entry is touched, so a process stopped
-        anywhere after that leaves it for the next read. A live write that fails while the process
-        is still running takes the staged copy back out, because the caller then keeps the secret
-        in the token file instead. A secret an earlier stopped write left only in staging goes back
-        into the live entry first, so replacing the staged copy never leaves it in neither.
+        between the live entry's delete and its add leaves it for the next read. A live write that
+        fails while the process is still running takes the staged copy back out, because the caller
+        then keeps the secret in the token file instead. A secret an earlier stopped write left only
+        in staging goes back into the live entry first, so replacing the staged copy never leaves it
+        in neither.
 
         The keychain is pre-flighted first, because one that blocks rather than answering would
         otherwise hang `lite login` outright.
@@ -268,14 +238,11 @@ class KeyringVault:
             unfinished: Final = api.get_password(KEYRING_SERVICE, KEYRING_STAGING_ACCOUNT)
         except Exception:  # noqa: BLE001  # backends raise outside keyring.errors; never break the SDK
             return KeyringUnreachable()
-        newest: Final = _newest(live, _parse_staged_write(unfinished))
-        replaced: Final = newest.blob if isinstance(newest, SecretFound) else None
-        if replaced is not None and replaced != live:
-            promoted: Final = _store(api, KEYRING_ACCOUNT, replaced)
+        if live is None and unfinished is not None:
+            promoted: Final = _store(api, KEYRING_ACCOUNT, unfinished)
             if not isinstance(promoted, SecretStored):
                 return promoted
-        staging: Final = _StagedWrite(replaces=_fingerprint(replaced), secret=blob).model_dump_json()
-        staged: Final = _store(api, KEYRING_STAGING_ACCOUNT, staging)
+        staged: Final = _store(api, KEYRING_STAGING_ACCOUNT, blob)
         if not isinstance(staged, SecretStored):
             return staged
         stored: Final = _store(api, KEYRING_ACCOUNT, blob)

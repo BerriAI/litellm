@@ -519,8 +519,8 @@ def fresh_api_key(
 
     A replaced or cleared login must not be renewed from the caller's stale snapshot.
     The lock covers persistence, and the keychain stages the rotated pair before it replaces the
-    old one, so a save stopped once that staged copy lands leaves it for the next read. Neither
-    recovers a lost token response or a stop before the staged copy lands.
+    old one, so a save stopped between the old entry's delete and the new one's add leaves the
+    rotated pair for the next read. Neither recovers a lost token response or a stop before that delete.
     """
     expires_at: Final = token_data.get("expires_at")
     checked_at: Final = now()

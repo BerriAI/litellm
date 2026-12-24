@@ -1501,17 +1501,31 @@ class TestARenewalStoppedMidSave:
 
         return _stop
 
-    @pytest.mark.parametrize(
-        "step",
-        [("replace", KEYRING_ACCOUNT), ("deleted", KEYRING_ACCOUNT)],
-        ids=["before-the-old-entry-goes", "between-the-delete-and-the-add"],
-    )
-    def test_the_next_process_signs_in_with_the_renewed_credential(self, renewal_stopped_at, step):
-        renewal_stopped_at(step)
+    def test_the_next_process_signs_in_with_the_renewed_credential(self, renewal_stopped_at):
+        renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
 
         record = load_cli_token(vault=KeyringVault())
 
         assert (record.key, record.refresh_token) == ("sk-renewed", "rt-renewed")
+
+    @pytest.mark.parametrize("base_url", [OTHER_SERVER, SERVER], ids=["another-proxy", "the-same-proxy"])
+    def test_a_login_stopped_before_the_old_entry_goes_keeps_the_login_the_token_file_names(
+        self, isolated_home, install_fake_keyring, base_url
+    ):
+        """The token file still describes the old login, so a staged secret for a new one would pair a key
+        with a client registration and proxy it was never issued for."""
+        fake = install_fake_keyring(_DeleteThenAddKeyringModule())
+        save_cli_token(_about_to_expire(), vault=KeyringVault())
+        fake.kill_at = ("replace", KEYRING_ACCOUNT)
+        new_login = CliTokenRecord(
+            base_url=base_url, key="sk-new", refresh_token="rt-new", timestamp=2000.0, expires_at=time.time() + 86400
+        )
+
+        with pytest.raises(_ProcessKilled):
+            save_cli_token(new_login, vault=KeyringVault())
+        record = load_cli_token(vault=KeyringVault())
+
+        assert (record.base_url, record.key, record.refresh_token) == (SERVER, "sk-first", "rt-spent")
 
     def test_the_renewed_key_is_judged_by_its_own_expiry(self, renewal_stopped_at):
         """The stopped save never rewrote the token file, which still carries the expiry of the key it replaced."""
