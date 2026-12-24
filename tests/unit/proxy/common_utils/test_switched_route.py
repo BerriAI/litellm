@@ -76,6 +76,23 @@ def test_a_pass_through_takes_the_path_of_a_route_that_is_off(
 
 
 @pytest.mark.parametrize(("route_class", "turn"), _SWITCHED)
+def test_a_route_that_is_off_answers_404_itself_to_a_caller_that_wants_only_the_route(
+    monkeypatch: pytest.MonkeyPatch, route_class: type[APIRoute], turn: Callable[[pytest.MonkeyPatch, bool], None]
+) -> None:
+    turn(monkeypatch, False)
+    app: Final = _app(route_class)
+    assert SafeRouteAdder.add_api_route_if_not_exists(app, _PATH, _target, ["POST"])
+    own_route_only: Final = {"X-LiteLLM-Own-Route-Only": "true"}
+
+    # A control plane sends this, since the switch can turn off after it read it on.
+    refused: Final = TestClient(app).post(_PATH, headers=own_route_only)
+    assert (refused.status_code, refused.json()) == (404, {"detail": "Not Found"})
+    assert TestClient(app).post(_PATH).json() == "target"
+    turn(monkeypatch, True)
+    assert TestClient(app).post(_PATH, headers=own_route_only).json() == "hidden"
+
+
+@pytest.mark.parametrize(("route_class", "turn"), _SWITCHED)
 def test_no_pass_through_takes_the_path_of_a_route_that_is_on(
     monkeypatch: pytest.MonkeyPatch, route_class: type[APIRoute], turn: Callable[[pytest.MonkeyPatch, bool], None]
 ) -> None:

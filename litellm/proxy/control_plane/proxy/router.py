@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.security import SecurityScopes
 from pydantic import TypeAdapter, ValidationError
 
+from litellm.proxy.common_utils.switched_route import OWN_ROUTE_ONLY_HEADER
 from litellm.proxy.control_plane.audit.dependencies import get_audit_log
 from litellm.proxy.control_plane.audit.event import redact_path
 from litellm.proxy.control_plane.audit.log import AuditLog, Reservation
@@ -134,6 +135,8 @@ async def _forward_reserved(
         caller,
         params=tuple(request.query_params.multi_items()),
         json=_body_or_audit(raw, principal, dataplane, method, decision.path, audit, reservation),
+        # The switch can turn off after it was read on, so the dataplane refuses rather than hand over the path.
+        headers={OWN_ROUTE_ONLY_HEADER: "true"} if decision.switches else None,
     )
     match result:
         case DataplaneReply(status=status, credential=credential) if 300 <= status < 400:

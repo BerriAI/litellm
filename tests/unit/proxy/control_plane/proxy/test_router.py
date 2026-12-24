@@ -284,6 +284,17 @@ def test_a_change_request_call_is_forwarded_to_a_dataplane_that_reports_the_swit
 
     assert (result.status_code, result.json()) == (200, {"items": []})
     assert [call[0] for call in transport.calls] == [f"{EU}/get/ui_settings", f"{EU}{path}"]
+    # The switch can turn off after it was read, and then the dataplane must refuse rather than hand over the path.
+    forwarded_headers: Final = transport.calls[1][2]
+    assert forwarded_headers is not None and forwarded_headers["x-litellm-own-route-only"] == "true"
+
+
+def test_a_route_without_a_switch_is_forwarded_without_the_own_route_only_header() -> None:
+    client, transport, minter = rig({f"{EU}/key/list": [response(200, {"keys": []})]})
+
+    assert client.get("/api/v1/dataplanes/eu/proxy/key/list", headers=minter.headers("eu")).status_code == 200
+    forwarded_headers: Final = transport.calls[0][2]
+    assert forwarded_headers is not None and "x-litellm-own-route-only" not in forwarded_headers
 
 
 def test_denied_paths_are_403_audited_and_never_reach_the_dataplane() -> None:
