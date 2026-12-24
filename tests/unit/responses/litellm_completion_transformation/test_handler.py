@@ -193,13 +193,15 @@ def _request_sending_every_renamed_field() -> ResponsesAPIOptionalRequestParams:
     }
 
 
-def _upstream_rejects(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, param: object) -> respx.Route:
+def _upstream_rejects(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, param: object, message: str = "rejected"
+) -> respx.Route:
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     litellm.in_memory_llm_clients_cache.flush_cache()
     return respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
         return_value=httpx.Response(
             400,
-            json={"error": {"message": "rejected", "type": "invalid_request_error", "param": param, "code": None}},
+            json={"error": {"message": message, "type": "invalid_request_error", "param": param, "code": None}},
         )
     )
 
@@ -245,10 +247,17 @@ async def test_async_bridged_turn_names_an_upstream_param_as_the_responses_field
     assert raised.value.param == relayed_param
 
 
+@pytest.mark.parametrize(
+    "upstream_message",
+    ["rejected", "Invalid type for 'response_format.json_schema.schema': expected an object, got str"],
+    ids=["provider_wording", "litellm_wording_from_an_upstream_litellm_proxy"],
+)
 def test_an_upstream_rejection_of_a_non_object_text_format_schema_keeps_the_upstream_message(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, upstream_message: str
 ):
-    upstream: Final = _upstream_rejects(respx_mock, monkeypatch, "response_format.json_schema.schema")
+    upstream: Final = _upstream_rejects(
+        respx_mock, monkeypatch, "response_format.json_schema.schema", upstream_message
+    )
 
     with pytest.raises(litellm.BadRequestError) as raised:
         LiteLLMCompletionTransformationHandler().response_api_handler(
@@ -260,7 +269,7 @@ def test_an_upstream_rejection_of_a_non_object_text_format_schema_keeps_the_upst
         )
 
     assert upstream.call_count == 1
-    assert "rejected" in raised.value.message
+    assert upstream_message in raised.value.message
     assert raised.value.param == "text.format"
 
 

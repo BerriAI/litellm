@@ -174,12 +174,18 @@ def redact_tokens(value: str, replacement: str = REDACTED) -> str:
     return value if redacted is None else redacted
 
 
-_SYSTEM_FOLDER_AND_REST: Final = r"(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'\"\)\]}>,]+"
+_SYSTEM_FOLDER: Final = r"(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)"
+_SYSTEM_FOLDER_AND_REST: Final = _SYSTEM_FOLDER + r"/[^\s'\"\)\]}>,]+"
 _UNIX_SYSTEM_PATH: Final = (
     r"(?:(?:(?<![\w.@+~%/-])|(?<=\\[nrt]))(?:\.\.?)?/|(?:(?<=://)|(?<=:///)|(?<=[^\s:/]/))/)"
     r"(?:[\w.@+~%-]+/)*" + _SYSTEM_FOLDER_AND_REST
 )
-_URL_WITH_HOST: Final = r"(?<![\w+.-])[a-z][\w+.-]*://[^\s/\\'\"\)\]}>,]+[^\s\\'\"\)\]}>,]*"
+_URL_HOST_CHARACTER: Final = r"[^\s/\\@'\"\)\]}>,]"
+_URL_WITH_HOST: Final = (
+    r"(?<![\w+.-])(?!file://)[a-z][\w+.-]*://"
+    f"(?:{_URL_HOST_CHARACTER}+@)?(?!{_SYSTEM_FOLDER}/){_URL_HOST_CHARACTER}+"
+    r"(?:[:/?#][^\s\\'\"\)\]}>,]*)?"
+)
 _SYSTEM_PATH_OUTSIDE_A_URL_RE: Final = re.compile(f"({_URL_WITH_HOST})|/{_SYSTEM_FOLDER_AND_REST}", re.IGNORECASE)
 _WINDOWS_DRIVE_PATH: Final = r"[A-Za-z]:\\[^\s'\"\)\]}>,]+"
 _PRIVATE_OR_LOOPBACK_IPV4: Final = (

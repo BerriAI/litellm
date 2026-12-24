@@ -9,6 +9,7 @@ import openai
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.exception_mapping_utils import provider_origin_status
 from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
 from litellm.types.llms.openai import ResponsesAPIRequestParams
 
@@ -74,6 +75,8 @@ def _schema_error_named_as_a_responses_field(
     error: openai.APIError, request: Mapping[str, object]
 ) -> BadRequestError | None:
     if not isinstance(error, BadRequestError) or error.param != _BRIDGED_SCHEMA_PARAM:
+        return None
+    if provider_origin_status(error) is not None:
         return None
     schema: Final = _text_format_schema(request)
     if invalid_type_message(_BRIDGED_SCHEMA_PARAM, schema, expected="an object") not in error.message:

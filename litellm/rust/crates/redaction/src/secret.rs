@@ -449,7 +449,9 @@ impl SecretRedactor {
         ))
         .expect("internal detail patterns compile");
         let system_path_outside_a_url = Regex::new(concat!(
-            r#"(?i)((?<![\w+.-])[a-z][\w+.-]*://[^\s/\\'"\)\]}>,]+[^\s\\'"\)\]}>,]*)|"#,
+            r#"(?i)((?<![\w+.-])(?!file://)[a-z][\w+.-]*://(?:[^\s/\\@'"\)\]}>,]+@)?"#,
+            r#"(?!(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/)[^\s/\\@'"\)\]}>,]+"#,
+            r#"(?:[:/?#][^\s\\'"\)\]}>,]*)?)|"#,
             r#"/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'"\)\]}>,]+"#,
         ))
         .expect("system path pattern compiles");
@@ -606,6 +608,14 @@ mod tests {
         "read /data/date=2026-01-01/tmp/part-0.parquet",
         "read /data/date=2026-01-01REDACTED"
     )]
+    #[case::file_url_with_a_folder_as_host("loaded file://tmp/model.bin", "loaded file:/REDACTED")]
+    #[case::drive_letter_scheme("open C://Users/alice/app.py failed", "open C:/REDACTED failed")]
+    #[case::folder_as_host("sock unix://var/run/docker.sock", "sock unix:/REDACTED")]
+    #[case::file_url_on_localhost(
+        "src file://localhost/home/alice/app.py",
+        "src file://localhostREDACTED"
+    )]
+    #[case::empty_host_after_user("clone ssh://git@/home/git/repo.git", "clone ssh://git@REDACTED")]
     #[case::url_path_with_system_folder_is_kept(
         "image https://example.com/app/tmp/cat.png returned 404",
         "image https://example.com/app/tmp/cat.png returned 404"

@@ -243,6 +243,13 @@ def test_diagnostic_redaction_policy_matches_across_backends(monkeypatch: pytest
             "read /data/date=2026-01-01REDACTED",
             id="folder_after_an_unmatched_segment",
         ),
+        pytest.param("loaded file://tmp/model.bin", "loaded file:/REDACTED", id="file_url_with_a_folder_as_host"),
+        pytest.param("open C://Users/alice/app.py failed", "open C:/REDACTED failed", id="drive_letter_scheme"),
+        pytest.param("sock unix://var/run/docker.sock", "sock unix:/REDACTED", id="folder_as_host"),
+        pytest.param(
+            "src file://localhost/home/alice/app.py", "src file://localhostREDACTED", id="file_url_on_localhost"
+        ),
+        pytest.param("clone ssh://git@/home/git/repo.git", "clone ssh://git@REDACTED", id="empty_host_after_user"),
         pytest.param(
             "image https://example.com/app/tmp/cat.png returned 404",
             "image https://example.com/app/tmp/cat.png returned 404",
