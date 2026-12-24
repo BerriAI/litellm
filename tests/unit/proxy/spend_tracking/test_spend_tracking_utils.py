@@ -5147,6 +5147,14 @@ def _chained_traceback(cause_message: str) -> str:
             '{"input": "it says ... [truncated 5 characters] here", "model": "m"}',
             '{"input": "REDACTED_BY_LITELM", "model": "m"}',
         ),
+        (
+            '{"input": "pasted ... [truncated 120 characters] then secret tail' + NO_FALLBACK_LINE,
+            '{"input": "REDACTED_BY_LITELM"' + NO_FALLBACK_LINE,
+        ),
+        (
+            '{"input": "pasted ... [truncated 120 characters] then secret tail',
+            '{"input": "REDACTED_BY_LITELM"',
+        ),
     ],
     ids=[
         "string_before_the_router_line",
@@ -5161,6 +5169,8 @@ def _chained_traceback(cause_message: str) -> str:
         "string_before_a_chained_traceback",
         "string_before_the_router_truncation_note",
         "complete_string_quoting_the_truncation_note",
+        "cut_string_quoting_the_truncation_note_before_the_router_line",
+        "cut_string_quoting_the_truncation_note_runs_to_the_end",
     ],
 )
 def test_redact_prompt_leaks_ends_a_cut_off_value_where_litellm_adds_text(error_text: str, redacted: str) -> None:

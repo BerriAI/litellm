@@ -45,7 +45,7 @@ _LITELLM_ADDED_LINE: Final = re.compile(
     + r"|\n\n(?:The above exception was the direct cause of the following exception"
     + r"|During handling of the above exception, another exception occurred):\n"
 )
-_TRUNCATED_DETAIL_NOTE: Final = re.compile(r"\.\.\. \[truncated \d+ characters\]")
+_TRUNCATED_DETAIL_NOTE: Final = re.compile(r"\.\.\. \[truncated \d+ characters\]\Z")
 
 
 def _backslashes(count: int) -> str:
@@ -167,8 +167,8 @@ def _backslash_run(text: str, position: int) -> int:
 
 
 def _cut_off_end(text: str, start: int, limit: int) -> int:
-    notes: Final = tuple(note.start() for note in _TRUNCATED_DETAIL_NOTE.finditer(text, start, limit))
-    return notes[-1] if notes else limit
+    note: Final = _TRUNCATED_DETAIL_NOTE.search(text, start, limit)
+    return limit if note is None else note.start()
 
 
 def _bracket_value_end(text: str, start: int, opening: str, skip: re.Pattern[str], limit: int) -> int:

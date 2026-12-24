@@ -34,7 +34,7 @@ static LITELLM_ADDED_LINE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("litellm added line pattern compiles")
 });
 static TRUNCATED_DETAIL_NOTE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\.\.\. \[truncated \d+ characters\]")
+    Regex::new(r"\.\.\. \[truncated \d+ characters\]\z")
         .expect("truncated detail note pattern compiles")
 });
 static TRUNCATION_MARKER: LazyLock<Regex> = LazyLock::new(|| {
@@ -144,8 +144,7 @@ fn bracket_end(text: &[u8], start: usize, opening: u8, quoting: Quoting) -> Opti
 
 fn cut_off_end(text: &str, start: usize, limit: usize) -> usize {
     TRUNCATED_DETAIL_NOTE
-        .find_iter(&text[start..limit])
-        .last()
+        .find(&text[start..limit])
         .map_or(limit, |note| start + note.start())
 }
 
@@ -206,8 +205,9 @@ fn redaction(quoting: Quoting) -> String {
 /// quoted or backslash-escaped at any depth) and after `input_value=` or `content=` redacted in place.
 /// A quoted value runs to its closing quote, and a quote followed by a letter, digit or underscore
 /// only closes a backslash-escaped value on its own line. A value that never closes was cut off, so it
-/// runs to the router's truncation note, else to the next line LiteLLM or Python added (the router's
-/// `LiteLLM: model group` line, a chained traceback's separator), else to the end of the text.
+/// runs to the next line LiteLLM or Python added (the router's `LiteLLM: model group` line, a chained
+/// traceback's separator), else to the end of the text, stopping at the router's truncation note when
+/// that note sits right before it.
 pub(crate) fn redact_prompt_leaks_in_error_string(text: &str) -> String {
     let added_lines: Vec<usize> = LITELLM_ADDED_LINE
         .find_iter(text)
@@ -529,6 +529,14 @@ mod tests {
     #[case::complete_string_quoting_the_truncation_note(
         "{\"input\": \"it says ... [truncated 5 characters] here\", \"model\": \"m\"}",
         "{\"input\": \"REDACTED_BY_LITELM\", \"model\": \"m\"}"
+    )]
+    #[case::cut_string_quoting_the_truncation_note_before_the_router_line(
+        "{\"input\": \"pasted ... [truncated 120 characters] then secret tail\n\nLiteLLM: model group 'm' failed with the error above. No fallback was attempted.",
+        "{\"input\": \"REDACTED_BY_LITELM\"\n\nLiteLLM: model group 'm' failed with the error above. No fallback was attempted."
+    )]
+    #[case::cut_string_quoting_the_truncation_note_runs_to_the_end(
+        "{\"input\": \"pasted ... [truncated 120 characters] then secret tail",
+        "{\"input\": \"REDACTED_BY_LITELM\""
     )]
     fn ends_a_cut_off_value_where_litellm_adds_text(#[case] text: &str, #[case] redacted: &str) {
         assert_eq!(redact_prompt_leaks_in_error_string(text), redacted);
