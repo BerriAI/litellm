@@ -463,6 +463,50 @@ def test_working_endpoint_lists_through_the_endpoint_only_with_regional_fallback
     assert set(_hosts(handler)) == {VPC_ENDPOINT_HOST}
 
 
+def test_endpoint_listing_nothing_is_reported_with_regional_fallback_off() -> None:
+    handler: Final = Mock(
+        wraps=_endpoint_answering(
+            lambda request: httpx.Response(200, json={"modelSummaries": [], "inferenceProfileSummaries": []})
+        )
+    )
+
+    with pytest.raises(BedrockError, match=f"{VPC_ENDPOINT_HOST} listed no models"):
+        _bedrock(handler).discover_models(
+            _deployment(control_plane_endpoint=f"https://{VPC_ENDPOINT_HOST}", regional_fallback=False)
+        )
+    assert set(_hosts(handler)) == {VPC_ENDPOINT_HOST}
+
+
+@pytest.mark.parametrize(
+    "unvalidated_setting",
+    ["false", "False", "0", "off", 0, "not-a-boolean"],
+    ids=["false", "False", "zero-string", "off", "zero", "unparseable"],
+)
+def test_regional_fallback_setting_copied_unvalidated_from_a_credential_still_turns_the_fallback_off(
+    unvalidated_setting: object,
+) -> None:
+    handler: Final = Mock(wraps=_endpoint_answering(_forbidden))
+    deployment: Final = {
+        **_deployment(control_plane_endpoint=f"https://{VPC_ENDPOINT_HOST}"),
+        "aws_bedrock_control_plane_regional_fallback": unvalidated_setting,
+    }
+
+    assert _listed_or_nothing(_bedrock(handler), deployment) == []
+    assert set(_hosts(handler)) == {VPC_ENDPOINT_HOST}
+
+
+@pytest.mark.parametrize("unvalidated_setting", ["true", "1", True], ids=["true", "one-string", "bool"])
+def test_regional_fallback_setting_copied_unvalidated_as_true_keeps_the_fallback(unvalidated_setting: object) -> None:
+    handler: Final = Mock(wraps=_endpoint_answering(_forbidden))
+    deployment: Final = {
+        **_deployment(control_plane_endpoint=f"https://{VPC_ENDPOINT_HOST}"),
+        "aws_bedrock_control_plane_regional_fallback": unvalidated_setting,
+    }
+
+    assert _bedrock(handler).discover_models(deployment) == EXPECTED_MODELS
+    assert set(_hosts(handler)) == {VPC_ENDPOINT_HOST, REGIONAL_HOST}
+
+
 @pytest.mark.parametrize("api_key", [None, BEARER_TOKEN], ids=["sigv4", "bedrock-api-key"])
 def test_regional_fallback_off_without_an_endpoint_lists_through_the_regional_host(api_key: str | None) -> None:
     regional: Final = Mock(wraps=_control_plane(bearer_token=api_key))
