@@ -614,6 +614,7 @@ from litellm.proxy.common_utils.anthropic_error_payload import (
     anthropic_error_json_response,
     anthropic_internal_server_error_response,
     anthropic_validation_error_response,
+    keeps_raised_http_status,
     uses_anthropic_error_envelope,
 )
 from litellm.proxy.common_utils.cache_invalidation_pubsub import publish_cache_invalidation
@@ -2795,7 +2796,10 @@ async def otlp_http_exception_handler(connection: Request | WebSocket, exc: Star
         _close_dangling_otel_server_span(connection, exc.status_code, exc=exc)
         return response
     if uses_anthropic_error_envelope(connection):
-        return anthropic_error_json_response(proxy_exception_from_http_exception(exc, headers), connection)
+        return anthropic_error_json_response(
+            proxy_exception_from_http_exception(exc, headers, keep_status=keeps_raised_http_status(connection)),
+            connection,
+        )
     return await http_exception_handler(connection, StarletteHTTPException(exc.status_code, exc.detail, headers))
 
 

@@ -1164,6 +1164,18 @@ async def test_a_missing_model_looked_up_by_an_anthropic_client_answers_the_anth
 
 
 @pytest.mark.asyncio
+async def test_a_model_lookup_refusal_keeps_its_raised_status_whatever_its_message_says() -> None:
+    message: Final = "The model `No deployments available` does not exist or is not accessible"
+    request: Final = _make_request(path="/v1/models/No deployments available", headers=_ANTHROPIC_VERSION)
+
+    response: Final = await otlp_http_exception_handler(request, HTTPException(404, message))
+
+    assert response is not None
+    assert response.status_code == 404
+    assert json.loads(bytes(response.body)) == {"type": "error", "error": {"type": "not_found_error", "message": message}}
+
+
+@pytest.mark.asyncio
 async def test_a_skill_search_refusal_to_an_anthropic_client_reads_its_reason_and_keeps_its_error_code() -> None:
     detail: Final = {"error": "skill_search_not_configured", "message": "Skill search needs an embedding model"}
     request: Final = _make_request(path="/v1/skills", headers=_ANTHROPIC_VERSION)

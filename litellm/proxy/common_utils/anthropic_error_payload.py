@@ -62,12 +62,16 @@ def _is_litellm_skill_archive(route: str) -> bool:
     return LITELLM_SKILL_ARCHIVE_ROUTE.fullmatch(route) is not None
 
 
-def _answers_model_denial_as_not_found(route: str) -> bool:
+def _is_messages_or_model_list_route(route: str) -> bool:
     return (
         route in ANTHROPIC_MESSAGES_ROUTES
         or route.startswith(ANTHROPIC_PASS_THROUGH_PREFIX)
         or route in ANTHROPIC_MODEL_ROUTES
     )
+
+
+def keeps_raised_http_status(request: Request) -> bool:
+    return not _is_messages_or_model_list_route(get_request_route(request))
 
 
 def uses_anthropic_error_envelope(request: Request) -> bool:
@@ -197,7 +201,7 @@ def anthropic_error_json_response(exc: ProxyException, request: Request) -> JSON
         exc,
         request,
         anthropic_error_content,
-        model_denial_as_not_found=_answers_model_denial_as_not_found(get_request_route(request)),
+        model_denial_as_not_found=_is_messages_or_model_list_route(get_request_route(request)),
     )
 
 
