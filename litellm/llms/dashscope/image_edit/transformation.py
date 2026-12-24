@@ -76,6 +76,13 @@ def _image_references(references: object, model: str, drop_params: bool) -> tupl
     )
 
 
+def _requested_images(references: object, model: str, drop_params: bool) -> Mapping[str, object]:
+    if not drop_params:
+        return {} if references is None else {JSON_IMAGES_PARAM: references}
+    sendable: Final = _image_references(references, model, drop_params=True)
+    return {JSON_IMAGES_PARAM: sendable} if sendable else {}
+
+
 def _dashscope_size(size: object) -> object:
     if not isinstance(size, str):
         return size
@@ -106,14 +113,13 @@ class DashScopeImageEditConfig(BaseImageEditConfig):
         model: str,
         drop_params: bool,
     ) -> dict[str, object]:  # mutable-ok: mirrors override contract
-        references: Final = _image_references(image_edit_optional_params.get(JSON_IMAGES_PARAM), model, drop_params)
         return {
             **{
                 key: _dashscope_size(value) if key == "size" else value
                 for key, value in image_edit_optional_params.items()
                 if key in DASHSCOPE_IMAGE_EDIT_PARAMS and key != JSON_IMAGES_PARAM
             },
-            **({JSON_IMAGES_PARAM: references} if references else {}),
+            **_requested_images(image_edit_optional_params.get(JSON_IMAGES_PARAM), model, drop_params),
         }
 
     @override
