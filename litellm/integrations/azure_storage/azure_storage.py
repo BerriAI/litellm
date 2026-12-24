@@ -412,8 +412,16 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         if not failed:
             self.log_queue[len(batch) : len(batch)] = waiting
             return
-        self._hold(len(batch), (*due[len(attempts) :], *waiting, *failed))
-        raise RuntimeError(f"{len(failed)} uploads failed, {len(batch) - len(attempts) + len(failed)} logs stay queued")
+        retried: Final = tuple(item for item in failed if item.retry_at >= now)
+        if len(retried) < len(failed):
+            verbose_logger.warning(
+                "AzureBlobStorageLogger - gave up on %s logs after an hour of failed uploads",
+                len(failed) - len(retried),
+            )
+        self._hold(len(batch), (*waiting, *retried, *due[len(attempts) :]))
+        raise RuntimeError(
+            f"{len(failed)} uploads failed, {len(batch) - len(attempts) + len(retried)} logs stay queued"
+        )
 
     def _hold(self, batch_size: int, held: Sequence[AzureStorageLogQueueItem]) -> None:
         self.log_queue[:batch_size] = held[-_MAX_LOGS_HELD_FOR_RETRY:]
@@ -424,8 +432,9 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             )
 
     async def _upload_or_keep(self, item: AzureStorageLogQueueItem) -> AzureStorageLogQueueItem | None:
-        """None once the log is uploaded, or given up on after an hour of failed retries. A log whose upload failed
-        comes back holding the date folder it was sent to, so a retry on a later day writes the same file again"""
+        """None once the log is uploaded. A log whose upload failed comes back holding the date folder it was sent
+        to, so a retry on a later day writes the same file again, and the time of its next retry, which is in the
+        past once the log has failed for an hour"""
         attempt: Final = replace(item, date_folder=item.date_folder or _date_folder())
         try:
             await self.async_upload_payload_to_azure_blob_storage(
@@ -437,10 +446,8 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         except Exception:  # noqa: BLE001  # whatever failed the upload, the log is kept for the next flush
             now: Final = self._clock()
             first_failed_at: Final = now if item.first_failed_at is None else item.first_failed_at
-            if now - first_failed_at <= _MAX_RETRY_AGE_SECONDS:
-                retry_at: Final = min(2 * now - first_failed_at, first_failed_at + _MAX_RETRY_AGE_SECONDS)
-                return replace(attempt, first_failed_at=first_failed_at, retry_at=retry_at)
-            verbose_logger.warning("AzureBlobStorageLogger - gave up on %s after an hour of retries", item.file_name)
+            retry_at: Final = min(2 * now - first_failed_at, first_failed_at + _MAX_RETRY_AGE_SECONDS)
+            return replace(attempt, first_failed_at=first_failed_at, retry_at=retry_at)
         return None
 
     async def async_upload_payload_to_azure_blob_storage(

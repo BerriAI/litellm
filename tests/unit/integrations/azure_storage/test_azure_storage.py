@@ -13,6 +13,8 @@ from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+from dataclasses import replace
+
 import pytest
 
 import litellm
@@ -1194,7 +1196,21 @@ async def test_storage_outage_stops_the_flush_after_a_few_failed_uploads_and_hol
     await logger.flush_queue()
 
     assert _file_names(store.created) == ["chatcmpl-0.json", "chatcmpl-1.json", "chatcmpl-2.json"]
-    assert [item.payload["id"] for item in logger.log_queue] == [*payload_ids[5:], *payload_ids[:3]]
+    assert [item.payload["id"] for item in logger.log_queue] == list(payload_ids[2:])
+
+
+@pytest.mark.asyncio
+async def test_logs_given_up_on_after_an_hour_still_stop_the_flush_after_three_failed_uploads(data_lake):
+    logger: Final = AzureBlobStorageLogger(clock=lambda: 4_000.0)
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    payload_ids: Final = tuple(f"chatcmpl-{number}" for number in range(5))
+    data_lake.busy_once.extend(f"{payload_id}.json" for payload_id in payload_ids)
+    logger.log_queue.extend(replace(_queued_log(*event), first_failed_at=0.0) for event in _chat_events(*payload_ids))
+
+    await logger.flush_queue()
+
+    assert _file_names(data_lake.created) == ["chatcmpl-0.json", "chatcmpl-1.json", "chatcmpl-2.json"]
+    assert [item.payload["id"] for item in logger.log_queue] == ["chatcmpl-3", "chatcmpl-4"]
 
 
 @pytest.mark.asyncio
