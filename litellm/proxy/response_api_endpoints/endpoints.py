@@ -62,6 +62,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response, requests_background
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.litellm_core_utils.socket_logging import collect_socket_logging
 from litellm.litellm_core_utils.token_counter import usage_tokenizer_model
 from litellm.litellm_core_utils.tool_fields import TOOL_FIELDS, first_validation_error
@@ -2346,6 +2347,18 @@ def _responses_ws_failure_frame(failure: Exception) -> str:
     return responses_ws_error_frame(status, responses_ws_error_type(status), proxy_exception.message)
 
 
+async def _caller_model_group_alias_target(model: str, user_api_key_dict: UserAPIKeyAuth) -> str:
+    from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_config, proxy_logging_obj
+
+    if llm_router is None:
+        return model
+    settings: Final = await proxy_config.get_hierarchical_router_settings(
+        user_api_key_dict=user_api_key_dict, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
+    )
+    aliases: Final = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
+    return resolve_model_group_alias(aliases, model) or model
+
+
 async def _enforce_responses_ws_first_frame_model_auth(
     request: Request,
     model: str,
@@ -2948,9 +2961,10 @@ async def _responses_websocket_session(
     if result is None:
         return
     resolved_model, first_message = result
+    routed_model: Final = await _caller_model_group_alias_target(resolved_model, user_api_key_dict)
 
     data: dict[str, object] = {
-        "model": resolved_model,
+        "model": routed_model,
         "websocket": websocket,
         "first_message": first_message,
     }
@@ -2967,7 +2981,7 @@ async def _responses_websocket_session(
     request: Final = Request(scope=scope)
     request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage
 
-    _body_bytes: Final = json.dumps({"model": resolved_model}).encode()
+    _body_bytes: Final = json.dumps({"model": routed_model}).encode()
 
     async def return_body():
         return _body_bytes
@@ -2980,7 +2994,7 @@ async def _responses_websocket_session(
         if not model:
             await _enforce_responses_ws_first_frame_model_auth(
                 request=request,
-                model=resolved_model,
+                model=routed_model,
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
             )
@@ -3036,6 +3050,7 @@ async def _responses_websocket_session(
             data, user_api_key_dict, proxy_logging_obj, refused_turns.add
         ),
         responses_ws_on_unfinished_turn=unfinished_turn.set,
+        responses_ws_socket_model_names=(resolved_model,),
         **_routing_hints_from_first_ws_frame(first_message),
     )
 

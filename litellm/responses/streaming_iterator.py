@@ -4216,6 +4216,7 @@ class ManagedResponsesWebSocketHandler:
         guardrail_callbacks: Sequence[PresidioGuardrailCallback] | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
         token_limits: ResponsesWsTokenLimits | None = None,
+        socket_model_names: tuple[str, ...] = (),
         **kwargs: object,
     ) -> None:
         self.websocket = websocket
@@ -4228,6 +4229,9 @@ class ManagedResponsesWebSocketHandler:
         self.user_api_key_dict = user_api_key_dict
         self.litellm_metadata: Mapping[str, object] = litellm_metadata or {}
         self.model_group: str | None = _connection_model_group(self.litellm_metadata)
+        self._connection_aliases: frozenset[str] = frozenset(
+            name for name in (self.model_group, *socket_model_names) if name
+        )
         self.api_key = api_key
         self.api_base = api_base
         self.timeout = timeout
@@ -4805,13 +4809,9 @@ class ManagedResponsesWebSocketHandler:
         call_kwargs: Final = self._build_base_call_kwargs(_load_json_object(guarded.frame))
         call_kwargs["stream"] = True
 
-        # A frame that repeats the connection's public alias (model_group) must
-        # reuse the router-resolved self.model; passing the alias raw to
-        # litellm.aresponses fails in get_llm_provider. A genuinely different
-        # provider-prefixed per-frame model is still honored.
         requested_model: Final[str | None] = _optional_str(call_kwargs.pop("model", None))
         model: Final[str] = (
-            self.model if requested_model is None or requested_model == self.model_group else requested_model
+            self.model if requested_model is None or requested_model in self._connection_aliases else requested_model
         )
 
         previous_response_id: Final[str | None] = _optional_str(call_kwargs.pop("previous_response_id", None))
