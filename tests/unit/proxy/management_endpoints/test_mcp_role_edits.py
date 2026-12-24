@@ -108,7 +108,7 @@ def test_require_names_what_is_missing() -> None:
     [
         UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
         UserAPIKeyAuth(user_id="u", user_role=LitellmUserRoles.INTERNAL_USER),
-        _holder(Permission.MCP_SERVER_READ, CONNECTION),
+        _holder(Permission.MCP_SERVER_READ, Permission.MCP_SERVER_CREATE),
     ],
     ids=["admin", "no-role", "no-edit-permission-used-here"],
 )
@@ -121,7 +121,11 @@ async def test_without_a_role_to_use_nothing_is_read(caller: UserAPIKeyAuth, rea
     [
         ({"rpm": 1}, "Your roles do not include this. Missing: mcp.server.limits.update"),
         ({"description": "d", "rpm": 1}, "Your roles do not include this. Missing: mcp.server.limits.update"),
-        ({"dcr_bridge": True}, ADMIN_ONLY),
+        ({"dcr_bridge": True}, "Only a proxy admin can change dcr_bridge. No role includes it."),
+        (
+            {"url": "https://example.com", "transport": "http", "rpm": 1},
+            "Only a proxy admin can change transport, url. No role includes it.",
+        ),
     ],
 )
 async def test_a_refusal_by_name_is_given_before_anything_stored_is_read(
@@ -347,3 +351,23 @@ def test_the_answer_does_not_tell_what_the_caller_cannot_read(
     assert isinstance(first, frozenset) == isinstance(second, frozenset)
     if not isinstance(first, frozenset):
         assert first == second
+
+
+async def test_the_kind_of_server_is_judged_before_the_save_and_again_at_it(
+    database: _Database, reads: list[LiteLLM_MCPServerTable | None]
+) -> None:
+    caller: Final = _holder(CONNECTION)
+    sent: Final = UpdateMCPServerRequest(server_id="s", timeout=9)
+    fields: Final = frozenset(sent.fields_set())
+    own: Final = _stored(transport="stdio", command="python")
+    remote: Final = _stored()
+    reads.extend((own, remote))
+
+    with pytest.raises(HTTPException) as before_the_save:
+        await prepare_role_edit(database, sent, fields, caller, _reader(caller, False))
+    edit: Final = await prepare_role_edit(database, sent, fields, caller, _reader(caller, False))
+    assert edit is not None
+    with pytest.raises(HTTPException) as at_the_save:
+        edit.check(own, own)
+
+    assert [before_the_save.value.status_code, at_the_save.value.status_code] == [403, 403]

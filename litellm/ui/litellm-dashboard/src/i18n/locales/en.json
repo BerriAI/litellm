@@ -740,6 +740,10 @@
       "missing": "No longer listed",
       "refresh": "Refresh",
       "sync": "Sync",
+      "pause": "Pause",
+      "resume": "Resume",
+      "stopScanning": "Stop scanning",
+      "resumeScanning": "Resume scanning",
       "next": "Next",
       "agent": "Agent",
       "registration": "LiteLLM registration",
@@ -795,6 +799,8 @@
         "invalid_input": "Invalid request. Refresh to start over.",
         "scanning_stopped": "Scanning is stopped.",
         "source_inactive": "This source is not active.",
+        "source_changed": "This source changed. Check its status before you continue.",
+        "credential": "The saved credential is missing or can't be used.",
         "unknown_source": "Unknown source. Refresh to see all sources.",
         "inventory_changed": "Inventory changed. Refresh to continue.",
         "unavailable": "Discovery unavailable. Refresh to retry."
@@ -5368,11 +5374,15 @@
         "unattributed": "Per-router records differ from recorded savings by {{amount}}, for example history from before per-router tracking, so the baseline comparison is unavailable",
         "actualSpend": {
           "label": "Actual auto-router spend",
-          "tooltip": "Auto-routed spend in the range, including classification costs, for complexity and Switchyard routers. Adaptive and quality routers are excluded. Baseline is this spend plus recorded savings."
+          "tooltip": "Auto-routed spend in the range, including classification costs, for complexity and Switchyard routers. Adaptive and quality routers are excluded. Baseline is the spend on compared requests plus recorded savings."
         },
         "llmSpend": "LLM spend",
         "classificationCost": "Classification cost",
         "breakdownUnavailable": "Breakdown unavailable because some usage predates classification-cost tracking.",
+        "comparedSpend": {
+          "label": "Spend on compared requests",
+          "tooltip": "Requests with no savings estimate count toward actual spend but not toward the comparison. Baseline is this spend plus recorded savings."
+        },
         "baselineSpend": "Estimated baseline spend"
       },
       "caching": {
@@ -5398,7 +5408,7 @@
         "loading": "Loading auto-router usage...",
         "forbidden": "Auto-router usage is visible to proxy admin roles only",
         "unavailable": "Auto-router usage is unavailable right now",
-        "savingsNote": "Savings and spend count requests on the selected UTC days. Actual spend covers every request on complexity and Switchyard routers, including LLM classification cost. Baseline is actual spend plus recorded savings, so savings can be zero or negative.",
+        "savingsNote": "Savings and spend count requests on the selected UTC days. Actual spend covers every request on complexity and Switchyard routers, including LLM classification cost. Baseline is the spend on compared requests plus recorded savings, so savings can be zero or negative.",
         "sessionNote": "Session metrics cover every session that overlaps the range, including its turns outside the range."
       },
       "metrics": {
@@ -21072,10 +21082,12 @@
       "addSubmit": "Add Credential"
     },
     "userConnectionsPanel": {
-      "disconnected": "GitHub Copilot disconnected",
-      "disconnectFailed": "Failed to disconnect GitHub Copilot",
+      "claudeConnected": "Linked to Claude Code",
+      "claudeConnect": "Run lite credentials connect --claude-code with this credential name in your terminal.",
+      "disconnected": "Account disconnected",
+      "disconnectFailed": "Failed to disconnect account",
       "title": "Your connections",
-      "description": "Credentials that use your own account. Connect once, and your requests to models on that credential use your own access.",
+      "description": "Manage connections for your own account. Claude Code keeps its login on your device.",
       "credential": "Credential",
       "provider": "Provider",
       "status": "Status",

@@ -1404,6 +1404,51 @@ def test_a_bedrock_tool_result_status_override_stays_on_its_own_deployment(
         )
     finally:
         router.retire()
+
+
+@pytest.mark.parametrize(
+    ("catalog_flag", "sibling_flag", "shared_flag"),
+    ((True, False, True), (None, True, True)),
+    ids=("false-keeps-catalog-true", "true-reaches-shared"),
+)
+def test_a_sibling_thinking_binding_flag_reaches_the_shared_key_only_as_true(
+    catalog_flag: bool | None, sibling_flag: bool, shared_flag: bool
+) -> None:
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+    backend_model: Final = "anthropic/binding-isolation-check"
+    catalog_row: Final = {
+        "litellm_provider": "anthropic",
+        "mode": "chat",
+        **({} if catalog_flag is None else {"supports_thinking_block_binding": catalog_flag}),
+    }
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("unflagged-id", "sibling-id", backend_model)
+    }
+    litellm.model_cost[backend_model] = catalog_row
+    publish(litellm.model_cost)
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "binding-isolation",
+                    "litellm_params": {"model": backend_model},
+                    "model_info": {"id": "unflagged-id"},
+                },
+                {
+                    "model_name": "binding-isolation",
+                    "litellm_params": {"model": backend_model},
+                    "model_info": {"id": "sibling-id", "supports_thinking_block_binding": sibling_flag},
+                },
+            ],
+        )
+
+        assert (
+            AnthropicModelInfo.supports_model_capability(backend_model, "supports_thinking_block_binding", "anthropic")
+            is shared_flag
+        )
+        assert litellm.model_cost["sibling-id"]["supports_thinking_block_binding"] is sibling_flag
+    finally:
         _restore_model_cost_entries(model_keys)
 
 

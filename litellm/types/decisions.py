@@ -798,6 +798,8 @@ class DecisionsIRRequest:
     videos: tuple[DecisionsVideo, ...] = ()
     documents: tuple[DecisionsDocument, ...] = ()
     drop_params: bool = False
+    google_request: Mapping[str, object] | None = None
+    google_route: bool = False
     dropped_image_positions: frozenset[int] = frozenset()
     provider_fields: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
 

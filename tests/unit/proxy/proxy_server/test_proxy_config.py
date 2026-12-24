@@ -7709,6 +7709,40 @@ async def test_ProxyConfig__update_general_settings_reschedules_after_retention_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_webhook", "alerted_webhook"),
+    [
+        ("os.environ/UNSET_EXCEPTIONS_WEBHOOK", "https://chat.example.com/hooks/default"),
+        (5, "https://chat.example.com/hooks/default"),
+        (["https://chat.example.com/hooks/listed", 5], "https://chat.example.com/hooks/listed"),
+    ],
+    ids=["unset-env-reference", "number", "list-with-a-number"],
+)
+async def test_ProxyConfig__update_general_settings_applies_later_settings_past_an_unusable_stored_webhook(
+    monkeypatch: pytest.MonkeyPatch, stored_webhook: JsonValue, alerted_webhook: str
+) -> None:
+    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+    from litellm.proxy import proxy_server
+    from litellm.types.integrations.slack_alerting import AlertType
+
+    monkeypatch.delenv("UNSET_EXCEPTIONS_WEBHOOK", raising=False)
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://chat.example.com/hooks/default")
+    pc: Final = ProxyConfig()
+    slack_alerting: Final = SlackAlerting(alerting=["slack"])
+    slack_alerting.update_values(alert_to_webhook_url={AlertType.llm_exceptions: "https://chat.example.com/hooks/old"})
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "slack_alerting_instance", slack_alerting)
+    monkeypatch.setattr(pc, "_reschedule_spend_log_cleanup_job", AsyncMock())
+
+    await pc._update_general_settings(
+        {"alert_to_webhook_url": {"llm_exceptions": stored_webhook}, "store_prompts_in_spend_logs": "true"}
+    )
+
+    assert pc.settings.get("store_prompts_in_spend_logs") is True
+    assert slack_alerting._slack_webhook_url(AlertType.llm_exceptions) == alerted_webhook
+
+
+@pytest.mark.asyncio
 async def test_ProxyConfig__update_general_settings_dispatches_every_side_effect_handler(monkeypatch):
     pc = ProxyConfig()
     handlers: Final = (
