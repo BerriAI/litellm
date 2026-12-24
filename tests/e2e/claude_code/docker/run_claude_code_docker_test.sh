@@ -62,6 +62,11 @@ if ! docker compose version >/dev/null 2>&1; then
   exit 1
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3 is required"
+  exit 1
+fi
+
 is_port_available() {
   python3 - "$1" <<'PY'
 import socket
@@ -106,11 +111,11 @@ model_list:
 
 general_settings:
   forward_client_headers_to_llm_api: true
+  master_key: "${LITELLM_MASTER_KEY}"
 
 litellm_settings:
   drop_params: true
   modify_params: true
-  master_key: "${LITELLM_MASTER_KEY}"
 EOF
 
 export ANTHROPIC_API_KEY
@@ -138,7 +143,8 @@ docker compose -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" up -d postgres 
 echo "[2/5] Waiting for LiteLLM readiness at ${PROXY_URL}..."
 READY=0
 for _ in $(seq 1 "${STARTUP_TIMEOUT_S}"); do
-  if curl -fsS -H "Authorization: Bearer ${LITELLM_MASTER_KEY}" "${PROXY_URL}/v1/models" >/dev/null 2>&1; then
+  if curl -fsS --connect-timeout 5 --max-time 15 \
+      -H "Authorization: Bearer ${LITELLM_MASTER_KEY}" "${PROXY_URL}/v1/models" >/dev/null 2>&1; then
     READY=1
     break
   fi
@@ -152,10 +158,43 @@ if [[ "${READY}" != "1" ]]; then
 fi
 
 echo "[3/5] Checking configured model..."
-curl -fsS -H "Authorization: Bearer ${LITELLM_MASTER_KEY}" "${PROXY_URL}/v1/models" | grep -q "\"${MODEL_NAME}\""
+curl -fsS --connect-timeout 5 --max-time 20 \
+  -H "Authorization: Bearer ${LITELLM_MASTER_KEY}" "${PROXY_URL}/v1/models" | grep -q "\"${MODEL_NAME}\""
 
-echo "[4/5] Running Claude Code in an isolated non-root container..."
-docker compose -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" run --rm claude-code
+echo "[4/5] Running back-to-back Claude Code requests in an isolated non-root container..."
+FIRST_RESPONSE="$(
+docker compose -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" run --rm \
+  -e CLAUDE_CODE_PROMPT="Respond with exactly this text and nothing else: Hello from LiteLLM Claude Code request one." \
+  -e CLAUDE_CODE_OUTPUT_FILE="/tmp/claude-output-1.txt" \
+  claude-code
+)"
+
+SECOND_RESPONSE="$(
+docker compose -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" run --rm \
+  -e CLAUDE_CODE_PROMPT="Respond with exactly this text and nothing else: Hello from LiteLLM Claude Code request two." \
+  -e CLAUDE_CODE_OUTPUT_FILE="/tmp/claude-output-2.txt" \
+  claude-code
+)"
+
+[[ -n "${FIRST_RESPONSE}" ]] || {
+  echo "First Claude Code request produced no response output."
+  exit 1
+}
+[[ -n "${SECOND_RESPONSE}" ]] || {
+  echo "Second Claude Code request produced no response output."
+  exit 1
+}
+
+printf '%s\n' "${FIRST_RESPONSE}" | grep -qi "request one" || {
+  echo "First Claude Code response did not contain expected content."
+  printf '%s\n' "${FIRST_RESPONSE}" | sed -n '1,40p'
+  exit 1
+}
+printf '%s\n' "${SECOND_RESPONSE}" | grep -qi "request two" || {
+  echo "Second Claude Code response did not contain expected content."
+  printf '%s\n' "${SECOND_RESPONSE}" | sed -n '1,40p'
+  exit 1
+}
 
 echo "[5/5] Verifying LiteLLM request headers on Anthropic messages endpoint..."
 REQUEST_BODY="$(python3 - "${MODEL_NAME}" <<'PY'
@@ -179,7 +218,7 @@ print(
 PY
 )"
 
-curl -fsS -D "${HEADERS_FILE}" -o "${BODY_FILE}" \
+curl -fsS --connect-timeout 5 --max-time 30 -D "${HEADERS_FILE}" -o "${BODY_FILE}" \
   -X POST "${PROXY_URL}/v1/messages" \
   -H "Authorization: Bearer ${LITELLM_MASTER_KEY}" \
   -H "Content-Type: application/json" \

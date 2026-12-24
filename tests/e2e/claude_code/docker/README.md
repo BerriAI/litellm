@@ -10,7 +10,7 @@ This V0 test validates the customer-critical Claude Code -> LiteLLM -> Anthropic
 - Runs Claude Code as a non-root user with only the LiteLLM proxy key.
 - Points Claude Code at LiteLLM via `ANTHROPIC_BASE_URL`.
 - Verifies the configured Anthropic model is visible from `/v1/models`.
-- Sends a real Claude Code prompt through LiteLLM.
+- Sends back-to-back Claude Code prompts through LiteLLM and validates both responses.
 - Sends a direct Anthropic Messages API request through LiteLLM and checks proxy response headers:
   - `x-litellm-call-id`
   - `x-litellm-response-cost`
