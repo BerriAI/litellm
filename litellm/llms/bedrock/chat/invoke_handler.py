@@ -59,6 +59,7 @@ from litellm.types.utils import (
     ModelResponseStream,
     ServerToolUse,
     StreamingChoices,
+    UnreportedUsage,
     Usage,
 )
 from litellm.types.utils import GenericStreamingChunk as GChunk
@@ -900,6 +901,22 @@ class AWSEventStreamDecoder:
             for citation in citations
         )
 
+    def _converse_stream_usage(self, usage_block: ConverseTokenUsageBlock) -> Usage:
+        server_tool_use: Final = ServerToolUse(web_search_requests=1) if self._used_nova_grounding else None
+        usage: Final = converse_config.transform_usage(
+            usage_block,
+            thinking_ran=self._thinking_ran,
+            provider_reasoning_tokens=self._provider_reasoning_tokens,
+        )
+        # Bedrock ends a few streams per 1000 with all-zero usage that AWS still meters, so treat it as unreported
+        if not usage.prompt_tokens and not usage.completion_tokens:
+            return UnreportedUsage(
+                prompt_tokens=0, completion_tokens=0, total_tokens=0, server_tool_use=server_tool_use
+            )
+        if server_tool_use is not None:
+            usage.server_tool_use = server_tool_use
+        return usage
+
     def converse_chunk_parser(self, chunk_data: dict) -> ModelResponseStream:
         try:
             # Capture the conversationId from the first messageStart event
@@ -947,13 +964,7 @@ class AWSEventStreamDecoder:
                     chunk_data.get("additionalModelResponseFields")
                 )
             elif "usage" in chunk_data:
-                usage = converse_config.transform_usage(
-                    chunk_data.get("usage", {}),
-                    thinking_ran=self._thinking_ran,
-                    provider_reasoning_tokens=self._provider_reasoning_tokens,
-                )
-                if self._used_nova_grounding:
-                    usage.server_tool_use = ServerToolUse(web_search_requests=1)
+                usage = self._converse_stream_usage(chunk_data.get("usage", {}))
             if thinking_blocks:
                 self._thinking_ran = True
             self._streamed_content_length += len(text)
@@ -982,15 +993,18 @@ class AWSEventStreamDecoder:
                 ],
                 id=self.response_id,
                 model=self.model,
-                usage=usage,
+                usage=None if isinstance(usage, UnreportedUsage) else usage,
                 provider_specific_fields=model_response_provider_specific_fields,
+            )
+            parsed: Final = (
+                response.model_copy(update={"usage": usage}) if isinstance(usage, UnreportedUsage) else response
             )
 
             match chunk_data:
                 case {"serviceTier": {"type": str(tier)}} if tier:
-                    return _with_served_service_tier(response, tier)
+                    return _with_served_service_tier(parsed, tier)
                 case dict():
-                    return response
+                    return parsed
         except Exception as e:
             raise Exception(f"Received streaming error - {e}")
 
