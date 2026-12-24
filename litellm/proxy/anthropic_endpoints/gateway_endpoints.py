@@ -23,7 +23,7 @@ import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Annotated, Final
+from typing import Annotated, Final, TypeAlias
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
@@ -43,8 +43,15 @@ from litellm.proxy._types import (
     CLI_SSO_DEFAULT_TEAM_ID,
     LiteLLM_UserTable,
     LitellmUserRoles,
+    UserAPIKeyAuth,
 )
 from litellm.proxy.anthropic_endpoints.endpoints import anthropic_response, count_tokens
+from litellm.proxy.anthropic_endpoints.gateway_telemetry import (
+    OtlpRelay,
+    OtlpSignal,
+    post_otlp_export,
+    read_gateway_user,
+)
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _safe_set_request_parsed_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -537,21 +544,36 @@ async def _skip_otlp_body_parsing(request: Request) -> None:
 _OTLP_AUTHENTICATED: Final = (Depends(_skip_otlp_body_parsing), *_AUTHENTICATED)
 
 
-def _accept_otlp() -> Response:
+def _otlp_relay() -> OtlpRelay:
+    from litellm.proxy.proxy_server import proxy_config
+
+    return OtlpRelay(
+        destinations=proxy_config.claude_code_gateway.telemetry.forward_to,
+        lookup_user=read_gateway_user,
+        post=post_otlp_export,
+    )
+
+
+_OtlpCaller: TypeAlias = Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+_OtlpRelayDependency: TypeAlias = Annotated[OtlpRelay, Depends(_otlp_relay)]
+
+
+async def _accept_otlp(signal: OtlpSignal, request: Request, caller: UserAPIKeyAuth, relay: OtlpRelay) -> Response:
     ensure_gateway_enabled()
+    await relay.forward(signal, request, caller)
     return Response(status_code=200)
 
 
 @router.post("/v1/metrics", include_in_schema=False, dependencies=_OTLP_AUTHENTICATED)
-async def otlp_metrics() -> Response:
-    return _accept_otlp()
+async def otlp_metrics(request: Request, caller: _OtlpCaller, relay: _OtlpRelayDependency) -> Response:
+    return await _accept_otlp("metrics", request, caller, relay)
 
 
 @router.post("/v1/logs", include_in_schema=False, dependencies=_OTLP_AUTHENTICATED)
-async def otlp_logs() -> Response:
-    return _accept_otlp()
+async def otlp_logs(request: Request, caller: _OtlpCaller, relay: _OtlpRelayDependency) -> Response:
+    return await _accept_otlp("logs", request, caller, relay)
 
 
 @router.post("/v1/traces", include_in_schema=False, dependencies=_OTLP_AUTHENTICATED)
-async def otlp_traces() -> Response:
-    return _accept_otlp()
+async def otlp_traces(request: Request, caller: _OtlpCaller, relay: _OtlpRelayDependency) -> Response:
+    return await _accept_otlp("traces", request, caller, relay)

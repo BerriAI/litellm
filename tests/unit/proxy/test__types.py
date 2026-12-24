@@ -926,3 +926,73 @@ def test_config_update_keeps_the_request_parser_setting() -> None:
 
     settings: Final = ConfigGeneralSettings.model_validate({"parse_request_body_like_route": False})
     assert settings.model_dump(exclude_unset=True)["parse_request_body_like_route"] is False
+
+
+_CLAUDE_CODE_GATEWAY_TELEMETRY_YAML: Final = """
+general_settings:
+  enable_claude_code_gateway: true
+  claude_code_gateway:
+    telemetry:
+      forward_to:
+        - url: https://otel-collector.internal.example.com
+          headers:
+            Authorization: os.environ/OTLP_COLLECTOR_AUTH
+          logs: true
+        - url: http://metrics.internal.example.com:4318/otlp/
+"""
+
+
+def test_claude_code_gateway_telemetry_loads_from_yaml_and_forwards_only_metrics_unless_told_otherwise() -> None:
+    import yaml
+
+    from litellm.proxy._types import ClaudeCodeGatewaySettings, ClaudeCodeGatewayTelemetryDestination
+
+    loaded: Final = yaml.safe_load(_CLAUDE_CODE_GATEWAY_TELEMETRY_YAML)
+    settings: Final = ClaudeCodeGatewaySettings.model_validate(loaded["general_settings"]["claude_code_gateway"])
+
+    assert settings.telemetry.forward_to == (
+        ClaudeCodeGatewayTelemetryDestination(
+            url="https://otel-collector.internal.example.com",
+            headers={"Authorization": "os.environ/OTLP_COLLECTOR_AUTH"},
+            metrics=True,
+            logs=True,
+            traces=False,
+        ),
+        ClaudeCodeGatewayTelemetryDestination(
+            url="http://metrics.internal.example.com:4318/otlp/", headers={}, metrics=True, logs=False, traces=False
+        ),
+    )
+
+
+def test_claude_code_gateway_forwards_telemetry_nowhere_by_default() -> None:
+    from litellm.proxy._types import ClaudeCodeGatewaySettings
+
+    assert ClaudeCodeGatewaySettings.model_validate({}).telemetry.forward_to == ()
+    assert ClaudeCodeGatewaySettings.model_validate({"telemetry": {}}).telemetry.forward_to == ()
+
+
+@pytest.mark.parametrize(
+    "telemetry",
+    [
+        pytest.param({"forward_to": [{"url": "ftp://collector.example.com"}]}, id="not_http"),
+        pytest.param({"forward_to": [{"url": "collector.example.com/v1"}]}, id="relative"),
+        pytest.param({"forward_to": [{"url": "https://"}]}, id="no_host"),
+        pytest.param({"forward_to": [{"url": "https://collector.example.com?tenant=a"}]}, id="query"),
+        pytest.param({"forward_to": [{"url": "https://collector.example.com?"}]}, id="empty_query"),
+        pytest.param({"forward_to": [{"url": "https://collector.example.com#otlp"}]}, id="fragment"),
+        pytest.param({"forward_to": [{"url": "https://collector.example.com", "spans": True}]}, id="unknown_key"),
+        pytest.param({"forward_to": [{"url": "https://collector.example.com", "logs": "yes"}]}, id="non_bool_flag"),
+        pytest.param(
+            {"forward_to": [{"url": "https://collector.example.com", "headers": {"X-Port": 4318}}]}, id="int_header"
+        ),
+        pytest.param({"forward_to": {"url": "https://collector.example.com"}}, id="not_a_list"),
+        pytest.param({"forward": [{"url": "https://collector.example.com"}]}, id="unknown_telemetry_key"),
+    ],
+)
+def test_claude_code_gateway_refuses_a_telemetry_destination_it_cannot_forward_to(
+    telemetry: Mapping[str, object],
+) -> None:
+    from litellm.proxy._types import ClaudeCodeGatewaySettings
+
+    with pytest.raises(ValidationError):
+        ClaudeCodeGatewaySettings.model_validate({"telemetry": telemetry})
