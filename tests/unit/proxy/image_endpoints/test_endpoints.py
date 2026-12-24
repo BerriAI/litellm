@@ -1143,7 +1143,7 @@ def _openai_image_proxy(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
                 "model_name": "gpt-image-2.6-sunburst",
                 "litellm_params": {
                     "model": "openai/gpt-image-2.6-sunburst",
-                    "api_key": "sk-upstream",
+                    "api_key": "<API_KEY>",
                     "api_base": _OPENAI_IMAGE_BASE,
                 },
             }
