@@ -6237,28 +6237,39 @@ def _with_config_file_pass_through_endpoints(
 _PASS_THROUGH_DEFAULT_METHODS: Final = ("GET", "POST", "PUT", "DELETE", "PATCH")
 
 
-def _serves_with_auth(endpoint: Mapping[str, SettingsJsonValue]) -> bool:
+def _methods_served_with_auth(endpoint: Mapping[str, SettingsJsonValue]) -> tuple[str, ...]:
     path: Final = endpoint.get("path")
     methods: Final = endpoint.get("methods")
-    return isinstance(path, str) and InitPassThroughEndpointHelpers.serves_with_auth(
-        path,
-        [str(method) for method in methods]
+    listed: Final = (
+        tuple(str(method).upper() for method in methods)
         if isinstance(methods, (list, tuple)) and methods
-        else _PASS_THROUGH_DEFAULT_METHODS,
+        else _PASS_THROUGH_DEFAULT_METHODS
     )
+    if not isinstance(path, str):
+        return ()
+    served: Final = tuple(
+        method for method in listed if InitPassThroughEndpointHelpers.serves_with_auth(path, (method,))
+    )
+    # HEAD falls back to the GET route
+    return (*served, "HEAD") if "GET" in served and "HEAD" not in served else served
 
 
-def _requiring_auth_where_served_with_auth(
+def _with_auth_kept_where_served_with_auth(
     endpoints: Sequence[SettingsJsonValue], paths: frozenset[object] | None = None
 ) -> tuple[SettingsJsonValue, ...]:
-    """``endpoints`` with auth on wherever the route now serving the entry's path and methods requires it."""
-    return tuple(
-        {**endpoint, "auth": True}
-        if isinstance(endpoint, dict)
-        and (paths is None or endpoint.get("path") in paths)
-        and _serves_with_auth(endpoint)
-        else endpoint
+    """
+    ``endpoints`` followed by an auth-on entry for each path and methods whose serving route requires auth.
+    A request is open only when no entry serving it requires auth, so those methods keep requiring a key
+    while every other method keeps the auth its own entry sets.
+    """
+    guarded: Final = (
+        (endpoint.get("path"), _methods_served_with_auth(endpoint))
         for endpoint in endpoints
+        if isinstance(endpoint, dict) and (paths is None or endpoint.get("path") in paths)
+    )
+    return (
+        *endpoints,
+        *({"path": path, "methods": list(methods), "auth": True} for path, methods in guarded if methods),
     )
 
 
@@ -9225,13 +9236,13 @@ class ProxyConfig:
 
     async def serve_pass_through_endpoints(self, db_endpoints: Sequence[SettingsJsonValue]) -> None:
         # A route still serving its last working version keeps requiring auth, whatever the save that failed says
-        self._publish_pass_through_endpoints(_requiring_auth_where_served_with_auth(db_endpoints))
+        self._publish_pass_through_endpoints(_with_auth_kept_where_served_with_auth(db_endpoints))
         failures: Final = await initialize_pass_through_endpoints(
             pass_through_endpoints=_ENDPOINT_DICTS.validate_python(db_endpoints)
         )
         _log_pass_through_route_failures(failures)
         self._publish_pass_through_endpoints(
-            _requiring_auth_where_served_with_auth(db_endpoints, frozenset(failure.path for failure in failures))
+            _with_auth_kept_where_served_with_auth(db_endpoints, frozenset(failure.path for failure in failures))
         )
 
     _serve_pass_through_endpoints = serve_pass_through_endpoints

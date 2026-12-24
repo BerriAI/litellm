@@ -7531,9 +7531,10 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_auth_on_a_route_wh
     monkeypatch: pytest.MonkeyPatch, broken_id: str
 ) -> None:
     from fastapi import FastAPI
+    from starlette.requests import Request
 
     from litellm.proxy import proxy_server
-    from litellm.proxy.auth.user_api_key_auth import pass_through_auth_off
+    from litellm.proxy.auth.auth_utils import pass_through_request_is_open
     from litellm.proxy.pass_through_endpoints import pass_through_endpoints
 
     monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
@@ -7550,15 +7551,21 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_auth_on_a_route_wh
     }
     public: Final[dict[str, JsonValue]] = {"path": "/public", "target": "http://upstream.test", "auth": False}
 
+    def auth_off(path: str) -> bool:
+        return pass_through_request_is_open(
+            pc.settings["pass_through_endpoints"],
+            path,
+            Request(scope={"type": "http", "method": "GET", "path": path, "headers": []}),
+            default_auth=False,
+        )
+
     await pc.serve_pass_through_endpoints([private, public])
     await pc.serve_pass_through_endpoints(
         [{**private, "id": broken_id, "auth": False, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}, public]
     )
-    auth_off_after_failed_save: Final = [
-        pass_through_auth_off(path, pc.settings["pass_through_endpoints"]) for path in ("/private", "/public")
-    ]
+    auth_off_after_failed_save: Final = [auth_off(path) for path in ("/private", "/public")]
     await pc.serve_pass_through_endpoints([{**private, "id": broken_id, "auth": False}, public])
-    auth_off_after_working_save: Final = pass_through_auth_off("/private", pc.settings["pass_through_endpoints"])
+    auth_off_after_working_save: Final = auth_off("/private")
 
     assert (auth_off_after_failed_save, auth_off_after_working_save) == ([False, True], True)
 
@@ -7590,7 +7597,7 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_a_public_method_op
 
     await pc.serve_pass_through_endpoints([reads, writes])
     await pc.serve_pass_through_endpoints(
-        [{**reads, "auth": False, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}, writes]
+        [{**reads, "methods": ["GET", "POST"], "auth": False, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}, writes]
     )
 
     is_open: Final = [

@@ -5261,6 +5261,27 @@ def _is_served(
     return served is not None and _route_methods(route) <= served
 
 
+def _replacements_first(
+    routes: Mapping[str, _RegisteredPassThroughRoute], visited: AbstractSet[str]
+) -> Mapping[str, _RegisteredPassThroughRoute]:
+    """
+    ``routes`` with this sync's routes ahead of a kept last working version on the same path, at that
+    path's first position. Lookups take the first match, so the kept version answers only the methods no
+    working route covers, and no path changes its order against any other path.
+    """
+    slots: Final = {key: (route["path"], route["type"]) for key, route in routes.items()}
+    kept_slots: Final = frozenset(slot for key, slot in slots.items() if key not in visited)
+    ordered: Final = (
+        (other,)
+        if slot not in kept_slots
+        else ()
+        if slot in tuple(slots.values())[:position]
+        else sorted((key for key in slots if slots[key] == slot), key=lambda key: key not in visited)
+        for position, (other, slot) in enumerate(slots.items())
+    )
+    return MappingProxyType({key: routes[key] for key in chain.from_iterable(ordered)})
+
+
 def _owned_route_keys(
     endpoint: Mapping[str, object] | PassThroughGenericEndpoint,
     registered_routes: Mapping[str, _RegisteredPassThroughRoute],
@@ -5375,13 +5396,12 @@ async def initialize_pass_through_endpoints(
     # (which matches on endpoint_id) never matched and left the registry growing every reload cycle.
     # We pop the key directly and leave openai_routes alone: its append is path-deduped, and the path
     # is still owned by the live endpoint that was just re-registered under a new id this same cycle.
-    # A kept last working version moves behind this sync's routes: lookups take the first match, so it
-    # answers only the methods no working route covers.
-    for endpoint_key, route in registered_routes.items():
-        if endpoint_key not in visited_endpoints:
+    for endpoint_key in registered_routes:
+        if endpoint_key not in kept_route_keys:
             _registered_pass_through_routes.pop(endpoint_key, None)
-            if endpoint_key in kept_route_keys:
-                _registered_pass_through_routes[endpoint_key] = route
+    reordered: Final = _replacements_first(_registered_pass_through_routes, visited_endpoints)
+    _registered_pass_through_routes.clear()
+    _registered_pass_through_routes.update(reordered)
     if not builtin_pass_through_routes_first():
         SafeRouteAdder.remove_unregistered_routes(app)
     return tuple(failure for _, failure in failures if failure is not None)
