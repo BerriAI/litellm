@@ -5874,9 +5874,13 @@ def _secret_references(key: str, raw: object, resolved: object, depth: int = 0) 
     return frozenset()
 
 
-def _unresolved_secret_names(raw: Mapping[str, object], resolved: Mapping[str, object]) -> frozenset[str]:
+def _unresolved_secret_names(
+    raw: Mapping[str, object], resolved: Mapping[str, object], *, set_only_by_the_db: frozenset[str] = frozenset()
+) -> frozenset[str]:
     reloaded: Final = MappingProxyType({section: raw.get(section) for section in _RELOADED_BUCKET_SECTIONS})
-    return frozenset(name for name, is_set in _secret_references("", reloaded, resolved) if not is_set)
+    return frozenset(
+        name for name, is_set in _secret_references("", reloaded, resolved) if not is_set or name in set_only_by_the_db
+    )
 
 
 def _config_entries(config: Mapping[str, object], section: str) -> tuple[Mapping[str, object], ...]:
@@ -9724,8 +9728,8 @@ class ProxyConfig:
         location: Final = _bucket_config_location()
         if location is None or not self._bucket_config_accepted or db_environment == self._bucket_config_db_environment:
             return
-        self._bucket_config_db_environment = db_environment
         await self._reload_bucket_config_content(self._bucket_config_accepted, location=location)
+        self._bucket_config_db_environment = db_environment
 
     async def _reload_bucket_config_content(self, content: Mapping[str, object], *, location: str) -> None:
         environment_before: Final = MappingProxyType(dict(os.environ))
@@ -9735,7 +9739,6 @@ class ProxyConfig:
         premium_before: Final = premium_user
         upload: Final = self._prepared_bucket_config(content, location=location)
         if upload is not None and await self._apply_bucket_config(upload):
-            self._bucket_config_db_environment = self._db_environment_values()
             return
         _restore_environment(_changed_keys(environment_before, os.environ), environment_before)
         self._environment_before_db = environment_before_db
@@ -9840,6 +9843,7 @@ class ProxyConfig:
             self._log_refused_bucket_config_once(content, logging.WARNING, _INVALID_BUCKET_SETTINGS, location, e)
             return None
         reapplied: Final = {key: value for key, value in db_values.items() if key not in _environment_keys(content)}
+        set_only_by_the_db: Final = frozenset(reapplied) - frozenset(self._environment_before_db or {})
         os.environ.update(reapplied)
         self._db_environment_keys = self._db_environment_keys | frozenset(reapplied)
         in_use: Final = self._with_general_settings_in_use(content)
@@ -9892,7 +9896,7 @@ class ProxyConfig:
             deployments=deployments,
             credentials=credentials,
             settings=settings,
-            unresolved=unresolved,
+            unresolved=_unresolved_secret_names(raw, resolved, set_only_by_the_db=set_only_by_the_db),
         )
 
     def _reload_bucket_environment(self, content: Mapping[str, object]) -> None:
