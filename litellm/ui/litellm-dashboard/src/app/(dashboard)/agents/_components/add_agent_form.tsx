@@ -4,6 +4,7 @@ import { useWatch } from "react-hook-form";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
+import { extractProxyErrorMessage } from "@/lib/http/client";
 import { Logo } from "@/components/molecules/logo/Logo";
 import { Bot, Check, CircleCheck, Key, LayoutGrid } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
@@ -376,7 +377,7 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
       onSuccess();
     } catch (error) {
       console.error("Error creating agent:", error);
-      const errorMessage = error instanceof Error ? error.message : String(error);
+      const errorMessage = extractProxyErrorMessage(error);
       toast.error(
         errorMessage
           ? t("agents.addForm.toasts.createFailedWithError", { error: errorMessage })

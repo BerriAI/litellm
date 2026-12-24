@@ -990,7 +990,8 @@
       "toasts": {
         "loadFailed": "加载智能体信息失败",
         "updated": "智能体已更新",
-        "updateFailed": "更新智能体失败"
+        "updateFailed": "更新智能体失败",
+        "updateFailedWithError": "更新智能体失败：{{error}}"
       },
       "notFound": "未找到智能体",
       "backToList": "返回智能体列表",

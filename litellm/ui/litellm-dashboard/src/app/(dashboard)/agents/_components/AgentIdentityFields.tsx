@@ -298,14 +298,7 @@ const OktaIdentityFields = ({
       <AgentFormField
         name="identity_okta_issuer"
         label={t("agents.identityFields.okta.issuer.label")}
-        rules={{
-          required: t("agents.identityFields.okta.issuer.required"),
-          validate: (issuer, values) => {
-            if ((values.execution_mode ?? "autonomous") === "delegated") return true;
-            if (typeof issuer === "string" && issuer.includes("/oauth2/")) return true;
-            return t("agents.identityFields.okta.issuer.autonomousRequiresCustom");
-          },
-        }}
+        rules={{ required: t("agents.identityFields.okta.issuer.required") }}
         description={t("agents.identityFields.okta.issuer.description")}
       >
         {({ value, onChange, id }) => (

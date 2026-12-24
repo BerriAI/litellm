@@ -4,6 +4,7 @@ import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event"
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import AddAgentForm from "./add_agent_form";
 import * as networking from "@/components/networking";
+import { toast } from "@/lib/toast";
 import type { AgentCreateInfo } from "@/components/networking";
 import { chooseSelectOption, renderWithProviders as render } from "../../../../../tests/test-utils";
 
@@ -482,10 +483,13 @@ describe("AddAgentForm submit payload", () => {
     expect(await screen.findByText(/agent_identity_provider: okta and okta_org/)).toBeInTheDocument();
   });
 
-  it("requires a custom authorization server for an autonomous-only Okta agent", async () => {
+  it("shows the API's reason when it refuses an Okta agent", async () => {
     const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
     const issuer = "https://example.okta.com";
+    const reason = "Autonomous mode requires a custom Okta authorization server issuer";
     vi.mocked(networking.apiClient.get).mockResolvedValue([issuer]);
+    vi.mocked(networking.createAgentCall).mockRejectedValue(new Error(JSON.stringify({ detail: reason })));
+    vi.mocked(toast.error).mockClear();
     renderForm();
     await screen.findByLabelText("Agent Name");
     await openAgentTypeMenu(user);
@@ -494,12 +498,15 @@ describe("AddAgentForm submit payload", () => {
     await chooseSelectOption(user, screen.getByLabelText("Identity Provider"), "Okta");
     await chooseSelectOption(user, screen.getByLabelText("Trusted Okta Authorization Server"), issuer);
     fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "0oa1AgentClient" } });
-    await user.click(screen.getByRole("button", { name: /^Next/ }));
-    expect(await screen.findByText("Choose a custom authorization server for autonomous execution.")).toBeVisible();
-    await chooseSelectOption(user, screen.getByLabelText("Execution Mode"), "On behalf of a user");
+
     await goToLastStepAndCreate(user);
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(`Failed to create agent: ${reason}`));
     expect(createdPayload().identity).toMatchObject({ provider: "okta", issuer });
-    expect(createdPayload().execution_mode).toBe("delegated");
+    expect(createdPayload().execution_mode).toBe("autonomous");
+    await user.click(screen.getByRole("button", { name: /Create Agent/ }));
+    await waitFor(() => expect(networking.createAgentCall).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(networking.createAgentCall).mock.calls[1][1]).toEqual(createdPayload());
   });
 
   it("sends a custom Okta-bound agent without a synthesized agent card", async () => {

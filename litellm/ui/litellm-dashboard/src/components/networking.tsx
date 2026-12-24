@@ -5901,32 +5901,7 @@ export const patchAgentCall = async (
     access_group_ids?: string[];
     kill_switch?: components["schemas"]["AgentKillSwitchConfig"] | null;
   },
-) => {
-  try {
-    const url = proxyBaseUrl ? `${proxyBaseUrl}/v1/agents/${agentId}` : `/v1/agents/${agentId}`;
-
-    const response = await fetch(url, {
-      method: "PATCH",
-      headers: {
-        [globalLitellmHeaderName]: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(updateData),
-    });
-
-    if (!response.ok) {
-      const errorData = await response.text();
-      handleError(errorData);
-      throw new Error("Failed to patch agent");
-    }
-
-    const data = await response.json();
-    return data;
-  } catch (error) {
-    console.error("Failed to update guardrail:", error);
-    throw error;
-  }
-};
+) => apiClient.patch(`/v1/agents/${agentId}`, { accessToken, body: updateData });
 
 export const updateGuardrailCall = async (
   accessToken: string,
