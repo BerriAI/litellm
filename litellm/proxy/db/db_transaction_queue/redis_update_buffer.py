@@ -53,7 +53,7 @@ from litellm.proxy.db.db_transaction_queue.base_update_queue import service_logg
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import (
     DailySpendUpdateQueue,
 )
-from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
+from litellm.proxy.db.db_transaction_queue.spend_update_queue import ReadTagCreationTimes, SpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.tool_discovery_queue import (
     ToolDiscoveryQueue,
     aggregate_tool_discoveries,
@@ -289,6 +289,7 @@ class RedisUpdateBuffer:
         daily_agent_spend_update_queue: DailySpendUpdateQueue,
         daily_customer_member_spend_update_queue: DailySpendUpdateQueue,
         window_spend_update_queue: WindowSpendUpdateQueue | None = None,
+        read_tag_creation_times: ReadTagCreationTimes | None = None,
     ):
         """
         Stores the in-memory spend updates to Redis
@@ -340,7 +341,7 @@ class RedisUpdateBuffer:
 
         # Get all transactions
         db_spend_update_transactions: Final = (
-            await spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
+            await spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions(read_tag_creation_times)
         )
         daily_spend_update_transactions: Final = (
             await daily_spend_update_queue.flush_and_get_aggregated_daily_spend_update_transactions()

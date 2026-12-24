@@ -75,7 +75,7 @@ from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import (
 )
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
-from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
+from litellm.proxy.db.db_transaction_queue.spend_update_queue import ReadTagCreationTimes, SpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.tool_discovery_queue import (
     ToolDiscoveryQueue,
 )
@@ -88,6 +88,7 @@ from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_writ
 from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction, utc_date_from_start_time
 from litellm.proxy.db.request_error_tracking import request_error_accumulator
 from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
+from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
 from litellm.proxy.route_llm_request import spend_endpoint
 from litellm.proxy.spend_tracking.compression_savings import (
     extract_compression_saved_tokens,
@@ -894,6 +895,28 @@ def _iso_timestamp(value: datetime | str) -> str:
     return value.isoformat() if isinstance(value, datetime) else value
 
 
+def _billed_at(payload: Mapping[str, object]) -> datetime | None:
+    """When the request finished, in UTC, or None when the payload does not carry a readable end time."""
+    end_time: Final = payload.get("endTime")
+    try:
+        parsed: Final = end_time if isinstance(end_time, datetime) else datetime.fromisoformat(str(end_time))
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+def _tag_creation_times_reader(prisma_client: PrismaClient) -> ReadTagCreationTimes:
+    """Reads from the writer, since a tag missing on a lagging replica would have its spend dropped."""
+
+    async def read(tag_names: Sequence[str]) -> Mapping[str, datetime]:
+        rows: Final = await writer_wrapper(prisma_client.db).litellm_tagtable.find_many(
+            where={"tag_name": {"in": list(tag_names)}}
+        )
+        return {row.tag_name: row.created_at for row in rows}
+
+    return read
+
+
 class DBSpendUpdateWriter:
     """
     Module responsible for
@@ -1673,7 +1696,12 @@ class DBSpendUpdateWriter:
         )
         await self._run_spend_update_step(
             "_update_tag_db",
-            self._update_tag_db(response_cost=response_cost, request_tags=request_tags, prisma_client=prisma_client),
+            self._update_tag_db(
+                response_cost=response_cost,
+                request_tags=request_tags,
+                prisma_client=prisma_client,
+                billed_at=_billed_at(payload),
+            ),
             payload=payload_copy,
         )
         await self._update_model_access_group_db(
@@ -1978,6 +2006,7 @@ class DBSpendUpdateWriter:
         response_cost: float | None,
         request_tags: str | None,
         prisma_client: PrismaClient | None,
+        billed_at: datetime | None = None,
     ):
         """
         Update spend for all tags in the request.
@@ -1986,6 +2015,7 @@ class DBSpendUpdateWriter:
             response_cost: Cost of the request
             request_tags: JSON string of tags list e.g. '["prod-tag", "test-tag"]'
             prisma_client: Prisma client instance
+            billed_at: When the request finished, so its cost stays off a tag created later
         """
         try:
             if request_tags is None or prisma_client is None:
@@ -2006,6 +2036,7 @@ class DBSpendUpdateWriter:
                             entity_type=Litellm_EntityType.TAG,
                             entity_id=tag_name,
                             response_cost=response_cost,
+                            billed_at=billed_at,
                         )
                     )
         except Exception as e:
@@ -2156,6 +2187,7 @@ class DBSpendUpdateWriter:
             daily_agent_spend_update_queue=self.daily_agent_spend_update_queue,
             daily_customer_member_spend_update_queue=self.daily_customer_member_spend_update_queue,
             window_spend_update_queue=self.window_spend_update_queue,
+            read_tag_creation_times=_tag_creation_times_reader(prisma_client),
         )
 
         # Only commit from redis to db if this pod is the leader
@@ -2409,7 +2441,9 @@ class DBSpendUpdateWriter:
         # Aggregate all in memory spend updates (key, user, end_user, team, team_member, org) and commit to db
         ################## Spend Update Transactions ##################
         db_spend_update_transactions: Final = (
-            await self.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
+            await self.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions(
+                _tag_creation_times_reader(prisma_client)
+            )
         )
         await self._commit_spend_updates_to_db(
             prisma_client=prisma_client,

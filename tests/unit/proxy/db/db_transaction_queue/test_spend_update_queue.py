@@ -1,5 +1,7 @@
 import asyncio
 import json
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta, timezone
 from typing import Final
 
 import pytest
@@ -360,3 +362,83 @@ async def test_queue_size_reduction_with_large_volume(monkeypatch, spend_queue):
     )
     assert aggregated["user_list_transactions"]["user1"] == 200 * 0.5
     assert aggregated["key_list_transactions"]["key1"] == 300 * 1.0
+
+
+_TAG_CREATED_AT: Final = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+
+
+def _tag_charge(response_cost: float, seconds_after_creation: float, tag: str = "late-tag") -> SpendUpdateQueueItem:
+    return SpendUpdateQueueItem(
+        entity_type=Litellm_EntityType.TAG,
+        entity_id=tag,
+        response_cost=response_cost,
+        billed_at=_TAG_CREATED_AT + timedelta(seconds=seconds_after_creation),
+    )
+
+
+async def _only_late_tag_exists(tag_names: Sequence[str]) -> Mapping[str, datetime]:
+    return {name: _TAG_CREATED_AT for name in tag_names if name == "late-tag"}
+
+
+@pytest.mark.asyncio
+async def test_flush_leaves_out_spend_billed_before_the_tag_was_created(spend_queue: SpendUpdateQueue) -> None:
+    for update in (
+        _tag_charge(0.4, -1),
+        _tag_charge(0.25, 0),
+        _tag_charge(0.5, 1),
+        _tag_charge(3.0, 1, tag="no-row-yet"),
+        SpendUpdateQueueItem(entity_type=Litellm_EntityType.KEY, entity_id="late-tag", response_cost=7.0),
+    ):
+        await spend_queue.add_update(update)
+
+    flushed: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(_only_late_tag_exists)
+
+    assert flushed["tag_list_transactions"] == {"late-tag": 0.75}
+    assert flushed["key_list_transactions"] == {"late-tag": 7.0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newer_first", (False, True))
+async def test_merging_a_full_queue_never_drops_spend_billed_after_the_tag_was_created(
+    spend_queue: SpendUpdateQueue, newer_first: bool
+) -> None:
+    charges: Final = (_tag_charge(0.5, 1), _tag_charge(0.25, -1))
+    for update in charges if newer_first else reversed(charges):
+        await spend_queue.add_update(update)
+    await spend_queue.aggregate_queue_updates()
+
+    flushed: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(_only_late_tag_exists)
+
+    assert flushed["tag_list_transactions"] == {"late-tag": 0.75}
+
+
+@pytest.mark.asyncio
+async def test_flush_keeps_all_spend_when_the_tag_read_fails(spend_queue: SpendUpdateQueue) -> None:
+    async def failing_read(tag_names: Sequence[str]) -> Mapping[str, datetime]:
+        raise ConnectionError(f"no database for {tag_names}")
+
+    await spend_queue.add_update(_tag_charge(0.4, -1))
+
+    flushed: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(failing_read)
+
+    assert flushed["tag_list_transactions"] == {"late-tag": 0.4}
+
+
+@pytest.mark.asyncio
+async def test_flush_cancelled_during_the_tag_read_puts_the_spend_back(spend_queue: SpendUpdateQueue) -> None:
+    reading: Final = asyncio.Event()
+
+    async def stuck_read(tag_names: Sequence[str]) -> Mapping[str, datetime]:
+        reading.set()
+        await asyncio.Event().wait()
+        return {}
+
+    await spend_queue.add_update(_tag_charge(0.5, 1))
+    flush: Final = asyncio.create_task(spend_queue.flush_and_get_aggregated_db_spend_update_transactions(stuck_read))
+    await reading.wait()
+    flush.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await flush
+
+    retried: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(_only_late_tag_exists)
+    assert retried["tag_list_transactions"] == {"late-tag": 0.5}
