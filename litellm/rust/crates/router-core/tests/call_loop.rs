@@ -4253,6 +4253,35 @@ async fn a_fallback_whose_stream_broke_with_a_server_error_is_tried_again_after_
 }
 
 #[rstest]
+#[tokio::test]
+async fn a_dict_fallback_whose_stream_broke_is_tried_again_after_the_one_ahead_of_it_overflows_before_a_stream(
+    config: RouterConfig,
+) {
+    let targets =
+        json!([{"model": "backup", "max_tokens": 24}, {"model": "other", "max_tokens": 24}]);
+    let overflows = vec![context_window()];
+    let host = Arc::new(ScriptedHost::scripted(vec![
+        ("primary", overflows.clone()),
+        ("backup", [overflows.clone(), overflows].concat()),
+    ]));
+    let hosted = router(
+        with_other_group(config),
+        json!({"num_retries": 0, "fallbacks": [{"primary": targets}]}),
+        host.clone(),
+    );
+    let other = hosted
+        .call(Op::from("aresponses"), request())
+        .await
+        .unwrap();
+    let other = stream_after(&hosted, &host, other.origin, server_error()).await;
+    assert_eq!(
+        other.map(|response| response.name).as_deref(),
+        Some("other")
+    );
+    assert_eq!(host.selected(), ["a1", "b1", "o1", "b1", "o1"]);
+}
+
+#[rstest]
 #[case::cleared(None)]
 #[case::another_group(Some(json!([{"other": ["backup"]}])))]
 fn a_request_fallback_list_replaces_the_router_list_for_a_stream(

@@ -555,6 +555,32 @@ async def test_a_dict_fallback_of_another_group_whose_stream_broke_is_taken_over
     assert [call.kwargs["model"] for call in host.calls] == ["openai/a", "openai/b", "openai/c"]
 
 
+async def test_a_dict_fallback_whose_stream_broke_is_tried_again_once_the_next_target_fails_before_a_stream(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    breaks: Final = chat_stream(error=server_error(), leading_role_chunk=True)
+    host.answer("openai/a", breaks, breaks, chat_stream("A"))
+    host.answer("openai/b", server_error())
+    core = build(make_core, fallbacks=[{"a": [{"model": "a", "max_tokens": 24}, "b"]}])
+    assert await collect_texts(await open_stream(core)) == "A"
+    assert [call.kwargs["model"] for call in host.calls] == ["openai/a", "openai/a", "openai/b", "openai/a"]
+
+
+async def test_a_dict_fallback_whose_stream_broke_is_tried_again_after_an_overflow_before_a_stream(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", context_window())
+    host.answer("openai/b", context_window(), context_window())
+    host.answer("openai/c", chat_stream(error=server_error(), leading_role_chunk=True), chat_stream("C"))
+    core = build(
+        make_core,
+        fallbacks=[{"a": [{"model": "b", "max_tokens": 24}, {"model": "c", "max_tokens": 24}]}],
+        model_list=[*GROUPS_AB, deployment("c", "c")],
+    )
+    assert await collect_texts(await open_stream(core)) == "C"
+    assert [call.kwargs["model"] for call in host.calls] == ["openai/a", "openai/b", "openai/c", "openai/b", "openai/c"]
+
+
 async def test_a_mid_stream_context_window_error_after_content_is_raised(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:

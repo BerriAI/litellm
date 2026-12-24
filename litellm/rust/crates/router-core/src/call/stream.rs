@@ -236,23 +236,22 @@ impl StreamOrigin {
             .filter(|target| matches!(target, FallbackTarget::Params(_)))
     }
 
-    /// What a take-over never tries again after a failure that may have cleared: the dict target
-    /// the stream ran as, and the requested group.
+    /// What a take-over never tries again after a failure that may have cleared: the requested
+    /// group.
     fn tried_after_a_passing_failure(&self, request: &RouterRequest) -> Vec<Tried> {
-        let ran_as = self.ran_as().cloned().map(Tried::Target);
-        let requested = (request.model != self.target.group)
-            .then(|| Tried::Target(FallbackTarget::Name(request.model.clone())));
-        ran_as.into_iter().chain(requested).collect()
+        (request.model != self.target.group)
+            .then(|| Tried::Target(FallbackTarget::Name(request.model.clone())))
+            .into_iter()
+            .collect()
     }
 
-    /// The target a stream of a fallback group failed on for a reason that may have cleared.
+    /// The target a stream failed on for a reason that may have cleared: the dict target it ran
+    /// as, or the fallback group it ran on.
     fn may_have_cleared(&self, request: &RouterRequest) -> Option<FallbackTarget> {
         let failed = self.target.routed.as_ref().unwrap_or(&self.target.group);
-        (*failed != request.model).then(|| {
-            self.ran_as()
-                .cloned()
-                .unwrap_or_else(|| FallbackTarget::Name(failed.clone()))
-        })
+        self.ran_as()
+            .cloned()
+            .or_else(|| (*failed != request.model).then(|| FallbackTarget::Name(failed.clone())))
     }
 
     /// Whether the fallback walk would still run a target of `chain` for this stream: one that

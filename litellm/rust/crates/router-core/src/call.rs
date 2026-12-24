@@ -117,8 +117,8 @@ struct FallbackChain {
     /// The order tier the chain's latest hop serves, of whichever group walked it, unset when
     /// that hop is a fallback group.
     last_hop_tier: Option<(String, i64)>,
-    /// The target a stream failed on for a reason that may have cleared: the walk does not fall
-    /// back to it, and a stream the walk opens may.
+    /// The target a stream failed on for a reason that may have cleared: the walk falls back to
+    /// a group's bare name never and to a dict target last, and a stream the walk opens may.
     may_have_cleared: Option<FallbackTarget>,
 }
 
@@ -129,6 +129,19 @@ impl FallbackChain {
         self.a_retry_is_due |= reached
             && !matches!(&*failed.error, Error::Attempt { failure, .. }
                 if failure.status.is_some_and(|status| !should_retry_status(status)));
+    }
+
+    /// `targets` with the dict target a stream just failed as moved behind the others: the walk
+    /// tries it again only once nothing else answered.
+    fn after_the_rest(&self, targets: Vec<Next>) -> Vec<Next> {
+        let failed = self
+            .may_have_cleared
+            .as_ref()
+            .filter(|target| matches!(target, FallbackTarget::Params(_)));
+        let (last, first): (Vec<Next>, Vec<Next>) = targets
+            .into_iter()
+            .partition(|next| matches!(next, Next::Fallback(target, ..) if Some(target) == failed));
+        first.into_iter().chain(last).collect()
     }
 
     fn attempted_targets(&self) -> Vec<FallbackTarget> {
@@ -614,6 +627,7 @@ impl<H: RouterHost> Call<'_, H> {
                     .collect(),
             ),
         };
+        let targets = targets.map(|targets| level.chain.after_the_rest(targets));
         if !order_path {
             self.host.observe(&RouterEvent::FallingBack {
                 level: at.level,
