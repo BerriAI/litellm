@@ -119,4 +119,36 @@ test.describe("Edit LLM credential", () => {
     expect(cred.credential_values.api_base, "edited api base persisted to the backend").toBe(NEW_API_BASE);
     expect(cred.credential_values.api_key, "a stored api key is still present (returned masked)").toMatch(/\*{2,}/);
   });
+
+  test("an emptied api key blocks the save until a new one is typed", async ({ page }) => {
+    await page.goto("/ui");
+    await page.getByText("Model Management").click();
+    await page.getByRole("tab", { name: "LLM Credentials" }).click();
+    await page.getByTestId(`credential-actions-${credentialName}`).click();
+    await page.getByTestId("credential-action-edit").click();
+
+    const modal = page.getByRole("dialog", { name: "Edit Credential" });
+    const apiKeyField = modal.locator("#api_key");
+    await expect(apiKeyField, "form pre-fills the api key with the backend's masked value").toHaveValue(/\*{2,}/);
+
+    const saves: unknown[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "PATCH" && request.url().includes(`/credentials/${credentialName}`)) {
+        saves.push(request.postDataJSON());
+      }
+    });
+    const save = modal.getByRole("button", { name: "Update Credential" });
+    await apiKeyField.fill("");
+    await save.click();
+    await expect(modal.getByText("Required", { exact: true })).toBeVisible();
+
+    const newKey = `e2e-replacement-${randomUUID()}`;
+    await apiKeyField.fill(newKey);
+    await save.click();
+    await expect(page.getByText("Credential updated successfully")).toBeVisible();
+    await expect(modal).toBeHidden();
+
+    expect(saves, "only the corrected form is saved").toHaveLength(1);
+    expect(saves[0]).toMatchObject({ credential_values: { api_key: newKey } });
+  });
 });
