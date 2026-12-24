@@ -241,26 +241,28 @@ def _in_role_scope(guardrail: "CustomGuardrail", role: str) -> bool:
 
 @dataclass(slots=True)
 class RealtimeGuardrailPicks:
-    by_event_hooks: dict[frozenset[str], GuardrailPicks] = field(  # mutable-ok: one pick set per kind of check
+    by_check: dict[tuple[frozenset[str], str], GuardrailPicks] = field(  # mutable-ok: one pick set per check and role
         default_factory=dict
     )
 
-    def for_event_hooks(self, event_hooks: Iterable[str]) -> GuardrailPicks:
-        return self.by_event_hooks.setdefault(frozenset(event_hooks), GuardrailPicks())
+    def for_check(self, event_hooks: Iterable[str], role: str) -> GuardrailPicks:
+        return self.by_check.setdefault((frozenset(event_hooks), role), GuardrailPicks())
 
 
 def realtime_session_callbacks(
     callbacks: Iterable[object],
     request_data: Mapping[str, object],
     event_hooks: Sequence["GuardrailEventHooks"],
+    role: str,
     picks: RealtimeGuardrailPicks,
 ) -> tuple[object, ...]:
     check_data: Final = {**request_data, "stream": True}
-    return proxy_load_balanced_callbacks(
-        callbacks,
-        lambda callback: realtime_runner_guardrail(callback, check_data, event_hooks) is not None,
-        picks.for_event_hooks(event_hooks),
-    )
+
+    def screens(callback: "CustomGuardrail") -> bool:
+        guardrail: Final = realtime_runner_guardrail(callback, check_data, event_hooks)
+        return guardrail is not None and _in_role_scope(guardrail, role)
+
+    return proxy_load_balanced_callbacks(callbacks, screens, picks.for_check(event_hooks, role))
 
 
 def realtime_runner_guardrail(

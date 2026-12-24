@@ -2949,12 +2949,17 @@ async def test_v3_a_resend_that_lands_on_another_pooled_copy_of_the_same_account
 
 @pytest.mark.parametrize(
     "other_guardrail",
-    [{"guardrail_name": "straiker-chat"}, {"agent_ref": "chat-agent"}, {"client": "chat-client"}],
-    ids=["another_name", "another_agent", "another_client"],
+    [
+        {"guardrail_name": "straiker-chat"},
+        {"agent_ref": "chat-agent"},
+        {"client": "chat-client"},
+        {"custom_headers": {"x-s6r-agent": "chat-agent"}},
+    ],
+    ids=["another_name", "another_agent", "another_client", "another_agent_header"],
 )
 @pytest.mark.asyncio
 async def test_v3_another_guardrail_on_the_same_key_still_asks_straiker_after_a_block(
-    other_guardrail: dict[str, str],
+    other_guardrail: dict[str, object],
 ):
     """Only copies of one guardrail share what they blocked. Another guardrail on the same Straiker key
     is a different agent or policy, so its own verdict decides the resend."""

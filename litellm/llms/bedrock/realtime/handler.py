@@ -552,7 +552,7 @@ class BedrockRealtimeGuardrails:
                 (hook,),
                 self._request_data,
                 self._user_api_key_dict,
-                realtime_session_callbacks(self._callbacks(), self._request_data, (hook,), self._guardrail_picks),
+                realtime_session_callbacks(self._callbacks(), self._request_data, (hook,), role, self._guardrail_picks),
             )
         except Exception as e:  # noqa: BLE001  # a guardrail that cannot decide fails closed, never as a Bedrock failure
             verbose_proxy_logger.warning("Bedrock Realtime: a guardrail failed, ending the session: %s", e)

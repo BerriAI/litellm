@@ -841,6 +841,59 @@ async def test_same_name_guardrail_outside_the_router_pool_still_runs(
         assert sum(cb.calls for cb in pooled) == index + 1
 
 
+class MaskingGuardrail(MockGuardrail):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: Mapping[str, object],
+        call_type: CallTypesLiteral,
+    ) -> Mapping[str, object]:
+        self.calls += 1
+        return {**data, "messages": [{"role": "user", "content": "masked"}]}
+
+
+class OutboundHook(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.sent: list[object] = []
+
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: Mapping[str, object],
+        call_type: CallTypesLiteral,
+    ) -> Mapping[str, object]:
+        self.sent.append(data["messages"])
+        return data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("weights", ((1, 0), (0, 1), ()))
+@pytest.mark.parametrize("call_type", ("completion", "call_mcp_tool"))
+async def test_a_picked_copy_runs_before_a_hook_listed_between_the_copies(
+    weights: tuple[int, ...], call_type: CallTypesLiteral, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    event: Final = GuardrailEventHooks.pre_mcp_call if call_type == "call_mcp_tool" else GuardrailEventHooks.pre_call
+    copies: Final = tuple(
+        MaskingGuardrail("pii", region, event_hook=event, default_on=True) for region in ("east", "west")
+    )
+    router: Final = Router(model_list=[], guardrail_list=_pool("pii", copies, event.value, weights))
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    outbound: Final = OutboundHook()
+    monkeypatch.setattr(litellm, "callbacks", [copies[0], outbound, copies[1]])
+    logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    for _ in range(20):
+        await logging.pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            data={"model": "test", "messages": [{"role": "user", "content": "raw"}]},
+            call_type=call_type,
+        )
+    assert outbound.sent == [[{"role": "user", "content": "masked"}]] * 20
+    assert sum(cb.calls for cb in copies) == 20
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("weights", "expected"),

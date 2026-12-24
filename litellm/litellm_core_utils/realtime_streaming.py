@@ -1945,9 +1945,9 @@ class RealTimeStreaming:
         """A session that only listens to a call it does not carry cannot hold back or replace a turn, so it screens nothing."""
         return () if self._listens_only else litellm.callbacks
 
-    def _screening_callbacks(self, event_hooks: Sequence["GuardrailEventHooks"]) -> tuple[object, ...]:
+    def _screening_callbacks(self, event_hooks: Sequence["GuardrailEventHooks"], role: str) -> tuple[object, ...]:
         return realtime_session_callbacks(
-            self._guardrail_callbacks(), self.request_data, event_hooks, self._guardrail_picks
+            self._guardrail_callbacks(), self.request_data, event_hooks, role, self._guardrail_picks
         )
 
     def _has_realtime_guardrails_for_event_hooks(
@@ -2021,7 +2021,7 @@ class RealTimeStreaming:
             "user",
             screened_hooks,
             {**self.request_data, "stream": True},
-            self._screening_callbacks(screened_hooks),
+            self._screening_callbacks(screened_hooks, "user"),
         ):
             raise TypeError(f"Realtime guardrails cannot screen a {type(transcript).__name__} transcript")
         return False
@@ -2112,7 +2112,7 @@ class RealTimeStreaming:
             screened_hooks,
             self.request_data,
             self.user_api_key_dict,
-            self._screening_callbacks(screened_hooks),
+            self._screening_callbacks(screened_hooks, role),
         )
         if not isinstance(block, RealtimeGuardrailBlock):
             return block

@@ -1212,7 +1212,16 @@ class StraikerGuardrail(CustomGuardrail):
             if blocked_turns is not None
             else _v3_blocked_turns_of(
                 hashlib.sha256(
-                    f"{self.guardrail_name}\0{self.api_base}\0{api_key}\0{self.agent_ref}\0{self.client}".encode()
+                    json.dumps(
+                        [
+                            self.guardrail_name,
+                            self.api_base,
+                            api_key,
+                            self.agent_ref,
+                            self.client,
+                            sorted(self.custom_headers.items()),
+                        ]
+                    ).encode()
                 ).hexdigest()
             )
         )
