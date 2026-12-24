@@ -3459,3 +3459,117 @@ async def test_bridge_completes_with_the_cost_the_stream_billed(sync_mode: bool)
     completed: Final = events[-1]
     assert isinstance(completed, ResponseCompletedEvent)
     assert completed.response.model_dump()["usage"].get("cost") == pytest.approx(list_cost)
+
+
+def _delta_chunk(delta: Delta, finish_reason: str | None = None) -> ModelResponseStream:
+    return ModelResponseStream(
+        id=CHAT_COMPLETION_ID,
+        created=1748575031,
+        model="claude-haiku-4-5",
+        object="chat.completion.chunk",
+        choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)],
+    )
+
+
+_CLOSING_USAGE: Final = Usage(prompt_tokens=12, completion_tokens=20, total_tokens=32)
+_STREAM_SHAPES: Final = {
+    "text": (
+        _delta_chunk(Delta(role="assistant", content="Thurs")),
+        _delta_chunk(Delta(content="day")),
+        _delta_chunk(Delta(), finish_reason="stop").model_copy(update={"usage": _CLOSING_USAGE}),
+    ),
+    "reasoning then text": (
+        _delta_chunk(Delta(role="assistant", reasoning_content="The calendar says ")),
+        _delta_chunk(Delta(reasoning_content="it is Thursday.")),
+        _delta_chunk(Delta(content="Thursday")),
+        _delta_chunk(Delta(), finish_reason="stop").model_copy(update={"usage": _CLOSING_USAGE}),
+    ),
+    "tool call": (
+        _delta_chunk(
+            Delta(
+                role="assistant",
+                tool_calls=[
+                    {
+                        "index": 0,
+                        "id": "call_weather",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city": '},
+                    }
+                ],
+            )
+        ),
+        _delta_chunk(Delta(tool_calls=[{"index": 0, "function": {"arguments": '"Linz"}'}}])),
+        _delta_chunk(Delta(), finish_reason="tool_calls").model_copy(update={"usage": _CLOSING_USAGE}),
+    ),
+}
+
+
+_RUN_IDENTITY_KEYS: Final = frozenset({"id", "item_id", "created_at", "completed_at"})
+
+
+def _without_run_identity(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {
+            key: _without_run_identity(item)
+            for key, item in value.items()
+            if key not in _RUN_IDENTITY_KEYS
+        }
+    if isinstance(value, list):
+        return [_without_run_identity(item) for item in value]
+    return value
+
+
+async def _completed_response(
+    chunks: tuple[ModelResponseStream, ...],
+    callbacks: list[CustomLogger],
+    sync_mode: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[object, bool]:
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    logging_obj: Final = Logging(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-reuse-parity",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="claude-haiku-4-5", custom_llm_provider="anthropic"
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(model_responses=[chunk.model_copy(deep=True) for chunk in chunks]),
+        model="claude-haiku-4-5",
+        logging_obj=logging_obj,
+        custom_llm_provider="anthropic",
+        stream_options={"include_usage": True},
+    )
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=wrapper,
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+    monkeypatch.setattr(litellm, "callbacks", callbacks)
+    events: Final = [event for event in stream] if sync_mode else [event async for event in stream]
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    return _without_run_identity(completed.response.model_dump()), wrapper.complete_streaming_response is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("shape", sorted(_STREAM_SHAPES))
+async def test_bridge_completes_the_same_whether_it_reuses_or_rebuilds_the_chat_response(
+    shape: str, sync_mode: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reused, kept_the_built_response = await _completed_response(_STREAM_SHAPES[shape], [], sync_mode, monkeypatch)
+    rebuilt, kept_after_a_failing_callback = await _completed_response(
+        _STREAM_SHAPES[shape], [_FailsOnTheFinalChunk()], False, monkeypatch
+    )
+
+    assert (kept_the_built_response, kept_after_a_failing_callback) == (True, False)
+    assert reused == rebuilt
