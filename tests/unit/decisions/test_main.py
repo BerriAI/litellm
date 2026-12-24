@@ -2497,8 +2497,42 @@ async def test_an_input_image_is_named_once_in_the_state_when_the_caller_text_ho
     sent: Final = json.loads(route.calls.last.request.content)
     (image_name,) = sent["assets"]
     assert sent["assets"][image_name] == {"type": "image", "format": "png", "data_base64": "AA=="}
-    assert sent["state"] == f"{text}\n\n{image_name}"
+    assert sent["state"] == f"{text}\n\nlitellm_image_1: {image_name}"
     assert sent["state"].count(image_name) == 1, sent["state"]
+
+
+@pytest.mark.asyncio
+async def test_a_question_still_reaches_the_image_it_asks_about_when_the_caller_text_holds_a_position_name(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_RESPONSE)
+    text: Final = "The export was saved as litellm_image_1"
+
+    await litellm.adecisions(
+        model="typesafe/jev-1.13",
+        input=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": text},
+                    {"type": "input_image", "image_url": _PNG_DATA_URL},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AQ=="},
+                ],
+            }
+        ],
+        questions=[
+            {"type": "predicate", "name": "is_defect", "instructions": "Is litellm_image_2 worse than litellm_image_1?"}
+        ],
+        extra_headers={"TypeSafe-Danger-Zone-Images": "true"},
+        api_key="caller-key",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    name_of: Final = {asset["data_base64"]: name for name, asset in sent["assets"].items()}
+    first, second = name_of["AA=="], name_of["AQ=="]
+    assert not {first, second} & {"litellm_image_1", "litellm_image_2"}
+    assert sent["state"] == f"{text}\n\nlitellm_image_1: {first}\n\nlitellm_image_2: {second}"
+    assert sent["questions"]["is_defect"]["instructions"] == f"Is {second} worse than {first}?"
 
 
 @pytest.mark.asyncio
