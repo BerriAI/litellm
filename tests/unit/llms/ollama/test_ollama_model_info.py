@@ -1217,6 +1217,32 @@ def test_an_ollama_model_claims_no_capability_from_another_providers_row_but_kee
     assert (claims_web_search, keeps_vision_opt_out) == (False, True)
 
 
+def _flag_only_the_bare_twin_declares(ollama_key: str) -> tuple[str, str] | None:
+    row: Final = litellm.model_cost[ollama_key]
+    name: Final = ollama_key.partition("/")[2]
+    bare: Final = litellm.model_cost.get(name)
+    if not isinstance(bare, dict) or bare.get("litellm_provider") in (None, "ollama", "ollama_chat"):
+        return None
+    flag: Final = next(
+        (f for f, value in bare.items() if f.startswith("supports_") and value is True and f not in row), None
+    )
+    return None if flag is None else (name, flag)
+
+
+def test_an_ollama_model_with_its_own_price_row_keeps_the_capabilities_it_reads_from_the_bare_row() -> None:
+    from litellm.utils import supports_factory
+
+    ollama_keys: Final = (key for key in litellm.model_cost if key.partition("/")[0] in ("ollama", "ollama_chat"))
+    name, flag = next(found for found in map(_flag_only_the_bare_twin_declares, ollama_keys) if found is not None)
+    litellm.get_model_info.cache_clear()
+    try:
+        claims_flag: Final = supports_factory(f"ollama_chat/{name}", None, flag)
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert claims_flag is True
+
+
 def test_a_registered_ollama_row_without_a_provider_answers_without_asking_the_server(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

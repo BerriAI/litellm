@@ -4127,7 +4127,7 @@ def supports_factory(model: str, custom_llm_provider: str | None, key: str) -> b
             # field, check the bare model-name entry (e.g. "deepseek-chat")
             # which may carry the complete metadata.  See #20885.
             bare_model_key: Final = get_model_cost_key(model)
-            if bare_model_key is not None and custom_llm_provider not in OLLAMA_PROVIDERS:
+            if bare_model_key is not None and _reads_bare_row_capabilities(model, custom_llm_provider):
                 bare_entry: Final = _get_model_info_from_model_cost(bare_model_key)
                 if with_row_configs(bare_entry, registered=_registered_fields(bare_entry)).get(key, False) is True:
                     return True
@@ -8822,6 +8822,14 @@ def _build_model_info(
 def looks_up_model_info_at_runtime(model: str | None, custom_llm_provider: str | None) -> bool:
     provider: Final = custom_llm_provider or (model or "").partition("/")[0]
     return provider in PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS
+
+
+def _reads_bare_row_capabilities(model: str, custom_llm_provider: str | None) -> bool:
+    if custom_llm_provider not in OLLAMA_PROVIDERS:
+        return True
+    from litellm.llms.ollama.common_utils import OllamaModelInfo
+
+    return OllamaModelInfo.is_in_loaded_cost_map(model)
 
 
 def ollama_routed_model(model: str, custom_llm_provider: object) -> str:
