@@ -190,25 +190,6 @@ _INTERNAL_DETAIL_RE: Final = re.compile(
     re.IGNORECASE,
 )
 _TRACEBACK_MARKER: Final = "Traceback (most recent call last):"
-_CHAINED_EXCEPTION_LINKS: Final = (
-    "\n\nDuring handling of the above exception, another exception occurred:\n\n",
-    "\n\nThe above exception was the direct cause of the following exception:\n\n",
-)
-
-
-def _traceback_reason(traceback_text: str) -> str | None:
-    rest_of_marker_line, _, frames = traceback_text.partition("\n")
-    if rest_of_marker_line.strip():
-        return None
-    last_frames: Final = next(
-        (block for block in frames.split(_TRACEBACK_MARKER) if not block.endswith(_CHAINED_EXCEPTION_LINKS)), frames
-    )
-    return next((line.strip() for line in last_frames.split("\n") if line.strip() and not line[0].isspace()), None)
-
-
-def embedded_traceback_reason(value: str) -> str | None:
-    _, marker, traceback_text = value.partition(_TRACEBACK_MARKER)
-    return _traceback_reason(traceback_text) if marker else None
 
 
 def _without_traceback(segment: str) -> str:

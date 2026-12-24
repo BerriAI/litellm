@@ -620,15 +620,18 @@ class TestTruncateFallbackErrorDetail:
         output volume that starves the process."""
         assert len(truncate_fallback_error_detail("x" * 1_000_000)) < 3_000
 
-    def test_a_truncated_traceback_keeps_its_final_exception_line(self) -> None:
-        frames: Final = "".join(f'  File "/srv/app/step_{index}.py", line {index}, in run\n    step()\n' for index in range(200))
-        detail: Final = f"OpenAIException - Traceback (most recent call last):\n{frames}RuntimeError: backend crashed\nmore"
+    def test_a_traceback_past_the_cut_never_reaches_the_client(self) -> None:
+        detail: Final = (
+            "item failed\n" * 300
+            + "Traceback (most recent call last):\n"
+            + '  File "/srv/app/main.py", line 3, in handler\n'
+            + "RuntimeError: login failed for user qa-madeup-user"
+        )
 
-        truncated: Final = truncate_fallback_error_detail(detail)
+        client_message: Final = redact_internal_details(truncate_fallback_error_detail(detail))
 
-        assert truncated.startswith("OpenAIException - Traceback (most recent call last):\n")
-        assert truncated.endswith("\nRuntimeError: backend crashed")
-        assert len(truncated) < ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS + 100
+        assert "qa-madeup-user" not in client_message
+        assert len(client_message) < ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS + 100
 
     def test_a_huge_final_exception_line_stays_bounded(self) -> None:
         frames: Final = "  frame\n" * 500
