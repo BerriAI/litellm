@@ -1022,6 +1022,10 @@ def _with_prompt_values(
     return {**(callers or {}), **prompt_values}
 
 
+def _carries_only_the_request_timeout(stream_timeout: object, request_timeout: float | httpx.Timeout | None) -> bool:
+    return request_timeout is not None and stream_timeout == request_timeout
+
+
 def _prompt_timeout(prompt_value: object, callers: float | httpx.Timeout | None) -> float | httpx.Timeout | None:
     if prompt_value is None:
         return callers
@@ -2184,7 +2188,10 @@ def responses(
         _record_model_for_the_responses_agentic_loop(litellm_logging_obj, model, request_kwargs)
         request_extra_body: Final = _request_extra_body(extra_body, prompt_params)
         kwargs_the_prompt_timeout_replaces: Final = (
-            frozenset(("stream_timeout",)) if prompt_params.get("timeout") is not None else frozenset(())
+            frozenset(("stream_timeout",))
+            if prompt_params.get("timeout") is not None
+            and _carries_only_the_request_timeout(kwargs.get("stream_timeout"), timeout)
+            else frozenset(())
         )
         call_kwargs: Final = {
             key: value for key, value in kwargs.items() if key not in kwargs_the_prompt_timeout_replaces

@@ -1156,8 +1156,18 @@ async def _drain(stream: object, is_async: bool) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
 @pytest.mark.parametrize("bridged", [False, True], ids=["native", "chat_bridge"])
-async def test_a_prompt_manager_timeout_bounds_a_streamed_call_over_the_stream_timeout_it_carries(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, bridged: bool
+@pytest.mark.parametrize(
+    ("stream_timeout", "read_timeout"),
+    [(600.0, 7.0), (0.5, 0.5)],
+    ids=["carried_request_timeout", "set_stream_timeout"],
+)
+async def test_a_prompt_manager_timeout_bounds_a_streamed_call_unless_a_stream_timeout_was_set(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    bridged: bool,
+    stream_timeout: float,
+    read_timeout: float,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "callbacks", [_TemplatePromptManager(_returns_a_timeout)])
@@ -1168,13 +1178,14 @@ async def test_a_prompt_manager_timeout_bounds_a_streamed_call_over_the_stream_t
         "api_key": "<API_KEY>",
         "prompt_id": "template",
         "stream": True,
-        "stream_timeout": 600.0,
+        "timeout": 600.0,
+        "stream_timeout": stream_timeout,
         "litellm_logging_obj": _real_logging_obj(),
     }
 
     await _drain(await _send(request, is_async), is_async)
 
-    assert upstream.calls.last.request.extensions["timeout"]["read"] == 7.0
+    assert upstream.calls.last.request.extensions["timeout"]["read"] == read_timeout
 
 
 def _writes_a_string_extra_body(params: dict[str, object]) -> dict[str, object]:
@@ -1258,8 +1269,13 @@ async def test_the_emulated_file_search_round_carries_what_the_prompt_manager_se
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
-async def test_the_emulated_file_search_round_takes_the_prompt_manager_timeout_over_the_stream_timeout(
-    monkeypatch: pytest.MonkeyPatch, is_async: bool
+@pytest.mark.parametrize(
+    ("stream_timeout", "round_stream_timeout"),
+    [(600.0, None), (0.5, 0.5)],
+    ids=["carried_request_timeout", "set_stream_timeout"],
+)
+async def test_the_emulated_file_search_round_takes_the_prompt_manager_timeout_unless_a_stream_timeout_was_set(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, stream_timeout: float, round_stream_timeout: float | None
 ) -> None:
     rounds: Final[list[dict[str, object]]] = []
 
@@ -1276,14 +1292,15 @@ async def test_the_emulated_file_search_round_takes_the_prompt_manager_timeout_o
         "prompt_id": "template",
         "tools": [{"type": "file_search", "vector_store_ids": ["vs_weather"]}],
         "use_chat_completions_api": True,
-        "stream_timeout": 600.0,
+        "timeout": 600.0,
+        "stream_timeout": stream_timeout,
         "litellm_logging_obj": _real_logging_obj(),
     }
 
     await _send(request, is_async)
 
     assert [(round_kwargs.get("timeout"), round_kwargs.get("stream_timeout")) for round_kwargs in rounds] == [
-        (7.0, None)
+        (7.0, round_stream_timeout)
     ]
 
 
