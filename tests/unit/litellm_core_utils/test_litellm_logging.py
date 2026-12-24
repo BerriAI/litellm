@@ -6371,11 +6371,9 @@ def _phone_masked(text: str) -> str:
     return text.replace(_PHONE, "<PHONE_NUMBER>")
 
 
-def _chat_reply(content: str) -> ModelResponse:
-    return ModelResponse(
-        model="gpt-4o",
-        choices=[{"message": {"role": "assistant", "content": content}, "finish_reason": "stop", "index": 0}],
-    )
+def _chat_reply(content: str, logprobs: ChoiceLogprobs | None = None) -> ModelResponse:
+    choice: Final = {"message": {"role": "assistant", "content": content}, "finish_reason": "stop", "index": 0}
+    return ModelResponse(model="gpt-4o", choices=[choice if logprobs is None else {**choice, "logprobs": logprobs}])
 
 
 def _reply_text(response: object) -> object:
@@ -6506,8 +6504,7 @@ async def _log_through_a_logging_only_guardrail(
             logged.append(_LoggedSuccess(kwargs, response_obj))
 
     callbacks: Final[list[str | Callable[..., object] | CustomLogger]] = [guardrail, RecordingLogger()]
-    client_response: Final = _chat_reply(reply)
-    client_response.choices[0].logprobs = reply_logprobs
+    client_response: Final = _chat_reply(reply, reply_logprobs)
     logging_obj: Final = LitellmLogging(
         model="gpt-4o",
         messages=[{"role": "user", "content": prompt_content}],
