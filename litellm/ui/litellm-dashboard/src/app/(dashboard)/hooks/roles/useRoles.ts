@@ -67,6 +67,21 @@ const useRolesChange = <TVariables>({ mutationFn, reread, onError }: RolesChange
   return { ...mutation, mutate };
 };
 
+const deleteRole = async (roleId: string): Promise<void> => {
+  await fetchClient.DELETE("/management/v1/roles/{role_id}", { params: { path: { role_id: roleId } } });
+};
+
+export const useDeleteRole = () =>
+  useRolesChange({
+    mutationFn: deleteRole,
+    reread: () => [roleKeys.all],
+    onError: (error) => {
+      if (isProblem(error, "role-in-use"))
+        toast.error(i18n.t("users.roles.toasts.notDeleted"), { description: error.message });
+      else toast.fromError(error);
+    },
+  });
+
 // The browser resolves "." and ".." in a path, which would ask a different route.
 const assignmentUserId = (id: string) => {
   if (id === "." || id === "..") throw new Error(i18n.t("users.userInfo.roles.unsupportedId"));
