@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict
 from litellm.constants import STREAM_SSE_DONE_STRING
 from litellm.integrations.clickhouse.clickhouse_spend_logger import spend_log_row_from_payload
 from litellm.integrations.clickhouse.spend_log_types import SpendLogRecord
+from litellm.caching.caching import Cache
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.prometheus import PrometheusLogger
@@ -1832,6 +1833,7 @@ async def _cut_then_fall_back(
     exporter_factory: Callable[[], _ExportedRows] = _ExportedRows,
     observers: tuple[CustomLogger, ...] = (),
     chat_upstream: Callable[[httpx.Request], httpx.Response] = _deepseek_completed_stream,
+    cache_responses: bool = False,
 ) -> _FallbackRun:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     spend_rows: Final = _SuccessPayloads()
@@ -1851,6 +1853,7 @@ async def _cut_then_fall_back(
         ],
         fallbacks=[{"primary": [name for name in groups if name != "primary"]}],
         num_retries=num_retries,
+        cache_responses=cache_responses,
     )
     prompt: Final = "Write a short story about a lighthouse keeper."
     shared_logging: Final = (
@@ -2700,21 +2703,33 @@ def _cut_then_faked_stream_answer(bill: _ProviderBill) -> Callable[[httpx.Reques
         model: Final = json.loads(request.content)["model"]
         if model in _ONE_CUT:
             return bill.failed_round(f"openai/{model}", _CUT_REPORTED_USAGE, _cut_stream(model, True))
-        answer: Final = {
-            **_openai_response(model, "completed"),
-            "output": [{
-                "type": "message", "id": "msg_fallback", "role": "assistant", "status": "completed",
-                "content": [{"type": "output_text", "text": "and lit the lamp.", "annotations": []}],
-            }],
-            "usage": {
-                "input_tokens": _FALLBACK_USAGE[0],
-                "output_tokens": _FALLBACK_USAGE[1],
-                "total_tokens": sum(_FALLBACK_USAGE),
-            },
-        }
-        return bill.charge(f"openai/{model}", _FALLBACK_USAGE, httpx.Response(200, json=answer))
+        return bill.charge(f"openai/{model}", _FALLBACK_USAGE, httpx.Response(200, json=_fallback_answer(model)))
 
     return upstream
+
+
+def _fallback_answer(model: str) -> Mapping[str, object]:
+    return {
+        **_openai_response(model, "completed"),
+        "output": [{
+            "type": "message", "id": "msg_fallback", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": "and lit the lamp.", "annotations": []}],
+        }],
+        "usage": {
+            "input_tokens": _FALLBACK_USAGE[0],
+            "output_tokens": _FALLBACK_USAGE[1],
+            "total_tokens": sum(_FALLBACK_USAGE),
+        },
+    }
+
+
+def _cut_then_streamed_answer(request: httpx.Request) -> httpx.Response:
+    model: Final = json.loads(request.content)["model"]
+    if model in _ONE_CUT:
+        return _cut_stream(model, True)
+    return _sse(
+        _openai_created(model), {"type": "response.completed", "sequence_number": 1, "response": _fallback_answer(model)}
+    )
 
 
 @pytest.mark.asyncio
@@ -2744,6 +2759,45 @@ async def test_responses_fallback_to_a_faked_stream_shows_the_client_the_fixed_m
 
     charged: Final = bill.cost + _FIXED_MARGIN
     assert (run.billed["response_cost"], run.client_usage.cost) == (pytest.approx(charged), pytest.approx(charged))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_streaming", [True, False], ids=["native_stream", "faked_stream"])
+async def test_a_fallback_answer_after_a_cut_is_cached_with_its_own_fixed_margin(
+    native_streaming: bool,
+    priced_cut_and_fallback: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not native_streaming:
+        litellm.register_model(
+            {"openai/fallback-model": {
+                "litellm_provider": "openai",
+                "mode": "responses",
+                "input_cost_per_token": _FALLBACK_PRICES[0],
+                "output_cost_per_token": _FALLBACK_PRICES[1],
+                "supports_native_streaming": False,
+            }},
+            persist_across_reloads=False,
+        )
+        litellm.get_model_info.cache_clear()
+    _charge_fixed_margins({"openai": _FIXED_MARGIN}, monkeypatch)
+    cache: Final = Cache(type="local")
+    monkeypatch.setattr(litellm, "cache", cache)
+    upstream: Final = (
+        _cut_then_streamed_answer if native_streaming else _cut_then_faked_stream_answer(_ProviderBill())
+    )
+
+    _ = await _cut_then_fall_back(upstream, _OPENAI_FALLBACK, 0, False, respx_mock, monkeypatch, cache_responses=True)
+
+    cached_answers: Final = tuple(
+        ResponsesAPIResponse.model_validate_json(cast(Mapping[str, str], entry)["response"])
+        for entry in cache.cache.cache_dict.values()
+    )
+    answer_cost: Final = _priced(_FALLBACK_USAGE, _FALLBACK_PRICES)
+    assert [cast(ResponseAPIUsage, answer.usage).cost for answer in cached_answers] == [
+        pytest.approx(answer_cost + _FIXED_MARGIN)
+    ]
 
 
 def _provider_billed_mcp_cuts(bill: _ProviderBill, cut_models: frozenset[str]) -> Callable[[httpx.Request], httpx.Response]:

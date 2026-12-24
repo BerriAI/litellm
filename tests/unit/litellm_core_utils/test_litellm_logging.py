@@ -15100,13 +15100,19 @@ def test_sync_success_handler_logs_a_stream_under_the_id_the_client_saw(
 
 def test_success_row_of_an_unpriced_continuation_carries_the_cut_tokens_without_a_partial_bill():
     class Recorder(CustomLogger):
-        def __init__(self):
+        def __init__(self) -> None:
             super().__init__()
-            self.logged = []
+            self.logged: tuple[tuple[int, int, float], ...] = ()
 
-        def log_success_event(self, kwargs, response_obj, start_time, end_time):
-            row = kwargs["standard_logging_object"]
-            self.logged.append((row["prompt_tokens"], row["completion_tokens"], row["response_cost"]))
+        def log_success_event(
+            self,
+            kwargs: Mapping[str, object],
+            response_obj: object,
+            start_time: datetime_unit_test,
+            end_time: datetime_unit_test,
+        ) -> None:
+            row: Final = cast(StandardLoggingPayload, kwargs["standard_logging_object"])
+            self.logged = (*self.logged, (row["prompt_tokens"], row["completion_tokens"], row["response_cost"]))
 
     recorder: Final = Recorder()
     logging_obj: Final = LitellmLogging(
@@ -15136,7 +15142,7 @@ def test_success_row_of_an_unpriced_continuation_carries_the_cut_tokens_without_
         cache_hit=False,
     )
 
-    assert recorder.logged == [(8, 3, 0.0)]
+    assert recorder.logged == ((8, 3, 0.0),)
 
 
 def test_response_cost_calculator_prices_terminal_responses_event_from_its_response():

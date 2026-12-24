@@ -541,6 +541,7 @@ class BaseResponsesAPIStreamingIterator:
         self._ended_in_a_failed_response = False
         self._success_handed_to_logging = False
         self._completed_response_cache_hit: bool | None = None
+        self._answer_usage: ResponseAPIUsage | None = None
         self._persist_completed_response_before_logging = True
         self._stream_created_time: float = time.time()
 
@@ -736,7 +737,7 @@ class BaseResponsesAPIStreamingIterator:
             else event.model_copy(update={"response": billed_response})
         )
         self.completed_response = terminal_chunk
-        stamp_responses_usage_cost(billed_response, self.logging_obj, self._raw_response_headers)
+        self._answer_usage = stamp_responses_usage_cost(billed_response, self.logging_obj, self._raw_response_headers)
 
         if chunk_type == ResponsesAPIStreamEvents.RESPONSE_FAILED:
             self._handle_logging_failed_response()
@@ -819,6 +820,12 @@ class BaseResponsesAPIStreamingIterator:
             openai_types.ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
         ):
             return evt
+        answer: Final = getattr(evt, "response", None)
+        self._answer_usage = (
+            answer.usage
+            if isinstance(answer, ResponsesAPIResponse) and isinstance(answer.usage, ResponseAPIUsage)
+            else None
+        )
         settled: Final = _terminal_event_less_fixed_margin_paid_by_cuts(evt, self.logging_obj)
         self.completed_response = settled
         self._log_completed_response(is_async=is_async)
@@ -1027,6 +1034,14 @@ class BaseResponsesAPIStreamingIterator:
     def _response_for_cache(self, response_obj: ResponsesAPIResponse) -> ResponsesAPIResponse:
         return response_obj
 
+    def _with_answer_usage(self, response_obj: ResponsesAPIResponse) -> ResponsesAPIResponse:
+        """The cache keeps the answer's own bill, its fixed margin included, since only the client of a request that
+        followed cut streams leaves out the margin they paid."""
+        answer_usage: Final = self._answer_usage
+        if answer_usage is None or answer_usage is response_obj.usage:
+            return response_obj
+        return response_obj.model_copy(update={"usage": answer_usage})
+
     def _persist_completed_response_to_cache(self, *, is_async: bool) -> None:
         if self._completed_response_cached:
             return
@@ -1079,7 +1094,7 @@ class BaseResponsesAPIStreamingIterator:
         if cache is None:
             return
 
-        cached_response: Final = _dump_json_safely(self._response_for_cache(response_obj))
+        cached_response: Final = _dump_json_safely(self._response_for_cache(self._with_answer_usage(response_obj)))
         if cached_response is None:
             return
         if is_async:
@@ -1410,7 +1425,7 @@ class BaseResponsesAPIStreamingIterator:
                 **self._relayed_search_tool_usage(),
             }
         )
-        stamp_responses_usage_cost(partial, self.logging_obj, self._raw_response_headers)
+        _ = stamp_responses_usage_cost(partial, self.logging_obj, self._raw_response_headers)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
 
     def _relayed_search_tool_usage(self) -> Mapping[str, ResponsesToolUsage]:
@@ -2432,14 +2447,16 @@ def stamp_responses_usage_cost(
     response_obj: ResponsesAPIResponse | None,
     logging_obj: LiteLLMLoggingObj | None,
     provider_headers: Mapping[str, str] | None = None,
-) -> None:
+) -> ResponseAPIUsage | None:
     """The terminal response's ``usage.cost`` is the bill litellm writes to the spend row. It is priced on a copy
     shaped the way the success handler shapes the spend row's result (the reported ``usage.cost`` in the
-    response-cost header, the usage in chat shape), so the client and the row read the same number."""
+    response-cost header, the usage in chat shape), so the client and the row read the same number. Returns the
+    answer's own billed usage, before the fixed margin cut streams paid is left out."""
     billed_usage: Final = _stamp_responses_bill(response_obj, logging_obj, provider_headers)
     if response_obj is None or logging_obj is None or billed_usage is None:
-        return
+        return None
     response_obj.usage = usage_less_fixed_margin_paid_by_cuts(billed_usage, logging_obj)  # rebind-ok: client usage
+    return billed_usage
 
 
 def _stamp_responses_bill(

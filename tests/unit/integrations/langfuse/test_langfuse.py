@@ -4,7 +4,7 @@ import threading
 from collections.abc import Iterator, Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 from uuid import uuid4
 
 import httpx
@@ -29,6 +29,7 @@ from litellm.litellm_core_utils.litellm_logging import DynamicLoggingCache as Le
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.thread_pool_executor import MAX_THREADS, executor
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.types.utils import StandardLoggingPayload
 
 _EXPORT_URL: Final = "https://langfuse.unit/api/public/otel/v1/traces"
 _VOLATILE_ATTRIBUTES: Final = frozenset(
@@ -622,8 +623,14 @@ class _BilledRequest(CustomLogger):
         self.costs: tuple[float, ...] = ()
         self.logged: Final = asyncio.Event()
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
-        self.costs = (*self.costs, kwargs["standard_logging_object"]["response_cost"])
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
+        self.costs = (*self.costs, cast(StandardLoggingPayload, kwargs["standard_logging_object"])["response_cost"])
         self.logged.set()
 
 

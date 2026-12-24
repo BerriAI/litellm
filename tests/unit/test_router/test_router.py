@@ -2725,8 +2725,14 @@ class _SpendRecorder(_SuccessRecorder):
         super().__init__()
         self.failures: Final[list[dict[str, object]]] = []
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
-        self.failures.append(kwargs["standard_logging_object"])
+    async def async_log_failure_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
+        self.failures.append(cast(dict[str, object], kwargs["standard_logging_object"]))
 
 
 class _FailureBlindSpend(CustomLogger):
@@ -2735,11 +2741,23 @@ class _FailureBlindSpend(CustomLogger):
         self.failed_requests = 0
         self.billed: tuple[tuple[float, int, int], ...] = ()
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
-        payload: Final = kwargs["standard_logging_object"]
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
+        payload: Final = cast(StandardLoggingPayload, kwargs["standard_logging_object"])
         self.billed = (*self.billed, (payload["response_cost"], payload["prompt_tokens"], payload["completion_tokens"]))
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    async def async_log_failure_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
         self.failed_requests += 1
 
 
@@ -2756,12 +2774,24 @@ class _ExportRecorder(CustomLogger):
         self.payloads = (*self.payloads, payload)
         self.clickhouse_rows = (*self.clickhouse_rows, (row["spend"], row["prompt_tokens"], row["completion_tokens"]))
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
         self._export(kwargs)
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    async def async_log_failure_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
         self._export(kwargs)
-        self.failures.append(kwargs["standard_logging_object"])
+        self.failures.append(cast(dict[str, object], kwargs["standard_logging_object"]))
 
     def assert_sums_to(self, billed: Mapping[str, object]) -> None:
         expected: Final = (pytest.approx(billed["response_cost"]), billed["prompt_tokens"], billed["completion_tokens"])
@@ -3460,8 +3490,16 @@ class _LogfireSpend:
     def __init__(self) -> None:
         self.spend: tuple[float, ...] = ()
 
-    def log_event(self, kwargs, response_obj, start_time, end_time, print_verbose, level) -> None:
-        self.spend = (*self.spend, kwargs["response_cost"])
+    def log_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+        print_verbose: Callable[[str], object],
+        level: str,
+    ) -> None:
+        self.spend = (*self.spend, cast(float, kwargs["response_cost"]))
 
 
 @pytest.mark.asyncio
@@ -3475,11 +3513,15 @@ async def test_a_cut_responses_stream_reaches_v2_string_and_function_loggers_onc
     sync_function_spend: Final[list[float]] = []
     async_function_spend: Final[list[float]] = []
 
-    def log_sync_function_spend(kwargs, completion_response, start_time, end_time) -> None:
-        sync_function_spend.append(kwargs["response_cost"])
+    def log_sync_function_spend(
+        kwargs: Mapping[str, object], completion_response: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        sync_function_spend.append(cast(float, kwargs["response_cost"]))
 
-    async def log_async_function_spend(kwargs, completion_response, start_time, end_time) -> None:
-        async_function_spend.append(kwargs["response_cost"])
+    async def log_async_function_spend(
+        kwargs: Mapping[str, object], completion_response: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        async_function_spend.append(cast(float, kwargs["response_cost"]))
 
     function_loggers: Final = ["logfire", log_sync_function_spend, log_async_function_spend]
     monkeypatch.setattr(responses_streaming_iterator, "executor", _InlineExecutor())

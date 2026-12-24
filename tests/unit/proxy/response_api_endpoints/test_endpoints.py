@@ -11,7 +11,7 @@ import functools
 import json
 import re
 import unittest
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -568,7 +568,13 @@ class _SuccessRows(CustomLogger):
         self.rows: tuple[_LoggedSpend, ...] = ()
         self.logged: Final = asyncio.Event()
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
         self.rows = (*self.rows, _LoggedSpend.of(kwargs))
         self.logged.set()
 
@@ -578,12 +584,23 @@ class _SuccessAndFailureRows(_SuccessRows):
         super().__init__()
         self.failures: tuple[_LoggedSpend, ...] = ()
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    async def async_log_failure_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
         self.failures = (*self.failures, _LoggedSpend.of(kwargs))
 
 
 class _PassThroughPostCallGuardrail(CustomGuardrail):
-    async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+    async def async_post_call_streaming_iterator_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        response: AsyncIterator[object],
+        request_data: dict[str, object],
+    ) -> AsyncGenerator[object, None]:
         async for chunk in response:
             yield chunk
 
