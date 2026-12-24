@@ -1088,6 +1088,99 @@ class TestOpenAIChatCompletionsHandlerToolCallsOutput:
         assert message.provider_specific_fields == {"thinking_text_segments": segments}
 
     @pytest.mark.asyncio
+    async def test_output_guardrail_streaming_rewrite_drops_thinking_text_segments(self):
+        """A streaming guardrail rewrite must also drop thinking_text_segments
+        from both chunk-level and delta-level provider_specific_fields so the
+        unmasked answer does not leak in the serialized stream."""
+        handler = OpenAIChatCompletionsHandler()
+        guardrail = MockMaskingGuardrail(guardrail_name="test")
+        answer = "my number is SECRET-4111-1111"
+        segments = [{"type": "text", "text": answer}, {"type": "thinking", "index": 0}]
+
+        chunks = [
+            ModelResponseStream(
+                id="chatcmpl-stream-segments",
+                created=1234567890,
+                model="claude-test",
+                object="chat.completion.chunk",
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(content="my number is ", role="assistant"),
+                    )
+                ],
+            ),
+            ModelResponseStream(
+                id="chatcmpl-stream-segments",
+                created=1234567890,
+                model="claude-test",
+                object="chat.completion.chunk",
+                provider_specific_fields={
+                    "thinking_text_segments": segments,
+                    "native_finish_reason": "end_turn",
+                },
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        finish_reason="stop",
+                        delta=Delta(
+                            content="SECRET-4111-1111",
+                            provider_specific_fields={
+                                "thinking_text_segments": segments,
+                                "native_finish_reason": "end_turn",
+                            },
+                        ),
+                    )
+                ],
+            ),
+        ]
+
+        await handler.process_output_streaming_response(chunks, guardrail)
+
+        assert chunks[0].choices[0].delta.content == "[REDACTED]"
+        assert chunks[1].choices[0].delta.content == ""
+        assert "thinking_text_segments" not in (chunks[1].provider_specific_fields or {})
+        assert chunks[1].provider_specific_fields == {"native_finish_reason": "end_turn"}
+        assert "thinking_text_segments" not in (chunks[1].choices[0].delta.provider_specific_fields or {})
+        assert chunks[1].choices[0].delta.provider_specific_fields == {"native_finish_reason": "end_turn"}
+        assert "SECRET" not in json.dumps([chunk.model_dump() for chunk in chunks])
+
+    @pytest.mark.asyncio
+    async def test_output_guardrail_streaming_unchanged_text_keeps_thinking_text_segments(self):
+        """When streaming guardrail leaves text untouched, keep thinking_text_segments."""
+        handler = OpenAIChatCompletionsHandler()
+        guardrail = MockMaskingGuardrail(guardrail_name="test")
+        answer = "a plain answer with nothing to mask"
+        segments = [{"type": "text", "text": answer}, {"type": "thinking", "index": 0}]
+
+        chunks = [
+            ModelResponseStream(
+                id="chatcmpl-stream-kept",
+                created=1234567890,
+                model="claude-test",
+                object="chat.completion.chunk",
+                provider_specific_fields={"thinking_text_segments": segments},
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        finish_reason="stop",
+                        delta=Delta(
+                            content=answer,
+                            role="assistant",
+                            provider_specific_fields={"thinking_text_segments": segments},
+                        ),
+                    )
+                ],
+            ),
+        ]
+
+        await handler.process_output_streaming_response(chunks, guardrail)
+
+        assert chunks[0].choices[0].delta.content == answer
+        assert chunks[0].provider_specific_fields == {"thinking_text_segments": segments}
+        assert chunks[0].choices[0].delta.provider_specific_fields == {"thinking_text_segments": segments}
+
+    @pytest.mark.asyncio
     async def test_input_guardrail_rewrite_of_a_replayed_server_tool_call_lands_on_the_request(self):
         handler: Final = OpenAIChatCompletionsHandler()
         data: Final = {
