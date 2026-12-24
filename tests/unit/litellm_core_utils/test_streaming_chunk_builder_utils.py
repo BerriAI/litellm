@@ -3613,3 +3613,68 @@ def test_rebuilt_gemini_stream_keeps_every_signature_and_the_whole_server_side_t
             }
         ],
     }
+
+
+def _token_logprob(token: str, logprob: float) -> dict[str, object]:
+    return {
+        "token": token,
+        "bytes": list(token.encode()),
+        "logprob": logprob,
+        "top_logprobs": [{"token": token, "bytes": None, "logprob": logprob}],
+    }
+
+
+def _logprobs_chunk(*choices: dict[str, object]) -> dict[str, object]:
+    return {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "my-model",
+        "choices": list(choices),
+    }
+
+
+def _logprobs_choice(index: int, token: str, logprob: float) -> dict[str, object]:
+    return {
+        "index": index,
+        "delta": {"role": "assistant", "content": token},
+        "logprobs": {"content": [_token_logprob(token, logprob)], "refusal": None},
+        "finish_reason": None,
+    }
+
+
+def _finish_choice(index: int) -> dict[str, object]:
+    return {"index": index, "delta": {}, "logprobs": None, "finish_reason": "stop"}
+
+
+@pytest.mark.parametrize("as_model", [True, False])
+def test_stream_chunk_builder_keeps_logprobs_from_every_chat_chunk(as_model: bool) -> None:
+    chunks: Final = [
+        _logprobs_chunk(_logprobs_choice(0, "Yes", -0.1)),
+        _logprobs_chunk(_logprobs_choice(0, " sure", -0.7)),
+        _logprobs_chunk(_finish_choice(0)),
+    ]
+
+    response: Final = stream_chunk_builder(chunks=[ModelResponseStream(**c) for c in chunks] if as_model else chunks)
+
+    assert response.choices[0].message.content == "Yes sure"
+    assert response.model_dump()["choices"][0]["logprobs"] == {
+        "content": [_token_logprob("Yes", -0.1), _token_logprob(" sure", -0.7)],
+        "refusal": None,
+    }
+
+
+def test_stream_chunk_builder_keeps_each_chat_choice_its_own_logprobs() -> None:
+    response: Final = stream_chunk_builder(
+        chunks=[
+            _logprobs_chunk(_logprobs_choice(0, "Yes", -0.1), _logprobs_choice(1, "No", -0.4)),
+            _logprobs_chunk(_logprobs_choice(1, " way", -0.5)),
+            _logprobs_chunk(_logprobs_choice(0, " sure", -0.7)),
+            _logprobs_chunk(_finish_choice(0), _finish_choice(1)),
+        ]
+    )
+
+    assert [[token.token for token in choice.logprobs.content] for choice in response.choices] == [
+        ["Yes", " sure"],
+        ["No", " way"],
+    ]
