@@ -4743,6 +4743,7 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "xai": _complete_with_provider_config,
             "groq": _complete_with_provider_config,
             "opencode_go": _complete_with_provider_config,
+            "routerhub": _complete_with_provider_config,
             "bedrock_mantle": _complete_bedrock_mantle,
             "a2a": _complete_with_provider_config,
             "gigachat": _complete_with_provider_config,

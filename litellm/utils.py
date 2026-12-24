@@ -11289,6 +11289,7 @@ class ProviderConfigManager:
             LlmProviders.ZAI: (lambda: litellm.ZAIChatConfig(), False),
             LlmProviders.BIGMODEL: (ProviderConfigManager._get_bigmodel_chat_config, False),
             LlmProviders.OPENCODE_GO: (ProviderConfigManager.get_opencode_go_config, True),
+            LlmProviders.ROUTERHUB: (ProviderConfigManager.get_routerhub_config, True),
             LlmProviders.LAMBDA_AI: (lambda: litellm.LambdaAIChatConfig(), False),
             LlmProviders.INCEPTION: (lambda: litellm.InceptionChatConfig(), False),
             LlmProviders.LLAMA: (lambda: litellm.LlamaAPIConfig(), False),
@@ -11492,6 +11493,12 @@ class ProviderConfigManager:
         from litellm.llms.opencode.chat.transformation import go_chat_config
 
         return go_chat_config(model)
+
+    @staticmethod
+    def get_routerhub_config(model: str) -> BaseConfig:
+        from litellm.llms.routerhub.chat.transformation import routerhub_chat_config
+
+        return routerhub_chat_config(model)
 
     @staticmethod
     def get_bedrock_mantle_config(model: str, model_info: Mapping[str, object] | None = None) -> BaseConfig:
@@ -11846,6 +11853,11 @@ class ProviderConfigManager:
             from litellm.llms.opencode.messages.transformation import OpenCodeGoMessagesConfig
 
             return OpenCodeGoMessagesConfig() if go_endpoint(model) == "/v1/messages" else None
+        if provider == LlmProviders.ROUTERHUB:
+            from litellm.llms.routerhub.common_utils import routerhub_endpoint
+            from litellm.llms.routerhub.messages.transformation import RouterHubMessagesConfig
+
+            return RouterHubMessagesConfig() if routerhub_endpoint(model) == "/v1/messages" else None
         model_lower: Final = model.lower()
         if litellm.LlmProviders.ANTHROPIC == provider:
             return litellm.AnthropicMessagesConfig()
@@ -12106,6 +12118,11 @@ class ProviderConfigManager:
             from litellm.llms.opencode.responses.transformation import OpenCodeGoResponsesConfig
 
             return OpenCodeGoResponsesConfig() if go_endpoint(model or "") == "/v1/responses" else None
+        if provider == LlmProviders.ROUTERHUB:
+            from litellm.llms.routerhub.common_utils import routerhub_endpoint
+            from litellm.llms.routerhub.responses.transformation import RouterHubResponsesConfig
+
+            return RouterHubResponsesConfig() if routerhub_endpoint(model or "") == "/v1/responses" else None
         if litellm.LlmProviders.OPENAI == provider:
             return litellm.OpenAIResponsesAPIConfig()
         elif litellm.LlmProviders.AZURE == provider:
@@ -12273,6 +12290,10 @@ class ProviderConfigManager:
             from litellm.llms.opencode.chat.transformation import OpenCodeGoChatConfig
 
             return OpenCodeGoChatConfig()
+        if provider == LlmProviders.ROUTERHUB:
+            from litellm.llms.routerhub.chat.transformation import RouterHubChatConfig
+
+            return RouterHubChatConfig()
         if LlmProviders.FIREWORKS_AI == provider:
             return litellm.FireworksAIConfig()
         elif LlmProviders.BASETEN == provider:

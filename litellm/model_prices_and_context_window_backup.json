@@ -157514,5 +157514,737 @@
         "supported_output_modalities": [
             "video"
         ]
+    },
+    "routerhub/gpt-6.2-sol": {
+        "litellm_provider": "routerhub",
+        "mode": "responses",
+        "supported_endpoints": [
+            "/v1/responses"
+        ],
+        "input_cost_per_token": 1.49477e-07,
+        "output_cost_per_token": 7.47385e-07,
+        "cache_read_input_token_cost": 7.47385e-09,
+        "cache_creation_input_token_cost": 1.8684625e-07,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/gpt-6.1-terra": {
+        "litellm_provider": "routerhub",
+        "mode": "responses",
+        "supported_endpoints": [
+            "/v1/responses"
+        ],
+        "input_cost_per_token": 7e-08,
+        "output_cost_per_token": 3.5e-07,
+        "cache_read_input_token_cost": 4e-09,
+        "cache_creation_input_token_cost": 9e-08,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/claude-fable-5-2": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/messages"
+        ],
+        "input_cost_per_token": 1.4349776e-06,
+        "output_cost_per_token": 7.174888e-06,
+        "cache_read_input_token_cost": 3.587444e-08,
+        "cache_creation_input_token_cost": 1.793722e-06,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/claude-opus-5-6": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/messages"
+        ],
+        "input_cost_per_token": 1.2e-06,
+        "output_cost_per_token": 6e-06,
+        "cache_read_input_token_cost": 6e-08,
+        "cache_creation_input_token_cost": 1.5e-06,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json",
+        "default_reasoning_effort": "medium",
+        "supports_adaptive_thinking": true,
+        "supports_low_reasoning_effort": true,
+        "supports_max_reasoning_effort": true,
+        "supports_reasoning": true,
+        "supports_xhigh_reasoning_effort": true,
+        "thinking_always_on": true
+    },
+    "routerhub/claude-opus-5-5": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/messages"
+        ],
+        "input_cost_per_token": 7.17489e-07,
+        "output_cost_per_token": 3.587445e-06,
+        "cache_read_input_token_cost": 3.587445e-08,
+        "cache_creation_input_token_cost": 8.9686125e-07,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "supports_vision": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/claude-sonnet-5-6": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/messages"
+        ],
+        "input_cost_per_token": 5e-07,
+        "output_cost_per_token": 2.5e-06,
+        "cache_read_input_token_cost": 2.5e-08,
+        "cache_creation_input_token_cost": 6.25e-07,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json",
+        "default_reasoning_effort": "medium",
+        "supports_adaptive_thinking": true,
+        "supports_between_tools_thinking": false,
+        "supports_low_reasoning_effort": true,
+        "supports_max_reasoning_effort": true,
+        "supports_reasoning": true,
+        "supports_xhigh_reasoning_effort": true,
+        "thinking_always_on": true
+    },
+    "routerhub/claude-sonnet-5-5": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/messages"
+        ],
+        "input_cost_per_token": 3.587445e-07,
+        "output_cost_per_token": 1.7937225e-06,
+        "cache_read_input_token_cost": 3.587445e-08,
+        "cache_creation_input_token_cost": 4.48430625e-07,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/claude-haiku-5-5": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/messages"
+        ],
+        "input_cost_per_token": 1.79375e-08,
+        "output_cost_per_token": 8.96875e-08,
+        "cache_read_input_token_cost": 1.79375e-09,
+        "cache_creation_input_token_cost": 2.2421875e-08,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/gemini-4-carbon": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 5e-07,
+        "output_cost_per_token": 2.5e-06,
+        "cache_read_input_token_cost": 2.5e-08,
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/gemini-4-argon": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 5e-07,
+        "output_cost_per_token": 2.5e-06,
+        "cache_read_input_token_cost": 2.5e-08,
+        "max_input_tokens": 1048575,
+        "max_output_tokens": 65536,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/gemini-4-neon": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 7.5e-07,
+        "output_cost_per_token": 3.75e-06,
+        "cache_read_input_token_cost": 3.75e-08,
+        "max_input_tokens": 1048575,
+        "max_output_tokens": 65536,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/gemini-4-hydrogen": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 3.75e-07,
+        "output_cost_per_token": 1.875e-06,
+        "cache_read_input_token_cost": 1.875e-08,
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/gemini-4-helium": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 3.75e-07,
+        "output_cost_per_token": 1.875e-06,
+        "cache_read_input_token_cost": 1.875e-08,
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "supports_vision": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/grok-4.7": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 7.1749e-08,
+        "output_cost_per_token": 2.15247e-07,
+        "cache_read_input_token_cost": 1.793725e-08,
+        "max_input_tokens": 500000,
+        "supports_vision": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/grok-4.6": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 7.1749e-08,
+        "output_cost_per_token": 2.15247e-07,
+        "cache_read_input_token_cost": 1.793725e-08,
+        "max_input_tokens": 500000,
+        "supports_vision": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/grok-4.5": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 7.1749e-08,
+        "output_cost_per_token": 2.15247e-07,
+        "cache_read_input_token_cost": 1.076235e-08,
+        "max_input_tokens": 500000,
+        "supports_vision": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/deepseek-v4-pro": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 1.5e-07,
+        "output_cost_per_token": 3e-07,
+        "cache_read_input_token_cost": 1.6e-09,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 384000,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/deepseek-v4-pro-uncensored": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 2e-07,
+        "output_cost_per_token": 4e-07,
+        "cache_read_input_token_cost": 1.6e-09,
+        "max_input_tokens": 1000000,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/deepseek-v4-pro-abliterated": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 4e-07,
+        "output_cost_per_token": 1.6e-06,
+        "cache_read_input_token_cost": 4e-08,
+        "cache_creation_input_token_cost": 4e-07,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/glm-5.4": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 3e-07,
+        "output_cost_per_token": 9.42857143e-07,
+        "cache_read_input_token_cost": 5.5714286e-08,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/glm-5.4-uncensored": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 4e-07,
+        "output_cost_per_token": 1.257142857e-06,
+        "cache_read_input_token_cost": 7.4285714e-08,
+        "cache_creation_input_token_cost": 4e-07,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/glm-5.3": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 1.5e-07,
+        "output_cost_per_token": 4.71428571e-07,
+        "cache_read_input_token_cost": 1.16591986e-07,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/glm-5.3-uncensored": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 2e-07,
+        "output_cost_per_token": 6.28571429e-07,
+        "cache_read_input_token_cost": 1.16591986e-07,
+        "max_input_tokens": 1000000,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/glm-5.3-abliterated": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 4e-07,
+        "output_cost_per_token": 1.333333333e-06,
+        "cache_read_input_token_cost": 1.6e-07,
+        "max_input_tokens": 917504,
+        "max_output_tokens": 131072,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/glm-5.3-flash": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 1e-07,
+        "output_cost_per_token": 3.33333333e-07,
+        "cache_read_input_token_cost": 1.3453e-08,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/glm-5.3-flash-uncensored": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 1.5e-07,
+        "output_cost_per_token": 5e-07,
+        "cache_read_input_token_cost": 1.3453e-08,
+        "max_input_tokens": 1000000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/glm-5.3-flash-uncensored-roleplay": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 3e-07,
+        "output_cost_per_token": 1e-06,
+        "cache_read_input_token_cost": 1.2e-07,
+        "max_input_tokens": 524288,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/glm-5.3-flash-abliterated": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 3e-07,
+        "output_cost_per_token": 1e-06,
+        "cache_read_input_token_cost": 1.2e-07,
+        "max_input_tokens": 917504,
+        "max_output_tokens": 131072,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/qwen4-max": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 4e-07,
+        "output_cost_per_token": 1.2e-06,
+        "cache_read_input_token_cost": 2e-08,
+        "cache_creation_input_token_cost": 5e-07,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 131072,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/qwen3.8-max": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 3e-07,
+        "output_cost_per_token": 9e-07,
+        "cache_read_input_token_cost": 3.75e-08,
+        "cache_creation_input_token_cost": 3.75e-07,
+        "max_input_tokens": 983000,
+        "max_output_tokens": 131000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/qwen3.8-max-uncensored": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 4e-07,
+        "output_cost_per_token": 1.2e-06,
+        "cache_read_input_token_cost": 5e-08,
+        "cache_creation_input_token_cost": 5e-07,
+        "max_input_tokens": 983000,
+        "max_output_tokens": 131000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/kimi-k3.1-pro": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 4e-07,
+        "output_cost_per_token": 2e-06,
+        "cache_read_input_token_cost": 4e-08,
+        "max_input_tokens": 1048575,
+        "max_output_tokens": 1048576,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/kimi-k3.1-pro-uncensored": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 5e-07,
+        "output_cost_per_token": 2.5e-06,
+        "cache_read_input_token_cost": 5e-08,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/kimi-k3.1-pro-abliterated": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 1.4e-06,
+        "output_cost_per_token": 2.8e-06,
+        "cache_read_input_token_cost": 1.4e-07,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/abliterated-model-large-flash": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 9e-07,
+        "output_cost_per_token": 1.8e-06,
+        "cache_read_input_token_cost": 9e-08,
+        "cache_creation_input_token_cost": 9e-07,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/abliterated-model-large-v2": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 2.7e-06,
+        "output_cost_per_token": 4.5e-06,
+        "cache_read_input_token_cost": 2.7e-07,
+        "cache_creation_input_token_cost": 2.7e-06,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/gemma-4-31b": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 6e-08,
+        "output_cost_per_token": 1.8e-07,
+        "cache_read_input_token_cost": 6e-08,
+        "max_input_tokens": 256000,
+        "max_output_tokens": 128000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/gemma-4-26b": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 5e-08,
+        "output_cost_per_token": 1.5e-07,
+        "cache_read_input_token_cost": 5e-08,
+        "max_input_tokens": 262144,
+        "max_output_tokens": 131072,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/gemma-4-26b-uncensored": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 1.9e-07,
+        "output_cost_per_token": 8.8e-07,
+        "cache_read_input_token_cost": 1.9e-07,
+        "max_input_tokens": 262144,
+        "max_output_tokens": 65536,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/mimo-v2.6-pro": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 2.175e-07,
+        "output_cost_per_token": 4.35e-07,
+        "cache_read_input_token_cost": 2.175e-07,
+        "max_input_tokens": 1048576,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/mimo-v2.6-flash": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 7e-08,
+        "output_cost_per_token": 1.4e-07,
+        "cache_read_input_token_cost": 7e-08,
+        "max_input_tokens": 1048576,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/amazon-ergo": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 9.5e-07,
+        "output_cost_per_token": 2.95e-06,
+        "cache_read_input_token_cost": 1e-07,
+        "max_input_tokens": 1000000,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/qwen4-uncensored-roleplay": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 2.5e-07,
+        "output_cost_per_token": 1.5e-06,
+        "cache_read_input_token_cost": 2.5e-08,
+        "max_input_tokens": 1000000,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/qwen4-abliterated": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 2.5e-07,
+        "output_cost_per_token": 1.5e-06,
+        "cache_read_input_token_cost": 2.5e-08,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/muse-spark-1.3": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 6.25e-07,
+        "output_cost_per_token": 2.125e-06,
+        "cache_read_input_token_cost": 7.5e-08,
+        "cache_creation_input_token_cost": 6.25e-07,
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/gpt-6.3-astra": {
+        "litellm_provider": "routerhub",
+        "mode": "responses",
+        "supported_endpoints": [
+            "/v1/responses"
+        ],
+        "input_cost_per_token": 5.97908e-07,
+        "output_cost_per_token": 2.98954e-06,
+        "cache_read_input_token_cost": 2.98954e-08,
+        "cache_creation_input_token_cost": 7.47385e-07,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/deepseek-v4.1-flash-1214": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 1.5e-07,
+        "output_cost_per_token": 6e-07,
+        "cache_read_input_token_cost": 3e-09,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 384000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/deepseek-v4.1-flash-1214-uncensored": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 1.5e-07,
+        "output_cost_per_token": 6e-07,
+        "cache_read_input_token_cost": 3e-09,
+        "cache_creation_input_token_cost": 1.5e-07,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 384000,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
+    },
+    "routerhub/deepseek-v4.1-flash-1214-abliterated": {
+        "litellm_provider": "routerhub",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 1e-07,
+        "output_cost_per_token": 5.5e-07,
+        "cache_read_input_token_cost": 3e-08,
+        "cache_creation_input_token_cost": 3e-07,
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "supports_vision": true,
+        "supports_function_calling": true,
+        "source": "https://routerhub.si/models.json"
     }
 }

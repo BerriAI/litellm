@@ -1032,6 +1032,7 @@ LITELLM_CHAT_PROVIDERS: Final = [
     "oci",
     "morph",
     "opencode_go",
+    "routerhub",
     "lambda_ai",
     "inception",
     "vercel_ai_gateway",

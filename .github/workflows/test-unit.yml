@@ -379,6 +379,7 @@ jobs:
               tests/unit/llms/oobabooga
               tests/unit/llms/openai_like
               tests/unit/llms/opencode
+              tests/unit/llms/routerhub
               tests/unit/llms/opensandbox
               tests/unit/llms/opensearch
               tests/unit/llms/openrouter

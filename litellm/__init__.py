@@ -755,6 +755,7 @@ v0_models: Set[str] = set()
 vispark_models: Final[Set[str]] = set()
 morph_models: Set[str] = set()
 opencode_go_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+routerhub_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 lambda_ai_models: Set[str] = set()
 inception_models: Set[str] = set()
 hyperbolic_models: Set[str] = set()
@@ -952,6 +953,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "vispark": vispark_models,
             "morph": morph_models,
             "opencode_go": opencode_go_models,
+            "routerhub": routerhub_models,
             "lambda_ai": lambda_ai_models,
             "inception": inception_models,
             "hyperbolic": hyperbolic_models,
@@ -1302,6 +1304,7 @@ def _known_models() -> frozenset[str]:
         | vispark_models
         | morph_models
         | opencode_go_models
+        | routerhub_models
         | lambda_ai_models
         | inception_models
         | black_forest_labs_models
@@ -1457,6 +1460,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "vispark": vispark_models,
         "morph": morph_models,
         "opencode_go": opencode_go_models,
+        "routerhub": routerhub_models,
         "lambda_ai": lambda_ai_models,
         "inception": inception_models,
         "hyperbolic": hyperbolic_models,

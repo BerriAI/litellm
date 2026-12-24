@@ -2429,6 +2429,34 @@
     "default_model_placeholder": "glm-5.3-flash"
   },
   {
+    "provider": "ROUTERHUB",
+    "provider_display_name": "RouterHub",
+    "litellm_provider": "routerhub",
+    "credential_fields": [
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": "RouterHub API key",
+        "tooltip": "Your RouterHub API key from https://routerhub.si/dashboard/keys.",
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://routerhub.si/v1",
+        "tooltip": "Optional custom base URL for RouterHub (defaults to https://routerhub.si/v1).",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": "https://routerhub.si/v1"
+      }
+    ],
+    "default_model_placeholder": "deepseek-v4.1-flash-1214"
+  },
+  {
     "provider": "LAMBDA_AI",
     "provider_display_name": "Lambda Ai",
     "litellm_provider": "lambda_ai",
