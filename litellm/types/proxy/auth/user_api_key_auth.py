@@ -1,3 +1,4 @@
+import hashlib
 import operator
 from collections.abc import Mapping
 from datetime import datetime
@@ -12,6 +13,11 @@ from typing import (
 from pydantic import ConfigDict, Field, PrivateAttr, TypeAdapter, model_validator
 from typing_extensions import TypeIs  # noqa: TID251  # narrows the before-validator input without copying it
 
+from litellm.constants import (
+    JWT_SESSION_KEY_HASHED_USER_ID_PREFIX,
+    JWT_SESSION_KEY_MAX_USER_ID_BYTES,
+    JWT_SESSION_KEY_PREFIX,
+)
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.models.team import Member
 from litellm.models.verification_token import LiteLLM_VerificationToken
@@ -47,9 +53,27 @@ def is_jwt(token: str | None) -> bool:
     return len(parts) == 3
 
 
-def hash_token(token: str) -> str:
-    import hashlib
+def jwt_session_key(user_id: object) -> str | None:
+    """The daily rollups index this key next to the user id, so an id near Postgres's index row limit is hashed.
 
+    An id already spelled like a hashed one is hashed too, so it never shares the longer id's key.
+    """
+    if not isinstance(user_id, str) or not user_id:
+        return None
+    raw_user_id: Final = user_id.encode("utf-8", "surrogatepass")
+    if len(raw_user_id) > JWT_SESSION_KEY_MAX_USER_ID_BYTES or user_id.startswith(
+        JWT_SESSION_KEY_HASHED_USER_ID_PREFIX
+    ):
+        hashed_user_id: Final = hashlib.sha256(raw_user_id).hexdigest()
+        return f"{JWT_SESSION_KEY_PREFIX}-{JWT_SESSION_KEY_HASHED_USER_ID_PREFIX}{hashed_user_id}"
+    return f"{JWT_SESSION_KEY_PREFIX}-{user_id}"
+
+
+def is_own_jwt_session_key(api_key: object, user_id: object) -> bool:
+    return api_key is not None and api_key == jwt_session_key(user_id)
+
+
+def hash_token(token: str) -> str:
     # Hash the string using SHA-256
     hashed_token: Final = hashlib.sha256(token.encode()).hexdigest()
 
@@ -153,6 +177,18 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     _catalog_key_permission: LiteLLM_ObjectPermissionTable | None = PrivateAttr(default=None)
     _catalog_key_agent_changed: bool = PrivateAttr(default=False)
 
+    # An absent user on a service key must stay absent, even after repeated header mappings.
+    _user_before_attribution: tuple[str | None] | None = PrivateAttr(default=None)
+
+    def apply_user_attribution(self, user_id: str) -> None:
+        if self._user_before_attribution is None:
+            self._user_before_attribution = (self.user_id,)
+        self.user_id = user_id
+
+    @property
+    def authenticated_user_id(self) -> str | None:
+        return self._user_before_attribution[0] if self._user_before_attribution is not None else self.user_id
+
     def attach_catalog_key(self, key: "UserAPIKeyAuth") -> None:
         self.object_permission_id = key.object_permission_id
         self.object_permission = key.object_permission
@@ -199,6 +235,18 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values: Final = _BILLING_FIELDS_ADAPTER.validate_python(origin.model_dump(include=set(fields)))
         return self.model_copy(update=values)
 
+    _role_permissions: frozenset[str] = PrivateAttr(default=frozenset())
+
+    @property
+    def role_permissions(self) -> frozenset[str]:
+        """What the caller's roles grant on this request's endpoint. Never serialized."""
+        return self._role_permissions
+
+    def with_role_permissions(self, granted: frozenset[str]) -> "UserAPIKeyAuth":
+        permitted: Final = self.model_copy()
+        permitted._role_permissions = granted
+        return permitted
+
     _customer_model_scopes: tuple[tuple[str, ...], ...] = PrivateAttr(default=())
 
     @property
@@ -226,6 +274,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     tpm_limit_per_model: dict[str, int] | None = None
     user_tpm_limit: int | None = None
     user_rpm_limit: int | None = None
+    user_max_parallel_requests: int | None = Field(default=None, exclude=True)
     user_email: str | None = None
     user_spend: float | None = None
     user_max_budget: float | None = None
@@ -269,6 +318,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     authenticated_by_custom_auth: bool = Field(default=False, exclude=True)
     impersonated_by: str | None = Field(default=None, exclude=True)
     via_oauth2_introspection: bool = Field(default=False, exclude=True)
+    via_trusted_header: bool = Field(default=False, exclude=True)
     via_virtual_key: bool = Field(
         default=False,
         exclude=True,
@@ -286,6 +336,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     billing_agent_policy: AgentResponse | None = Field(default=None, exclude=True)
     _managed_delegation_verified: bool = PrivateAttr(default=False)
     managed_agent_policy: AgentResponse | None = Field(default=None, exclude=True)
+    jwt_agent_id: str | None = Field(default=None, exclude=True)
     managed_agent_context: ManagedAgentContext | None = Field(default=None, exclude=True)
     agent_caller: AgentCaller | None = Field(
         default=None,
@@ -343,10 +394,12 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("mcp_authorization_is_admission_credential", None)
         values.pop("mcp_toolset_id", None)
         values.pop("via_oauth2_introspection", None)
+        values.pop("via_trusted_header", None)
         values.pop("via_virtual_key", None)
         values.pop("authenticated_by_custom_auth", None)
         values.pop("impersonated_by", None)
         values.pop("agent_caller", None)
+        values.pop("jwt_agent_id", None)
         values.pop("managed_agent_context", None)
         values.pop("managed_agent_policy", None)
         values.pop("invoked_agent_id", None)
@@ -354,7 +407,9 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("agent_invocation_cost", None)
         values.pop("billing_agent_policy", None)
         api_key: Final = values.get("api_key")
-        if api_key is not None:
+        if is_own_jwt_session_key(api_key, values.get("user_id")):
+            values.update({"token": api_key})
+        elif api_key is not None:
             values.update({"token": cls._safe_hash_litellm_api_key(api_key)})  # pyright: ignore[reportArgumentType]  # non-str fails in the hasher
             if isinstance(api_key, str):
                 values.update({"api_key": cls._safe_hash_litellm_api_key(api_key)})

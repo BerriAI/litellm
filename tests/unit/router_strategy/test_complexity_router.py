@@ -1611,9 +1611,7 @@ class TestKeywordFalsePositives:
         """'try' should not match in 'entry'."""
         prompt = "What is the entry point for this application?"
         tier, score, signals = complexity_router.classify(prompt)
-        # 'entry' contains 'try' but should not trigger code detection
-        # Note: 'application' might trigger something, but 'try' should not
-        pass  # Just ensure no crash; false positive check is the main goal
+        assert not any("code" in s.lower() for s in signals), "False positive: got code signal from 'entry'"
 
     def test_error_not_in_terrorism(self, complexity_router):
         """'error' should not match in 'terrorism'."""

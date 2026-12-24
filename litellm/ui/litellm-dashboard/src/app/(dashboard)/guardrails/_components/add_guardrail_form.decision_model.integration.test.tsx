@@ -46,8 +46,8 @@ describe("AddGuardrailForm decision model questions", () => {
     });
     vi.mocked(modelHubCall).mockResolvedValue({
       data: [
-        { model_group: "jev-latest", providers: ["typesafe"], mode: "evaluation" },
-        { model_group: "gpt-5", providers: ["openai"], mode: "evaluation" },
+        { model_group: "jev-latest", providers: ["typesafe"], mode: "decisions" },
+        { model_group: "gpt-5", providers: ["openai"], mode: "decisions" },
       ],
     });
   });
@@ -78,8 +78,8 @@ describe("AddGuardrailForm decision model questions", () => {
     const user = userEvent.setup({ delay: null, pointerEventsCheck: 0 });
     vi.mocked(modelHubCall).mockResolvedValue({
       data: [
-        { model_group: "jev-latest", providers: ["typesafe"], mode: "evaluation" },
-        { model_group: "gpt-5", providers: ["openai"], mode: "evaluation" },
+        { model_group: "jev-latest", providers: ["typesafe"], mode: "decisions" },
+        { model_group: "gpt-5", providers: ["openai"], mode: "decisions" },
         { model_group: "gpt-4o-mini", providers: ["openai"], mode: "chat" },
       ],
     });
@@ -127,9 +127,9 @@ describe("AddGuardrailForm decision model questions", () => {
     const user = userEvent.setup({ delay: null, pointerEventsCheck: 0 });
     vi.mocked(modelHubCall).mockResolvedValue({
       data: [
-        { model_group: "jev-preview", providers: ["typesafe"], mode: "evaluation" },
-        { model_group: "gpt-5", providers: ["openai"], mode: "evaluation" },
-        { model_group: "jev-latest", providers: ["typesafe"], mode: "evaluation" },
+        { model_group: "jev-preview", providers: ["typesafe"], mode: "decisions" },
+        { model_group: "gpt-5", providers: ["openai"], mode: "decisions" },
+        { model_group: "jev-latest", providers: ["typesafe"], mode: "decisions" },
       ],
     });
     renderWithProviders(renderFromCard(true));
@@ -162,8 +162,8 @@ describe("AddGuardrailForm decision model questions", () => {
     const user = userEvent.setup({ delay: null, pointerEventsCheck: 0 });
     vi.mocked(modelHubCall).mockResolvedValue({
       data: [
-        { model_group: "jev-latest", providers: ["typesafe"], mode: "evaluation" },
-        { model_group: "jev-preview", providers: ["typesafe"], mode: "evaluation" },
+        { model_group: "jev-latest", providers: ["typesafe"], mode: "decisions" },
+        { model_group: "jev-preview", providers: ["typesafe"], mode: "decisions" },
       ],
     });
     const { rerender } = renderWithProviders(renderFromCard(true));
@@ -175,9 +175,9 @@ describe("AddGuardrailForm decision model questions", () => {
 
     vi.mocked(modelHubCall).mockResolvedValue({
       data: [
-        { model_group: "jev-1.13.0", providers: ["typesafe"], mode: "evaluation" },
-        { model_group: "jev-latest", providers: ["typesafe"], mode: "evaluation" },
-        { model_group: "jev-preview", providers: ["typesafe"], mode: "evaluation" },
+        { model_group: "jev-1.13.0", providers: ["typesafe"], mode: "decisions" },
+        { model_group: "jev-latest", providers: ["typesafe"], mode: "decisions" },
+        { model_group: "jev-preview", providers: ["typesafe"], mode: "decisions" },
       ],
     });
     rerender(renderFromCard(true, "refreshed-token"));
@@ -464,7 +464,7 @@ describe("AddGuardrailForm decision model create flow", () => {
     vi.mocked(getGuardrailUISettings).mockResolvedValue({ decision_model_providers: ["typesafe"] });
     vi.mocked(modelHubCall).mockResolvedValue({
       data: [
-        { model_group: "jev-latest", providers: ["typesafe"], mode: "evaluation" },
+        { model_group: "jev-latest", providers: ["typesafe"], mode: "decisions" },
         { model_group: "gpt-5", providers: ["openai"], mode: "chat" },
       ],
     });

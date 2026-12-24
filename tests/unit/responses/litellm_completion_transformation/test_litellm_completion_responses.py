@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, cast
@@ -17,7 +18,7 @@ from openai.types.responses.response_function_web_search import (
     ActionSearchSource,
     ResponseFunctionWebSearch,
 )
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, PREVIOUS_RESPONSE_IDS_METADATA_KEY
@@ -1522,7 +1523,6 @@ class TestFunctionCallTransformation:
                 "function": {"name": "shell", "arguments": {"command": "ls"}},
             },
             tool_call_id="call_456",
-            index=0,
         )
 
         assert json.loads(chunk["function"]["arguments"]) == {"command": "ls"}
@@ -1532,10 +1532,138 @@ class TestFunctionCallTransformation:
         chunk = LiteLLMCompletionResponsesConfig._create_tool_call_chunk(
             tool_use_definition={"id": "call_789", "type": "function", "function": {"name": "shell"}},
             tool_call_id="call_789",
-            index=0,
         )
 
-        assert chunk["function"]["arguments"] == "{}"
+        assert chunk == {
+            "id": "call_789",
+            "type": "function",
+            "function": {"name": "shell", "arguments": "{}"},
+        }
+
+    def test_replayed_function_call_tool_calls_omit_streaming_index_field(self) -> None:
+        """Outbound chat assistant tool_calls from Responses function_call items must not include streaming index."""
+        chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model="openai/gpt-4o",
+            input=[
+                {
+                    "type": "function_call",
+                    "call_id": "call_123",
+                    "name": "shell",
+                    "arguments": '{"command": "pytest"}',
+                }
+            ],
+            responses_api_request={},
+        )
+        assert chat_request["messages"] == [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_123",
+                        "type": "function",
+                        "function": {"name": "shell", "arguments": '{"command": "pytest"}'},
+                    }
+                ],
+            }
+        ]
+
+    @pytest.mark.parametrize(
+        ("tool_call_item", "expected_arguments"),
+        [
+            ({"type": "function_call", "name": "list_files", "arguments": "", "call_id": "call_1"}, {}),
+            ({"type": "function_call", "name": "list_files", "call_id": "call_1"}, {}),
+            ({"type": "custom_tool_call", "name": "apply_patch", "input": "", "call_id": "call_1"}, {"content": ""}),
+            ({"type": "custom_tool_call", "name": "apply_patch", "call_id": "call_1"}, {"content": ""}),
+        ],
+    )
+    def test_replayed_tool_call_without_arguments_is_sent_as_valid_json(
+        self, tool_call_item: dict[str, str], expected_arguments: dict[str, str]
+    ):
+        """Strict Chat Completions gateways reject an assistant tool call whose arguments are not JSON."""
+        output_type: Final = (
+            "custom_tool_call_output" if tool_call_item["type"] == "custom_tool_call" else "function_call_output"
+        )
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"type": "message", "role": "user", "content": "List the files"},
+                tool_call_item,
+                {"type": output_type, "call_id": "call_1", "output": "a.txt"},
+            ],
+            responses_api_request={},
+        )
+
+        tool_calls: Final = list(
+            chain.from_iterable(message_field(message, "tool_calls") or [] for message in messages)
+        )
+        assert [json.loads(tool_call["function"]["arguments"]) for tool_call in tool_calls] == [expected_arguments]
+
+    def test_tool_call_without_arguments_is_returned_as_an_empty_json_object(self):
+        """Responses API clients parse a function_call item's arguments as JSON."""
+        from litellm.types.utils import Choices, Message, ModelResponse
+
+        tool_call_id: Final = "call_returned_without_arguments"
+        try:
+            items: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_tools_to_responses_tools(
+                chat_completion_response=ModelResponse(
+                    choices=[
+                        Choices(
+                            message=Message(
+                                content=None,
+                                tool_calls=[
+                                    {
+                                        "id": tool_call_id,
+                                        "type": "function",
+                                        "function": {"name": "list_files", "arguments": ""},
+                                    }
+                                ],
+                            )
+                        )
+                    ]
+                ),
+            )
+        finally:
+            TOOL_CALLS_CACHE.delete_cache(key=tool_call_id)
+
+        assert [json.loads(item.arguments) for item in items] == [{}]
+
+    def test_cached_custom_tool_call_without_input_keeps_its_content_wrapper(self):
+        """A custom tool call the model made with no input is replayed from the cache on the next turn."""
+        tool_call_id: Final = "call_cached_custom_without_input"
+        TOOL_CALLS_CACHE.set_cache(
+            key=tool_call_id,
+            value={"id": tool_call_id, "type": "function", "function": {"name": "apply_patch", "arguments": ""}},
+        )
+
+        try:
+            messages: Final = (
+                LiteLLMCompletionResponsesConfig._transform_responses_api_tool_call_output_to_chat_completion_message(
+                    tool_call_output={"type": "custom_tool_call_output", "call_id": tool_call_id, "output": "ok"}
+                )
+            )
+        finally:
+            TOOL_CALLS_CACHE.delete_cache(key=tool_call_id)
+
+        assert json.loads(messages[0]["tool_calls"][0]["function"]["arguments"]) == {"content": ""}
+
+    def test_cached_tool_call_without_arguments_is_sent_as_valid_json(self):
+        """A tool call the model made with no arguments is replayed from the cache on the next turn."""
+        tool_call_id: Final = "call_cached_without_arguments"
+        TOOL_CALLS_CACHE.set_cache(
+            key=tool_call_id,
+            value={"id": tool_call_id, "type": "function", "function": {"name": "list_files", "arguments": ""}},
+        )
+
+        try:
+            messages: Final = (
+                LiteLLMCompletionResponsesConfig._transform_responses_api_tool_call_output_to_chat_completion_message(
+                    tool_call_output={"type": "function_call_output", "call_id": tool_call_id, "output": "a.txt"}
+                )
+            )
+        finally:
+            TOOL_CALLS_CACHE.delete_cache(key=tool_call_id)
+
+        assert json.loads(messages[0]["tool_calls"][0]["function"]["arguments"]) == {}
 
     def test_complete_input_transformation_with_function_calls(self):
         """Test the complete transformation with the exact input from the issue"""
@@ -1906,10 +2034,14 @@ class TestToolChoiceTransformation:
             ("any", "auto"),
             ("run_command", "auto"),
             ({"name": "run_command"}, "auto"),
+            (
+                {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "run_command"}]},
+                {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "run_command"}]},
+            ),
         ],
     )
     def test_transform_tool_choice_for_responses_api_response(
-        self, request_tool_choice: object, expected: str | dict[str, str]
+        self, request_tool_choice: object, expected: str | dict[str, object]
     ) -> None:
         result: Final = LiteLLMCompletionResponsesConfig.transform_tool_choice_for_responses_api_response(
             request_tool_choice
@@ -5550,6 +5682,31 @@ class TestEnsureOutputItemContentPartAdded:
         assert done.item.name == "spawn_agent"
         assert done.item.namespace == "collaboration"
 
+    def test_streaming_tool_call_without_arguments_is_returned_as_an_empty_json_object(self):
+        from litellm.types.utils import Choices, Message, ModelResponse
+
+        iterator: Final = self._make_iterator()
+        complete_response: Final = ModelResponse(
+            choices=[
+                Choices(
+                    message=Message(
+                        content=None,
+                        tool_calls=[
+                            {"id": "call_1", "type": "function", "function": {"name": "list_files", "arguments": ""}}
+                        ],
+                    )
+                )
+            ]
+        )
+
+        iterator._queue_final_tool_call_done_events(complete_response)
+
+        arguments_done: Final = iterator._pending_tool_events[-2]
+        item_done: Final = iterator._pending_tool_events[-1]
+        assert arguments_done.type == "response.function_call_arguments.done"
+        assert json.loads(arguments_done.arguments) == {}
+        assert json.loads(item_done.item.arguments) == {}
+
     def test_streaming_final_only_tool_call_keeps_its_provider_specific_fields(self):
         from litellm.types.utils import Choices, Message, ModelResponse
 
@@ -6216,10 +6373,28 @@ class TestHostedWebSearchReplay:
         ),
     )
     def test_rejects_search_with_other_invalid_fields(self, fields: Mapping[str, object]) -> None:
-        with pytest.raises(ValidationError):
+        with pytest.raises(litellm.BadRequestError, match="Invalid web_search_call input item") as error:
             LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
                 input=[{"type": "web_search_call", **fields}], responses_api_request={}
             )
+
+        assert error.value.status_code == 400
+
+    def test_names_the_missing_search_id_in_the_error(self) -> None:
+        with pytest.raises(litellm.BadRequestError, match=r"input\[1\]\.id: Field required") as error:
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[
+                    {"role": "user", "content": "Open example.com"},
+                    {
+                        "type": "web_search_call",
+                        "status": "completed",
+                        "action": {"type": "open_page", "url": "https://example.com/"},
+                    }
+                ],
+                responses_api_request={},
+            )
+
+        assert error.value.param == "input[1].id"
 
     @pytest.mark.parametrize("order", ((0, 1, 2, 3), (1, 0, 3, 2), (1, 3, 0, 2)))
     @pytest.mark.parametrize("modify_params", (False, True))

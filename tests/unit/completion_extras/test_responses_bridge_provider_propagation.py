@@ -207,6 +207,17 @@ def test_completion_cache_controls_reach_the_bridged_call(_bridged_cache_edge, c
     assert second.id == "resp_2"
 
 
+@pytest.mark.parametrize("legacy_caching_flag", [True, False])
+def test_bridged_completion_succeeds_with_the_deprecated_litellm_caching_flag_set(
+    _bridged_cache_edge, monkeypatch, legacy_caching_flag
+):
+    monkeypatch.setattr(litellm, "caching", legacy_caching_flag)
+
+    response = litellm.completion(**_GPT_6_REQUEST, caching=False)
+
+    assert response.id == "resp_1"
+
+
 @pytest.mark.parametrize("cache_control", [{"caching": False}, {"cache_key": "fresh"}])
 @pytest.mark.asyncio
 async def test_acompletion_cache_controls_reach_the_bridged_call(_bridged_cache_edge, cache_control):

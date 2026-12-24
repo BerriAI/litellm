@@ -1,7 +1,7 @@
 """Support for OpenAI gpt-5 model family."""
 
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import ClassVar, Final
 
@@ -12,6 +12,7 @@ from litellm.utils import (
     has_catalog_entry,
     is_explicitly_disabled_factory,
     supports_factory,
+    supports_tool_choice,
 )
 
 from .gpt_transformation import OpenAIGPTConfig
@@ -151,7 +152,20 @@ def is_openai_chat_latest_model(model: str) -> bool:
 
 def is_gpt_reasoning_series_name(model: str) -> bool:
     normalized: Final = model.split("/")[-1]
-    return any(marker in model for marker in GPT_REASONING_SERIES_MARKERS) and "gpt-5-chat" not in normalized
+    return any(marker in normalized for marker in GPT_REASONING_SERIES_MARKERS) and "gpt-5-chat" not in normalized
+
+
+def refuses_tool_choice_when_listed_without_it(
+    model: str, is_listed: Callable[[str, str], bool] = has_catalog_entry
+) -> bool:
+    return is_explicitly_disabled_factory(model=model, custom_llm_provider="openai", key="supports_tool_choice") or (
+        is_listed(model, "openai")
+        and not supports_factory(model=model, custom_llm_provider="openai", key="supports_tool_choice")
+    )
+
+
+def refuses_tool_choice_without_the_flag(model: str) -> bool:
+    return not supports_tool_choice(model=model)
 
 
 class OpenAIGPT5Config(OpenAIGPTConfig):
@@ -353,6 +367,9 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
         return cls.is_reasoning_effort_level_explicitly_disabled(model, level)
 
     def get_supported_openai_params(self, model: str) -> list[str]:
+        return list(self.supported_openai_params(model, refuses_tool_choice=refuses_tool_choice_when_listed_without_it))
+
+    def supported_openai_params(self, model: str, refuses_tool_choice: Callable[[str], bool]) -> Sequence[str]:
         if self.is_model_gpt_5_search_model(model):
             return [
                 "max_tokens",
@@ -370,12 +387,10 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
                 "extra_headers",
             ]
 
-        from litellm.utils import supports_tool_choice
-
         base_gpt_series_params: Final = super().get_supported_openai_params(model=model)
         gpt_5_only_params: Final = ["reasoning_effort", "verbosity"]
         base_gpt_series_params.extend(gpt_5_only_params)
-        if not is_chat_latest_name(model) and not supports_tool_choice(model=model):
+        if not is_chat_latest_name(model) and refuses_tool_choice(model):
             base_gpt_series_params.remove("tool_choice")
 
         non_supported_params: Final = [

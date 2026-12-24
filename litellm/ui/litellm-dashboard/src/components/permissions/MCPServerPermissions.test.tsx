@@ -157,6 +157,124 @@ describe("MCPServerPermissions", () => {
     expect(screen.queryByText(/tool/)).not.toBeInTheDocument();
   });
 
+  it("should show a server whose stored tool list is null as allowing no tools", async () => {
+    vi.mocked(networking.fetchMCPServers).mockRejectedValue(new Error("catalog unavailable"));
+    const storedPermissions = JSON.parse(JSON.stringify({ [mockServerId1]: null })) as Record<string, string[]>;
+
+    render(
+      <MCPServerPermissions
+        mcpServers={[mockServerId1]}
+        mcpAccessGroups={[]}
+        mcpToolPermissions={storedPermissions}
+        accessToken={mockAccessToken}
+      />,
+    );
+
+    expect(await screen.findByText(mockServerId1)).toBeInTheDocument();
+    expect(screen.getByText("0 tools (all denied)")).toBeInTheDocument();
+  });
+
+  it("should mark a server whose tool list is explicitly empty as denying every tool", async () => {
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([
+      { server_id: mockServerId1, server_name: mockServerName1, alias: mockServerName1 },
+    ]);
+
+    render(
+      <MCPServerPermissions
+        mcpServers={[mockServerId1]}
+        mcpAccessGroups={[]}
+        mcpToolPermissions={{ [mockServerId1]: [] }}
+        accessToken={mockAccessToken}
+      />,
+    );
+
+    expect(await screen.findByText(/DW_MCP/)).toBeInTheDocument();
+    expect(screen.getByText("0 tools (all denied)")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["on that server", mockServerId1, "0 tools"],
+    ["only on another server", mockServerId2, "0 tools (all denied)"],
+  ])(
+    "should label an empty tool list by whether a toolset grants tools %s",
+    async (_case, toolsetServerId, expectedLabel) => {
+      vi.mocked(networking.fetchMCPServers).mockResolvedValue([
+        { server_id: mockServerId1, server_name: mockServerName1, alias: mockServerName1 },
+      ]);
+      vi.mocked(networking.fetchMCPToolsets).mockResolvedValue([
+        {
+          toolset_id: "toolset-1",
+          toolset_name: "readers",
+          tools: [{ server_id: toolsetServerId, tool_name: "list" }],
+        },
+      ]);
+
+      render(
+        <MCPServerPermissions
+          mcpServers={[mockServerId1]}
+          mcpAccessGroups={["group-1"]}
+          mcpToolsets={["toolset-1"]}
+          mcpToolPermissions={{ [mockServerId1]: [] }}
+          accessToken={mockAccessToken}
+        />,
+      );
+
+      expect(await screen.findByText("readers")).toBeInTheDocument();
+      expect(screen.getByText(expectedLabel, { exact: true })).toBeInTheDocument();
+    },
+  );
+
+  it("should not call a server all denied when an access group grants tools on it, or cannot be read", async () => {
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([
+      { server_id: mockServerId1, server_name: mockServerName1, alias: mockServerName1 },
+    ]);
+    const props = {
+      mcpServers: [mockServerId1],
+      mcpToolPermissions: { [mockServerId1]: [] },
+      accessToken: mockAccessToken,
+    };
+    const group = {
+      access_group_id: "group-1",
+      access_mcp_server_ids: [mockServerId1],
+      mcp_tool_permissions: { [mockServerId1]: ["list"] },
+      assigned_team_ids: [],
+      assigned_key_ids: [],
+    };
+
+    const { rerender } = render(<MCPServerPermissions {...props} toolGrantingAccessGroups={[group]} />);
+    expect(await screen.findByText("0 tools", { exact: true })).toBeInTheDocument();
+
+    rerender(<MCPServerPermissions {...props} toolGrantingAccessGroups={[]} />);
+    expect(await screen.findByText("0 tools (all denied)")).toBeInTheDocument();
+
+    rerender(<MCPServerPermissions {...props} toolGrantingAccessGroups={null} />);
+    expect(await screen.findByText("0 tools", { exact: true })).toBeInTheDocument();
+  });
+
+  it("should follow the toolset selection when it changes after mount", async () => {
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([
+      { server_id: mockServerId1, server_name: mockServerName1, alias: mockServerName1 },
+    ]);
+    vi.mocked(networking.fetchMCPToolsets).mockResolvedValue([
+      { toolset_id: "toolset-1", toolset_name: "readers", tools: [{ server_id: mockServerId1, tool_name: "list" }] },
+      { toolset_id: "toolset-2", toolset_name: "others", tools: [{ server_id: mockServerId2, tool_name: "list" }] },
+    ]);
+    const props = {
+      mcpServers: [mockServerId1],
+      mcpToolPermissions: { [mockServerId1]: [] },
+      accessToken: mockAccessToken,
+    };
+
+    const { rerender } = render(<MCPServerPermissions {...props} mcpToolsets={["toolset-1"]} />);
+    expect(await screen.findByText("0 tools", { exact: true })).toBeInTheDocument();
+
+    rerender(<MCPServerPermissions {...props} mcpToolsets={["toolset-2"]} />);
+    expect(await screen.findByText("0 tools (all denied)")).toBeInTheDocument();
+
+    rerender(<MCPServerPermissions {...props} mcpToolsets={[]} />);
+    expect(await screen.findByText("0 tools (all denied)")).toBeInTheDocument();
+  });
+
   it("should display access groups correctly", async () => {
     /**
      * Tests that access groups are displayed with the correct styling
