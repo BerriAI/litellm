@@ -41,9 +41,7 @@ def _rust_first_listed_unit_cost(
     if type(image_count) is not int or image_count < 0 or height < 0 or width < 0:
         return None
     own_prices: Final = {
-        key: value
-        for key in _IMAGE_UNIT_PRICE_KEYS
-        if (value := (deployment_cost_info or {}).get(key)) is not None
+        key: value for key in _IMAGE_UNIT_PRICE_KEYS if (value := (deployment_cost_info or {}).get(key)) is not None
     }
     if not all(_plain_price(value) for value in own_prices.values()):
         return None
