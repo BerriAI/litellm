@@ -878,6 +878,27 @@ def _model_error_body(original_status: int) -> Mapping[str, object]:
         (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(499))), 400),
         (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(424))), 500),
         (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=424), 500),
+        (
+            _masked(
+                _sagemaker_http_error(
+                    400, "ValidationError", {"Message": "Inference Component has no capacity to process this request."}
+                )
+            ),
+            503,
+        ),
+        (
+            ClientError(
+                {
+                    "Error": {
+                        "Code": "ValidationError",
+                        "Message": "Inference Component has no capacity to process this request.",
+                    },
+                    "ResponseMetadata": {"HTTPStatusCode": 400},
+                },
+                "InvokeEndpoint",
+            ),
+            503,
+        ),
         (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=404), 400),
     ],
 )

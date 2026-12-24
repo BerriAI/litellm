@@ -257,14 +257,23 @@ def _container_status(original_status_code: int | None) -> int:
             return 500
 
 
+_INFERENCE_COMPONENT_WITHOUT_CAPACITY: Final = "Inference Component has no capacity to process this request"
+
+
 def _caller_status(
-    status_code: int, error_type: str | None, error_code: str | None, original_status_code: int | None
+    status_code: int,
+    error_type: str | None,
+    error_code: str | None,
+    original_status_code: int | None,
+    message: str | None,
 ) -> int:
     match error_type, error_code:
         case "ThrottlingException", _:
             return 429
         case _, "NO_SUCH_ENDPOINT":
             return 404
+        case _ if message is not None and _INFERENCE_COMPONENT_WITHOUT_CAPACITY in message:
+            return 503
         case "ModelError", _:
             return _container_status(original_status_code)
         case _ if _is_http_error(status_code):
@@ -288,7 +297,7 @@ def _error_type(headers: httpx.Headers) -> str | None:
 def http_error_details(status_code: int, headers: httpx.Headers, body: str) -> tuple[int, str]:
     parsed: Final = _http_error_body(body)
     caller_status: Final = _caller_status(
-        status_code, _error_type(headers), parsed.error_code, parsed.original_status_code
+        status_code, _error_type(headers), parsed.error_code, parsed.original_status_code, parsed.message
     )
     return caller_status, parsed.original_message or parsed.message or body
 
@@ -301,9 +310,9 @@ def client_error_details(error: Exception) -> tuple[int, str]:
             )
             return status_code, mask_sensitive_info(message)
         case httpx.HTTPStatusError():
-            return _caller_status(error.response.status_code, _error_type(error.response.headers), None, None), str(
-                error
-            )
+            return _caller_status(
+                error.response.status_code, _error_type(error.response.headers), None, None, None
+            ), str(error)
         case _:
             return _boto_client_error_details(error)
 
@@ -314,7 +323,11 @@ def _boto_client_error_details(error: Exception) -> tuple[int, str]:
     except ValidationError:
         return 500, str(error)
     status_code: Final = _caller_status(
-        response.response_metadata.http_status_code, response.error.code, None, response.original_status_code
+        response.response_metadata.http_status_code,
+        response.error.code,
+        None,
+        response.original_status_code,
+        response.error.message,
     )
     return status_code, response.original_message or response.error.message or str(error)
 
