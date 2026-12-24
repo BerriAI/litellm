@@ -858,6 +858,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_litellm_data_to_request,
     drop_client_set_user_api_key_fields,
     parse_litellm_settings_drop_params,
+    redact_key_query_param,
     request_routing_metadata,
     request_served_model,
     sanitize_for_log,
@@ -21673,7 +21674,7 @@ async def async_queue_request(
 
         # Include original request and headers in the data
         data["proxy_server_request"] = {
-            "url": str(request.url),
+            "url": redact_key_query_param(str(request.url)),
             "method": request.method,
             "headers": safe_get_request_headers(request).copy(),
             "body": copy.copy(data),  # use copy instead of deepcopy
@@ -21713,7 +21714,7 @@ async def async_queue_request(
         queued_metadata["user_api_key_team_object_permission_id"] = getattr(
             user_api_key_dict, "team_object_permission_id", None
         )
-        queued_metadata["endpoint"] = str(request.url)
+        queued_metadata["endpoint"] = redact_key_query_param(str(request.url))
         LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
             headers=_headers, data=data, _metadata_variable_name="metadata"
         )

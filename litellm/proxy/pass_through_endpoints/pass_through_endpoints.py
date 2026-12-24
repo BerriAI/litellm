@@ -193,6 +193,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     passthrough_request_headers,
     prepare_custom_guardrail_billing,
     redact_credential_headers,
+    redact_key_query_param,
     resolve_customer_request_usage,
     strip_client_guardrail_information,
 )
@@ -1007,7 +1008,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 LENS_LOGGING_POLICY_PARAM: lens_policy_for_auth(user_api_key_dict),
                 COMMITTED_BUDGET_SPEND_PARAM: user_api_key_dict.committed_budget_spend or CommittedBudgetSpend(),
                 "proxy_server_request": {
-                    "url": str(request.url),
+                    "url": redact_key_query_param(str(request.url)),
                     "method": request.method,
                     "body": copy.copy(_parsed_body),  # use copy instead of deepcopy
                     "headers": redact_credential_headers(request.headers),

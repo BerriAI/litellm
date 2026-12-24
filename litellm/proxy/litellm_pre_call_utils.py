@@ -20,6 +20,7 @@ from typing import (
     TypeAlias,
     cast,  # noqa: TID251  # narrows untyped deployment and credential payloads
 )
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from weakref import WeakSet
 
 from fastapi import HTTPException, Request, status
@@ -2414,6 +2415,17 @@ def configured_proxy_key_header() -> str | None:
     return configured.lower() if isinstance(configured, str) else None
 
 
+def redact_key_query_param(url: str) -> str:
+    parts: Final = urlsplit(url)
+    pairs: Final = parse_qsl(parts.query, keep_blank_values=True)
+    if not any(name == "key" for name, _ in pairs):
+        return url
+    masked: Final = urlencode(
+        tuple((name, REDACTED_HEADER_VALUE if name == "key" else value) for name, value in pairs), safe="*"
+    )
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, masked, parts.fragment))
+
+
 def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     """Return a copy of `headers` with credential-bearing values masked.
 
@@ -3850,7 +3862,7 @@ async def add_litellm_data_to_request(
     _litellm_received_at: Final[datetime | None] = getattr(request.state, "litellm_received_at", None)
     arrival_time: Final = _litellm_received_at.timestamp() if _litellm_received_at is not None else time.time()
     data["proxy_server_request"] = {
-        "url": str(request.url),
+        "url": redact_key_query_param(str(request.url)),
         "method": request.method,
         "headers": _logging_safe_headers,
         "body": None,  # filled in post-strip; see below
@@ -4192,7 +4204,7 @@ async def add_litellm_data_to_request(
         user_api_key_dict, "team_object_permission_id", None
     )
     data[_metadata_variable_name]["headers"] = _logging_safe_headers
-    data[_metadata_variable_name]["endpoint"] = str(request.url)
+    data[_metadata_variable_name]["endpoint"] = redact_key_query_param(str(request.url))
     # Carry the proxy-receive instant via metadata (like `endpoint`) so the
     # OTel layer can compute pre-request latency, including on the failure
     # path after the logging object is popped.

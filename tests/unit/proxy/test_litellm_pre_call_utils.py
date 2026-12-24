@@ -36,6 +36,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     EXACT_CACHE_PARTITION_METADATA_KEY,
+    REDACTED_HEADER_VALUE,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     SERVER_STREAMING_CLASSIFICATION_KEY,
     SERVER_STREAMING_CLASSIFICATION_MARKER,
@@ -85,6 +86,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     get_metadata_variable_name,
     move_guardrails_to_metadata,
     normalized_metadata_slot,
+    redact_key_query_param,
     resolve_tenant_otel_destinations,
     strip_caller_system_tags,
 )
@@ -15569,3 +15571,63 @@ async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_ser
     )
 
     assert updated["api_key"] == _SERVICE_KEY_TEXT
+
+
+_QUERY_KEY: Final = "query-key-of-the-caller"
+
+
+@pytest.mark.parametrize(
+    "url, logged",
+    [
+        (
+            f"http://localhost:4000/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse&key={_QUERY_KEY}",
+            f"http://localhost:4000/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse&key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://localhost:4000/gemini/v1beta/models?key={_QUERY_KEY}&key={_QUERY_KEY}-2",
+            f"http://localhost:4000/gemini/v1beta/models?key={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://localhost:4000/v1beta/models/m:generateContent?k%65y={_QUERY_KEY}",
+            f"http://localhost:4000/v1beta/models/m:generateContent?key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            "http://localhost:4000/v1beta/models/m:generateContent?alt=sse&apikey=kept&q=a%20b",
+            "http://localhost:4000/v1beta/models/m:generateContent?alt=sse&apikey=kept&q=a%20b",
+        ),
+    ],
+)
+def test_redact_key_query_param_masks_every_key_value_and_leaves_urls_without_one_untouched(
+    url: str, logged: str
+) -> None:
+    assert redact_key_query_param(url) == logged
+
+
+@pytest.mark.asyncio
+async def test_native_generate_content_logs_its_url_with_the_query_key_masked() -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    path: Final = "/v1beta/models/gemini-3.8-flash:streamGenerateContent"
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": f"alt=sse&key={_QUERY_KEY}".encode(),
+            "headers": [(b"content-type", b"application/json")],
+        }
+    )
+    enriched: Final = await add_litellm_data_to_request(
+        data={"model": "gemini-3.8-flash"},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="qa-key"),
+        proxy_config=ProxyConfig(),
+        general_settings={},
+    )
+    metadata: Final = enriched[get_metadata_variable_name(request, enriched)]
+    expected: Final = f"http://localhost:4000{path}?alt=sse&key={REDACTED_HEADER_VALUE}"
+
+    assert (enriched["proxy_server_request"]["url"], metadata["endpoint"]) == (expected, expected)
+

@@ -2287,11 +2287,11 @@ async def _reject_from_headers_before_reading_body(
     try:
         await raise_if_over_limit_before_body(limiter, rate_limited)
     except HTTPException as rejection:
-        from litellm.proxy.litellm_pre_call_utils import logging_safe_request_headers
+        from litellm.proxy.litellm_pre_call_utils import logging_safe_request_headers, redact_key_query_param
 
         proxy_server_request: Final = MappingProxyType(
             {
-                "url": str(request.url),
+                "url": redact_key_query_param(str(request.url)),
                 "method": request.method,
                 "headers": logging_safe_request_headers(request, proxy_server.general_settings_view(), rate_limited),
             }

@@ -41,6 +41,7 @@ from litellm.constants import (
     ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH,
     ANTHROPIC_MAX_USER_ID_LENGTH,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    REDACTED_HEADER_VALUE,
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -16299,4 +16300,31 @@ def test_init_kwargs_for_pass_through_endpoint_reads_spend_logs_metadata_header(
     )
 
     assert kwargs["litellm_params"]["metadata"].get("spend_logs_metadata") == expected
+
+
+def test_pass_through_logging_kwargs_carry_the_request_url_with_the_query_key_masked() -> None:
+    query_key: Final = "query-key-of-the-caller"
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/gemini/v1beta/models/gemini-3.8-flash:streamGenerateContent",
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "headers": [],
+            "query_string": f"alt=sse&key={query_key}".encode(),
+        }
+    )
+    kwargs: Final = HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(token="hash", user_id="u-1"),
+        passthrough_logging_payload=MagicMock(),
+        logging_obj=MagicMock(),
+        _parsed_body={"contents": []},
+    )
+
+    assert kwargs["litellm_params"]["proxy_server_request"]["url"] == (
+        "http://localhost:4000/gemini/v1beta/models/gemini-3.8-flash:streamGenerateContent"
+        f"?alt=sse&key={REDACTED_HEADER_VALUE}"
+    )
 
