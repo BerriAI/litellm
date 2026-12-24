@@ -261,6 +261,7 @@ pub(crate) enum HostCall {
         shape: AttemptShape,
         refused_ids: Vec<String>,
         provider_refused_window: bool,
+        failover_excluded: Arc<[String]>,
         attempted_targets: Vec<FallbackTarget>,
         /// The targets the chains above the attempt's level had left, as the stream origin reads them back.
         pending: Vec<Pending>,
@@ -473,6 +474,11 @@ impl HostCallResponse {
 pub(crate) enum Finish {
     /// `start`: the call's response.
     Call(RouterResponse<()>),
+    /// `retry_stream`: a retry that served nothing, which Python reads as a failed step.
+    StreamRetryFailed {
+        error: Error,
+        failover_excluded: Arc<[String]>,
+    },
     /// `select`: the deployment picked and the model group it serves.
     Selected {
         deployment_id: String,
@@ -894,6 +900,7 @@ impl RouterHost for PythonRouterHost {
             shape: AttemptShape::of(attempt),
             refused_ids: attempt.refused_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
+            failover_excluded: attempt.failover_excluded.clone(),
             attempted_targets: attempt.attempted_targets.clone(),
             pending: attempt.pending.clone(),
         };

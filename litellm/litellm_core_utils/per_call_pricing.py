@@ -6,6 +6,7 @@ from typing import Final, Literal
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.cost.shared.rate_keys import without_cache_thresholds_the_entry_replaces
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
 
@@ -88,7 +89,9 @@ def per_call_model_info(
     The entry travels on the logging object and is never written into ``litellm.model_cost``, so the next call for the
     same model name is priced from the cost map again."""
     deployment: Final = _router_deployment_model_info(kwargs)
-    registered: Final = litellm.model_cost.get(str(deployment["id"])) if deployment is not None else None
+    registered: Final = (
+        as_str_mapping(litellm.model_cost.get(str(deployment["id"]))) if deployment is not None else None
+    )
     custom: Final = {
         field: kwargs[field]
         for field in CustomPricingLiteLLMParams.model_fields
@@ -109,7 +112,12 @@ def per_call_model_info(
     }
     row: Final = _catalog_row(model, custom_llm_provider) or unmapped
     catalog: Final = (
-        {**row, **{key: value for key, value in registered.items() if value is not None}} if registered else row
+        {
+            **without_cache_thresholds_the_entry_replaces(row, registered),
+            **{key: value for key, value in registered.items() if value is not None},
+        }
+        if registered
+        else row
     )
     return _MODEL_INFO.validate_python(
         {
