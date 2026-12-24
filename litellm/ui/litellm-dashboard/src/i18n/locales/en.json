@@ -594,6 +594,7 @@
     "changes": {
       "differences": "What would change",
       "previous": "Before",
+      "noValue": "No value",
       "notSet": "Not set",
       "proposedValue": "Proposed",
       "destination": "Destination",
@@ -725,7 +726,8 @@
         "skills": "Skills",
         "options": "Other model settings",
         "headers": "Headers to send",
-        "forward": "Headers to forward"
+        "forward": "Headers to forward",
+        "temperature": "Temperature"
       },
       "submit": "Send for review",
       "propose": "Propose a change",
