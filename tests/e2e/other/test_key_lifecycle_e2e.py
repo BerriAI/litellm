@@ -206,13 +206,13 @@ def _settled_spend(keys: KeyLifecycleClient, key: str) -> float:
     """The key's recorded spend once it has stopped moving.
 
     Spend reaches the DB on a buffered batch write, so a single sample can be
-    taken mid-flight and a value read now can be superseded a moment later. The
-    key this runs against has made exactly one successful call (every later one
-    is refused over budget and costs nothing), so once a non-zero value appears
-    there is no second increment left to land. That is asserted rather than
-    assumed: the value is re-read across a settle window wider than the batch
-    write, and a change means either a flush was still outstanding or the one
-    call got counted twice.
+    taken mid-flight and a value read now can be superseded a moment later. More
+    than one call can also be billed before the budget block takes hold, because
+    the block keys off spend that is itself recorded asynchronously, and those
+    increments may land on different flushes. So a value only counts as settled
+    after it has held across a window wider than the batch write; a value that
+    grows restarts the window instead of failing the test, and only spend that
+    shrinks on its own or never stops moving is treated as wrong.
     """
     first = _poll(
         lambda: (lambda spend: spend if spend is not None and spend > 0 else None)(keys.key_info(key).spend),
@@ -220,16 +220,26 @@ def _settled_spend(keys: KeyLifecycleClient, key: str) -> float:
         interval=5.0,
         failure="/key/info never recorded any spend for the key, so the reset would have nothing to clear",
     )
-    deadline = time.monotonic() + SPEND_SETTLE_SECONDS
-    while time.monotonic() < deadline:
+    return _steady_spend(keys, key, first, give_up_at=time.monotonic() + keys.proxy.poll_timeout)
+
+
+def _steady_spend(keys: KeyLifecycleClient, key: str, seen: float, *, give_up_at: float) -> float:
+    steady_until = time.monotonic() + SPEND_SETTLE_SECONDS
+    while time.monotonic() < steady_until:
         time.sleep(SPEND_SAMPLE_INTERVAL)
         again = keys.key_info(key).spend
-        assert again == first, (
-            f"the key's recorded spend moved from {first} to {again} while settling, after a single "
-            "successful call; a second increment means a write was still outstanding or the call was "
-            "billed twice"
+        if again == seen:
+            continue
+        assert again is not None and again > seen, (
+            f"the key's recorded spend went from {seen} to {again} with no reset; spend accounting only ever "
+            "grows as buffered writes land"
         )
-    return first
+        assert time.monotonic() < give_up_at, (
+            f"the key's recorded spend was still moving ({seen} to {again}) long after its last billed call, "
+            "so there is no settled value to reset"
+        )
+        return _steady_spend(keys, key, again, give_up_at=give_up_at)
+    return seen
 
 
 def _await_rejected(keys: KeyLifecycleClient, key: str, *, deadline_seconds: float, failure: str) -> None:
