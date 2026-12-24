@@ -72,25 +72,26 @@ def test_bigmodel_fields_require_private_key_and_share_default_base_with_adapter
     assert provider.default_model_placeholder.startswith("bigmodel/")
 
 
-def test_sarvam_fields_require_a_key_and_suggest_the_default_base() -> None:
+@pytest.mark.parametrize("slug", ["sarvam", "modellix"])
+def test_provider_fields_require_a_key_and_suggest_the_default_base(slug: str) -> None:
     from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
-    sarvam: Final = JSONProviderRegistry.get("sarvam")
-    assert sarvam is not None
+    config: Final = JSONProviderRegistry.get(slug)
+    assert config is not None
     app: Final = FastAPI()
     app.include_router(router)
     response: Final = TestClient(app).get("/public/providers/fields")
     assert response.status_code == 200
     providers: Final = TypeAdapter(list[ProviderCreateInfo]).validate_python(response.json())
-    provider: Final = next(item for item in providers if item.litellm_provider == "sarvam")
+    provider: Final = next(item for item in providers if item.litellm_provider == slug)
     fields: Final = {field.key: field for field in provider.credential_fields}
     assert set(fields) == {"api_base", "api_key"}
     assert fields["api_key"].required is True
     assert fields["api_key"].field_type == "password"
     assert fields["api_base"].required is False
-    assert fields["api_base"].placeholder == sarvam.base_url
+    assert fields["api_base"].placeholder == config.base_url
     assert provider.default_model_placeholder is not None
-    assert provider.default_model_placeholder.startswith("sarvam/")
+    assert provider.default_model_placeholder.startswith(f"{slug}/")
 
 
 def test_fuse_presets_route_serves_the_shared_catalog_without_authentication() -> None:
@@ -1315,8 +1316,10 @@ def test_get_supported_endpoints_chat_completions_present(reset_endpoints_cache)
     assert len(chat["providers"]) > 0
 
 
-def test_get_supported_endpoints_lists_streamlake_on_chat_messages_and_responses(
+@pytest.mark.parametrize("slug", ["streamlake", "modellix"])
+def test_get_supported_endpoints_lists_chat_provider_on_chat_messages_and_responses(
     reset_endpoints_cache: None,
+    slug: str,
 ) -> None:
     app: Final[FastAPI] = FastAPI()
     app.include_router(router)
@@ -1325,13 +1328,13 @@ def test_get_supported_endpoints_lists_streamlake_on_chat_messages_and_responses
         response: Final = client.get("/public/endpoints")
     assert response.status_code == 200, response.text
 
-    streamlake_endpoints: Final = {
+    supported_endpoints: Final = {
         endpoint["key"]
         for endpoint in response.json()["endpoints"]
-        if any(provider["slug"] == "streamlake" for provider in endpoint["providers"])
+        if any(provider["slug"] == slug for provider in endpoint["providers"])
     }
-    assert {"chat_completions", "messages", "responses"} <= streamlake_endpoints
-    assert "embeddings" not in streamlake_endpoints
+    assert {"chat_completions", "messages", "responses"} <= supported_endpoints
+    assert "embeddings" not in supported_endpoints
 
 
 def test_get_supported_endpoints_lists_seltz_search(reset_endpoints_cache: None) -> None:

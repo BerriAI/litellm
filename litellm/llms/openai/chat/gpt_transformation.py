@@ -434,11 +434,12 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             drop_params=drop_params,
         )
 
+    def _preserves_file_ids(self) -> bool:
+        return False
+
     def contains_pdf_url(self, content_item: ChatCompletionFileObjectFile) -> bool:
         file_id: Final = content_item.get("file_id")
-        if file_id and any(file_id.startswith(start) for start in _PDF_URL_STARTS):
-            return True
-        return False
+        return bool(file_id and not self._preserves_file_ids() and file_id.startswith(_PDF_URL_STARTS))
 
     def _handle_pdf_url(self, content_item: ChatCompletionFileObjectFile) -> ChatCompletionFileObjectFile:
         content_copy: Final = content_item.copy()
@@ -480,9 +481,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         )
         return {**content_item, "image_url": new_image_url_obj}
 
-    @staticmethod
-    def _file_item_for_openai(content_item: ChatCompletionFileObject) -> ChatCompletionFileObject:
-        litellm_specific_params: Final = {"format", "detail", "video_metadata"}
+    def _file_item_for_openai(self, content_item: ChatCompletionFileObject) -> ChatCompletionFileObject:
         file_obj: Final = content_item.get("file")
         if file_obj is None:
             raise litellm.BadRequestError(
@@ -490,9 +489,33 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
                 model=None,
                 llm_provider="openai",
             )
+        litellm_specific_params: Final = {"format", "detail", "video_metadata"}
         new_file_obj: Final = ChatCompletionFileObjectFile(
             **{k: v for k, v in file_obj.items() if k not in litellm_specific_params}
         )
+        if not self._preserves_file_ids():
+            return {**content_item, "file": new_file_obj}
+
+        data: Final = new_file_obj.get("file_data")
+        if data and data.startswith("data:video/") and not new_file_obj.get("file_id"):
+            new_file_obj.pop("file_data", None)
+            new_file_obj["file_id"] = data
+        file_id: Final = new_file_obj.get("file_id")
+        if file_id and file_id.startswith("data:application/pdf;base64,") and not data:
+            new_file_obj["file_data"] = file_id
+            new_file_obj.pop("file_id")
+        elif file_id:
+            declared_format: Final = file_obj.get("format")
+            if declared_format:
+                new_file_obj["format"] = declared_format
+            elif file_id.startswith("data:video/") and ";" in file_id[:64]:
+                new_file_obj["format"] = file_id[5:64].partition(";")[0]
+            elif file_id.startswith(("https://", "http://")):
+                path: Final = urlparse(file_id).path.lower()
+                if path.endswith((".mp4", ".webm", ".mov")):
+                    new_file_obj["format"] = (
+                        "video/quicktime" if path.endswith(".mov") else f"video/{path.rsplit('.', 1)[1]}"
+                    )
         return {**content_item, "file": new_file_obj}
 
     def _apply_common_transform_content_item(
@@ -666,6 +689,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         self,
         custom_llm_provider: str | None,
         api_base: str | None,
+        model: str = "",
     ) -> bool:
         """
         The generic `openai` provider also reaches OpenAI-compatible endpoints
@@ -753,7 +777,9 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             prompt_cache_options,
             routed_model_info(litellm_params.get("model_info")),
         )
-        if not reads_breakpoints and self._should_preserve_cache_control_for_endpoint(custom_llm_provider, api_base):
+        if not reads_breakpoints and self._should_preserve_cache_control_for_endpoint(
+            custom_llm_provider, api_base, model
+        ):
             return (
                 _claude_messages_within_cache_control_cap(model, messages, tools, litellm_params, request_params),
                 tools,
@@ -903,7 +929,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         litellm_params: dict[str, object],
         headers: dict[str, object],
     ) -> dict:
-        if not has_file_id_urls(messages, _PDF_URL_STARTS):
+        if self._preserves_file_ids() or not has_file_id_urls(messages, _PDF_URL_STARTS):
             return self.transform_request(model, messages, optional_params, litellm_params, headers)
         sent_messages: Final = self._with_provider_roles(
             self._prompt_cache_ordered_messages(messages, litellm_params), model

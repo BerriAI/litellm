@@ -9623,6 +9623,8 @@ def validate_environment(
                 keys_in_environment = True
             else:
                 missing_keys.append("MODELSCOPE_API_KEY")
+        elif custom_llm_provider == "modellix" and not os.environ.get("MODELLIX_API_KEY"):
+            missing_keys.append("MODELLIX_API_KEY")
         elif custom_llm_provider == "moonshot":
             if "MOONSHOT_API_KEY" in os.environ:
                 keys_in_environment = True

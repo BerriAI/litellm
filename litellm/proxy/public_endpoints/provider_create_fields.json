@@ -2833,6 +2833,34 @@
     "default_model_placeholder": "minimax/MiniMax-M2"
   },
   {
+    "provider": "MODELLIX",
+    "provider_display_name": "Modellix",
+    "litellm_provider": "modellix",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://llm.modellix.ai/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "modellix/moonshot/kimi-k3.1-pro"
+  },
+  {
     "provider": "MOONSHOT",
     "provider_display_name": "Moonshot",
     "litellm_provider": "moonshot",

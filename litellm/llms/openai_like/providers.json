@@ -461,6 +461,19 @@
     },
     "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
+  "modellix": {
+    "base_url": "https://llm.modellix.ai/v1",
+    "api_key_env": "MODELLIX_API_KEY",
+    "special_handling": {
+      "use_catalog_parameter_constraints": true,
+      "preserve_declared_cache_control": true,
+      "preserve_file_ids": true
+    },
+    "accepted_values": {
+      "temperature": [1.0],
+      "top_p": [0.95]
+    }
+  },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
     "api_key_env": "VISPARK_LAB_API_KEY",

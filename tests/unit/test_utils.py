@@ -1421,6 +1421,8 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_mid_conversation_system": {"type": "boolean"},
             "supports_per_turn_effort": {"type": "boolean"},
             "supports_sampling_params": {"type": "boolean"},
+            "supports_fixed_sampling_params": {"type": "boolean"},
+            "supports_max_completion_tokens": {"type": "boolean"},
             "supports_stop_sequences": {"type": "boolean"},
             "supports_max_completion_tokens": {"type": "boolean"},
             "supports_stream_options": {"type": "boolean"},
