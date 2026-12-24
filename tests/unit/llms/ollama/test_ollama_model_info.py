@@ -535,10 +535,22 @@ class TestOllamaGetModelInfo:
 
     @pytest.mark.respx(assert_all_called=False)
     @pytest.mark.parametrize(
-        "global_api_base", [None, "http://ollama-elsewhere.test:11434"], ids=["no-api-base", "api-base-set"]
+        ("global_api_base", "global_api_key", "expected_key"),
+        [
+            (None, None, "vault-ollama-key"),
+            ("http://ollama-elsewhere.test:11434", None, "vault-ollama-key"),
+            (None, "global-key", "module-ollama-key"),
+            ("http://ollama-elsewhere.test:11434", "global-key", "global-key"),
+        ],
+        ids=["no-global-key", "api-base-set", "global-key-set", "global-key-and-api-base-set"],
     )
-    def test_a_secret_manager_ollama_api_key_stays_ahead_of_the_ollama_key_on_lookups(
-        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, global_api_base: str | None
+    def test_a_secret_manager_ollama_api_key_keeps_its_place_in_the_lookup_key_order(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+        global_api_base: str | None,
+        global_api_key: str | None,
+        expected_key: str,
     ) -> None:
         from litellm.integrations.custom_secret_manager import CustomSecretManager
         from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
@@ -550,10 +562,20 @@ class TestOllamaGetModelInfo:
             def __init__(self) -> None:
                 super().__init__(secret_manager_name="ollama_key_vault")
 
-            async def async_read_secret(self, secret_name, optional_params=None, timeout=None):
+            async def async_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | httpx.Timeout | None = None,
+            ) -> str | None:
                 return self.sync_read_secret(secret_name, optional_params, timeout)
 
-            def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
+            def sync_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | httpx.Timeout | None = None,
+            ) -> str | None:
                 return secret_manager_key if secret_name == "OLLAMA_API_KEY" else None
 
         monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-default.test:11434")
@@ -561,7 +583,7 @@ class TestOllamaGetModelInfo:
         monkeypatch.setattr(litellm, "secret_manager_client", OllamaKeyVault())
         monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
         monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
-        monkeypatch.setattr(litellm, "api_key", None)
+        monkeypatch.setattr(litellm, "api_key", global_api_key)
         monkeypatch.setattr(litellm, "api_base", global_api_base)
         monkeypatch.setattr(litellm, "ollama_key", "module-ollama-key")
         show: Final = respx_mock.post("http://ollama-default.test:11434/api/show").respond(
@@ -576,7 +598,7 @@ class TestOllamaGetModelInfo:
             cached_get_model_info_helper.cache_clear()
 
         assert info["max_input_tokens"] == 8192
-        assert [call.request.headers.get("authorization") for call in show.calls] == [f"Bearer {secret_manager_key}"]
+        assert [call.request.headers.get("authorization") for call in show.calls] == [f"Bearer {expected_key}"]
 
     def test_get_model_info_uses_explicit_api_key_for_provided_api_base(
         self, monkeypatch
