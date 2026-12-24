@@ -35,7 +35,7 @@ import { MCPToolsetsTab } from "./MCPToolsetsTab";
 import CreateMCPServer from "./CreateMCPServer";
 import ImportMCPServers from "./ImportMCPServers";
 import MCPServerCard from "./MCPServerCard";
-import { canDeleteServer, mcpPageAccess } from "./mcpAccess";
+import { canDeleteServer, groupsForNewServer, mcpPageAccess } from "./mcpAccess";
 import { useMcpStdioEnabled } from "./StdioAvailability";
 import { MCPServerView } from "./mcp_server_view";
 import type {
@@ -173,13 +173,18 @@ function PermissionsUnavailable({ shown }: { shown: boolean }) {
 const useMcpAccess = (userRole: string | null, isViewOnly: boolean) => {
   const { permissions, rolesEnabled, isError } = useMyPermissions();
   const access = mcpPageAccess(userRole, permissions, { isViewOnly, rolesEnabled });
+  const newServer = rolesEnabled && !isError ? { editable: groupsForNewServer(access) } : {};
+  const canAddServer = isError ? access.isAdmin : access.canAddServer;
   const canViewActivity = rolesEnabled && access.canViewActivity;
   const deletesAny = access.isAdmin && !isViewOnly;
   const offersDelete = (server: MCPServer): boolean => {
     if (server.is_config) return false;
     return deletesAny || canDeleteServer(server, permissions);
   };
-  return { ...access, canViewActivity, deletesAny, offersDelete, permissions, permissionsUnavailable: isError };
+  const permissionsUnavailable = isError;
+  const remoteOnly = newServer.editable?.has("proxy_admin") === false;
+  const granted = { canAddServer, canViewActivity, deletesAny, newServer, offersDelete, remoteOnly };
+  return { ...access, ...granted, permissions, permissionsUnavailable };
 };
 
 // The routes that add or change servers refuse everyone else, so nobody else is offered their controls
@@ -435,7 +440,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
             {t("mcpServers.servers.header.myConnections")}
           </Link>
         )}
-        {isAdmin || controlPlane ? (
+        {access.canAddServer || controlPlane ? (
           <>
             <ControlPlaneActionTooltip
               reason={writeDenied ? t("controlPlane.requiresScope", { scope: "proxy:write" }) : undefined}
@@ -538,6 +543,8 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
         />
         <CreateMCPServer
           userRole={userRole}
+          addsDirectly={access.canAddServer}
+          {...access.newServer}
           userID={userID}
           accessToken={accessToken}
           onCreateSuccess={handleCreateSuccess}
@@ -564,6 +571,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           open={isImportVisible}
           onClose={() => setImportVisible(false)}
           onImported={() => refetch()}
+          showsRefusal={access.remoteOnly}
         />
         <MCPDiscovery
           isVisible={isDiscoveryVisible}
@@ -581,6 +589,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           accessToken={accessToken}
           onInstalled={refetch}
           canInstall={canWriteServers(userRole, isViewOnly)}
+          remoteOnly={access.remoteOnly}
           existing={mcpServers ?? []}
           accessGroups={uniqueMcpAccessGroups}
           onAddClient={(client) => {
