@@ -235,6 +235,14 @@ def test_diagnostic_redaction_policy_matches_across_backends(monkeypatch: pytest
         ),
         pytest.param("socket unix:///var/run/engine.sock", "socket unix://REDACTED", id="empty_host_url_path"),
         pytest.param("db sqlite:////tmp/cache.db", "db sqlite:///REDACTED", id="absolute_sqlite_path"),
+        pytest.param("//tmp/cache/key.json missing", "/REDACTED missing", id="doubled_slash_at_the_start"),
+        pytest.param("config ~/tmp/app/config.yaml", "config ~REDACTED", id="home_relative_path"),
+        pytest.param("clone user@/home/git/repo.git", "clone user@REDACTED", id="path_after_an_at_sign"),
+        pytest.param(
+            "read /data/date=2026-01-01/tmp/part-0.parquet",
+            "read /data/date=2026-01-01REDACTED",
+            id="folder_after_an_unmatched_segment",
+        ),
         pytest.param(
             "image https://example.com/app/tmp/cat.png returned 404",
             "image https://example.com/app/tmp/cat.png returned 404",

@@ -245,6 +245,25 @@ async def test_async_bridged_turn_names_an_upstream_param_as_the_responses_field
     assert raised.value.param == relayed_param
 
 
+def test_an_upstream_rejection_of_a_non_object_text_format_schema_keeps_the_upstream_message(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    upstream: Final = _upstream_rejects(respx_mock, monkeypatch, "response_format.json_schema.schema")
+
+    with pytest.raises(litellm.BadRequestError) as raised:
+        LiteLLMCompletionTransformationHandler().response_api_handler(
+            model="gpt-5.6",
+            input="hi",
+            responses_api_request={"text": {"format": {"type": "json_schema", "name": "x", "schema": "not-a-schema"}}},
+            custom_llm_provider="openai",
+            request_kwargs={"api_key": "<API_KEY>"},
+        )
+
+    assert upstream.call_count == 1
+    assert "rejected" in raised.value.message
+    assert raised.value.param == "text.format"
+
+
 @pytest.mark.parametrize(
     "upstream_param",
     ["max_tokens", "max_completion_tokens", "reasoning_effort", "response_format", "tools[0].function.name"],

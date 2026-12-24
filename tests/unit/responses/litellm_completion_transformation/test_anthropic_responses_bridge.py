@@ -728,7 +728,7 @@ def test_a_tool_choice_function_that_is_not_an_object_is_a_400_before_anthropic_
 
 
 @pytest.mark.usefixtures(httpx_transport.__name__)
-@pytest.mark.parametrize(("schema", "type_name"), [("not-a-schema", "str"), (True, "bool")])
+@pytest.mark.parametrize(("schema", "type_name"), [("not-a-schema", "str"), (True, "bool"), ([{"type": "object"}], "list")])
 def test_a_text_format_schema_that_is_not_an_object_is_a_400_naming_it(
     respx_mock: respx.MockRouter, schema: object, type_name: str
 ) -> None:

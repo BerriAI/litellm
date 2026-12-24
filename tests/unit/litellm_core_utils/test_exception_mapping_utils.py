@@ -4816,12 +4816,13 @@ _USER_HI_AND_FILE: Final = (
 
 
 @pytest.mark.parametrize(
-    ("model", "request_fields", "named"),
+    ("model", "request_fields", "named", "got"),
     [
         pytest.param(
             "gemini/gemini-3.8-flash",
             {"messages": list(_USER_HI_AND_FILE)},
             "messages[0].content[1].file",
+            "str",
             id="gemini-string-file",
         ),
         pytest.param(
@@ -4831,24 +4832,43 @@ _USER_HI_AND_FILE: Final = (
                 "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": "not-a-schema"}},
             },
             "response_format.json_schema.schema",
+            "str",
             id="anthropic-string-schema",
+        ),
+        pytest.param(
+            "anthropic/claude-haiku-5-5",
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": [{"type": "object"}]}},
+            },
+            "response_format.json_schema.schema",
+            "list",
+            id="anthropic-list-schema",
+        ),
+        pytest.param(
+            "gemini/gemini-3.8-flash",
+            {"messages": [{"role": "user", "content": "hi"}], "functions": [[{"name": "get_weather"}]]},
+            "functions[0]",
+            "list",
+            id="gemini-list-function",
         ),
         pytest.param(
             "gemini/gemini-3.8-flash",
             {"messages": [{"role": "user", "content": "hi"}], "thinking": "high"},
             "thinking",
+            "str",
             id="gemini-string-thinking",
         ),
     ],
 )
 def test_a_non_object_value_in_an_object_only_field_answers_400_naming_it(
-    model: str, request_fields: Mapping[str, object], named: str
+    model: str, request_fields: Mapping[str, object], named: str, got: str
 ) -> None:
     with pytest.raises(litellm.BadRequestError) as raised:
         litellm.completion(model=model, api_key="fake", **request_fields)
 
     assert raised.value.status_code == 400
-    assert f"Invalid type for '{named}': expected an object, got str" in raised.value.message
+    assert f"Invalid type for '{named}': expected an object, got {got}" in raised.value.message
     assert raised.value.param == named
 
 

@@ -1,7 +1,7 @@
 use std::{borrow::Cow, fmt, ops::Range};
 
 use aho_corasick::AhoCorasick;
-use fancy_regex::{NoExpand, Regex};
+use fancy_regex::{Captures, NoExpand, Regex};
 
 pub const REDACTED: &str = "REDACTED";
 
@@ -433,6 +433,7 @@ impl fmt::Display for Redacted<'_> {
 pub struct SecretRedactor {
     patterns: Patterns,
     internal_pattern: Regex,
+    system_path_outside_a_url: Regex,
 }
 
 impl SecretRedactor {
@@ -447,9 +448,15 @@ impl SecretRedactor {
             r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:internal|local|corp|lan|intra|private)\b",
         ))
         .expect("internal detail patterns compile");
+        let system_path_outside_a_url = Regex::new(concat!(
+            r#"(?i)((?<![\w+.-])[a-z][\w+.-]*://[^\s/\\'"\)\]}>,]+[^\s\\'"\)\]}>,]*)|"#,
+            r#"/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'"\)\]}>,]+"#,
+        ))
+        .expect("system path pattern compiles");
         Self {
             patterns,
             internal_pattern,
+            system_path_outside_a_url,
         }
     }
 
@@ -501,8 +508,17 @@ impl SecretRedactor {
         let without_traceback = value
             .split_once("Traceback (most recent call last):")
             .map_or(value, |(prefix, _)| prefix.trim_end());
-        self.internal_pattern
-            .try_replacen(&self.try_redact(without_traceback)?, 0, NoExpand(REDACTED))
+        let without_secrets = self.try_redact(without_traceback)?;
+        let internal =
+            self.internal_pattern
+                .try_replacen(&without_secrets, 0, NoExpand(REDACTED))?;
+        self.system_path_outside_a_url
+            .try_replacen(&internal, 0, |captures: &Captures<'_, str>| {
+                captures
+                    .get(1)
+                    .map_or(REDACTED, |url| url.as_str())
+                    .to_owned()
+            })
             .map(|value| value.into_owned())
     }
 }
@@ -583,6 +599,13 @@ mod tests {
     )]
     #[case::empty_host_url_path("socket unix:///var/run/engine.sock", "socket unix://REDACTED")]
     #[case::absolute_sqlite_path("db sqlite:////tmp/cache.db", "db sqlite:///REDACTED")]
+    #[case::doubled_slash_at_the_start("//tmp/cache/key.json missing", "/REDACTED missing")]
+    #[case::home_relative_path("config ~/tmp/app/config.yaml", "config ~REDACTED")]
+    #[case::path_after_an_at_sign("clone user@/home/git/repo.git", "clone user@REDACTED")]
+    #[case::folder_after_an_unmatched_segment(
+        "read /data/date=2026-01-01/tmp/part-0.parquet",
+        "read /data/date=2026-01-01REDACTED"
+    )]
     #[case::url_path_with_system_folder_is_kept(
         "image https://example.com/app/tmp/cat.png returned 404",
         "image https://example.com/app/tmp/cat.png returned 404"

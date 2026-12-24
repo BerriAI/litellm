@@ -76,7 +76,7 @@ def _schema_error_named_as_a_responses_field(
     if not isinstance(error, BadRequestError) or error.param != _BRIDGED_SCHEMA_PARAM:
         return None
     schema: Final = _text_format_schema(request)
-    if isinstance(schema, Mapping):
+    if invalid_type_message(_BRIDGED_SCHEMA_PARAM, schema, expected="an object") not in error.message:
         return None
     message: Final = invalid_type_message(_RESPONSES_SCHEMA_PARAM, schema, expected="an object")
     return BadRequestError(

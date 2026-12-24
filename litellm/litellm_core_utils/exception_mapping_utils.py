@@ -3044,11 +3044,17 @@ def _non_object_values(request: Mapping[str, object]) -> Iterator[tuple[str, obj
     )
 
 
+def _is_the_crashed_value(value: object, crashed: object) -> bool:
+    return value is crashed or (isinstance(value, list) and isinstance(crashed, list) and value == crashed)
+
+
 def malformed_request_field_error(
     error: AttributeError, completion_kwargs: object, model: str | None, custom_llm_provider: str | None
 ) -> BadRequestError | None:
     request: Final = as_str_mapping(completion_kwargs) or _NO_LITELLM_PARAMS
-    culprit: Final = next(((path, value) for path, value in _non_object_values(request) if value is error.obj), None)
+    culprit: Final = next(
+        ((path, value) for path, value in _non_object_values(request) if _is_the_crashed_value(value, error.obj)), None
+    )
     if culprit is None:
         return None
     message: Final = invalid_type_message(*culprit, expected="an object")
