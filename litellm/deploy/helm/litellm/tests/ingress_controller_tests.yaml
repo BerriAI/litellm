@@ -211,14 +211,14 @@ tests:
     asserts:
       - notExists:
           path: spec.rules[0].http.paths[95]
-      # 5 ui + 3 gateway exact + 83 deduplicated gateway prefixes + the backend catch-all.
+      # 5 ui + 12 gateway exact + 77 gateway patterns + the backend catch-all.
       # A dropped or doubled render of any prefix changes this count, so update it only
-      # together with $gatewayPrefixGroups or $appgwStemPatterns.
+      # together with $gatewayPrefixGroups, $appgwExactPaths, or $appgwStemPatterns.
       - lengthEqual:
           path: spec.rules[0].http.paths
-          count: 92
+          count: 95
 
-  - it: collapses gateway prefixes sharing a stem into one appgw path, which Application Gateway serves as the string pattern stem*
+  - it: ends a gateway prefix with a slash on appgw, so its open-ended match misses an MCP server like /azure_devops/mcp
     set:
       ingress.enabled: true
       ingress.controller: appgw
@@ -226,7 +226,7 @@ tests:
       - contains:
           path: spec.rules[0].http.paths
           content:
-            path: /vertex
+            path: /azure/
             pathType: Prefix
             backend:
               service:
@@ -236,7 +236,17 @@ tests:
       - contains:
           path: spec.rules[0].http.paths
           content:
-            path: /azure
+            path: /azure_ai/
+            pathType: Prefix
+            backend:
+              service:
+                name: RELEASE-NAME-litellm-gateway
+                port:
+                  number: 4000
+      - contains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /google/
             pathType: Prefix
             backend:
               service:
@@ -246,17 +256,85 @@ tests:
       - notContains:
           path: spec.rules[0].http.paths
           content:
-            path: /vertex_ai
+            path: /azure
           any: true
       - notContains:
           path: spec.rules[0].http.paths
           content:
-            path: /azure_ai
+            path: /google
           any: true
+
+  - it: renders an appgw prefix served at nothing but the bare path as Exact, and files as Exact plus its children
+    set:
+      ingress.enabled: true
+      ingress.controller: appgw
+    asserts:
+      - contains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /completions
+            pathType: Exact
+            backend:
+              service:
+                name: RELEASE-NAME-litellm-gateway
+                port:
+                  number: 4000
+      - contains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /files
+            pathType: Exact
+            backend:
+              service:
+                name: RELEASE-NAME-litellm-gateway
+                port:
+                  number: 4000
+      - contains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /files/
+            pathType: Prefix
+            backend:
+              service:
+                name: RELEASE-NAME-litellm-gateway
+                port:
+                  number: 4000
+      - notContains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /completions/
+          any: true
+      - notContains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /files
+            pathType: Prefix
+          any: true
+
+  - it: collapses versioned gateway prefixes sharing a stem into one appgw path
+    set:
+      ingress.enabled: true
+      ingress.controller: appgw
+    asserts:
+      - contains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /v1/e
+            pathType: Prefix
+            backend:
+              service:
+                name: RELEASE-NAME-litellm-gateway
+                port:
+                  number: 4000
       - notContains:
           path: spec.rules[0].http.paths
           content:
             path: /v1/embeddings
+          any: true
+      - notContains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /v1/embeddings/
           any: true
 
   - it: keeps the grouped gateway routes, the ui routes, and the backend catch-all reachable on appgw
@@ -267,7 +345,7 @@ tests:
       - contains:
           path: spec.rules[0].http.paths
           content:
-            path: /chat
+            path: /chat/
             pathType: Prefix
             backend:
               service:
@@ -320,7 +398,7 @@ tests:
                 port:
                   number: 4001
 
-  - it: rejects an extraPaths entry that repeats a gateway prefix an appgw stem already captures
+  - it: rejects an extraPaths entry that repeats a gateway prefix appgw renders with a trailing slash
     set:
       ingress.enabled: true
       ingress.controller: appgw
