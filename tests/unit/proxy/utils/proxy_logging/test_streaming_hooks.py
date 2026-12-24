@@ -28,6 +28,7 @@ from litellm.llms.anthropic.messages.native.streaming_iterator import (
     BaseAnthropicMessagesStreamingIterator,
 )
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.guardrails import GuardrailEventHooks
@@ -715,6 +716,12 @@ def _armed_chat_stream(
     return logging_obj, _upstream()
 
 
+async def _answered_requests_finish() -> None:
+    GracefulShutdownManager.reset()
+    _ = await GracefulShutdownManager.wait_for_drain(timeout=10, poll_interval=0.01)
+    GracefulShutdownManager.reset()
+
+
 def _raising_at_end_of_stream(error: Exception) -> CustomLogger:
     class _EndOfStreamRaiser(CustomLogger):
         async def async_post_call_streaming_iterator_hook(
@@ -777,6 +784,7 @@ async def test_chat_stream_guardrail_block_after_stream_end_logs_failure_not_suc
         user_api_key_dict=user_api_key_dict,
         route=route,
     )
+    await _answered_requests_finish()
 
     snapshot = {
         "events": events,
@@ -838,6 +846,7 @@ async def test_chat_stream_refused_by_presidio_logs_its_failure_masked_by_loggin
         user_api_key_dict=user_api_key_dict,
         route="/chat/completions",
     )
+    await _answered_requests_finish()
 
     masked: Final = [{"role": "user", "content": "<masked>"}]
     assert logged == [(masked, masked)]
@@ -890,6 +899,7 @@ async def test_chat_stream_refused_with_message_logging_off_keeps_the_prompt_fro
         user_api_key_dict=user_api_key_dict,
         route="/chat/completions",
     )
+    await _answered_requests_finish()
 
     assert ("555-0100" in repr(seen_by_guardrail), len(failures), "555-0100" in repr(failures)) == (False, 1, False)
 
