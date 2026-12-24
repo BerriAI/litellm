@@ -2355,9 +2355,7 @@ class MCPRequestHandler:
             # attaching a group to the key grants its servers regardless of the
             # team ceiling.
             jwt_user_grants: Final = await MCPRequestHandler._direct_jwt_user_grants(user_api_key_auth)
-            allowed_mcp_servers: Sequence[str] = tuple(
-                (base | grants_set) if jwt_user_grants is None else jwt_user_grants
-            )
+            allowed_mcp_servers: Sequence[str] = tuple(jwt_user_grants or (base | grants_set))
 
             # A DECLARED toolset restricts even when it resolves to no servers: the org
             # ceiling below may only cap it, never substitute the org's full server list.
@@ -2475,7 +2473,7 @@ class MCPRequestHandler:
             and auth.agent_id is None
             and auth.object_permission is None
             and auth.object_permission_id is None
-            and not auth.access_group_ids
+            and auth.access_group_rule_grants.issuperset(auth.access_group_ids or ())
         ):
             return None
         grants: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_user(auth)

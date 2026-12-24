@@ -51,7 +51,15 @@ from tests.unit.proxy.rust_auth_stores import RustAuthStores
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("credential", "visible_servers"),
-    [("direct-jwt", ["granted"]), ("virtual-key", []), ("acting-team", []), ("credential-scope", [])],
+    [
+        ("direct-jwt", ["granted"]),
+        ("model-rule", ["granted"]),
+        ("mcp-rule", ["granted"]),
+        ("mcp-rule-without-user-grant", ["other"]),
+        ("virtual-key", []),
+        ("acting-team", []),
+        ("credential-scope", []),
+    ],
 )
 async def test_only_unbound_direct_jwt_uses_user_mcp_permission_as_a_grant(
     monkeypatch: pytest.MonkeyPatch,
@@ -62,7 +70,12 @@ async def test_only_unbound_direct_jwt_uses_user_mcp_permission_as_a_grant(
     from litellm.proxy import proxy_server
     from litellm.proxy.mcp_server import mcp_server_manager
 
-    user: Final = LiteLLM_UserTable(user_id="human", user_role="proxy_admin", object_permission_id="policy")
+    has_user_grant: Final = credential != "mcp-rule-without-user-grant"
+    user: Final = LiteLLM_UserTable(
+        user_id="human",
+        user_role="proxy_admin" if has_user_grant else "internal_user",
+        object_permission_id="policy" if has_user_grant else None,
+    )
     policy: Final = LiteLLM_ObjectPermissionTable(
         object_permission_id="policy", mcp_servers=["granted"], mcp_tool_permissions={"granted": ["read"]}
     )
@@ -82,6 +95,16 @@ async def test_only_unbound_direct_jwt_uses_user_mcp_permission_as_a_grant(
             else None
         ),
     ).model_copy(update={"via_virtual_key": credential == "virtual-key"})
+    if credential in ("model-rule", "mcp-rule", "mcp-rule-without-user-grant"):
+        group: Final = LiteLLM_AccessGroupTable(
+            access_group_id="rule-group",
+            access_group_name="Rule group",
+            access_model_names=["model"] if credential == "model-rule" else [],
+            access_mcp_server_ids=[] if credential == "model-rule" else ["other"],
+            mcp_tool_permissions=None if credential == "model-rule" else {"other": ["read"]},
+        )
+        rust_auth_stores.access_group.reader[group.access_group_id] = group
+        caller.apply_access_group_rule_grants((group.access_group_id,))
     manager: Final = MCPServerManager()
     manager.registry.update(
         {
