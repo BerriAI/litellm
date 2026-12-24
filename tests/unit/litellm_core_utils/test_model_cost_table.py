@@ -11,7 +11,15 @@ import litellm
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
-from litellm.litellm_core_utils.model_cost_table import VersionCached, changed_in_place, publish, write
+from litellm.litellm_core_utils.model_cost_table import (
+    AnsweredLate,
+    FailedLookup,
+    LookupUnanswered,
+    VersionCached,
+    changed_in_place,
+    publish,
+    write,
+)
 from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
@@ -867,3 +875,30 @@ def test_clearing_cache_prevents_an_older_lookup_from_serving_later_reads() -> N
 
     assert cached() == 2000
     assert cached() == 2000
+
+
+def test_a_lookup_answered_after_its_caller_stopped_waiting_replaces_the_failure_kept_for_it() -> None:
+    answered: Final = Event()
+    sent: Final = list[str]()
+
+    def ask(server: str) -> int:
+        sent.append(server)
+        assert answered.wait(timeout=30), "Lookup was not released"
+        return 4096
+
+    with ThreadPoolExecutor(max_workers=1) as slow_lookups:
+        lookups: Final = AnsweredLate[int](0.0, slow_lookups)
+
+        def limit(server: str) -> int | None | FailedLookup[int | None]:
+            try:
+                return lookups.result(server, lambda: ask(server))
+            except LookupUnanswered:
+                return FailedLookup(None)
+
+        cached: Final = VersionCached(limit)
+        try:
+            while_unanswered: Final = (cached("slow"), cached("slow"))
+        finally:
+            answered.set()
+
+    assert (while_unanswered, cached("slow"), cached("slow"), sent) == ((None, None), 4096, 4096, ["slow"])

@@ -7,6 +7,8 @@ import time
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Mapping
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from functools import lru_cache
@@ -15,7 +17,11 @@ from typing import Final, Generic, ParamSpec, TypeVar
 
 from pydantic import TypeAdapter
 
-from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE, FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
+from litellm.constants import (
+    DEFAULT_MAX_LRU_CACHE_SIZE,
+    FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS,
+    RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS,
+)
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -252,12 +258,54 @@ class FailedLookup(Generic[R]):
 class _Failure(Generic[R]):
     value: R
     failed_at: float
+    late_answers: int
+
+
+class LookupUnanswered(Exception):
+    """A lookup that is still running after its caller's wait ended."""
+
+
+_LATE_ANSWERS: Final = _Writes()
+_LATE_ANSWER_POOL: Final = ThreadPoolExecutor(
+    max_workers=RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS, thread_name_prefix="litellm-late-model-info"
+)
+
+
+class AnsweredLate(Generic[R]):
+    """Runs one lookup per key on ``executor`` and returns its result when that arrives within ``wait_seconds``.
+    A slower lookup raises ``LookupUnanswered`` and keeps running. Its result answers the key's next call, and
+    ``VersionCached`` stops serving the failures it remembers once that result has arrived."""
+
+    __slots__ = ("_executor", "_lock", "_sent", "_wait_seconds")
+
+    def __init__(self, wait_seconds: float, executor: Executor = _LATE_ANSWER_POOL) -> None:
+        self._wait_seconds: Final = wait_seconds
+        self._executor: Final = executor
+        self._lock: Final = threading.Lock()
+        self._sent: Final = dict[Hashable, Future[R]]()
+
+    def result(self, key: Hashable, send: Callable[[], R]) -> R:
+        with self._lock:
+            sent: Final = self._sent.get(key) or self._executor.submit(send)
+            self._sent[key] = sent
+        try:
+            return sent.result(timeout=self._wait_seconds)
+        except FutureTimeoutError:
+            if sent.done():
+                raise
+            sent.add_done_callback(lambda _answered: _LATE_ANSWERS.record())
+            raise LookupUnanswered from None
+        finally:
+            with self._lock:
+                if sent.done() and self._sent.get(key) is sent:
+                    del self._sent[key]
 
 
 class VersionCached(Generic[P, R]):
     """Decorates ``function`` with a ``maxsize`` ``lru_cache`` keyed on the ``litellm.model_cost`` version each call
     read, and exposes that cache's ``cache_clear`` and ``cache_info``. A result ``function`` wraps in ``FailedLookup`` is returned
-    unwrapped and kept for ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the call that failed returned."""
+    unwrapped and kept for ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the call that failed returned, or until
+    an ``AnsweredLate`` lookup is answered."""
 
     __slots__ = ("_call", "cache_clear", "cache_info")
 
@@ -286,15 +334,20 @@ class VersionCached(Generic[P, R]):
         def call(*args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged
             version: Final = model_cost_version()
             generation: Final = clears.count
+            late_answers: Final = _LATE_ANSWERS.count
             key: Final = (generation, version, args, tuple(sorted(kwargs.items())))
             recent: Final = failures.get(key)
-            if recent is not None and time.monotonic() - recent.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS:
+            if (
+                recent is not None
+                and recent.late_answers == late_answers
+                and time.monotonic() - recent.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
+            ):
                 return recent.value
             try:
                 return lasting(generation, version, *args, **kwargs)
             except Failed as failed:
                 failures.pop(key, None)
-                failures[key] = _Failure(failed.value, time.monotonic())
+                failures[key] = _Failure(failed.value, time.monotonic(), late_answers)
                 if len(failures) > maxsize:
                     failures.popitem(last=False)
                 return failed.value
