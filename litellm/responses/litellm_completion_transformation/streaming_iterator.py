@@ -119,6 +119,10 @@ class _CopiesWithUpdate(Protocol):
     def model_copy(self, *, update: Mapping[str, object]) -> object: ...
 
 
+def _ends_in_pieces_of(pieces: tuple[str, ...], call_id: str) -> bool:
+    return any("".join(pieces[start:]) == call_id for start in range(len(pieces) - 1))
+
+
 def _output_items_with_ids(
     items: tuple[object, ...], item_type: str, item_ids: Sequence[str | None]
 ) -> tuple[object, ...]:
@@ -757,7 +761,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if call_id in self._tool_item_id_by_call_id:
             return
         last_piece: Final = next(
-            (pieces[-1] for pieces in self._streamed_tool_call_id_pieces() if "".join(pieces) == call_id),
+            (pieces[-1] for pieces in self._streamed_tool_call_id_pieces() if _ends_in_pieces_of(pieces, call_id)),
             None,
         )
         if last_piece is None or last_piece not in self._tool_item_id_by_call_id:
