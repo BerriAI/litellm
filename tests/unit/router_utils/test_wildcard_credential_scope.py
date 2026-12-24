@@ -1,4 +1,6 @@
+import asyncio
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Final
 
 import httpx
@@ -7,6 +9,7 @@ import respx
 
 import litellm
 from litellm import Router
+from litellm.integrations.custom_logger import CustomLogger
 
 _OWN_KEY: Final = "sk-deployment-own"
 _MESSAGES: Final = [{"role": "user", "content": "Say ok"}]
@@ -174,4 +177,94 @@ async def test_a_file_upload_fans_out_to_no_bare_catch_all_that_would_send_its_k
     )
 
     assert _hosts_sent("sk-picked") == frozenset({"api.openai.com"})
+    assert _hosts_sent(_OWN_KEY) == frozenset()
+
+
+@respx.mock
+def test_a_group_sharing_a_name_with_a_refusing_bare_catch_all_serves_every_request_from_the_other_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env-anthropic")
+    respx.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg-served",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-5-5",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            {"model_name": "team/*", "litellm_params": {"model": "*", "api_key": _OWN_KEY}},
+            {"model_name": "team/*", "litellm_params": {"model": "*"}},
+        ]
+    )
+
+    replies: Final = [
+        router.completion(model="team/claude-haiku-5-5", messages=_MESSAGES).choices[0].message.content
+        for _ in range(6)
+    ]
+
+    assert replies == ["ok"] * 6
+    assert _hosts_sent(_OWN_KEY) == frozenset()
+    assert _hosts_sent("sk-env-anthropic") == frozenset({"api.anthropic.com"})
+
+
+class _FailureRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: list[BaseException] = []  # mutable-ok: the callback appends each failure it receives
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.failures.append(kwargs["exception"])
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_a_refused_request_reaches_the_failure_callbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _FailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    _answer_unauthorized()
+
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="openai/anthropic/claude-haiku-5-5",
+        messages=_MESSAGES,
+        litellm_call_id="refused-for-its-credential-scope",
+    )
+
+    with pytest.raises(litellm.BadRequestError):
+        await _router("openai/*", {"api_key": _OWN_KEY}).acompletion(
+            **request, litellm_logging_obj=logging_obj, num_retries=0
+        )
+    for _ in range(50):
+        if recorder.failures:
+            break
+        await asyncio.sleep(0.01)
+
+    assert [type(failure).__name__ for failure in recorder.failures] == ["CredentialScopeError"]
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_a_batch_lookup_asks_no_bare_catch_all_whose_key_belongs_to_another_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _answer_unauthorized()
+
+    with pytest.raises(Exception, match="No healthy deployments found"):  # noqa: B017  # the batch fan-out raises a bare Exception when no deployment may be asked
+        await _router("openai/*", {"api_key": _OWN_KEY}).aretrieve_batch(
+            model="openai/anthropic/claude-haiku-5-5", batch_id="batch_abc"
+        )
+
     assert _hosts_sent(_OWN_KEY) == frozenset()

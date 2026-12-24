@@ -84,6 +84,7 @@ from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
     declared_provider,
+    inferred_provider,
     is_registered_custom_provider,
     resolve_model_and_provider_for_metadata,
 )
@@ -2596,9 +2597,16 @@ class HostRegistry(HostModelInfo):
         model: Final = deployment.litellm_params.model
         resolved["model"] = model
         resolved["custom_llm_provider"] = (
-            deployment.litellm_params.custom_llm_provider or (model.split("/")[0] if "/" in model else None) or "openai"
+            deployment.litellm_params.custom_llm_provider
+            or (model.split("/")[0] if "/" in model else None)
+            or (inferred_provider(model) if self._routed_by_bare_wildcard(deployment) else None)
+            or "openai"
         )
         return resolved
+
+    def _routed_by_bare_wildcard(self, deployment: Deployment) -> bool:
+        configured: Final = self._core_get_deployment(deployment.model_info.id or "")
+        return configured is not None and configured.litellm_params.model.startswith("*")
 
     # -- routable names ---------------------------------------------------------------------------
 

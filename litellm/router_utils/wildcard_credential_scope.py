@@ -3,7 +3,7 @@ from collections.abc import Callable, Mapping
 from typing import Final
 
 from litellm.constants import CREDENTIAL_HEADER_NAMES
-from litellm.exceptions import BadRequestError
+from litellm.exceptions import CredentialScopeError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
@@ -57,19 +57,18 @@ def _provider_when_pinned(model: str, provider: str) -> str | None:
 def _refusal_message(name: str, target: str | None, model: str, provider: str) -> str:
     if target is None:
         return (
-            f"The '{name}' deployment has its own credentials and a model starting with '*', which does not say "
-            f"which provider they belong to, so they are not sent to {provider} for '{model}'. Set "
-            "custom_llm_provider on the deployment to the provider they belong to."
+            f"The '{name}' model group does not name a provider, so '{model}', which resolves to {provider}, is "
+            "refused. An admin can set custom_llm_provider on its deployment to the provider it serves."
         )
     return (
-        f"The '{name}' deployment sends its own credentials only to {target}, and '{model}' resolves to "
-        f"{provider}. Set custom_llm_provider: {target} on the deployment to send every name to {target}."
+        f"The '{name}' model group sends requests only to {target}, and '{model}' resolves to {provider}. An admin "
+        f"can set custom_llm_provider: {target} on its deployment to send every name to {target}."
     )
 
 
 def own_credentials_refusal(
     routed: Mapping[str, object], configured_by_id: Callable[[str], Deployment | None]
-) -> BadRequestError | None:
+) -> CredentialScopeError | None:
     model_info: Final = as_str_mapping(routed.get("model_info")) or {}
     name: Final = model_info.get("team_public_model_name") or routed.get("model_name")
     model_id: Final = model_info.get("id")
@@ -88,4 +87,9 @@ def own_credentials_refusal(
     target: Final = _provider_named_by(name)
     if target is not None and _provider_when_pinned(model, target) == provider:
         return None
-    return BadRequestError(message=_refusal_message(name, target, model, provider), model=model, llm_provider=provider)
+    return CredentialScopeError(
+        message=_refusal_message(name, target, model, provider),
+        model=model,
+        llm_provider=provider,
+        deployment_id=model_id,
+    )

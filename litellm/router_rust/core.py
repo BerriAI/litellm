@@ -129,6 +129,7 @@ from litellm.router_rust.invoke.endpoints import (
     is_batch_upload,
     log_refused_call,
     log_refused_call_sync,
+    log_refused_pick,
     pinned_request_deployment,
     pinned_video_deployment,
     plan_for,
@@ -4619,7 +4620,7 @@ class _Selection:
             tags=not sync,
         )
         if self._kind not in ("pass_through", "sync_pick"):
-            _log_refused_pick(self._request, error)
+            log_refused_pick(self._request, error)
         return error
 
     async def run(self) -> Mapping[str, object] | Sequence[Mapping[str, object]]:
@@ -4709,22 +4710,6 @@ class _Selection:
                     raise RuntimeError(f"router-core returned an unknown step {other!r}")
 
 
-def _log_refused_pick(request: Mapping[str, object], error: BaseException) -> None:
-    """A refused pick is logged to the request's logging object (`_async_get_available_deployment`)."""
-    dispatch: Final[object] = getattr(request.get("litellm_logging_obj"), "dispatch_failure_handlers", None)
-    if not callable(dispatch):
-        return
-    import asyncio
-    import traceback
-
-    trace: Final = "Traceback (most recent call last):\n" + "".join(
-        traceback.format_exception(type(error), error, error.__traceback__)
-    )
-    pending: Final[object] = dispatch(exception=error, traceback_exception=trace, prefer_async_handlers=True)
-    if inspect.isawaitable(pending):
-        _ = asyncio.ensure_future(pending)
-
-
 def _log_refused_image_pick(request: Mapping[str, object], error: BaseException) -> None:
     """``_aimage_generation``'s refused pick, for a request with no logging object of its own."""
     from litellm._uuid import uuid
@@ -4739,7 +4724,7 @@ def _log_refused_image_pick(request: Mapping[str, object], error: BaseException)
     kwargs.setdefault("litellm_call_id", str(uuid.uuid4()))
     logging_obj, _ = function_setup("aimage_generation", Rules(), datetime.now(), **kwargs)  # noqa: DTZ005  # SDK logging uses naive local timestamps  # pyright: ignore[reportArgumentType]  # opaque SDK options, as the Python router passes them
     try:
-        _log_refused_pick({"litellm_logging_obj": logging_obj}, error)
+        log_refused_pick({"litellm_logging_obj": logging_obj}, error)
     finally:
         _restore_correlation_context_if_supported(logging_obj)
 
@@ -5172,7 +5157,7 @@ class _Driver:
         custom: Final = assigned or core._custom_strategy is not None  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
         if not custom and core._picks_async():  # pyright: ignore[reportPrivateUsage]  # see above
             mark_deployment_selection_failure(error)
-            _log_refused_pick(self._request, error)
+            log_refused_pick(self._request, error)
         if self._plan.kind == "image" and self._request.get("litellm_logging_obj") is None:
             _log_refused_image_pick(self._request, error)
 
@@ -5841,7 +5826,7 @@ class _Driver:
         except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop as the attempt's failure
             # Only `_acompletion` hands the check its logging object.
             if self._plan.kind == "chat":
-                _log_refused_pick(self._request, refused)
+                log_refused_pick(self._request, refused)
             return refused
         return None
 
