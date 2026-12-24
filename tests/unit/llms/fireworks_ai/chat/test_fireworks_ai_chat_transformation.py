@@ -16,7 +16,10 @@ from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.cost_calculator import response_cost_calculator
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
-from litellm.llms.fireworks_ai.chat.transformation import FireworksAIConfig
+from litellm.llms.fireworks_ai.chat.transformation import (
+    FireworksAIChatCompletionStreamingHandler,
+    FireworksAIConfig,
+)
 from litellm.llms.fireworks_ai.common_utils import get_fireworks_session_id
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -2608,3 +2611,138 @@ def test_firerouter_reported_cost_is_billed_as_is_and_served_model_header_is_kep
         )
         == 0.004
     )
+
+
+def _message_from_provider(message: dict[str, object]) -> Message:
+    choice: Final = {"index": 0, "message": {"role": "assistant", **message}, "finish_reason": "stop"}
+    return _run_transform_response({**_BASE_CHAT_COMPLETION_RESPONSE, "choices": [choice]}).choices[0].message
+
+
+@pytest.mark.parametrize(
+    ("content", "expected_content", "expected_reasoning"),
+    [
+        ("<think>The user is asking</think>**1,081**", "**1,081**", "The user is asking"),
+        ("<think>line 1\nline 2</think>\n\nanswer", "\n\nanswer", "line 1\nline 2"),
+        ("before <think>a</think>middle<think>b</think> after", "before middle after", "ab"),
+        ("<think></think>answer", "answer", None),
+    ],
+)
+def test_transform_response_moves_think_blocks_to_reasoning_content(
+    content: str, expected_content: str, expected_reasoning: str | None
+):
+    message: Final = _message_from_provider({"content": content})
+
+    assert message.content == expected_content
+    assert message.get("reasoning_content") == expected_reasoning
+
+
+@pytest.mark.parametrize(
+    "provider_message",
+    [
+        {"content": "  plain answer, 1 < 2\n"},
+        {"content": "plain answer", "reasoning_content": "provider reasoning"},
+        {"content": "<think>inline</think>answer", "reasoning_content": "provider reasoning"},
+        {"content": "<think>never closed"},
+        {"content": None},
+    ],
+)
+def test_transform_response_leaves_other_messages_untouched(provider_message: dict[str, object]):
+    message: Final = _message_from_provider(provider_message)
+
+    assert message.model_dump() == Message(role="assistant", **provider_message).model_dump()
+
+
+def test_transform_response_keeps_think_tags_inside_tool_call_arguments():
+    arguments: Final = json.dumps({"text": "<think>a</think>b"})
+    body: Final = {
+        **_BASE_CHAT_COMPLETION_RESPONSE,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": json.dumps({"name": "write", "arguments": arguments})},
+                "finish_reason": "stop",
+            }
+        ],
+    }
+    response: Final = FireworksAIConfig().transform_response(
+        model="accounts/fireworks/models/glm-5p1",
+        raw_response=_make_fireworks_raw_response(body),
+        model_response=ModelResponse(),
+        logging_obj=MagicMock(),
+        request_data={},
+        messages=[{"role": "user", "content": "Hi"}],
+        optional_params={"tools": [{"type": "function", "function": {"name": "write"}}]},
+        litellm_params={},
+        encoding=None,
+    )
+
+    assert response.choices[0].message.tool_calls[0].function.arguments == arguments
+
+
+def _stream_deltas(deltas: list[dict[str, object]], indexes: list[int] | None = None) -> dict[int, tuple[str, str]]:
+    choice_indexes: Final = indexes or [0] * len(deltas)
+    choices: Final = [
+        *({"index": i, "delta": delta, "finish_reason": None} for i, delta in zip(choice_indexes, deltas, strict=True)),
+        *({"index": i, "delta": {}, "finish_reason": "stop"} for i in sorted(set(choice_indexes))),
+    ]
+    handler: Final = FireworksAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
+    parsed: Final = [
+        handler.chunk_parser({"id": "s", "created": 1, "model": "m", "choices": [choice]}).choices[0]
+        for choice in choices
+    ]
+    return {
+        index: (
+            "".join(c.delta.content or "" for c in parsed if c.index == index),
+            "".join(getattr(c.delta, "reasoning_content", None) or "" for c in parsed if c.index == index),
+        )
+        for index in set(choice_indexes)
+    }
+
+
+@pytest.mark.parametrize(
+    ("parts", "expected_content", "expected_reasoning"),
+    [
+        (["<think>The user", " is asking", "</think>", "**1,081**"], "**1,081**", "The user is asking"),
+        (["<thi", "nk>a", "</thi", "nk>b"], "b", "a"),
+        (list("x<think>a < b</b></think>y<z"), "xy<z", "a < b</b>"),
+        (["<think>a</think>b<think>c</think>d"], "bd", "ac"),
+        (["<<think>a<", "</think>b"], "<b", "a<"),
+        (["1 <", " 2 and <thi", "s>"], "1 < 2 and <this>", ""),
+        (["ends with <thi"], "ends with <thi", ""),
+        (["<think>cut off</thi"], "", "cut off</thi"),
+        (["", "plain ", "answer"], "plain answer", ""),
+    ],
+)
+def test_streaming_routes_think_blocks_to_reasoning_content(
+    parts: list[str], expected_content: str, expected_reasoning: str
+):
+    assert _stream_deltas([{"content": part} for part in parts]) == {0: (expected_content, expected_reasoning)}
+
+
+def test_streaming_tracks_think_blocks_separately_for_each_choice():
+    deltas: Final = [{"content": part} for part in ("<thi", "plain", "nk>a", " answer", "</think>b")]
+
+    assert _stream_deltas(deltas, indexes=[0, 1, 0, 1, 0]) == {0: ("b", "a"), 1: ("plain answer", "")}
+
+
+def test_streaming_keeps_provider_reasoning_and_content_as_sent():
+    deltas: Final = [{"reasoning_content": "provider"}, {"content": "<think>inline</think>"}, {"content": "answer"}]
+
+    assert _stream_deltas(deltas) == {0: ("<think>inline</think>answer", "provider")}
+
+
+def test_streaming_without_tags_leaves_each_delta_unchanged():
+    handler: Final = FireworksAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
+    parts: Final = ["", "plain ", "answer"]
+
+    deltas: Final = [
+        handler.chunk_parser(
+            {"id": "s", "created": 1, "model": "m", "choices": [{"index": 0, "delta": {"content": part}}]}
+        )
+        .choices[0]
+        .delta
+        for part in parts
+    ]
+
+    assert [delta.content for delta in deltas] == parts
+    assert not any(hasattr(delta, "reasoning_content") for delta in deltas)
