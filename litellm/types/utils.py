@@ -4476,6 +4476,7 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_assistant_prefill",
         "supports_bedrock_native_structured_output",
         "supports_bedrock_native_structured_output_by_default",
+        "bedrock_supports_native_structured_output_by_default_v2",
         "supports_per_turn_control",
         "bedrock_supports_resumption",
         "supports_per_turn_effort",
@@ -5008,6 +5009,7 @@ class LlmProviders(str, Enum):
     PRISM = "prism"
     OPENINFER = "openinfer"
     INFERENCEAPIS = "inferenceapis"
+    CYSUO = "cysuo"
     HOSTINGER_ROUTER = "hostinger_router"
     ZEROGPU = "zerogpu"
     DARKBLOOM = "darkbloom"

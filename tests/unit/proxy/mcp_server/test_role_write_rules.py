@@ -5,9 +5,9 @@ import pytest
 from fastapi import HTTPException
 
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
-from litellm.proxy._types import LitellmUserRoles, UpdateMCPServerRequest, UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, NewMCPServerRequest, UpdateMCPServerRequest, UserAPIKeyAuth
 from litellm.proxy.management.roles.permissions import NeedsPermissions, NeedsProxyAdmin, Permission
-from litellm.proxy.mcp_server.role_write_rules import edit_needs
+from litellm.proxy.mcp_server.role_write_rules import add_needs, edit_needs
 from litellm.proxy.mcp_server.role_writes import prepare_role_edit
 
 LIMITS: Final = Permission.MCP_SERVER_LIMITS_UPDATE
@@ -140,3 +140,58 @@ def test_a_server_that_became_the_gateways_own_is_not_saved_by_a_role(fields: tu
 
     assert edit_needs(frozenset(fields), stored=now, merged=now) == NeedsProxyAdmin()
     assert edit_needs(frozenset({"rpm"}), stored=now, merged=now) is None
+
+
+def _new(**fields: object) -> NewMCPServerRequest:
+    return NewMCPServerRequest.model_validate(
+        {"server_name": "new", "transport": "http", "url": "https://example.com/mcp", **fields}
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"spec_path": "/etc/spec.json"},
+        {"auth_type": "aws_sigv4"},
+        {
+            "auth_type": "oauth2",
+            "credentials": {"client_id": "i", "client_secret": "s"},
+            "token_url": "https://a.example.com/t",
+        },
+        {"extra_headers": ["X-Tenant"]},
+        {"delegate_auth_to_upstream": True},
+        {"auth_type": "true_passthrough"},
+        {"auth_type": "oauth_delegate"},
+        {"tool_name_to_display_name": {"search": "other"}},
+        {"static_headers": {" Host ": "other.example.com"}},
+        {"auth_type": "api_key", "credentials": {"auth_value": "v", "upstream_token_header": "host"}},
+        {"mcp_access_groups": ["team"]},
+        {"allow_all_keys": True},
+        {"oauth_passthrough": True},
+        {"mcp_info": {"mcp_server_cost_info": {"default_cost_per_query": 1}}},
+        {"mcp_info": {"display_name": {"not": "text"}}},
+        {"auth_type": "oauth2", "credentials": {"token_exchange_endpoint": "https://id.example.com/token"}},
+        {"auth_type": "oauth2", "credentials": {"token_exchange_profile": "rfc8693"}},
+    ],
+    ids=str,
+)
+def test_what_no_role_may_add(fields: dict[str, object]) -> None:
+    assert add_needs(_new(**fields)) == NeedsProxyAdmin()
+
+
+def test_the_title_a_catalog_import_gives_needs_no_more() -> None:
+    assert add_needs(_new(mcp_info={"display_name": "Linear"})) == NeedsPermissions(
+        frozenset({Permission.MCP_SERVER_CREATE})
+    )
+
+
+def test_adding_a_plain_remote_server_takes_only_the_create_permission() -> None:
+    sent: Final = _new(
+        auth_type="bearer_token",
+        credentials={"auth_value": "v"},
+        static_headers={"X-A": "1"},
+        rpm=3,
+        mcp_info={"description": "d", "mcp_server_cost_info": None},
+    )
+
+    assert add_needs(sent) == NeedsPermissions(frozenset({Permission.MCP_SERVER_CREATE}))

@@ -500,11 +500,12 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           <TabsTrigger value="network-settings" className="flex-none rounded-none px-4 py-2">
             {t("mcpServers.servers.tabs.networkSettings")}
           </TabsTrigger>
-
-          <TabsTrigger value="submitted" className="flex-none rounded-none px-4 py-2">
-            {t("mcpServers.servers.tabs.submitted")}
-          </TabsTrigger>
         </>
+      )}
+      {access.canReadSubmissions && !controlPlane && (
+        <TabsTrigger value="submitted" className="flex-none rounded-none px-4 py-2">
+          {t("mcpServers.servers.tabs.submitted")}
+        </TabsTrigger>
       )}
       {canViewLiveConnections && !controlPlane && (
         <TabsTrigger value="connections" className="flex-none rounded-none px-4 py-2">
@@ -764,7 +765,8 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
               accessToken={accessToken}
               userRole={userRole}
               isViewOnly={isViewOnly}
-              canViewActivity={access.canViewActivity}
+              access={access}
+              userId={userID}
             />
           )}
         </Tabs>

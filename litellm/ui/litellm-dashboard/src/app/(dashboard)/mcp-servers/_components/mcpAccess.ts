@@ -25,6 +25,8 @@ const PROXY_ADMIN_AUTH_TYPES: ReadonlySet<string> = new Set([
   AUTH_TYPE.AWS_SIGV4,
 ]);
 
+const CALLER_TOKEN_AUTH_TYPES: ReadonlySet<string> = new Set([AUTH_TYPE.TRUE_PASSTHROUGH, AUTH_TYPE.OAUTH_DELEGATE]);
+
 export const canChooseAuthType = (authType: string, editable: ReadonlySet<EditGroup>): boolean =>
   editable.has("proxy_admin") || !PROXY_ADMIN_AUTH_TYPES.has(authType);
 
@@ -96,6 +98,10 @@ export const editableGroups = (
             !(group === "connection" && actsAsGateway(server)),
         ).map(([group]) => group),
       );
+
+/** No role approves a server that acts as the gateway or passes on a caller's token. */
+export const roleMayApprove = (server: ServerSettings): boolean =>
+  !actsAsGateway(server) && !CALLER_TOKEN_AUTH_TYPES.has(server.auth_type ?? "");
 
 export const mcpPageAccess = (
   role: string | null,

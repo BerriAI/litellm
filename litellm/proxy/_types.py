@@ -234,6 +234,7 @@ class LitellmTableNames(str, enum.Enum):
     AGENT_TABLE_NAME = "LiteLLM_AgentsTable"
     GUARDRAILS_TABLE_NAME = "LiteLLM_GuardrailsTable"
     MCP_SERVER_TABLE_NAME = "LiteLLM_MCPServerTable"
+    ROLE_ASSIGNMENT_TABLE_NAME = "LiteLLM_RoleAssignment"
     MCP_TOOLSET_TABLE_NAME = "LiteLLM_MCPToolsetTable"
 
 
@@ -787,6 +788,9 @@ class LiteLLMRoutes(enum.Enum):
             "/jwt/key/mapping/delete",
             "/jwt/key/mapping/list",
             "/jwt/key/mapping/info",
+            "/management/v1/roles",
+            "/management/v1/users/{user_id:path}/roles",
+            "/management/v1/users/{user_id:path}/roles/{role_id}",
             "/management/v1/customer_organizations",
             "/management/v1/apps",
             "/management/v1/apps/{app_id}",
