@@ -247,19 +247,19 @@ def _get_llm_provider(
         if model is None:
             raise ValueError("model parameter is required but was None. Please provide a valid model name.")
 
-        if litellm.LiteLLMProxyChatConfig.should_use_litellm_proxy_by_default(
-            litellm_params=cast(LiteLLM_Params | None, litellm_params)
-        ):
-            return litellm.LiteLLMProxyChatConfig.litellm_proxy_get_custom_llm_provider_info(
-                model=model, api_base=api_base, api_key=api_key
-            )
-
         ## IF LITELLM PARAMS GIVEN ##
         if litellm_params:
             if custom_llm_provider is None and api_base is None and api_key is None:
                 custom_llm_provider = litellm_params.custom_llm_provider
                 api_base = litellm_params.api_base
                 api_key = litellm_params.api_key
+
+        if litellm.LiteLLMProxyChatConfig.should_use_litellm_proxy_by_default(
+            litellm_params=cast(LiteLLM_Params | None, litellm_params)
+        ):
+            return litellm.LiteLLMProxyChatConfig.litellm_proxy_get_custom_llm_provider_info(
+                model=model, api_base=api_base, api_key=api_key
+            )
 
         dynamic_api_key = None
         # check if llm provider provided
@@ -481,7 +481,7 @@ def _get_llm_provider(
                         raise Exception(f"api base needs to be a string. api_base={api_base}")
                     if dynamic_api_key is not None and not isinstance(dynamic_api_key, str):
                         raise Exception(f"dynamic_api_key needs to be a string. dynamic_api_key={dynamic_api_key}")
-                    return model, custom_llm_provider, dynamic_api_key, api_base
+                    return model, custom_llm_provider, api_key or dynamic_api_key, api_base
 
         # check if model in known model provider list  -> for huggingface models, raise exception as they don't have a fixed provider (can be togetherai, anyscale, baseten, runpod, et.)
         ## openai - chatcompletion + text completion

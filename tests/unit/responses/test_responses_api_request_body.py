@@ -2554,3 +2554,28 @@ async def test_aresponses_websocket_refuses_a_user_api_key_dict_without_auth_att
     assert refused_relay_calls == 0
     assert outcome is relay.return_value
     assert relay.call_args.kwargs["user_api_key_dict"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller_credentials", "expected_authorization"),
+    [({"api_key": "caller-key", "api_base": "http://caller-proxy.example"}, "Bearer caller-key"), ({}, "Bearer env-key")],
+)
+async def test_aresponses_with_use_litellm_proxy_sends_the_callers_key_to_the_callers_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_credentials: dict[str, str],
+    expected_authorization: str,
+) -> None:
+    monkeypatch.setenv("LITELLM_PROXY_API_KEY", "env-key")
+    monkeypatch.setenv("LITELLM_PROXY_API_BASE", "http://caller-proxy.example")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post(url__regex=r"^http://caller-proxy\.example/.*responses$").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_proxy", "gpt-5.4"))
+    )
+
+    await litellm.aresponses(model="openai/gpt-5.4", input="hi", use_litellm_proxy=True, **caller_credentials)
+
+    assert upstream.call_count == 1
+    assert upstream.calls[0].request.headers["authorization"] == expected_authorization
