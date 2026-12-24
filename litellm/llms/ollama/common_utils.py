@@ -245,13 +245,21 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return model
 
     @staticmethod
-    def _static_rows(model: str) -> tuple[object, ...]:
+    def _named_rows(model: str) -> tuple[object, ...]:
         stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
         names: Final = frozenset(
             name.lower()
             for name in (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
         )
-        return tuple(row for key, row in (*published().items(),) if key.lower() in names and _is_row_of(row))
+        return tuple(row for key, row in (*published().items(),) if key.lower() in names)
+
+    @staticmethod
+    def _static_rows(model: str) -> tuple[object, ...]:
+        return tuple(row for row in OllamaModelInfo._named_rows(model) if _is_row_of(row))
+
+    @staticmethod
+    def is_named_in_price_map(model: str) -> bool:
+        return len(OllamaModelInfo._named_rows(model)) > 0
 
     @staticmethod
     def _is_static_ollama_model(model: str) -> bool:

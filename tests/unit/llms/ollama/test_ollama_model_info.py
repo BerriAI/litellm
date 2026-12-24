@@ -1069,6 +1069,73 @@ def test_a_chat_on_an_ollama_deployment_priced_as_a_base_model_never_asks_the_se
     assert all(row is None or row["litellm_provider"] != "ollama_chat" for row in logged_rows)
 
 
+def test_a_chat_through_a_wildcard_ollama_deployment_logs_what_the_server_reports_for_an_unlisted_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import uuid
+    from concurrent.futures import ThreadPoolExecutor
+
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    model: Final = f"ollama_chat/unlisted-{uuid.uuid4().hex}"
+    logged_rows: Final[list[object]] = []  # mutable-ok: the callback records each logged model map value
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/show":
+            assert json.loads(request.content)["name"] == model.partition("/")[2]
+            return httpx.Response(
+                200, json={"capabilities": ["completion", "tools"], "model_info": {"llama.context_length": 8192}}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": model,
+                "done": True,
+                "prompt_eval_count": 3,
+                "eval_count": 2,
+                "message": {"role": "assistant", "content": "hi"},
+            },
+        )
+
+    class ModelMapRecorder(CustomLogger):
+        def log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged: Final = kwargs["standard_logging_object"]
+            assert isinstance(logged, dict)
+            logged_rows.append(logged["model_map_information"]["model_map_value"])
+
+    transport: Final = httpx.MockTransport(respond)
+    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=transport)))
+    monkeypatch.setattr(litellm, "callbacks", [ModelMapRecorder()])
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "ollama_chat/*",
+                "litellm_params": {"model": "ollama_chat/*", "api_base": "https://ollama.test"},
+            }
+        ]
+    )
+    litellm.get_model_info.cache_clear()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as success_logging:
+            monkeypatch.setattr("litellm.utils.executor", success_logging)
+            router.completion(
+                model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                client=HTTPHandler(client=httpx.Client(transport=transport)),
+            )
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert len(logged_rows) == 1
+    logged_row: Final = logged_rows[0]
+    assert isinstance(logged_row, dict)
+    assert (logged_row["max_input_tokens"], logged_row["supports_function_calling"]) == (8192, True)
+
+
 def _bare_row_of_another_provider(declares: Callable[[Mapping[str, object]], bool]) -> str:
     ollama_names: Final = frozenset(name.partition("/")[2] for name in litellm.model_cost if name.startswith("ollama"))
     return next(

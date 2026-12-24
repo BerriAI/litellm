@@ -8952,7 +8952,9 @@ def get_model_info_for_call(
 def get_base_model_info_for_call(
     model: str, custom_llm_provider: str | None, api_base: str | None, api_key: str | None
 ) -> ModelInfo:
-    if custom_llm_provider in OLLAMA_PROVIDERS:
+    from litellm.llms.ollama.common_utils import OllamaModelInfo
+
+    if custom_llm_provider in OLLAMA_PROVIDERS and OllamaModelInfo.is_named_in_price_map(model):
         return _cached_server_model_info(model, custom_llm_provider, catalog_only=True)
     return get_model_info_for_call(model, custom_llm_provider, api_base, api_key)
 
