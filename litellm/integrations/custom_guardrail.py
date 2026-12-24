@@ -97,7 +97,7 @@ MCP_TOOL_CALL_EVENTS: Final = frozenset(
 # field to suppress a guardrail on the direct-SDK path that never reaches the
 # proxy's metadata sanitizer.
 _PRE_CALL_EXECUTED_TOKEN: Final = secrets.token_hex(16)
-_WEB_SEARCH_DENIED_MARKER: Final = secrets.token_hex(16)
+_WEB_SEARCH_DENIED_MARKER: Final = f"web_search_denied:{_PRE_CALL_EXECUTED_TOKEN}"
 _PRE_CALL_RAISED_TOKEN: Final = secrets.token_hex(16)
 _DEPLOYMENT_HOOK_RAN_TOKEN: Final = secrets.token_hex(16)
 _POST_CALL_CHECKED_TOKEN: Final = secrets.token_hex(16)
