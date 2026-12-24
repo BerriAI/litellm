@@ -2,6 +2,7 @@ import re
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -59,11 +60,12 @@ class SnowflakeDecisionsConfig(BaseDecisionsConfig):
         return model.removeprefix("snowflake/")
 
     def get_complete_url(self, api_base: str, model: str) -> str:
-        base: Final = api_base.rstrip("/").removesuffix("/systemone").removesuffix("/v1")
-        if _GATEWAY_PATH_SEGMENT in f"{base}/":
-            return join_api_base(base, self.path)
-        account_base: Final = base.removesuffix("/api/v2")
-        return join_api_base(join_api_base(account_base, _DEFAULT_GATEWAY_ROUTE), self.path)
+        parts: Final = urlsplit(api_base)
+        path: Final = parts.path.rstrip("/").removesuffix("/systemone").removesuffix("/v1")
+        gateway_path: Final = (
+            path if _GATEWAY_PATH_SEGMENT in f"{path}/" else f"{path.removesuffix('/api/v2')}/{_DEFAULT_GATEWAY_ROUTE}"
+        )
+        return join_api_base(urlunsplit(parts._replace(path=gateway_path)), self.path)
 
     def validate_environment(
         self,
