@@ -942,20 +942,18 @@ class _RoleReadCounter(dict[str, object]):
 
 
 def test_replaying_many_reasoning_and_text_pairs_reads_each_message_a_fixed_number_of_times() -> None:
+    def _message(position: int) -> _RoleReadCounter:
+        if position % 2:
+            return _RoleReadCounter(role="assistant", content="step")
+        return _RoleReadCounter(
+            role="assistant",
+            content=None,
+            thinking_blocks=[{"type": "thinking", "thinking": "t", "signature": f"sig-{position}"}],
+        )
+
     def _role_reads_per_message(pairs: int) -> float:
         _RoleReadCounter.reads = 0
-        messages: Final = [
-            message
-            for index in range(pairs)
-            for message in (
-                _RoleReadCounter(
-                    role="assistant",
-                    content=None,
-                    thinking_blocks=[{"type": "thinking", "thinking": "t", "signature": f"sig-{index}"}],
-                ),
-                _RoleReadCounter(role="assistant", content="step"),
-            )
-        ]
+        messages: Final = [_message(position) for position in range(2 * pairs)]
         LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(messages)
         return _RoleReadCounter.reads / len(messages)
 
