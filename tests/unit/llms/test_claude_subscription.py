@@ -837,25 +837,42 @@ async def test_refused_credential_runs_no_deployment_hook(
     assert recorder.deployment_calls == [], "a deployment hook such as deployment affinity saw the refused call"
 
 
-class _CredentialSwapHook(CustomLogger):
+class _CredentialFixHook(CustomLogger):
+    def __init__(self, fix: dict[str, str]) -> None:
+        super().__init__()
+        self.fix: Final = fix
+
     async def async_pre_call_deployment_hook(self, kwargs: dict[str, object], call_type: object) -> dict[str, object]:
-        return {**kwargs, "litellm_credential_name": "secondary"}
+        return {**kwargs, **self.fix}
 
 
 @pytest.mark.usefixtures("saved_subscriptions")
+@pytest.mark.parametrize(
+    ("params", "fix"),
+    [
+        ({"litellm_credential_name": "unavailable"}, {"litellm_credential_name": "secondary"}),
+        (
+            {"litellm_credential_name": "secondary", "anthropic_auth_type": "api_key"},
+            {"anthropic_auth_type": "claude_subscription"},
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_deployment_hook_can_replace_an_unavailable_credential(
-    monkeypatch: pytest.MonkeyPatch, subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler]
+async def test_deployment_hook_can_fix_a_saved_credential_the_request_cannot_use(
+    monkeypatch: pytest.MonkeyPatch,
+    subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler],
+    params: dict[str, str],
+    fix: dict[str, str],
 ) -> None:
-    monkeypatch.setattr(litellm, "callbacks", [_CredentialSwapHook()])
+    monkeypatch.setattr(litellm, "callbacks", [_CredentialFixHook(fix)])
     transport, client = subscription_transport
     upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
     await litellm.anthropic.messages.acreate(
         model=f"anthropic/{MODEL}",
-        litellm_credential_name="unavailable",
         client=client,
         max_tokens=16,
         messages=[{"role": "user", "content": "ping"}],
+        **params,
     )
     assert upstream.calls.last.request.headers.get_list("authorization") == [f"Bearer {OTHER_TOKEN}"]
 

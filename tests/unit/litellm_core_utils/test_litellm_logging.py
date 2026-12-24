@@ -895,6 +895,21 @@ def test_get_masked_api_base(logging_obj):
     assert type(masked_api_base) == str
 
 
+@pytest.mark.parametrize(
+    ("api_base", "masked"),
+    [
+        ("https://user:secret-pass@proxy.example.com:8443/v1", "https://user:*****@proxy.example.com:8443/v1"),
+        (
+            "https://user:secret-pass@host.example.com/v1?key=abcdef123456",
+            "https://user:*****@host.example.com/v1?key=*****3456",
+        ),
+        ("https://user@host.example.com/v1", "https://user@host.example.com/v1"),
+    ],
+)
+def test_get_masked_api_base_hides_a_url_password(logging_obj, api_base, masked):
+    assert logging_obj._get_masked_api_base(api_base) == masked
+
+
 @pytest.mark.parametrize("no_upstream_call", [False, True])
 def test_pre_call_stamps_the_provider_handoff_only_when_a_provider_call_is_made(logging_obj, no_upstream_call):
     """The proxy fires pre_call for a failure it raised itself (auth, rate limit, client disconnect)

@@ -34,8 +34,8 @@ from litellm.types.router import GenericLiteLLMParams
 __all__ = (
     "anthropic_messages",
     "anthropic_messages_handler",
-    "refuse_unavailable_credential",
-    "refuse_unusable_subscription",
+    "refuse_subscription_after_hooks",
+    "refuse_subscription_before_hooks",
 )
 
 MessagesResult: TypeAlias = AnthropicMessagesResponse | Iterator[bytes] | AsyncIterator[object]
@@ -272,26 +272,23 @@ def _subscription_credentials(request: Mapping[str, object], *, refused_by_logge
         return request
 
 
-def refuse_unusable_subscription(request: Mapping[str, object]) -> None:
-    from litellm.utils import unavailable_credential_error
-
+def refuse_subscription_before_hooks(request: Mapping[str, object]) -> bool:
     try:
         _ = _subscription_request(request)
     except (BadRequestError, AuthenticationError):
-        if unavailable_credential_error(request) is not None:
-            return
+        if _named_credential_params(request) is None:
+            return True
         _record_refused_target(request)
         raise
+    return False
 
 
-def refuse_unavailable_credential(request: Mapping[str, object]) -> None:
-    from litellm.utils import unavailable_credential_error
-
-    error: Final = unavailable_credential_error(request)
-    if error is None:
-        return
-    _record_refused_target(request)
-    raise error
+def refuse_subscription_after_hooks(request: Mapping[str, object]) -> None:
+    try:
+        _ = _subscription_request(request)
+    except (BadRequestError, AuthenticationError):
+        _record_refused_target(request)
+        raise
 
 
 def _record_refused_target(request: Mapping[str, object]) -> None:
@@ -305,6 +302,11 @@ def _record_refused_target(request: Mapping[str, object]) -> None:
 
 
 def _configured_params(request: Mapping[str, object]) -> Mapping[str, object]:
+    params: Final = _named_credential_params(request)
+    return request if params is None else params
+
+
+def _named_credential_params(request: Mapping[str, object]) -> Mapping[str, object] | None:
     from litellm.utils import with_named_credential
 
     if not request.get("litellm_credential_name"):
@@ -312,7 +314,7 @@ def _configured_params(request: Mapping[str, object]) -> Mapping[str, object]:
     try:
         return with_named_credential(request)
     except BadRequestError:
-        return request
+        return None
 
 
 def _subscription_request(request: Mapping[str, object]) -> Mapping[str, object]:
