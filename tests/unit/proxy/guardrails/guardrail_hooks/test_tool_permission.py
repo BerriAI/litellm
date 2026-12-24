@@ -2095,6 +2095,36 @@ class TestToolPermissionGuardrailContainerUploads:
         assert await self._outcome(strict, request) == "rejected"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("event_hook", "outcome"),
+        [(GuardrailEventHooks.pre_call, "rejected"), (GuardrailEventHooks.post_call, "through")],
+        ids=["pre_call_step", "post_call_only_step"],
+    )
+    async def test_a_later_step_judges_the_file_when_the_pipeline_stopped_before_it_and_no_policy_enables_it(
+        self, event_hook: GuardrailEventHooks, outcome: str
+    ) -> None:
+        moving_on = self._guardrail(
+            [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
+        )
+        strict = ToolPermissionGuardrail(
+            guardrail_name="strict-tools",
+            rules=[{"id": "deny_strict", "tool_name": r"^bash_code_execution$", "decision": "deny"}],
+            default_action="allow",
+            on_disallowed_action="block",
+            event_hook=event_hook,
+            default_on=False,
+        )
+        request = self._pipeline_request(
+            "pre_call",
+            PipelineStep(guardrail="container-uploads", on_fail="next"),
+            PipelineStep(guardrail="strict-tools", on_fail="block"),
+        )
+        moving_on.mark_pre_call_hook_ran(request)
+
+        assert await self._outcome(moving_on, request) == "through"
+        assert await self._outcome(strict, request) == outcome
+
+    @pytest.mark.asyncio
     async def test_replaces_the_reply_under_the_model_name_the_client_called(self) -> None:
         guardrail = self._guardrail(
             [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False

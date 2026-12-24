@@ -1864,7 +1864,14 @@ class ToolPermissionGuardrail(CustomGuardrail):
         return tuple(found for found in steps if found.step.guardrail == self.guardrail_name)
 
     def _applies_before_the_call(self, data: Mapping[str, object]) -> bool:
-        return self._runs_on(data, GuardrailEventHooks.pre_call) or self.pre_call_hook_ran_or_raised(data)
+        return (
+            self._runs_on(data, GuardrailEventHooks.pre_call)
+            or self.pre_call_hook_ran_or_raised(data)
+            or self._is_a_pre_call_pipeline_step(data)
+        )
+
+    def _is_a_pre_call_pipeline_step(self, data: Mapping[str, object]) -> bool:
+        return bool(self._own_pipeline_steps(data)) and self._event_hook_is_event_type(GuardrailEventHooks.pre_call)
 
     def _file_decision(self, data: Mapping[str, object], call_type: CallTypes | None) -> _FileDecision:
         denial: Final = self._container_upload_denial(data, call_type)
