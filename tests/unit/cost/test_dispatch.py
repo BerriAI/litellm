@@ -16941,6 +16941,58 @@ def test_completion_cost_leaves_to_python_a_claude_call_main_prices_another_way(
     assert _rust_priced(response, tools_params, reported_cost_applies) is None
 
 
+_ROW_INPUT_RATE: Final = 1e-06
+_ROW_WRITE_RATE: Final = 1.25e-06
+_ROW_OUTPUT_RATE: Final = 5e-06
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["anthropic", "bedrock"])
+@pytest.mark.parametrize(
+    ("listed_one_hour_rate", "billed_one_hour_rate"),
+    [
+        pytest.param(None, 2 * _ROW_INPUT_RATE, id="unlisted-bills-twice-the-input"),
+        pytest.param(3e-06, 3e-06, id="listed-keeps-its-own-price"),
+    ],
+)
+def test_completion_cost_bills_a_one_hour_write_the_row_has_no_price_for_at_twice_its_input_rate(
+    custom_llm_provider: str, listed_one_hour_rate: float | None, billed_one_hour_rate: float
+) -> None:
+    model: Final = "litellm-test-claude-one-hour-write"
+    row: Final = ModelInfo(
+        key=model,
+        litellm_provider=custom_llm_provider,
+        mode="chat",
+        input_cost_per_token=_ROW_INPUT_RATE,
+        output_cost_per_token=_ROW_OUTPUT_RATE,
+        cache_creation_input_token_cost=_ROW_WRITE_RATE,
+        cache_creation_input_token_cost_above_1hr=listed_one_hour_rate,
+    )
+    usage: Final = Usage(
+        prompt_tokens=1000,
+        completion_tokens=100,
+        total_tokens=1100,
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            cached_tokens=0,
+            cache_creation_tokens=600,
+            cache_creation_token_details=CacheCreationTokenDetails(
+                ephemeral_5m_input_tokens=200, ephemeral_1h_input_tokens=400
+            ),
+        ),
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ModelResponse(model=model, usage=usage),
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        custom_pricing=True,
+        requested_model_info_override=row,
+    )
+
+    assert cost == pytest.approx(
+        400 * _ROW_INPUT_RATE + 200 * _ROW_WRITE_RATE + 400 * billed_one_hour_rate + 100 * _ROW_OUTPUT_RATE
+    )
+
+
 def _anthropic_refusal_usage(output_tokens: int) -> Usage:
     return Usage(
         prompt_tokens=6192,
