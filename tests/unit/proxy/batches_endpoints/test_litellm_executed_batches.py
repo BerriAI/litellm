@@ -1112,7 +1112,7 @@ async def test_each_endpoint_awaits_only_its_router_method(
         ("/v1/responses", {"input": "run it"}, "aresponses", CallTypes.aresponses),
     ],
 )
-async def test_rows_sending_one_session_id_share_a_code_interpreter_sandbox_per_key_and_never_across_keys(
+async def test_rows_sending_one_session_id_share_a_sandbox_per_key_and_a_keyless_row_gets_a_fresh_one(
     endpoint: BatchEndpoint, body: Mapping[str, object], method: str, call_type: CallTypes
 ) -> None:
     row: Final = {
@@ -1128,19 +1128,27 @@ async def test_rows_sending_one_session_id_share_a_code_interpreter_sandbox_per_
     }
     interception: Final = CodeInterpreterInterceptionLogger()
 
-    async def sandbox_key(api_key: str) -> object:
-        harness: Final = make_runner(content=jsonl(row), user=UserAPIKeyAuth(api_key=api_key, user_id=api_key))
+    async def sandbox_key(caller: UserAPIKeyAuth) -> object:
+        harness: Final = make_runner(content=jsonl(row), user=caller)
         await harness.create_and_finish(endpoint)
         row_kwargs: Final = dict(getattr(harness.router, method).await_args.kwargs)
         hooked: Final = await interception.async_pre_call_deployment_hook(row_kwargs, call_type)
         assert hooked is not None
         return hooked[_SANDBOX_KEY]
 
-    key_a: Final = await sandbox_key("batch-key-a")
+    def key(api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_id=api_key)
 
-    assert await sandbox_key("batch-key-a") == key_a
-    assert await sandbox_key("batch-key-b") != key_a
+    def keyless(user_id: str | None) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=None, user_id=user_id, team_id="one-team")
+
+    key_a: Final = await sandbox_key(key("batch-key-a"))
+
+    assert await sandbox_key(key("batch-key-a")) == key_a
+    assert await sandbox_key(key("batch-key-b")) != key_a
     assert key_a != "notebook"
+    assert await sandbox_key(keyless(None)) != await sandbox_key(keyless(None))
+    assert await sandbox_key(keyless("same-person")) != await sandbox_key(keyless("same-person"))
 
 
 async def test_cancel_unknown_batch_is_404() -> None:

@@ -288,7 +288,8 @@ def _stamped_caller(kwargs: Mapping[str, object]) -> Mapping[str, object] | None
 
 def _stamped_identity(stamped: Mapping[str, object]) -> str:
     caller: Final = tuple(_text(stamped.get(field)) for field in _STAMPED_CALLER_FIELDS)
-    return f"stamped:{_digest(*caller)}" if any(caller) else ""
+    key_hash, *_ = caller
+    return f"stamped:{_digest(*caller)}" if key_hash else ""
 
 
 def _built_by_proxy(kwargs: Mapping[str, object]) -> bool:
