@@ -2595,6 +2595,17 @@ async def _enforce_strict_org_membership_for_team_add(
             prisma_client=prisma_client,
         )
 
+    listed_emails: Final = tuple((member.user_email or "").strip().lower() for member in missing if member.user_email)
+    if any(
+        listed_emails.count((member.user_email or "").strip().lower()) > 1
+        for member in missing
+        if member.user_id is None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "A new member is listed more than once by email. List each member once."},
+        )
+
     for member in missing:
         await _ensure_organization_membership(member, organization_id, scope, prisma_client)
 

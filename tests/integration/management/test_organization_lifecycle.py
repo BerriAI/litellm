@@ -761,3 +761,29 @@ def test_strict_team_add_naming_one_new_email_twice_adds_one_user(
         assert len(users) == 1, users
         assert string_value(users[0]["user_id"]) in _org_member_ids(organization)
         assert string_value(users[0]["user_id"]) in _team_membership_user_ids(team)
+
+
+@_STRICT_GROUP
+@pytest.mark.parametrize("second_entry", ["other_letter_case", "with_a_user_id"])
+def test_strict_team_add_listing_one_new_email_two_ways_is_refused_before_any_write(
+    gateway: Gateway, strict_membership_gateway: Gateway, second_entry: str
+) -> None:
+    with gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        team: Final = scenario.team(organization_id=organization)
+        email: Final = f"integration-{uuid.uuid4().hex}@example.com"
+        second: Final[dict[str, JsonValue]] = (
+            {"role": "user", "user_email": email.upper()}
+            if second_entry == "other_letter_case"
+            else {"role": "user", "user_id": f"integration-{uuid.uuid4().hex}", "user_email": email}
+        )
+        response: Final = strict_membership_gateway.request(
+            "POST", "/team/member_add", {"team_id": team, "member": [{"role": "user", "user_email": email}, second]}
+        )
+        users: Final = read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE lower(user_email) = %s', (email,))
+        for row in users:
+            scenario.cleanups.callback(scenario.delete_user, string_value(row["user_id"]))
+        assert response.status_code == 400, response.text
+        assert "listed more than once by email" in response.text
+        assert users == []
+        assert _org_member_ids(organization) == set()
