@@ -496,11 +496,32 @@ def _batch_rate_ancestors(field: str) -> tuple[str, ...]:
     return tuple(price for price in dict.fromkeys(lineage) if price != field)
 
 
-def _bills_half_of_itself_in_batches(field: str, rates: Mapping[str, object], entry: Mapping[str, object]) -> bool:
+def _takes_its_own_batch_rate(field: str, rates: Mapping[str, object], entry: Mapping[str, object]) -> bool:
     return (
         _is_batchable_cache_price(field)
         and rates.get(f"{field}_batches") is None
         and all(entry.get(f"{price}_batches") is None for price in _batch_rate_ancestors(field))
+    )
+
+
+def _is_own_cache_price_without_batch_rate(
+    field: str, rates: Mapping[str, object], entry: Mapping[str, object], backend_entry: Mapping[str, object]
+) -> bool:
+    own: Final = entry.get(field)
+    return own is not None and own != backend_entry.get(field) and _takes_its_own_batch_rate(field, rates, entry)
+
+
+def _bills_the_batch_rate_of_another_price(
+    field: str, rates: Mapping[str, object], entry: Mapping[str, object]
+) -> bool:
+    ancestors: Final = _batch_rate_ancestors(field)
+    return (
+        bool(ancestors)
+        and _takes_its_own_batch_rate(field, rates, entry)
+        and (
+            entry.get("input_cost_per_token_batches") is None
+            or any(rates.get(f"{price}_batches") is not None for price in ancestors)
+        )
     )
 
 
@@ -511,12 +532,14 @@ def _with_own_cache_batch_rates(
     backend_model: str,
     provider: str | None,
 ) -> Mapping[str, object]:
-    """``prices``, the final rates of a token-priced ``entry`` that sets a flat input rate, with every cache price
-    billing batches at a batch rate of its own. A cost map cache batch rate stays only next to the cost map real-time
-    rate it discounts, so a cache price equal to the cost map's keeps the cost map's batch rate. A batch rate the entry
-    sets for a cache price, or for the flat cache price it belongs to, stays the one in force. Every other cache price,
-    the entry's own or one it leaves to the cost map, bills batches at half of itself, so a batch never bills a
-    long-context, 1-hour, or 12-hour price at the batch rate of another price."""
+    """``prices``, the final rates of a token-priced ``entry`` that sets a flat input rate, with each cache price the
+    entry sets billing batches at half of it. A cost map cache batch rate stays only next to the cost map real-time
+    rate it discounts, so a cache price equal to the cost map's keeps the cost map's batch rate, and a batch rate the
+    entry sets for a cache price, or for the flat cache price it belongs to, stays the one in force. A long-context,
+    1-hour, or 12-hour price the entry leaves to the cost map with no batch rate of its own bills batches at half of
+    itself, since its batch lookup would otherwise land on the batch rate of another price. Beside a batch input rate
+    the entry sets, a family whose flat price has no batch rate either keeps the standard cache rates the calculator
+    bills there."""
     if entry.get("input_cost_per_token") is None or not _is_token_priced(entry):
         return prices
     backend_entry: Final = _backend_cost_entry(host, backend_model, provider) or {}
@@ -525,12 +548,18 @@ def _with_own_cache_batch_rates(
         for field, value in prices.items()
         if entry.get(field) is not None or not _discounts_another_cache_price(field, prices, backend_entry)
     }
+    own_batch_rates: Final = {
+        f"{field}_batches": value * BATCH_DISCOUNT
+        for field, value in kept.items()
+        if isinstance(value, (int, float)) and _is_own_cache_price_without_batch_rate(field, kept, entry, backend_entry)
+    }
+    rates: Final = {**kept, **own_batch_rates}
     return {
-        **kept,
+        **rates,
         **{
             f"{field}_batches": value * BATCH_DISCOUNT
-            for field, value in kept.items()
-            if isinstance(value, (int, float)) and _bills_half_of_itself_in_batches(field, kept, entry)
+            for field, value in rates.items()
+            if isinstance(value, (int, float)) and _bills_the_batch_rate_of_another_price(field, rates, entry)
         },
     }
 
