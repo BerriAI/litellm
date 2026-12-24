@@ -240,6 +240,26 @@ def _text_length_through(written: int, block: Mapping[str, object]) -> int:
     return written + len(text) if block.get("type") == "text" and isinstance(text, str) else written
 
 
+def server_tool_use_positions(completion_response: Mapping[str, object]) -> Mapping[str, tuple[int, int]]:
+    """
+    Where each hosted step sat in the reply, as the length of the text and the
+    number of thinking blocks written before it, so a reply split back into
+    items can put the step where the model wrote it.
+    """
+    content: Final = tuple(filter(None, map(as_str_mapping, as_object_list(completion_response.get("content")) or ())))
+    text_before: Final = tuple(accumulate(content, _text_length_through, initial=0))
+    thinking_before: Final = tuple(
+        accumulate((block.get("type") in ("thinking", "redacted_thinking") for block in content), initial=0)
+    )
+    return MappingProxyType(
+        {
+            block_id: (written, thought)
+            for block, written, thought in zip(content, text_before, thinking_before)
+            if block.get("type") == "server_tool_use" and isinstance(block_id := block.get("id"), str)
+        }
+    )
+
+
 def _written_after_text(
     thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
     completion_response: Mapping[str, object],
@@ -4057,6 +4077,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             code_by_id: Final = self._build_code_by_id_map(tool_calls)
             code_interpreter_results = self._build_code_interpreter_results(tool_results, code_by_id, container_id)
             provider_specific_fields["code_interpreter_results"] = code_interpreter_results
+            step_positions: Final = server_tool_use_positions(completion_response)
+            if thinking_blocks and step_positions:
+                provider_specific_fields["server_tool_use_positions"] = {
+                    step_id: list(position) for step_id, position in step_positions.items()
+                }
 
         if container is not None:
             provider_specific_fields["container"] = container

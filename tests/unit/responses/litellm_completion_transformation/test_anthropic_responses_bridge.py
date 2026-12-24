@@ -4558,3 +4558,62 @@ async def test_previous_response_id_finishes_a_stored_search_with_the_query_it_w
     assert [(item.id, *_search_calls([item])) for item in output if item.type == "web_search_call"] == [
         ("ws_srvtoolu_deferred", ("web_search_call", "completed", "usd to php"))
     ], "the stored turn holds the query of the search this result-only response finishes"
+
+
+def _thinking(signature: str) -> dict[str, str]:
+    return {"type": "thinking", "thinking": f"thought {signature}", "signature": signature}
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        (
+            _thinking("sig-1"),
+            {"type": "text", "text": "Let me run it."},
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            _thinking("sig-2"),
+            _CODE_EXECUTION_ANSWER,
+        ),
+        (_thinking("sig-1"), _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _thinking("sig-2"), _CODE_EXECUTION_ANSWER),
+        (
+            _thinking("sig-1"),
+            {"type": "text", "text": "Running it. "},
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            {"type": "text", "text": "It ran."},
+            _thinking("sig-2"),
+            _CODE_EXECUTION_ANSWER,
+        ),
+    ],
+    ids=["text_before_the_step", "step_between_thinking", "text_on_both_sides_of_the_step"],
+)
+def test_a_resent_reply_with_thinking_after_a_code_step_reaches_claude_in_the_order_it_was_written(
+    respx_mock: respx.MockRouter, written: tuple[Mapping[str, object], ...]
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[_anthropic_message(*written), _anthropic_message({"type": "text", "text": "Done."})]
+    )
+    asked: Final = {"role": "user", "content": "Compute 2**100 and check it."}
+    request: Final = {
+        "model": _MODEL,
+        "tools": [_CODE_INTERPRETER],
+        "reasoning": {"effort": "high"},
+        "include": ["reasoning.encrypted_content"],
+        "api_key": "mock_api_key",
+    }
+
+    first: Final = litellm.responses(input=[asked], **request)
+    litellm.responses(
+        input=[
+            asked,
+            *(item.model_dump(exclude_none=True) for item in first.output),
+            {"role": "user", "content": "Is that right?"},
+        ],
+        **request,
+    )
+
+    resent: Final = json.loads(route.calls[1].request.content)["messages"][1]["content"]
+    assert [(block["type"], block.get("signature"), block.get("text")) for block in resent] == [
+        (block["type"], block.get("signature"), block.get("text")) for block in written
+    ]

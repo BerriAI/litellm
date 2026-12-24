@@ -1046,6 +1046,108 @@ def _last_assistant_turn_start(messages: Sequence[object]) -> int:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _WrittenMark:
+    text_position: int
+    thinking_position: int
+    after_steps: int
+    item: Mapping[str, object] | OutputCodeInterpreterCall
+
+
+@dataclass(frozen=True, slots=True)
+class _WrittenGroup:
+    kind: Literal["text", "thinking", "step"]
+    pieces: tuple[str | _WrittenMark, ...]
+    ordinal: int
+    is_last_of_kind: bool
+    follows_text: bool
+
+
+_SERVER_STEP_POSITIONS: Final = TypeAdapter(dict[str, tuple[int, int]])
+
+
+def _server_step_positions(provider_specific_fields: object) -> Mapping[str, tuple[int, int]]:
+    fields: Final = as_str_mapping(provider_specific_fields)
+    try:
+        return _SERVER_STEP_POSITIONS.validate_python((fields or {}).get("server_tool_use_positions") or {})
+    except ValidationError:
+        return MappingProxyType({})
+
+
+def _written_message_text(
+    message_items: Sequence[GenericResponseOutputItem | OutputImageGenerationCall],
+) -> str | None:
+    match message_items:
+        case []:
+            return ""
+        case [GenericResponseOutputItem(content=[OutputText(text=text), *_])]:
+            return text
+        case _:
+            return None
+
+
+def _thinking_text_offset(block: Mapping[str, object]) -> int:
+    offset: Final = block.get("text_offset")
+    return offset if isinstance(offset, int) and offset > 0 else 0
+
+
+def _written_piece_kind(piece: str | _WrittenMark) -> Literal["text", "thinking", "step"]:
+    if isinstance(piece, str):
+        return "text"
+    return "thinking" if piece.after_steps else "step"
+
+
+def _written_items(
+    group: _WrittenGroup,
+    reasoning: GenericResponseOutputItem,
+    message: GenericResponseOutputItem | OutputImageGenerationCall | None,
+    late_results: Sequence[Mapping[str, object]],
+) -> tuple[GenericResponseOutputItem | OutputCodeInterpreterCall, ...]:
+    marks: Final = tuple(piece for piece in group.pieces if isinstance(piece, _WrittenMark))
+    match group.kind:
+        case "step":
+            return tuple(mark.item for mark in marks if isinstance(mark.item, OutputCodeInterpreterCall))
+        case "thinking":
+            run: Final = tuple(
+                {
+                    **{key: value for key, value in mark.item.items() if key != "text_offset"},
+                    **({"text_offset": 0} if group.follows_text else {}),
+                }
+                for mark in marks
+                if isinstance(mark.item, Mapping)
+            )
+            thinking: Final = "".join(str(block.get("thinking") or "") for block in run)
+            return (
+                reasoning.model_copy(
+                    update={
+                        "id": reasoning.id if group.ordinal == 0 else mint_reasoning_item_id(),
+                        "content": [OutputText(type="output_text", text=thinking, annotations=[])] if thinking else [],
+                        "encrypted_content": encode_thinking_blocks(run, late_results if group.ordinal == 0 else ()),
+                    }
+                ),
+            )
+        case "text":
+            if not isinstance(message, GenericResponseOutputItem) or not message.content:
+                return ()
+            first_part, *other_parts = message.content
+            annotations: Final = getattr(first_part, "annotations", None) or []
+            return (
+                message.model_copy(
+                    update={
+                        "id": message.id if group.ordinal == 0 else f"msg_{uuid.uuid4()}",
+                        "content": [
+                            OutputText(
+                                type="output_text",
+                                text="".join(piece for piece in group.pieces if isinstance(piece, str)),
+                                annotations=annotations if group.is_last_of_kind else [],
+                            ),
+                            *(other_parts if group.is_last_of_kind else ()),
+                        ],
+                    }
+                ),
+            )
+
+
 SessionMessage: TypeAlias = (
     AllMessageValues
     | GenericChatCompletionMessage
@@ -3005,8 +3107,13 @@ class LiteLLMCompletionResponsesConfig:
                 _thinking_follows_in_turn(index)
                 and _thinking_blocks(msg) is not None
                 and not _tool_calls(msg)
+                and not _carries_server_steps(msg)
                 and all(isinstance(text, str) and not text.strip() for text in texts)
             )
+
+        def _carries_server_steps(msg: object) -> bool:
+            provider_fields: Final = as_str_mapping(message_field(msg, "provider_specific_fields")) or {}
+            return bool(provider_fields.get("server_tool_calls") or provider_fields.get("tool_results"))
 
         for index, msg in enumerate(messages):
             if (
@@ -4776,17 +4883,24 @@ class LiteLLMCompletionResponsesConfig:
         message_items: Final = LiteLLMCompletionResponsesConfig._extract_message_output_items(
             chat_completion_response, choices
         )
-        written_order: Final = LiteLLMCompletionResponsesConfig._reasoning_and_text_in_written_order(
-            choices, reasoning_items, message_items
+        steps_in_written_order: Final = LiteLLMCompletionResponsesConfig._server_steps_in_written_order(
+            choices, reasoning_items, message_items, server_executed_calls
         )
-        leading_reasoning: Final = sum(1 for item in (written_order or ())[:1] if item.type == "reasoning")
-        responses_output.extend(reasoning_items if written_order is None else written_order[:leading_reasoning])
-        responses_output.extend(server_executed_calls)
+        written_order: Final = (
+            steps_in_written_order
+            or LiteLLMCompletionResponsesConfig._reasoning_and_text_in_written_order(
+                choices, reasoning_items, message_items
+            )
+            or ()
+        )
+        leading_reasoning: Final = sum(1 for item in written_order[:1] if item.type == "reasoning")
+        responses_output.extend(written_order[:leading_reasoning] if written_order else reasoning_items)
+        responses_output.extend(() if steps_in_written_order else server_executed_calls)
         responses_output.extend(
             with_requested_web_search_action(call, request_input, earlier_searches)
             for call in LiteLLMCompletionResponsesConfig._unclaimed_web_search_calls(chat_completion_response, choices)
         )
-        responses_output.extend(message_items if written_order is None else written_order[leading_reasoning:])
+        responses_output.extend(written_order[leading_reasoning:] if written_order else message_items)
         responses_output.extend(client_tool_items)
         responses_output.extend(LiteLLMCompletionResponsesConfig.late_code_interpreter_calls(chat_completion_response))
 
@@ -4936,6 +5050,80 @@ class LiteLLMCompletionResponsesConfig:
                         )
                     ]
         return []
+
+    @staticmethod
+    def _server_steps_in_written_order(
+        choices: Sequence[Choices],
+        reasoning_items: Sequence[GenericResponseOutputItem],
+        message_items: Sequence[GenericResponseOutputItem | OutputImageGenerationCall],
+        server_steps: Sequence[OutputCodeInterpreterCall],
+    ) -> tuple[GenericResponseOutputItem | OutputCodeInterpreterCall, ...]:
+        """
+        Claude signs each thinking block over everything written before it,
+        hosted steps included, so a reply with thinking written after a code
+        step becomes reasoning, message, and step items in the order written.
+        Empty when no thinking follows a step.
+        """
+        match choices, reasoning_items:
+            case [choice], [reasoning]:
+                pass
+            case _:
+                return ()
+        content: Final = _written_message_text(message_items)
+        if content is None:
+            return ()
+        message: Final = choice.message
+        blocks: Final = tuple(
+            filter(None, map(as_str_mapping, as_object_list(getattr(message, "thinking_blocks", None)) or ()))
+        )
+        positions: Final = _server_step_positions(getattr(message, "provider_specific_fields", None))
+        placed_steps: Final = tuple(
+            _WrittenMark(min(position[0], len(content)), position[1], 0, step)
+            for step in server_steps
+            if (position := positions.get(step.id)) is not None
+        )
+        if not any(mark.thinking_position < len(blocks) for mark in placed_steps):
+            return ()
+        marks: Final = tuple(
+            sorted(
+                (
+                    *(
+                        _WrittenMark(min(_thinking_text_offset(block), len(content)), index, 1, block)
+                        for index, block in enumerate(blocks)
+                    ),
+                    *placed_steps,
+                ),
+                key=lambda mark: (mark.text_position, mark.thinking_position, mark.after_steps),
+            )
+        )
+        cuts: Final = tuple(mark.text_position for mark in marks)
+        pieces: Final[tuple[str | _WrittenMark, ...]] = (
+            *chain.from_iterable(
+                (*((content[start:end],) if end > start else ()), mark)
+                for start, end, mark in zip((0, *cuts), cuts, marks)
+            ),
+            *((content[cuts[-1] :],) if len(content) > cuts[-1] else ()),
+        )
+        groups: Final = tuple((kind, tuple(group)) for kind, group in groupby(pieces, key=_written_piece_kind))
+        kinds: Final = tuple(kind for kind, _ in groups)
+        late_results: Final = decode_late_hosted_tool_results(getattr(reasoning, "encrypted_content", None))
+        return tuple(
+            chain.from_iterable(
+                _written_items(
+                    _WrittenGroup(
+                        kind=_written_piece_kind(group[0]),
+                        pieces=group,
+                        ordinal=kinds[:index].count(kind),
+                        is_last_of_kind=kind not in kinds[index + 1 :],
+                        follows_text="text" in kinds[:index],
+                    ),
+                    reasoning,
+                    message_items[0] if message_items else None,
+                    late_results,
+                )
+                for index, (kind, group) in enumerate(groups)
+            )
+        )
 
     @staticmethod
     def _reasoning_and_text_in_written_order(
