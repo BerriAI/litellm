@@ -64,6 +64,7 @@ from litellm.router_strategy.complexity_router.context_compaction import (
 )
 from litellm.router_utils.dynamic_queue_router import DynamicQueueRouter, bound_request_queue
 from litellm.router_utils.endpoint_eligibility import endpoint_for_call
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import ITPM_INPUT_FIELDS
 from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
 from litellm.vector_stores.search_query import store_search_params
 
@@ -295,6 +296,17 @@ class Plan:
 
     def itpm_estimated(self, named: Mapping[str, object]) -> Mapping[str, object]:
         return named if self.kind in ("text", "embedding") else {}
+
+    @property
+    def itpm_input_fields(self) -> tuple[str, ...]:
+        """The request fields the endpoint sends its provider, which the deployment itpm estimate counts."""
+        if self.kind == "chat" or self.handler == "anthropic_messages":
+            return ("messages",)
+        if self.kind == "text":
+            return ("prompt",)
+        if self.kind == "embedding" or self.handler in ("aresponses", "responses"):
+            return ("input",)
+        return ITPM_INPUT_FIELDS
 
     @property
     def sizes_itpm_before_the_call(self) -> bool:

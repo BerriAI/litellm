@@ -169,6 +169,21 @@ def itpm_counts_input_media(counts: bool) -> Generator[None]:
         _itpm_counts_input_media.reset(token)
 
 
+ITPM_INPUT_FIELDS: Final = ("messages", "prompt", "input")
+_itpm_input_fields: Final[contextvars.ContextVar[tuple[str, ...]]] = contextvars.ContextVar(
+    "itpm_input_fields", default=ITPM_INPUT_FIELDS
+)
+
+
+@contextlib.contextmanager
+def itpm_counts_only(fields: tuple[str, ...]) -> Generator[None]:
+    token: Final = _itpm_input_fields.set(fields)
+    try:
+        yield
+    finally:
+        _itpm_input_fields.reset(token)
+
+
 def get_io_token_rate_limit_request_kwargs() -> dict[str, object] | None:
     request: Final = _io_token_rate_limit_request.get()
     return None if request is None else request.kwargs
@@ -277,7 +292,8 @@ def _estimate_input_tokens(
 ) -> int:
     if not request_kwargs:
         return 0
-    messages: Final = request_kwargs.get("messages")
+    fields: Final = _itpm_input_fields.get()
+    messages: Final = request_kwargs.get("messages") if "messages" in fields else None
     messages_tokens: Final = (
         0
         if messages is None
@@ -287,7 +303,9 @@ def _estimate_input_tokens(
         )
     )
     return messages_tokens + sum(
-        _request_input_tokens(request_kwargs.get(key), request_kwargs, deployment, model) for key in ("prompt", "input")
+        _request_input_tokens(request_kwargs.get(key), request_kwargs, deployment, model)
+        for key in ("prompt", "input")
+        if key in fields
     )
 
 

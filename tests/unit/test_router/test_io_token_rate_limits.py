@@ -3042,6 +3042,83 @@ async def test_a_chat_whose_image_cannot_be_downloaded_still_counts_its_text_tow
         with pytest.raises(litellm.RateLimitError, match="ITPM limit=100"):
             await _acompletion_with(router, messages)
 
+
+@pytest.mark.asyncio
+async def test_a_fallback_sizes_an_image_again_after_the_primary_could_not_download_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": UNMAPPED_MODEL,
+                    "api_key": "<API_KEY>",
+                    "itpm": 1_000_000,
+                    "mock_response": "litellm.InternalServerError",
+                },
+                "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+            },
+            {
+                "model_name": "tight",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "<API_KEY>", "itpm": 600, "mock_response": "hi"},
+                "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+            },
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        fallbacks=[{"primary": ["tight"]}],
+        num_retries=0,
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).mock(
+            side_effect=[httpx.ConnectError("first fetch dropped"), httpx.Response(200, content=image_bytes)]
+        )
+        with pytest.raises(litellm.InternalServerError, match=r"Fallback to tight also failed: .*ITPM limit=600"):
+            await router.acompletion(model="primary", messages=messages)
+
+    assert image.call_count == 2
+
+
+async def _chat_text_with(router: Router, extra: Mapping[str, object]) -> object:
+    answer: Final = await router.acompletion(
+        model="limited", messages=[{"role": "user", "content": "hi"}], mock_response="hi", **extra
+    )
+    return answer.choices[0].message.content
+
+
+async def _messages_text_with(router: Router, extra: Mapping[str, object]) -> object:
+    answer: Final = await router.aanthropic_messages(
+        model="limited", messages=[{"role": "user", "content": "hi"}], max_tokens=10, mock_response="hi", **extra
+    )
+    return answer["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_chat_text_with, _messages_text_with], ids=lambda call: call.__name__)
+@pytest.mark.parametrize("field", ["input", "prompt"])
+async def test_a_request_is_not_charged_for_a_field_the_provider_never_receives(
+    call: Callable[[Router, Mapping[str, object]], Awaitable[object]], field: str
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "<API_KEY>", "itpm": 100},
+                "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+    text: Final = await call(router, {field: _INPUT_PAST_40_TOKENS * 20})
+
+    assert text == "hi"
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("call", [_aembedding, _embedding], ids=lambda call: call.__name__)
 async def test_a_routed_embedding_is_admitted_on_a_deployment_whose_otpm_is_spent(

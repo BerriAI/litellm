@@ -313,6 +313,7 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     cache_read_tokens,
     io_token_refund_failure,
     itpm_counts_input_media,
+    itpm_counts_only,
     pick_input_sized_before_the_call,
     release_io_token_reservation,
 )
@@ -3241,6 +3242,7 @@ class RustCore(
                 under_total_deadline(async_total_deadline()),
                 image_urls_sized_once_per_call(),
                 itpm_counts_input_media(plan.kind == "embedding"),
+                itpm_counts_only(plan.itpm_input_fields),
             ):
                 return await self._run_steps(driver, call)
         except BaseException:
@@ -3331,7 +3333,11 @@ class RustCore(
             caller_key_origin=caller_key_origin,
         )
         try:
-            with image_urls_sized_once_per_call(), itpm_counts_input_media(plan.kind == "embedding"):
+            with (
+                image_urls_sized_once_per_call(),
+                itpm_counts_input_media(plan.kind == "embedding"),
+                itpm_counts_only(plan.itpm_input_fields),
+            ):
                 return self._run_sync_steps(driver, call)
         except BaseException:
             driver.clear_errors()
