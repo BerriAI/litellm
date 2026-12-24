@@ -991,3 +991,72 @@ def test_a_user_follow_up_after_a_text_answer_with_thinking_between_its_text_rep
         second_thinking,
         {"type": "text", "text": answer},
     ]
+
+
+def test_blank_text_between_thinking_blocks_goes_back_without_a_placeholder() -> None:
+    first_thinking: Final = {"type": "thinking", "thinking": "Linz?", "signature": "sig-one"}
+    second_thinking: Final = {"type": "thinking", "thinking": "Yes, Linz.", "signature": "sig-two"}
+    turn: Final = litellm.ModelResponse(
+        choices=[
+            {
+                "finish_reason": "stop",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "\n\nLinz it is.",
+                    "thinking_blocks": [first_thinking, {**second_thinking, "text_offset": 2}],
+                    "reasoning_content": "Linz?Yes, Linz.",
+                },
+            }
+        ]
+    )
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Check a warehouse", responses_api_request={}, chat_completion_response=turn
+    ).output
+
+    replayed: Final = litellm.AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=_transform_input(
+            [
+                {"role": "user", "content": "Check a warehouse"},
+                *(item.model_dump(exclude_none=True) for item in output),
+                {"role": "user", "content": "Thanks"},
+            ]
+        ),
+        optional_params={"thinking": {"type": "adaptive"}},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert replayed[1] == {
+        "role": "assistant",
+        "content": [first_thinking, second_thinking, {"type": "text", "text": "Linz it is."}],
+    }
+
+
+class _RoleReadCounter(dict[str, object]):
+    reads = 0
+
+    def get(self, key: str, default: object = None) -> object:
+        if key == "role":
+            _RoleReadCounter.reads += 1
+        return super().get(key, default)
+
+
+def test_replaying_many_reasoning_and_text_pairs_reads_each_message_a_fixed_number_of_times() -> None:
+    def _message(position: int) -> _RoleReadCounter:
+        if position % 2:
+            return _RoleReadCounter(role="assistant", content="step")
+        return _RoleReadCounter(
+            role="assistant",
+            content=None,
+            thinking_blocks=[{"type": "thinking", "thinking": "t", "signature": f"sig-{position}"}],
+        )
+
+    def _role_reads_per_message(pairs: int) -> float:
+        _RoleReadCounter.reads = 0
+        messages: Final = [_message(position) for position in range(2 * pairs)]
+        LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(messages)
+        return _RoleReadCounter.reads / len(messages)
+
+    assert _role_reads_per_message(400) == pytest.approx(_role_reads_per_message(50), rel=0.1)
