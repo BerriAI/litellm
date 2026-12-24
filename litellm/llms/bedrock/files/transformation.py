@@ -105,9 +105,11 @@ LIST_FILES_PURPOSE_PARAM: Final = "_s3_list_files_purpose"
 
 LIST_FILES_LOCATION_PARAM: Final = "_s3_list_files_location"
 PROFILE_RECORD_SHAPE_UNKNOWN_WARNING: Final = (
-    "Bedrock batch file for application inference profile %s keeps the OpenAI record shape, which Claude, Nova, and "
-    "Titan models refuse, since LiteLLM found no model behind the profile. Set model_info.base_model on the "
-    "deployment to the Bedrock model id the profile runs, or grant its AWS credentials bedrock:GetInferenceProfile."
+    "Bedrock batch file for application inference profile %s keeps the OpenAI record shape, since LiteLLM found no "
+    "model behind the profile, so every record fails if the profile runs a Claude, Nova, or Titan model. Set "
+    "model_info.base_model on the deployment to the Bedrock model id the profile runs, or grant its AWS credentials "
+    "bedrock:GetInferenceProfile, which a deployment with its own runtime endpoint or api_base also needs "
+    "aws_bedrock_control_plane_endpoint for."
 )
 
 
@@ -229,12 +231,6 @@ def _configured_base_model(litellm_params: Mapping[str, object]) -> str | None:
         return None
     model_id: Final = strip_bedrock_routing_prefix(base_model)
     return model_id if BaseAWSLLM.get_bedrock_invoke_provider(model_id) is not None else None
-
-
-def _sole_profile_record_model(batch_input_lines: Sequence["_BatchInputLine"]) -> str:
-    models: Final = frozenset(line.record.get("body", {}).get("model", "") for line in batch_input_lines)
-    sole_model: Final = next(iter(models)) if len(models) == 1 else ""
-    return sole_model if is_bedrock_application_inference_profile_arn(sole_model) else ""
 
 
 def _profile_lookup_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
@@ -1476,9 +1472,7 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
             target_model: Final = model or (litellm_params_model if isinstance(litellm_params_model, str) else "")
             bedrock_jsonl_content: Final = self.transform_batch_input_lines(
                 batch_input_lines,
-                target_model=_model_behind_target(
-                    target_model or _sole_profile_record_model(batch_input_lines), litellm_params
-                ),
+                target_model=_model_behind_target(target_model, litellm_params),
                 model_info=_upload_deployment_model_info(litellm_params),
                 deployment_drop_params=litellm_params.get("drop_params"),
             )

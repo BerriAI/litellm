@@ -1251,9 +1251,7 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
         assert record["modelInput"]["anthropic_version"] == "bedrock-2023-05-31"
 
     @pytest.mark.parametrize("route", ["", "bedrock/"])
-    def test_sdk_upload_naming_the_profile_only_in_its_lines_uploads_the_record_shape_its_lookup_finds(
-        self, route: str
-    ):
+    def test_upload_with_no_deployment_model_never_looks_up_a_profile_its_lines_name(self, route: str):
         rows: Final = "\n".join(
             json.dumps(
                 {
@@ -1279,9 +1277,11 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
             )
 
         assert isinstance(request, dict)
-        uploaded: Final = [json.loads(line) for line in request["data"].splitlines()]
-        assert lookup.call_count == 1
-        assert [row["modelInput"]["anthropic_version"] for row in uploaded] == ["bedrock-2023-05-31"] * 2
+        assert lookup.call_count == 0
+        assert ["anthropic_version" in json.loads(line)["modelInput"] for line in request["data"].splitlines()] == [
+            False,
+            False,
+        ]
 
 
 class TestBedrockFilesEmbeddingTransformation:
