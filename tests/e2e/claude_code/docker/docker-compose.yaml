@@ -48,7 +48,7 @@ services:
     image: ${CLAUDE_CODE_IMAGE:-litellm-claude-code-client:local}
     build:
       context: .
-      dockerfile: litellm/deploy/docker/Dockerfile.claude-code
+      dockerfile: Dockerfile.claude-code
       args:
         CLAUDE_CODE_VERSION: ${CLAUDE_CODE_VERSION:-latest}
     environment:
