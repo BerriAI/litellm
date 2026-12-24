@@ -232,6 +232,7 @@ from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.management_helpers.batch_allocation_guard import reject_batch_allocations_over_proxy_pools
 from litellm.proxy.management_helpers.budget_limits_usage import build_budget_limits_usage
 from litellm.proxy.management_helpers.holder_permissions import (
+    PERMISSION_SAVE_TX_TIMEOUT,
     PermissionEdit,
     PermissionHolder,
     audited_accounts,
@@ -1730,7 +1731,11 @@ async def _write_team_update(
     rebases_windows: Final = "budget_limits" in team_update_data or "budget_duration" in team_update_data
     locked: Final = rebases_windows or org_allocation is not None or permission is not None
     if locked and prisma_client is not None:
-        async with _team_update_tx(prisma_client, org_allocation) as tx_ctx:
+        async with (
+            _team_update_tx(prisma_client, org_allocation)
+            if permission is None
+            else prisma_client.tx(timeout=PERMISSION_SAVE_TX_TIMEOUT)
+        ) as tx_ctx:
             tx: Final = cast("_TeamUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
             if org_allocation is not None:  # first, so every writer locks in this order
                 await _recheck_org_guaranteed_throughput_locked(

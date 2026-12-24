@@ -472,6 +472,22 @@ def test_overlapping_updates_keep_both_changes(
         assert row_of(Holder("team", team))["max_budget"] == 9.0
 
 
+def test_an_edit_waits_for_a_team_held_longer_than_a_default_transaction(
+    pod: Gateway, scenario: Scenario, tickets: Tickets
+) -> None:
+    team: Final = _assigned_team(scenario, tickets.server)
+
+    status, text = while_row_is_locked(
+        "LiteLLM_TeamTable",
+        "team_id",
+        team,
+        lambda: _update(pod, "POST", team, {"object_permission": {"vector_stores": ["new"]}}),
+        sql.SQL("SELECT pg_sleep(7)"),  # past the 5 s a transaction gets by default
+    )
+
+    assert status == 200, text
+
+
 def test_an_update_with_accounts_holds_the_organization_allocation(
     pod: Gateway, scenario: Scenario, tickets: Tickets
 ) -> None:
