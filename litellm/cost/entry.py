@@ -174,6 +174,13 @@ def _response_carries_usage(completion_response: object) -> bool:
 _SPEECH_PRICE_FIELDS: Final = frozenset({"input_cost_per_character", "input_cost_per_token", "output_cost_per_token"})
 
 
+def _service_tier_dropped_before_sending(
+    litellm_logging_obj: LitellmLoggingObject | None, router_model_id: str | None
+) -> bool:
+    dropped: Final[object] = getattr(litellm_logging_obj, "service_tier_dropped_before_sending", None)
+    return callable(dropped) and dropped(router_model_id) is True
+
+
 def _cost_request(
     *,
     completion_response: object | None,
@@ -218,7 +225,7 @@ def _cost_request(
             requested=(
                 optional_params.get("service_tier")
                 if optional_params is not None
-                and getattr(litellm_logging_obj, "service_tier_dropped_before_sending", False) is not True
+                and not _service_tier_dropped_before_sending(litellm_logging_obj, router_model_id)
                 else None
             ),
             served=served_service_tier(completion_response, cost_per_token_usage_object),
