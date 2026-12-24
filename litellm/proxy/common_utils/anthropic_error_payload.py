@@ -51,8 +51,11 @@ def proxy_error_type(status_code: int) -> AnthropicErrorType:
     return "invalid_request_error"
 
 
-def _is_at_or_under(route: str, root: str) -> bool:
-    return route == root or route.startswith(f"{root}/")
+def _is_root_or_one_item_under(route: str, root: str) -> bool:
+    if route == root:
+        return True
+    before, separator, item = route.partition(f"{root}/")
+    return not before and bool(separator) and bool(item) and "/" not in item
 
 
 def uses_anthropic_error_envelope(request: Request) -> bool:
@@ -61,7 +64,7 @@ def uses_anthropic_error_envelope(request: Request) -> bool:
         return True
     if "anthropic-version" not in request.headers or is_google_native_model_route(route):
         return False
-    return any(_is_at_or_under(route, root) for root in ANTHROPIC_VERSIONED_ROUTES)
+    return any(_is_root_or_one_item_under(route, root) for root in ANTHROPIC_VERSIONED_ROUTES)
 
 
 def route_error_content(

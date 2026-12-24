@@ -495,6 +495,9 @@ async def test_an_anthropic_sdk_route_answers_errors_in_the_shape_its_caller_ask
     "path",
     (
         "/v1/skillsets",
+        "/v1/skills/",
+        "/v1/skills/skill_01AbCdEf/archive",
+        "/v1/skills/skill_01AbCdEf/versions",
         "/v1/model/info",
         "/v1/chat/completions",
         "/v1/models/gemini-2.5-flash:generateContent",
