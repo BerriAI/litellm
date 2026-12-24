@@ -1,5 +1,8 @@
 """Model identity survives Claude Code presentation, filtering and configured alias precedence."""
 
+import asyncio
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Final
 
 import pytest
@@ -15,6 +18,7 @@ from litellm.proxy.common_utils.model_listing_utils import (
     claude_code_requested_group,
     claude_code_view_ids,
     configured_descriptions,
+    configured_descriptions_in_batches,
 )
 from litellm.router_api import ChangeSet
 from litellm.types.router import Deployment, LiteLLM_Params
@@ -431,3 +435,42 @@ def test_a_team_copy_that_describes_nothing_hides_the_shared_description_its_req
     assert dict(configured_descriptions(entries, router, team_id="team-1")) == {}
     assert dict(configured_descriptions(entries, router, team_id="team-2")) == {"in-house-coder": "Shared coder"}
 
+
+
+class _NoWorkerThreads(ThreadPoolExecutor):
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        raise AssertionError("descriptions were read on a worker thread")
+
+
+async def _turns(count: int) -> None:
+    for _ in range(count):
+        await asyncio.sleep(0)
+
+
+def test_a_large_listing_reads_descriptions_on_the_event_loop_and_lets_other_tasks_run_between_batches() -> None:
+    names: Final = tuple(f"model-{index}" for index in range(600))
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"description": f"About {name}"},
+            }
+            for name in names
+        ]
+    )
+    entries: Final = tuple((name, name) for name in names)
+
+    async def read() -> tuple[Mapping[str, str], bool]:
+        asyncio.get_running_loop().set_default_executor(_NoWorkerThreads())
+        other: Final = asyncio.create_task(_turns(2))
+        descriptions: Final = await configured_descriptions_in_batches(entries, router, team_id=None)
+        finished_first: Final = other.done()
+        await other
+        return descriptions, finished_first
+
+    descriptions, other_task_finished_first = asyncio.run(read())
+
+    assert dict(descriptions) == dict(configured_descriptions(entries, router, team_id=None))
+    assert len(descriptions) == len(names)
+    assert other_task_finished_first

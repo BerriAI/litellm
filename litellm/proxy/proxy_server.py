@@ -675,7 +675,7 @@ from litellm.proxy.common_utils.model_listing_utils import (
     alias_target,
     caller_alias_maps,
     claude_code_view_ids,
-    configured_descriptions,
+    configured_descriptions_in_batches,
     configured_display_names,
     dispatch,
     dispatched_model,
@@ -14448,11 +14448,11 @@ async def accessible_model_names(auth: UserAPIKeyAuth) -> tuple[str, ...]:
     return tuple([row["id"] for row in listing.rows if await allowed(row["id"])])
 
 
-async def _configured_descriptions_in_thread(
+async def _listing_descriptions(
     entries: Sequence[tuple[str, str]], *, team_id: str | None, include_all_teams: bool
 ) -> Mapping[str, str]:
-    return await asyncio.to_thread(
-        configured_descriptions, entries, llm_router, team_id=team_id, include_all_teams=include_all_teams
+    return await configured_descriptions_in_batches(
+        entries, llm_router, team_id=team_id, include_all_teams=include_all_teams
     )
 
 
@@ -14463,7 +14463,7 @@ async def codex_catalog_rows_for_key(user_api_key_dict: UserAPIKeyAuth) -> tuple
         await _listing_hidden_names(None),
     )
     team_id: Final = user_api_key_dict.team_id
-    descriptions: Final = await _configured_descriptions_in_thread(
+    descriptions: Final = await _listing_descriptions(
         listing.entries,
         team_id=team_id,
         include_all_teams=team_id is None and user_api_key_has_admin_view(user_api_key_dict),
@@ -14648,7 +14648,7 @@ async def model_list(
                     client_version=client_version,
                     stock=admin_codex_stock.models,
                     instructions=admin_codex_stock.instructions,
-                    descriptions=await _configured_descriptions_in_thread(
+                    descriptions=await _listing_descriptions(
                         admin_entries,
                         team_id=effective_team_id,
                         include_all_teams=effective_team_id is None,
@@ -14661,7 +14661,7 @@ async def model_list(
             return create_anthropic_model_list_response(
                 admin_listing,
                 display_names=configured_display_names(admin_entries, llm_router),
-                descriptions=await _configured_descriptions_in_thread(
+                descriptions=await _listing_descriptions(
                     admin_entries, team_id=effective_team_id, include_all_teams=effective_team_id is None
                 ),
                 listed_ids=claude_code_view_ids(
@@ -14704,7 +14704,7 @@ async def model_list(
                 client_version=client_version,
                 stock=codex_stock.models,
                 instructions=codex_stock.instructions,
-                descriptions=await _configured_descriptions_in_thread(
+                descriptions=await _listing_descriptions(
                     entries,
                     team_id=effective_team_id,
                     include_all_teams=effective_team_id is None and user_api_key_has_admin_view(user_api_key_dict),
@@ -14717,7 +14717,7 @@ async def model_list(
         return create_anthropic_model_list_response(
             listing,
             display_names=configured_display_names(labels, llm_router),
-            descriptions=await _configured_descriptions_in_thread(
+            descriptions=await _listing_descriptions(
                 entries,
                 team_id=effective_team_id,
                 include_all_teams=effective_team_id is None and user_api_key_has_admin_view(user_api_key_dict),

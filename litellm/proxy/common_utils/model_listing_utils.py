@@ -10,6 +10,7 @@ legacy internal names with `general_settings.use_team_public_model_name: false`.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
     from litellm.types.router import DeploymentTypedDict
 
 _ALIAS_ENTRIES: Final = TypeAdapter(Mapping[object, object])
+_DESCRIPTION_BATCH: Final = 256
 _NO_ALIASES: Final[Mapping[str, str]] = MappingProxyType({})
 claude_code_looks_listed: Final = _rust.claude_code_looks_listed
 claude_code_picker_accepts: Final = _rust.claude_code_picker_accepts
@@ -86,6 +88,32 @@ def configured_descriptions(
     return MappingProxyType(
         {response_id: description for response_id, description in descriptions if description is not None}
     )
+
+
+async def configured_descriptions_in_batches(
+    entries: Sequence[tuple[str, str]],
+    llm_router: Router | None,
+    *,
+    team_id: str | None,
+    include_all_teams: bool = False,
+) -> Mapping[str, str]:
+    """`configured_descriptions` read a batch at a time on the event loop with a yield before each batch, so a large
+    listing never holds the loop for long and the router's indexes, which reload in place, are only read from its
+    thread."""
+    parts: Final = tuple(
+        [
+            await _described_batch(entries[start : start + _DESCRIPTION_BATCH], llm_router, team_id, include_all_teams)
+            for start in range(0, len(entries), _DESCRIPTION_BATCH)
+        ]
+    )
+    return MappingProxyType(dict(chain.from_iterable(part.items() for part in parts)))
+
+
+async def _described_batch(
+    batch: Sequence[tuple[str, str]], llm_router: Router | None, team_id: str | None, include_all_teams: bool
+) -> Mapping[str, str]:
+    await asyncio.sleep(0)
+    return configured_descriptions(batch, llm_router, team_id=team_id, include_all_teams=include_all_teams)
 
 
 def _model_info(deployment: Mapping[str, object]) -> Mapping[object, object]:
