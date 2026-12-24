@@ -140,6 +140,7 @@ _UNBILLED_ROUTES: Final[frozenset[str]] = frozenset(
 )
 _LIVE_SESSION_ROUTE_PREFIXES: Final = ("/live/sessions/", "/v1/live/sessions/")
 _UNBILLED_LIVE_SESSION_ACTIONS: Final = frozenset({"hangup", "reject", "refer", "content"})
+_INBOUND_LIVE_SESSION_ACTIONS: Final = frozenset({"accept", "reject"})
 _TOKEN_COUNTING_SEGMENTS: Final[frozenset[str]] = frozenset({"count_tokens", "count-tokens"})
 _TOKEN_COUNTING_ACTION: Final = "countTokens"
 GEMINI_V1_ACTION_ROUTE: Final = re.compile(r"^/v1/models/(.*):(?:countTokens|generateContent|streamGenerateContent)$")
@@ -413,6 +414,16 @@ class RouteChecks:
             user_role = user_obj.user_role or "unknown"
             user_id = user_obj.user_id or "unknown"
 
+        if _live_session_action(route) in _INBOUND_LIVE_SESSION_ACTIONS:
+            raise ProxyException(
+                message=(
+                    "Authentication Error, only a proxy admin or a key whose allowed_routes include "
+                    f"/v1/live/sessions/* can accept or reject an inbound GPT-Live call. Route={route}"
+                ),
+                type=ProxyErrorTypes.auth_error,
+                param=None,
+                code=status.HTTP_401_UNAUTHORIZED,
+            )
         masked_user_id: Final = RouteChecks._mask_user_id(user_id)
         raise ProxyException(
             message=(

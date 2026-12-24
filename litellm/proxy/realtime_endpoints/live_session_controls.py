@@ -40,8 +40,6 @@ from litellm.proxy.realtime_endpoints.live_endpoints import (
     _requested_session,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _resolved_deployment,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _ResolvedDeployment,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
-    _routing_data,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
-    _selected_deployment,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _session_action_path,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _session_token,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _tokenized_answer,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
@@ -65,6 +63,7 @@ _INBOUND_CONTROL_GRANTS: Final = frozenset({"/live/sessions/*", "/v1/live/sessio
 _UNKNOWN_SESSION_DETAIL: Final = "Session not found"
 _UNKNOWN_SESSION_REASON: Final = "Unknown session"
 _RAW_ID_NEEDS_MODEL: Final = "A raw session id needs the model query parameter"
+_INBOUND_NEEDS_ONE_DEPLOYMENT: Final = "An inbound call needs a model group with exactly one OpenAI or Azure deployment"
 _INVALID_FORK_START: Final = (
     "First message must be a session.start JSON object whose session.model, if set, is the source session's model"
 )
@@ -147,6 +146,23 @@ async def _owned_target(
     return _ControlTarget(session=owned.session, deployment=deployment, stored=owned.retained_until is not None)
 
 
+def _inbound_deployment(model: str, caller: UserAPIKeyAuth) -> Mapping[str, object] | None:
+    """The one deployment an inbound call's raw id can belong to, since only its provider project knows the id."""
+    from litellm.proxy.proxy_server import llm_router
+
+    deployments: Final = (
+        () if llm_router is None else llm_router.registry().deployments(model, team_id=caller.team_id) or ()
+    )
+    return as_str_mapping(deployments[0]) if len(deployments) == 1 else None
+
+
+async def _resolved_inbound_deployment(model: str, caller: UserAPIKeyAuth) -> _ResolvedDeployment:
+    resolved: Final = await _resolved_deployment(_inbound_deployment(model, caller))
+    if resolved is None:
+        raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=_INBOUND_NEEDS_ONE_DEPLOYMENT)
+    return resolved
+
+
 async def _inbound_target(request: Request, session_id: str, caller: UserAPIKeyAuth) -> _ControlTarget:
     if _RAW_SESSION_ID.fullmatch(session_id) is None or not _holds_inbound_grant(caller):
         raise _unknown_session()
@@ -154,7 +170,7 @@ async def _inbound_target(request: Request, session_id: str, caller: UserAPIKeyA
     if not model:
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=_RAW_ID_NEEDS_MODEL)
     await _authorize_session_model(model, caller)
-    deployment: Final = await _selected_deployment(model, await _routing_data(request, caller, model))
+    deployment: Final = await _resolved_inbound_deployment(model, caller)
     return _ControlTarget(
         session=_LiveSession(session_id=session_id, model=model, deployment_id=deployment.deployment_id),
         deployment=deployment,
@@ -339,7 +355,12 @@ def _attach_target(websocket: WebSocket, session_id: str, caller: UserAPIKeyAuth
     model: Final = websocket.query_params.get("model")
     if not model:
         return _RAW_ID_NEEDS_MODEL
-    return _LiveSession(session_id=session_id, model=model, deployment_id="")
+    deployment: Final = _inbound_deployment(model, caller)
+    model_info: Final = None if deployment is None else as_str_mapping(deployment.get("model_info"))
+    deployment_id: Final = None if model_info is None else model_info.get("id")
+    if not isinstance(deployment_id, str) or not deployment_id:
+        return _INBOUND_NEEDS_ONE_DEPLOYMENT
+    return _LiveSession(session_id=session_id, model=model, deployment_id=deployment_id)
 
 
 def _fork_session_start(first_message: str, source_model: str) -> Mapping[str, object] | None:
@@ -371,7 +392,13 @@ async def accept_live_session(
     if requested is None:
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail="session.model is required")
     body, session, model = requested
-    admitted: Final = await _admit_session(request, user_api_key_dict, session, model)
+    admitted: Final = await _admit_session(
+        request,
+        user_api_key_dict,
+        session,
+        model,
+        deployment_for=lambda group, _routing: _resolved_inbound_deployment(group, user_api_key_dict),
+    )
     deployment: Final = admitted.deployment
     answer: Final = await _post_session(
         deployment.upstream,

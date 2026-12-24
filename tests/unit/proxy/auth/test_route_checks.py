@@ -5771,7 +5771,7 @@ def test_an_ordinary_key_is_refused_the_live_inbound_routes(action: str, allowed
         token="ordinary", user_role=LitellmUserRoles.INTERNAL_USER, allowed_routes=allowed_routes
     )
 
-    with pytest.raises(Exception, match=r"(?i)admin"):
+    with pytest.raises(ProxyException, match=r"allowed_routes include /v1/live/sessions/\* can accept or reject"):
         _check_non_admin_route(f"/v1/live/sessions/live_abc/{action}", ordinary)
 
 

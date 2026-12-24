@@ -2,7 +2,7 @@
 
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Annotated, Final
 from urllib.parse import quote
@@ -325,12 +325,16 @@ async def _authorize_session_model(model: str, user_api_key_dict: UserAPIKeyAuth
 
 
 async def _admit_session(
-    request: Request, user_api_key_dict: UserAPIKeyAuth, session: Mapping[str, object], model: str
+    request: Request,
+    user_api_key_dict: UserAPIKeyAuth,
+    session: Mapping[str, object],
+    model: str,
+    deployment_for: Callable[[str, Mapping[str, object]], Awaitable[_ResolvedDeployment]] = _selected_deployment,
 ) -> _AdmittedSession:
     await _authorize_session_model(model, user_api_key_dict)
     await authorize_live_delegation(session, user_api_key_dict)
     request_data: Final = await _unguarded_routing_data(request, user_api_key_dict, model)
-    deployment: Final = await _selected_deployment(model, request_data)
+    deployment: Final = await deployment_for(model, request_data)
     return _AdmittedSession(
         deployment=deployment,
         provider_session=deployment_delegation(session, deployment.litellm_params, user_api_key_dict),

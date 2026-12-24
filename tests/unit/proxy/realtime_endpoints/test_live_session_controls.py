@@ -365,6 +365,61 @@ def test_a_raw_id_without_the_model_query_is_a_400_that_says_so(client_for: _Cli
     assert not upstream.called
 
 
+@pytest.fixture
+def two_deployment_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    model_list: Final = [  # mutable-ok: Router takes a list of deployments
+        {
+            "model_name": "live-group",
+            "litellm_params": {"model": "openai/gpt-live-1", "api_key": f"sk-project-{project}"},
+            "model_info": {"id": f"deployment-{project}"},
+        }
+        for project in ("a", "b")
+    ]
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=model_list))
+    monkeypatch.setattr(proxy_server, "llm_model_list", model_list)
+
+
+@pytest.mark.parametrize(
+    ("action", "query", "body"),
+    [
+        ("accept", "", _ACCEPT_BODY),
+        ("reject", "?model=live-group", {"status_code": 486}),
+        ("refer", "?model=live-group", {"target_uri": "tel:+15550100"}),
+        ("hangup", "?model=live-group", None),
+    ],
+)
+def test_a_raw_id_control_on_a_group_of_two_deployments_reaches_neither(
+    client_for: _ClientFor,
+    two_deployment_group: None,
+    started_sidebands: list[_LiveSession],
+    action: str,
+    query: str,
+    body: object,
+) -> None:
+    client: Final = client_for(_INBOUND_OPERATOR)
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.route(host="api.openai.com").mock(return_value=httpx.Response(200))
+        response: Final = _call(client, "POST", "live_inbound", action, body, query)
+
+    assert response.status_code == 400, response.text
+    assert "exactly one" in response.text
+    assert not upstream.called
+    assert started_sidebands == []
+
+
+def test_a_raw_id_attach_on_a_group_of_two_deployments_is_refused(
+    client_for: _ClientFor, two_deployment_group: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connector: Final = _relay_through(monkeypatch, (), speaks_first=True)
+
+    code: Final = _close_code(client_for(_INBOUND_OPERATOR), "/v1/live/sessions/live_inbound/attach?model=live-group")
+
+    assert code == 1008
+    assert connector.urls == []
+
+
 def test_a_granted_caller_rejects_a_raw_id_with_the_model_query(
     client_for: _ClientFor, respx_mock: respx.MockRouter
 ) -> None:
