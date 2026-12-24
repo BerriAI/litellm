@@ -1,6 +1,5 @@
 import base64
 import io
-import os
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Final, Protocol, overload
 
@@ -262,12 +261,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
     def _lookup_server_and_key(self, route: str, api_base: str | None, api_key: str | None) -> tuple[str, str | None]:
         if api_base is not None:
             return self.get_server_api_base(api_base), api_key or None
-        if route == "ollama_chat" and litellm.api_base:
-            ollama_chat_call_key: Final = (
-                api_key or litellm.ollama_key or os.environ.get("OLLAMA_API_KEY") or litellm.api_key
-            )
-            return self.get_server_api_base(litellm.api_base), ollama_chat_call_key
-        route_key: Final = litellm.ollama_key if route == "ollama_chat" else None
+        route_key: Final = litellm.ollama_key if route == "ollama_chat" and not litellm.api_base else None
         return self.get_server_api_base(None), self.get_api_key(api_key, route_key)
 
     @staticmethod
