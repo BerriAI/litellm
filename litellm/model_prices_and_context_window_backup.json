@@ -96296,7 +96296,10 @@
         "max_input_tokens": 262144,
         "mode": "decisions",
         "output_cost_per_token": 0.0,
-        "source": "https://docs.fireworks.ai"
+        "source": "https://docs.fireworks.ai",
+        "supported_endpoints": [
+            "/v1/systemone"
+        ]
     },
     "fireworks_ai/accounts/fireworks/models/ember-1": {
         "cache_read_input_token_cost": 3e-07,
