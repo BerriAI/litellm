@@ -1875,11 +1875,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                     continue
                 role = item.get("role")
                 effective_role = role if isinstance(role, str) else "user"
-                scanned_content = (
-                    cls._normalize_message_content(item.get("content"))
-                    if isinstance(role, str)
-                    else cls._normalize_message_content([item])
-                )
+                scanned_content = cls._normalize_message_content([item])
                 if not scanned_content:
                     continue
                 eligible.append((index, item, effective_role, scanned_content))
@@ -1895,6 +1891,21 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 if text == scanned_content:
                     continue
                 if isinstance(item.get("role"), str):
+                    if item.get("type") == "function_call_output":
+                        # A function_call_output item's scanned text comes from
+                        # its `output` field. A simultaneous content field makes
+                        # the mapping ambiguous, so fail closed for that shape.
+                        if cls._normalize_message_content(item.get("content")):
+                            return None
+                        output = cls._replace_single_text_part(item.get("output"), text)
+                        if output is None:
+                            return None
+                        merged[index] = {**item, "output": output}
+                        continue
+                    if "output" in item:
+                        # The inspection text contains both content and output,
+                        # but there is no unambiguous target field to rewrite.
+                        return None
                     content = cls._replace_single_text_part(item.get("content"), text)
                     if content is None:
                         return None

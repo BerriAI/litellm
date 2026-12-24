@@ -689,6 +689,68 @@ class TestCiscoAIDefenseResponsesAPIOutputRedaction:
 
 class TestCiscoAIDefenseResponsesAPIInputRedaction:
 
+    @pytest.mark.asyncio
+    async def test_redact_rewrites_responses_function_call_output_field(self):
+        g = _make_guardrail(event_hook="pre_call")
+        data = {
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "role": "user",
+                    "output": "account SSN 123-45-6789",
+                }
+            ]
+        }
+        cisco_resp = _redact_response(
+            sanitized_messages=[
+                {"role": "user", "content": "account SSN [REDACTED]"}
+            ],
+            rules=({"rule_name": "PII"},),
+        )
+
+        with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(request_route="/v1/responses"),
+                cache=DualCache(),
+                data=data,
+                call_type="responses",
+            )
+
+        assert data["input"][0]["output"] == "account SSN [REDACTED]"
+
+    @pytest.mark.asyncio
+    async def test_redact_blocks_mixed_responses_function_call_output_shape(self):
+        g = _make_guardrail(event_hook="pre_call")
+        data = {
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "safe content"}],
+                    "output": "account SSN 123-45-6789",
+                }
+            ]
+        }
+        original_input = [dict(data["input"][0])]
+        cisco_resp = _redact_response(
+            sanitized_messages=[
+                {"role": "user", "content": "safe content account SSN [REDACTED]"}
+            ],
+            rules=({"rule_name": "PII"},),
+        )
+
+        with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
+            with pytest.raises(HTTPException) as exc:
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(request_route="/v1/responses"),
+                    cache=DualCache(),
+                    data=data,
+                    call_type="responses",
+                )
+
+        assert exc.value.status_code == 400
+        assert data["input"] == original_input
+
     @pytest.mark.parametrize(
         "initial_data,cisco_kwargs,assertion",
         [
