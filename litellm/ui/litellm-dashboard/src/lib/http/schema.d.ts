@@ -4381,9 +4381,29 @@ export interface paths {
         post?: never;
         /**
          * Delete User Connection
-         * @description Disconnect the calling user's stored GitHub token for a per-user credential. Idempotent.
+         * @description Disconnect the calling user's per-user credential. Idempotent.
          */
         delete: operations["delete_user_connection_credentials__credential_name__user_connection_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/credentials/{credential_name}/user_connection/claude_code": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Claude Code Connection
+         * @description Record or compare the caller's local Claude Code account fingerprint. No inference or login tokens.
+         */
+        post: operations["claude_code_connection_credentials__credential_name__user_connection_claude_code_post"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -26442,6 +26462,35 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1beta/decisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask named questions about an input (Google Decisions format)
+         * @description Judge an `input` against named `questions` the way Google's Decisions API does, so a google-genai client works
+         *     by pointing its `base_url` at the proxy.
+         *
+         *     `model` is any decision model in the proxy model list. Gemini models get the request as sent. Decision models of
+         *     other providers take this format too, and LiteLLM joins the text blocks in order, puts the media after them, and
+         *     translates the answers back. For those, a `document` block, a block field such as `resolution`, or an audio or
+         *     video block given by `uri` is refused with a 400 unless the request, the deployment or the proxy sets
+         *     `drop_params` or `best_effort`. Streaming is not supported.
+         *
+         *     [Docs](https://docs.litellm.ai/docs/decisions)
+         */
+        post: operations["google_decisions_v1beta_decisions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1beta/interactions": {
         parameters: {
             query?: never;
@@ -33966,6 +34015,21 @@ export interface components {
              */
             max_images: number;
         };
+        /** ClaudeCodeConnectionRequest */
+        ClaudeCodeConnectionRequest: {
+            /** Account Hash */
+            account_hash: string;
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "connect" | "check";
+        };
+        /** ClaudeCodeConnectionResponse */
+        ClaudeCodeConnectionResponse: {
+            /** Connected */
+            connected: boolean;
+        };
         /**
          * Click
          * @description A click action.
@@ -38576,6 +38640,27 @@ export interface components {
             endTime?: string | null;
             /** Starttime */
             startTime?: string | null;
+        };
+        /** GoogleDecisionsResponse */
+        GoogleDecisionsResponse: {
+            /** Answers */
+            answers?: {
+                [key: string]: components["schemas"]["NoulAnswer"] | components["schemas"]["SingleOrMultiChoiceAnswer"] | components["schemas"]["ScoreAnswer"] | components["schemas"]["BoxAnswer"];
+            } | null;
+            usage?: components["schemas"]["GoogleDecisionsUsage"] | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** GoogleDecisionsUsage */
+        GoogleDecisionsUsage: {
+            /** Total Input Tokens */
+            total_input_tokens: number;
+            /** Total Output Tokens */
+            total_output_tokens: number;
+            /** Total Tokens */
+            total_tokens: number;
+        } & {
+            [key: string]: unknown;
         };
         /**
          * Grammar
@@ -67193,6 +67278,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UserConnectionDeleteResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    claude_code_connection_credentials__credential_name__user_connection_claude_code_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The credential name, percent-decoded */
+                credential_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClaudeCodeConnectionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClaudeCodeConnectionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -100098,6 +100219,258 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    google_decisions_v1beta_decisions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "input": [
+                 *         {
+                 *           "text": "Customer wrote: I was charged twice for order #4411 and want one charge refunded.",
+                 *           "type": "text"
+                 *         }
+                 *       ],
+                 *       "model": "gemini-decision-2",
+                 *       "questions": {
+                 *         "frustration": {
+                 *           "criteria": [
+                 *             "calm",
+                 *             "mildly annoyed",
+                 *             "angry"
+                 *           ],
+                 *           "instructions": "How frustrated is the customer?",
+                 *           "type": "score"
+                 *         },
+                 *         "is_refund_request": {
+                 *           "criteria": {
+                 *             "false_description": "anything else",
+                 *             "true_description": "asks for money back"
+                 *           },
+                 *           "instructions": "Is the customer asking for a refund?",
+                 *           "type": "noul"
+                 *         },
+                 *         "urgency": {
+                 *           "criteria": {
+                 *             "high": "needs action today",
+                 *             "low": "can wait a week"
+                 *           },
+                 *           "instructions": "How urgent is this?",
+                 *           "type": "choice"
+                 *         }
+                 *       }
+                 *     }
+                 */
+                "application/json": {
+                    /**
+                     * Input
+                     * @description Text, or text, image, audio, video and document blocks. Gemini models get the blocks as sent, other providers get the text blocks joined in order
+                     */
+                    input: string | (({
+                        /** Text */
+                        text: string;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "text";
+                    } & {
+                        [key: string]: unknown;
+                    }) | ({
+                        /**
+                         * Data
+                         * @description Base64-encoded bytes
+                         */
+                        data?: string | null;
+                        /** Mime Type */
+                        mime_type?: string | null;
+                        /**
+                         * Type
+                         * @enum {string}
+                         */
+                        type: "image" | "audio" | "video" | "document";
+                        /**
+                         * Uri
+                         * @description A URL. Other providers than Gemini take it for images and documents only
+                         */
+                        uri?: string | null;
+                    } & {
+                        [key: string]: unknown;
+                    })) | (({
+                        /** Text */
+                        text: string;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "text";
+                    } & {
+                        [key: string]: unknown;
+                    }) | ({
+                        /**
+                         * Data
+                         * @description Base64-encoded bytes
+                         */
+                        data?: string | null;
+                        /** Mime Type */
+                        mime_type?: string | null;
+                        /**
+                         * Type
+                         * @enum {string}
+                         */
+                        type: "image" | "audio" | "video" | "document";
+                        /**
+                         * Uri
+                         * @description A URL. Other providers than Gemini take it for images and documents only
+                         */
+                        uri?: string | null;
+                    } & {
+                        [key: string]: unknown;
+                    }))[];
+                    /**
+                     * Model
+                     * @description A decision model from the proxy model_list
+                     */
+                    model: string;
+                    /**
+                     * Questions
+                     * @description Named noul, choice and score questions. Each key becomes a key in the answers
+                     */
+                    questions: {
+                        [key: string]: ({
+                            criteria?: ({
+                                /** False Description */
+                                false_description?: string | null;
+                                /** True Description */
+                                true_description?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /** Instructions */
+                            instructions?: string | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            })[] | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "noul";
+                        } & {
+                            [key: string]: unknown;
+                        }) | ({
+                            /**
+                             * Criteria
+                             * @description Candidate labels mapped to a description of each
+                             */
+                            criteria: {
+                                [key: string]: string;
+                            };
+                            /** Instructions */
+                            instructions?: string | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            })[] | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "choice";
+                        } & {
+                            [key: string]: unknown;
+                        }) | ({
+                            /**
+                             * Criteria
+                             * @description Scale levels from lowest to highest
+                             */
+                            criteria: string[];
+                            /** Instructions */
+                            instructions?: string | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            })[] | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "score";
+                        } & {
+                            [key: string]: unknown;
+                        });
+                    };
+                } & {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoogleDecisionsResponse"];
                 };
             };
         };

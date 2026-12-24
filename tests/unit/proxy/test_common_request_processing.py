@@ -6844,6 +6844,63 @@ class TestAsyncStreamingDataGeneratorFastPath:
         hook_spy.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_guardrail_without_per_chunk_hook_keeps_fast_path(self, monkeypatch):
+        monkeypatch.setattr(litellm, "callbacks", [CustomGuardrail(guardrail_name="scans-whole-stream")])
+        ProxyLogging._callback_capabilities_cache.clear()
+
+        proxy_logging_obj = ProxyLogging(user_api_key_cache=MagicMock())
+        hook_spy = AsyncMock(side_effect=lambda **kw: kw["response"])
+        monkeypatch.setattr(proxy_logging_obj, "async_post_call_streaming_hook", hook_spy)
+
+        chunks = [b"event: a\ndata: {}\n\n", b"event: b\ndata: {}\n\n"]
+        out = [
+            c
+            async for c in ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
+                response=self._aiter(chunks),
+                user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
+                request_data={"model": "claude-x"},
+                proxy_logging_obj=proxy_logging_obj,
+                serialize_chunk=ProxyBaseLLMRequestProcessing.return_sse_chunk,
+                serialize_error=lambda e: "data: error\n\n",
+            )
+        ]
+
+        assert out == chunks
+        hook_spy.assert_not_awaited()
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    @pytest.mark.asyncio
+    async def test_per_chunk_hook_assigned_mid_stream_checks_the_rest_of_that_stream(self, monkeypatch):
+        guardrail = CustomGuardrail(guardrail_name="starts-checking-late", default_on=True, event_hook="post_call")
+        monkeypatch.setattr(litellm, "callbacks", [guardrail])
+        ProxyLogging._callback_capabilities_cache.clear()
+        seen: list[str] = []
+
+        async def record_text_so_far(user_api_key_dict: ProxyUserAPIKeyAuth, response: str) -> None:
+            seen.append(response)
+
+        async def provider_stream() -> AsyncIterator[ModelResponseStream]:
+            yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(content="one"))])
+            setattr(guardrail, "async_post_call_streaming_hook", record_text_so_far)
+            yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(content="two"))])
+            yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(content="three"))])
+
+        sent = [
+            frame
+            async for frame in ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
+                response=provider_stream(),
+                user_api_key_dict=ProxyUserAPIKeyAuth(),
+                request_data={"model": "claude-x"},
+                proxy_logging_obj=ProxyLogging(user_api_key_cache=MagicMock()),
+                serialize_chunk=lambda chunk: "data: chunk\n\n",
+                serialize_error=lambda e: "data: error\n\n",
+            )
+        ]
+        ProxyLogging._callback_capabilities_cache.clear()
+
+        assert (seen, len(sent)) == (["onetwo", "onetwothree"], 3)
+
+    @pytest.mark.asyncio
     async def test_slow_path_runs_per_chunk_hook(self, monkeypatch):
         """A callback that overrides async_post_call_streaming_hook forces the
         slow path and the per-chunk hook is invoked."""

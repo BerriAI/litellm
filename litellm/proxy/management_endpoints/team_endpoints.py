@@ -1412,6 +1412,8 @@ async def _check_org_team_limits(
             pass
         else:
             for m in data.models:
+                if m == SpecialModelNames.no_default_models.value:
+                    continue
                 if isinstance(m, str) and m in org_table.models:
                     continue
                 is_allowed = False
@@ -7783,6 +7785,35 @@ class _TeamDailyActivityScope(NamedTuple):
     api_key_filter: str | list[str] | None  # mutable-ok: downstream daily-activity signatures take str | list unions
 
 
+_EVERY_TEAM_ALIAS_SQL: Final = 'SELECT team_id, team_alias FROM "LiteLLM_TeamTable"'
+
+
+class _TeamAliasRow(TypedDict):
+    team_id: ReadOnly[str]
+    team_alias: ReadOnly[str | None]
+
+
+_TEAM_ALIAS_ROWS: Final = TypeAdapter(tuple[_TeamAliasRow, ...])
+
+
+async def _alias_metadata_of_every_team(
+    prisma_client: PrismaClient,
+) -> dict[str, dict[str, object]]:  # mutable-ok: entity_metadata_field shape
+    rows: Final = _TEAM_ALIAS_ROWS.validate_python(await prisma_client.db.query_raw(_EVERY_TEAM_ALIAS_SQL))
+    return {row["team_id"]: {"team_alias": row["team_alias"]} for row in rows}
+
+
+async def _teams_named(
+    prisma_client: PrismaClient, team_ids: Sequence[str] | None, *, tolerate_database_outage: bool
+) -> Sequence["prisma_models.LiteLLM_TeamTable"]:
+    lookup: Final = (
+        find_many_in(_team_db(prisma_client), "team_id", team_ids)
+        if team_ids
+        else _team_db(prisma_client).find_many(where={})
+    )
+    return await unless_database_fails(lookup, [], "its team aliases") if tolerate_database_outage else await lookup
+
+
 async def resolve_team_daily_activity_scope(
     *,
     team_ids: str | None,
@@ -7827,17 +7858,17 @@ async def resolve_team_daily_activity_scope(
                         message=f"User does not belong to Team= {team_id}. Call `/user/info` to see user's teams",
                     )
 
-    ## Fetch team aliases and check team admin status
-    where_condition: Final[_TeamIdInFilter] = {}
-    if team_ids_list:
-        where_condition["team_id"] = {"in": list(team_ids_list)}
-    team_alias_lookup: Final = _team_db(prisma_client).find_many(where=where_condition)
-    team_aliases: Final = (
-        await unless_database_fails(team_alias_lookup, [], "its team aliases")
-        if user_api_key_has_admin_view(user_api_key_dict)
-        else await team_alias_lookup
+    has_admin_view: Final = user_api_key_has_admin_view(user_api_key_dict)
+    team_aliases: Final[Sequence[prisma_models.LiteLLM_TeamTable]] = (
+        ()
+        if has_admin_view and not team_ids_list
+        else await _teams_named(prisma_client, team_ids_list, tolerate_database_outage=has_admin_view)
     )
-    team_alias_metadata: Final = {t.team_id: {"team_alias": _as_object(t.team_alias)} for t in team_aliases}
+    team_alias_metadata: Final[dict[str, dict[str, object]]] = (  # mutable-ok: entity_metadata_field shape
+        await unless_database_fails(_alias_metadata_of_every_team(prisma_client), {}, "its team aliases")
+        if has_admin_view and not team_ids_list
+        else {t.team_id: {"team_alias": _as_object(t.team_alias)} for t in team_aliases}
+    )
 
     # Check if user is team admin or has /team/daily/activity permission
     # If not, filter by user's API keys.

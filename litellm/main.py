@@ -3776,6 +3776,8 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     tier: Final = params.get("service_tier")
     converse_params: Final = as_str_mapping(params.get("serviceTier"))
     requested_tier: Final = converse_params.get("type") if converse_params is not None else tier
+    if requested_tier is None:
+        ctx.logging.record_service_tier_dropped_before_sending()
     if not isinstance(requested_tier, str) or not drops_unsupported_params(ctx.litellm_params.get("drop_params")):
         return complete_with_profile_thinking_retry(ctx, _complete_bedrock_with_signed_thinking_retry)
 

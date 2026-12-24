@@ -522,6 +522,10 @@
       "missing": "不再列出",
       "refresh": "刷新",
       "sync": "同步",
+      "pause": "暂停",
+      "resume": "恢复",
+      "stopScanning": "停止扫描",
+      "resumeScanning": "恢复扫描",
       "next": "下一页",
       "agent": "智能体",
       "registration": "LiteLLM 注册",
@@ -577,6 +581,8 @@
         "invalid_input": "请求无效。请刷新后重新开始。",
         "scanning_stopped": "扫描已停止。",
         "source_inactive": "此来源未启用。",
+        "source_changed": "此来源已发生变化，请先查看其状态再继续。",
+        "credential": "已保存的凭证缺失或无法使用。",
         "unknown_source": "未知来源。请刷新以查看所有来源。",
         "inventory_changed": "清单已更改，请刷新。",
         "unavailable": "发现服务不可用，请刷新重试。"
@@ -14514,7 +14520,8 @@
         "toolSearch": "工具搜索",
         "networkSettings": "网络设置",
         "submitted": "已提交的 MCP 服务器",
-        "liveConnections": "实时连接"
+        "liveConnections": "实时连接",
+        "activity": "活动"
       },
       "searchPlaceholder": "按名称、别名、URL 或 ID 搜索",
       "resultCount": "共 {{total}} 个服务器，显示 {{shown}} 个",
@@ -15542,6 +15549,36 @@
       "changeToEveryone": "改为所有人",
       "changeToGroups_one": "改为 {{count}} 个组",
       "changeToGroups_other": "改为 {{count}} 个组"
+    },
+    "activityTab": {
+      "title": "工具调用",
+      "description": "通过网关进行的每次 MCP 工具调用。不显示参数和结果。",
+      "refresh": "刷新",
+      "loading": "正在加载工具调用...",
+      "empty": "没有可显示的工具调用。",
+      "loadMore": "加载更多",
+      "range": {
+        "label": "时间范围",
+        "days_other": "最近 {{count}} 天"
+      },
+      "status": {
+        "all": "所有状态",
+        "success": "成功",
+        "failure": "失败"
+      },
+      "filters": {
+        "user": "用户 ID",
+        "server": "服务器名称或 ID",
+        "tool": "工具名称"
+      },
+      "columns": {
+        "time": "时间",
+        "user": "用户",
+        "server": "服务器",
+        "tool": "工具",
+        "status": "状态",
+        "error": "错误"
+      }
     }
   },
   "mcpTools": {
@@ -20633,10 +20670,12 @@
       "addSubmit": "添加凭据"
     },
     "userConnectionsPanel": {
-      "disconnected": "已断开 GitHub Copilot 连接",
-      "disconnectFailed": "断开 GitHub Copilot 连接失败",
+      "claudeConnected": "已关联 Claude Code",
+      "claudeConnect": "请在终端运行 lite credentials connect --claude-code，并附上此凭据名称。",
+      "disconnected": "已断开账号连接",
+      "disconnectFailed": "断开账号连接失败",
       "title": "您的连接",
-      "description": "使用您个人账号的凭据。连接一次后，对关联模型的请求将使用您的访问权限。",
+      "description": "管理个人账号连接。Claude Code 登录信息仅保存在您的设备上。",
       "credential": "凭据",
       "provider": "提供商",
       "status": "状态",

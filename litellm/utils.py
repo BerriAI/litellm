@@ -902,6 +902,12 @@ def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, obje
             )
         return None
     mode: Final = credential.credential_values.get("anthropic_auth_type")
+    if mode == "claude_code_per_user":
+        raise BadRequestError(
+            message="This personal connection requires the local Claude Code client. Use lite claude --user-connection.",
+            model=None,
+            llm_provider="anthropic",
+        )
     if (
         "claude_subscription" in (mode, kwargs.get("anthropic_auth_type"))
         and kwargs.get("anthropic_auth_type", mode) != mode
