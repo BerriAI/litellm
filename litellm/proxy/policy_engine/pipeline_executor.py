@@ -671,38 +671,30 @@ class PipelineExecutor:
         if callback is None:
             verbose_proxy_logger.warning("Pipeline: guardrail '%s' not found in callbacks", step.guardrail)
             return ("error", None, f"Guardrail '{step.guardrail}' not found", None)
-        callbacks: Final = load_balanced_callbacks(
-            (callback,),
-            lambda cb: pipeline_callback_eligible(cb, data, mode, streaming_chunks, endpoint_translation),
-            eligible_only=True,
+        picked: Final = next(
+            iter(
+                load_balanced_callbacks(
+                    (callback,),
+                    lambda cb: pipeline_callback_eligible(cb, data, mode, streaming_chunks, endpoint_translation),
+                )
+            ),
+            None,
         )
-        working_data = data  # rebind-ok: each selected callback sees the previous one's edits
-        modified_data: Mapping[str, object] | None = None  # rebind-ok: merged edits of every selected callback
-        outcome: Literal["pass", "skip"] = "skip"  # rebind-ok: pass once any selected callback passes
-        for selected in callbacks:
-            if not isinstance(selected, CustomGuardrail):
-                continue
-            result = await PipelineExecutor._run_callback_step(
-                callback=selected,
-                step=step,
-                mode=mode,
-                data=working_data,
-                user_api_key_dict=user_api_key_dict,
-                call_type=call_type,
-                metadata_key=metadata_key,
-                raw_request_snapshot=raw_request_snapshot,
-                streaming_chunks=streaming_chunks,
-                endpoint_translation=endpoint_translation,
-                stream_already_sent=stream_already_sent,
-            )
-            if result[0] in ("fail", "error"):
-                return result
-            if result[0] == "pass":
-                outcome = "pass"
-            if result[1] is not None:
-                modified_data = {**(modified_data or {}), **result[1]}
-                working_data = {**working_data, **result[1]}
-        return (outcome, modified_data, None, None)
+        if not isinstance(picked, CustomGuardrail):
+            return ("skip", None, None, None)
+        return await PipelineExecutor._run_callback_step(
+            callback=picked,
+            step=step,
+            mode=mode,
+            data=data,
+            user_api_key_dict=user_api_key_dict,
+            call_type=call_type,
+            metadata_key=metadata_key,
+            raw_request_snapshot=raw_request_snapshot,
+            streaming_chunks=streaming_chunks,
+            endpoint_translation=endpoint_translation,
+            stream_already_sent=stream_already_sent,
+        )
 
     @staticmethod
     async def _run_callback_step(

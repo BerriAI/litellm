@@ -31,7 +31,7 @@ from litellm.proxy.policy_engine.pipeline_executor import PipelineExecutor
 from litellm.proxy.utils import ProxyLogging
 from litellm.router_api import ChangeSet
 from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
-from litellm.types.guardrails import GuardrailEventHooks, GuardrailStreamScope
+from litellm.types.guardrails import Guardrail, GuardrailEventHooks, GuardrailStreamScope
 from litellm.types.router import GuardrailTypedDict
 from litellm.types.utils import CallTypesLiteral, ModelResponseStream
 
@@ -320,9 +320,8 @@ async def _guarded_output(logging: ProxyLogging, streaming: bool) -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", (False, True))
-@pytest.mark.parametrize("pipeline", (False, True))
 async def test_presidio_load_balancing_keeps_selected_output_sibling(
-    streaming: bool, pipeline: bool, monkeypatch: pytest.MonkeyPatch
+    streaming: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     router: Final = Router(model_list=[])
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
@@ -349,33 +348,73 @@ async def test_presidio_load_balancing_keeps_selected_output_sibling(
     logging: Final = ProxyLogging(user_api_key_cache=DualCache())
     outputs: Final[SimpleQueue[str]] = SimpleQueue()
     for _ in range(50):
-        if pipeline:
-            chunks: Final = [chunk async for chunk in _output_chunks()] if streaming else None
-            result: Final = await PipelineExecutor.execute_steps(
-                steps=[PipelineStep(guardrail="presidio-balanced")],
-                mode="post_call",
-                data={
-                    "messages": [{"role": "user", "content": "raw"}],
-                    "response": litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "raw"}}]),
-                },
-                user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
-                call_type="completion",
-                policy_name="presidio-pipeline",
-                streaming_chunks=chunks,
-                endpoint_translation=OpenAIChatCompletionsHandler() if streaming else None,
-            )
-            assert result.step_results[0].outcome == "pass"
-            if streaming:
-                assert chunks is not None
-                content = "".join(_chunk_text(chunk) for chunk in chunks)
-            else:
-                assert result.modified_data is not None
-                content = result.modified_data["response"].choices[0].message.content
-        else:
-            content = await _guarded_output(logging, streaming)
+        content = await _guarded_output(logging, streaming)
         assert content in ("masked-east", "masked-west")
         outputs.put(content)
     assert frozenset(outputs.get() for _ in range(outputs.qsize())) == {"masked-east", "masked-west"}
+
+
+def _presidio_guardrail(name: str, mode: str) -> Guardrail:
+    return {
+        "guardrail_name": name,
+        "litellm_params": {
+            "guardrail": "presidio",
+            "mode": mode,
+            "default_on": True,
+            "presidio_filter_scope": "both",
+            "presidio_analyzer_api_base": "https://presidio.invalid/analyze",
+            "presidio_anonymizer_api_base": "https://presidio.invalid/anonymize",
+            "mock_redacted_text": {"text": "masked", "items": []},
+        },
+    }
+
+
+async def _pipeline_step_output(name: str) -> tuple[object, object, object, object]:
+    result: Final = await PipelineExecutor.execute_steps(
+        steps=[PipelineStep(guardrail=name)],
+        mode="post_call",
+        data={
+            "messages": [{"role": "user", "content": "raw"}],
+            "metadata": {},
+            "response": litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "raw"}}]),
+        },
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
+        call_type="completion",
+        policy_name="presidio-pipeline",
+    )
+    data: Final = result.modified_data or {}
+    metadata: Final = data.get("metadata")
+    logged: Final = metadata.get("standard_logging_guardrail_information") if isinstance(metadata, dict) else None
+    response: Final = data.get("response")
+    content: Final = response.choices[0].message.content if isinstance(response, litellm.ModelResponse) else None
+    return (
+        result.step_results[0].outcome,
+        content,
+        data.get("messages"),
+        len(logged) if isinstance(logged, list) else 0,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("pre_call", "post_call"))
+async def test_a_pooled_pipeline_step_runs_what_a_single_guardrails_step_runs(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A policy pipeline step that names one guardrail runs that guardrail's own callback. A pooled
+    name picks one copy and must run the same thing on it, so Presidio is not called twice and a
+    reply a single guardrail's step leaves alone is not masked."""
+    router: Final = Router(model_list=[])
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    monkeypatch.setattr(guardrail_registry, "IN_MEMORY_GUARDRAIL_HANDLER", InMemoryGuardrailHandler())
+    monkeypatch.setattr(litellm, "callbacks", [])
+    init_guardrails_v2(
+        all_guardrails=[_presidio_guardrail(name, mode) for name in ("presidio-pool", "presidio-pool", "presidio-one")],
+        llm_router=router,
+    )
+    single: Final = await _pipeline_step_output("presidio-one")
+
+    for _ in range(20):
+        assert await _pipeline_step_output("presidio-pool") == single
 
 
 @pytest.mark.asyncio

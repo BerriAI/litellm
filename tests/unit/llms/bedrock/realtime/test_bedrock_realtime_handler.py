@@ -2052,7 +2052,9 @@ class TestBedrockRealtimeGuardrails:
             session: Final = BedrockRealtimeGuardrails(callbacks=lambda: copies)
             before: Final = tuple(len(member.checked) for member in copies)
             for _ in range(5):
-                await session.screen_client_event(json.loads(self._user_text(self.CLEAN_TEXT)), RealtimeClientWS(), forward)
+                await session.screen_client_event(
+                    json.loads(self._user_text(self.CLEAN_TEXT)), RealtimeClientWS(), forward
+                )
             assert sorted(len(member.checked) - checked for member, checked in zip(copies, before)) == [0, 5]
         assert all(member.checked for member in copies)
         forward.assert_not_called()

@@ -58,8 +58,6 @@ def _clear_caps_cache():
     ProxyLogging._callback_capabilities_cache.clear()
 
 
-
-
 # ---------------------------------------------------------------------------
 # _execute_guardrail_hook
 # ---------------------------------------------------------------------------
@@ -128,8 +126,6 @@ async def test_execute_guardrail_hook_unknown_hook_type_raises(proxy_logging, ma
             user_api_key_dict=make_user_api_key_auth(),
             call_type="completion",
         )
-
-
 
 
 # ---------------------------------------------------------------------------
