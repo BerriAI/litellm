@@ -1277,73 +1277,6 @@ class _DeleteThenAddKeyringModule(_FakeKeyringModule):
             raise _ProcessKilled(step)
 
 
-class _StagingBlockedUntilReleased(_DeleteThenAddKeyringModule):
-    """A keychain whose staged write blocks once `blocking` is on, until the test releases it, the way a
-    keychain that stops answering mid-renewal and comes back later would."""
-
-    def __init__(self):
-        super().__init__()
-        self.blocking = False
-        self.release = threading.Event()
-        self.live_written = threading.Event()
-
-    def set_password(self, service_name, username, password):
-        if self.blocking and username == KEYRING_STAGING_ACCOUNT:
-            self.release.wait()
-        if self.blocking and username == KEYRING_ACCOUNT:
-            self.live_written.set()
-        super().set_password(service_name, username, password)
-
-
-class _AddBlockedUntilReleased(_DeleteThenAddKeyringModule):
-    """A keychain that, once `block_account` names an entry, deletes that entry and then blocks before its add
-    until the test releases it, and says when anything takes that entry back afterwards."""
-
-    def __init__(self):
-        super().__init__()
-        self.block_account = None
-        self.release = threading.Event()
-        self.taken_back = threading.Event()
-
-    def set_password(self, service_name, username, password):
-        if username != self.block_account:
-            super().set_password(service_name, username, password)
-            return
-        self.calls.append(("set", service_name, username))
-        self.entries.pop(username, None)
-        self.release.wait()
-        self.entries[username] = password
-
-    def delete_password(self, service_name, username):
-        super().delete_password(service_name, username)
-        if username == self.block_account and self.release.is_set():
-            self.taken_back.set()
-
-
-class _LoginSavedDuringTheTakeBack(_AddBlockedUntilReleased):
-    """The same keychain, where another `lite` process saves a new login under the credential lock just as the
-    timed-out renewal reads back the entry it would take back."""
-
-    def __init__(self):
-        super().__init__()
-        self.reads_after_release = 0
-        self.login_saved = threading.Event()
-
-    def get_password(self, service_name, username):
-        value = super().get_password(service_name, username)
-        if username == self.block_account and self.release.is_set():
-            self.reads_after_release += 1
-            if self.reads_after_release == 2:
-                threading.Thread(target=self._save_a_login, daemon=True).start()
-                self.login_saved.wait(0.3)
-        return value
-
-    def _save_a_login(self):
-        with cli_token_lock():
-            self.entries[KEYRING_ACCOUNT] = "a new login"
-        self.login_saved.set()
-
-
 class _NeverAnsweringKeyringModule(_FakeKeyringModule):
     """A keychain whose writes block instead of returning, the way macOS does under a HOME that
     has no usable login keychain."""
@@ -1400,6 +1333,20 @@ class TestKeyringVault:
         assert fake.entries == {}
         assert {call[1] for call in fake.calls} == {KEYRING_SERVICE}
         assert {call[2] for call in fake.calls} == {KEYRING_ACCOUNT, KEYRING_STAGING_ACCOUNT, KEYRING_PREFLIGHT_ACCOUNT}
+
+    def test_a_preflight_whose_refresh_failed_is_never_trusted_later(self, install_fake_keyring):
+        """A refresh can fail after the keychain was readied for it, and a keychain that answered then can stop
+        answering by the next write, whose own pre-flight is what keeps the CLI from hanging on it."""
+        fake = install_fake_keyring(_FakeKeyringModule())
+        vault = KeyringVault()
+        vault.prepare_write()
+        fake.calls.clear()
+
+        vault.prepare_write()
+        assert ("set", KEYRING_SERVICE, KEYRING_PREFLIGHT_ACCOUNT) in fake.calls
+        fake.calls.clear()
+        vault.write("blob-1")
+        assert ("set", KEYRING_SERVICE, KEYRING_PREFLIGHT_ACCOUNT) in fake.calls
 
     def test_a_staged_copy_the_keychain_keeps_is_reported_and_goes_on_the_next_save(self, install_fake_keyring, caplog):
         """A litellm version that predates staging logs out by deleting the live entry alone, so a staged copy
@@ -1611,17 +1558,19 @@ class TestARenewalStoppedMidSave:
 
         assert (record.key, record.refresh_token) == ("sk-renewed", "rt-renewed")
 
-    def test_a_renewal_keeps_the_renewed_login_from_its_second_keychain_write(
+    def test_a_renewal_prepared_before_the_refresh_keeps_the_renewed_login_from_its_second_keychain_write(
         self, isolated_home, install_fake_keyring
     ):
         """The proxy has already spent the old refresh token when the renewed pair comes back, so a stop at any
         keychain write before that pair lands signs the user out once the old key expires."""
         fake = install_fake_keyring(_DeleteThenAddKeyringModule())
         save_cli_token(_about_to_expire(), vault=KeyringVault())
+        vault = KeyringVault()
+        vault.prepare_write()
         fake.writes_left = 2
 
         with pytest.raises(_ProcessKilled):
-            save_cli_token(_renewed(), vault=KeyringVault(), renewal=True)
+            save_cli_token(_renewed(), vault=vault, renewal=True)
         record = load_cli_token(vault=KeyringVault())
 
         assert (record.key, record.refresh_token) == ("sk-renewed", "rt-renewed")
@@ -1715,22 +1664,6 @@ class TestARenewalStoppedMidSave:
 
         assert (left.key, left.refresh_token) == ("sk-renewed", "rt-renewed")
 
-    @pytest.mark.timeout(30)
-    def test_a_renewal_waits_on_a_keychain_that_stops_answering_no_longer_than_the_preflight_would(
-        self, isolated_home, install_fake_keyring
-    ):
-        """A renewal skips the pre-flight, so its own keychain calls are what must give up on a keychain that
-        blocks, or `lite auth print-token` hangs after the proxy already spent the refresh token."""
-        answering = install_fake_keyring(_DeleteThenAddKeyringModule())
-        save_cli_token(_about_to_expire(), vault=KeyringVault())
-        blocking = install_fake_keyring(_NeverAnsweringKeyringModule())
-        blocking.entries = dict(answering.entries)
-
-        outcome = save_cli_token(_renewed(), vault=KeyringVault(preflight_timeout_seconds=0.2), renewal=True)
-
-        assert outcome == KeyringUnreachable()
-        assert load_cli_token(vault=KeyringVault(preflight_timeout_seconds=0.2)).key == "sk-renewed"
-
     def test_the_next_read_after_a_stopped_renewal_leaves_nothing_an_older_logout_would_miss(
         self, renewal_stopped_at
     ):
@@ -1742,55 +1675,18 @@ class TestARenewalStoppedMidSave:
 
         assert fake.entries == {}
 
-    @pytest.mark.timeout(30)
-    def test_a_renewal_that_gave_up_on_a_blocked_keychain_starts_no_later_write(
-        self, isolated_home, install_fake_keyring
-    ):
-        """Once the save falls back to the token file a logout can erase the keychain, and a write the timed-out
-        renewal started after that would put the ended login back."""
-        fake = install_fake_keyring(_StagingBlockedUntilReleased())
-        save_cli_token(_about_to_expire(), vault=KeyringVault())
-        before = fake.entries[KEYRING_ACCOUNT]
-        fake.blocking = True
+    def test_a_recovery_the_keychain_refused_is_finished_by_a_later_read(self, renewal_stopped_at):
+        """The stamp is what tells the next read a recovery is still unfinished, so the token file only takes it
+        once the keychain took the secret back."""
+        fake = renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
+        fake.refused = frozenset((KEYRING_ACCOUNT,))
+        load_cli_token(vault=KeyringVault())
+        fake.refused = frozenset()
 
-        outcome = KeyringVault(preflight_timeout_seconds=0.2).write("blob-renewed", renewal=True)
-        fake.release.set()
+        load_cli_token(vault=KeyringVault())
+        fake.delete_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
 
-        assert outcome == KeyringUnreachable()
-        assert not fake.live_written.wait(1.0)
-        assert fake.entries[KEYRING_ACCOUNT] == before
-
-    @pytest.mark.timeout(30)
-    def test_a_live_write_that_lands_after_a_logout_is_taken_back(self, isolated_home, install_fake_keyring):
-        """The renewal had already fallen back to the token file when the blocked add came back, so the logout
-        in between ended the login that add would put back."""
-        fake = install_fake_keyring(_AddBlockedUntilReleased())
-        save_cli_token(_about_to_expire(), vault=KeyringVault())
-        fake.block_account = KEYRING_ACCOUNT
-
-        assert save_cli_token(_renewed(), vault=KeyringVault(preflight_timeout_seconds=0.2), renewal=True) == (
-            KeyringUnreachable()
-        )
-        assert clear_cli_token(vault=KeyringVault()) == SecretErased()
-        fake.release.set()
-
-        assert fake.taken_back.wait(5)
         assert fake.entries == {}
-
-    @pytest.mark.timeout(30)
-    def test_taking_back_a_late_write_never_removes_a_login_saved_in_the_meantime(
-        self, isolated_home, install_fake_keyring
-    ):
-        """A `lite login` in another process saves under the credential lock, so the take-back holds it too."""
-        fake = install_fake_keyring(_LoginSavedDuringTheTakeBack())
-        save_cli_token(_about_to_expire(), vault=KeyringVault())
-        fake.block_account = KEYRING_ACCOUNT
-
-        save_cli_token(_renewed(), vault=KeyringVault(preflight_timeout_seconds=0.2), renewal=True)
-        fake.release.set()
-
-        assert fake.login_saved.wait(5)
-        assert fake.entries[KEYRING_ACCOUNT] == "a new login"
 
     def test_a_logout_afterwards_leaves_no_credential_behind(self, isolated_home, renewal_stopped_at):
         fake = renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
