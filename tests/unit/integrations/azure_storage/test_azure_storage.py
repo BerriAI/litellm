@@ -1185,7 +1185,7 @@ async def test_log_that_still_fails_an_hour_after_its_first_failure_is_given_up_
 
 
 @pytest.mark.asyncio
-async def test_storage_outage_holds_only_the_newest_failed_logs_for_retry(data_lake):
+async def test_storage_outage_stops_the_flush_after_a_few_failed_uploads_and_holds_only_the_newest_logs(data_lake):
     logger, store = _logger_holding_a_token(), data_lake
     payload_ids: Final = tuple(f"chatcmpl-{number}" for number in range(_MAX_LOGS_HELD_FOR_RETRY + 2))
     store.busy_once.extend(f"{payload_id}.json" for payload_id in payload_ids)
@@ -1193,7 +1193,65 @@ async def test_storage_outage_holds_only_the_newest_failed_logs_for_retry(data_l
 
     await logger.flush_queue()
 
-    assert [item.payload["id"] for item in logger.log_queue] == list(payload_ids[2:])
+    assert _file_names(store.created) == ["chatcmpl-0.json", "chatcmpl-1.json", "chatcmpl-2.json"]
+    assert [item.payload["id"] for item in logger.log_queue] == [*payload_ids[5:], *payload_ids[:3]]
+
+
+@pytest.mark.asyncio
+async def test_failed_uploads_that_are_not_in_a_row_do_not_stop_the_flush(data_lake):
+    logger: Final = _logger_holding_a_token()
+    payload_ids: Final = tuple(f"chatcmpl-{number}" for number in range(7))
+    data_lake.busy_once.extend(f"{payload_id}.json" for payload_id in payload_ids[::2])
+    logger.log_queue.extend(_queued_log(*event) for event in _chat_events(*payload_ids))
+
+    await logger.flush_queue()
+
+    assert _file_names(data_lake.created) == [f"{payload_id}.json" for payload_id in payload_ids]
+    assert [item.payload["id"] for item in logger.log_queue] == list(payload_ids[::2])
+
+
+@pytest.mark.asyncio
+async def test_logs_that_storage_keeps_refusing_do_not_hold_back_newer_logs(data_lake):
+    now: Final = [1_000.0]
+    logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    refused: Final = ["refused-1.json", "refused-2.json", "refused-3.json"]
+    data_lake.busy_once.extend(refused * 2)
+    logger.log_queue.extend(_queued_log(*event) for event in _chat_events("refused-1", "refused-2", "refused-3"))
+
+    await logger.flush_queue()
+    now[0] += 5
+    logger.log_queue.extend(_queued_log(*event) for event in _chat_events("chatcmpl-1", "chatcmpl-2"))
+    await logger.flush_queue()
+
+    assert _file_names(data_lake.created) == [*refused, "chatcmpl-1.json", "chatcmpl-2.json", *refused]
+    assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json", "chatcmpl-2.json"]
+    assert [item.payload["id"] for item in logger.log_queue] == ["refused-1", "refused-2", "refused-3"]
+
+
+@pytest.mark.asyncio
+async def test_log_that_keeps_failing_waits_twice_as_long_before_each_retry_while_new_logs_upload(data_lake):
+    now: Final = [1_000.0]
+    logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    data_lake.busy_once.extend(["refused.json"] * 2)
+    logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("refused"))
+
+    await logger.flush_queue()
+    now[0] += 5
+    await logger.flush_queue()
+    now[0] += 4
+    logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("chatcmpl-1"))
+    await logger.flush_queue()
+    created_while_waiting: Final = _file_names(data_lake.created)
+    held_while_waiting: Final = [item.payload["id"] for item in logger.log_queue]
+    now[0] += 1
+    await logger.flush_queue()
+
+    assert created_while_waiting == ["refused.json", "refused.json", "chatcmpl-1.json"]
+    assert held_while_waiting == ["refused"]
+    assert _file_names(data_lake.created) == [*created_while_waiting, "refused.json"]
+    assert logger.log_queue == []
 
 
 class _TheNextDay(_FrozenDatetime):
