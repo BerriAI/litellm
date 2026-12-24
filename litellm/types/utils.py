@@ -729,6 +729,9 @@ class CallTypes(str, Enum):
     #########################################################
     create_interaction = "create_interaction"
     acreate_interaction = "acreate_interaction"
+    aget_interaction = "aget_interaction"
+    adelete_interaction = "adelete_interaction"
+    acancel_interaction = "acancel_interaction"
 
     #########################################################
     # Container Call Types
@@ -877,6 +880,10 @@ CallTypesLiteral = Literal[
     "compact_responses",
     "acompact_responses",
     "acreate_skill",
+    "acreate_interaction",
+    "aget_interaction",
+    "adelete_interaction",
+    "acancel_interaction",
     "acreate_realtime_client_secret",
     "arealtime_calls",
     "acreate_realtime_transcription_session",
