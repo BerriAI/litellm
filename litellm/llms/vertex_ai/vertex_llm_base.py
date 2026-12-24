@@ -716,6 +716,18 @@ class VertexBase:
         return _TokenState.INVALID
 
     @staticmethod
+    def _unexpired_token(credentials: _VertexCredentialsObject) -> str | None:
+        from google.auth.credentials import TokenState as _TokenState
+
+        token: Final = credentials.token
+        if isinstance(token, str) and getattr(credentials, "token_state", None) in (
+            _TokenState.FRESH,
+            _TokenState.STALE,
+        ):
+            return token
+        return None
+
+    @staticmethod
     def _expires_within_safety_margin(credentials: _VertexCredentialsObject) -> bool:
         from google.auth import _helpers
 
@@ -1227,6 +1239,32 @@ class VertexBase:
 
         return _credentials.token, project_id
 
+    async def _refresh_blocking(
+        self,
+        cached_credentials: _VertexCredentialsObject,
+        credentials: VERTEX_CREDENTIALS_TYPES | None,
+        project_id: str | None,
+        credential_cache_key: _VertexCredentialCacheKey,
+    ) -> tuple[str, str] | None:
+        try:
+            verbose_logger.debug("Credentials expired, refreshing")
+            await asyncify(self._refresh_if_still_needed)(cached_credentials, self._needs_blocking_refresh)
+        except Exception as e:
+            if self._refresh_rejected(e):
+                verbose_logger.debug("Reauthentication needed, clearing cache and retrying")
+                return await self._handle_reauthentication_async(
+                    credentials=credentials,
+                    project_id=project_id,
+                    credential_cache_key=credential_cache_key,
+                    error=e,
+                )
+            unexpired_token: Final = self._unexpired_token(cached_credentials)
+            if unexpired_token is None or project_id is None or not self._token_fetch_failed(e):
+                raise
+            verbose_logger.warning("Vertex AI token refresh failed, serving the cached token until it expires: %s", e)
+            return unexpired_token, project_id
+        return None
+
     async def get_access_token_async(
         self,
         credentials: VERTEX_CREDENTIALS_TYPES | None,
@@ -1318,20 +1356,11 @@ class VertexBase:
                     if cached is not None:
                         return cached
 
-                    # Token is expired or missing — must block until refresh completes.
-                    try:
-                        verbose_logger.debug("Credentials expired, refreshing")
-                        await asyncify(self._refresh_if_still_needed)(_credentials, self._needs_blocking_refresh)
-                    except Exception as e:
-                        if self._refresh_rejected(e):
-                            verbose_logger.debug("Reauthentication needed, clearing cache and retrying")
-                            return await self._handle_reauthentication_async(
-                                credentials=credentials,
-                                project_id=project_id,
-                                credential_cache_key=credential_cache_key,
-                                error=e,
-                            )
-                        raise
+                    recovered: Final = await self._refresh_blocking(
+                        _credentials, credentials, project_id, credential_cache_key
+                    )
+                    if recovered is not None:
+                        return recovered
 
                 # Final validation
                 if _credentials.token is None or not isinstance(_credentials.token, str):
