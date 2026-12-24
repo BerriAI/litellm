@@ -2,15 +2,20 @@ import { AUTH_TYPE, MCP_OAUTH2_FLOW_M2M, TRANSPORT, type MCPServer } from "@/com
 import { hasPermission, type PermissionName, type Permissions } from "@/utils/permissions";
 import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
 
-export type EditGroup = "limits" | "metadata" | "connection" | "proxy_admin";
+export type EditGroup = "limits" | "metadata" | "connection" | "at_creation" | "proxy_admin";
 
-export const EVERY_GROUP: ReadonlySet<EditGroup> = new Set(["limits", "metadata", "connection", "proxy_admin"]);
+export const EVERY_GROUP: ReadonlySet<EditGroup> = new Set([
+  "limits",
+  "metadata",
+  "connection",
+  "at_creation",
+  "proxy_admin",
+]);
 
-// A save replaces a whole list of headers or variables, so editing them needs to see what is there.
 const GROUP_PERMISSIONS: readonly (readonly [EditGroup, readonly PermissionName[]])[] = [
-  ["limits", ["mcp.server.limits.update"]],
-  ["metadata", ["mcp.server.metadata.update"]],
-  ["connection", ["mcp.server.connection.update", "mcp.server.read", "mcp.server.config.read"]],
+  ["limits", ["mcp.server.limits.update", "mcp.server.read"]],
+  ["metadata", ["mcp.server.metadata.update", "mcp.server.read"]],
+  ["connection", ["mcp.server.connection.update", "mcp.server.read"]],
 ];
 
 const ROLE_GROUPS: ReadonlySet<EditGroup> = new Set(GROUP_PERMISSIONS.map(([group]) => group));
@@ -40,24 +45,27 @@ export const canDecideSubmission = (
   return canDecideSubmissions && approval_status === "pending_review" && submittedByAnotherUser;
 };
 
-// Mirrors the server's role_write_rules: a name that is not listed here needs a proxy admin.
+// Mirrors the server's role_write_rules.py: a name that is not listed here needs a proxy admin.
 const GROUP_FIELDS: Readonly<Record<Exclude<EditGroup, "proxy_admin">, readonly string[]>> = {
   limits: ["rpm", "max_concurrent_requests"],
   metadata: ["description", "tool_name_to_description"],
   connection: [
-    ...["server_name", "alias", "url", "transport", "auth_type", "credentials", "static_headers", "extra_headers"],
-    ...["env_vars", "instructions", "allowed_tools", "tool_name_to_display_name", "mcp_access_groups"],
-    ...["allow_all_keys", "available_on_public_internet", "issuer", "authorization_url", "token_url"],
-    ...["registration_url", "oauth2_flow", "audience", "delegate_auth_to_upstream", "oauth_passthrough"],
-    ...["dcr_bridge", "per_server_oauth_discovery", "preserve_explicit_oauth_settings", "forward_client_meta"],
-    ...["is_byok", "byok_description", "byok_api_key_help_url", "source_url", "timeout", "events"],
-    "oauth_flow_type", // the forms' name for oauth2_flow
+    ...["allowed_tools", "instructions", "timeout", "forward_client_meta", "events", "source_url"],
+    ...["byok_description", "byok_api_key_help_url"],
+  ],
+  at_creation: [
+    ...["server_name", "alias", "url", "transport", "auth_type", "credentials", "static_headers", "env_vars"],
+    ...["available_on_public_internet", "issuer", "authorization_url", "token_url", "registration_url", "audience"],
+    ...["oauth2_flow", "oauth_flow_type"], // the second is the forms' name for the first
+    ...["dcr_bridge", "per_server_oauth_discovery", "is_byok"],
+    "preserve_explicit_oauth_settings",
   ],
 };
 
 const FIELD_GROUP: ReadonlyMap<string, EditGroup> = new Map([
   ...GROUP_FIELDS.limits.map((field) => [field, "limits"] as const),
   ...GROUP_FIELDS.metadata.map((field) => [field, "metadata"] as const),
+  ...GROUP_FIELDS.at_creation.map((field) => [field, "at_creation"] as const),
   ...GROUP_FIELDS.connection.map((field) => [field, "connection"] as const),
 ]);
 
@@ -66,28 +74,30 @@ const INFO_GROUP: ReadonlyMap<string, EditGroup> = new Map([
   ["description", "metadata"],
   ["logo_url", "metadata"],
   ["protocol_version", "connection"],
-  ["resource_uri_match", "connection"],
-  ["skip_tool_output_validation", "connection"],
   ["tool_allowlist_enforced", "connection"],
-  ["tools_list_cache_ttl_seconds", "connection"],
 ]);
 
 export const groupOfField = (name: string): EditGroup => FIELD_GROUP.get(name.split(".")[0]) ?? "proxy_admin";
 
 export const groupOfInfo = (key: string): EditGroup => INFO_GROUP.get(key) ?? "proxy_admin";
 
-type ServerSettings = Partial<Pick<MCPServer, "transport" | "auth_type" | "oauth2_flow">>;
+type ServerSettings = Partial<Pick<MCPServer, "transport" | "auth_type" | "oauth2_flow" | "spec_path">>;
 
 // Mirrors the server's rule: such a server acts with the gateway's own power, so only a proxy admin edits its connection.
-const actsAsGateway = ({ transport, auth_type, oauth2_flow }: ServerSettings): boolean =>
-  PROXY_ADMIN_TRANSPORTS.has(transport ?? "") ||
-  PROXY_ADMIN_AUTH_TYPES.has(auth_type ?? "") ||
-  oauth2_flow === MCP_OAUTH2_FLOW_M2M;
+const actsAsGateway = (settings: ServerSettings): boolean =>
+  [
+    PROXY_ADMIN_TRANSPORTS.has(settings.transport ?? ""),
+    PROXY_ADMIN_AUTH_TYPES.has(settings.auth_type ?? ""),
+    settings.oauth2_flow === MCP_OAUTH2_FLOW_M2M || !!settings.spec_path,
+  ].includes(true);
+
+export const canDeleteServer = (server: ServerSettings, permissions: Permissions): boolean =>
+  hasPermission(permissions, "mcp.server.delete") && !actsAsGateway(server);
 
 export const editableGroups = (
   managesEverything: boolean,
   permissions: Permissions,
-  server: ServerSettings = {},
+  server: ServerSettings,
 ): ReadonlySet<EditGroup> =>
   managesEverything
     ? EVERY_GROUP
