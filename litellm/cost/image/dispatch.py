@@ -21,6 +21,7 @@ from litellm.cost.shared.image_token_cost import (
 from litellm.cost.shared.rate_keys import deployment_pricing
 from litellm.cost.shared.rust_routes import rust_image_cost, rust_image_receipt, rust_returned_image_cost
 from litellm.cost.shared.token_cost import get_token_type_cost_breakdown
+from litellm.cost.shared.uplifts import get_vertex_regional_endpoint_uplift
 from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     get_provider_response_headers_from_hidden_params,
@@ -532,12 +533,14 @@ def _rust_token_image_cost(
     bills_search_grounding: bool = False,
     vertex_location: str | None = None,
     service_tier: str | None = None,
+    per_image_uplift: float = 1.0,
 ) -> float | None:
     """The Rust cost core's price for a call billed on the tokens its response reports, else on each returned image,
     or on the ``images`` the request asked for where the provider bills those. ``flat`` leaves the tokens out.
     A call billed on tokens hands ``report_token_cost`` its input and output shares, with the reasoning and cache
     lines read off the row Python read them off: ``pricing`` over the model's row, or with
-    ``reports_on_model_row`` off and no ``pricing``, the row the model name resolves to. ``bills_search_grounding`` adds the provider's fee for the search grounding requests the usage reports."""
+    ``reports_on_model_row`` off and no ``pricing``, the row the model name resolves to. ``bills_search_grounding`` adds the provider's fee
+    for the search grounding requests the usage reports, and ``per_image_uplift`` multiplies a ``flat`` price."""
     if image_response.usage is not None and not all(
         hasattr(image_response.usage, count) for count in ("input_tokens", "output_tokens", "total_tokens")
     ):
@@ -558,7 +561,7 @@ def _rust_token_image_cost(
     )
     if receipt is None:
         return None
-    total: Final = receipt.total + (
+    total: Final = receipt.total * per_image_uplift + (
         calculate_image_response_web_search_cost(
             image_response, custom_llm_provider, resolve_image_model_info(model, custom_llm_provider, pricing)
         )
@@ -687,6 +690,22 @@ def _vertex_ai_image_cost(
     )
     if rust_cost is not None:
         return rust_cost
+    if vertex_location is not None:
+        # no token price: each returned image, at the row's regional uplift
+        located_cost: Final = _rust_token_image_cost(
+            model,
+            litellm.LlmProviders.VERTEX_AI.value,
+            image_response,
+            row=_deployment_row(model, litellm.LlmProviders.VERTEX_AI.value, pricing),
+            flat=True,
+            pricing=pricing,
+            bills_search_grounding=True,
+            per_image_uplift=get_vertex_regional_endpoint_uplift(
+                resolve_image_model_info(model, litellm.LlmProviders.VERTEX_AI.value, pricing), vertex_location
+            ),
+        )
+        if located_cost is not None:
+            return located_cost
     return vertex_ai_image_cost_calculator(
         model=model,
         image_response=image_response,
