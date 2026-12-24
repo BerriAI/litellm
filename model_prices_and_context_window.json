@@ -158702,6 +158702,8 @@
         "cache_creation_input_token_cost_batches": 1.25e-06,
         "supports_function_calling": true,
         "supports_reasoning": true,
+        "supports_adaptive_thinking": true,
+        "thinking_always_on": true,
         "reasoning_effort_levels": [
             "low",
             "medium",

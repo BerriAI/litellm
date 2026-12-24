@@ -11916,9 +11916,6 @@ def test_models_by_provider():
             continue
         elif v.get("mode") in ("search", "decisions", "extraction"):
             continue
-        # TODO: drop once the opencode provider that reads these cost map rows is registered (#60582)
-        elif v["litellm_provider"] == "opencode":
-            continue
         else:
             providers.add(v["litellm_provider"])
 
