@@ -20,6 +20,8 @@ from litellm.types.llms.bedrock import (
 class _Placed:
     blocks: tuple[ContentBlock, ...]
     spare_cache_points: int
+    carried: ContentBlock | None = None
+    landed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,10 +34,11 @@ def place_document_cache_points(
     messages: Sequence[MessageBlock], request: CommonRequestObject
 ) -> tuple[MessageBlock, ...]:
     """
-    Bedrock refuses a cachePoint right after a non-PDF document unless an earlier cachePoint sits in the
-    same message ("Cache point cannot be inserted after the preceding content block", issue #50923,
-    checked live on Claude and Nova on 2026-12-23). So a second cachePoint goes ahead of the trailing
-    documents while the request stays within its cache point limit, else the cachePoint moves there.
+    Claude on Bedrock refuses a cachePoint right after a non-PDF document unless an earlier cachePoint sits
+    in the same message ("Cache point cannot be inserted after the preceding content block", issue #50923,
+    checked live on 2026-12-23). A trailing document gets a second cachePoint ahead of it, newest message
+    first, while the request stays within its cache point limit, and the cachePoint moves there at the
+    limit. With nothing cacheable ahead, the cachePoint moves past the documents to the next block.
     """
     used: Final = (
         _cache_points(_system(request))
@@ -43,7 +46,7 @@ def place_document_cache_points(
         + sum(_cache_points(message["content"]) for message in messages)
     )
     start: Final = _PlacedMessages((), max(MAX_CACHE_CONTROL_BLOCKS - used, 0))
-    return reduce(_with_message_placed, messages, start).messages
+    return reduce(_with_message_placed, reversed(messages), start).messages
 
 
 def _with_message_placed(placed: _PlacedMessages, message: MessageBlock) -> _PlacedMessages:
@@ -52,15 +55,27 @@ def _with_message_placed(placed: _PlacedMessages, message: MessageBlock) -> _Pla
     kept: Final = (
         message if blocks.blocks == content else MessageBlock(role=message["role"], content=list(blocks.blocks))
     )
-    return _PlacedMessages((*placed.messages, kept), blocks.spare_cache_points)
+    return _PlacedMessages((kept, *placed.messages), blocks.spare_cache_points)
 
 
 def _with_block_placed(placed: _Placed, block: ContentBlock) -> _Placed:
+    if placed.carried is None:
+        return _with_free_block(placed, block)
+    if "cachePoint" in block:
+        return _with_free_block(_Placed(placed.blocks, placed.spare_cache_points), block)
+    if _is_non_pdf_document(block):
+        return _Placed((*placed.blocks, block), placed.spare_cache_points, carried=placed.carried)
+    return _Placed((*placed.blocks, block, placed.carried), placed.spare_cache_points, landed=True)
+
+
+def _with_free_block(placed: _Placed, block: ContentBlock) -> _Placed:
+    if "cachePoint" in block and placed.landed:
+        return _Placed((*placed.blocks[:-1], block), placed.spare_cache_points)
     if not _refused_after(placed.blocks, block):
         return _Placed((*placed.blocks, block), placed.spare_cache_points)
     slot: Final = len(placed.blocks) - sum(1 for _ in takewhile(_is_non_pdf_document, reversed(placed.blocks)))
     if slot == 0:
-        return placed
+        return _Placed(placed.blocks, placed.spare_cache_points, carried=block)
     ahead: Final = (*placed.blocks[:slot], block, *placed.blocks[slot:])
     if placed.spare_cache_points == 0:
         return _Placed(ahead, 0)

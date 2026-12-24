@@ -71,8 +71,18 @@ _LAST_MESSAGE_CASES: Final = [
     ),
     pytest.param(
         [_file("text/plain"), _QUESTION],
-        ["document", "text"],
-        id="dropped_when_nothing_precedes_the_document",
+        ["document", "text", "cachePoint"],
+        id="cache_point_moves_past_a_leading_document_to_the_question",
+    ),
+    pytest.param(
+        [_file("text/plain"), _marked(_QUESTION)],
+        ["document", "text", "cachePoint"],
+        id="moved_cache_point_does_not_stack_on_the_question_mark",
+    ),
+    pytest.param(
+        [_file("text/plain"), _file("text/markdown"), _QUESTION],
+        ["document", "document", "text", "cachePoint"],
+        id="cache_points_after_leading_documents_land_once_after_the_question",
     ),
     pytest.param(
         [_file("text/plain")],
@@ -167,3 +177,23 @@ def test_cache_point_moves_ahead_of_the_document_when_the_request_is_at_its_cach
 
     assert _block_kinds(body["messages"][-1]) == ["text", "cachePoint", "document"]
     assert len(list(_cache_points(body))) == 4
+
+
+def test_the_spare_cache_point_goes_to_the_newest_message_with_a_trailing_document(
+    respx_mock: respx.MockRouter, local_model_cost_map: None
+) -> None:
+    body: Final = _completion_body(
+        respx_mock,
+        [
+            {"role": "system", "content": [_marked({"type": "text", "text": "You answer from files."})]},
+            {"role": "user", "content": [_QUESTION, _file("text/plain")]},
+            {"role": "assistant", "content": "Earlier answer"},
+            {"role": "user", "content": [_QUESTION, _file("text/plain")]},
+        ],
+    )
+
+    assert [_block_kinds(message) for message in body["messages"]] == [
+        ["text", "cachePoint", "document"],
+        ["text"],
+        ["text", "cachePoint", "document", "cachePoint"],
+    ]
