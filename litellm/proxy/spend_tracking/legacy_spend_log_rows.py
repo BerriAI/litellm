@@ -13,6 +13,7 @@ Moved out of ``spend_tracking_utils`` unchanged. The helpers both builders share
 import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from enum import Enum
 from functools import reduce
 from types import MappingProxyType
 from typing import (
@@ -142,8 +143,8 @@ def _sl_attribution_fallback(
 
 def _nested_payload_text(
     standard_logging_payload: StandardLoggingPayload | None,
-    field: Literal["hidden_params", "model_map_information"],
-    key: Literal["model_id", "model_map_key"],
+    field: Literal["hidden_params", "model_map_information", "metadata"],
+    key: Literal["model_id", "model_map_key", "user_api_key_user_id"],
 ) -> str:
     container: Final = as_str_mapping(
         standard_logging_payload.get(field) if standard_logging_payload is not None else None
@@ -386,7 +387,11 @@ def _redacted_when_message_logging_is_off(
     """Redaction runs on the body that is about to be stored, after any latest_turn selection."""
     if kwargs is None:
         return request_body
-    from litellm.litellm_core_utils.redact_messages import perform_redaction, should_redact_message_logging
+    from litellm.litellm_core_utils.redact_messages import (
+        keeps_mcp_tool_arguments,
+        perform_redaction,
+        should_redact_message_logging,
+    )
 
     model_call_details: Final = {
         "litellm_params": litellm_params,
@@ -395,7 +400,9 @@ def _redacted_when_message_logging_is_off(
     if not should_redact_message_logging(model_call_details=model_call_details):
         return request_body
     redacted: Final = _convert_mapping_to_json_serializable(without_classifier_audit(request_body))
-    perform_redaction(model_call_details=redacted, result=None, call_type=kwargs.get("call_type"))
+    keeps_arguments: Final = keeps_mcp_tool_arguments(kwargs.get("standard_callback_dynamic_params"))
+    call_type: Final = None if keeps_arguments else kwargs.get("call_type")
+    perform_redaction(model_call_details=redacted, result=None, call_type=call_type)
     return redacted
 
 
@@ -437,6 +444,8 @@ def _convert_to_json_serializable_dict(obj: object, visited: set[int] | None = N
             result: Final = obj.model_dump()
             # Recursively process the dumped dict
             return _convert_to_json_serializable_dict(result, visited, max_depth - 1)
+        elif isinstance(obj, Enum):
+            return obj
         elif isinstance(obj, dict):
             return {k: _convert_to_json_serializable_dict(v, visited, max_depth - 1) for k, v in obj.items()}
         elif isinstance(obj, list):
@@ -824,12 +833,16 @@ def logging_payload(
         standard_logging_total_tokens = standard_logging_payload.get("total_tokens", 0)
     _trusted_hash = metadata.get("user_api_key_hash")
     _key_alias = metadata.get("user_api_key_alias")
+    _user_id: Final = metadata.get("user_api_key_user_id")
     _key_already_redacted = (
         isinstance(_trusted_hash, str)
-        and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias)
+        and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias, user_id=_user_id)
         and _trusted_hash == api_key
     )
-    api_key = redact_logged_api_key(api_key, already_redacted=_key_already_redacted, key_alias=_key_alias) or ""
+    api_key = (
+        redact_logged_api_key(api_key, already_redacted=_key_already_redacted, key_alias=_key_alias, user_id=_user_id)
+        or ""
+    )
 
     if (
         standard_logging_payload is not None
@@ -840,6 +853,7 @@ def logging_payload(
                 standard_logging_metadata.get("user_api_key_hash"),
                 already_redacted=True,
                 key_alias=standard_logging_metadata.get("user_api_key_alias"),
+                user_id=_nested_payload_text(standard_logging_payload, "metadata", "user_api_key_user_id"),
             )
             or ""
         )

@@ -555,6 +555,21 @@ class TestAnthropicBetaHeadersFiltering:
 
         assert filtered == []
 
+    @pytest.mark.parametrize(
+        "provider",
+        ["anthropic", "azure_ai", "bedrock", "bedrock_converse", "bedrock_mantle", "vertex_ai", "databricks"],
+    )
+    def test_thinking_display_titles_beta_reaches_the_platforms_that_serve_titles(self, provider: str) -> None:
+        """Live calls on 2026-12-22 to the Claude API, Azure AI Foundry, Bedrock InvokeModel, Bedrock Converse,
+        Vertex streamRawPredict, and Databricks on claude-sonnet-5-5, and to Bedrock Mantle on claude-opus-5-5,
+        streamed thinking titles with the beta and answered 400 to `thinking.display: "titles"` without it."""
+        filtered: Final = filter_and_transform_beta_headers(
+            beta_headers=["thinking-display-titles-2026-12-01"],
+            provider=provider,
+        )
+
+        assert filtered == ["thinking-display-titles-2026-12-01"]
+
     @pytest.mark.parametrize("provider", ["anthropic", "azure_ai", "vertex_ai"])
     def test_task_budgets_and_computer_use_betas_reach_every_platform(self, provider: str) -> None:
         """Live probes on 2026-10-28 found all three platforms accept task-budgets-2026-03-13. On 2026-10-31 Vertex

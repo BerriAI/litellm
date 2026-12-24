@@ -17,10 +17,30 @@ pub struct CallContext {
     pub speed: Option<Speed>,
     /// Anthropic and Bedrock `inference_geo`, picks the geo uplift
     pub inference_geo: Option<InferenceGeo>,
+    /// OpenAI background `completion_window`, picks the completion window discount
+    pub completion_window: Option<CompletionWindow>,
     /// When the call was billed, for off-peak windows
     pub at: jiff::Timestamp,
     /// Per-call custom pricing, lowered like a row and applied field by field over it
     pub overlay: Option<Prices>,
+}
+
+/// The discounted OpenAI background completion windows. The default `soonest` window bills at Standard
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CompletionWindow {
+    TwoHours,
+    EightHours,
+}
+
+impl CompletionWindow {
+    /// `background_options.completion_window` as the request wrote it
+    pub fn named(window: &str) -> Option<Self> {
+        match window {
+            "2h" => Some(Self::TwoHours),
+            "8h" => Some(Self::EightHours),
+            _ => None,
+        }
+    }
 }
 
 /// Anthropic `speed`

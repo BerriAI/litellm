@@ -1,14 +1,37 @@
 import os
+import subprocess
+import sys
+from collections.abc import Iterator
+from pathlib import Path
 from typing import Final
 from uuid import uuid4
 
 import psycopg
 import pytest
 
+from tests.integration._support.database import scratch_database
 
-def test_replies_stay_with_their_artifact_and_survive_author_deletion() -> None:
+REPO_ROOT: Final = Path(__file__).resolve().parents[3]
+
+
+@pytest.fixture(scope="module")
+def migrated_database() -> Iterator[str]:
+    with scratch_database("artifact_comments") as database_url:
+        deployed: Final = subprocess.run(
+            [sys.executable, "-I", "-m", "litellm.proxy.prisma_migration"],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            cwd=REPO_ROOT,
+            env={**os.environ, "DATABASE_URL": database_url, "DIRECT_URL": database_url},
+        )
+        assert deployed.returncode == 0, deployed.stdout + deployed.stderr
+        yield database_url
+
+
+def test_replies_stay_with_their_artifact_and_survive_author_deletion(migrated_database: str) -> None:
     owner, reader, first, second = (uuid4().hex for _ in range(4))
-    with psycopg.connect(os.environ["DATABASE_URL"]) as db, db.transaction(force_rollback=True):
+    with psycopg.connect(migrated_database) as db, db.transaction(force_rollback=True):
         db.execute('INSERT INTO "LiteLLM_UserTable" (user_id) VALUES (%s), (%s)', (owner, reader))
         db.execute(
             'INSERT INTO "LiteLLM_ArtifactTable" (artifact_id, user_id, title) VALUES (%s, %s, %s), (%s, %s, %s)',
@@ -49,10 +72,10 @@ def test_replies_stay_with_their_artifact_and_survive_author_deletion() -> None:
     ],
 )
 def test_only_roots_can_store_thread_state_and_complete_anchors(
-    parent: bool, resolved: bool, start: int | None, end: int | None, quote: str | None
+    migrated_database: str, parent: bool, resolved: bool, start: int | None, end: int | None, quote: str | None
 ) -> None:
     owner, artifact = (uuid4().hex for _ in range(2))
-    with psycopg.connect(os.environ["DATABASE_URL"]) as db, db.transaction(force_rollback=True):
+    with psycopg.connect(migrated_database) as db, db.transaction(force_rollback=True):
         db.execute('INSERT INTO "LiteLLM_UserTable" (user_id) VALUES (%s)', (owner,))
         db.execute(
             'INSERT INTO "LiteLLM_ArtifactTable" (artifact_id,user_id,title) VALUES (%s,%s,%s)',

@@ -38,6 +38,15 @@ USER_ROWS_LOCK_SQL: Final = (
     'SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = ANY($1::text[]) ORDER BY user_id COLLATE "C" FOR UPDATE'
 )
 
+# USER_ROWS_LOCK_SQL can only lock rows that already exist. A member add also creates the rows
+# that are missing, so it takes these per-user-id advisory locks first, in key order: a second
+# add naming the same new user then waits here until the first has committed the row, and its
+# row lock sees it. The class id keeps these keys apart from the team advisory locks.
+USER_IDS_ADVISORY_LOCK_SQL: Final = (
+    "SELECT pg_advisory_xact_lock(1970496882, key) IS NULL AS locked"
+    " FROM (SELECT DISTINCT hashtext(user_id) AS key FROM unnest($1::text[]) AS user_id ORDER BY key) AS keys"
+)
+
 DETACH_TEAM_FROM_USERS_SQL: Final = (
     "UPDATE \"LiteLLM_UserTable\" SET teams = array_remove(teams, $1), updated_at = (NOW() AT TIME ZONE 'UTC')"
     " WHERE user_id = ANY($2::text[])"

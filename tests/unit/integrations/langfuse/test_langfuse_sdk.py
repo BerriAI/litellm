@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from base64 import b64encode
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from time import monotonic, sleep
 from types import MappingProxyType, SimpleNamespace
@@ -31,10 +31,12 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from litellm.integrations.langfuse.langfuse import (
     MINIMUM_LANGFUSE_VERSION,
+    LangFuseLogger,
     installed_langfuse_version,
     raise_if_unsupported_langfuse_version,
 )
 from litellm.integrations.langfuse.langfuse_media import MediaUpload, extract_media
+from litellm.integrations.langfuse.langfuse_prompt_management import LangfusePromptManagement
 from litellm.integrations.langfuse.langfuse_sdk import (
     DiscardingSpanExporter,
     LangfuseApiClient,
@@ -1531,6 +1533,84 @@ def test_exporter_names_the_server_floor_when_the_otlp_route_is_missing(monkeypa
         assert exporter.export((_finished_span(),)) is SpanExportResult.FAILURE
 
     assert "HTTP 404" in caplog.text and "3.63.0" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "public_key,secret_key,missing",
+    [
+        (None, None, "public key, secret key"),
+        (None, "example-secret", "public key"),
+        ("example-public", None, "secret key"),
+        ("example-public", "", "secret key"),
+    ],
+    ids=["no-keys", "secret-only", "public-only", "empty-secret"],
+)
+def test_channel_missing_a_credential_fails_each_flush_without_any_request(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    public_key: str | None,
+    secret_key: str | None,
+    missing: str,
+) -> None:
+    """A missing key used to reach the exporter as the string ``None``, so every batch was posted and refused."""
+    requests: Final[list[httpx.Request]] = []
+    handler: Final = HTTPHandler(client=_recording_transport(requests))
+    monkeypatch.setattr("litellm.integrations.langfuse.langfuse_sdk.get_httpx_client", lambda: handler)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        tracing: Final = _acquire(public_key=public_key, secret_key=secret_key, mock_mode=False)
+        try:
+            flushed: Final = tuple(
+                (tracing.tracer.start_span(name, attributes={A.OBSERVATION_INPUT: IMAGE_URI}).end(), tracing.flush())[1]
+                for name in ("first", "second")
+            )
+        finally:
+            release_langfuse_tracing(tracing, grace_seconds=0.0)
+
+    assert flushed == (False, False)
+    assert requests == []
+    assert caplog.text.count(f"(missing: {missing})") == 1
+
+
+@pytest.mark.parametrize(
+    "present,absent", [("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"), ("LANGFUSE_SECRET_KEY", "LANGFUSE_PUBLIC_KEY")]
+)
+@pytest.mark.parametrize("build", [LangFuseLogger, LangfusePromptManagement], ids=["logger", "prompt-management"])
+def test_callback_built_with_one_key_missing_sends_no_span_export(
+    monkeypatch: pytest.MonkeyPatch, build: Callable[[], LangFuseLogger], present: str, absent: str
+) -> None:
+    requests: Final[list[httpx.Request]] = []
+    handler: Final = HTTPHandler(client=_recording_transport(requests))
+    monkeypatch.setattr("litellm.integrations.langfuse.langfuse_sdk.get_httpx_client", lambda: handler)
+    monkeypatch.setattr("litellm.integrations.langfuse.langfuse.get_httpx_client", lambda: handler)
+    monkeypatch.setenv(present, "example-value")
+    monkeypatch.delenv(absent, raising=False)
+    monkeypatch.delenv("LANGFUSE_MOCK", raising=False)
+    monkeypatch.setenv("LANGFUSE_HOST", "http://127.0.0.1:1")
+
+    tracing: Final = build().tracing
+    try:
+        tracing.tracer.start_span("only").end()
+        assert tracing.flush() is False
+    finally:
+        release_langfuse_tracing(tracing, grace_seconds=0.0)
+
+    assert [request for request in requests if request.method == "POST"] == []
+
+
+def test_channel_with_both_credentials_still_posts_each_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests: Final[list[httpx.Request]] = []
+    handler: Final = HTTPHandler(client=_recording_transport(requests, status=200))
+    monkeypatch.setattr("litellm.integrations.langfuse.langfuse_sdk.get_httpx_client", lambda: handler)
+
+    tracing: Final = _acquire(public_key="example-public", secret_key="example-secret", mock_mode=False)
+    try:
+        tracing.tracer.start_span("only").end()
+        assert tracing.flush() is True
+    finally:
+        release_langfuse_tracing(tracing, grace_seconds=0.0)
+
+    assert [request.url.path for request in requests] == ["/api/public/otel/v1/traces"]
 
 
 def _finished_span_named(name: object):

@@ -59,7 +59,10 @@ from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     litellm_executed_provider_of,
     resolve_litellm_executed_provider,
 )
-from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_request_processing import (
+    ProxyBaseLLMRequestProcessing,
+    resolve_litellm_call_id,
+)
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     extract_nested_form_metadata,
@@ -71,11 +74,13 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
     get_custom_llm_provider_from_request_query,
 )
 from litellm.proxy.common_utils.openai_error_payload import (
+    LITELLM_CALL_ID_HEADER,
     error_status_code,
     openai_error_param,
     openai_error_type,
     relayable_raised_headers,
-    with_notice_when_the_create_may_exist,
+    with_litellm_call_id,
+    with_notice_when_the_file_or_batch_create_may_exist,
 )
 from litellm.proxy.openai_files_endpoints.batch_file_validation import (
     BATCH_LINE_SHAPE,
@@ -105,6 +110,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     is_base64_encoded_unified_file_id,
     prepare_data_with_credentials,
     provider_upload_model_id,
+    resolved_deployment_model_info,
     router_default_drop_params,
     validate_file_list_limit,
     validate_managed_files_requirement,
@@ -565,6 +571,7 @@ async def route_create_file(
             routed_upload: Final[OpenAIFileObject] = await litellm.acreate_file(
                 **upload_request,
                 custom_llm_provider=credentials["custom_llm_provider"],
+                model_info=resolved_deployment_model_info(llm_router, model),
             )
 
         provider_file_id: Final = routed_upload.id
@@ -719,6 +726,7 @@ async def create_file(
     )
 
     data: dict = {}
+    litellm_call_id: Final = resolve_litellm_call_id(request.headers.get(LITELLM_CALL_ID_HEADER))
     # Spools this request owns. Starlette owns the upload handle; anything the guardrail scan
     # opens is ours, and a batch upload that fails after the scan would otherwise hold the
     # descriptor and its disk blocks until the collector runs.
@@ -910,16 +918,22 @@ async def create_file(
             "content_type": file.content_type,
             "size": file.size,
         }
+        data["litellm_call_id"] = litellm_call_id
         data["purpose"] = purpose
         data["file"] = uploaded_file_info
+        data["target_model_names"] = (
+            (model_param,)
+            if model_param is not None and target_storage == "default"
+            else tuple(target_model_names_list)
+        )
         hooked_data: Final = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=data,
             call_type="acreate_file",
         )
         data = hooked_data if hooked_data is not None else data
-        data.pop("purpose", None)
-        data.pop("file", None)
+        for hook_only_field in ("purpose", "file", "target_model_names"):
+            data.pop(hook_only_field, None)
 
         # /v1/files stores its proxy metadata under litellm_metadata, not metadata
         request_metadata: Final = data.get("metadata") or data.get("litellm_metadata") or EMPTY_MAPPING
@@ -1044,6 +1058,7 @@ async def create_file(
                 api_base=api_base,
                 version=version,
                 model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
+                call_id=litellm_call_id,
             )
         )
         return response
@@ -1067,15 +1082,20 @@ async def create_file(
             )
         else:
             error_msg: Final = f"{e}"
-            raise with_notice_when_the_create_may_exist(
-                ProxyException(
-                    message=getattr(e, "message", error_msg),
-                    type=openai_error_type(e, error_status_code(e, 500)),
-                    param=openai_error_param(e),
-                    code=error_status_code(e, 500),
+            raise with_notice_when_the_file_or_batch_create_may_exist(
+                with_litellm_call_id(
+                    ProxyException(
+                        message=getattr(e, "message", error_msg),
+                        type=openai_error_type(e, error_status_code(e, 500)),
+                        param=openai_error_param(e),
+                        code=error_status_code(e, 500),
+                    ),
+                    litellm_call_id,
                 ),
                 e,
                 "file",
+                proxy_logging_obj.get_proxy_hook("managed_files"),
+                user_api_key_dict,
             )
     finally:
         for spool in spools:

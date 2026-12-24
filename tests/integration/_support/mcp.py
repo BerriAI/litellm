@@ -302,9 +302,13 @@ def _draining_sse_watcher(app: Callable[[Scope, Receive, Send], object]):
 
 @contextmanager
 def mcp_peer(
-    transport: Literal["http", "sse"] = "http", *, rich: bool = False, on_slow: Callable[[], None] | None = None
+    transport: Literal["http", "sse"] = "http",
+    *,
+    rich: bool = False,
+    on_slow: Callable[[], None] | None = None,
+    hosting: MCPServer | None = None,
 ) -> Iterator[McpPeer]:
-    service: Final = math_service(rich=rich, on_slow=on_slow)
+    service: Final = hosting if hosting is not None else math_service(rich=rich, on_slow=on_slow)
     security: Final = TransportSecuritySettings(enable_dns_rebinding_protection=False)
     app: Final = (
         _draining_sse_watcher(service.sse_app(transport_security=security))
