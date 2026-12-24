@@ -6,6 +6,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm.integrations.otel.mappers.utils import json_or_none
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.llms.anthropic.messages.stream_assembly import assemble_anthropic_sse_stream, is_raw_sse_stream
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import ResponseCompletedEvent, ResponseIncompleteEvent, ResponsesAPIResponse
@@ -30,7 +31,7 @@ class _AnthropicMessage(LiteLLMBaseModel):
 
 
 def request_input(data: Mapping[str, object]) -> str | None:
-    turns: Final = data.get("messages", data.get("input"))
+    turns: Final = logged_request_messages(data.get("messages", data.get("input")))
     if turns is None:
         return None
     return json_or_none((*_system_turns(data), *_user_turns(turns)), ensure_ascii=False)

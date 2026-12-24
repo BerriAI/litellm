@@ -21,6 +21,7 @@ use crate::cost::{self, AdjustedCost, RateCard};
 use litellm_callbacks_legacy_python::RustReceipt;
 
 pub(crate) use fetch::{CostMapSource, FetchPolicy, RustFetchFailed, RustFetched};
+pub(crate) use host::model_info;
 use live::LiveDict;
 pub(crate) use live::row_fields;
 pub(crate) use snapshot::CostSnapshot;

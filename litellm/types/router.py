@@ -44,7 +44,7 @@ from pydantic import (
 )
 from typing_extensions import Protocol, ReadOnly, Required, TypedDict, runtime_checkable
 
-from litellm._logging import verbose_logger
+from litellm._logging import verbose_logger, verbose_router_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias, normalize_drop_params
@@ -99,6 +99,7 @@ class FallbackSkipReason(str, enum.Enum):
     NOT_AUTHORIZED = "not_authorized"
     OVER_BUDGET = "over_budget"
     RATE_LIMITED = "rate_limited"
+    MODE_INCOMPATIBLE = "mode_incompatible"
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,6 +302,44 @@ def _whole_float_as_int(value: object) -> object:
     return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
+_WHOLE_NUMBER: Final = re.compile(r"[+-]?\d{1,19}")
+_ROUTER_INT_RANGE: Final = range(-(2**63), 2**63)
+
+
+def _whole_number(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and _WHOLE_NUMBER.fullmatch(value.strip()):
+        return int(value.strip())
+    return None
+
+
+def codex_priority_value(value: object) -> int | None:
+    number: Final = _whole_number(value)
+    return number if number is not None and number in _ROUTER_INT_RANGE else None
+
+
+@functools.lru_cache(maxsize=256)
+def _warn_ignored_codex_priority(shown: str) -> None:
+    verbose_router_logger.warning(
+        "model_info.codex_priority %s is not a whole number the router can hold, so it is ignored", shown
+    )
+
+
+def _codex_priority_or_none(value: object) -> int | None:
+    priority: Final = codex_priority_value(value)
+    if priority is None and value is not None:
+        _warn_ignored_codex_priority(repr(value)[:80])
+    return priority
+
+
+CodexPriority: TypeAlias = Annotated[int | None, BeforeValidator(_codex_priority_or_none)]
+
+
 def _reject_bool_keepalive_timeout(value: object) -> object:
     if isinstance(value, bool):
         raise ValueError(  # noqa: TRY004  # Pydantic BeforeValidator only converts ValueError to ValidationError
@@ -336,6 +375,7 @@ class ModelInfo(MirroredPricingParams):
     # admin-toggled pause flag; mirrors LiteLLM_ProxyModelTable.blocked
     blocked: bool | None = None
     discoverable: bool | None = None
+    codex_priority: CodexPriority = None
 
     access_windows: tuple[ModelAccessWindow, ...] | None = None
 
@@ -448,7 +488,7 @@ class CredentialLiteLLMParams(LiteLLMBaseModel):
     vertex_credentials: str | dict | None = None
     ## UNIFIED PROJECT/REGION ##
     region_name: str | None = None
-    workspace_id: str | None = None
+    workspace_id: str | None = Field(default=None, coerce_numbers_to_str=True)
 
     ## OBJECT STORAGE (files / batches) ##
     gcs_bucket_name: str | None = None
@@ -469,6 +509,7 @@ class CredentialLiteLLMParams(LiteLLMBaseModel):
     aws_session_tags: Sequence[AwsSessionTag] | None = None
     aws_bedrock_runtime_endpoint: str | None = None
     aws_bedrock_control_plane_endpoint: str | None = None
+    aws_bedrock_control_plane_regional_fallback: bool | None = None
     aws_bedrock_project_id: str | None = None
     s3_bucket_name: str | None = None
     s3_endpoint_url: str | None = None
@@ -482,6 +523,8 @@ class CredentialLiteLLMParams(LiteLLMBaseModel):
     bedrock_tags: list | None = None
     ## IBM WATSONX ##
     watsonx_region_name: str | None = None
+
+    anthropic_auth_type: Literal["api_key", "claude_subscription"] | None = None
 
     ## ANTHROPIC WORKLOAD IDENTITY FEDERATION ##
     # Without these, get_deployment_credentials_with_provider silently drops a
@@ -637,7 +680,9 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     timeout: float | str | httpx.Timeout | SDKTimeout | None = None  # if str, pass in as os.environ/
     # read timeout of a live stream, a faked stream takes the longer of this and timeout. If str, pass in as os.environ/
     stream_timeout: float | str | None = None
-    # time to first model output on async streams, excluding lifecycle and keepalive frames
+    # time to first model output, not counting lifecycle or keepalive frames. Router streams from completion,
+    # acompletion, atext_completion, anthropic_messages, aanthropic_messages and non-background aresponses honor it.
+    # Sync text_completion, sync responses, background aresponses and every other call ignore it
     stream_ttft_timeout: float | str | None = None
     keepalive_timeout: (
         Annotated[
@@ -1120,7 +1165,9 @@ class ModelGroupInfo(LiteLLMBaseModel):
     input_cost_per_pixel: float | None = None
     mode: (
         str
-        | Literal["chat", "embedding", "completion", "image_generation", "audio_transcription", "rerank", "moderations"]
+        | Literal[
+            "chat", "embedding", "completion", "image_generation", "audio_transcription", "rerank", "moderations", "ocr"
+        ]
         | None
     ) = Field(default="chat")
     tpm: int | None = None
@@ -1637,6 +1684,8 @@ def reject_server_owned_wif_fields(body: Mapping[str, object]) -> None:
 
 
 def server_owned_param_kind(param: str) -> str:
+    if param == "anthropic_auth_type":
+        return "Anthropic authentication"
     if param in _github_copilot_oauth_litellm_params:
         return "GitHub Copilot authentication"
     return "workload identity federation or OAuth token exchange"

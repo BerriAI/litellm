@@ -149,6 +149,14 @@ def fireworks_provider_headers_hidden_params(obj: object) -> Mapping[str, object
     return {"additional_headers": headers} if headers else {}
 
 
+class PricedAtStreamEnd:
+    """A translated stream whose cost and callback time are only known once it has been read."""
+
+
+class RouterWrappedStream:
+    """A translated stream the Router hands back inside ``HiddenParamsAsyncIteratorWrapper``, sharing its hidden params."""
+
+
 def recorded_model_prefix(obj: object) -> str | None:
     prefix: Final = (get_hidden_params(obj) or {}).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
     return prefix if isinstance(prefix, str) else None

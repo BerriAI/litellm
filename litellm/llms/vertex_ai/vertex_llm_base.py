@@ -5,6 +5,7 @@ Handles Authentication and generating request urls for Vertex AI and Google AI S
 """
 
 import asyncio
+import functools
 import json
 import os
 import re
@@ -28,6 +29,7 @@ from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES, VertexPartner
 
 from .common_utils import (
     all_gemini_url_modes,
+    containing_multi_region,
     get_gemini_url,
     get_vertex_base_model_name,
     get_vertex_base_url,
@@ -139,6 +141,16 @@ def _is_other_version_of_key_file(
     )
 
 
+@functools.lru_cache(maxsize=64)
+def _log_served_from_multi_region(model: str, vertex_region: str, multi_region: str) -> None:
+    verbose_logger.warning(
+        "Vertex AI model '%s' has no '%s' endpoint, so it is served from the '%s' multi-region.",
+        model,
+        vertex_region,
+        multi_region,
+    )
+
+
 class VertexBase:
     def __init__(self) -> None:
         super().__init__()
@@ -191,6 +203,10 @@ class VertexBase:
                 return supported_regions[0]
             # If user specified a region not supported by this model, override it
             if vertex_region not in supported_regions:
+                multi_region: Final = containing_multi_region(vertex_region)
+                if multi_region in supported_regions:
+                    _log_served_from_multi_region(model, vertex_region, multi_region)
+                    return multi_region
                 verbose_logger.warning(
                     "Vertex AI model '%s' does not support region '%s' (supported: %s). Routing to '%s'.",
                     model,
@@ -358,6 +374,19 @@ class VertexBase:
             raise ImportError(GOOGLE_IMPORT_ERROR_MESSAGE)
 
         return google_auth.default(scopes=scopes)
+
+    def default_credentials_project(self) -> str | None:
+        try:
+            from google.auth.exceptions import DefaultCredentialsError
+        except ImportError:
+            raise ImportError(GOOGLE_IMPORT_ERROR_MESSAGE)
+        try:
+            credentials, project = self._credentials_from_default_auth(
+                scopes=["https://www.googleapis.com/auth/cloud-platform"]
+            )
+        except DefaultCredentialsError:
+            return None
+        return project or credentials.quota_project_id
 
     def get_default_vertex_location(self) -> str:
         return "us-central1"

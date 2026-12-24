@@ -16,7 +16,8 @@ export const callbackSchema = (requiredFields: Readonly<Record<string, string>>)
 
 export type CallbackFormValues = z.input<ReturnType<typeof callbackSchema>>;
 
-export type AlertType = components["schemas"]["AlertType"];
+// Not in the published AlertType: the settings APIs take these two only while change requests are on.
+export type AlertType = components["schemas"]["AlertType"] | "agent_change_proposed" | "agent_change_decided";
 
 export const slackSchema = z.looseObject({ activeAlerts: z.custom<AlertType[]>() });
 

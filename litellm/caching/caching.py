@@ -35,6 +35,7 @@ from litellm.constants import (
     CALLER_MESSAGE_COUNT_KEY,
     EXACT_CACHE_NO_PARTITION,
     EXACT_CACHE_PARTITION_METADATA_KEY,
+    JWT_SESSION_KEY_PREFIX,
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     SEMANTIC_CACHE_POLICY_KEY,
 )
@@ -46,6 +47,7 @@ from litellm.litellm_core_utils.model_param_helper import (
     embeds_thought_signature_in_tool_call_id,
     peek_reasoning_summary_aliases,
 )
+from litellm.litellm_core_utils.per_call_pricing import unmarked_model_info
 from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs, has_request_items
 from litellm.types.caching import *
 from litellm.types.caching import CallerMessageCount
@@ -469,9 +471,15 @@ def kwargs_for_input(
 ) -> dict[str, object]:  # mutable-ok: spread as the cache key kwargs
     """The call kwargs narrowed to one input and the ``extra_body`` item written for it, so a cached embedding is only
     reused for the same input under the same item."""
+    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
     return {
         **kwargs,
         "input": input,
+        **(
+            {"litellm_params": {k: v for k, v in litellm_params.items() if k != "preset_cache_key"}}
+            if litellm_params is not None
+            else {}
+        ),
         **(
             {"extra_body": extra_body_for_inputs(kwargs["extra_body"], (input_index,))}
             if has_per_input_extra_body(kwargs)
@@ -684,7 +692,7 @@ class Cache:
                 embedding_timeout=semantic_cache_embedding_timeout,
             )
         elif type == LiteLLMCacheType.LOCAL:
-            self.cache = InMemoryCache()
+            self.cache = InMemoryCache.for_responses()
         elif type == LiteLLMCacheType.S3:
             self.cache = S3Cache(
                 s3_bucket_name=s3_bucket_name,
@@ -764,6 +772,7 @@ class Cache:
         "user_api_key_org_id",
     )
     _SEMANTIC_CACHE_END_USER_SCOPE_FIELD: Final = "user_api_key_end_user_id"
+    _PROXY_IDENTITY_STAMP_FIELD: Final = "user_api_key_hash"
 
     def _is_semantic_cache(self) -> bool:
         return self.type in (
@@ -809,16 +818,43 @@ class Cache:
         litellm_params: Final = cast(  # cast-ok: the request's untyped litellm_params dict, or empty
             Mapping[str, object], kwargs.get("litellm_params") or {}
         )
-        metadata_sources: Final = tuple(
-            cast(Mapping[str, object], source.get(key) or {})  # cast-ok: an untyped request metadata dict, or empty
-            for source in (kwargs, litellm_params)
-            for key in ("metadata", "litellm_metadata")
+        request_metadata: Final = self._metadata_buckets(kwargs)
+        metadata_sources: Final = (*request_metadata, *self._metadata_buckets(litellm_params))
+        proxy_stamp: Final = next(
+            (source for source in metadata_sources if self._PROXY_IDENTITY_STAMP_FIELD in source), None
         )
         scope_values: Final = (
-            (field, next((source[field] for source in metadata_sources if source.get(field) is not None), None))
+            (
+                field,
+                proxy_stamp[field]
+                if proxy_stamp is not None and field in proxy_stamp
+                else self._first_set_value(field, metadata_sources if proxy_stamp is None else request_metadata),
+            )
             for field in self._semantic_cache_scope_fields()
         )
-        return "".join(f"{field}: {value}" for field, value in scope_values if value is not None)
+        return "".join(
+            f"{field}: {self._semantic_cache_scope_value(field, value)}"
+            for field, value in scope_values
+            if value is not None
+        )
+
+    @staticmethod
+    def _semantic_cache_scope_value(field: str, value: object) -> object:
+        """A session key ends in a user id of any text, so it is quoted to keep it inside its own field."""
+        if field == "user_api_key" and isinstance(value, str) and value.startswith(f"{JWT_SESSION_KEY_PREFIX}-"):
+            return json.dumps(value)
+        return value
+
+    @staticmethod
+    def _metadata_buckets(source: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+        return tuple(
+            cast(Mapping[str, object], source.get(key) or {})  # cast-ok: an untyped request metadata dict, or empty
+            for key in ("metadata", "litellm_metadata")
+        )
+
+    @staticmethod
+    def _first_set_value(field: str, sources: Sequence[Mapping[str, object]]) -> object:
+        return next((source[field] for source in sources if source.get(field) is not None), None)
 
     def scoped_cache_key(self, cache_key: str, kwargs: Mapping[str, object]) -> str:
         """Place ``cache_key`` inside the exact-cache partition stamped on ``kwargs``.
@@ -946,7 +982,7 @@ class Cache:
             ),
         )
         metadata, litellm_metadata, params_metadata, params_litellm_metadata = metadata_sources
-        call_model_info: Final[object] = kwargs.get("model_info")
+        call_model_info: Final[object] = unmarked_model_info(kwargs.get("model_info"))
         routed_source: Final = next(
             (
                 source

@@ -60,6 +60,7 @@ class CostRequest:
     standard_built_in_tools_params: StandardBuiltInToolsParams | None
     litellm_logging_obj: LitellmLoggingObject | None
     service_tier: str | None
+    completion_window: str | None
     data_residency: str | None
     vertex_location: str | None
     response_api_base: str | None

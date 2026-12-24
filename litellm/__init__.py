@@ -58,6 +58,7 @@ import re
 from litellm.constants import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_FLUSH_INTERVAL_SECONDS,
+    DEFAULT_MODEL_COST_MAP_URL,
     ROUTER_MAX_FALLBACKS,
     DEFAULT_MAX_RETRIES,
     DEFAULT_REPLICATE_POLLING_RETRIES,
@@ -211,6 +212,7 @@ log_raw_request_response: bool = False
 log_client_error_tracebacks: bool = False
 log_auth_failure_key_identity: bool = False
 request_correlation_in_logs: bool = False
+strip_base64_files_from_logs: bool = False
 redact_messages_in_exceptions: Optional[bool] = False
 redact_user_api_key_info: Optional[bool] = False
 # When True (default — preserves historical behavior), the Router appends
@@ -433,7 +435,7 @@ aclient_session: Optional[Union[httpx.AsyncClient, DefaultAsyncHttpxClient]] = N
 model_fallbacks: Optional[List] = None  # Deprecated for 'litellm.fallbacks'
 model_cost_map_url: str = os.getenv(
     "LITELLM_MODEL_COST_MAP_URL",
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+    DEFAULT_MODEL_COST_MAP_URL,
 )
 blog_posts_url: str = os.getenv(
     "LITELLM_BLOG_POSTS_URL",
@@ -525,6 +527,9 @@ public_model_groups: Optional[List[str]] = None
 public_skills_index: bool = False
 public_agent_groups: Optional[List[str]] = None
 agent_search_embedding_model: Optional[str] = None
+beta_memory_features_enabled: bool = False
+memory_embedding_model: Optional[str] = None
+memory_s3_vector_index: Optional[str] = None
 mcp_tool_search: Optional[Mapping[str, object]] = None
 skill_search_embedding_model: Optional[str] = None
 # Supports both old format (Dict[str, str]) and new format (Dict[str, Dict[str, Any]])
@@ -736,6 +741,7 @@ qwen_ai_platform_models: Set[str] = set()
 moonshot_models: Set[str] = set()
 publicai_models: Set[str] = set()
 darkbloom_models: Set[str] = set()
+cysuo_models: Final[set[str]] = set()  # mutable-ok: price reloads update the provider registry in place
 openinfer_models: Final[Set[str]] = set()
 kyma_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 streamlake_models: Final[Set[str]] = set()
@@ -743,6 +749,7 @@ resetdata_models: Final[set[str]] = set()  # mutable-ok: populated when the shar
 wally_models: Final[Set[str]] = set()
 huawei_maas_models: Final[Set[str]] = set()
 lyceum_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+coreweave_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 zerogpu_models: Final[Set[str]] = set()
 v0_models: Set[str] = set()
 vispark_models: Final[Set[str]] = set()
@@ -785,6 +792,8 @@ eu_jev_models: Final[set[str]] = set()  # mutable-ok: populated when the shared 
 strands_decider_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 parallel_ai_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 empiriolabs_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+eevo_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+bivia_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 bedrock_mantle_models: Set[str] = set()
 anthropic_google_cloud_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 
@@ -929,6 +938,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "moonshot": moonshot_models,
             "publicai": publicai_models,
             "darkbloom": darkbloom_models,
+            "cysuo": cysuo_models,
             "openinfer": openinfer_models,
             "kyma": kyma_models,
             "streamlake": streamlake_models,
@@ -936,6 +946,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "wally": wally_models,
             "huawei_maas": huawei_maas_models,
             "lyceum": lyceum_models,
+            "coreweave": coreweave_models,
             "zerogpu": zerogpu_models,
             "v0": v0_models,
             "vispark": vispark_models,
@@ -976,6 +987,8 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "strands_decider": strands_decider_models,
             "parallel_ai": parallel_ai_models,
             "empiriolabs": empiriolabs_models,
+            "eevo": eevo_models,
+            "bivia": bivia_models,
             "bedrock_mantle": bedrock_mantle_models,
             "anthropic_google_cloud": anthropic_google_cloud_models,
         }
@@ -1275,6 +1288,7 @@ def _known_models() -> frozenset[str]:
         | moonshot_models
         | publicai_models
         | darkbloom_models
+        | cysuo_models
         | openinfer_models
         | kyma_models
         | streamlake_models
@@ -1282,6 +1296,7 @@ def _known_models() -> frozenset[str]:
         | wally_models
         | huawei_maas_models
         | lyceum_models
+        | coreweave_models
         | zerogpu_models
         | v0_models
         | vispark_models
@@ -1310,6 +1325,8 @@ def _known_models() -> frozenset[str]:
         | strands_decider_models
         | parallel_ai_models
         | empiriolabs_models
+        | eevo_models
+        | bivia_models
         | bedrock_mantle_models
         | anthropic_google_cloud_models
         | coralbricks_models
@@ -1426,6 +1443,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "moonshot": moonshot_models,
         "publicai": publicai_models,
         "darkbloom": darkbloom_models,
+        "cysuo": cysuo_models,
         "openinfer": openinfer_models,
         "kyma": kyma_models,
         "streamlake": streamlake_models,
@@ -1433,6 +1451,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "wally": wally_models,
         "huawei_maas": huawei_maas_models,
         "lyceum": lyceum_models,
+        "coreweave": coreweave_models,
         "zerogpu": zerogpu_models,
         "v0": v0_models,
         "vispark": vispark_models,
@@ -1472,6 +1491,8 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "strands_decider": strands_decider_models,
         "parallel_ai": parallel_ai_models,
         "empiriolabs": empiriolabs_models,
+        "eevo": eevo_models,
+        "bivia": bivia_models,
         "bedrock_mantle": bedrock_mantle_models,
         "anthropic_google_cloud": anthropic_google_cloud_models,
     }
@@ -1955,6 +1976,9 @@ if TYPE_CHECKING:
     from .llms.gemini.decisions.transformation import (
         GeminiDecisionsConfig as GeminiDecisionsConfig,
     )
+    from .llms.vertex_ai.decisions.transformation import (
+        VertexAIDecisionsConfig as VertexAIDecisionsConfig,
+    )
     from .llms.nace.decisions.transformation import (
         NaceDecisionsConfig as NaceDecisionsConfig,
     )
@@ -1999,6 +2023,12 @@ if TYPE_CHECKING:
     )
     from .llms.bespoke.decisions.transformation import (
         BespokeDecisionsConfig as BespokeDecisionsConfig,
+    )
+    from .llms.eevo.decisions.transformation import (
+        EevoDecisionsConfig as EevoDecisionsConfig,
+    )
+    from .llms.bivia.decisions.transformation import (
+        BiviaDecisionsConfig as BiviaDecisionsConfig,
     )
     from .llms.empiriolabs.decisions.transformation import (
         EmpirioLabsDecisionsConfig as EmpirioLabsDecisionsConfig,
