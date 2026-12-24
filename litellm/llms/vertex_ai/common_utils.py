@@ -20,6 +20,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.cost.row_configs import with_row_configs
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.fallback_generalizations import match_fill_missing_generalizations
@@ -156,6 +157,21 @@ def gemini_row_flag(model: str, key: GeminiRowFlag, *, custom_llm_provider: str 
     # Rows without the flag, and models not in the cost map, keep the behavior their name implies.
     is_gemini_3_or_newer: Final = VertexGeminiConfig.is_gemini_3_or_newer(model)
     return not is_gemini_3_or_newer if key == "gemini_supports_penalty_parameters" else is_gemini_3_or_newer
+
+
+def vertex_ai_keeps_speaker_labels_with_custom_vocabulary(model: str) -> bool:
+    """Whether the model's cost map row says Vertex returns speaker labels once customVocabulary is set."""
+    name: Final = model.rsplit("/", 1)[-1]
+    catalog: Final = cast(  # cast-ok: the published catalog contains model rows
+        Mapping[str, Mapping[str, object]], model_cost_table.published()
+    )
+    return any(
+        with_row_configs(
+            row, registered=row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset()
+        ).get("vertex_ai_supports_speaker_labels_with_custom_vocabulary")
+        is True
+        for row in (catalog.get(candidate, {}) for candidate in (f"vertex_ai/{name}", name))
+    )
 
 
 def gemini_takes_speech_metadata(model: str, custom_llm_provider: str | None, drop_params: bool) -> bool:

@@ -16,7 +16,7 @@ from litellm.proxy.management_helpers.audit_logs import (
     track_audit_task,
 )
 from litellm.proxy.mcp_server.db import ServerChange, decrypt_credentials
-from litellm.proxy.mcp_server.role_view import NEVER, server_for_role
+from litellm.proxy.mcp_server.role_view import NEVER, server_shown
 from litellm.types.mcp_server.mcp_toolset import MCPToolset
 
 _STAMPED: Final = frozenset({"updated_at", "updated_by"})
@@ -106,7 +106,8 @@ def audit_mcp_toolset_change(
 
 
 def _server_values(server: LiteLLM_MCPServerTable) -> Mapping[str, object]:
-    shown: Final = server_for_role(server, frozenset({Permission.MCP_SERVER_CONFIG_READ}))
+    # Read as a role reads it, so that an address saved as a name is left out of the entry too.
+    shown: Final = server_shown(server, frozenset({Permission.MCP_SERVER_READ, Permission.MCP_SERVER_CONFIG_READ}))
     values: Final = shown.model_dump(mode="json", exclude=_UNRECORDED, exclude_none=True)
     return {name: value for name, value in values.items() if name != "mcp_info" or value}
 

@@ -58,6 +58,7 @@ import re
 from litellm.constants import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_FLUSH_INTERVAL_SECONDS,
+    DEFAULT_MODEL_COST_MAP_URL,
     ROUTER_MAX_FALLBACKS,
     DEFAULT_MAX_RETRIES,
     DEFAULT_REPLICATE_POLLING_RETRIES,
@@ -434,7 +435,7 @@ aclient_session: Optional[Union[httpx.AsyncClient, DefaultAsyncHttpxClient]] = N
 model_fallbacks: Optional[List] = None  # Deprecated for 'litellm.fallbacks'
 model_cost_map_url: str = os.getenv(
     "LITELLM_MODEL_COST_MAP_URL",
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+    DEFAULT_MODEL_COST_MAP_URL,
 )
 blog_posts_url: str = os.getenv(
     "LITELLM_BLOG_POSTS_URL",
@@ -740,6 +741,7 @@ qwen_ai_platform_models: Set[str] = set()
 moonshot_models: Set[str] = set()
 publicai_models: Set[str] = set()
 darkbloom_models: Set[str] = set()
+cysuo_models: Final[set[str]] = set()  # mutable-ok: price reloads update the provider registry in place
 openinfer_models: Final[Set[str]] = set()
 kyma_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 streamlake_models: Final[Set[str]] = set()
@@ -747,6 +749,7 @@ resetdata_models: Final[set[str]] = set()  # mutable-ok: populated when the shar
 wally_models: Final[Set[str]] = set()
 huawei_maas_models: Final[Set[str]] = set()
 lyceum_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+coreweave_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 zerogpu_models: Final[Set[str]] = set()
 v0_models: Set[str] = set()
 vispark_models: Final[Set[str]] = set()
@@ -935,6 +938,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "moonshot": moonshot_models,
             "publicai": publicai_models,
             "darkbloom": darkbloom_models,
+            "cysuo": cysuo_models,
             "openinfer": openinfer_models,
             "kyma": kyma_models,
             "streamlake": streamlake_models,
@@ -942,6 +946,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "wally": wally_models,
             "huawei_maas": huawei_maas_models,
             "lyceum": lyceum_models,
+            "coreweave": coreweave_models,
             "zerogpu": zerogpu_models,
             "v0": v0_models,
             "vispark": vispark_models,
@@ -1283,6 +1288,7 @@ def _known_models() -> frozenset[str]:
         | moonshot_models
         | publicai_models
         | darkbloom_models
+        | cysuo_models
         | openinfer_models
         | kyma_models
         | streamlake_models
@@ -1290,6 +1296,7 @@ def _known_models() -> frozenset[str]:
         | wally_models
         | huawei_maas_models
         | lyceum_models
+        | coreweave_models
         | zerogpu_models
         | v0_models
         | vispark_models
@@ -1436,6 +1443,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "moonshot": moonshot_models,
         "publicai": publicai_models,
         "darkbloom": darkbloom_models,
+        "cysuo": cysuo_models,
         "openinfer": openinfer_models,
         "kyma": kyma_models,
         "streamlake": streamlake_models,
@@ -1443,6 +1451,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "wally": wally_models,
         "huawei_maas": huawei_maas_models,
         "lyceum": lyceum_models,
+        "coreweave": coreweave_models,
         "zerogpu": zerogpu_models,
         "v0": v0_models,
         "vispark": vispark_models,

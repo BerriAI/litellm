@@ -1,7 +1,7 @@
 """/v1/memory content operations shared by REST and the native MCP tools."""
 
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
@@ -238,7 +238,7 @@ async def _check_agent(auth: UserAPIKeyAuth, configured: bool) -> None:
             raise HTTPException(403, "Agent memory is unavailable.")
 
 
-async def store_for(auth: UserAPIKeyAuth) -> "MemoryStore":
+async def store_for(auth: UserAPIKeyAuth, headers: Mapping[str, str] | None = None) -> "MemoryStore":
     from litellm.proxy import proxy_server
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 
@@ -256,14 +256,20 @@ async def store_for(auth: UserAPIKeyAuth) -> "MemoryStore":
         auth=caller,
         config_agent=configured,
         encode=router_embedder(
-            router, model, caller, proxy_server.proxy_logging_obj, check_model=_embedding_check(caller, router, model)
+            router,
+            model,
+            caller,
+            proxy_server.proxy_logging_obj,
+            check_model=_embedding_check(caller, router, model, headers or {}),
         )
         if model and router
         else None,
     )
 
 
-def _embedding_check(auth: UserAPIKeyAuth, router: "Router", configured: str) -> Callable[[str], Awaitable[None]]:
+def _embedding_check(
+    auth: UserAPIKeyAuth, router: "Router", configured: str, headers: Mapping[str, str]
+) -> Callable[[str], Awaitable[None]]:
     """Memory routes skip the inference checks, so run them for the paid embedding call they make."""
     from litellm.llms.anthropic.messages.caller_model_checks import (
         caller_can_call_model,
@@ -271,13 +277,32 @@ def _embedding_check(auth: UserAPIKeyAuth, router: "Router", configured: str) ->
         caller_within_model_rate_limit,
     )
     from litellm.proxy import proxy_server
+    from litellm.proxy.auth.auth_checks import required_customer_header_names
     from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook, replacement_model_allowed
 
     embedding_caller: Final = auth.model_copy(update={"request_route": "/v1/embeddings"})
 
+    async def memory_request() -> Mapping[str, object]:
+        # The embeddings route requires customer headers and a user field, so the memory request supplies those
+        # and nothing else: its other headers (tags, a customer id, a trace id) are not part of the embedding call.
+        # Memory routes are not held to a trace requirement, so the embedding they make gets its own trace.
+        required: Final = frozenset(
+            name.lower()
+            for name in await required_customer_header_names(
+                embedding_caller, proxy_server.prisma_client, proxy_server.user_api_key_cache
+            )
+        )
+        sent: Final = tuple((name.lower(), value) for name, value in headers.items() if value.strip())
+        return {
+            "headers": {
+                **{name: value for name, value in reversed(sent) if name in required},
+                "x-litellm-trace-id": str(uuid.uuid4()),
+            },
+            "user_api_key_end_user_id": auth.end_user_id or "",
+        }
+
     async def allowed(model: str) -> bool:
-        # Memory routes are not held to a team's trace requirement, so the embedding they make gets its own trace.
-        if await caller_can_call_model(embedding_caller, model, router, parent_trace_id=str(uuid.uuid4())) != "allowed":
+        if await caller_can_call_model(embedding_caller, model, router, await memory_request()) != "allowed":
             return False
         if await caller_within_model_budget(embedding_caller, model) != "allowed":
             return False

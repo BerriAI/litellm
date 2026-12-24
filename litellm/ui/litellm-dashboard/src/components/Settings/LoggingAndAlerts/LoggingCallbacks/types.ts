@@ -1,3 +1,7 @@
+import type { AlertType } from "./schema";
+
+export type SlackWebhook = string | readonly string[];
+
 export interface AlertingObject {
   name: string;
   // Backend distinguishes success vs failure callback registrations
@@ -18,4 +22,11 @@ export interface AlertingVariables {
   LANGFUSE_SECRET_KEY: string | null;
   LANGFUSE_HOST: string | null;
   OPENMETER_API_KEY: string | null;
+}
+
+export interface AlertingDestinationRow {
+  name: string;
+  variables: Record<string, string | null>;
+  active_alerts?: AlertType[];
+  alerts_to_webhook?: Record<string, SlackWebhook>;
 }

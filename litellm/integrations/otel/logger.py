@@ -36,6 +36,7 @@ from litellm.integrations.otel.model.baggage import promoted_baggage
 from litellm.integrations.otel.model.config import (
     DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS,
     ExcludedServicesScope,
+    ExporterOwner,
     OpenTelemetryV2Config,
     excluded_db_systems_from,
     is_otel_v2_enabled,
@@ -65,6 +66,7 @@ from litellm.integrations.otel.model.utils import as_str_mapping, to_ns
 from litellm.integrations.otel.plumbing.context import (
     active_phase,
     active_phase_span,
+    destination_backends,
     inbound_user_id,
     is_recordable_span,
     mcp_message_transport_span,
@@ -595,7 +597,11 @@ class OpenTelemetryV2(CustomLogger):
         rejected at the gate or blocked by a pre-call guardrail before any upstream
         call — so there is nothing to record and no phantom span.
         """
-        call: Final = LLMCallEvent.from_dict(kwargs)
+        call: Final = LLMCallEvent.from_dict(
+            kwargs,
+            langfuse_defaults="langfuse" in self.config.mapper_names
+            or ExporterOwner.LANGFUSE_OTEL in destination_backends(),
+        )
         call_id: Final = call.call_id
         # ``pop`` is the dedup: this method runs from both the success and failure
         # paths, and whichever fires first removes the carrier and closes the span.
