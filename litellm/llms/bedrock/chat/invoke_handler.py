@@ -665,6 +665,7 @@ class AWSEventStreamDecoder:
         self._thinking_content_block_index: int | None = None
         self._provider_reasoning_tokens: int | None = None
         self._llama_prompt_tokens: int | None = None
+        self._streamed_content_length = 0
 
     def check_empty_tool_call_args(self) -> bool:
         """
@@ -710,6 +711,7 @@ class AWSEventStreamDecoder:
 
         thinking_blocks_list: Final[list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]] = []
         _thinking_block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock | None = None
+        starts_block: Final = self._thinking_content_block_index != content_block_index
         index: Final = self._thinking_block_index_for(content_block_index)
 
         if "text" in thinking_block:
@@ -726,7 +728,14 @@ class AWSEventStreamDecoder:
                 index=index,
             )
         if _thinking_block is not None:
-            thinking_blocks_list.append(_thinking_block)
+            # A thinking block is signed over the text written before it, so a block
+            # that follows text carries the length of that text on its first fragment.
+            if not (starts_block and self._streamed_content_length):
+                thinking_blocks_list.append(_thinking_block)
+            elif _thinking_block["type"] == "thinking":
+                thinking_blocks_list.append({**_thinking_block, "text_offset": self._streamed_content_length})
+            else:
+                thinking_blocks_list.append({**_thinking_block, "text_offset": self._streamed_content_length})
         return thinking_blocks_list
 
     def _initialize_converse_response_id(self, chunk_data: dict):
@@ -914,6 +923,7 @@ class AWSEventStreamDecoder:
                 )
             if thinking_blocks:
                 self._thinking_ran = True
+            self._streamed_content_length += len(text)
 
             trace: Final = chunk_data.get("trace")
             carries_message_content: Final = bool(trace) or any(

@@ -7578,3 +7578,71 @@ def test_bedrock_converse_claude_without_an_effort_gets_no_output_config(
     )
 
     assert "output_config" not in openai_request
+
+
+_INTERLEAVED_ANTHROPIC_TURN: Final = (
+    {"type": "thinking", "thinking": "t0", "signature": "s0"},
+    {"type": "text", "text": "Plan"},
+    {"type": "thinking", "thinking": "t1", "signature": "s1"},
+    {"type": "text", "text": "Answer"},
+    {"type": "redacted_thinking", "data": "cmVkYWN0ZWQ="},
+    {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}},
+)
+
+
+def test_request_marks_thinking_written_after_text_so_converse_gets_the_written_order():
+    messages: Final = LiteLLMAnthropicMessagesAdapter().translate_anthropic_messages_to_openai(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": list(_INTERLEAVED_ANTHROPIC_TURN)},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18C"}]},
+        ]
+    )
+    assistant: Final = next(message for message in messages if message["role"] == "assistant")
+    assert [block.get("text_offset") for block in assistant["thinking_blocks"]] == [None, 4, 10]
+
+    converse: Final = _bedrock_converse_messages_pt(messages, "us.anthropic.claude-opus-5-6", "bedrock_converse")
+    assert [next(iter(block)) for block in converse[1]["content"]] == [
+        "reasoningContent",
+        "text",
+        "reasoningContent",
+        "text",
+        "reasoningContent",
+        "toolUse",
+    ]
+
+
+def test_response_puts_thinking_back_where_text_offset_says():
+    response: Final = ModelResponse(
+        choices=[
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "PlanAnswer",
+                    "thinking_blocks": [
+                        {"type": "thinking", "thinking": "t0", "signature": "s0"},
+                        {"type": "thinking", "thinking": "t1", "signature": "s1", "text_offset": 4},
+                        {"type": "redacted_thinking", "data": "cmVkYWN0ZWQ=", "text_offset": 10},
+                    ],
+                    "tool_calls": [
+                        {"id": "toolu_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+                    ],
+                },
+            }
+        ],
+        usage=Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+    )
+    result: Final = LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(response)
+    assert [
+        {key: value for key, value in block.items() if key in ("type", "text", "thinking", "signature", "data")}
+        for block in result["content"]
+    ] == [
+        {"type": "thinking", "thinking": "t0", "signature": "s0"},
+        {"type": "text", "text": "Plan"},
+        {"type": "thinking", "thinking": "t1", "signature": "s1"},
+        {"type": "text", "text": "Answer"},
+        {"type": "redacted_thinking", "data": "cmVkYWN0ZWQ="},
+        {"type": "tool_use"},
+    ]

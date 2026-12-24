@@ -53206,6 +53206,10 @@
               "title": "Index",
               "type": "integer"
             },
+            "text_offset": {
+              "title": "Text Offset",
+              "type": "integer"
+            },
             "type": {
               "const": "redacted_thinking",
               "title": "Type",
@@ -53322,6 +53326,10 @@
                 }
               ],
               "title": "Signature"
+            },
+            "text_offset": {
+              "title": "Text Offset",
+              "type": "integer"
             },
             "thinking": {
               "title": "Thinking",
