@@ -66,6 +66,7 @@ _COLD_STORAGE_SIGN_IN_WAIT_SECONDS: Final = 30.0
 _MAX_LOGS_HELD_FOR_RETRY: Final = 1_000
 _MAX_RETRY_AGE_SECONDS: Final = 3600.0
 _MAX_FAILED_UPLOADS_IN_A_ROW: Final = 3
+_MAX_RETRY_WAIT_SECONDS: Final = 300.0
 _cold_storage_sign_in_wait_left: Final[ContextVar[float]] = ContextVar("azure_storage_cold_storage_sign_in_wait_left")
 
 
@@ -379,8 +380,10 @@ class AzureBlobStorageLogger(CustomBatchLogger):
     async def async_send_batch(self):
         """Uploads every queued log. The ones whose upload failed stay at the front of the queue, and raising makes
         `CustomBatchLogger.flush_queue` keep them for the next flush. A flush stops after a few failed uploads in a
-        row and a failed log waits twice as long before each retry, so an outage costs a few requests per flush. New
-        logs are tried before retried ones, and only the newest logs are held, so memory stays bounded. A failed
+        row and a failed log waits twice as long before each retry, up to five minutes, so an outage costs a few
+        requests per flush. New logs are tried before retried ones, and only the newest logs are held, so memory
+        stays bounded. With an account key every log was always tried at least once, so there the flush goes on
+        while more logs are untried than can be held. A failed
         Entra ID sign-in is asked for once and fails the whole batch"""
         if not self.log_queue:
             verbose_logger.exception("Datadog: log_queue does not exist")
@@ -405,7 +408,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         )
         attempts: Final[list[AzureStorageLogQueueItem | None]] = []  # mutable-ok: uploads stop early, one at a time
         for item in due:
-            if len(attempts) >= _MAX_FAILED_UPLOADS_IN_A_ROW and None not in attempts[-_MAX_FAILED_UPLOADS_IN_A_ROW:]:
+            if self._flush_stops(attempts[-_MAX_FAILED_UPLOADS_IN_A_ROW:], untried=len(due) - len(attempts)):
                 break
             attempts.append(await self._upload_or_keep(item))
         failed: Final = tuple(item for item in attempts if item is not None)
@@ -422,6 +425,11 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         raise RuntimeError(
             f"{len(failed)} uploads failed, {len(batch) - len(attempts) + len(retried)} logs stay queued"
         )
+
+    def _flush_stops(self, last_attempts: Sequence[AzureStorageLogQueueItem | None], untried: int) -> bool:
+        storage_is_failing: Final = len(last_attempts) == _MAX_FAILED_UPLOADS_IN_A_ROW and None not in last_attempts
+        untried_logs_fit: Final = untried <= _MAX_LOGS_HELD_FOR_RETRY
+        return storage_is_failing and (untried_logs_fit or not self.azure_storage_account_key)
 
     def _hold(self, batch_size: int, held: Sequence[AzureStorageLogQueueItem]) -> None:
         self.log_queue[:batch_size] = held[-_MAX_LOGS_HELD_FOR_RETRY:]
@@ -446,7 +454,9 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         except Exception:  # noqa: BLE001  # whatever failed the upload, the log is kept for the next flush
             now: Final = self._clock()
             first_failed_at: Final = now if item.first_failed_at is None else item.first_failed_at
-            retry_at: Final = min(2 * now - first_failed_at, first_failed_at + _MAX_RETRY_AGE_SECONDS)
+            retry_at: Final = min(
+                2 * now - first_failed_at, now + _MAX_RETRY_WAIT_SECONDS, first_failed_at + _MAX_RETRY_AGE_SECONDS
+            )
             return replace(attempt, first_failed_at=first_failed_at, retry_at=retry_at)
         return None
 
