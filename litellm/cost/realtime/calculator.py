@@ -18,7 +18,7 @@ from litellm.constants import (
 )
 from litellm.cost.shared.model_info import lookup_model_info_or_none as _lookup_model_info_or_none
 from litellm.cost.shared.model_info import model_info_for_cost as _cost_map_model_info
-from litellm.cost.shared.model_resolution import cost_map_entry_prices_anything
+from litellm.cost.shared.model_resolution import cost_map_entry_prices_anything, raw_cost_map_entry
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.response_usage import attribute_value as _attribute_value
 from litellm.cost.shared.response_usage import get_usage_object
@@ -891,7 +891,7 @@ def _prices_as_its_cost_map_row(info: ModelInfo | None, custom_llm_provider: str
     the call's provider. A deployment's own rates laid over that row, or a row of another provider, are not."""
     if info is None:
         return True
-    declared: Final = cast("Mapping[str, object] | None", litellm.model_cost.get(info["key"]))  # pyright: ignore[reportUnknownMemberType]  # the cost map is an untyped dict
+    declared: Final = raw_cost_map_entry(info["key"])
     return (
         declared is not None
         and declared.get("litellm_provider") == custom_llm_provider
