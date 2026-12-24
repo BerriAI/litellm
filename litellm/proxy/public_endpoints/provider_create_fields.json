@@ -1731,6 +1731,16 @@
         "field_type": "password",
         "options": null,
         "default_value": null
+      },
+      {
+        "key": "github_copilot_host",
+        "label": "GitHub host",
+        "placeholder": "github.com",
+        "tooltip": "Leave empty for github.com. For GHE.com data residency enter your SUBDOMAIN.ghe.com host",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
       }
     ],
     "default_model_placeholder": "gpt-3.5-turbo"
@@ -4092,6 +4102,24 @@
       }
     ],
     "default_model_placeholder": "gpt-3.5-turbo"
+  },
+  {
+    "provider": "ZOOM_AI",
+    "provider_display_name": "Zoom AI Services",
+    "litellm_provider": "zoom_ai",
+    "credential_fields": [
+      {
+        "key": "api_key",
+        "label": "Zoom AI Services API Key",
+        "placeholder": null,
+        "tooltip": "Get your credentials at https://www.zoom.ai/. Supports Zoom Scribe Fast on /v1/audio/transcriptions.",
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "zoom_ai/zoom-scribe-en"
   },
   {
     "provider": "CURSOR",

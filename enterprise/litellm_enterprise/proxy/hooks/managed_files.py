@@ -25,6 +25,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 from fastapi import HTTPException
+from litellm_enterprise.proxy.common_utils.check_batch_cost import UNPOLLED_BATCH_STATUSES
 from openai import APIConnectionError, AsyncOpenAI
 from openai.types.file_deleted import FileDeleted
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
@@ -41,6 +42,7 @@ from litellm.constants import (
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     MAX_FILE_LIST_LIMIT,
     PENDING_RESPONSE_STATUSES,
+    UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
 )
 from litellm.files.types import FileRetrieveCallOptions, FileRetrieveProvider
 from litellm.integrations.custom_logger import CustomLogger
@@ -52,6 +54,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     extract_file_metadata,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import gemini_files_api_tool_uri
+from litellm.llms.base_llm.batches.transformation import BATCH_OUTPUT_URI_HIDDEN_PARAM
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
 from litellm.llms.base_llm.files.transformation import BaseFileEndpoints
 from litellm.llms.base_llm.managed_resources.isolation import (
@@ -78,6 +81,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     FILE_LIST_CONTINUATION_CHUNK_SIZE,
     _is_base64_encoded_unified_file_id,
     apply_unified_file_ids,
+    batch_response_from_stored_file_object,
     canonical_provider_file_id,
     decode_model_from_file_id,
     ensure_batch_response_managed_file_ids,
@@ -148,6 +152,15 @@ else:
     PrismaClient = Any
 
 
+def _status_would_hide_batch_from_cost_poller(request_metadata: object, batch: LiteLLMBatch) -> bool:
+    metadata: Final = as_str_mapping(request_metadata)
+    return (
+        metadata is not None
+        and metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is True
+        and batch.status in UNPOLLED_BATCH_STATUSES
+    )
+
+
 def _sanitized_parse_error(e: Exception) -> str:
     return (
         str(e.errors(include_input=False, include_url=False, include_context=False))
@@ -162,7 +175,7 @@ def _decode_json_blob(blob: object) -> object:
 
 def _parse_managed_batch_row(row: "PrismaManagedObjectRow") -> Optional[LiteLLMBatch]:
     try:
-        batch_obj: Final = LiteLLMBatch.model_validate(_decode_json_blob(row.file_object))
+        batch_obj: Final = batch_response_from_stored_file_object(_decode_json_blob(row.file_object))
     except Exception as e:
         verbose_logger.warning(f"Failed to parse batch object {row.unified_object_id}: {_sanitized_parse_error(e)}")
         return None
@@ -520,23 +533,46 @@ def _without_model_output(
     )
 
 
-def _with_model_id(
+_CREATION_FIELDS: Final = ("model_id", BATCH_OUTPUT_URI_HIDDEN_PARAM)
+
+
+def _with_creation_fields(
     file_object: LiteLLMBatch | LiteLLMFineTuningJob | ResponsesAPIResponse,
-    model_id: str | None,
+    creation_fields: Mapping[str, str],
 ) -> LiteLLMBatch | LiteLLMFineTuningJob | ResponsesAPIResponse:
-    return file_object if model_id is None else file_object.model_copy(update={"model_id": model_id})
+    return file_object.model_copy(update=dict(creation_fields)) if creation_fields else file_object
 
 
-async def _stored_model_id(managed_object_table: _ManagedObjectTableActions, unified_object_id: str) -> str | None:
+def _given_creation_fields(model_id: str | None, output_uri: str | None) -> Mapping[str, str]:
+    return MappingProxyType(
+        {
+            field: value
+            for field, value in zip(_CREATION_FIELDS, (model_id, output_uri), strict=True)
+            if value is not None
+        }
+    )
+
+
+async def _stored_creation_fields(
+    managed_object_table: _ManagedObjectTableActions, unified_object_id: str
+) -> Mapping[str, str]:
     row: Final = await managed_object_table.find_first(where={"unified_object_id": unified_object_id})
     if row is None:
-        return None
+        return MappingProxyType({})
     try:
         parsed: Final = _JSON_VALUE_ADAPTER.validate_python(_decode_json_blob(row.file_object))
     except (json.JSONDecodeError, ValidationError):
-        return None
-    model_id: Final = parsed.get("model_id") if isinstance(parsed, dict) else None
-    return model_id if isinstance(model_id, str) and model_id else None
+        return MappingProxyType({})
+    if not isinstance(parsed, dict):
+        return MappingProxyType({})
+    return MappingProxyType(
+        {field: value for field in _CREATION_FIELDS if isinstance(value := parsed.get(field), str) and value}
+    )
+
+
+def _created_output_uri(response_hidden_params: Mapping[str, object]) -> str | None:
+    output_uri: Final = response_hidden_params.get(BATCH_OUTPUT_URI_HIDDEN_PARAM)
+    return output_uri if isinstance(output_uri, str) and output_uri else None
 
 
 def _storage_metadata_of(file_object: OpenAIFileObject | None) -> Mapping[str, str]:
@@ -707,6 +743,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         create_if_missing: bool = True,
         batch_processed: bool = False,
         creating_model_id: str | None = None,
+        keep_stored_status: bool = False,
+        creating_output_uri: str | None = None,
     ) -> None:
         """Persist a managed object row, caching it and upserting it in the DB.
 
@@ -715,7 +753,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         unmanaged batch stores as unified_object_id says nothing about which deployment
         made it, and the cost poller needs that deployment to read the result back. A
         later observe of the row (create_if_missing=False) keeps the stored value rather
-        than overwriting it with whichever deployment served the retrieve.
+        than overwriting it with whichever deployment served the retrieve. creating_output_uri,
+        the output location the create sent to the provider, is kept the same way, so the
+        poller judges whether it can read the result by where the create wrote it.
 
         persist_attribution is set only by the batch and background response creates,
         the callers that can speak for the creator; it gates the api_key, request_tags, and,
@@ -735,18 +775,22 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         batch_processed is set by callers that have already billed the batch
         themselves, so CheckBatchCost skips the row instead of billing it twice.
         It is written only in the upsert create branch.
+
+        keep_stored_status leaves the status column alone on update while file_object
+        still takes the new status, for an ended batch the cost poller has yet to bill,
+        since the poll query skips rows whose status column says the batch ended.
         """
         verbose_logger.info(f"Storing LiteLLM Managed {file_purpose} object with id={unified_object_id} in cache")
         managed_database: Final = _managed_database(self.prisma_client)
         managed_object_table: Final = managed_database.litellm_managedobjecttable
-        preserved_model_id: Final = (
-            creating_model_id
-            if creating_model_id is not None or create_if_missing
-            else await _stored_model_id(
+        creation_fields: Final = (
+            _given_creation_fields(creating_model_id, creating_output_uri)
+            if creating_model_id is not None or creating_output_uri is not None or create_if_missing
+            else await _stored_creation_fields(
                 _writer_database(managed_database).litellm_managedobjecttable, unified_object_id
             )
         )
-        stored_object: Final = _with_model_id(_without_model_output(file_object), preserved_model_id)
+        stored_object: Final = _with_creation_fields(_without_model_output(file_object), creation_fields)
         litellm_managed_object = LiteLLM_ManagedObjectTable(
             unified_object_id=unified_object_id,
             model_object_id=model_object_id,
@@ -775,7 +819,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         # FIX: Update status and file_object on every operation to keep state in sync
         update_columns: Final = {
             "file_object": postgres_storable_json(stored_object),
-            "status": file_object.status,
+            **({} if keep_stored_status else {"status": file_object.status}),
             "updated_by": user_api_key_dict.user_id,
         }
         if not create_if_missing:
@@ -2178,7 +2222,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                             owner=user_api_key_dict,
                             litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
                         )
-            request_metadata: Final = data.get("litellm_metadata")
+            request_metadata: Final = cast(object, data.get("litellm_metadata"))
+            keep_stored_status: Final = _status_would_hide_batch_from_cost_poller(request_metadata, response)
             await self.store_unified_object_id(
                 unified_object_id=response.id,
                 file_object=response,
@@ -2186,10 +2231,14 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 model_object_id=original_response_id,
                 file_purpose="batch",
                 user_api_key_dict=user_api_key_dict,
-                request_tags=request_tags_from_metadata(request_metadata if isinstance(request_metadata, dict) else {}),
+                request_tags=request_tags_from_metadata(
+                    request_metadata if isinstance(request_metadata, dict) else {}
+                ),
                 persist_attribution=is_batch_create,
                 create_if_missing=is_batch_create,
                 creating_model_id=model_id if is_batch_create else None,
+                keep_stored_status=keep_stored_status,
+                creating_output_uri=_created_output_uri(response_hidden_params) if is_batch_create else None,
             )
             if not is_batch_create:
                 await self.store_batch_output_file_ownership(

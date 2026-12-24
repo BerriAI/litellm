@@ -50,6 +50,9 @@ class ManagedObjectRow(Protocol):
     def status(self) -> str | None: ...
 
     @property
+    def batch_processed(self) -> bool: ...
+
+    @property
     def file_object(self) -> object: ...
 
     @property

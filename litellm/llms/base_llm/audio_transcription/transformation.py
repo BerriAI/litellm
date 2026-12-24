@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
@@ -98,6 +99,14 @@ class BaseAudioTranscriptionConfig(BaseConfig, ABC):
             "AudioTranscriptionConfig does not need a response transformation for audio transcription models"
         )
 
+    def transform_audio_transcription_response_for_request(
+        self,
+        model: str,
+        raw_response: httpx.Response,
+        optional_params: Mapping[str, object],
+    ) -> TranscriptionResponse:
+        return self.transform_audio_transcription_response(raw_response=raw_response)
+
     def transform_request(
         self,
         model: str,
@@ -143,7 +152,7 @@ class BaseAudioTranscriptionConfig(BaseConfig, ABC):
         provider_specific_params: Final = {}
         for key, value in optional_params.items():
             # Skip None values
-            if value is None:
+            if value is None or not isinstance(key, str):
                 continue
 
             # Skip excluded parameters

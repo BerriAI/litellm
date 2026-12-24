@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.responses.utils import responses_api_response_typed_where_valid
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
     ResponseCompletedEvent,
@@ -86,7 +87,8 @@ class OpenRouterResponsesAPIConfig(OpenAIResponsesAPIConfig):
 
     @staticmethod
     def _set_provider_reported_cost(response: ResponsesAPIResponse) -> None:
-        cost: Final = response.usage.cost if response.usage is not None else None
+        usage: Final = responses_api_response_typed_where_valid(response).usage
+        cost: Final = usage.cost if usage is not None else None
         if cost is None:
             return
         additional_headers: Final = TypeAdapter(dict[str, object]).validate_python(

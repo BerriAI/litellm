@@ -182,7 +182,7 @@ class PatternMatchRouter:
 
     @staticmethod
     def set_deployment_model_name(
-        matched_pattern: Match,
+        matched_pattern: Match[str],
         litellm_deployment_litellm_model: str,
     ) -> str:
         """

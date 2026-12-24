@@ -14,9 +14,11 @@ Pattern Overview:
 
 import json
 import sys
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableSequence, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import reduce
 from itertools import chain, groupby, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast, overload, runtime_checkable
@@ -26,16 +28,32 @@ from typing_extensions import assert_never
 
 from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import GuardrailRaisedException
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, is_undecodable_json_object, loads_json_object
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    is_undecodable_json_object,
+    loads_json_object,
+)
 from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH, truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+from litellm.llms.anthropic.common_utils import (
+    claude_code_billing_header_text,
+)
 from litellm.llms.anthropic.pass_through.adapters.transformation import (
     LiteLLMAnthropicMessagesAdapter,
+    is_anthropic_web_search_tool,
     is_provider_native_tool_dict,
 )
+from litellm.llms.anthropic.pass_through.convertible_blocks import tool_result_text_part
+from litellm.llms.anthropic.pass_through.deferred_tools import client_tool_search_name, is_deferred
 from litellm.llms.anthropic.pass_through.stream_assembly import (
     build_complete_streaming_response,
     build_usage_only_response_from_chunks,
+)
+from litellm.llms.anthropic.pass_through.utils import (
+    has_valid_role,
+    message_fields,
+    reject_messages_that_are_not_objects,
 )
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
@@ -43,6 +61,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     StreamTransformSink,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    anthropic_mcp_server_name,
     anthropic_tool_name,
     anthropic_tool_names,
     effective_scan_only_tool_results_for_guardrail,
@@ -214,9 +233,36 @@ class _ToolCallShape:
     arguments: str
 
 
-def _is_client_tool_use(block: Mapping[str, object]) -> bool:
+def _is_web_search_tool(tool: object) -> bool:
+    fields: Final = as_str_mapping(tool)
+    return fields is not None and is_anthropic_web_search_tool(fields)
+
+
+def _with_web_search_tools(
+    tools: Sequence[object], translated_tools: Sequence[ChatCompletionToolParam]
+) -> Sequence[ChatCompletionToolParam]:
+    """
+    The request's tools as a guardrail sees them: each web search tool as the caller sent it, at its
+    position in the request, among the translated tools. The OpenAI translation carries web search as
+    `web_search_options` rather than as a tool, so it is absent from `translated_tools`.
+    """
+    web_search_tools: Final = [
+        cast(ChatCompletionToolParam, tool)  # cast-ok: hosted tools reach guardrails in Anthropic format
+        for tool in tools
+        if _is_web_search_tool(tool)
+    ]
+    if not web_search_tools:
+        return translated_tools
+    if len(translated_tools) != len(tools) - len(web_search_tools):
+        return [*translated_tools, *web_search_tools]
+    translated: Final = iter(translated_tools)
+    web_search: Final = iter(web_search_tools)
+    return [next(web_search) if _is_web_search_tool(tool) else next(translated) for tool in tools]
+
+
+def _is_scannable_tool_use(block: Mapping[str, object]) -> bool:
     return (
-        block.get("type") == "tool_use"
+        block.get("type") in _TOOL_CALL_BLOCK_TYPES
         and isinstance(block.get("id"), str)
         and isinstance(block.get("name"), str)
         and isinstance(block.get("input"), dict)
@@ -277,12 +323,185 @@ def _with_original_name(tool: ChatCompletionToolParam, original_names: Mapping[s
     return {**tool, "function": {**function, "name": original}}
 
 
-def _write_back_system_block(system: object, block_idx: int, response: str) -> None:
-    if not isinstance(system, list):
+def _converted_tool(
+    anthropic_config: AnthropicConfig, tool: ChatCompletionToolParam, original_names: Mapping[str, str]
+) -> AllAnthropicToolsValues | None:
+    if _is_web_search_tool(tool):
+        return cast(AllAnthropicToolsValues, tool)  # cast-ok: shown to the guardrail in Anthropic format
+    return anthropic_config.map_tool_helper(_with_original_name(tool, original_names))[0]
+
+
+def _converted_tools(
+    tools: Sequence[ChatCompletionToolParam], original_names: Mapping[str, str]
+) -> tuple[AllAnthropicToolsValues, ...]:
+    anthropic_config: Final = AnthropicConfig()
+    converted: Final = (_converted_tool(anthropic_config, tool, original_names) for tool in tools)
+    return tuple(tool for tool in converted if tool is not None)
+
+
+def _is_hidden_from_guardrail(tool: object) -> bool:
+    fields: Final = as_str_mapping(tool)
+    return fields is not None and is_provider_native_tool_dict(fields)
+
+
+def _is_openai_format_tool(tool: object) -> bool:
+    fields: Final = as_str_mapping(tool)
+    return fields is not None and fields.get("type") == "function" and "function" in fields
+
+
+def _is_deferred_tool(tool: object) -> bool:
+    fields: Final = as_str_mapping(tool)
+    return fields is not None and fields.get("defer_loading") is True
+
+
+def _deferred_tool_names(tools: Iterable[object]) -> frozenset[str]:
+    names: Final = (
+        (as_str_mapping(tool) or {}).get("name") for tool in tools if is_deferred(as_str_mapping(tool) or {})
+    )
+    return frozenset(name for name in names if isinstance(name, str))
+
+
+def _with_request_deferral(tool: AllAnthropicToolsValues, deferred_names: frozenset[str]) -> AllAnthropicToolsValues:
+    name: Final = (as_str_mapping(tool) or {}).get("name")
+    if not isinstance(name, str) or name not in deferred_names:
+        return tool
+    return cast(AllAnthropicToolsValues, {**tool, "defer_loading": True})  # cast-ok: same tool, one more field
+
+
+def _without_deferral(tool: object) -> object:
+    fields: Final = as_str_mapping(tool)
+    if fields is None:
+        return tool
+    return {key: value for key, value in fields.items() if key != "defer_loading"}
+
+
+def _loaded_up_front(tools: Sequence[object], removed_tool_search: bool) -> Sequence[object]:
+    """
+    Deferred tools load only through the tool search tool, and Anthropic rejects a request whose tools
+    are all deferred, so when a guardrail removed the search tool or every tool that was not deferred,
+    the ones it kept are sent without `defer_loading`.
+    """
+    if not tools or not (removed_tool_search or all(map(_is_deferred_tool, tools))):
+        return tools
+    return tuple(map(_without_deferral, tools))
+
+
+def _as_sent_by_fingerprint(
+    shown_tools: Sequence[object], shown_fingerprints: Sequence[str], returned_counts: Mapping[str, int]
+) -> Mapping[str, Iterator[object]]:
+    """
+    The caller's tools the guardrail returned unchanged, keyed by what the guardrail was shown.
+    When it returned fewer of an identical-looking group than it was shown, the last ones are kept.
+    """
+    if len(shown_tools) != len(shown_fingerprints):
+        return {}
+    by_fingerprint: Final[dict[str, list[object]]] = {}  # mutable-ok: built here, read-only to the caller
+    for tool, fingerprint in zip(shown_tools, shown_fingerprints):
+        if not _is_openai_format_tool(tool):
+            by_fingerprint.setdefault(fingerprint, []).append(tool)
+    return {
+        fingerprint: iter(tools[max(0, len(tools) - returned_counts.get(fingerprint, 0)) :])
+        for fingerprint, tools in by_fingerprint.items()
+    }
+
+
+_NOT_AS_SENT: Final = object()
+
+
+def _tools_after_guardrail(
+    request_tools: Sequence[object],
+    shown_fingerprints: Sequence[str],
+    returned_tools: Iterable[ChatCompletionToolParam],
+    original_names: Mapping[str, str],
+) -> list[object]:  # mutable-ok: becomes the request body's tools
+    """
+    The guardrail's tools in the order it returned them: a tool it left alone as the caller sent it,
+    any other converted to Anthropic format and still deferred if the caller deferred a tool of that
+    name. Tools it was never shown go first.
+    """
+    never_shown: Final = tuple(tool for tool in request_tools if _is_hidden_from_guardrail(tool))
+    shown: Final = tuple(tool for tool in request_tools if not _is_hidden_from_guardrail(tool))
+    returned: Final = tuple(returned_tools)
+    returned_fingerprints: Final = tuple(map(stream_item_fingerprint, returned))
+    as_sent: Final = _as_sent_by_fingerprint(shown, shown_fingerprints, Counter(returned_fingerprints))
+    anthropic_config: Final = AnthropicConfig()
+    deferred_names: Final = _deferred_tool_names(shown)
+    matched: Final = tuple(
+        next(as_sent.get(fingerprint, iter(())), _NOT_AS_SENT) for fingerprint in returned_fingerprints
+    )
+    converted: Final = tuple(
+        _converted_tool(anthropic_config, returned_tool, original_names) if original is _NOT_AS_SENT else None
+        for returned_tool, original in zip(returned, matched)
+    )
+    kept: Final = tuple(
+        tool
+        for tool in (
+            (None if changed is None else _with_request_deferral(changed, deferred_names))
+            if original is _NOT_AS_SENT
+            else original
+            for changed, original in zip(converted, matched)
+        )
+        if tool is not None
+    )
+    all_as_sent: Final = _NOT_AS_SENT not in matched
+    removed_tool_search: Final = client_tool_search_name(shown) is not None and client_tool_search_name(kept) is None
+    if not all_as_sent:
+        return list(_loaded_up_front((*never_shown, *kept), removed_tool_search))
+    return [
+        *never_shown,
+        *(_loaded_up_front(kept, removed_tool_search) if len(returned) < len(shown) else kept),
+    ]
+
+
+def _scanned_system_text_block_indexes(system: object) -> tuple[int, ...]:
+    blocks: Final = as_object_list(system)
+    if blocks is None:
+        return ()
+    first_scanned: Final = 0 if claude_code_billing_header_text(system, only_claude_code_fields=True) is None else 1
+    return tuple(
+        idx
+        for idx, block in enumerate(blocks)
+        if idx >= first_scanned and (mapping := as_str_mapping(block)) is not None and mapping.get("type") == "text"
+    )
+
+
+def _write_back_system_block(system: object, scanned_indexes: tuple[int, ...], block_idx: int, response: str) -> None:
+    blocks: Final = as_object_list(system)
+    if blocks is None or block_idx >= len(scanned_indexes):
         return
-    text_blocks: Final = tuple(block for block in system if isinstance(block, dict) and block.get("type") == "text")
-    if block_idx < len(text_blocks):
-        text_blocks[block_idx]["text"] = response
+    block: Final = blocks[scanned_indexes[block_idx]]
+    if isinstance(block, dict):
+        block["text"] = response
+
+
+def _claude_code_billing_header_only(system: object) -> str | Sequence[object] | None:
+    billing_header: Final = claude_code_billing_header_text(system, only_claude_code_fields=True)
+    blocks: Final = as_object_list(system)
+    if billing_header is None:
+        return None
+    return billing_header if blocks is None else blocks[:1]
+
+
+def _system_string_after_guardrail(
+    system: str, guardrail_response: str
+) -> str | list[dict[str, str]]:  # mutable-ok: API message payload
+    billing_header: Final = claude_code_billing_header_text(system, only_claude_code_fields=True)
+    if billing_header is None:
+        return guardrail_response
+    if not guardrail_response.strip():
+        return billing_header
+    return [{"type": "text", "text": billing_header}, {"type": "text", "text": guardrail_response}]
+
+
+def _string_system_keeping_billing_header(
+    system: object, converted_rows: Sequence[Mapping[str, object] | None]
+) -> str | list[dict[str, str]] | None:  # mutable-ok: API message payload
+    if not isinstance(system, str) or claude_code_billing_header_text(system) is None:
+        return None
+    contents: Final = tuple(row["content"] for row in converted_rows if row is not None)
+    if len(contents) != 1 or not isinstance(only_content := contents[0], str):
+        return None
+    return _system_string_after_guardrail(system, only_content)
 
 
 def _write_back_message_text(message: _WritableMessage, target: MessageTextTarget, response: str) -> None:
@@ -306,6 +525,31 @@ def _write_back_message_text(message: _WritableMessage, target: MessageTextTarge
             assert_never(target)
 
 
+def _mcp_tool_result_texts(block: Mapping[str, object]) -> tuple[tuple[int | None, str], ...]:
+    content: Final = block.get("content")
+    if isinstance(content, str):
+        return ((None, content),) if content else ()
+    return tuple(
+        (nested_idx, text)
+        for nested_idx, text in enumerate(map(tool_result_text_part, list_field(block, "content")))
+        if text
+    )
+
+
+def _write_back_mcp_tool_result_text(block: _WritableMessage, nested_idx: int | None, response: str) -> None:
+    content: Final = block.get("content")
+    if nested_idx is None:
+        if isinstance(content, str):
+            block["content"] = response  # rebind-ok: the mcp_tool_result block is the client-visible object rewritten
+        return
+    nested: Final = list_field(block, "content")
+    text_block: Final = nested[nested_idx] if nested_idx < len(nested) else None
+    if isinstance(text_block, dict):
+        text_block["text"] = response
+
+
+_TOOL_RESULT_BLOCK_TYPES: Final = frozenset({"tool_result", "mcp_tool_result"})
+_TOOL_CALL_BLOCK_TYPES: Final = frozenset({"tool_use", "mcp_tool_use"})
 _TOOL_USE_INPUT_ADAPTER: Final = TypeAdapter(dict[str, object])
 _RELEASED_TOOL_USE_STOP: Final = (
     b"event: message_delta\n"
@@ -389,6 +633,38 @@ def _sse_stop_reason(data_line: str) -> object:
 def _mapping_type(value: object) -> object:
     mapping: Final = as_str_mapping(value)
     return mapping.get("type") if mapping is not None else None
+
+
+def _with_valid_roles_only(request: Mapping[str, object]) -> Mapping[str, object]:
+    messages: Final = request.get("messages")
+    if not isinstance(messages, list):
+        return {**request}
+    kept: Final = [
+        message
+        for message in cast(Sequence[object], messages)  # cast-ok: untrusted client payload
+        if has_valid_role(message)
+    ]
+    return {**request, "messages": kept}
+
+
+def _without_content(message: object) -> object:
+    mapping: Final = message_fields(message)
+    return message if mapping is None else {**mapping, "content": ""}
+
+
+def _with_messages_without_valid_role_restored(rewritten: Sequence[object], original: object) -> Sequence[object]:
+    if not isinstance(original, list):
+        return rewritten
+    without_valid_role: Final = tuple(
+        (index, _without_content(message))
+        for index, message in enumerate(cast(Sequence[object], original))  # cast-ok: untrusted client payload
+        if not has_valid_role(message)
+    )
+    return reduce(
+        lambda messages, entry: (*messages[: entry[0]], entry[1], *messages[entry[0] :]),
+        without_valid_role,
+        tuple(rewritten),
+    )
 
 
 class AnthropicMessagesHandler(BaseTranslation):
@@ -634,8 +910,14 @@ class AnthropicMessagesHandler(BaseTranslation):
         (
             chat_completion_compatible_request,
             _tool_name_mapping,
-        ) = LiteLLMAnthropicMessagesAdapter(keep_cache_control=keep_cache_control).translate_anthropic_to_openai(
-            anthropic_message_request=cast(AnthropicMessagesRequest, data.copy()),
+        ) = LiteLLMAnthropicMessagesAdapter(
+            keep_cache_control=keep_cache_control,
+            only_claude_code_billing_fields=True,
+        ).translate_anthropic_to_openai(
+            anthropic_message_request=cast(
+                AnthropicMessagesRequest,
+                _with_valid_roles_only(cast(Mapping[str, object], data)),  # cast-ok: Anthropic request body
+            ),
             preserve_midturn_system=True,
         )
         return chat_completion_compatible_request
@@ -678,6 +960,9 @@ class AnthropicMessagesHandler(BaseTranslation):
         translation_source: Final = {key: value for key, value in data.items() if key != "system"}
         request_fields: Final = _as_str_mapping(data)
         request_model: Final = request_fields.get("model")
+        reject_messages_that_are_not_objects(
+            list_field(request_fields, "messages"), request_model if isinstance(request_model, str) else ""
+        )
         keep_cache_control: Final = self._serves_cache_control(
             request_model if isinstance(request_model, str) else "", get_request_team_id(request_fields)
         )
@@ -712,7 +997,10 @@ class AnthropicMessagesHandler(BaseTranslation):
             if scan_only_tool_results
             else [
                 tool
-                for tool in chat_completion_compatible_request.get("tools", [])
+                for tool in _with_web_search_tools(
+                    list_field(cast(Mapping[str, object], data), "tools"),  # cast-ok: Anthropic request body
+                    chat_completion_compatible_request.get("tools", []),
+                )
                 if not is_provider_native_tool_dict(tool)
             ]
         )
@@ -752,6 +1040,10 @@ class AnthropicMessagesHandler(BaseTranslation):
                 inputs["tool_calls"] = tool_calls_to_check
             if tools_to_check:
                 inputs["tools"] = tools_to_check
+            request_tools_as_sent: Final = tuple(data.get("tools") or ())
+            shown_tool_fingerprints: Final = (
+                () if scan_only_tool_results else tuple(map(stream_item_fingerprint, tools_to_check))
+            )
             original_structured_messages: Final = structured_messages
             if structured_messages:
                 inputs["structured_messages"] = structured_messages
@@ -772,27 +1064,19 @@ class AnthropicMessagesHandler(BaseTranslation):
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
             guardrailed_tools: Final = guardrailed_inputs.get("tools")
             if guardrailed_tools is not None:
-                # Convert tools back from OpenAI format to Anthropic format
-                anthropic_config: Final = AnthropicConfig()
-                anthropic_tools: Final[list[AllAnthropicToolsValues]] = []
-                for tool in guardrailed_tools:
-                    converted_tool, mcp_server = anthropic_config.map_tool_helper(
-                        _with_original_name(tool, original_tool_names.declared)
-                    )
-                    if converted_tool is not None:
-                        anthropic_tools.append(converted_tool)
-                    # Note: MCP servers are handled separately in the main transformation
                 data["tools"] = (
                     merge_returned_tools_into_request_tools(
                         request_tools=data.get("tools"),
-                        returned_tools=anthropic_tools,
+                        returned_tools=_converted_tools(guardrailed_tools, original_tool_names.declared),
                         tool_name=anthropic_tool_name,
                     )
                     if scan_only_tool_results
-                    else [
-                        *(tool for tool in data.get("tools") or [] if is_provider_native_tool_dict(tool)),
-                        *anthropic_tools,
-                    ]
+                    else _tools_after_guardrail(
+                        request_tools=request_tools_as_sent,
+                        shown_fingerprints=shown_tool_fingerprints,
+                        returned_tools=guardrailed_tools,
+                        original_names=original_tool_names.declared,
+                    )
                 )
 
             guardrailed_structured_messages: Final = guardrailed_inputs.get("structured_messages")
@@ -906,7 +1190,8 @@ class AnthropicMessagesHandler(BaseTranslation):
         include_existing_system: bool,
     ) -> None:
         """Deliver leading system rows through Anthropic's top-level system param, which rejects them in messages."""
-        existing: Final = data.get("system") if include_existing_system else None
+        system: Final = data.get("system")
+        existing: Final = system if include_existing_system else _claude_code_billing_header_only(system)
         existing_blocks: Final[list[object]] = (  # mutable-ok: API message payload
             [{"type": "text", "text": existing}]
             if isinstance(existing, str) and existing
@@ -919,6 +1204,12 @@ class AnthropicMessagesHandler(BaseTranslation):
             for message in leading_systems
             if isinstance(message, dict)
         )
+        string_system: Final = (
+            None if include_existing_system else _string_system_keeping_billing_header(system, converted_rows)
+        )
+        if string_system is not None:
+            data["system"] = string_system  # rebind-ok: write-back mutates the request payload in place
+            return
         folded: Final[list[object]] = existing_blocks + [  # mutable-ok: API message payload
             block
             for row in converted_rows
@@ -1006,6 +1297,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                         messages=[run[index] for index in group],
                         model=model,
                         llm_provider="anthropic",
+                        rewrites_tool_use_ids=False,
                     )
                 )
 
@@ -1055,7 +1347,12 @@ class AnthropicMessagesHandler(BaseTranslation):
             cast(Sequence[object], converted),  # cast-ok: Anthropic message payload
             original_tool_names,
         )
-        data["messages"] = converted
+        data["messages"] = list(
+            _with_messages_without_valid_role_restored(
+                cast(Sequence[object], converted),  # cast-ok: Anthropic message payload
+                cast(Mapping[str, object], data).get("messages"),  # cast-ok: Anthropic request body
+            )
+        )
 
     @staticmethod
     def _extract_midturn_system_text(
@@ -1083,9 +1380,12 @@ class AnthropicMessagesHandler(BaseTranslation):
         )
 
     def extract_request_tool_names(self, data: Mapping[str, object]) -> list[str]:
-        """Extract every tool name in an Anthropic messages request: tools[].name, plus
-        tools[].function.name for OpenAI-format tools the bridge forwards verbatim."""
-        return [name for tool in list_field(data, "tools") for name in anthropic_tool_names(tool)]
+        """Extract every tool name in an Anthropic messages request: tools[].name,
+        tools[].function.name for OpenAI-format tools the bridge forwards verbatim, and
+        mcp_servers[].name, which the Responses bridge sends as the MCP tool's server_label."""
+        tool_names: Final = chain.from_iterable(map(anthropic_tool_names, list_field(data, "tools")))
+        server_names: Final = (name for name in map(anthropic_mcp_server_name, list_field(data, "mcp_servers")) if name)
+        return [*tool_names, *server_names]
 
     @classmethod
     def _extract_input_text_and_images(
@@ -1134,7 +1434,8 @@ class AnthropicMessagesHandler(BaseTranslation):
             else tuple(
                 (content_idx, content_item)
                 for content_idx, content_item in enumerate(content)
-                if isinstance(content_item, dict) and _is_client_tool_use(content_item)
+                if isinstance(content_item, dict)
+                and _is_scannable_tool_use(cast(Mapping[str, object], content_item))  # cast-ok: a content block
             )
         )
         return ExtractedInput(
@@ -1158,7 +1459,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         skip_tool_message: bool,
         scan_only_tool_results: bool = False,
     ) -> ExtractedInput:
-        if content_item.get("type") == "tool_result":
+        if content_item.get("type") in _TOOL_RESULT_BLOCK_TYPES:
             if skip_tool_message:
                 return EMPTY_EXTRACTED_INPUT
             return cls._extract_tool_result(content_item=content_item, msg_idx=msg_idx, content_idx=content_idx)
@@ -1241,13 +1542,14 @@ class AnthropicMessagesHandler(BaseTranslation):
         """
         raw_messages: Final = data.get("messages")
         messages: Final[Sequence[_WritableMessage]] = raw_messages if isinstance(raw_messages, list) else ()
+        system_block_indexes: Final = _scanned_system_text_block_indexes(data.get("system"))
         for item, guardrail_response in zip(scanned, responses):
             match item.target:
                 case SystemStringTarget():
-                    if isinstance(data.get("system"), str):
-                        data["system"] = guardrail_response
+                    if isinstance(system := data.get("system"), str):
+                        data["system"] = _system_string_after_guardrail(system, guardrail_response)
                 case SystemBlockTextTarget(block_idx=block_idx):
-                    _write_back_system_block(data.get("system"), block_idx, guardrail_response)
+                    _write_back_system_block(data.get("system"), system_block_indexes, block_idx, guardrail_response)
                 case (
                     MessageContentTarget()
                     | ContentBlockTextTarget()
@@ -1536,7 +1838,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                 continue
             block_type, block_dict = fields
 
-            if block_type in ["text", "tool_use"]:
+            if block_type in ("text", "tool_use", "mcp_tool_use", "mcp_tool_result"):
                 self._extract_output_text_and_images(
                     content_block=block_dict,
                     content_idx=content_idx,
@@ -1947,8 +2249,13 @@ class AnthropicMessagesHandler(BaseTranslation):
                 texts_to_check.append(content_text)
                 task_mappings.append((content_idx, None))
 
+        elif content_type == "mcp_tool_result":
+            nested_texts: Final = _mcp_tool_result_texts(content_block)
+            texts_to_check.extend(text for _, text in nested_texts)
+            task_mappings.extend((content_idx, nested_idx) for nested_idx, _ in nested_texts)
+
         # Extract tool calls
-        elif content_type == "tool_use" and isinstance(content_block, dict):
+        elif content_type in _TOOL_CALL_BLOCK_TYPES and isinstance(content_block, dict):
             tool_call: Final = AnthropicConfig.convert_tool_use_to_openai_format(
                 anthropic_tool_content=content_block,
                 index=content_idx,
@@ -1997,6 +2304,8 @@ class AnthropicMessagesHandler(BaseTranslation):
                 block = _as_writable(content_block)
                 if block.get("type") == "text":
                     block["text"] = guardrail_response
+                elif block.get("type") == "mcp_tool_result":
+                    _write_back_mcp_tool_result_text(block, mapping[1], guardrail_response)
             elif hasattr(content_block, "type") and getattr(content_block, "type", None) == "text":
                 # Update Pydantic object's text attribute
                 if isinstance(content_block, _TextAttrBlock):

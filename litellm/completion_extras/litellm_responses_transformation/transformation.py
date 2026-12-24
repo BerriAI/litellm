@@ -52,7 +52,13 @@ from litellm.responses.sse_output_recovery import (
     record_output_item_chunk,
     record_output_text_chunk,
 )
-from litellm.responses.utils import ResponsesAPIRequestUtils, normalize_responses_api_stream_options
+from litellm.responses.utils import (
+    FillsMissingUsageCounts,
+    ResponseAPILoggingUtils,
+    ResponsesAPIRequestUtils,
+    normalize_responses_api_stream_options,
+    responses_api_response_typed_where_valid,
+)
 from litellm.types.llms.openai import (
     ChatCompletionAnnotation,
     ChatCompletionReasoningItem,
@@ -280,6 +286,46 @@ def _drops_audio_input(model: str, litellm_params: Mapping[str, object]) -> bool
     if not (litellm_params.get("drop_params") or litellm.drop_params):
         return False
     return not _supports_audio_input(model, litellm_params)
+
+
+_UNFINISHED_RUN_STATUSES: Final = frozenset({"queued", "in_progress"})
+
+
+def requests_background_run(params: Mapping[str, object]) -> bool:
+    extra_body: Final = as_str_mapping(params.get("extra_body")) or {}
+    return any(
+        value is not None and value is not False for value in (params.get("background"), extra_body.get("background"))
+    )
+
+
+def without_background(
+    optional_params: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    kept: Final = {key: value for key, value in optional_params.items() if key != "background"}
+    extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
+    if extra_body is None or "background" not in extra_body:
+        return kept
+    return {**kept, "extra_body": {key: value for key, value in extra_body.items() if key != "background"}}
+
+
+def unretrievable_background_run(
+    model: str, custom_llm_provider: str | None, *, started: bool = False
+) -> litellm.UnsupportedParamsError:
+    outcome: Final = (
+        "The provider started a background run and answered with a response id"
+        if started
+        else "Unless the call streams live, a background run answers with a response id"
+    )
+    return litellm.UnsupportedParamsError(
+        model=model,
+        llm_provider=custom_llm_provider,
+        message=(
+            f"LiteLLM does not support parameters: ['background'], for model={model} outside the Responses API. "
+            f"{outcome} that only the Responses API can retrieve. "
+            "To drop it, pass `additional_drop_params=['background']`, set `litellm.drop_params=True`, "
+            "or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+        ),
+    )
 
 
 def responses_provider_metadata(response_fields: Mapping[str, object] | None) -> Mapping[str, object]:
@@ -577,6 +623,7 @@ _TOOL_ARGUMENTS_DELTA_EVENTS: Final = (
     ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA.value,
     ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DELTA.value,
 )
+_USAGE_BEARING_EVENT_TYPES: Final = ("response.completed", "response.incomplete")
 
 
 _STREAM_ITEM: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
@@ -1116,31 +1163,23 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         }
                     )
             elif role == "tool":
-                # Convert tool message to function call output format
-                # The Responses API expects 'output' to be a list with input_text/input_image types
-                # Using list format for consistency across text and multimodal content
-                tool_output: list[dict[str, object]]
+                tool_output: str | list[dict[str, object]]
                 if content is None:
-                    tool_output = []
-                elif isinstance(content, str):
-                    # Convert string to list with input_text
-                    tool_output = [{"type": "input_text", "text": content}]
+                    tool_output = ""
                 elif isinstance(content, list):
-                    # Transform list content to Responses API format
                     tool_output = self._convert_content_to_responses_format(
                         content,
-                        "user",  # Use "user" role to get input_* types
+                        "user",
                         drop_params=drop_params,
                     )
                 else:
-                    # Fallback: convert unexpected types to input_text
-                    tool_output = [{"type": "input_text", "text": str(content)}]
+                    tool_output = content if isinstance(content, str) else str(content)
                 if tool_call_id in custom_tool_call_ids:
                     input_items.append(
                         ResponseCustomToolCallOutputParam(
                             type="custom_tool_call_output",
                             call_id=tool_call_id,
-                            output=content if isinstance(content, str) else tool_output,
+                            output=tool_output,
                         )
                     )
                 else:
@@ -1397,6 +1436,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         # Ensure stream is properly set in the request
         if stream:
             responses_api_request["stream"] = True
+            litellm_logging_obj.record_responses_stream_bridged_to_chat()
 
         # Convert back to responses API format for the actual request
 
@@ -1690,12 +1730,30 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         keeps_every_reasoning_item: bool = False,
     ) -> "ModelResponse":
         """Transform Responses API response to chat completion response"""
-        from litellm.responses.utils import ResponseAPILoggingUtils
-        from litellm.types.llms.openai import ResponsesAPIResponse
-
         if not isinstance(raw_response, ResponsesAPIResponse):
             raise ValueError(f"Unexpected response type: {type(raw_response)}")
+        return self._chat_response(
+            model=model,
+            raw_response=responses_api_response_typed_where_valid(raw_response),
+            model_response=model_response,
+            logging_obj=logging_obj,
+            request_data=cast("Mapping[str, object]", request_data),  # cast-ok: request_data is untyped
+            optional_params=cast("Mapping[str, object]", optional_params),  # cast-ok: optional_params is untyped
+            litellm_params=cast("Mapping[str, object]", litellm_params),  # cast-ok: litellm_params is untyped
+            keeps_every_reasoning_item=keeps_every_reasoning_item,
+        )
 
+    def _chat_response(
+        self,
+        model: str,
+        raw_response: ResponsesAPIResponse,
+        model_response: "ModelResponse",
+        logging_obj: "LiteLLMLoggingObj",
+        request_data: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        keeps_every_reasoning_item: bool,
+    ) -> "ModelResponse":
         if raw_response.error is not None:
             raise ValueError(f"Error in response: {raw_response.error}")
 
@@ -1716,9 +1774,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         choices: Final = self._convert_response_output_to_choices(
             output_items=output_items,
             handle_raw_dict_callback=self._handle_raw_dict_response_item,
-            structured_output=is_structured_output_request(
-                cast("Mapping[str, object]", optional_params)  # cast-ok: optional_params is an untyped dict
-            ),
+            structured_output=is_structured_output_request(optional_params),
             keeps_every_reasoning_item=keeps_every_reasoning_item,
         )
 
@@ -1727,6 +1783,12 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         )
 
         if len(choices) == 0 and not response_is_incomplete:
+            if raw_response.status in _UNFINISHED_RUN_STATUSES and requests_background_run(request_data):
+                raise unretrievable_background_run(
+                    model,
+                    _served_provider(litellm_params),
+                    started=True,
+                )
             raise ValueError(f"Unknown items in responses API response: {output_items}")
 
         if response_is_incomplete:
@@ -2174,6 +2236,9 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         streams_reasoning_signatures: bool = False,
     ):
         super().__init__(streaming_response, sync_stream, json_mode)
+        self._usage_counts_filler: Final = (
+            streaming_response if isinstance(streaming_response, FillsMissingUsageCounts) else None
+        )
         self._streams_reasoning_signatures: Final = streams_reasoning_signatures
         self._chat_completion_id: str | None = None
         self._served_service_tier: str | None = None
@@ -2191,9 +2256,6 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         if isinstance(str_line, BaseModel):
             return self.chunk_parser(str_line.model_dump())
 
-        if not str_line or str_line.startswith("event:"):
-            # ignore.
-            return GenericStreamingChunk(text="", tool_use=None, is_finished=False, finish_reason="", usage=None)
         index: Final = str_line.find("data:")
         if index != -1:
             str_line = str_line[index + 5 :]
@@ -2423,7 +2485,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                         )
                     ]
                 )
-        elif event_type in ("response.completed", "response.incomplete"):
+        elif event_type in _USAGE_BEARING_EVENT_TYPES:
             response_data: Final = parsed_chunk.get("response", {})
             output_items: Final = response_data.get("output", []) if response_data else []
 
@@ -2499,38 +2561,53 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             ModelResponseStream: OpenAI-formatted streaming chunk
         """
         verbose_logger.debug("Chat provider: transform_streaming_response called with chunk: %s", chunk)
-        self._remember_served_service_tier(chunk)
+        event: Final = self._with_missing_usage_counts_filled(chunk)
+        self._remember_served_service_tier(event)
         reasoning_chunk: Final = (
-            _reasoning_done_stream_chunk(chunk, self._summary_streamed_outputs)
+            _reasoning_done_stream_chunk(event, self._summary_streamed_outputs)
             if self._streams_reasoning_signatures
             else None
         )
-        output_index: Final = _stream_output_index(chunk) or 0
+        output_index: Final = _stream_output_index(event) or 0
         unstreamed_tool_arguments: Final = (
-            _complete_tool_arguments(chunk)
+            _complete_tool_arguments(event)
             if output_index in self._tool_call_index_map and output_index not in self._tool_arguments_streamed_outputs
             else None
         )
         translated: Final = (
             self._empty_content_chunk()
-            if self._is_text_delta_after_structured_answer(chunk)
+            if self._is_text_delta_after_structured_answer(event)
             else reasoning_chunk
             if reasoning_chunk is not None
             else _tool_arguments_stream_chunk(unstreamed_tool_arguments, self._tool_call_index_map[output_index])
             if unstreamed_tool_arguments
             else OpenAiResponsesToChatCompletionStreamIterator.translate_responses_chunk_to_openai_stream(
-                chunk,
+                event,
                 tool_call_index_map=self._tool_call_index_map,
                 reasoning_summary_streamed=bool(self._summary_streamed_outputs),
             )
         )
-        if unstreamed_tool_arguments or _starts_streaming_tool_arguments(chunk):
+        if unstreamed_tool_arguments or _starts_streaming_tool_arguments(event):
             self._tool_arguments_streamed_outputs = self._tool_arguments_streamed_outputs | {output_index}
-        if self._structured_output and _is_message_item_done(chunk):
+        if self._structured_output and _is_message_item_done(event):
             self._first_message_item_done = True
-        if _responses_event_type(chunk) == "response.reasoning_summary_text.delta" and chunk.get("delta"):
-            self._summary_streamed_outputs = self._summary_streamed_outputs | {_stream_output_index(chunk)}
+        if _responses_event_type(event) == "response.reasoning_summary_text.delta" and event.get("delta"):
+            self._summary_streamed_outputs = self._summary_streamed_outputs | {_stream_output_index(event)}
         return self._with_served_service_tier(self._with_stream_scoped_id(translated))
+
+    def _with_missing_usage_counts_filled(
+        self,
+        event: dict[str, object],  # mutable-ok: transform_streaming_response receives each chunk as a dict
+    ) -> dict[str, object]:  # mutable-ok: translate_responses_chunk_to_openai_stream takes the event as a dict
+        if _responses_event_type(event) not in _USAGE_BEARING_EVENT_TYPES:
+            return event
+        response: Final = as_str_mapping(event.get("response"))
+        if response is None or self._usage_counts_filler is None:
+            return event
+        filled: Final = self._usage_counts_filler.usage_with_missing_counts_filled(response.get("usage"))
+        if filled is None:
+            return event
+        return {**event, "response": {**response, "usage": filled}}
 
     def _is_text_delta_after_structured_answer(self, chunk: Mapping[str, object]) -> bool:
         """Under a structured response_format the first message item is the whole answer, so

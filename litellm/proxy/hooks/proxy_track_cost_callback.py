@@ -1,6 +1,6 @@
 import asyncio
 import traceback
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -12,6 +12,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.batches.batch_utils import batch_cost_is_final
+from litellm.caching.redis_batch import flush_post_call_redis_batches
 from litellm.constants import BACKGROUND_INTERACTION_COST_POLLING_ENABLED, BILLED_RETRY_ATTEMPT_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
@@ -21,13 +22,18 @@ from litellm.litellm_core_utils.core_helpers import (
     get_parent_otel_span_from_kwargs,
 )
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import guardrail_information_cost
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
+    guardrail_entries,
+    guardrail_information_cost,
+    proxy_recorded_entries,
+)
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import (
     get_key_object,
     get_team_object,
 )
+from litellm.proxy.auth.auth_utils import is_authentication_failure
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.db_spend_update_writer import (
@@ -36,7 +42,11 @@ from litellm.proxy.db.db_spend_update_writer import (
     get_llm_router,
 )
 from litellm.proxy.hooks.search_free_tier import apply_search_free_tier
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, metadata_variable_name_for_route
+from litellm.proxy.litellm_pre_call_utils import (
+    LiteLLMProxyRequestSetup,
+    is_custom_guardrail_billing_prepared,
+    metadata_variable_name_for_route,
+)
 from litellm.proxy.spend_tracking.spend_counter_batch import post_call_counter_keys, spend_counter_batch_scope
 from litellm.proxy.spend_tracking.spend_event import (
     ObjectMapping,
@@ -59,7 +69,12 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (  # noqa: F401  #
     sanitize_error_information_for_spend_logs,
     should_store_prompts_and_responses_in_spend_logs,
 )
-from litellm.proxy.utils import BilledFailedAttempt, ProxyUpdateSpend
+from litellm.proxy.utils import (
+    STREAM_SUCCESS_BILLS_THE_FAILURE,
+    STREAM_SUCCESS_BILLS_THE_FAILURE_KEY,
+    BilledFailedAttempt,
+    ProxyUpdateSpend,
+)
 from litellm.types.router import Deployment
 from litellm.types.utils import (
     CallTypes,
@@ -82,6 +97,13 @@ class BatchAccountingOutcome:
     @property
     def retryable_failure(self) -> bool:
         return self.failed and not self.write_started
+
+
+class _FalResultAccounting:
+    def __init__(self, response_id: str) -> None:
+        self.response_id: Final = response_id
+        self.committed = False
+        self.charged = False
 
 
 _BATCH_ACCOUNTING: Final[ContextVar[BatchAccountingOutcome | None]] = ContextVar("batch_accounting", default=None)
@@ -126,6 +148,8 @@ _CAPTURED_IDENTITY_CALL_TYPES: Final[frozenset[str]] = frozenset(
     )
 )
 
+FAILURE_SPEND_COUNTER_WAIT_SECONDS: Final = 1.0
+
 
 def _proxy_stamped_used_client_oauth_token(
     request_data: Mapping[str, object], request_route: str | None
@@ -140,16 +164,22 @@ def _proxy_stamped_used_client_oauth_token(
     return stamped if isinstance(stamped, bool) else None
 
 
-def _failure_snapshot_with_guardrails_recorded_after_it(
-    failure_snapshot: object, recorded_guardrail_information: object
+def _failure_spend_snapshot(
+    failure_snapshot: object, billed: tuple[Mapping[str, object], ...]
 ) -> Mapping[str, object] | None:
-    if (
-        not recorded_guardrail_information
-        or not isinstance(failure_snapshot, dict)
-        or failure_snapshot.get("guardrail_information")
-    ):
+    if not is_str_keyed_mapping(failure_snapshot):
         return None
-    return {**failure_snapshot, "guardrail_information": recorded_guardrail_information}
+    previous: Final = guardrail_entries(failure_snapshot.get("guardrail_information"))
+    if not previous and not billed:
+        return None
+    # Keep historical verdicts for observability. Only the entries included in
+    # the final charge can contribute prices to the daily usage rollup.
+    report_only: Final = (
+        {**entry, "guardrail_cost_in_spend": False}
+        for entry in previous
+        if is_str_keyed_mapping(entry) and entry not in billed
+    )
+    return {**failure_snapshot, "guardrail_information": [*report_only, *billed]}
 
 
 def _proxy_spend_writer() -> DBSpendUpdateWriter:
@@ -160,6 +190,90 @@ def _proxy_spend_writer() -> DBSpendUpdateWriter:
 
 def _str_keyed_fields(value: object) -> Mapping[str, object]:
     return value if is_str_keyed_mapping(value) else {}
+
+
+_GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"
+
+
+def _billable_guardrail_entries(fields: Mapping[str, object], include_custom: bool) -> tuple[Mapping[str, object], ...]:
+    allow_custom: Final = include_custom and is_custom_guardrail_billing_prepared(fields)
+    for bucket in ("metadata", "litellm_metadata"):
+        raw = _str_keyed_fields(fields.get(bucket)).get(_GUARDRAIL_INFORMATION_KEY)
+        entries = (
+            tuple(entry for entry in guardrail_entries(raw) if is_str_keyed_mapping(entry))
+            if allow_custom
+            else proxy_recorded_entries(raw)
+        )
+        if entries:
+            return entries
+    return ()
+
+
+def _with_guardrail_information(
+    metadata: Mapping[str, object], entries: tuple[Mapping[str, object], ...]
+) -> Mapping[str, object]:
+    others: Final = {key: value for key, value in metadata.items() if key != _GUARDRAIL_INFORMATION_KEY}
+    return {**others, _GUARDRAIL_INFORMATION_KEY: list(entries)} if entries else others
+
+
+def _bills_all_guardrail_entries_on_failure() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("bill_all_guardrail_entries_on_failure") is True
+
+
+def failure_row_response_cost(
+    request_data: Mapping[str, object],
+    *,
+    billable_entries: tuple[Mapping[str, object], ...] | None = None,
+) -> float:
+    stashed_cost: Final = request_data.get("response_cost")
+    recovered_stream_cost: Final = (
+        max(float(stashed_cost), 0.0)
+        if isinstance(request_data.get("combined_usage_object"), litellm.Usage)
+        and isinstance(stashed_cost, (int, float))
+        else 0.0
+    )
+    entries: Final = (
+        _billable_guardrail_entries(
+            request_data,
+            include_custom=_bills_all_guardrail_entries_on_failure(),
+        )
+        if billable_entries is None
+        else billable_entries
+    )
+    return recovered_stream_cost + guardrail_information_cost(entries)
+
+
+_OBJECT_MAPPING: Final = TypeAdapter(ObjectMapping)
+
+
+def _call_metadata(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    return _OBJECT_MAPPING.validate_python(get_litellm_metadata_from_kwargs(kwargs=dict(kwargs)))
+
+
+def _is_billed_health_probe_failure(kwargs: Mapping[str, object]) -> bool:
+    probe_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(
+        UserAPIKeyAuth.get_litellm_internal_health_check_user_api_key_auth()
+    )
+    return _call_metadata(kwargs).get("user_api_key") == probe_key and failure_row_response_cost(kwargs) > 0
+
+
+def _health_probe_failure_request(
+    kwargs: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: the failure spend writer stamps the row onto the request dict
+    litellm_params: Final = _str_keyed_fields(kwargs.get("litellm_params"))
+    return {
+        **kwargs,
+        "metadata": dict(_call_metadata(kwargs)),
+        "litellm_params": {name: value for name, value in litellm_params.items() if name != "litellm_metadata"},
+    }
+
+
+def _proxy_spend_counters() -> "_IncrementSpendCounters":
+    from litellm.proxy.proxy_server import increment_spend_counters
+
+    return increment_spend_counters
 
 
 DeploymentLookup: TypeAlias = Callable[[str], Deployment | None]
@@ -177,6 +291,12 @@ def _billed_failed_attempts(request_data: Mapping[str, object]) -> tuple[BilledF
         return ()
     lifted: Final = cast("tuple[object, ...]", attempts)  # cast-ok: lifted by _failure_fields_to_lift, checked below
     return tuple(attempt for attempt in lifted if isinstance(attempt, BilledFailedAttempt))
+
+
+def _failure_billed_the_provider(request_data: Mapping[str, object]) -> bool:
+    return failure_row_response_cost(request_data) > 0 or any(
+        attempt.response_cost > 0 for attempt in _billed_failed_attempts(request_data)
+    )
 
 
 def _failure_spend_rows(
@@ -288,11 +408,16 @@ class _ProxyDBLogger(CustomLogger):
         message_logging: bool = True,
         spend_writer: Callable[[], DBSpendUpdateWriter] = _proxy_spend_writer,
         deployment_lookup: DeploymentLookup = _proxy_deployment,
+        spend_counters: Callable[[], "_IncrementSpendCounters"] = _proxy_spend_counters,
+        failure_counter_wait_seconds: float = FAILURE_SPEND_COUNTER_WAIT_SECONDS,
     ) -> None:
         super().__init__(turn_off_message_logging=turn_off_message_logging, message_logging=message_logging)
         self.spend_event_producer = spend_event_producer
         self._spend_writer: Final = spend_writer
         self._deployment_lookup: Final = deployment_lookup
+        self._spend_counters: Final = spend_counters
+        self._failure_counter_wait_seconds: Final = failure_counter_wait_seconds
+        self._pending_increments: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: tasks leave when done
 
     async def async_log_success_event(
         self, kwargs: ObjectMapping, response_obj: object, start_time: datetime, end_time: datetime
@@ -312,6 +437,33 @@ class _ProxyDBLogger(CustomLogger):
             await self._PROXY_track_cost_callback(kwargs, response_obj, start_time, end_time)
             return
         await self.spend_event_producer.publish(event)
+
+    async def record_fal_result(
+        self,
+        response_id: str,
+        kwargs: ObjectMapping,
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> bool:
+        settlement: Final = _FalResultAccounting(response_id)
+        await self._PROXY_track_cost_callback(  # pyright: ignore[reportUnknownMemberType]  # legacy callback signature
+            kwargs, response_obj, start_time, end_time, fal_result=settlement
+        )
+        if settlement.charged:
+            from litellm.proxy.proxy_server import model_max_budget_limiter
+
+            model: Final = kwargs.get("model")
+            response_cost: Final = kwargs.get("response_cost")
+            if isinstance(model, str) and isinstance(response_cost, (int, float)) and response_cost > 0:
+                metadata: Final = _call_metadata(kwargs)
+                try:
+                    await model_max_budget_limiter.record_model_spend(
+                        model=model, response_cost=response_cost, metadata=metadata, identity_metadata=metadata
+                    )
+                except Exception:  # noqa: BLE001  # the durable Fal charge has already committed
+                    verbose_proxy_logger.exception("Fal result committed but per-model spend update failed")
+        return settlement.committed
 
     async def run_spend_event(self, line: bytes) -> None:
         """Run the unchanged cost pipeline on a serialized spend event (sidecar consumer and in-process fallback)."""
@@ -344,7 +496,12 @@ class _ProxyDBLogger(CustomLogger):
 
         request_route: Final = user_api_key_dict.request_route
         if (
-            ProxyDBLogger._should_track_errors_in_db() is False
+            is_authentication_failure(original_exception)
+            or request_data.get(STREAM_SUCCESS_BILLS_THE_FAILURE_KEY) is STREAM_SUCCESS_BILLS_THE_FAILURE
+            or ProxyDBLogger._should_track_errors_in_db() is False
+            and not _failure_billed_the_provider(
+                cast("Mapping[str, object]", request_data)  # cast-ok: request dict, read only
+            )
             or request_route is not None
             and not (
                 RouteChecks.is_llm_api_route(route=request_route) or RouteChecks.is_info_route(route=request_route)
@@ -385,17 +542,14 @@ class _ProxyDBLogger(CustomLogger):
 
         _metadata["used_client_oauth_token"] = _proxy_stamped_used_client_oauth_token(request_data, request_route)
 
+        fields: Final = _str_keyed_fields(request_data)  # pyright: ignore[reportUnknownArgumentType]  # untyped hook input
+        billable_entries: Final = _billable_guardrail_entries(
+            fields,
+            include_custom=_bills_all_guardrail_entries_on_failure(),
+        )
+
         existing_metadata: Final[dict] = request_data.get("metadata", None) or {}
         existing_metadata.update(_metadata)
-
-        litellm_metadata_bucket: Final = request_data.get("litellm_metadata")
-        if (
-            isinstance(litellm_metadata_bucket, dict)
-            and "standard_logging_guardrail_information" not in existing_metadata
-        ):
-            guardrail_info: Final = litellm_metadata_bucket.get("standard_logging_guardrail_information")
-            if guardrail_info is not None:
-                existing_metadata["standard_logging_guardrail_information"] = guardrail_info
 
         if "litellm_params" not in request_data:
             request_data["litellm_params"] = {}
@@ -407,10 +561,27 @@ class _ProxyDBLogger(CustomLogger):
         if existing_litellm_metadata.get("tags"):
             existing_metadata["tags"] = existing_litellm_metadata.get("tags")
 
+        # Other failure callbacks consume the full verdict list. Mirror it into
+        # a plain bucket so this copy never acquires custom billing provenance.
+        secondary_info: Final = _str_keyed_fields(fields.get("litellm_metadata")).get(_GUARDRAIL_INFORMATION_KEY)
+        if secondary_info is not None and _GUARDRAIL_INFORMATION_KEY not in existing_metadata:
+            request_data["metadata"] = {  # rebind-ok: publish the full verdict list to the next failure callback
+                **existing_metadata,
+                _GUARDRAIL_INFORMATION_KEY: secondary_info,
+            }
+
         request_data["litellm_params"]["proxy_server_request"] = (
             request_data.get("proxy_server_request") or existing_litellm_params.get("proxy_server_request") or {}
         )
-        request_data["litellm_params"]["metadata"] = existing_metadata
+        request_data["litellm_params"]["metadata"] = _with_guardrail_information(  # rebind-ok: persist billed entries
+            existing_metadata,  # pyright: ignore[reportUnknownArgumentType]  # request metadata is an untyped dict
+            billable_entries,
+        )
+        existing_litellm_params_lm: Final = _str_keyed_fields(fields.get("litellm_params")).get("litellm_metadata")
+        if is_str_keyed_mapping(existing_litellm_params_lm):
+            request_data["litellm_params"]["litellm_metadata"] = (  # rebind-ok: persist billed entries
+                _with_guardrail_information(existing_litellm_params_lm, billable_entries)
+            )
 
         # Preserve model name and custom_llm_provider
         if "model" not in request_data:
@@ -443,18 +614,14 @@ class _ProxyDBLogger(CustomLogger):
         # recovered cost onto request_data (the usage rides along in
         # ``combined_usage_object`` for the token columns), so attribute the
         # real partial spend to this failure row instead of zero.
-        recovered_stream_cost: Final = (
-            max(float(request_data.get("response_cost") or 0.0), 0.0)
-            if isinstance(request_data.get("combined_usage_object"), litellm.Usage)
-            else 0.0
-        )
-        recovered_response_cost: Final = recovered_stream_cost + guardrail_information_cost(
-            existing_metadata.get("standard_logging_guardrail_information")
+        recovered_response_cost: Final = failure_row_response_cost(
+            cast("Mapping[str, object]", request_data),  # cast-ok: request dict, read only
+            billable_entries=billable_entries,
         )
 
-        failure_snapshot_with_late_guardrails: Final = _failure_snapshot_with_guardrails_recorded_after_it(
+        failure_snapshot_with_late_guardrails: Final = _failure_spend_snapshot(
             request_data.get("standard_logging_object"),
-            existing_metadata.get("standard_logging_guardrail_information"),
+            billable_entries,
         )
 
         await self._write_failure_spend_rows(
@@ -476,13 +643,16 @@ class _ProxyDBLogger(CustomLogger):
         start_time: datetime,
         spend_rows: Sequence[tuple[float, Mapping[str, object]]],
     ) -> None:
-        """One spend row (and one key/team/user spend deduction) per ``(response_cost, kwargs)`` pair."""
-        for row_cost, row_kwargs in spend_rows:
+        """One spend row (and one key/team/user spend deduction) per ``(response_cost, kwargs)`` pair, then the
+        live spend counters raised by every charged row that cost something."""
+        token: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
+        end_user_id: Final = None if litellm.disable_end_user_cost_tracking else user_api_key_dict.end_user_id
+        charged: Final = [
             await self._spend_writer().update_database(
-                token=LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
+                token=token,
                 response_cost=row_cost,
                 user_id=user_api_key_dict.user_id,
-                end_user_id=None if litellm.disable_end_user_cost_tracking else user_api_key_dict.end_user_id,
+                end_user_id=end_user_id,
                 team_id=user_api_key_dict.team_id,
                 kwargs=dict(row_kwargs),
                 completion_response=original_exception,
@@ -491,6 +661,91 @@ class _ProxyDBLogger(CustomLogger):
                 org_id=user_api_key_dict.org_id,
                 project_id=user_api_key_dict.project_id,
             )
+            for row_cost, row_kwargs in spend_rows
+        ]
+        counted_rows: Final = tuple(
+            row for row, row_charged in zip(spend_rows, charged, strict=True) if row_charged and row[0] > 0
+        )
+        if counted_rows and not ProxyUpdateSpend.disable_spend_updates():
+            await self._increment_failure_spend_counters(
+                user_api_key_dict, token, end_user_id, counted_rows, start_time
+            )
+
+    async def _increment_failure_spend_counters(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        token: str | None,
+        end_user_id: str | None,
+        counted_rows: Sequence[tuple[float, Mapping[str, object]]],
+        start_time: datetime,
+    ) -> None:
+        """The counters the success path raises for the same spend, sent before the client sees the error. A
+        counter store slower than ``failure_counter_wait_seconds`` finishes them in the background instead of
+        holding the error back. The reservation was already released, so every counter takes the full row cost."""
+        increment: Final = asyncio.create_task(
+            self._raise_failure_spend_counters(user_api_key_dict, token, end_user_id, counted_rows, start_time)
+        )
+        self._pending_increments.add(increment)
+        increment.add_done_callback(self._pending_increments.discard)
+        finished, _ = await asyncio.wait((increment,), timeout=self._failure_counter_wait_seconds)
+        if not finished:
+            verbose_proxy_logger.warning(
+                "Spend counters for failure spend rows took over %ss, finishing them in the background",
+                self._failure_counter_wait_seconds,
+            )
+
+    async def _raise_failure_spend_counters(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        token: str | None,
+        end_user_id: str | None,
+        counted_rows: Sequence[tuple[float, Mapping[str, object]]],
+        start_time: datetime,
+    ) -> None:
+        for row_cost, row_kwargs in counted_rows:
+            await self._raise_row_spend_counters(
+                user_api_key_dict, token, end_user_id, row_cost, row_kwargs, start_time
+            )
+        await flush_post_call_redis_batches()
+
+    async def _raise_row_spend_counters(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        token: str | None,
+        end_user_id: str | None,
+        row_cost: float,
+        row_kwargs: Mapping[str, object],
+        start_time: datetime,
+    ) -> None:
+        standard_logging_object: Final = row_kwargs.get("standard_logging_object")
+        sl_object: Final = (
+            cast("StandardLoggingPayload", standard_logging_object)  # cast-ok: the failure snapshot dict
+            if isinstance(standard_logging_object, dict)
+            else None
+        )
+        metadata: Final = _str_keyed_fields(_str_keyed_fields(row_kwargs.get("litellm_params")).get("metadata"))
+        served_model_id: Final = _str_keyed_fields(metadata.get("model_info")).get("id") or _str_keyed_fields(
+            standard_logging_object
+        ).get("model_id")
+        try:
+            await self._spend_counters()(
+                token=token,
+                team_id=user_api_key_dict.team_id,
+                user_id=user_api_key_dict.user_id,
+                response_cost=row_cost,
+                org_id=user_api_key_dict.org_id,
+                end_user_id=end_user_id,
+                tags=_get_request_tags_for_cost_tracking(sl_object=sl_object, metadata=dict(metadata)),
+                request_started_at=start_time,
+                model_access_groups=debitable_model_access_groups(
+                    attributed=get_request_model_access_groups(row_kwargs),
+                    served_model_id=served_model_id if isinstance(served_model_id, str) else None,
+                    router=get_llm_router(),
+                ),
+                project_id=user_api_key_dict.project_id,
+            )
+        except Exception:  # noqa: BLE001  # one row's counter failure must not keep the other rows' counters from landing
+            verbose_proxy_logger.exception("Failed to raise spend counters for a failure spend row")
 
     async def _PROXY_track_cost_callback(
         self,
@@ -498,6 +753,8 @@ class _ProxyDBLogger(CustomLogger):
         completion_response: litellm.ModelResponse | object | None,  # response from completion
         start_time=None,
         end_time=None,  # start/end time for completion
+        *,
+        fal_result: _FalResultAccounting | None = None,
     ):
         from litellm.proxy.proxy_server import (
             increment_spend_counters,
@@ -617,6 +874,7 @@ class _ProxyDBLogger(CustomLogger):
                         request_tags=tags,
                         model_access_groups=model_access_groups,
                         project_id=project_id,
+                        fal_result=fal_result,
                     )
                     if not charged:
                         return
@@ -814,6 +1072,38 @@ class _ProxyDBLogger(CustomLogger):
 
 ProxyDBLogger: Final = _ProxyDBLogger
 
+FailureBilling: TypeAlias = Callable[[UserAPIKeyAuth, Exception, dict[str, object]], Awaitable[None]]
+
+
+async def bill_failure_on_spend_logs(
+    user_api_key_dict: UserAPIKeyAuth,
+    exception: Exception,
+    request_data: dict[str, object],  # mutable-ok: the spend logger stamps the failure row on the request dict
+) -> None:
+    for callback in litellm.callbacks:
+        if isinstance(callback, _ProxyDBLogger):
+            await callback.async_post_call_failure_hook(
+                request_data=request_data, original_exception=exception, user_api_key_dict=user_api_key_dict
+            )
+
+
+class HealthProbeFailureBiller(CustomLogger):
+    def __init__(self, bill: FailureBilling = bill_failure_on_spend_logs) -> None:
+        super().__init__()
+        self._bill: Final = bill
+
+    async def async_log_failure_event(
+        self, kwargs: ObjectMapping, response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        exception: Final = kwargs.get("exception")
+        if not isinstance(exception, Exception) or not _is_billed_health_probe_failure(kwargs):
+            return
+        await self._bill(
+            UserAPIKeyAuth.get_litellm_internal_health_check_user_api_key_auth(),
+            exception,
+            _health_probe_failure_request(kwargs),
+        )
+
 
 def _write_spend_metadata_to_kwargs(kwargs: dict, metadata: dict) -> None:
     patch = {k: v for k, v in metadata.items() if (k.startswith("user_api_key") or k == "tags") and v is not None}
@@ -891,7 +1181,7 @@ def _metadata_keys(metadata: object) -> tuple[str, ...]:
     return tuple(sorted(str(key) for key in metadata))
 
 
-def _get_budget_reservation_from_metadata(metadata: dict) -> dict | None:
+def _get_budget_reservation_from_metadata(metadata: dict) -> dict[str, object] | None:
     return budget_reservation_from_metadata(metadata)
 
 
@@ -926,6 +1216,7 @@ class _IncrementSpendCounters(Protocol):
         tags: list[str] | None = None,
         request_started_at: datetime | None = None,
         model_access_groups: Sequence[str] | None = None,
+        project_id: str | None = None,
     ) -> None: ...
 
 
@@ -942,10 +1233,11 @@ async def _update_database_and_spend_counters(
     start_time: datetime | None,
     end_time: datetime | None,
     response_cost: float,
-    budget_reservation: dict | None,
+    budget_reservation: dict[str, object] | None,
     request_tags: list[str] | None = None,
     model_access_groups: Sequence[str] | None = None,
     project_id: str | None = None,
+    fal_result: _FalResultAccounting | None = None,
 ) -> bool:
     """The reservation is reconciled before the spend is persisted, from its own read. One spend counter batch then
     spans the database write and the counter update, so the post-call counters are read with a single MGET after the
@@ -987,6 +1279,7 @@ async def _update_database_and_spend_counters(
             request_tags=request_tags,
             model_access_groups=model_access_groups,
             project_id=project_id,
+            fal_result=fal_result,
         )
 
 
@@ -1003,10 +1296,11 @@ async def _update_database_and_spend_counters_in_batch(
     start_time: datetime | None,
     end_time: datetime | None,
     response_cost: float,
-    budget_reservation: dict | None,
+    budget_reservation: dict[str, object] | None,
     request_tags: list[str] | None,
     model_access_groups: Sequence[str] | None,
     project_id: str | None,
+    fal_result: _FalResultAccounting | None = None,
 ) -> bool:
     try:
         writer: Final = proxy_logging_obj.db_spend_update_writer
@@ -1017,6 +1311,13 @@ async def _update_database_and_spend_counters_in_batch(
         )
         if accounting is not None:
             accounting.write_started = True
+        if fal_result is not None and user_api_key is not None and response_cost > 0:
+            from litellm.proxy.proxy_server import ensure_spend_counter_initialized
+            from litellm.proxy.utils import hash_token
+
+            hashed_key: Final = hash_token(user_api_key) if user_api_key.startswith("sk-") else user_api_key
+            # Seed before the Fal transaction increases the durable key balance.
+            await ensure_spend_counter_initialized(counter_key=f"spend:key:{hashed_key}", source_cache_key=hashed_key)
         charged: Final = await writer.update_database(
             token=user_api_key,
             response_cost=response_cost,
@@ -1029,7 +1330,11 @@ async def _update_database_and_spend_counters_in_batch(
             end_time=end_time,
             org_id=org_id,
             project_id=project_id,
+            fal_result_id=fal_result.response_id if fal_result is not None else None,
         )
+        if fal_result is not None:
+            fal_result.committed = True  # rebind-ok: report the durable accounting outcome to the caller
+            fal_result.charged = charged  # rebind-ok: only the writer that inserted the settlement charges counters
     except Exception:
         if budget_reservation is not None:
             try:

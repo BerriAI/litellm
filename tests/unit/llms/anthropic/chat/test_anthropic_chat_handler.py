@@ -1,8 +1,9 @@
 import json
 import re
+import sys
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from collections.abc import Mapping
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import chain
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -3123,6 +3124,43 @@ _STREAMED_PERSON_SCHEMA: Final = {
 _STREAMED_PERSON: Final = {"name": "Ada", "age": 36}
 
 
+def _block_events(
+    index: int, block: dict[str, object], deltas: tuple[dict[str, object], ...]
+) -> tuple[dict[str, object], ...]:
+    return (
+        {"type": "content_block_start", "index": index, "content_block": block},
+        *({"type": "content_block_delta", "index": index, "delta": delta} for delta in deltas),
+        {"type": "content_block_stop", "index": index},
+    )
+
+
+def _message_events(*blocks: tuple[dict[str, object], tuple[dict[str, object], ...]]) -> tuple[dict[str, object], ...]:
+    starts_and_deltas: Final = tuple(
+        chain.from_iterable(_block_events(index, block, deltas) for index, (block, deltas) in enumerate(blocks))
+    )
+    return (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5",
+                "content": [],
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            },
+        },
+        *starts_and_deltas,
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+            "usage": {"output_tokens": 40},
+        },
+    )
+
+
 def _json_tool_events(fragments: tuple[str, ...]) -> tuple[dict[str, object], ...]:
     return (
         {
@@ -3169,6 +3207,81 @@ def _streamed_json_mode_contents(
     assert all(chunk.choices[0].delta.tool_calls is None for chunk in chunks)
     assert chunks[-1].choices[0].finish_reason == "stop"
     return tuple(chunk.choices[0].delta.content or "" for chunk in chunks)
+
+
+def _schemaless_streamed_json_mode_contents(fragments: tuple[str, ...]) -> str:
+    iterator: Final = ModelResponseIterator(streaming_response=iter(()), sync_stream=True, json_mode=True)
+    chunks: Final = tuple(iterator.chunk_parser(event) for event in _json_tool_events(fragments))
+    assert all(chunk.choices[0].delta.tool_calls is None for chunk in chunks)
+    assert chunks[-1].choices[0].finish_reason == "stop"
+    return "".join(chunk.choices[0].delta.content or "" for chunk in chunks)
+
+
+@pytest.mark.parametrize(
+    "fragments",
+    [
+        ('{"summary":"', "48420083852775e76508", '"}'),
+        ('{"summary":"', "1e5", '"}'),
+        ('{"outer":', '{"values": [3, 5]}', "}"),
+    ],
+)
+def test_streamed_json_mode_without_schema_preserves_argument_fragments(fragments: tuple[str, ...]) -> None:
+    assert _schemaless_streamed_json_mode_contents(fragments) == "".join(fragments)
+
+
+_DIGITS_PAST_THE_INT_LIMIT: Final = "1" * (sys.get_int_max_str_digits() + 1)
+
+
+@pytest.mark.parametrize(
+    ("fragments", "expected"),
+    [
+        (('{"values": [3, 5]}',), "[3, 5]"),
+        ((" ", '{"values": [3, 5]}', " "), " [3, 5] "),
+        (('{"count": 1e400}',), '{"count": 1e400}'),
+        (('{"values": [1e400]}',), "[1e400]"),
+        pytest.param(
+            ('{"values": [' + _DIGITS_PAST_THE_INT_LIMIT + "]}",),
+            "[" + _DIGITS_PAST_THE_INT_LIMIT + "]",
+            id="values-int-over-digit-limit",
+        ),
+        pytest.param(
+            ('{"n": ' + _DIGITS_PAST_THE_INT_LIMIT + "}",),
+            '{"n": ' + _DIGITS_PAST_THE_INT_LIMIT + "}",
+            id="int-over-digit-limit",
+        ),
+        (('{"n": 1e5}',), '{"n": 1e5}'),
+        (('{"values": false}',), "false"),
+        (('{"values": null}',), '{"values": null}'),
+        (("[1, 2]",), "[1, 2]"),
+        (('"x"',), '"x"'),
+        (("5",), "5"),
+        pytest.param(
+            ('{"values": ' + "[" * 300 + "]" * 300 + "}",),
+            "[" * 300 + "]" * 300,
+            id="values-nested-300-levels",
+        ),
+        pytest.param(
+            ('{"values": ' + "[" * 100000 + "]" * 100000 + "}",),
+            '{"values": ' + "[" * 100000 + "]" * 100000 + "}",
+            id="nesting-over-recursion-limit",
+        ),
+    ],
+)
+def test_streamed_json_mode_without_schema_unwraps_values_only_from_a_one_piece_input(
+    fragments: tuple[str, ...], expected: str
+) -> None:
+    assert _schemaless_streamed_json_mode_contents(fragments) == expected
+
+
+def test_streamed_json_mode_without_schema_unwraps_each_json_tool_blocks_one_piece_input() -> None:
+    json_tool_block: Final = {"type": "tool_use", "id": "toolu_1", "name": RESPONSE_FORMAT_TOOL_NAME, "input": {}}
+    events: Final = _message_events(
+        (json_tool_block, ({"type": "input_json_delta", "partial_json": '{"values": [1]}'},)),
+        ({**json_tool_block, "id": "toolu_2"}, ({"type": "input_json_delta", "partial_json": '{"values": [2]}'},)),
+    )
+    iterator: Final = ModelResponseIterator(streaming_response=iter(()), sync_stream=True, json_mode=True)
+    chunks: Final = tuple(iterator.chunk_parser(event) for event in events)
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "[1][2]"
 
 
 def test_streamed_json_mode_envelope_is_unwrapped_when_the_block_ends():
@@ -3381,6 +3494,36 @@ def test_streamed_json_mode_held_answer_without_an_envelope_keeps_the_model_text
     assert contents[:-2] == ("",) * (len(contents) - 2)
 
 
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        pytest.param(
+            '{"name":"json_tool_call","parameters":{"tier":1e400,"summary":"x"}}',
+            '{"tier": 1e400, "summary": "x"}',
+            id="number_past_a_float",
+        ),
+        pytest.param(
+            '{"name":"json_tool_call","parameters":{"tier":-' + _DIGITS_PAST_THE_INT_LIMIT + ',"summary":"x"}}',
+            '{"tier": -' + _DIGITS_PAST_THE_INT_LIMIT + ', "summary": "x"}',
+            id="negative_integer_past_the_digit_limit",
+        ),
+        pytest.param('{"values":[1e400, 2.5]}', "[1e400, 2.5]", id="values_number_past_a_float"),
+        pytest.param(
+            '{"name":"json_tool_call","parameters":{"tier":1e-400,"summary":"x"}}',
+            '{"tier": 1e-400, "summary": "x"}',
+            id="number_below_a_float",
+        ),
+        pytest.param(
+            '{"values":[1e400, 1e-400, 0.0e5]}', "[1e400, 1e-400, 0.0]", id="values_numbers_past_a_float_both_ways"
+        ),
+    ],
+)
+def test_streamed_json_mode_held_answer_keeps_out_of_range_numbers_as_the_model_wrote_them(answer: str, expected: str):
+    contents = _streamed_json_mode_contents((answer[:9], answer[9:30], answer[30:]))
+
+    assert "".join(contents) == expected
+
+
 def test_envelope_verdict_holds_a_prefix_that_stays_undecided_past_the_limit():
     schema = response_format_schema(_STREAMED_RISK_SCHEMA)
     assert schema is not None
@@ -3494,6 +3637,41 @@ def test_streamed_json_mode_answer_split_into_one_partial_object_per_field_arriv
 
     assert json.loads("".join(contents)) == answer
     assert contents[3] == blocks[0][:-1]
+
+
+@pytest.mark.parametrize(
+    ("blocks", "expected"),
+    [
+        pytest.param(
+            ('{"tier": 1e400}', '{"summary": "x"}'), '{"tier": 1e400, "summary": "x"}', id="number_past_a_float_first"
+        ),
+        pytest.param(
+            ('{"summary": "x"}', '{"tier": ' + _DIGITS_PAST_THE_INT_LIMIT + "}"),
+            '{"summary": "x", "tier": ' + _DIGITS_PAST_THE_INT_LIMIT + "}",
+            id="integer_past_the_digit_limit_last",
+        ),
+        pytest.param(
+            (
+                '{"$PARAMETER_NAME": "tier", "$PARAMETER_VALUE": 1e400}',
+                '{"$PARAMETER_NAME": "summary", "$PARAMETER_VALUE": "x"}',
+            ),
+            '{"tier": 1e400, "summary": "x"}',
+            id="named_field_number_past_a_float_first",
+        ),
+        pytest.param(
+            (
+                ' {"$PARAMETER_NAME":"summary","$PARAMETER_VALUE":"Jos\u00e9"} ',
+                '{"$PARAMETER_NAME":"tier","$PARAMETER_VALUE":' + _DIGITS_PAST_THE_INT_LIMIT + "}",
+            ),
+            '{"summary": "Jos\\u00e9", "tier": ' + _DIGITS_PAST_THE_INT_LIMIT + "}",
+            id="compact_named_field_integer_past_the_digit_limit_last",
+        ),
+    ],
+)
+def test_streamed_json_mode_split_fields_keep_out_of_range_numbers_as_the_model_wrote_them(
+    blocks: tuple[str, ...], expected: str
+):
+    assert "".join(_streamed_json_tool_blocks(blocks)) == expected
 
 
 def test_streamed_json_mode_empty_object_then_field_blocks_arrives_as_one_object():
@@ -3879,3 +4057,173 @@ def test_make_sync_call_exposes_a_rejection_the_client_returned_without_raising(
         )
 
     assert caught.value.response.json() == json.loads(_ANTHROPIC_WIRE_REJECTION)
+
+
+_TOOL_USE_ID_REJECTION: Final = "messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'"
+_BASH_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "Bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}},
+}
+_KIMI_TOOL_ROUND: Final = [
+    {"role": "user", "content": "run ls"},
+    {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": "functions.Bash:0", "type": "function", "function": {"name": "Bash", "arguments": '{"command": "ls"}'}}
+        ],
+    },
+    {"role": "tool", "tool_call_id": "functions.Bash:0", "content": "README.md"},
+]
+_DONE_MESSAGE: Final = {
+    "id": "msg_done",
+    "type": "message",
+    "role": "assistant",
+    "model": "kimi-k2",
+    "content": [{"type": "text", "text": "done"}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+
+
+def _done_stream() -> bytes:
+    events: Final = (
+        ("message_start", {"type": "message_start", "message": {**_DONE_MESSAGE, "content": []}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}),
+        ("message_stop", {"type": "message_stop"}),
+    )
+    return "".join(f"event: {name}\ndata: {json.dumps(payload)}\n\n" for name, payload in events).encode()
+
+
+def _sent_tool_use_ids(request: httpx.Request) -> tuple[str, str]:
+    assistant, results = json.loads(request.content)["messages"][1:3]
+    return (
+        next(block["id"] for block in assistant["content"] if block["type"] == "tool_use"),
+        next(block["tool_use_id"] for block in results["content"] if block["type"] == "tool_result"),
+    )
+
+
+_KIMI_FUNCTION_RESULT_ROUND: Final = [
+    *_KIMI_TOOL_ROUND[:2],
+    {"role": "function", "name": "Bash", "tool_call_id": "functions.Bash:0", "content": "README.md"},
+]
+
+
+@pytest.mark.parametrize(
+    "messages", [_KIMI_TOOL_ROUND, _KIMI_FUNCTION_RESULT_ROUND], ids=["tool-result", "function-result"]
+)
+@pytest.mark.parametrize(
+    ("api_base", "sent_id"),
+    [
+        pytest.param("http://vllm.test", "functions.Bash:0", id="vllm-base"),
+        pytest.param(None, "functions_Bash_0", id="anthropics-own-api"),
+    ],
+)
+def test_anthropic_chat_renames_tool_call_ids_only_for_an_upstream_that_enforces_anthropics_pattern(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    api_base: str | None,
+    sent_id: str,
+    messages: list[dict[str, object]],
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_BASE", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    route: Final = respx_mock.post(url__regex=r"/v1/messages").mock(return_value=httpx.Response(200, json=_DONE_MESSAGE))
+
+    litellm.completion(
+        model="anthropic/kimi-k2", messages=messages, tools=[_BASH_TOOL], api_base=api_base, api_key="sk-test"
+    )
+
+    assert _sent_tool_use_ids(route.calls.last.request) == (sent_id, sent_id)
+
+
+def test_anthropic_chat_sends_an_empty_tool_call_id_as_the_fallback_id_to_a_backend_that_keeps_ids(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_BASE", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    route: Final = respx_mock.post("http://vllm.test/v1/messages").mock(
+        return_value=httpx.Response(200, json=_DONE_MESSAGE)
+    )
+    assistant, tool_result = _KIMI_TOOL_ROUND[1:3]
+    empty_id_round: Final = [
+        _KIMI_TOOL_ROUND[0],
+        {**assistant, "tool_calls": [{**assistant["tool_calls"][0], "id": ""}]},
+        {**tool_result, "tool_call_id": ""},
+    ]
+
+    litellm.completion(
+        model="anthropic/kimi-k2",
+        messages=empty_id_round,
+        tools=[_BASH_TOOL],
+        api_base="http://vllm.test",
+        api_key="sk-test",
+    )
+
+    assert _sent_tool_use_ids(route.calls.last.request) == ("tool_use_id", "tool_use_id")
+
+
+def test_anthropic_chat_keeps_tool_call_ids_when_the_global_api_base_points_at_another_backend(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_BASE", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setattr(litellm, "api_base", "http://vllm.test")
+    route: Final = respx_mock.post("http://vllm.test/v1/messages").mock(
+        return_value=httpx.Response(200, json=_DONE_MESSAGE)
+    )
+
+    litellm.completion(model="anthropic/kimi-k2", messages=_KIMI_TOOL_ROUND, tools=[_BASH_TOOL], api_key="sk-test")
+
+    assert _sent_tool_use_ids(route.calls.last.request) == ("functions.Bash:0", "functions.Bash:0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
+@pytest.mark.parametrize(
+    ("rejection", "sent_ids"),
+    [
+        pytest.param(_TOOL_USE_ID_REJECTION, ["functions.Bash:0", "functions_Bash_0"], id="tool-use-id-pattern"),
+        pytest.param("messages: text content blocks must be non-empty", ["functions.Bash:0"], id="other-400"),
+    ],
+)
+async def test_anthropic_chat_retries_once_with_renamed_tool_call_ids_when_the_upstream_rejects_them(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, stream: bool, rejection: str, sent_ids: list[str]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    success: Final = (
+        httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_done_stream())
+        if stream
+        else httpx.Response(200, json=_DONE_MESSAGE)
+    )
+    with respx.mock as upstream:
+        route: Final = upstream.post("http://gateway.test/v1/messages").mock(
+            side_effect=[
+                httpx.Response(
+                    400, json={"type": "error", "error": {"type": "invalid_request_error", "message": rejection}}
+                ),
+                success,
+            ]
+        )
+        request: Final = {
+            "model": "anthropic/sonnet-prod",
+            "messages": _KIMI_TOOL_ROUND,
+            "tools": [_BASH_TOOL],
+            "api_base": "http://gateway.test",
+            "api_key": "sk-test",
+            "stream": stream,
+        }
+        try:
+            response: Final = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
+            if stream:
+                _ = [chunk async for chunk in response] if is_async else list(response)
+        except litellm.BadRequestError:
+            pass
+
+    assert [_sent_tool_use_ids(call.request)[0] for call in route.calls] == sent_ids
+    assert [_sent_tool_use_ids(call.request)[1] for call in route.calls] == sent_ids

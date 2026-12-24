@@ -3,8 +3,9 @@
 import copy
 import json
 import logging
+import math
 import re
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from http import HTTPStatus
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast, runtime_checkable
@@ -570,7 +571,7 @@ def reconstruct_model_name(
 
 # Helper functions used for OTEL logging
 def get_parent_otel_span_from_kwargs(
-    kwargs: dict[str, object] | None = None,
+    kwargs: Mapping[str, object] | None = None,
 ) -> Span | None:
     try:
         if kwargs is None:
@@ -779,7 +780,7 @@ def independent_snapshot(
     return {key: _copied_value(key, value) for key, value in sanitized.items()}
 
 
-def filter_exceptions_from_params(data: object, max_depth: int = 20) -> Any:
+def filter_exceptions_from_params(data: object, max_depth: int = 20, keep_none: bool = False) -> Any:
     """
     Recursively filter out Exception objects and callable objects from dicts/lists.
 
@@ -791,23 +792,27 @@ def filter_exceptions_from_params(data: object, max_depth: int = 20) -> Any:
     Args:
         data: The data structure to filter (dict, list, or any other type)
         max_depth: Maximum recursion depth to prevent infinite loops
+        keep_none: Keep None values and None list entries instead of dropping them
 
     Returns:
         Filtered data structure with Exception and callable objects removed, or None if the
         entire input was an Exception or callable
     """
+    return _filter_exceptions_from_params(data, max_depth, keep_none)
+
+
+def _is_unserializable(value: object) -> bool:
+    return (
+        isinstance(value, Exception)
+        or (callable(value) and not isinstance(value, type))
+        or type(value).__name__ in ("Logging", "LiteLLMLoggingObj", "Router")
+    )
+
+
+def _filter_exceptions_from_params(data: object, max_depth: int, keep_none: bool) -> object:
     if max_depth <= 0:
         return data
-
-    # Skip exception objects
-    if isinstance(data, Exception):
-        return None
-    # Skip callable objects (functions, methods, lambdas) but not classes (type objects)
-    if callable(data) and not isinstance(data, type):
-        return None
-    # Skip known non-serializable object types (Logging, Router, etc.)
-    obj_type_name: Final = type(data).__name__
-    if obj_type_name in ["Logging", "LiteLLMLoggingObj", "Router"]:
+    if _is_unserializable(data):
         return None
 
     if isinstance(data, dict):
@@ -817,8 +822,8 @@ def filter_exceptions_from_params(data: object, max_depth: int = 20) -> Any:
             if isinstance(v, Exception) or (callable(v) and not isinstance(v, type)):
                 continue
             try:
-                filtered = filter_exceptions_from_params(v, max_depth - 1)
-                if filtered is not None:
+                filtered = _filter_exceptions_from_params(v, max_depth - 1, keep_none)
+                if filtered is not None or (keep_none and v is None):
                     result[k] = filtered
             except Exception:
                 # Skip values that cause errors during filtering
@@ -831,8 +836,8 @@ def filter_exceptions_from_params(data: object, max_depth: int = 20) -> Any:
             if isinstance(item, Exception) or (callable(item) and not isinstance(item, type)):
                 continue
             try:
-                filtered = filter_exceptions_from_params(item, max_depth - 1)
-                if filtered is not None:
+                filtered = _filter_exceptions_from_params(item, max_depth - 1, keep_none)
+                if filtered is not None or (keep_none and item is None):
                     result_list.append(filtered)
             except Exception:
                 # Skip items that cause errors during filtering
@@ -914,16 +919,19 @@ def set_response_cost_in_hidden_params(response: _CarriesHiddenParams, cost: flo
 
 _HIDDEN_PARAMS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _PROVIDER_HEADERS_ADAPTER: Final = TypeAdapter(Mapping[str, str])
+_RATE_LIMIT_HEADER_PREFIXES: Final = ("anthropic-ratelimit-", "x-ratelimit-")
 
 
 def set_provider_response_headers_in_hidden_params(
-    response: _CarriesHiddenParams, headers: httpx.Headers | Mapping[str, str]
+    response: _CarriesHiddenParams,
+    headers: httpx.Headers | Mapping[str, str],
+    process_headers: Callable[[dict[str, str]], Mapping[str, object]] = process_response_headers,
 ) -> None:
     hidden_params: Final = response.hidden_params
     existing_additional_headers: Final[object] = hidden_params.get("additional_headers")
     raw_headers: Final[dict[str, str]] = dict(headers)  # mutable-ok: stored as the plain-dict hidden param
     additional_headers: Final[dict[str, object]] = {  # mutable-ok: assigned into the plain-dict hidden params
-        **process_response_headers(raw_headers),
+        **process_headers(raw_headers),
         **(existing_additional_headers if isinstance(existing_additional_headers, Mapping) else _NO_HEADERS),
     }
     hidden_params["headers"] = raw_headers
@@ -937,3 +945,27 @@ def get_provider_response_headers_from_hidden_params(response: object) -> Mappin
         return _PROVIDER_HEADERS_ADAPTER.validate_python(validated.get("headers"))
     except ValidationError:
         return None
+
+
+def rate_limit_headers(headers: Mapping[str, object]) -> Mapping[str, str]:
+    return MappingProxyType(
+        {
+            name.lower(): value
+            for name, value in headers.items()
+            if name.lower().startswith(_RATE_LIMIT_HEADER_PREFIXES) and isinstance(value, str) and value.isascii()
+        }
+    )
+
+
+def get_recorded_rate_limit_headers(model_call_details: Mapping[str, object]) -> Mapping[str, str] | None:
+    try:
+        recorded: Final = _PROVIDER_HEADERS_ADAPTER.validate_python(model_call_details.get("response_headers"))
+    except ValidationError:
+        return None
+    return rate_limit_headers(recorded)
+
+
+def finite_cost(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        return None
+    return float(value)

@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 import litellm
 from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     encrypted_reasoning_signature,
@@ -488,6 +489,84 @@ class TestResponseCompletedUsage:
             "cache_creation_input_tokens": 10,
             "cache_read_input_tokens": 4004,
         }
+
+
+_BRIDGED_PROMPT: Final = "What is the capital of France?"
+_BRIDGED_REPLY: Final = "The capital of France is Paris."
+
+
+def _bridged_responses_sse(usage: Mapping[str, object]) -> bytes:
+    response: Final = {
+        "id": "resp_bridged",
+        "object": "response",
+        "created_at": 1,
+        "model": "gpt-4o-mini",
+        "output": [],
+    }
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress"}},
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 1,
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": _BRIDGED_REPLY,
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 2,
+            "response": {**response, "status": "completed", "usage": usage},
+        },
+    )
+    return b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)
+
+
+@pytest.mark.parametrize(
+    ("usage", "served"),
+    [
+        ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30}, lambda estimated_output: (12, 18)),
+        ({"input_tokens": "many", "output_tokens": 6, "total_tokens": 30}, lambda estimated_output: (24, 6)),
+        (
+            {"input_tokens": 12, "output_tokens": 2.5, "total_tokens": None},
+            lambda estimated_output: (12, estimated_output),
+        ),
+    ],
+    ids=["null_output_with_total", "unparseable_input_with_total", "fractional_output_without_total"],
+)
+async def test_messages_stream_bridged_to_the_responses_api_serves_missing_usage_counts_filled(
+    usage: Mapping[str, object], served: Callable[[int], tuple[int, int]]
+) -> None:
+    estimated_output: Final = litellm.token_counter(
+        model="gpt-4o-mini", text=_BRIDGED_REPLY, count_response_tokens=True
+    )
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": _BRIDGED_PROMPT}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="bridged-messages-usage",
+        function_id="bridged-messages-usage",
+    )
+    responses_stream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, content=_bridged_responses_sse(usage)),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-4o-mini", "input": _BRIDGED_PROMPT},
+        custom_llm_provider="openai",
+    )
+    bridge: Final = AnthropicResponsesStreamWrapper(responses_stream=responses_stream, model="gpt-4o-mini")
+
+    delta_usages: Final = [
+        as_str_mapping(chunk.get("usage")) or {} async for chunk in bridge if chunk.get("type") == "message_delta"
+    ]
+
+    assert estimated_output > 0
+    assert [(delta_usage.get("input_tokens"), delta_usage.get("output_tokens")) for delta_usage in delta_usages] == [
+        served(estimated_output)
+    ]
 
 
 class TestRefusalStreamEvents:
@@ -1241,3 +1320,130 @@ def test_a_disconnect_after_done_only_tool_calls_bills_the_arguments_the_client_
 
     assert billed_for_deltas
     assert billed_for_done_only == billed_for_deltas
+
+
+def test_an_mcp_call_streams_as_its_tool_use_and_result_blocks_before_the_answer() -> None:
+    call: Final = {
+        "type": "mcp_call",
+        "id": "mcp_0abc",
+        "server_label": "docs",
+        "name": "read_wiki_structure",
+        "arguments": '{"repoName": "BerriAI/litellm"}',
+        "output": "1 Overview",
+        "error": None,
+    }
+
+    chunks: Final = _process_all(
+        [
+            {"type": "response.output_item.added", "item": {**call, "arguments": "", "output": None}},
+            {"type": "response.mcp_call_arguments.delta", "item_id": "mcp_0abc", "delta": '{"repoName"'},
+            {"type": "response.output_item.done", "item": call},
+            {"type": "response.output_item.added", "item": {"type": "message", "id": "msg_1"}},
+            {"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Overview"},
+            {"type": "response.output_item.done", "item": {"type": "message", "id": "msg_1"}},
+        ]
+    )
+
+    assert chunks == [
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "mcp_tool_use",
+                "id": "mcp_0abc",
+                "name": "read_wiki_structure",
+                "server_name": "docs",
+                "input": {},
+            },
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"repoName": "BerriAI/litellm"}'},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "mcp_tool_result",
+                "tool_use_id": "mcp_0abc",
+                "is_error": False,
+                "content": [{"type": "text", "text": "1 Overview"}],
+            },
+        },
+        {"type": "content_block_stop", "index": 1},
+        {"type": "content_block_start", "index": 2, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": "Overview"}},
+        {"type": "content_block_stop", "index": 2},
+    ]
+
+
+def _delta(chunk: Mapping[str, object], key: str) -> object:
+    delta: Final = chunk["delta"]
+    assert isinstance(delta, Mapping)
+    return delta[key]
+
+
+class TestClientToolSearchStream:
+    @staticmethod
+    def _search_turn() -> list[object]:
+        done_item: Final = {
+            "type": "tool_search_call",
+            "id": "tsc_1",
+            "call_id": "call_search",
+            "execution": "client",
+            "arguments": {"query": "weather forecast"},
+            "status": "completed",
+        }
+        return [
+            {"type": "response.created"},
+            {
+                "type": "response.output_item.added",
+                "item": {
+                    "type": "tool_search_call",
+                    "id": "tsc_1",
+                    "call_id": "call_search",
+                    "execution": "client",
+                    "arguments": {},
+                    "status": "in_progress",
+                },
+            },
+            {"type": "response.output_item.done", "item": done_item},
+            {"type": "response.completed", "response": SimpleNamespace(output=[done_item], status="completed")},
+        ]
+
+    @staticmethod
+    def _drain(events: list[object], tool_search_name: str | None) -> list[Mapping[str, object]]:
+        async def _gen() -> AsyncIterator[object]:
+            for event in events:
+                yield event
+
+        async def _run() -> list[Mapping[str, object]]:
+            wrapper: Final = AnthropicResponsesStreamWrapper(
+                responses_stream=_gen(), model="m", tool_search_name=tool_search_name
+            )
+            return [chunk async for chunk in wrapper]
+
+        return asyncio.run(_run())
+
+    def test_search_call_streams_as_one_search_tool_use_and_stops_for_the_tool(self):
+        chunks: Final = self._drain(self._search_turn(), "ToolSearch")
+
+        assert [c["content_block"] for c in chunks if c["type"] == "content_block_start"] == [
+            {"type": "tool_use", "id": "call_search", "name": "ToolSearch", "input": {}}
+        ]
+        streamed_input: Final = "".join(
+            str(_delta(c, "partial_json"))
+            for c in chunks
+            if c["type"] == "content_block_delta" and _delta(c, "type") == "input_json_delta"
+        )
+        assert json.loads(streamed_input) == {"query": "weather forecast"}
+        assert [c["type"] for c in chunks if c["type"] == "content_block_stop"] == ["content_block_stop"]
+        assert [_delta(c, "stop_reason") for c in chunks if c["type"] == "message_delta"] == ["tool_use"]
+
+    def test_search_call_is_not_a_tool_use_without_a_client_search_tool(self):
+        chunks: Final = self._drain(self._search_turn(), None)
+
+        assert not [c for c in chunks if c["type"] == "content_block_start"]
+        assert [_delta(c, "stop_reason") for c in chunks if c["type"] == "message_delta"] == ["end_turn"]

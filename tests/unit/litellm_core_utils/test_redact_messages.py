@@ -13,6 +13,7 @@ import os
 import threading
 from collections.abc import AsyncIterator, Mapping
 from datetime import datetime
+from functools import reduce
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Optional, Union
 from unittest.mock import patch
@@ -20,20 +21,29 @@ from unittest.mock import patch
 import httpx
 import pytest
 import pytest_asyncio
+from fastapi.encoders import jsonable_encoder
 from pydantic import JsonValue
 
 import litellm
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE, REDACTED_BY_LITELLM
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.shadow_eval_logger import GuardrailRequestSnapshot, ShadowEvalLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.redact_messages import (
     _redact_responses_api_output,
     perform_redaction,
-    redact_streaming_responses_for_custom_logger,
+    redacted_model_call_details_for_custom_logger,
     redacted_standard_logging_payload,
     should_redact_message_logging,
 )
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.main import mock_responses_api_response
+from litellm.responses.utils import responses_api_response_keeping_valid_fields
+from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.llms.openai import ResponseCompletedEvent
 from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import (
     ModelResponse,
@@ -46,6 +56,7 @@ from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outco
 
 SECRET: Final = "private-redaction-canary"
 SIGNATURE: Final = "opaque-thought-signature"
+_CALL_TIME: Final = datetime(2026, 1, 1)
 
 
 def _provider_fields() -> dict[str, object]:
@@ -194,6 +205,47 @@ def _make_model_call_details(
     if standard_callback_dynamic_params is not None:
         details["standard_callback_dynamic_params"] = standard_callback_dynamic_params
     return details
+
+
+def test_redaction_hides_the_answer_of_a_responses_api_reply_the_client_gets_as_sent() -> None:
+    served: Final = OpenAIResponsesAPIConfig().transform_response_api_response(
+        model="gpt-5.6",
+        raw_response=httpx.Response(
+            200,
+            json={
+                "id": "resp_1",
+                "created_at": 1,
+                "model": "gpt-5.6",
+                "object": "response",
+                "status": "completed",
+                "truncation": "",
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": SECRET, "annotations": []}],
+                    }
+                ],
+            },
+        ),
+        logging_obj=Logging(
+            model="gpt-5.6",
+            messages=[],
+            stream=False,
+            call_type="responses",
+            start_time=None,
+            litellm_call_id="test",
+            function_id="test",
+        ),
+    )
+
+    logged: Final = json.dumps(jsonable_encoder(perform_redaction({}, served)))
+
+    assert SECRET not in logged, logged
+    assert REDACTED_BY_LITELLM in logged, logged
+    assert jsonable_encoder(served)["output"][0]["content"][0]["text"] == SECRET
 
 
 class TestShouldRedactMessageLogging:
@@ -902,6 +954,48 @@ class TestPerformRedaction:
         assert "vertex_ai_safety_ratings" not in hidden_params
         assert "vertex_ai_citation_metadata" not in hidden_params
 
+    def test_vertex_metadata_redaction_leaves_the_response_hidden_params_it_was_copied_from(self):
+        """Non-streamed success_handler stores the response's own _hidden_params dict in metadata, and the
+        proxy still reads that response after logging."""
+        grounding: Final = [{"webSearchQueries": ["sensitive search term"]}]
+        response_hidden_params: Final = {"response_cost": 0.01, "vertex_ai_grounding_metadata": grounding}
+        details: Final[dict[str, object]] = {"litellm_params": {"metadata": {"hidden_params": response_hidden_params}}}
+
+        perform_redaction(details, None)
+
+        assert details["litellm_params"]["metadata"]["hidden_params"] == {"response_cost": 0.01}
+        assert response_hidden_params == {"response_cost": 0.01, "vertex_ai_grounding_metadata": grounding}
+
+    def test_streaming_redaction_leaves_the_callers_responses_api_reply_as_sent(self):
+        """The MCP auto-execute loop runs tools from the streamed reply the caller holds."""
+        arguments: Final = '{"text": "lavender field"}'
+        served: Final = responses_api_response_keeping_valid_fields(
+            {
+                "id": "resp_1",
+                "created_at": 1,
+                "model": "grok-4.7",
+                "object": "response",
+                "status": "completed",
+                "truncation": "",
+                "output": [
+                    {
+                        "id": "fc_1",
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "reverse_text",
+                        "arguments": arguments,
+                        "status": "completed",
+                    }
+                ],
+            }
+        )
+        details: Final[dict[str, object]] = {"stream": True, "async_complete_streaming_response": served}
+
+        perform_redaction(details, None)
+
+        assert details["async_complete_streaming_response"].output[0].arguments == REDACTED_BY_LITELLM
+        assert served.output[0].arguments == arguments
+
     def test_redact_async_complete_streaming_response(self):
         """Test that async_complete_streaming_response is properly redacted."""
         response_obj = litellm.ModelResponse(
@@ -1002,7 +1096,7 @@ class TestPerformRedaction:
         )
 
 
-class TestRedactStreamingResponsesForCustomLogger:
+class TestRedactedModelCallDetailsForCustomLogger:
     def _model_call_details(self):
         response_obj = litellm.ModelResponse(
             choices=[litellm.Choices(message=litellm.Message(content="secret content", role="assistant"))]
@@ -1016,7 +1110,7 @@ class TestRedactStreamingResponsesForCustomLogger:
         model_call_details, response_obj = self._model_call_details()
         opted_out_logger = CustomLogger(message_logging=False)
 
-        redacted_details = redact_streaming_responses_for_custom_logger(
+        redacted_details = redacted_model_call_details_for_custom_logger(
             model_call_details=model_call_details, custom_logger=opted_out_logger
         )
 
@@ -1029,7 +1123,7 @@ class TestRedactStreamingResponsesForCustomLogger:
         model_call_details, response_obj = self._model_call_details()
         compliant_logger = CustomLogger()
 
-        result_details = redact_streaming_responses_for_custom_logger(
+        result_details = redacted_model_call_details_for_custom_logger(
             model_call_details=model_call_details, custom_logger=compliant_logger
         )
 
@@ -1461,6 +1555,889 @@ async def test_streaming_redaction_scoped_to_opted_out_logger():
         litellm.callbacks = []
 
 
+class _PromptAndAnswerRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.hooked: tuple[tuple[object, object], ...] = ()
+        self.seen: tuple[tuple[object, object], ...] = ()
+        self.logged: Final = asyncio.Event()
+
+    async def async_logging_hook(self, kwargs, result, call_type):
+        self.hooked = (*self.hooked, (kwargs["messages"][0]["content"], result.choices[0].message.content))
+        return kwargs, result
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.seen = (*self.seen, (kwargs["messages"][0]["content"], response_obj.choices[0].message.content))
+        self.logged.set()
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_leaves_the_next_logger_its_prompt_and_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    opted_out_logger: Final = _PromptAndAnswerRecorder(message_logging=False)
+    compliant_logger: Final = _PromptAndAnswerRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [opted_out_logger, compliant_logger])
+
+    _ = await litellm.acompletion(
+        model="gpt-5-mini", messages=[{"role": "user", "content": "hi"}], mock_response="hello"
+    )
+    _ = await asyncio.wait_for(
+        asyncio.gather(opted_out_logger.logged.wait(), compliant_logger.logged.wait()), timeout=5
+    )
+
+    assert (opted_out_logger.hooked, opted_out_logger.seen, compliant_logger.hooked, compliant_logger.seen) == (
+        ((REDACTED_BY_LITELLM, REDACTED_BY_LITELLM),),
+        ((REDACTED_BY_LITELLM, REDACTED_BY_LITELLM),),
+        (("hi", "hello"),),
+        (("hi", "hello"),),
+    )
+
+
+class _HookOutputRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.seen: tuple[tuple[object, ...], ...] = ()
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.seen = (
+            *self.seen,
+            (
+                kwargs.get("hook_tag"),
+                response_obj.system_fingerprint,
+                kwargs["messages"][0]["content"],
+                response_obj.choices[0].message.content,
+            ),
+        )
+        self.logged.set()
+
+
+class _TaggingHookOutputRecorder(_HookOutputRecorder):
+    async def async_logging_hook(self, kwargs, result, call_type):
+        return {**kwargs, "hook_tag": "added-by-hook"}, result.model_copy(update={"system_fingerprint": "added-by-hook"})
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_its_own_hook_output_and_the_next_logger_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    opted_out_logger: Final = _TaggingHookOutputRecorder(message_logging=False)
+    compliant_logger: Final = _HookOutputRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [opted_out_logger, compliant_logger])
+
+    _ = await litellm.acompletion(
+        model="gpt-5-mini", messages=[{"role": "user", "content": "hi"}], mock_response="hello"
+    )
+    _ = await asyncio.wait_for(
+        asyncio.gather(opted_out_logger.logged.wait(), compliant_logger.logged.wait()), timeout=5
+    )
+
+    assert (opted_out_logger.seen, compliant_logger.seen) == (
+        (("added-by-hook", "added-by-hook", REDACTED_BY_LITELLM, REDACTED_BY_LITELLM),),
+        ((None, None, "hi", "hello"),),
+    )
+
+
+class _StreamEventHookOutputRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__(message_logging=False)
+        self.seen: tuple[object, ...] = ()
+
+    async def async_logging_hook(self, kwargs, result, call_type):
+        return kwargs, {**result, "hook_tag": "added-by-hook"}
+
+    async def async_log_stream_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.seen = (*self.seen, response_obj)
+
+
+@pytest.mark.usefixtures("isolate_litellm_state")
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_its_own_hook_output_on_a_mid_stream_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    recorder: Final = _StreamEventHookOutputRecorder()
+    logging_obj: Final = Logging(
+        model="gpt-5-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=_CALL_TIME,
+        litellm_call_id="mid-stream",
+        function_id="mid-stream",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5-mini",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": "mid-stream", "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    chunk: Final = ModelResponseStream(choices=[{"index": 0, "delta": {"role": "assistant", "content": "hel"}}])
+
+    await logging_obj.async_success_handler(result=chunk, start_time=_CALL_TIME, end_time=_CALL_TIME)
+
+    assert recorder.seen == ({"text": REDACTED_BY_LITELLM, "hook_tag": "added-by-hook"},)
+
+
+HOOK_NOTE: Final = "added-by-hook"
+METADATA_KEYS: Final = ("metadata", "litellm_metadata")
+STREAMED_REPLY_KEYS: Final = ("complete_streaming_response", "async_complete_streaming_response", "complete_response")
+
+
+def _logging_with_callbacks(call_type: str, *, stream: bool, callbacks: list[CustomLogger]) -> Logging:
+    is_async: Final = call_type.startswith("a")
+    return Logging(
+        model="gpt-5-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        call_type=call_type,
+        start_time=_CALL_TIME,
+        litellm_call_id=call_type,
+        function_id=call_type,
+        dynamic_success_callbacks=None if is_async else callbacks,
+        dynamic_async_success_callbacks=callbacks if is_async else None,
+    )
+
+
+async def _log_success(logging_obj: Logging, call_type: str, result: object) -> None:
+    if call_type.startswith("a"):
+        await logging_obj.async_success_handler(result=result, start_time=_CALL_TIME, end_time=_CALL_TIME)
+        return
+    logging_obj.success_handler(result=result, start_time=_CALL_TIME, end_time=_CALL_TIME)
+
+
+def _metadata_by_location(kwargs: Mapping[str, object]) -> Mapping[str, dict[str, object]]:
+    params: Final = kwargs["litellm_params"]
+    return {
+        **{key: kwargs[key] for key in METADATA_KEYS if isinstance(kwargs.get(key), dict)},
+        **{f"litellm_params.{key}": params[key] for key in METADATA_KEYS if isinstance(params.get(key), dict)},
+    }
+
+
+def _noted_locations(kwargs: Mapping[str, object]) -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            location
+            for location, metadata in _metadata_by_location(kwargs).items()
+            if metadata.get("hook_note") == HOOK_NOTE or HOOK_NOTE in metadata.get("tags", ())
+        )
+    )
+
+
+class _MetadataNoteRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.seen: tuple[tuple[str, ...], ...] = ()
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.seen = (*self.seen, _noted_locations(kwargs))
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _MetadataNotingRecorder(_MetadataNoteRecorder):
+    def logging_hook(self, kwargs, result, call_type):
+        for metadata in _metadata_by_location(kwargs).values():
+            metadata["hook_note"] = HOOK_NOTE
+        return kwargs, result
+
+    async def async_logging_hook(self, kwargs, result, call_type):
+        return self.logging_hook(kwargs, result, call_type)
+
+
+@pytest.mark.usefixtures("isolate_litellm_state")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_keeps_its_hook_metadata_writes_from_the_next_logger(
+    call_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    opted_out_logger: Final = _MetadataNotingRecorder(message_logging=False)
+    plain_logger: Final = _MetadataNoteRecorder()
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=False, callbacks=[opted_out_logger, plain_logger])
+    logging_obj.update_environment_variables(
+        model="gpt-5-mini",
+        user=None,
+        optional_params={},
+        litellm_params={
+            "litellm_call_id": call_type,
+            "metadata": {"user_api_key_alias": "team-key"},
+            "litellm_metadata": {"user_api_key_alias": "team-key"},
+        },
+        custom_llm_provider="openai",
+        metadata={"request_tag": "nightly"},
+        litellm_metadata={"request_tag": "nightly"},
+    )
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert (opted_out_logger.seen, plain_logger.seen) == (
+        (("litellm_metadata", "litellm_params.litellm_metadata", "litellm_params.metadata", "metadata"),),
+        ((),),
+    )
+
+
+class _MetadataTagAppendingRecorder(_MetadataNoteRecorder):
+    def logging_hook(self, kwargs, result, call_type):
+        for metadata in _metadata_by_location(kwargs).values():
+            metadata["tags"].append(HOOK_NOTE)
+        return kwargs, result
+
+    async def async_logging_hook(self, kwargs, result, call_type):
+        return self.logging_hook(kwargs, result, call_type)
+
+
+@pytest.mark.usefixtures("isolate_litellm_state")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_keeps_its_hook_tag_appends_from_the_next_logger(
+    call_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    opted_out_logger: Final = _MetadataTagAppendingRecorder(message_logging=False)
+    plain_logger: Final = _MetadataNoteRecorder()
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=False, callbacks=[opted_out_logger, plain_logger])
+    logging_obj.update_environment_variables(
+        model="gpt-5-mini",
+        user=None,
+        optional_params={},
+        litellm_params={
+            "litellm_call_id": call_type,
+            "metadata": {"tags": ["nightly"]},
+            "litellm_metadata": {"tags": ["nightly"]},
+        },
+        custom_llm_provider="openai",
+        metadata={"tags": ["nightly"]},
+        litellm_metadata={"tags": ["nightly"]},
+    )
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert (opted_out_logger.seen, plain_logger.seen) == (
+        (("litellm_metadata", "litellm_params.litellm_metadata", "litellm_params.metadata", "metadata"),),
+        ((),),
+    )
+
+
+class _LaterHookRewriter(CustomLogger):
+    def logging_hook(self, kwargs, result, call_type):
+        kwargs["litellm_params"]["metadata"]["later_hook_note"] = HOOK_NOTE
+        return kwargs, result.model_copy(update={"id": "rewritten-by-a-later-hook"})
+
+    async def async_logging_hook(self, kwargs, result, call_type):
+        return self.logging_hook(kwargs, result, call_type)
+
+
+class _OptedOutHookRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__(message_logging=False)
+        self.hooked: tuple[object, ...] = ()
+        self.seen: tuple[tuple[object, object], ...] = ()
+
+    def logging_hook(self, kwargs, result, call_type):
+        self.hooked = (*self.hooked, result.id)
+        return kwargs, result
+
+    async def async_logging_hook(self, kwargs, result, call_type):
+        return self.logging_hook(kwargs, result, call_type)
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.seen = (*self.seen, (kwargs["litellm_params"]["metadata"].get("later_hook_note"), response_obj.id))
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+@pytest.mark.usefixtures("isolate_litellm_state")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_what_hooks_registered_after_it_wrote(
+    call_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    opted_out_logger: Final = _OptedOutHookRecorder()
+    logging_obj: Final = _logging_with_callbacks(
+        call_type, stream=False, callbacks=[opted_out_logger, _LaterHookRewriter()]
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5-mini",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert (opted_out_logger.hooked, opted_out_logger.seen) == (
+        ("rewritten-by-a-later-hook",),
+        ((HOOK_NOTE, "rewritten-by-a-later-hook"),),
+    )
+
+
+class _RequestNoteRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.seen: tuple[tuple[tuple[str, ...], object], ...] = ()
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.seen = (*self.seen, (_noted_locations(kwargs), kwargs["optional_params"].get("hook_note")))
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+def _body_metadata(kwargs: Mapping[str, object]) -> dict[str, object]:
+    return reduce(_dict_at, ("proxy_server_request", "body", "metadata"), _dict_at(kwargs, "litellm_params"))
+
+
+class _RequestBodyWritingRecorder(_RequestNoteRecorder):
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        tags: Final = _body_metadata(kwargs)["tags"]
+        assert isinstance(tags, list)
+        tags.append(HOOK_NOTE)
+        _dict_at(kwargs, "optional_params")["hook_note"] = HOOK_NOTE
+        return kwargs, result
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        return self.logging_hook(kwargs, result, call_type)
+
+
+@pytest.mark.usefixtures("isolate_litellm_state")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_keeps_its_hook_writes_through_the_request_body_to_itself(
+    call_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    opted_out_logger: Final = _RequestBodyWritingRecorder(message_logging=False)
+    plain_logger: Final = _RequestNoteRecorder()
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=False, callbacks=[opted_out_logger, plain_logger])
+    tags: Final = ["nightly"]
+    logging_obj.update_environment_variables(
+        model="gpt-5-mini",
+        user=None,
+        optional_params={},
+        litellm_params={
+            "litellm_call_id": call_type,
+            "metadata": {"tags": tags},
+            "proxy_server_request": {"body": {"metadata": {"tags": tags}}},
+        },
+        custom_llm_provider="openai",
+    )
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert (opted_out_logger.seen, plain_logger.seen) == (
+        ((("litellm_params.metadata",), HOOK_NOTE),),
+        (((), None),),
+    )
+
+class _BodyMetadataRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.seen: tuple[tuple[object, object], ...] = ()
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        metadata: Final = kwargs["litellm_params"]["proxy_server_request"]["body"]["metadata"]
+        self.seen = (*self.seen, (metadata.get("hook_note"), metadata["payload"]))
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _BodyMetadataWritingRecorder(_BodyMetadataRecorder):
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        _body_metadata(kwargs)["hook_note"] = HOOK_NOTE
+        return kwargs, result
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        return self.logging_hook(kwargs, result, call_type)
+
+
+@pytest.mark.usefixtures("isolate_litellm_state")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_keeps_its_body_metadata_writes_without_copying_the_payload_below(
+    call_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    opted_out_logger: Final = _BodyMetadataWritingRecorder(message_logging=False)
+    plain_logger: Final = _BodyMetadataRecorder()
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=False, callbacks=[opted_out_logger, plain_logger])
+    payload: Final = [{"row": row, "labels": ["a", "b"]} for row in range(3)]
+    logging_obj.update_environment_variables(
+        model="gpt-5-mini",
+        user=None,
+        optional_params={},
+        litellm_params={
+            "litellm_call_id": call_type,
+            "metadata": {},
+            "proxy_server_request": {"body": {"metadata": {"payload": payload}}},
+        },
+        custom_llm_provider="openai",
+    )
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert len(opted_out_logger.seen) == len(plain_logger.seen) == 1
+    assert (opted_out_logger.seen[0][0], plain_logger.seen[0][0]) == (HOOK_NOTE, None)
+    assert opted_out_logger.seen[0][1] is payload
+    assert plain_logger.seen[0][1] is payload
+
+
+class _ParentSpan:
+    pass
+
+
+class _ParentSpanRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__(message_logging=False)
+        self.seen: tuple[object, ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.seen = (*self.seen, _dict_at(_dict_at(kwargs, "litellm_params"), "metadata")["litellm_parent_otel_span"])
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+@pytest.mark.usefixtures("isolate_litellm_state")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_the_request_parent_span_itself(
+    call_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    opted_out_logger: Final = _ParentSpanRecorder()
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=False, callbacks=[opted_out_logger])
+    parent_span: Final = _ParentSpan()
+    logging_obj.update_environment_variables(
+        model="gpt-5-mini",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {"litellm_parent_otel_span": parent_span}},
+        custom_llm_provider="openai",
+    )
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert len(opted_out_logger.seen) == 1
+    assert opted_out_logger.seen[0] is parent_span
+
+class _OptedOutMaskingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="opted-out-masking-guardrail",
+            event_hook=GuardrailEventHooks.logging_only,
+            default_on=True,
+            message_logging=False,
+        )
+        self.hook_runs: tuple[str, ...] = ()
+
+    def logging_hook(self, kwargs, result, call_type):
+        self.hook_runs = (*self.hook_runs, call_type)
+        kwargs["litellm_params"]["metadata"]["hook_note"] = HOOK_NOTE
+        return kwargs, result
+
+    async def async_logging_hook(self, kwargs, result, call_type):
+        return self.logging_hook(kwargs, result, call_type)
+
+
+@pytest.mark.usefixtures("isolate_litellm_state")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_guardrail_opted_out_of_message_logging_masks_every_callbacks_logs_with_one_hook_run(
+    call_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    guardrail: Final = _OptedOutMaskingGuardrail()
+    plain_logger: Final = _MetadataNoteRecorder()
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=False, callbacks=[guardrail, plain_logger])
+    logging_obj.update_environment_variables(
+        model="gpt-5-mini",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert (guardrail.hook_runs, plain_logger.seen) == ((call_type,), (("litellm_params.metadata",),))
+
+
+class _StreamedReplyRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: tuple[object, ...] = ()
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.seen = (*self.seen, response_obj.id)
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _StreamedReplyTaggingRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__(message_logging=False)
+        self.returned: tuple[object, ...] = ()
+        self.seen: tuple[frozenset[int], ...] = ()
+
+    def logging_hook(self, kwargs, result, call_type):
+        if not isinstance(result, (ModelResponse, ResponsesAPIResponse)):
+            return kwargs, result
+        tagged = result.model_copy(update={"id": HOOK_NOTE})
+        self.returned = (*self.returned, tagged)
+        return kwargs, tagged
+
+    async def async_logging_hook(self, kwargs, result, call_type):
+        return self.logging_hook(kwargs, result, call_type)
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        streamed_replies = (kwargs[key] for key in STREAMED_REPLY_KEYS if key in kwargs)
+        self.seen = (*self.seen, frozenset(map(id, (response_obj, *streamed_replies))))
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+def _chat_stream_end() -> tuple[object, str]:
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+    return reply, reply.id
+
+
+def _responses_stream_end() -> tuple[object, str]:
+    reply: Final = mock_responses_api_response("hello")
+    return ResponseCompletedEvent(type="response.completed", response=reply), reply.id
+
+
+@pytest.mark.usefixtures("isolate_litellm_state")
+@pytest.mark.parametrize(
+    ("call_type", "stream_end"),
+    [
+        ("completion", _chat_stream_end),
+        ("acompletion", _chat_stream_end),
+        ("responses", _responses_stream_end),
+        ("aresponses", _responses_stream_end),
+    ],
+)
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_the_streamed_reply_its_hook_returned(
+    call_type: str, stream_end, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    opted_out_logger: Final = _StreamedReplyTaggingRecorder()
+    plain_loggers: Final = (_StreamedReplyRecorder(), _StreamedReplyRecorder())
+    logging_obj: Final = _logging_with_callbacks(
+        call_type, stream=True, callbacks=[plain_loggers[0], opted_out_logger, plain_loggers[1]]
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5-mini",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    last_event, served_id = stream_end()
+
+    await _log_success(logging_obj, call_type, last_event)
+
+    assert len(opted_out_logger.returned) == 1
+    assert (opted_out_logger.seen, tuple(logger.seen for logger in plain_loggers)) == (
+        (frozenset({id(opted_out_logger.returned[0])}),),
+        ((served_id,), (served_id,)),
+    )
+
+
+WRITTEN_COST: Final = 0.000315
+WRITTEN_AT_DELIVERY: Final = "written-at-delivery"
+
+
+def _dict_at(holder: Mapping[str, object], key: str) -> dict[str, object]:
+    value: Final = holder.get(key)
+    assert isinstance(value, dict)
+    return value
+
+
+def _request_metadata(kwargs: Mapping[str, object]) -> dict[str, object]:
+    return _dict_at(_dict_at(kwargs, "litellm_params"), "metadata")
+
+
+class _DeliveryWriter(CustomLogger):
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        _request_metadata(kwargs)["delivery_note"] = WRITTEN_AT_DELIVERY
+        _dict_at(kwargs, "standard_logging_object")["response_cost"] = WRITTEN_COST
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _DeliveryRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.seen: tuple[tuple[object, object, object, object], ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        metadata: Final = _request_metadata(kwargs)
+        self.seen = (
+            *self.seen,
+            (
+                _dict_at(kwargs, "standard_logging_object").get("response_cost"),
+                metadata.get("delivery_note"),
+                metadata.get("hook_note"),
+                kwargs.get("messages"),
+            ),
+        )
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _HookNotingDeliveryRecorder(_DeliveryRecorder):
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        _request_metadata(kwargs)["hook_note"] = HOOK_NOTE
+        return kwargs, result
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        return self.logging_hook(kwargs, result, call_type)
+
+
+class _RaisingHookDeliveryRecorder(_DeliveryRecorder):
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        raise RuntimeError(HOOK_NOTE)
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        raise RuntimeError(HOOK_NOTE)
+
+
+def _logging_after_deliveries(call_type: str, *, stream: bool, callbacks: list[CustomLogger]) -> Logging:
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=stream, callbacks=callbacks)
+    logging_obj.update_environment_variables(
+        model="gpt-5-mini",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    return logging_obj
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_the_cost_an_earlier_callback_wrote_into_a_streamed_call(
+    call_type: str,
+) -> None:
+    opted_out_loggers: Final = (
+        _DeliveryRecorder(message_logging=False),
+        _HookNotingDeliveryRecorder(message_logging=False),
+    )
+    logging_obj: Final = _logging_after_deliveries(
+        call_type, stream=True, callbacks=[_DeliveryWriter(), *opted_out_loggers]
+    )
+    reply, _ = _chat_stream_end()
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert tuple(tuple(cost for cost, *_ in logger.seen) for logger in opted_out_loggers) == (
+        (WRITTEN_COST,),
+        (WRITTEN_COST,),
+    )
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_metadata_an_earlier_callback_wrote_and_keeps_its_hook_note(
+    call_type: str, stream: bool
+) -> None:
+    opted_out_logger: Final = _HookNotingDeliveryRecorder(message_logging=False)
+    plain_logger: Final = _DeliveryRecorder()
+    logging_obj: Final = _logging_after_deliveries(
+        call_type, stream=stream, callbacks=[_DeliveryWriter(), opted_out_logger, plain_logger]
+    )
+    reply, _ = _chat_stream_end()
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert tuple(tuple(seen[1:3] for seen in logger.seen) for logger in (opted_out_logger, plain_logger)) == (
+        ((WRITTEN_AT_DELIVERY, HOOK_NOTE),),
+        ((WRITTEN_AT_DELIVERY, None),),
+    )
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_whose_hook_raises_still_gets_its_redacted_event(
+    call_type: str,
+) -> None:
+    opted_out_logger: Final = _RaisingHookDeliveryRecorder(message_logging=False)
+    plain_logger: Final = _DeliveryRecorder()
+    logging_obj: Final = _logging_after_deliveries(call_type, stream=False, callbacks=[opted_out_logger, plain_logger])
+    reply, _ = _chat_stream_end()
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert tuple(tuple(seen[3] for seen in logger.seen) for logger in (opted_out_logger, plain_logger)) == (
+        ([{"role": "user", "content": REDACTED_BY_LITELLM}],),
+        ([{"role": "user", "content": "hi"}],),
+    )
+
+
+class _OptedOutShadowEvalRecorder(ShadowEvalLogger):
+    message_logging = False
+
+    def __init__(self) -> None:
+        super().__init__(prisma_provider=lambda: None, jobs_cache=InMemoryCache())
+        self.seen: tuple[object, ...] = ()
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: object,
+        end_time: object,
+        *,
+        guardrail_snapshot: GuardrailRequestSnapshot | None = None,
+    ) -> None:
+        assert isinstance(response_obj, ModelResponse)
+        self.seen = (*self.seen, response_obj.choices[0].message.content)
+        self.logged.set()
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+async def test_shadow_eval_logger_opted_out_of_message_logging_gets_the_answer_redacted_and_the_next_logger_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    shadow_logger: Final = _OptedOutShadowEvalRecorder()
+    compliant_logger: Final = _PromptAndAnswerRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [shadow_logger, compliant_logger])
+
+    _ = await litellm.acompletion(
+        model="gpt-5-mini", messages=[{"role": "user", "content": "hi"}], mock_response="hello"
+    )
+    _ = await asyncio.wait_for(asyncio.gather(shadow_logger.logged.wait(), compliant_logger.logged.wait()), timeout=5)
+
+    assert (shadow_logger.seen, compliant_logger.seen) == ((REDACTED_BY_LITELLM,), (("hi", "hello"),))
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+async def test_responses_api_reply_without_output_still_reaches_callbacks_when_message_logging_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    recorder: Final = TestCustomLogger()
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="aresponses",
+        start_time=_CALL_TIME,
+        litellm_call_id="no-output",
+        function_id="no-output",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": "no-output", "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    served: Final = OpenAIResponsesAPIConfig().transform_response_api_response(
+        model="gpt-5.6",
+        raw_response=httpx.Response(
+            200,
+            json={
+                "id": "resp_no_output",
+                "created_at": 1,
+                "model": "gpt-5.6",
+                "object": "response",
+                "status": "completed",
+                "usage": {"input_tokens": 15, "output_tokens": 2, "total_tokens": 17},
+            },
+        ),
+        logging_obj=logging_obj,
+    )
+
+    await logging_obj.async_success_handler(result=served, start_time=_CALL_TIME, end_time=_CALL_TIME)
+
+    assert recorder.response_obj is not None
+    assert recorder.response_obj.model_dump(exclude={"usage"}) == served.model_dump(exclude={"usage"})
+    assert recorder.logged_standard_logging_payload is not None
+    assert (
+        recorder.logged_standard_logging_payload["prompt_tokens"],
+        recorder.logged_standard_logging_payload["completion_tokens"],
+    ) == (15, 2)
+
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_redaction_responses_api():
@@ -1863,3 +2840,114 @@ async def test_redaction_with_metadata_completion_api():
     assert response["choices"][0]["message"]["content"] == "redacted-by-litellm"
     assert standard_logging_payload["messages"][0]["content"] == "redacted-by-litellm"
 
+
+def test_redact_standard_logging_payload_redacts_error_provider_specific_fields() -> None:
+    from typing import Final
+
+    from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
+
+    payload: Final[dict[str, object]] = {
+        "messages": [{"role": "user", "content": "secret prompt"}],
+        "error_information": {
+            "error_code": "400",
+            "error_class": "ContentPolicyViolationError",
+            "error_message": "Filtered",
+            "provider_specific_fields": {
+                "innererror": {"code": "ContentFiltered"},
+                "input": [{"content": "secret prompt"}],
+                "request": json.dumps({"messages": [{"role": "user", "content": "encoded prompt"}]}),
+            },
+        },
+    }
+    redacted: Final = redacted_standard_logging_payload(payload)
+    error_info: Final = redacted["error_information"]
+    assert isinstance(error_info, dict)
+    provider_fields: Final = error_info["provider_specific_fields"]
+    assert isinstance(provider_fields, dict)
+    assert provider_fields["innererror"] == {"code": "ContentFiltered"}
+    assert provider_fields["input"] == "REDACTED_BY_LITELM"
+    assert "encoded prompt" not in str(provider_fields["request"])
+    assert json.loads(str(provider_fields["request"]))["messages"] == "REDACTED_BY_LITELM"
+
+
+
+def _failure_payload_with_provider_fields(provider_fields: dict[str, object]) -> dict[str, object]:
+    return {
+        "messages": [{"role": "user", "content": "secret prompt"}],
+        "error_information": {
+            "error_code": "403",
+            "error_class": "PermissionDeniedError",
+            "error_message": "Input was flagged",
+            "provider_specific_fields": provider_fields,
+        },
+    }
+
+
+def test_redact_standard_logging_payload_redacts_moderation_flagged_input() -> None:
+    from typing import Final
+
+    from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
+
+    redacted: Final = redacted_standard_logging_payload(
+        _failure_payload_with_provider_fields(
+            {"metadata": {"reasons": ["harassment"], "flagged_input": "secret prompt", "model_slug": "m"}}
+        )
+    )
+    error_info: Final = redacted["error_information"]
+    assert isinstance(error_info, dict)
+    assert error_info["provider_specific_fields"] == {
+        "metadata": {"reasons": ["harassment"], "flagged_input": "REDACTED_BY_LITELM", "model_slug": "m"}
+    }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"detail":[{"type":"enum","msg":"Rôle invalide","input":"secret prompt"}]}',
+        '{"detail": [{"type": "enum", "msg": "R\\u00f4le invalide", "input": "secret prompt"}]}',
+    ],
+)
+def test_redact_standard_logging_payload_keeps_provider_json_string_format(raw: str) -> None:
+    from typing import Final
+
+    from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
+
+    redacted: Final = redacted_standard_logging_payload(_failure_payload_with_provider_fields({"metadata": {"raw": raw}}))
+    error_info: Final = redacted["error_information"]
+    assert isinstance(error_info, dict)
+    assert error_info["provider_specific_fields"] == {
+        "metadata": {"raw": raw.replace('"secret prompt"', '"REDACTED_BY_LITELM"')}
+    }
+
+
+@pytest.mark.parametrize(
+    ("provider_fields", "expected"),
+    [
+        ({"errors": ['{"input":"secret prompt"}']}, {"errors": ['{"input":"REDACTED_BY_LITELM"}']}),
+        ({"metadata": {"raw": '[{"input":"secret prompt"}]'}}, {"metadata": {"raw": '[{"input":"REDACTED_BY_LITELM"}]'}}),
+    ],
+    ids=["json-string-in-list", "top-level-json-array-string"],
+)
+def test_redact_standard_logging_payload_redacts_prompts_in_json_strings(
+    provider_fields: dict[str, object], expected: dict[str, object]
+) -> None:
+    from typing import Final
+
+    from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
+
+    redacted: Final = redacted_standard_logging_payload(_failure_payload_with_provider_fields(provider_fields))
+    error_info: Final = redacted["error_information"]
+    assert isinstance(error_info, dict)
+    assert error_info["provider_specific_fields"] == expected
+
+
+def test_redact_standard_logging_payload_keeps_json_string_without_prompt_unchanged() -> None:
+    from typing import Final
+
+    from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
+
+    raw: Final = '{\n  "detail": "bad role",\n  "temperature": 1e-7\n}'
+    redacted: Final = redacted_standard_logging_payload(_failure_payload_with_provider_fields({"metadata": {"raw": raw}}))
+    error_info: Final = redacted["error_information"]
+    assert isinstance(error_info, dict)
+    assert error_info["provider_specific_fields"] == {"metadata": {"raw": raw}}

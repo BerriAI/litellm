@@ -10,15 +10,17 @@ from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
     AnthropicMessagesStreamingResponse,
     BaseAnthropicMessagesStreamingIterator,
     aclose_if_supported,
+    inner_litellm_logging_obj,
     is_message_stop_chunk,
     is_provider_error_chunk,
 )
+from litellm.responses.streaming_iterator import partial_responses_incomplete_event_on_disconnect
 from litellm.types.caching import CACHED_STREAM_EVENTS_KEY
 
 if TYPE_CHECKING:
     from litellm.caching.caching_handler import LLMCachingHandler
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-    from litellm.types.llms.openai import AllMessageValues
+    from litellm.types.llms.openai import AllMessageValues, ResponseIncompleteEvent
     from litellm.types.utils import ModelResponseStream
 
 _EMPTY_MAPPING: Final[Mapping[str, object]] = MappingProxyType({})
@@ -53,6 +55,10 @@ class AnthropicMessagesStreamCacheWriter:
         return getattr(self.stream, "has_buffered_provider_output", False) is True
 
     @property
+    def litellm_logging_obj(self) -> "LiteLLMLoggingObj | None":
+        return inner_litellm_logging_obj(self.stream)
+
+    @property
     def chunks(self) -> "list[ModelResponseStream] | None":
         return cast(  # cast-ok: chunks is a list of ModelResponseStream on the inner stream
             "list[ModelResponseStream] | None", getattr(self.stream, "chunks", None)
@@ -69,6 +75,9 @@ class AnthropicMessagesStreamCacheWriter:
         return cast(  # cast-ok: model is a str on the inner stream
             "str | None", getattr(self.stream, "model", None)
         )
+
+    def partial_response_on_disconnect(self) -> "ResponseIncompleteEvent | None":
+        return partial_responses_incomplete_event_on_disconnect(self.stream)
 
     def __aiter__(self) -> "AnthropicMessagesStreamCacheWriter":
         return self

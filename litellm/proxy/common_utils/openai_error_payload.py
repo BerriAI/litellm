@@ -2,24 +2,26 @@
 ``type`` is a required string and ``param`` is nullable, neither of which the literal
 string ``"None"`` satisfies."""
 
-import json
 import re
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
 from fastapi import status
-from pydantic import TypeAdapter
 
-from litellm._logging import (
-    redact_internal_details_from_client_fields,
-    redact_internal_details_from_client_message,
+from litellm._logging import redact_internal_details_from_client_message
+from litellm.constants import STRINGIFIED_NONE
+from litellm.litellm_core_utils.provider_error_fields import (
+    redacted_provider_specific_fields as _redacted_provider_specific_fields,
 )
-from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE, STRINGIFIED_NONE
-from litellm.litellm_core_utils.core_helpers import http_error_status
+from litellm.litellm_core_utils.provider_error_fields import (
+    relayed_provider_specific_fields as _relayed_provider_specific_fields,
+)
 from litellm.proxy._types import ProxyException
 
 LITELLM_CALL_ID_HEADER: Final = "x-litellm-call-id"
+redacted_provider_specific_fields: Final = _redacted_provider_specific_fields
+relayed_provider_specific_fields: Final = _relayed_provider_specific_fields
 
 _OPENAI_ERROR_TYPE_BY_STATUS: Final[Mapping[int, str]] = MappingProxyType(
     {
@@ -29,15 +31,7 @@ _OPENAI_ERROR_TYPE_BY_STATUS: Final[Mapping[int, str]] = MappingProxyType(
     }
 )
 
-_ERROR_BODY: Final = TypeAdapter(dict[str, object])
-
-_NO_PROVIDER_SPECIFIC_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
-
 _OPENAI_ERROR_TYPE_SHAPE: Final = re.compile(r"[a-z][a-z0-9_]*")
-
-_OPENAI_ERROR_OBJECT_FIELDS: Final = frozenset(
-    {"object", "message", "type", "param", "code", "provider_specific_fields"}
-)
 
 
 def attribute_of(value: object, name: str, default: object = None) -> object:
@@ -90,65 +84,17 @@ def _relayable_text(carried: object) -> str:
     return redact_internal_details_from_client_message(carried).strip()
 
 
-def relayed_provider_specific_fields(
-    exc: object,
-) -> dict[str, object] | None:  # mutable-ok: ProxyException.provider_specific_fields is a dict
-    carried: Final = attribute_of(exc, "provider_specific_fields")
-    relayed: Final = {
-        **_error_body_provider_specific_fields(exc),
-        **(_ERROR_BODY.validate_python(carried) if isinstance(carried, dict) else {}),
-    }
-    return redacted_provider_specific_fields(relayed) if relayed else None
-
-
-def redacted_provider_specific_fields(
-    carried: object,
-) -> dict[str, object] | None:  # mutable-ok: ProxyException.provider_specific_fields is a dict
-    if not isinstance(carried, dict):
-        return None
-    redacted: Final = _ERROR_BODY.validate_python(
-        redact_internal_details_from_client_fields(_ERROR_BODY.validate_python(carried))
-    )
-    return redacted if _is_json_compliant(redacted) else None
-
-
-def _error_body_provider_specific_fields(exc: object) -> Mapping[str, object]:
-    body: Final = attribute_of(exc, "body")
-    carried: Final = body if isinstance(body, dict) else attribute_of(exc, PROVIDER_ERROR_BODY_ATTRIBUTE)
-    if not isinstance(carried, dict):
-        return _NO_PROVIDER_SPECIFIC_FIELDS
-    error_object: Final = _ERROR_BODY.validate_python(carried)
-    declared: Final = error_object.get("provider_specific_fields")
-    if isinstance(declared, dict):
-        return _ERROR_BODY.validate_python(declared)
-    return _openai_error_object_extras(error_object)
-
-
-def _is_json_compliant(fields: Mapping[str, object]) -> bool:
-    try:
-        _ = json.dumps(fields, allow_nan=False)
-    except (TypeError, ValueError, RecursionError):
-        return False
-    return True
-
-
-def _openai_error_object_extras(error_object: Mapping[str, object]) -> Mapping[str, object]:
-    relayable: Final = error_object.keys() if isinstance(error_object.get("message"), str) else {"code"}
-    return MappingProxyType(
-        {key: value for key, value in error_object.items() if key in relayable and _is_provider_specific(key, value)}
-    )
-
-
-def _is_provider_specific(key: str, value: object) -> bool:
-    if key == "code":
-        return value not in (None, "") and http_error_status(value) is None
-    return key not in _OPENAI_ERROR_OBJECT_FIELDS
-
-
 def litellm_call_id_headers(litellm_call_id: str | None) -> dict[str, str] | None:  # mutable-ok: ProxyException.headers
     if litellm_call_id is None:
         return None
     return {LITELLM_CALL_ID_HEADER: litellm_call_id}
+
+
+def failed_call_headers(
+    litellm_call_id: str | None, response_cost: float
+) -> dict[str, str]:  # mutable-ok: ProxyException.headers
+    cost_headers: Final = {"x-litellm-response-cost": str(response_cost)} if response_cost > 0 else {}
+    return {**(litellm_call_id_headers(litellm_call_id) or {}), **cost_headers}
 
 
 def with_litellm_call_id(exc: ProxyException, litellm_call_id: str | None) -> ProxyException:

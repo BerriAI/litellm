@@ -4,6 +4,7 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.anthropic.pass_through.messages.transformation import (
     AnthropicMessagesConfig,
 )
@@ -292,3 +293,34 @@ def test_anthropic_and_foundry_api_bases_gate_sampling_params_under_anthropic_ve
         _request_with_sampling_params(
             AnthropicMessagesConfig(), "claude-sonnet-4-6", "2026-10-21", drop_params=False, api_base=api_base
         )
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        ("claude-sonnet-5", {"type": "disabled"}),
+        ("claude-haiku-4-5", None),
+        ("claude-sonnet-5-5", {"type": "between_tools"}),
+    ],
+)
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_none_disables_only_optional_default_thinking(model: str, expected: dict[str, str] | None, drop_params: bool) -> None:
+    params: Final[dict[str, object]] = {"reasoning_effort": "none", "output_config": {"effort": "high"}}
+    AnthropicMessagesConfig()._translate_reasoning_effort_to_anthropic(model, params, 1024, "anthropic", drop_params)
+    assert params == ({"thinking": expected} if expected is not None else {})
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_always_on_none_requires_drop_params(drop_params: bool) -> None:
+    params: Final[dict[str, object]] = {"reasoning_effort": "none"}
+    if not drop_params:
+        with pytest.raises(AnthropicError, match=r"cannot disable thinking.*drop_params") as error:
+            AnthropicMessagesConfig()._translate_reasoning_effort_to_anthropic(
+                "claude-fable-5-1", params, 1024, "anthropic", drop_params
+            )
+        assert error.value.status_code == 400
+        return
+    AnthropicMessagesConfig()._translate_reasoning_effort_to_anthropic(
+        "claude-fable-5-1", params, 1024, "anthropic", drop_params
+    )
+    assert params == {}

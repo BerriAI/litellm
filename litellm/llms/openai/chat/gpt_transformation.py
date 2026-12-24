@@ -39,6 +39,9 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     file_id_urls_before_an_unreadable_part,
     has_file_id_urls,
 )
+from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
+    with_only_content_part_prompt_cache_breakpoints,
+)
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
@@ -96,6 +99,7 @@ def _pdf_data_url(url: str) -> str:
 
 
 _OBJECT_MAPPING: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_CHOICE_MAPPINGS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -479,6 +483,11 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             custom_llm_provider, api_base
         )
 
+    def _keeps_content_part_prompt_cache_breakpoints(self, model: str, litellm_params: Mapping[str, object]) -> bool:
+        """Whether a target that does not read OpenAI's full breakpoint dialect still takes a content part's
+        ``prompt_cache_breakpoint`` under drop_params."""
+        return False
+
     def _messages_and_tools_in_cache_mark_dialect(
         self,
         model: str,
@@ -506,9 +515,14 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         drops_breakpoints: Final = not reads_breakpoints and (
             litellm.drop_params is True or litellm_params.get("drop_params") is True
         )
+        keeps_content_part_breakpoints: Final = drops_breakpoints and self._keeps_content_part_prompt_cache_breakpoints(
+            model, litellm_params
+        )
         renamed: Final = (
             [AnthropicCacheControlHook.cache_control_as_prompt_cache_breakpoints(message) for message in messages]
             if reads_breakpoints
+            else [with_only_content_part_prompt_cache_breakpoints(message) for message in messages]
+            if keeps_content_part_breakpoints
             else [without_prompt_cache_breakpoints(message) for message in messages]
             if drops_breakpoints
             else list(messages)
@@ -974,8 +988,13 @@ class OpenAIChatCompletionStreamingHandler(BaseModelResponseIterator):
                     message=error_message,
                     body=as_str_mapping(_OBJECT_MAPPING.validate_python(chunk).get("error")),
                 )
-            choices = chunk.get("choices", [])
-            choices = self._map_reasoning_to_reasoning_content(choices)
+            raw_choices: Final = chunk.get("choices") or []
+            if any(choice.get("finish_reason") == "abort" for choice in _CHOICE_MAPPINGS.validate_python(raw_choices)):
+                raise OpenAIError(
+                    status_code=500,
+                    message="Upstream generation aborted (finish_reason=abort)",
+                )
+            choices: Final = self._map_reasoning_to_reasoning_content(raw_choices)
             fingerprint: Final = _OBJECT_MAPPING.validate_python(chunk).get("system_fingerprint")
 
             kwargs: Final[dict[str, Any]] = {

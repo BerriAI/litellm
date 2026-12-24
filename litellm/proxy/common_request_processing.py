@@ -34,7 +34,7 @@ from urllib.parse import urlparse
 
 import anyio
 import httpx
-import orjson
+import meteorjson
 from fastapi import HTTPException, Request, status
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -48,6 +48,7 @@ from litellm.anthropic_interface.exceptions import AnthropicErrorSseFrame, anthr
 from litellm.constants import (
     DD_TRACER_STREAMING_CHUNK_YIELD_RESOURCE,
     DEFAULT_MAX_RECURSE_DEPTH,
+    IMAGE_CALL_TYPES,
     LITELLM_CLIENT_DISCONNECT_DETAIL,
     LITELLM_DETAILED_TIMING,
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
@@ -85,6 +86,7 @@ from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
     guardrail_entries,
@@ -143,6 +145,7 @@ from litellm.proxy.common_utils.sse_keepalive import (
 )
 from litellm.proxy.dd_span_tagger import DDSpanTagger
 from litellm.proxy.guardrails.auto_router_compression import arm_pre_call as _arm_auto_router_compression
+from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
 from litellm.proxy.native_compaction import with_proxy_compaction_executor
 from litellm.proxy.openai_files_endpoints.common_utils import (
     ManagedResourceAccessChecker,
@@ -157,7 +160,11 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     _check_and_merge_model_level_guardrails,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     check_and_merge_model_level_guardrails,
 )
-from litellm.responses.streaming_iterator import partial_responses_incomplete_event_on_disconnect
+from litellm.responses.streaming_iterator import (
+    OutlivesItsConsumer,
+    partial_responses_incomplete_event_on_disconnect,
+    settle_responses_stream_after_consumer_left,
+)
 from litellm.router import Router
 from litellm.router_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.router_utils.auto_router_model_naming import AUTO_ROUTER_MODEL_PREFIX
@@ -315,6 +322,15 @@ def _withheld_provider_output(response: object) -> bool:
     return getattr(response, "has_buffered_provider_output", False) is True
 
 
+def _delivered_provider_output(response: object, delivered_chunk: bool) -> bool:
+    return delivered_chunk and getattr(response, "delivered_provider_output", True) is not False
+
+
+def _stream_success_refused(request_data: Mapping[str, object]) -> bool:
+    logging_obj: Final = request_data.get("litellm_logging_obj")
+    return isinstance(logging_obj, LiteLLMLoggingObj) and logging_obj.stream_success_refused
+
+
 async def close_guarded_stream(stream: object) -> None:
     if not isinstance(stream, AsyncGenerator):
         return
@@ -394,6 +410,9 @@ async def _record_streaming_client_disconnect_if_needed(
             return False
 
     logging_obj: Final = request_data.get("litellm_logging_obj")
+    # A guardrail refused the stream before the client left, so its failure row keeps the refusal's error.
+    if isinstance(logging_obj, LiteLLMLoggingObj) and logging_obj.stream_success_refused:
+        return True
     if logging_obj is not None:
         _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details.setdefault("litellm_params", {}))
         _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details)
@@ -418,6 +437,25 @@ def _deferred_stream_logging_is_armed(request_data: dict) -> bool:
         getattr(logging_obj, "_on_deferred_stream_complete", None) is not None
         and getattr(logging_obj, "_deferred_stream_complete_args", None) is not None
     )
+
+
+async def _release_parked_dispatch(
+    parked: tuple[object, ...], log_success: Callable[[object, object], Awaitable[None]]
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    match parked:
+        case (BilledRoundsDispatch() as billed,):
+            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=billed.dispatch)
+        case (logging_coroutine,) if asyncio.iscoroutine(logging_coroutine):
+            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=logging_coroutine)
+        case (assembled_response, cache_hit):
+            await log_success(assembled_response, cache_hit)
+        case _:
+            verbose_proxy_logger.error(
+                "Deferred stream logging dropped: unexpected stored args shape %s",
+                tuple(type(arg).__name__ for arg in parked),
+            )
 
 
 def _assembled_model_came_from_a_later_chunk(chunks: Sequence[object], assembled_model: object) -> bool:
@@ -481,13 +519,14 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: dict, respons
     max_parallel_requests slot release (one was dispatched here, or one had
     already been dispatched for this stream), so the caller can skip the
     explicit slot release and avoid a double release. Returns False when no
-    success event fired (logging disabled, nothing streamed, or assembly
-    failed) and the caller must release the slot itself.
+    success event fired (logging disabled, nothing streamed, assembly failed,
+    or a guardrail refused the stream, whose failure log is its only spend row)
+    and the caller must release the slot itself.
     """
     if litellm.disable_streaming_logging is True:
         return False
     logging_obj: Final = request_data.get("litellm_logging_obj")
-    if not isinstance(logging_obj, LiteLLMLoggingObj):
+    if not isinstance(logging_obj, LiteLLMLoggingObj) or logging_obj.stream_success_refused:
         return False
     if logging_obj.model_call_details.get("has_dispatched_final_stream_success"):
         # A natural end-of-stream success event already fired and released the
@@ -534,10 +573,11 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: dict, respons
 
 
 async def _dispatch_disconnect_billing_event(logging_obj: LiteLLMLoggingObj, partial_response: object) -> bool:
+    caching_details: Final = logging_obj.caching_details
     try:
         await logging_obj.dispatch_success_handlers(
             partial_response,
-            cache_hit=False,
+            cache_hit=caching_details is not None and caching_details.get("cache_hit") is True,
             start_time=None,
             end_time=None,
             prefer_async_handlers=True,
@@ -689,6 +729,14 @@ def serialize_http_exception_detail(
 
 
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(strict=True))
+
+
+def _failed_image_response_cost(request_data: Mapping[str, object]) -> float:
+    if request_data.get("call_type") not in IMAGE_CALL_TYPES:
+        return 0
+    return failure_row_response_cost(request_data) or 0
+
+
 _UNSEEN_DEPLOYMENT: Final = DropPolicy(drop_params=True, additional_drop_params=frozenset())
 
 
@@ -987,7 +1035,7 @@ async def _parse_event_data_for_error(event_line: str | bytes) -> int | None:
         if not json_str or json_str == "[DONE]":  # handle empty data or [DONE] message
             return None
         try:
-            data: Final[object] = orjson.loads(json_str)
+            data: Final[object] = meteorjson.loads(json_str)
             if isinstance(data, dict) and "error" in data and isinstance(data["error"], dict):
                 error_code_raw: Final = data["error"].get("code")
                 error_code: int | None = None
@@ -1008,7 +1056,7 @@ async def _parse_event_data_for_error(event_line: str | bytes) -> int | None:
                     return error_code
                 elif error_code_raw is not None:  # Log if original code was present but not valid
                     verbose_proxy_logger.warning("Error has invalid or non-convertible code: %s", error_code_raw)
-        except (orjson.JSONDecodeError, json.JSONDecodeError):
+        except (meteorjson.JSONDecodeError, json.JSONDecodeError):
             # not a known error chunk
             pass
     return None
@@ -1040,12 +1088,12 @@ def _extract_error_from_sse_chunk(event_line: str | bytes) -> dict:
             return default_error
 
         try:
-            data: Final[object] = orjson.loads(json_str)
+            data: Final[object] = meteorjson.loads(json_str)
             if isinstance(data, dict) and "error" in data:
                 error_obj: Final = data["error"]
                 if isinstance(error_obj, dict):
                     return error_obj
-        except (orjson.JSONDecodeError, json.JSONDecodeError):
+        except (meteorjson.JSONDecodeError, json.JSONDecodeError):
             pass
 
     return default_error
@@ -1826,6 +1874,15 @@ def _get_cost_breakdown_from_logging_obj(
 
 def _header_value(value: float | None) -> str | None:
     return str(value) if value is not None else None
+
+
+def response_cost_with_failed_attempts(response_cost: object, logging_obj: object) -> float | str:
+    if isinstance(response_cost, str):
+        return response_cost
+    own_cost: Final = response_cost if isinstance(response_cost, int | float) else 0.0
+    if not isinstance(logging_obj, LiteLLMLoggingObj):
+        return own_cost or ""
+    return logging_obj.with_failed_attempts_owed(own_cost) or ""
 
 
 def cost_headers(
@@ -2822,6 +2879,15 @@ class ProxyBaseLLMRequestProcessing:
         recomputed_cost: Final = logging_obj.response_cost_calculator(result=response)
         return recomputed_cost if isinstance(recomputed_cost, (int, float)) else ""
 
+    @staticmethod
+    def _recovered_cost_with_failed_attempts(*, response: object, logging_obj: LiteLLMLoggingObj) -> float | str:
+        recovered: Final = ProxyBaseLLMRequestProcessing._response_cost_from_logging_obj(
+            response=response, logging_obj=logging_obj
+        )
+        if "failed_attempts_billed_on_success" in logging_obj.model_call_details:
+            return recovered or ""
+        return response_cost_with_failed_attempts(recovered if isinstance(recovered, float) else None, logging_obj)
+
     def _debug_log_request_payload(self) -> None:
         """Log request payload at DEBUG level, truncating if too large."""
         if not verbose_proxy_logger.isEnabledFor(logging.DEBUG):
@@ -3020,6 +3086,8 @@ class ProxyBaseLLMRequestProcessing:
             await _cancel_pending_gather_tasks(tasks)
 
         response = responses[1]
+        if general_settings.get("cancel_on_disconnect") is not True and isinstance(responses[1], OutlivesItsConsumer):
+            responses[1].outlive_consumer_until_settled()
 
         _exception_raised = False
         try:
@@ -3299,9 +3367,9 @@ class ProxyBaseLLMRequestProcessing:
 
         recover_response_cost: Final = not response_cost and hidden_params.get("response_cost") is None
         computed_cost_for_headers: Final = (
-            self._response_cost_from_logging_obj(response=response, logging_obj=logging_obj) or ""
+            self._recovered_cost_with_failed_attempts(response=response, logging_obj=logging_obj)
             if recover_response_cost
-            else response_cost
+            else response_cost_with_failed_attempts(hidden_params.get("response_cost", response_cost), logging_obj)
         )
         llm_cost_for_headers: Final = (
             0.0
@@ -4053,7 +4121,7 @@ class ProxyBaseLLMRequestProcessing:
             _captured_user_api_key_dict: Final = user_api_key_dict
             _captured_logging_obj: Final = logging_obj
 
-            async def _on_deferred_stream_complete(assembled_response: object, cache_hit: object) -> None:
+            async def _run_guardrails_then_log(assembled_response: object, cache_hit: object) -> None:
                 await ProxyBaseLLMRequestProcessing._run_deferred_stream_guardrails(
                     captured_data=_captured_data,
                     captured_user_api_key_dict=_captured_user_api_key_dict,
@@ -4062,33 +4130,28 @@ class ProxyBaseLLMRequestProcessing:
                     cache_hit=cache_hit,
                 )
 
+            async def _on_deferred_stream_complete(*parked: object) -> None:
+                await _release_parked_dispatch(parked, _run_guardrails_then_log)
+
             logging_obj._on_deferred_stream_complete = _on_deferred_stream_complete
             return
 
         if route_type not in ("anthropic_messages", "aresponses") or not self._is_streaming_response(response):
             return
 
-        from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-
         _captured_native_logging_obj: Final = logging_obj
 
+        async def _log_success(assembled_response: object, cache_hit: object) -> None:
+            await _as_success_dispatcher(_captured_native_logging_obj).dispatch_success_handlers(
+                assembled_response,
+                cache_hit=cache_hit,
+                start_time=None,
+                end_time=None,
+                prefer_async_handlers=True,
+            )
+
         async def _on_deferred_native_stream_complete(*args: object) -> None:
-            match args:
-                case (logging_coroutine,) if asyncio.iscoroutine(logging_coroutine):
-                    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=logging_coroutine)
-                case (assembled_response, cache_hit):
-                    await _as_success_dispatcher(_captured_native_logging_obj).dispatch_success_handlers(
-                        assembled_response,
-                        cache_hit=cache_hit,
-                        start_time=None,
-                        end_time=None,
-                        prefer_async_handlers=True,
-                    )
-                case _:
-                    verbose_proxy_logger.error(
-                        "Deferred stream logging dropped: unexpected stored args shape %s",
-                        tuple(type(arg).__name__ for arg in args),
-                    )
+            await _release_parked_dispatch(args, _log_success)
 
         logging_obj._on_deferred_stream_complete = _on_deferred_native_stream_complete
 
@@ -4244,7 +4307,7 @@ class ProxyBaseLLMRequestProcessing:
             call_id=self.litellm_call_id,
             model_id=model_id,
             version=version,
-            response_cost=0,
+            response_cost=_failed_image_response_cost(_REQUEST_FIELDS.validate_python(self.data)),
             model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
             request_data=self.data,
             timeout=timeout,
@@ -4407,7 +4470,14 @@ class ProxyBaseLLMRequestProcessing:
                     request_data,
                     client_disconnected,
                 )
+            drained_to_provider_usage: Final = await settle_responses_stream_after_consumer_left(
+                response, drain=recorded_client_disconnect
+            )
             if recorded_client_disconnect:
+                ProxyLogging.drop_unfinished_chat_stream_dispatch(
+                    request_data,  # pyright: ignore[reportUnknownArgumentType]  # this helper's request_data parameter is an untyped dict
+                    response,  # pyright: ignore[reportAny]  # this helper's response parameter is typed Any
+                )
                 deferred_stream_logging_armed: Final = _deferred_stream_logging_is_armed(request_data)
                 ProxyLogging.fire_deferred_stream_logging(request_data)
                 # A disconnect-time success event (the deferred-guardrail flush
@@ -4417,8 +4487,8 @@ class ProxyBaseLLMRequestProcessing:
                 # no such event fires, so exactly one release happens; two
                 # concurrent releases would race and double-decrement under the
                 # limiter's in-memory fallback.
-                success_event_owns_slot_release = deferred_stream_logging_armed
-                if not deferred_stream_logging_armed:
+                success_event_owns_slot_release = deferred_stream_logging_armed or drained_to_provider_usage
+                if not success_event_owns_slot_release:
                     success_event_owns_slot_release = await _bill_partial_streamed_spend_on_disconnect(
                         request_data, response
                     )
@@ -4556,7 +4626,11 @@ class ProxyBaseLLMRequestProcessing:
             # only sees GeneratorExit on GC) cannot own the refund.
             client_disconnected = not stream_completed
             await close_guarded_stream(guarded_stream)
-            if not delivered_chunk and not _withheld_provider_output(response):
+            if (
+                not _delivered_provider_output(response, delivered_chunk)
+                and not _withheld_provider_output(response)
+                and not _stream_success_refused(request_data)
+            ):
                 from litellm.proxy.spend_tracking.budget_reservation import (
                     release_budget_reservation_on_cancel,
                 )
@@ -4567,10 +4641,13 @@ class ProxyBaseLLMRequestProcessing:
             verbose_proxy_logger.exception(
                 "litellm.proxy.proxy_server.async_data_generator(): Exception occured - %s", e
             )
-            transformed_exception: Final = await proxy_logging_obj.post_call_failure_hook(
-                user_api_key_dict=user_api_key_dict,
-                original_exception=e,
-                request_data=request_data,
+            transformed_exception: Final = await proxy_logging_obj.shield_refused_stream_failure_report(
+                proxy_logging_obj.post_call_failure_hook(
+                    user_api_key_dict=user_api_key_dict,
+                    original_exception=e,
+                    request_data=request_data,
+                ),
+                request_data.get("litellm_logging_obj"),
             )
             if transformed_exception is not None:
                 e = transformed_exception

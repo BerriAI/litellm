@@ -32,6 +32,10 @@ pub struct MessagesModelCapabilities {
     #[serde(default)]
     pub thinking_always_on: bool,
     #[serde(default)]
+    pub supports_between_tools_thinking: bool,
+    #[serde(default)]
+    pub thinking_on_by_default: bool,
+    #[serde(default)]
     pub supports_legacy_thinking: bool,
     #[serde(default)]
     pub supports_output_config: bool,
@@ -55,6 +59,8 @@ impl Default for MessagesModelCapabilities {
             supports_reasoning: false,
             supports_adaptive_thinking: false,
             thinking_always_on: false,
+            supports_between_tools_thinking: false,
+            thinking_on_by_default: false,
             supports_legacy_thinking: false,
             supports_output_config: false,
             supports_sampling_params: true,
@@ -110,6 +116,7 @@ impl ThinkingBudgets {
 pub struct ThinkingContext {
     pub capabilities: MessagesModelCapabilities,
     pub budgets: ThinkingBudgets,
+    pub drop_params: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MessagesTransformContext {
@@ -132,6 +139,7 @@ impl MessagesTransformContext {
             thinking: ThinkingContext {
                 capabilities,
                 budgets: ThinkingBudgets::from_lookup(env),
+                drop_params,
             },
             drop_params,
             claude_base_model: false,

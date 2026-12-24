@@ -473,3 +473,22 @@ def test_native_baseline_body_leaves_out_a_listed_sampling_param_the_model_does_
     assert body is not None
     assert "top_k" not in body
     assert body["max_tokens"] == 64
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_native_baseline_body_honors_per_request_drop_params_for_none_on_an_always_thinking_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    request: Final = {
+        "model": "claude-opus-5-5",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "none",
+        "drop_params": True,
+    }
+
+    body: Final = prepare_native_baseline_body(request, "anthropic/claude-opus-5-5")
+
+    assert body is not None
+    assert "thinking" not in body

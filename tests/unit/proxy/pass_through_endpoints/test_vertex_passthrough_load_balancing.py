@@ -8,6 +8,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     VertexAIPassThroughHandler,
     _base_vertex_proxy_route,
+    _forwarded_headers_for_credentialless_vertex_passthrough,
     _resolve_vertex_model_from_router,
     _upstream_headers_for_vertex_route,
 )
@@ -509,6 +510,27 @@ async def test_vertex_passthrough_does_not_forward_litellm_auth_token():
         # Verify we only have the expected headers (Authorization + any allowlisted ones present)
         # Since the request only had auth headers, only Authorization should be in output
         assert set(headers.keys()) == {"Authorization"}
+
+
+@pytest.mark.parametrize("authorization", ("{key}", "Bearer {key}"))
+def test_credentialless_vertex_does_not_forward_a_master_key_with_a_bearer_prefix(
+    authorization: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    master_key: Final = " ".join(("BEARER", "local-test-value"))
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", master_key)
+    request: Final = Request(
+        {
+            "type": "http",
+            "headers": [
+                (b"authorization", authorization.format(key=master_key).encode()),
+                (b"x-goog-api-key", b"upstream-placeholder"),
+            ],
+        }
+    )
+
+    forwarded: Final = _forwarded_headers_for_credentialless_vertex_passthrough(request, UserAPIKeyAuth())
+
+    assert dict(forwarded) == {"x-goog-api-key": "upstream-placeholder"}
 
 
 def test_forward_headers_from_request_x_pass_prefix():

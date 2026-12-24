@@ -277,7 +277,7 @@ async def test_mcp_server_tool_call_relays_upstream_auth_error_as_iserror(
     send = AsyncMock()
     response = OAuthScopeResponse(send, "https://gateway.example", "/mcp/pt")
     request = Request({"type": "http", "headers": [], SCOPE_RESPONSE_KEY: response})
-    await response({"type": "http.response.start", "status": 200, "headers": []})
+    headers = asyncio.create_task(response({"type": "http.response.start", "status": 200, "headers": []}))
     try:
         from litellm.proxy._experimental.mcp_server.exceptions import MCPUpstreamAuthError
         from litellm.proxy._experimental.mcp_server.server import (
@@ -325,6 +325,7 @@ async def test_mcp_server_tool_call_relays_upstream_auth_error_as_iserror(
     info_calls = [str(c.args[0]) for c in mock_logger.info.call_args_list if c.args]
     assert any("Upstream auth failure" in m for m in info_calls)
     response.allow()
+    await headers
     await response({"type": "http.response.body", "body": b"tool error"})
     start = send.await_args_list[0].args[0]
     assert start["status"] == (403 if required_scope is not None else 200)
@@ -4168,6 +4169,29 @@ def test_jsonrpc_text_has_top_level_method_ignores_nested_method():
     assert _jsonrpc_text_has_top_level_method(truncated) is False
 
 
+@pytest.mark.parametrize(
+    ("text", "method"),
+    [
+        pytest.param('{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}', "tools/list", id="complete"),
+        pytest.param('{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":"' + "c" * 5000, "tools/list", id="cut-after-method"),
+        pytest.param('{"jsonrpc":"2.0","params":{"cursor":"' + "c" * 5000, None, id="cut-before-method"),
+        pytest.param('{"jsonrpc":"2.0","id":1,"method":"tools/li', None, id="cut-inside-method"),
+        pytest.param('{"jsonrpc":"2.0","params":{"method":"tools/list"},"method":"ping"}', "ping", id="nested-method-first"),
+        pytest.param('{"jsonrpc":"2.0","id":1,"method":"tools\\/list","params":{"cursor":"' + "c" * 5000, "tools/list", id="escaped-slash"),
+        pytest.param('{"jsonrpc":"2.0","id":1,"method":"\\u0074ools/list","params":{"cursor":"' + "c" * 5000, "tools/list", id="unicode-escape"),
+        pytest.param('{"jsonrpc":"2.0","id":1,"method":"bad\\x","params":{}}', None, id="invalid-escape"),
+        pytest.param('{"jsonrpc":"2.0","id":1,"method":7,"params":{}}', None, id="not-a-string"),
+        pytest.param('{"jsonrpc":"2.0","id":1,"result":{"method":"tools/list"}}', None, id="response"),
+    ],
+)
+def test_jsonrpc_text_method_reads_the_top_level_method_when_the_cut_leaves_it_whole(
+    text: str, method: str | None
+) -> None:
+    from litellm.proxy._experimental.mcp_server.server import _jsonrpc_text_method
+
+    assert _jsonrpc_text_method(text) == method
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("response_field", ("result", "error"))
 @pytest.mark.parametrize(("character", "bytes_before_cap"), (("", 0), ("x", 0), ("é", 1), ("中", 2), ("😀", 3)))
@@ -5642,7 +5666,9 @@ class TestMCPServerManagerReload:
         ):
             await manager.reload_servers_from_database()
 
-        mock_build.assert_awaited_once_with(db_row, env_vars_are_encrypted=True, register_oauth_discovery=False)
+        mock_build.assert_awaited_once_with(
+            db_row, env_vars_are_encrypted=True, register_oauth_discovery=False, for_registry=True
+        )
         assert manager.registry["server-1"] is rebuilt_server
 
     @pytest.mark.asyncio
@@ -7054,7 +7080,7 @@ async def test_probe_upstream_auth_returns_upstream_status():
     """_probe_upstream_auth forwards the status code from the upstream server."""
     from litellm.proxy._experimental.mcp_server.server import _probe_upstream_auth
 
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 401
     mock_response.headers = {"www-authenticate": 'Bearer realm="test"'}
 
@@ -7075,6 +7101,35 @@ async def test_probe_upstream_auth_returns_upstream_status():
     assert kwargs["json"]["method"] == "initialize"
 
 
+@pytest.mark.parametrize(
+    "location,validation,expected",
+    [
+        ("/mcp/", True, (401, 'Bearer realm="mcp"')),
+        ("https://sign-in.example.com/login", True, (200, None)),
+        ("https://sign-in.example.com/login", False, (401, 'Bearer realm="mcp"')),
+    ],
+    ids=["same-origin-redirect", "other-origin-refused-fails-open", "other-origin-url-checks-off"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_probe_upstream_auth_follows_redirects_on_the_server_origin(
+    location: str,
+    validation: bool,
+    expected: tuple[int, str | None],
+    respx_mock,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy._experimental.mcp_server.server import _probe_upstream_auth
+
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setattr("litellm.user_url_validation", validation)
+    respx_mock.post("http://upstream.example/mcp").respond(307, headers={"location": location})
+    challenge = {"www-authenticate": 'Bearer realm="mcp"'}
+    respx_mock.post(httpx.URL("http://upstream.example/mcp").join(location)).respond(401, headers=challenge)
+
+    assert await _probe_upstream_auth("http://upstream.example/mcp", "Bearer expired") == expected
+
+
 @pytest.mark.asyncio
 async def test_probe_upstream_auth_surfaces_httpx_status_error():
     """Probe extracts status + WWW-Authenticate from httpx.HTTPStatusError.
@@ -7087,7 +7142,7 @@ async def test_probe_upstream_auth_surfaces_httpx_status_error():
 
     from litellm.proxy._experimental.mcp_server.server import _probe_upstream_auth
 
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 401
     mock_response.headers = {"www-authenticate": 'Bearer realm="test"'}
     request = httpx.Request("POST", "http://upstream/mcp")

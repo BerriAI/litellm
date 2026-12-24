@@ -15,12 +15,13 @@ These are distinct from the A2A agent registry at /v1/agents.
 """
 
 import json
+from collections.abc import Mapping
 from typing import Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from fastapi.responses import ORJSONResponse
 
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
@@ -29,6 +30,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     read_request_body,
     safe_get_request_query_params,
 )
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 
 router: Final = APIRouter(tags=["gemini managed agents"])
 
@@ -70,6 +72,14 @@ def _enforce_caller_supplied_provider_key(
             "permitted for proxy admins."
         ),
     )
+
+
+def _check_merged_request_params(data: Mapping[str, object]) -> None:
+    try:
+        is_request_body_safe(request_body=data, general_settings={}, llm_router=None, model="")
+    except ValueError as e:
+        reason: Final = str(e).partition(". Clientside passthrough")[0]
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"error": reason}) from e
 
 
 def _merge_query_params_into_data(data: dict, request: Request) -> dict:
@@ -144,7 +154,7 @@ def _proxy_server_imports():
 @router.post(
     "/v1beta/agents",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
 )
 async def create_gemini_agent(
     request: Request,
@@ -174,7 +184,7 @@ async def create_gemini_agent(
     ```
     """
     srv: Final = _proxy_server_imports()
-    data: Final = await read_request_body(request=request)
+    data: Final[dict[str, object]] = await read_request_body(request=request)  # mutable-ok: the template merges into it
     # Merge litellm_params_template (e.g. custom_llm_provider, api_key) into the request
     litellm_params_template: Final = data.pop("litellm_params_template", None) or {}
     if isinstance(litellm_params_template, dict):
@@ -182,6 +192,7 @@ async def create_gemini_agent(
             if key not in data:
                 data[key] = value
     data.setdefault("custom_llm_provider", "gemini")
+    _check_merged_request_params(data)
     _enforce_caller_supplied_provider_key(data, user_api_key_dict)
 
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)
@@ -216,7 +227,7 @@ async def create_gemini_agent(
 @router.get(
     "/v1beta/agents",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
 )
 async def list_gemini_agents(
     request: Request,
@@ -239,6 +250,7 @@ async def list_gemini_agents(
     srv: Final = _proxy_server_imports()
     data: Final[dict] = {"custom_llm_provider": "gemini"}
     _merge_query_params_into_data(data, request)
+    _check_merged_request_params(data)
     _enforce_caller_supplied_provider_key(data, user_api_key_dict)
 
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)
@@ -273,7 +285,7 @@ async def list_gemini_agents(
 @router.get(
     "/v1beta/agents/{name}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
 )
 async def get_gemini_agent(
     request: Request,
@@ -297,6 +309,7 @@ async def get_gemini_agent(
     srv: Final = _proxy_server_imports()
     data: Final = {"name": name, "custom_llm_provider": "gemini"}
     _merge_query_params_into_data(data, request)
+    _check_merged_request_params(data)
     _enforce_caller_supplied_provider_key(data, user_api_key_dict)
 
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)
@@ -331,7 +344,7 @@ async def get_gemini_agent(
 @router.delete(
     "/v1beta/agents/{name}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
 )
 async def delete_gemini_agent(
     request: Request,
@@ -355,6 +368,7 @@ async def delete_gemini_agent(
     srv: Final = _proxy_server_imports()
     data: Final = {"name": name, "custom_llm_provider": "gemini"}
     _merge_query_params_into_data(data, request)
+    _check_merged_request_params(data)
     _enforce_caller_supplied_provider_key(data, user_api_key_dict)
 
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)
@@ -389,7 +403,7 @@ async def delete_gemini_agent(
 @router.get(
     "/v1beta/agents/{name}/versions",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
 )
 async def list_gemini_agent_versions(
     request: Request,
@@ -413,6 +427,7 @@ async def list_gemini_agent_versions(
     srv: Final = _proxy_server_imports()
     data: Final = {"name": name, "custom_llm_provider": "gemini"}
     _merge_query_params_into_data(data, request)
+    _check_merged_request_params(data)
     _enforce_caller_supplied_provider_key(data, user_api_key_dict)
 
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)

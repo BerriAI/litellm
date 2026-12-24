@@ -15,6 +15,7 @@ import pytest
 from typing import Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from litellm.llms.base_llm.batches.transformation import BATCH_OUTPUT_URI_HIDDEN_PARAM
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.openai_files_endpoints.common_utils import BATCH_CREATE_HIDDEN_PARAM
 from litellm.types.llms.openai import FileListPage, OpenAIFileObject
@@ -2142,7 +2143,7 @@ async def test_store_unified_file_id_caches_the_storage_location_the_db_row_gets
 
 
 @pytest.mark.asyncio
-async def test_create_stores_the_creating_deployment_in_file_object():
+async def test_create_stores_the_creating_deployment_and_output_location_in_file_object():
     """Regression (LIT-10326): an unmanaged gs:// batch stores the raw Vertex job id, which
     says nothing about which of two deployments sharing a base model created it. The create
     must keep the router's deployment id inside the stored file_object so the cost poller
@@ -2160,21 +2161,29 @@ async def test_create_stores_the_creating_deployment_in_file_object():
         persist_attribution=True,
         create_if_missing=True,
         creating_model_id="deploy-team-b",
+        creating_output_uri="s3://request-out/litellm-batch-outputs/job-1/",
     )
 
-    created: Final = mock_prisma.db.litellm_managedobjecttable.upsert.await_args.kwargs["data"]["create"]
-    assert json.loads(created["file_object"])["model_id"] == "deploy-team-b"
+    created: Final = json.loads(
+        mock_prisma.db.litellm_managedobjecttable.upsert.await_args.kwargs["data"]["create"]["file_object"]
+    )
+    assert created["model_id"] == "deploy-team-b"
+    assert created[BATCH_OUTPUT_URI_HIDDEN_PARAM] == "s3://request-out/litellm-batch-outputs/job-1/"
 
 
 @pytest.mark.asyncio
-async def test_poll_refresh_keeps_the_stored_creating_deployment():
+async def test_poll_refresh_keeps_the_stored_creating_deployment_and_output_location():
     """A later observe of the row (a GET through whichever deployment the client named)
     rewrites file_object; it must carry the create-time model_id forward, not drop it or
     replace it with the deployment that served the retrieve."""
     managed_files, mock_prisma = _make_object_store_instance()
     stored_row: Final = MagicMock()
     stored_row.file_object = json.dumps(
-        {**json.loads(_make_batch_response(status="validating").model_dump_json()), "model_id": "deploy-team-b"}
+        {
+            **json.loads(_make_batch_response(status="validating").model_dump_json()),
+            "model_id": "deploy-team-b",
+            BATCH_OUTPUT_URI_HIDDEN_PARAM: "s3://request-out/litellm-batch-outputs/job-1/",
+        }
     )
     mock_prisma.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=stored_row)
     observer: Final = UserAPIKeyAuth(api_key="sk-team-b", user_id="bob", team_id="team-b", parent_otel_span=None)
@@ -2194,7 +2203,36 @@ async def test_poll_refresh_keeps_the_stored_creating_deployment():
         mock_prisma.db.litellm_managedobjecttable.update_many.await_args.kwargs["data"]["file_object"]
     )
     assert written["model_id"] == "deploy-team-b"
+    assert written[BATCH_OUTPUT_URI_HIDDEN_PARAM] == "s3://request-out/litellm-batch-outputs/job-1/"
     assert written["status"] == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_file_object", ("{not json", "[]"), ids=("not_json", "not_an_object"))
+async def test_poll_refresh_of_a_row_with_an_unreadable_file_object_still_refreshes_it(stored_file_object):
+    managed_files, mock_prisma = _make_object_store_instance()
+    stored_row: Final = MagicMock()
+    stored_row.file_object = stored_file_object
+    mock_prisma.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=stored_row)
+    observer: Final = UserAPIKeyAuth(api_key="sk-team-b", user_id="bob", team_id="team-b", parent_otel_span=None)
+
+    await managed_files.store_unified_object_id(
+        unified_object_id="arn:aws:bedrock:us-west-2:123456789012:model-invocation-job/abc1234567",
+        file_object=_make_batch_response(status="completed"),
+        litellm_parent_otel_span=None,
+        model_object_id="arn:aws:bedrock:us-west-2:123456789012:model-invocation-job/abc1234567",
+        file_purpose="batch",
+        user_api_key_dict=observer,
+        persist_attribution=False,
+        create_if_missing=False,
+    )
+
+    written: Final = json.loads(
+        mock_prisma.db.litellm_managedobjecttable.update_many.await_args.kwargs["data"]["file_object"]
+    )
+    assert written["status"] == "completed"
+    assert "model_id" not in written
+    assert BATCH_OUTPUT_URI_HIDDEN_PARAM not in written
 
 
 @pytest.mark.asyncio
@@ -2207,6 +2245,7 @@ async def test_poll_refresh_reads_the_stored_creating_deployment_from_the_writer
     stored_row.file_object = {
         **json.loads(_make_batch_response(status="validating").model_dump_json()),
         "model_id": "deploy-team-b",
+        BATCH_OUTPUT_URI_HIDDEN_PARAM: "s3://request-out/litellm-batch-outputs/job-1/",
     }
     mock_prisma.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=None)
     mock_prisma.db.writer = MagicMock()
@@ -2228,11 +2267,12 @@ async def test_poll_refresh_reads_the_stored_creating_deployment_from_the_writer
         mock_prisma.db.litellm_managedobjecttable.update_many.await_args.kwargs["data"]["file_object"]
     )
     assert written["model_id"] == "deploy-team-b"
+    assert written[BATCH_OUTPUT_URI_HIDDEN_PARAM] == "s3://request-out/litellm-batch-outputs/job-1/"
     mock_prisma.db.litellm_managedobjecttable.find_first.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_batch_create_hook_passes_the_router_deployment_as_creating_model_id():
+async def test_batch_create_hook_passes_the_router_deployment_and_sent_output_location():
     """The post-call hook on a batch create hands the router's model_id to the object store;
     a retrieve of the same batch hands None so it cannot overwrite the creator."""
     from litellm_enterprise.proxy.hooks.managed_files import BATCH_CREATE_HIDDEN_PARAM
@@ -2240,7 +2280,9 @@ async def test_batch_create_hook_passes_the_router_deployment_as_creating_model_
     managed_files: Final = _make_managed_files_instance()
     created: Final = _make_batch_response(model_id="deploy-team-b", output_file_id=None, status="validating")
     created._hidden_params[BATCH_CREATE_HIDDEN_PARAM] = True
+    created._hidden_params[BATCH_OUTPUT_URI_HIDDEN_PARAM] = "s3://request-out/litellm-batch-outputs/job-1/"
     retrieved: Final = _make_batch_response(model_id="deploy-team-a", output_file_id=None, status="in_progress")
+    retrieved._hidden_params[BATCH_OUTPUT_URI_HIDDEN_PARAM] = "s3://other-out/litellm-batch-outputs/job-1/"
 
     with patch("litellm.proxy.proxy_server.llm_router", MagicMock()):
         await managed_files.async_post_call_success_hook(
@@ -2252,4 +2294,6 @@ async def test_batch_create_hook_passes_the_router_deployment_as_creating_model_
 
     first, second = managed_files.store_unified_object_id.await_args_list
     assert first.kwargs["creating_model_id"] == "deploy-team-b"
+    assert first.kwargs["creating_output_uri"] == "s3://request-out/litellm-batch-outputs/job-1/"
     assert second.kwargs["creating_model_id"] is None
+    assert second.kwargs["creating_output_uri"] is None

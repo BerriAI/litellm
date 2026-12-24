@@ -44,6 +44,7 @@ def validate_budget_duration(budget_duration: str | None, status_code: int = 400
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching import DualCache
+from litellm.constants import LITELLM_PROXY_ADMIN_NAME
 from litellm.proxy._types import (  # re-exported
     CommonProxyErrors,
     KeyRequestBase,
@@ -242,6 +243,60 @@ def _metadata_changes_denied_routes(data: BaseModel, metadata: object, existing_
     return metadata is None and "metadata" in data.model_fields_set and existing_denied is not None
 
 
+_OPTED_OUT_GLOBAL_GUARDRAILS_FIELD: Final = "opted_out_global_guardrails"
+
+
+_OPT_OUT_NAMES: Final = TypeAdapter(list[object])
+
+
+def _opt_out_names(metadata: Mapping[str, object] | None) -> tuple[object, ...]:
+    if metadata is None:
+        return ()
+    try:
+        return tuple(_OPT_OUT_NAMES.validate_python(metadata.get(_OPTED_OUT_GLOBAL_GUARDRAILS_FIELD)))
+    except ValidationError:
+        return ()
+
+
+def _adds_opted_out_global_guardrails(
+    metadata: Mapping[str, object] | None, existing_metadata: Mapping[str, object] | None
+) -> bool:
+    stored: Final = _opt_out_names(existing_metadata)
+    return any(name not in stored for name in _opt_out_names(metadata))
+
+
+def opted_out_global_guardrails_denial(
+    metadata: Mapping[str, object] | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    *,
+    entity: str = "key",
+    existing_metadata: Mapping[str, object] | None = None,
+) -> str | None:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
+        return None
+    if general_settings_view().get("allow_non_admin_guardrail_opt_outs") is True:
+        return None
+    if _adds_opted_out_global_guardrails(metadata, existing_metadata):
+        return f"Only proxy admins can set `{_OPTED_OUT_GLOBAL_GUARDRAILS_FIELD}` on a {entity}."
+    return None
+
+
+def check_opted_out_global_guardrails_caller_permission(
+    metadata: Mapping[str, object] | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    *,
+    entity: str = "key",
+    existing_metadata: Mapping[str, object] | None = None,
+) -> None:
+    denial: Final = opted_out_global_guardrails_denial(
+        metadata, user_api_key_dict, entity=entity, existing_metadata=existing_metadata
+    )
+    if denial is not None:
+        raise HTTPException(status_code=403, detail={"error": denial})
+
+
 def check_disable_global_guardrails_caller_permission(
     disable_global_guardrails: bool | None,
     metadata: Mapping[str, object] | None,
@@ -260,13 +315,13 @@ def check_disable_global_guardrails_caller_permission(
     requested: Final = bool(disable_global_guardrails) or (
         metadata is not None and bool(metadata.get("disable_global_guardrails"))
     )
-    if not requested:
-        return
-    if existing_metadata is not None and existing_metadata.get("disable_global_guardrails") is True:
-        return
-    raise HTTPException(
-        status_code=403,
-        detail={"error": f"Only proxy admins can set `disable_global_guardrails` on a {entity}."},
+    if requested and not (existing_metadata is not None and existing_metadata.get("disable_global_guardrails") is True):
+        raise HTTPException(
+            status_code=403,
+            detail={"error": f"Only proxy admins can set `disable_global_guardrails` on a {entity}."},
+        )
+    check_opted_out_global_guardrails_caller_permission(
+        metadata, user_api_key_dict, entity=entity, existing_metadata=existing_metadata
     )
 
 
@@ -466,7 +521,7 @@ async def admin_can_invite_user(
     - Org admins: can only invite users in their org(s)
     - Team admins: can only invite users in their team(s)
 
-    Uses get_user_object for caching of both admin and target user objects.
+    Check the current target role before granting access through a team or organization.
 
     Args:
         target_user_id: The user_id of the user to invite
@@ -480,6 +535,9 @@ async def admin_can_invite_user(
     """
     if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
         return True
+
+    if target_user_id == LITELLM_PROXY_ADMIN_NAME:
+        return False
 
     if prisma_client is None or user_api_key_dict.user_id is None:
         return False
@@ -504,9 +562,13 @@ async def admin_can_invite_user(
             prisma_client=prisma_client,
             user_api_key_cache=cache,
             user_id_upsert=False,
+            check_db_only=True,
             proxy_logging_obj=proxy_logging_obj,
         )
-        if target_user_obj is None:
+        if target_user_obj is None or target_user_obj.user_role in (
+            LitellmUserRoles.PROXY_ADMIN,
+            LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
+        ):
             return False
 
         if _org_admin_can_invite_user(admin_user_obj, target_user_obj):

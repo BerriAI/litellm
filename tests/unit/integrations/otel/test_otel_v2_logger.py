@@ -10,6 +10,7 @@ import ast
 import asyncio
 import contextlib
 import contextvars
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -1524,6 +1525,47 @@ def test_record_error_attributes_on_span_does_not_duplicate_an_already_stamped_e
     assert [e.name for e in span.events] == ["exception"]
     assert span.attributes["litellm.provider.error.code"] == "400"
     assert span.status.status_code is StatusCode.ERROR
+
+
+def _proxy_exc_echoing_prompt():
+    from litellm.proxy._types import ProxyException
+
+    return ProxyException(
+        message="Filtered",
+        type="invalid_request_error",
+        param=None,
+        code=400,
+        provider_specific_fields={"innererror": {"code": "ContentFiltered"}, "input": [{"content": "secret prompt"}]},
+    )
+
+
+def _stored_provider_fields(span):
+    return json.loads(str(span.attributes["litellm.provider.error.provider_specific_fields"]))
+
+
+def test_failure_hook_redacts_prompts_in_provider_fields_while_capturing_content():
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    logger, exporter = _logger_capturing()
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    asyncio.run(
+        logger.async_post_call_failure_hook(
+            request_data={}, original_exception=_proxy_exc_echoing_prompt(), user_api_key_dict=UserAPIKeyAuth()
+        )
+    )
+    server.end()
+    (span,) = exporter.get_finished_spans()
+    assert _stored_provider_fields(span) == {"innererror": {"code": "ContentFiltered"}, "input": "REDACTED_BY_LITELM"}
+
+
+def test_record_error_attributes_on_span_redacts_prompts_in_provider_fields_while_capturing_content():
+    logger, exporter = _logger_capturing()
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    logger.record_error_attributes_on_span(server, _proxy_exc_echoing_prompt(), 400)
+    server.end()
+    (span,) = exporter.get_finished_spans()
+    assert _stored_provider_fields(span) == {"innererror": {"code": "ContentFiltered"}, "input": "REDACTED_BY_LITELM"}
 
 
 def test_record_error_attributes_on_span_ignores_below_400_and_missing_span():

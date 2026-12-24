@@ -5,9 +5,8 @@ import json
 from collections.abc import Mapping
 from typing import Final, cast
 
-import orjson
+import meteorjson
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile
-from fastapi.responses import ORJSONResponse
 
 from litellm._logging import verbose_proxy_logger
 from litellm.llms.base_llm.ocr.transformation import (
@@ -20,6 +19,7 @@ from litellm.proxy._types import *
 from litellm.proxy._types import ProxyException
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 
 router: Final = APIRouter()
 _MAX_FILE_BYTES: Final = 50 * 1024 * 1024
@@ -86,7 +86,7 @@ def _native_response(response: object, fastapi_response: Response) -> Response |
     if native_payload is None:
         return None
     return Response(
-        content=orjson.dumps(native_payload),
+        content=meteorjson.dumps(native_payload),
         media_type="application/json",
         headers={
             key: value
@@ -214,8 +214,8 @@ async def _parse_ocr_request_body(request: Request) -> dict[str, object]:
         )
 
     try:
-        data: Final = orjson.loads(body)
-    except orjson.JSONDecodeError as e:
+        data: Final = meteorjson.loads(body)
+    except meteorjson.JSONDecodeError as e:
         raise OCRRequestError(
             f"Invalid JSON in request body: {e}. "
             "Ensure the request body is valid JSON with Content-Type: application/json, "
@@ -260,13 +260,13 @@ async def _parse_ocr_request_body(request: Request) -> dict[str, object]:
 @router.post(
     "/v1/ocr",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["ocr"],
 )
 @router.post(
     "/ocr",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["ocr"],
 )
 async def ocr(

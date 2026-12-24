@@ -16,12 +16,52 @@ from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionAnnotation, ChatCompletionAnnotationURLCitation
 from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
+from litellm.utils import (
+    ModelInfoLookupMiss,
+    declared_value_factory,
+    is_explicitly_disabled_factory,
+    lookup_catalog_model_info,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
 _PERPLEXITY_ATTRIBUTION_HEADERS: Final[Mapping[str, str]] = MappingProxyType({"X-Pplx-Integration": "litellm"})
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True, hide_input_in_errors=True))
+_BASE_PARAMS: Final = (
+    "frequency_penalty",
+    "max_tokens",
+    "max_completion_tokens",
+    "presence_penalty",
+    "response_format",
+    "stream",
+    "temperature",
+    "top_p",
+    "max_retries",
+    "extra_headers",
+)
+_TOOL_PARAMS: Final = ("tools", "tool_choice", "parallel_tool_calls")
+
+
+def _capability_model(model: str) -> str:
+    """The capability helpers strip one `perplexity/` before their lookup, which also eats the start of Perplexity's
+    own ids (`perplexity/glm-5.3`). When routing matched the row only under `perplexity/<model>`, hand the helpers
+    that id so their strip lands back on the one routing resolved."""
+    qualified: Final = f"perplexity/{model}"
+    routed: Final = lookup_catalog_model_info(model, "perplexity")
+    if isinstance(routed, ModelInfoLookupMiss):
+        return model
+    return qualified if routed.get("key") == qualified else model
+
+
+def _accepts_tools(model: str, provider: str | None) -> bool:
+    """Every Agent API (`mode: responses`) model takes function tools, so a row that leaves the flag unset
+    defaults to yes. An explicit `supports_function_calling: false` still wins, and Sonar chat rows stay off."""
+    if litellm.supports_function_calling(model, provider):
+        return True
+    return declared_value_factory(model, provider, "mode") == "responses" and not is_explicitly_disabled_factory(
+        model, provider, "supports_function_calling"
+    )
 
 
 class PerplexityChatConfig(OpenAIGPTConfig):
@@ -46,40 +86,16 @@ class PerplexityChatConfig(OpenAIGPTConfig):
     ) -> tuple[str | None, str | None]:
         return self._get_openai_compatible_provider_info(api_base, api_key)
 
-    def get_supported_openai_params(self, model: str) -> list:
-        """
-        Perplexity supports a subset of OpenAI params
-
-        Ref: https://docs.perplexity.ai/api-reference/chat-completions
-
-        Eg. Perplexity does not support tools, tool_choice, function_call, functions, etc.
-        """
-        base_openai_params: Final = [
-            "frequency_penalty",
-            "max_tokens",
-            "max_completion_tokens",
-            "presence_penalty",
-            "response_format",
-            "stream",
-            "temperature",
-            "top_p",
-            "max_retries",
-            "extra_headers",
+    def get_supported_openai_params(self, model: str) -> list[str]:
+        """Ref: https://docs.perplexity.ai/api-reference/chat-completions"""
+        provider: Final = self.custom_llm_provider
+        capability_model: Final = _capability_model(model)
+        return [
+            *_BASE_PARAMS,
+            *(("reasoning_effort",) if litellm.supports_reasoning(capability_model, provider) else ()),
+            *(("web_search_options",) if litellm.supports_web_search(capability_model, provider) else ()),
+            *(_TOOL_PARAMS if _accepts_tools(capability_model, provider) else ()),
         ]
-
-        try:
-            if litellm.supports_reasoning(model=model, custom_llm_provider=self.custom_llm_provider):
-                base_openai_params.append("reasoning_effort")
-        except Exception as e:
-            verbose_logger.debug("Error checking if model supports reasoning: %s", e)
-
-        try:
-            if litellm.supports_web_search(model=model, custom_llm_provider=self.custom_llm_provider):
-                base_openai_params.append("web_search_options")
-        except Exception as e:
-            verbose_logger.debug("Error checking if model supports web search: %s", e)
-
-        return base_openai_params
 
     def transform_response(
         self,

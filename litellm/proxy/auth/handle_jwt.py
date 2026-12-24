@@ -59,7 +59,8 @@ from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_age
 from litellm.proxy.agent_endpoints.identity import has_legacy_identity
 from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore, resolve_managed_agent
 from litellm.proxy.agent_endpoints.managed_identity import raise_identity_failure
-from litellm.proxy.auth.auth_checks import can_team_access_model
+from litellm.proxy.auth.auth_checks import can_team_access_model, read_email_verified
+from litellm.proxy.auth.auth_utils import mark_authentication_failure, refusals_fail_authentication
 from litellm.proxy.auth.model_access_denied import (
     ModelAccessDeniedHTTPException,
     model_access_denied_client_message,
@@ -690,6 +691,9 @@ class JWTHandler:
         except KeyError:
             user_email = default_value
         return user_email
+
+    def get_email_verified(self, token: Mapping[str, object]) -> bool | None:
+        return read_email_verified(token.get("email_verified"))
 
     def get_object_id(self, token: dict, default_value: str | None) -> str | None:
         try:
@@ -1880,6 +1884,7 @@ class JWTAuthManager:
         route: str,
         org_alias: str | None = None,
         user_id_upsert: bool | None = None,
+        email_verified: bool | None = None,
     ) -> tuple[
         LiteLLM_UserTable | None,
         LiteLLM_OrganizationTable | None,
@@ -1943,6 +1948,7 @@ class JWTAuthManager:
                 user_id=user_id,
                 user_email=user_email,
                 sso_user_id=user_id,
+                email_verified=email_verified,
                 upsert=(
                     jwt_handler.is_upsert_user_id(valid_user_email=valid_user_email)
                     if user_id_upsert is None
@@ -2511,15 +2517,16 @@ class JWTAuthManager:
 
     @staticmethod
     async def authenticate_jwt(api_key: str, jwt_handler: JWTHandler) -> dict[str, object]:
-        claims: Final = (
-            await jwt_handler.get_oidc_userinfo(token=api_key)
-            if jwt_handler.litellm_jwtauth.oidc_userinfo_enabled and not jwt_handler.is_jwt(token=api_key)
-            else await jwt_handler.auth_jwt(token=api_key)
-        )
-        validate: Final = jwt_handler.litellm_jwtauth.custom_validate
-        if validate is not None and not validate(claims):
-            raise HTTPException(status_code=403, detail="Invalid JWT token")
-        return claims
+        with refusals_fail_authentication():
+            claims: Final = (
+                await jwt_handler.get_oidc_userinfo(token=api_key)
+                if jwt_handler.litellm_jwtauth.oidc_userinfo_enabled and not jwt_handler.is_jwt(token=api_key)
+                else await jwt_handler.auth_jwt(token=api_key)
+            )
+            validate: Final = jwt_handler.litellm_jwtauth.custom_validate
+            if validate is not None and not validate(claims):
+                raise HTTPException(status_code=403, detail="Invalid JWT token")
+            return claims
 
     @staticmethod
     async def resolve_identity(
@@ -2566,6 +2573,7 @@ class JWTAuthManager:
                 parent_otel_span=parent_otel_span,
                 proxy_logging_obj=proxy_logging_obj,
                 route="",
+                email_verified=jwt_handler.get_email_verified(claims),
                 user_id_upsert=False,
             )
         except UserNotFoundError:
@@ -2595,7 +2603,11 @@ class JWTAuthManager:
         managed: Final = await resolve_managed_agent(jwt_valid_token, prisma_client, cache=user_api_key_cache)
         if managed is not None:
             if not handler.managed_issuer_is_trusted(jwt_valid_token.get("iss")):
-                raise HTTPException(403, "Managed agents require trusted JWT issuer and audience validation")
+                untrusted: Final = HTTPException(
+                    403, "Managed agents require trusted JWT issuer and audience validation"
+                )
+                mark_authentication_failure(untrusted)
+                raise untrusted
             if not managed_agent_route_allowed(route, request_method):
                 raise HTTPException(403, "Agent identities can only access inference and agent discovery routes")
             evidence: Final = await AgentIdentityStore.from_client(prisma_client).record_authentication(managed)
@@ -2709,6 +2721,7 @@ class JWTAuthManager:
                     user_id=user_id,
                     user_email=user_email,
                     sso_user_id=user_id,
+                    email_verified=handler.get_email_verified(jwt_valid_token),
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
                     user_id_upsert=False,
@@ -2898,6 +2911,7 @@ class JWTAuthManager:
             route=route,
             org_alias=org_alias,
             user_id_upsert=provisioning.user_id_upsert if provisioning is not None and managed is None else False,
+            email_verified=handler.get_email_verified(jwt_valid_token),
         )
 
         # Derive org_id from org_object if resolved by alias

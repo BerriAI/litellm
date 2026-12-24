@@ -2,6 +2,7 @@
 the detached pipeline's single attempt-row write, and the cache-first job lookup."""
 
 import asyncio
+import io
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Final, Literal
@@ -44,6 +45,22 @@ def test_guardrail_fingerprint_excludes_auth_metadata() -> None:
     assert fingerprint == request_guardrail_fingerprint({**metadata, "user_api_key": "first-test-credential"})
     assert fingerprint == request_guardrail_fingerprint({**metadata, "user_api_key": "second-test-credential"})
     assert fingerprint != request_guardrail_fingerprint({"standard_logging_guardrail_information": []})
+
+
+def test_guardrail_snapshot_shares_uploaded_files_and_copies_the_rest() -> None:
+    image: Final = io.BytesIO(b"image bytes")
+    mask: Final = io.BytesIO(b"mask bytes")
+    message: Final = {"role": "user", "content": "approved input"}
+    body: Final[dict[str, object]] = {"model": "model", "image": [image], "mask": mask, "messages": [message]}
+    snapshot: Final = GuardrailRequestSnapshot.capture(
+        body, {"standard_logging_guardrail_information": [{"guardrail_name": "g", "guardrail_mode": "pre_call"}]}
+    )
+    assert snapshot is not None
+    message["content"] = "changed after checkpoint"
+    assert list(snapshot.body) == ["model", "image", "mask", "messages"]
+    assert snapshot.body["image"] == [image] and snapshot.body["image"][0] is image
+    assert snapshot.body["mask"] is mask
+    assert snapshot.body["messages"] == [{"role": "user", "content": "approved input"}]
 
 
 def _job(**overrides) -> ActiveShadowEvalJob:

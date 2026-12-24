@@ -1195,6 +1195,16 @@ class BaseLitellmParams(ContentFilterConfigModel):  # works for new and patch up
         description="Maximum decisions calls in flight at once on the guardrail in each proxy worker. Implemented by guardrail='decision_model'.",
     )
 
+    forward_messages_as_sent: bool | None = Field(
+        default=False,
+        description=(
+            "Only honored by guardrail='generic_guardrail_api'. When True, structured_messages reaches the "
+            "guardrail exactly as the client sent it, so rows can carry provider-native content blocks and "
+            "keys the OpenAI chat types do not declare. Default False sends OpenAI-format chat rows with "
+            "undeclared keys removed."
+        ),
+    )
+
     extra_headers: list[str] | None = Field(
         default=None,
         description=(
@@ -1208,6 +1218,14 @@ class BaseLitellmParams(ContentFilterConfigModel):  # works for new and patch up
     custom_code: str | None = Field(
         default=None,
         description="Python-like code containing the apply_guardrail function for custom guardrail logic",
+    )
+
+    full_request_metadata: bool | None = Field(
+        default=None,
+        description=(
+            "Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy "
+            "merged it, rather than a plain-data copy. Off by default"
+        ),
     )
 
     timeout: float | None = Field(
@@ -1448,6 +1466,7 @@ class Guardrail(TypedDict, total=False):
     policy_template: str | None
     created_at: datetime | None
     updated_at: datetime | None
+    team_id: ReadOnly[object]
 
 
 class guardrailConfig(TypedDict):
