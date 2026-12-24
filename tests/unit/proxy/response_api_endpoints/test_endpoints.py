@@ -3869,6 +3869,63 @@ class TestResponsesWSFirstFrameModelAuth:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("nested", [True, False])
+    async def test_frame_guard_refuses_another_users_managed_file_and_maps_the_owners(self, nested: bool):
+        import base64
+        from types import SimpleNamespace
+
+        from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
+
+        from litellm.models.managed_files import LiteLLM_ManagedFileTable
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.responses.streaming_iterator import ResponsesWsFrameRejection
+
+        file_id: Final = (
+            base64.urlsafe_b64encode(
+                b"litellm_proxy:application/pdf;unified_id,owned-by-user-a;target_model_names,gemini-a,gemini-b"
+                b";llm_output_file_id,gs://bucket/on-a;llm_output_file_model_id,deployment-a"
+            )
+            .decode()
+            .rstrip("=")
+        )
+        stored: Final = LiteLLM_ManagedFileTable(
+            unified_file_id=file_id,
+            model_mappings={"deployment-a": "gs://bucket/on-a", "deployment-b": "gs://bucket/on-b"},
+            flat_model_file_ids=["gs://bucket/on-a", "gs://bucket/on-b"],
+            created_by="user-a",
+        )
+        hook: Final = PROXY_LiteLLMManagedFiles(
+            DualCache(),
+            prisma_client=SimpleNamespace(
+                db=SimpleNamespace(litellm_managedfiletable=SimpleNamespace(find_first=AsyncMock(return_value=stored)))
+            ),
+        )
+        body: Final = {
+            "input": [{"role": "user", "content": [{"type": "input_file", "file_id": file_id}]}],
+        }
+        frame: Final = json.dumps(
+            {"type": "response.create", "response": body} if nested else {"type": "response.create", **body}
+        )
+
+        def guard_for(user_id: str):
+            proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+            proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+            return _responses_ws_frame_guard(
+                {"model": "gemini-b", "litellm_metadata": {}},
+                UserAPIKeyAuth(api_key="sk-test", user_id=user_id),
+                proxy_logging_obj,
+                MagicMock(),
+                managed_files=lambda: hook,
+            )
+
+        with pytest.raises(ResponsesWsFrameRejection) as refused:
+            await guard_for("user-b")(frame)
+        owned = await guard_for("user-a")(frame)
+
+        assert refused.value.status_code == 403
+        assert owned.model_file_id_mapping == {file_id: stored.model_mappings}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [True, False])
     async def test_frame_guard_forwards_the_tool_choice_a_guardrail_rewrote(self, nested: bool):
         from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
 

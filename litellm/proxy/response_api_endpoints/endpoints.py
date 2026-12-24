@@ -2390,6 +2390,7 @@ async def _enforce_responses_ws_first_frame_model_auth(
 
 
 _WS_FRAME: Final = TypeAdapter(dict[str, object])
+_MODEL_FILE_ID_MAPPING: Final = TypeAdapter(dict[str, dict[str, str]])
 _GUARDRAIL_INFORMATION: Final = TypeAdapter(list[dict[str, object]])
 _PII_TOKENS: Final = TypeAdapter(dict[str, str])
 _GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"
@@ -2477,6 +2478,13 @@ async def _refuse_vector_stores_the_key_may_not_use(
     )
 
 
+async def _managed_file_ids_the_key_may_read(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, managed_files: _ManagedFileAccess | None
+) -> Mapping[str, Mapping[str, str]]:
+    mapped: Final = await _with_managed_file_id_mapping(data, managed_files, user_api_key_dict)
+    return _MODEL_FILE_ID_MAPPING.validate_python(mapped.get(MODEL_FILE_ID_MAPPING_FIELD) or {})
+
+
 def _responses_ws_frame_guard(
     admitted: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
@@ -2490,6 +2498,7 @@ def _responses_ws_frame_guard(
     refuse_vector_stores: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
         _refuse_vector_stores_the_key_may_not_use
     ),
+    managed_files: Callable[[], _ManagedFileAccess | None] = _proxy_managed_files_hook,
 ) -> ResponsesWsFrameGuard:
     """Socket admission skips guardrails (the first frame's ``input`` is not part of the admitted request), so every
     ``response.create`` frame gets the pre_call and during_call guardrail walks the HTTP ``/v1/responses`` path runs on
@@ -2565,6 +2574,9 @@ def _responses_ws_frame_guard(
             _reject_guarded_field_beside_nested_response(frame_obj, nested)
             await refuse_s3_media({**frame_obj, **body, "model": model}, user_api_key_dict)
             await refuse_vector_stores({**frame_obj, **body, "model": model}, user_api_key_dict)
+            model_file_id_mapping: Final = await _managed_file_ids_the_key_may_read(
+                {**body, "model": model}, user_api_key_dict, managed_files()
+            )
             await _check_frame_may_modify_guardrails(selection_sources, user_api_key_dict, team_object)
             frame_data: Final = {
                 **turn_data,
@@ -2606,6 +2618,7 @@ def _responses_ws_frame_guard(
             guardrail_information=guardrail_information,
             pii_tokens=pii_tokens,
             bill_refusal=partial(bill_refusal, guarded_data, guardrail_information, started_at),
+            model_file_id_mapping=model_file_id_mapping,
         )
 
     return guard
