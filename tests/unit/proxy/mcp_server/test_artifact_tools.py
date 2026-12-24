@@ -1149,6 +1149,21 @@ async def test_artifacts_turned_off_in_config_are_not_listed_to_any_caller(prism
 
 
 @pytest.mark.asyncio
+async def test_artifacts_turned_off_in_config_still_let_a_granted_key_open_a_session(prisma, monkeypatch):
+    from litellm.proxy.mcp_server import operations
+
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
+    key = UserAPIKeyAuth(api_key="hashed-owner-key", user_id="owner")
+
+    await operations._raise_if_initialize_grants_no_mcp_servers([], key, None, None)
+
+    assert await artifact_tool_definitions(key) == ()
+    with pytest.raises(HTTPException) as denied:
+        await operations._raise_if_initialize_grants_no_mcp_servers([], UserAPIKeyAuth(api_key="no-user"), None, None)
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_builtin_artifacts_server_allows_scoped_artifacts_only_access(prisma):
     from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID, ARTIFACTS_MCP_NAME
 
