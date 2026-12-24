@@ -4692,6 +4692,10 @@ async fn a_fallback_whose_stream_fails_is_taken_over_by_the_next_target_the_call
     json!([{"primary": [{"model": "primary", "max_tokens": 24}, "backup"]}]),
     &["p1", "p1", "b1", "p1", "b1", "p1"]
 )]
+#[case::a_dict_target_of_another_group_ahead_of_a_third(
+    json!([{"primary": [{"model": "backup", "max_tokens": 24}, "context"]}]),
+    &["p1", "b1", "c1", "b1", "c1", "b1"]
+)]
 #[tokio::test]
 async fn a_dict_target_whose_stream_fails_on_a_server_error_is_taken_over_by_the_next_target(
     #[case] fallbacks: Value,

@@ -228,23 +228,31 @@ impl StreamOrigin {
         tried
     }
 
-    /// What a take-over never tries again after a failure that may have cleared: the requested
-    /// group, and the dict target of that group the stream ran as, which `may_have_cleared`
-    /// cannot name.
-    fn tried_after_a_passing_failure(&self, request: &RouterRequest) -> Vec<Tried> {
-        let ran_as = self
-            .walked
+    /// The dict target the stream ran as, when it is the newest target the chain tried.
+    fn ran_as(&self) -> Option<&FallbackTarget> {
+        self.walked
             .attempted_targets
             .last()
-            .filter(|target| {
-                matches!(target, FallbackTarget::Params(_))
-                    && target.model() == Some(request.model.as_str())
-            })
-            .cloned()
-            .map(Tried::Target);
+            .filter(|target| matches!(target, FallbackTarget::Params(_)))
+    }
+
+    /// What a take-over never tries again after a failure that may have cleared: the dict target
+    /// the stream ran as, and the requested group.
+    fn tried_after_a_passing_failure(&self, request: &RouterRequest) -> Vec<Tried> {
+        let ran_as = self.ran_as().cloned().map(Tried::Target);
         let requested = (request.model != self.target.group)
             .then(|| Tried::Target(FallbackTarget::Name(request.model.clone())));
         ran_as.into_iter().chain(requested).collect()
+    }
+
+    /// The target a stream of a fallback group failed on for a reason that may have cleared.
+    fn may_have_cleared(&self, request: &RouterRequest) -> Option<FallbackTarget> {
+        let failed = self.target.routed.as_ref().unwrap_or(&self.target.group);
+        (*failed != request.model).then(|| {
+            self.ran_as()
+                .cloned()
+                .unwrap_or_else(|| FallbackTarget::Name(failed.clone()))
+        })
     }
 
     /// Whether the fallback walk would still run a target of `chain` for this stream: one that
@@ -439,15 +447,8 @@ impl<H: RouterHost> Call<'_, H> {
             pending: origin.walked.pending.clone(),
             resumed: origin.walked.pending.clone(),
             may_have_cleared: (!window_refused)
-                .then(|| {
-                    origin
-                        .target
-                        .routed
-                        .as_ref()
-                        .unwrap_or(&origin.target.group)
-                })
-                .filter(|failed| **failed != request.model)
-                .map(|failed| FallbackTarget::Name(failed.clone())),
+                .then(|| origin.may_have_cleared(request))
+                .flatten(),
             ..FallbackChain::default()
         };
         let level = Level {

@@ -539,6 +539,22 @@ async def test_a_dict_fallback_whose_stream_broke_with_a_server_error_is_tried_a
     assert [call.kwargs["model"] for call in host.calls] == ["openai/a", "openai/b", "openai/c", "openai/b", "openai/c"]
 
 
+async def test_a_dict_fallback_of_another_group_whose_stream_broke_is_taken_over_by_the_next_target(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    breaks: Final = chat_stream(error=server_error(), leading_role_chunk=True)
+    host.answer("openai/a", breaks)
+    host.answer("openai/b", breaks)
+    host.answer("openai/c", chat_stream("C"))
+    core = build(
+        make_core,
+        fallbacks=[{"a": [{"model": "b", "max_tokens": 24}, "c"]}],
+        model_list=[*GROUPS_AB, deployment("c", "c")],
+    )
+    assert await collect_texts(await open_stream(core)) == "C"
+    assert [call.kwargs["model"] for call in host.calls] == ["openai/a", "openai/b", "openai/c"]
+
+
 async def test_a_mid_stream_context_window_error_after_content_is_raised(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
