@@ -663,14 +663,28 @@ class TestLangsmithRootRunIdConsistency:
             {"run_id": CALLER_RUN_ID + "-extra"},
             {"run_id": int("1" * 32)},
             {"id": "my-request-42", "run_id": "my-request-43"},
+            {"run_id": " " + CALLER_RUN_ID.replace("-", "")[1:]},
+            {"run_id": "+" + CALLER_RUN_ID.replace("-", "")[1:]},
+            {"run_id": CALLER_RUN_ID.replace("-", "")[:4] + "_" + CALLER_RUN_ID.replace("-", "")[5:]},
         ],
-        ids=["not-a-uuid", "int", "list", "uuid-with-a-suffix", "32-digit-int", "malformed-id-and-run-id"],
+        ids=[
+            "not-a-uuid",
+            "int",
+            "list",
+            "uuid-with-a-suffix",
+            "32-digit-int",
+            "malformed-id-and-run-id",
+            "space-and-31-hex-digits",
+            "plus-and-31-hex-digits",
+            "underscore-in-31-hex-digits",
+        ],
     )
     def test_a_caller_run_id_langsmith_would_refuse_is_replaced_with_a_minted_root_run(self, run_ids):
         """LangSmith answers 422 and stores no run of the batch when one run's id is not a UUID."""
         data = self._prepare(run_ids)
 
         assert str(uuid.UUID(data["id"])) == data["id"]
+        assert data["id"] != self._prepare(run_ids)["id"]
         assert data["trace_id"] == data["id"]
         assert data["dotted_order"].endswith(data["id"])
 

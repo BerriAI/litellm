@@ -44,6 +44,7 @@ _RUN_RESPONSE: Final = TypeAdapter(object)
 # A finished script should not stay open for the full request timeout when LangSmith does not answer
 EXIT_FLUSH_TIMEOUT_SECONDS: Final = 10.0
 _LANGSMITH_ID: Final = re.compile(r"[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_UUID_SPELLING: Final = re.compile(rf"(?:urn:uuid:)?(\{{)?({_LANGSMITH_ID.pattern})(?(1)\}})")
 
 
 class _DynamicParamsKwargs(TypedDict, total=False, extra_items=object):
@@ -70,10 +71,8 @@ def _id_text(value: object) -> str:
 
 
 def _canonical_uuid(text: str) -> str | None:
-    try:
-        return str(UUID(text))
-    except ValueError:
-        return None
+    spelled: Final = _UUID_SPELLING.fullmatch(text.lower())
+    return str(UUID(spelled.group(2))) if spelled else None
 
 
 def _langsmith_id(value: object) -> str | None:
