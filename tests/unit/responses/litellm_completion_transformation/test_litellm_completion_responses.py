@@ -1,7 +1,7 @@
 import asyncio
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from itertools import chain
 from pathlib import Path
@@ -6509,6 +6509,27 @@ class TestHostedWebSearchReplay:
             )
 
         assert error.value.param == "input[1].id"
+
+    @pytest.mark.parametrize("iterates_to", (None, ("abc",)), ids=("not-iterable", "iterates-to-non-pairs"))
+    def test_rejects_a_partial_search_whose_action_nothing_can_serialize(
+        self, iterates_to: tuple[str, ...] | None
+    ) -> None:
+        class Unserializable:
+            def __iter__(self) -> Iterator[str]:
+                if iterates_to is None:
+                    raise TypeError("not iterable")
+                return iter(iterates_to)
+
+        with pytest.raises(litellm.BadRequestError, match="Invalid web_search_call input item") as error:
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[
+                    {"role": "user", "content": "Search for the latest release"},
+                    {"type": "web_search_call", "status": "completed", "action": Unserializable()},
+                ],
+                responses_api_request={},
+            )
+
+        assert error.value.status_code == 400
 
     def test_replays_a_partial_search_whose_action_is_an_sdk_object(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(

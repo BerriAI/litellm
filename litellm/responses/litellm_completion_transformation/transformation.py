@@ -753,7 +753,7 @@ def _plain_web_search_call(item: object) -> Mapping[str, object] | None:
         return _INPUT_ITEM_FIELDS.validate_python(
             to_jsonable_python(with_plain_action, exclude_none=True, fallback=dict)
         )
-    except (PydanticSerializationError, TypeError):
+    except (PydanticSerializationError, TypeError, ValueError):
         return with_plain_action
 
 
