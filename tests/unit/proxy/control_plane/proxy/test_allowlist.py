@@ -295,7 +295,15 @@ def test_routes_that_stay_on_the_dataplane_are_denied_with_their_reason(method: 
         ("GET", "/router_settings"),
         ("GET", "/healthz"),
         ("GET", "/v1/mcp/oauth/token"),
-        # Behind the change request switch: while it is off these paths belong to a customer's pass-through.
+    ],
+)
+def test_a_method_and_path_the_dataplane_does_not_serve_is_denied(method: str, path: str) -> None:
+    assert decide(method, path) == Denied(path, NOT_SERVED)
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
         ("GET", "/v1/change_requests"),
         ("POST", "/v1/change_requests"),
         ("GET", "/v1/change_requests/agents"),
@@ -305,8 +313,15 @@ def test_routes_that_stay_on_the_dataplane_are_denied_with_their_reason(method: 
         ("POST", "/v1/agents/agent-id/rollback"),
     ],
 )
-def test_a_method_and_path_the_dataplane_does_not_serve_is_denied(method: str, path: str) -> None:
-    assert decide(method, path) == Denied(path, NOT_SERVED)
+def test_a_change_request_path_is_allowed_only_with_the_switch_the_dataplane_must_report_on(
+    method: str, path: str
+) -> None:
+    # While the switch is off these paths belong to a customer's pass-through, so the caller must ask first.
+    assert decide(method, path) == Allowed(path, frozenset({"change_requests_own_route_only"}))
+
+
+def test_a_route_without_a_switch_is_allowed_without_asking_the_dataplane() -> None:
+    assert decide("GET", "/key/list") == Allowed("/key/list")
 
 
 @pytest.mark.parametrize(
@@ -347,3 +362,9 @@ def test_single_trailing_slash_is_removed_without_allowing_empty_segments() -> N
     assert isinstance(decide("GET", "//x"), Denied)
     assert isinstance(decide("GET", "/a//b"), Denied)
     assert isinstance(decide("GET", "/key/list//"), Denied)
+
+
+@pytest.mark.parametrize("path", ["/v1/change_requests", "/v1/change_requests/agents", "/v1/change_requests/change-id"])
+def test_head_is_denied_on_a_switched_route_since_a_pass_through_would_answer_it(path: str) -> None:
+    assert decide("HEAD", path) == Denied(path, NOT_SERVED)
+    assert decide("HEAD", "/key/list") == Allowed("/key/list")

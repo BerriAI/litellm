@@ -14346,9 +14346,9 @@
       }
     },
     "serverEdit": {
+      "roleNotice": "Your roles let you change some of these settings. The others are read only.",
       "toasts": {
         "conflict": "Someone changed a setting you edited. Reopen the server to review the latest settings before saving.",
-        "hiddenValue": "The value of {{names}} is hidden, so this edit cannot keep it. Type the value again before saving.",
         "noChanges": "Nothing to save",
         "browserTokenHeld": "Token held for this browser session. Tools can now be loaded and configured; the token is not saved to LiteLLM.",
         "oauthAuthorized": "OAuth authorization successful! Please click 'Update MCP Server' to save the credentials.",
@@ -22590,7 +22590,8 @@
       },
       "tabs": {
         "users": "Users",
-        "defaultSettings": "Default User Settings"
+        "defaultSettings": "Default User Settings",
+        "roles": "Roles"
       },
       "defaultSettingsLoading": "Loading default user settings",
       "deleteModal": {
@@ -22769,6 +22770,16 @@
         "memberRole": "Member Role",
         "submit": "Add to Team",
         "submitting": "Adding..."
+      },
+      "roles": {
+        "title": "Roles",
+        "none": "No roles assigned",
+        "add": "Add Role",
+        "remove": "Remove {{name}}",
+        "unknown": "Not available",
+        "licenseNeeded": "Adding a role needs an enterprise license.",
+        "unsupportedId": "Roles cannot be managed for this user ID.",
+        "name": "Role Name"
       }
     },
     "editView": {
@@ -22812,6 +22823,51 @@
       "actions": {
         "cancel": "Cancel",
         "save": "Save Changes"
+      }
+    },
+    "roles": {
+      "gone": "This role no longer exists.",
+      "intro": "Sets of permissions you give from a user's page. They apply while someone is signed in, never through API keys.",
+      "trusted": "Trusted",
+      "trustedHint": "Trusted permissions give real power over the gateway, so grant them with care.",
+      "loading": "Loading roles",
+      "builtIn": "Built in",
+      "delete": "Delete",
+      "columns": {
+        "role": "Role",
+        "type": "Type",
+        "permissions": "Permissions",
+        "actions": "Actions"
+      },
+      "deleteModal": {
+        "title": "Delete Role",
+        "message": "A role that users still hold cannot be deleted.",
+        "information": "Role Information"
+      },
+      "toasts": {
+        "notDeleted": "Role not deleted",
+        "deleted": "Deleted {{name}}"
+      },
+      "editor": {
+        "name": "Name",
+        "description": "Description"
+      },
+      "title": "Roles",
+      "custom": "Custom",
+      "actions": "Open actions for {{name}}",
+      "view": "View",
+      "newer": "Added by a newer LiteLLM version",
+      "areas": {
+        "servers": "MCP servers",
+        "toolsets": "Toolsets",
+        "submissions": "Submissions",
+        "history": "Logs and history",
+        "guardrails": "Guardrails",
+        "other": "Other"
+      },
+      "empty": {
+        "title": "No roles yet",
+        "body": "Roles you can give to people appear here."
       }
     }
   },

@@ -644,6 +644,7 @@ class _DeploymentInfo(LiteLLMBaseModel):
     blocked: bool | None = None
     service_tiers: JsonValue = None
     display_name: JsonValue = None
+    codex_priority: JsonValue = None
 
 
 class _Deployment(LiteLLMBaseModel):
@@ -670,12 +671,15 @@ class ModelUpstream:
 
 @dataclass(frozen=True, slots=True)
 class ConfiguredModelInfo:
-    """The service tiers and display name the proxy's own Codex catalog serves the caller for a public name, each
-    kept only where the operator configured it: `service_tiers` holds that catalog's tiers as the one configured
-    value, and is empty to keep Codex's own."""
+    """The service tiers, display name and place the proxy's own Codex catalog serves the caller for a public
+    name, the first two kept only where the operator configured them: `service_tiers` holds that catalog's tiers
+    as the one configured value, and is empty to keep Codex's own, and `codex_priority` is the entry's position in
+    that catalog, set for every served name once any deployment configures a priority, so the written catalog
+    keeps the proxy's order for this key."""
 
     service_tiers: tuple[JsonValue, ...] = ()
     display_name: str | None = None
+    codex_priority: int | None = None
 
 
 _UNCONFIGURED: Final = ConfiguredModelInfo()
@@ -765,10 +769,13 @@ def _served_tier(tier: CodexServiceTier) -> JsonValue:
     return {"id": tier.id, "name": tier.name, "description": tier.description}
 
 
-def _served_info(model: CodexStockModel, named: frozenset[str], tiered: frozenset[str]) -> ConfiguredModelInfo:
+def _served_info(
+    model: CodexStockModel, named: frozenset[str], tiered: frozenset[str], served_order: bool
+) -> ConfiguredModelInfo:
     return ConfiguredModelInfo(
         service_tiers=([_served_tier(tier) for tier in model.service_tiers],) if model.slug in tiered else (),
         display_name=model.display_name if model.slug in named else None,
+        codex_priority=model.priority if served_order else None,
     )
 
 
@@ -786,23 +793,38 @@ def _fetch_configured(
         return _NO_CONFIGURED
     named: Final = _configured_names(deployments, lambda info: info.display_name)
     tiered: Final = _configured_names(deployments, lambda info: info.service_tiers)
+    prioritized: Final = frozenset(
+        _public_name(d)
+        for d in deployments
+        if not _is_paused(d) and d.model_info is not None and d.model_info.codex_priority is not None
+    )
     undeployed: Final = frozenset(m.id for m in models) - frozenset(_public_name(d) for d in deployments)
-    if not named | tiered | undeployed:
+    if not named | tiered | prioritized | undeployed:
         return _NO_CONFIGURED
     if client_version is None:
-        return _keep_codex_values(named | tiered, "`codex --version` printed no version", warn)
+        return _keep_codex_values(named | tiered | prioritized, "`codex --version` printed no version", warn)
     url: Final = f"{base_url.rstrip('/')}/v1/models?{urlencode({'client_version': client_version})}"
     served: Final = _fetch_validated(url, api_key, CodexStockCatalog, get=get)
     if served is None:
-        return _keep_codex_values(named | tiered, f"{url} served no Codex catalog", warn)
-    return MappingProxyType({m.slug: _served_info(m, named | undeployed, tiered | undeployed) for m in served.models})
+        return _keep_codex_values(named | tiered | prioritized, f"{url} served no Codex catalog", warn)
+    served_slugs: Final = frozenset(m.slug for m in served.models)
+    listed_ids: Final = frozenset(m.id for m in models)
+    reordered: Final = [m.slug for m in served.models if m.slug in listed_ids] != [
+        m.id for m in models if m.id in served_slugs
+    ]
+    return MappingProxyType(
+        {
+            m.slug: _served_info(m, named | undeployed, tiered | undeployed, bool(prioritized) or reordered)
+            for m in served.models
+        }
+    )
 
 
 def _keep_codex_values(
     configured: frozenset[str], reason: str, warn: Callable[[str], None]
 ) -> Mapping[str, ConfiguredModelInfo]:
     if configured:
-        warn(f"litellm: Codex keeps its own display names and service tiers: {reason}")
+        warn(f"litellm: Codex keeps its own display names, service tiers and model order: {reason}")
     return _NO_CONFIGURED
 
 
@@ -1132,6 +1154,7 @@ def _codex_row(
         reasoning_effort=upstream.reasoning_effort if upstream is not None else None,
         display_name=configured.display_name,
         service_tiers=configured.service_tiers,
+        codex_priority=configured.codex_priority,
         supported_reasoning_efforts=_reasoning_efforts(model.id, groups),
     )
 
@@ -1150,7 +1173,8 @@ def codex_model_catalog(
     Codex refuses an empty catalog, hence None instead of `{"models": []}`.
     Passing a catalog replaces Codex's built-in one, so a proxy model the
     installed Codex knows keeps that Codex's own entry and the proxy
-    decides its place in the picker: the listing orders it, lists it even when
+    decides its place in the picker: the listing orders it, after the names
+    `configured` gives a `codex_priority`, lists it even when
     Codex hides it or keeps it off the API, and keeps Codex's upgrade nudge only
     when the model it points at is served too. An alias of such a model, per
     `upstreams`, takes that entry too, minus the defaults Codex picks for the
@@ -1159,8 +1183,8 @@ def codex_model_catalog(
     max_input_tokens. A model Codex does not know gets the fallback
     entry, with the same base instructions Codex itself uses so the agent never
     runs without a system prompt, and offers the reasoning efforts `groups` gives its model group
-    that the installed Codex, at `client_version`, can parse. Every entry takes the display name
-    and service tiers `configured` holds for its id, so apart from aliases, and the window the
+    that the installed Codex, at `client_version`, can parse. Every entry takes the display name,
+    service tiers and priority `configured` holds for its id, so apart from aliases, and the window the
     deployments' `model_info.max_input_tokens` gives a model Codex knows, the catalog is the one
     `/v1/models?client_version=...` serves, built from the installed Codex's own entries instead of
     the proxy's vendored ones.
@@ -1286,15 +1310,17 @@ def codex_model_sync_args(
     team's keys) takes that field from the catalog the proxy serves this key at
     `/v1/models?client_version=...`, so the proxy's own team, alias and tier rules
     decide it, and a tier the proxy could only name generically takes the installed
-    Codex's name for it. A listed name with no deployment (a key's or team's alias)
-    takes both fields from that catalog too, since only the proxy can resolve its
+    Codex's name for it. Once any deployment there, a team's copy included, sets
+    `codex_priority`, every name takes its position in that catalog, so the file
+    keeps the order the proxy gives this key, and a name it lacks follows them. A listed name
+    with no deployment (a key's or team's alias) takes its name and tiers from that catalog too, since only the proxy can resolve its
     target, even one the key cannot see on /v1/model/info. It then
     reads the file back once before it is handed over. The key never lands in
     the file. A failed fetch, read, listing, write or read-back is reported
     rather than raised: Codex still launches with its built-in catalog and takes
     a proxy model by name via -m, and a rejected file stays on disk to be looked
     at. An unavailable /v1/model/info only leaves every alias on the fallback entry
-    and every model on Codex's own display name and service tiers, and so does an
+    and every model on Codex's own display name, service tiers and the listing's order, and so does an
     unavailable served catalog or an unreadable Codex version, which `warn` reports
     when a name is configured.
     """

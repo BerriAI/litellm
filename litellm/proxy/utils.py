@@ -11668,7 +11668,7 @@ def get_openapi_url() -> str | None:
 _get_openapi_url: Final = get_openapi_url
 
 
-def _recreate_writer_on_read_only_transaction(prisma_client: "PrismaClient | None") -> None:
+def recreate_writer_on_read_only_transaction(prisma_client: "PrismaClient | None") -> None:
     if prisma_client is None:
         return
     asyncio.create_task(prisma_client.recreate_read_only_writer(reason="postgres_read_only_transaction"))
@@ -11687,7 +11687,7 @@ def handle_exception_on_proxy(e: Exception, litellm_call_id: str | None = None) 
     if PrismaDBExceptionHandler.is_read_only_transaction_error(e):
         from litellm.proxy.proxy_server import prisma_client
 
-        _recreate_writer_on_read_only_transaction(prisma_client)
+        recreate_writer_on_read_only_transaction(prisma_client)
 
     if isinstance(e, ProxyException):
         return with_litellm_call_id(e, litellm_call_id)
