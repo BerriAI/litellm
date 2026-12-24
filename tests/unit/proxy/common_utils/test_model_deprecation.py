@@ -793,7 +793,7 @@ _REGIONAL_COST_MAP: Final[Mapping[str, Mapping[str, str]]] = {
         pytest.param(
             {"model": "bedrock/moonshotai.kimi-k3", "aws_region_name": "us-gov-east-1"},
             {},
-            [("bedrock/us-gov-east-1/moonshotai.kimi-k3", date(2027, 6, 30), None)],
+            [("moonshotai.kimi-k3", date(2027, 6, 30), None)],
             id="region-row-with-its-own-date-wins",
         ),
         pytest.param(
@@ -830,3 +830,32 @@ def test_bedrock_deployment_reads_the_retirement_date_of_its_own_aws_region(
         for m in (*snapshot.deprecated, *snapshot.imminent, *snapshot.upcoming)
     ]
     assert listed == expected, snapshot.model_dump_json()
+
+
+def test_regional_bedrock_deployment_is_listed_under_the_model_its_spend_is_recorded_as(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cost_map: Final[Mapping[str, Mapping[str, str]]] = {
+        "meta.llama3-2-3b-instruct-v1:0": {"deprecation_date": "2027-01-10", "litellm_provider": "bedrock"},
+        "bedrock/eu-west-1/meta.llama3-2-3b-instruct-v1:0": {
+            "deprecation_date": "2027-01-20",
+            "litellm_provider": "bedrock",
+        },
+    }
+    monkeypatch.setattr(litellm, "model_cost", cost_map)
+    router: Final = _make_router(
+        [
+            {
+                "model_name": "eu-llama",
+                "litellm_params": {"model": "bedrock/meta.llama3-2-3b-instruct-v1:0", "aws_region_name": "eu-west-1"},
+                "model_info": {"id": "1"},
+            }
+        ]
+    )
+
+    snapshot: Final = collect_model_deprecations(
+        llm_router=router, warn_within_days=30, today=date(2026, 12, 23), loaded_catalog=lambda: cost_map
+    )
+
+    listed: Final = [(m.litellm_provider, m.litellm_model, m.deprecation_date) for m in snapshot.imminent]
+    assert listed == [("bedrock", "meta.llama3-2-3b-instruct-v1:0", date(2027, 1, 20))], snapshot.model_dump_json()

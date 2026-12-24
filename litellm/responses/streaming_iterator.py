@@ -491,6 +491,9 @@ class UsageEstimator(Protocol):
     ) -> ResponseAPIUsage | None: ...
 
 
+_RESPONSES_CALL_TYPES: Final = frozenset((CallTypes.responses.value, CallTypes.aresponses.value))
+
+
 class BaseResponsesAPIStreamingIterator:
     """
     Base class for streaming iterators that process responses from the Responses API.
@@ -1251,6 +1254,9 @@ class BaseResponsesAPIStreamingIterator:
             self.logging_obj.response_cost_calculator(result=assembled) or 0.0,
         )
 
+    def provider_request_ids(self) -> httpx.Headers | None:
+        return provider_request_id_headers(getattr(self, "_raw_response_headers", None))
+
     def _handle_failure(self, exception: Exception):
         """
         Trigger failure handlers before bubbling the exception.
@@ -1261,6 +1267,12 @@ class BaseResponsesAPIStreamingIterator:
         if self._failure_handled or self._reading_on_after_consumer_left:
             return
         self._failure_handled = True
+        if (
+            getattr(self.logging_obj, "call_type", None) in _RESPONSES_CALL_TYPES
+            and getattr(exception, "litellm_response_headers", None) is None
+        ):
+            request_ids: Final = self.provider_request_ids()
+            setattr(exception, "litellm_response_headers", request_ids)  # noqa: B010  # not declared on httpx errors
         self._record_partial_usage_for_failure()
 
         traceback_exception: Final = traceback.format_exc()
@@ -2171,6 +2183,10 @@ def partial_responses_incomplete_event_on_disconnect(stream: object) -> Response
         verbose_logger.debug("Failed to build partial Responses API response for disconnect billing: %s", e)
         return None
     return partial if isinstance(partial, ResponseIncompleteEvent) else None
+
+
+def provider_request_id_headers_of_responses_stream(stream: object) -> httpx.Headers | None:
+    return stream.provider_request_ids() if isinstance(stream, BaseResponsesAPIStreamingIterator) else None
 
 
 @runtime_checkable
@@ -3287,14 +3303,26 @@ def _lane_indexes(turns: Sequence[_ResponsesWsTurn], event: Mapping[str, object]
     return tuple(index for index, turn in enumerate(turns) if turn.stream_id == _ws_stream_id(event))
 
 
-def _turn_index_for_event(turns: Sequence[_ResponsesWsTurn], event: Mapping[str, object]) -> int | None:
+def _turn_index_for_event(
+    turns: Sequence[_ResponsesWsTurn], event: Mapping[str, object], answered_lanes: frozenset[str]
+) -> int | None:
     """The open turn a response event belongs to, or None when no open turn can take it.
 
-    A response nobody is waiting for goes to a turn held on an ``error`` that another frame may have caused."""
-    lane: Final = _lane_indexes(turns, event)
+    A response nobody is waiting for goes to a turn held on an ``error`` that another frame may have caused. An
+    event with no ``stream_id`` that no turn on the default lane can take goes to a turn on a lane the provider
+    has not answered on yet, since an OpenAI-compatible upstream can accept a ``stream_id`` without echoing it."""
+    own_lane: Final = _lane_indexes(turns, event)
+    unechoed_lanes: Final = tuple(
+        index
+        for index, turn in enumerate(turns)
+        if _ws_stream_id(event) is None and turn.stream_id is not None and turn.stream_id not in answered_lanes
+    )
+    lane: Final = (*own_lane, *unechoed_lanes)
     waiting: Final = (
-        *(index for index in lane if turns[index].unanswered),
-        *(index for index in lane if turns[index].held_on_an_error),
+        *(index for index in own_lane if turns[index].unanswered),
+        *(index for index in own_lane if turns[index].held_on_an_error),
+        *(index for index in unechoed_lanes if turns[index].unanswered),
+        *(index for index in unechoed_lanes if turns[index].held_on_an_error),
     )
     response_id: Final = _ws_event_response_id(event)
     if response_id is None:
@@ -3319,7 +3347,7 @@ def _place_ws_error(
     turns: tuple[_ResponsesWsTurn, ...],
     event: Mapping[str, object],
     *,
-    other_frames_sent: bool,
+    other_frames_unanswered: bool,
     answered_lanes: frozenset[str],
 ) -> _WsErrorPlacement:
     """Decide which open turn a socket ``error`` ends, if any.
@@ -3329,21 +3357,19 @@ def _place_ws_error(
     ``stream_id`` is answered that way. The provider answers the
     turns of one lane in order, so the oldest of them caused the error when nothing else could have. Something
     else could have when a turn is running on the lane, when one of them is on another lane or already held on
-    an earlier ``error``, or when the client has sent a frame that is not a ``response.create``, which the
-    provider answers without waiting for the turns sent before it. Then every turn that could have caused the
-    error keeps its estimate charged and none is ended at zero tokens."""
+    an earlier ``error``, or when the client has sent a frame that is not a ``response.create`` and no ``error``
+    has arrived since, as the provider answers such a frame without waiting for the turns sent before it. Then
+    every turn that could have caused the error keeps its estimate charged and none is ended at zero tokens."""
     stream_id: Final = _ws_stream_id(event)
-    running: Final = next(
-        (index for index in _lane_indexes(turns, event) if turns[index].response_id is not None), None
-    )
-    suspects: Final = tuple(
+    on_its_lane: Final = tuple(
         index
         for index, turn in enumerate(turns)
-        if turn.response_id is None
-        and (turn.stream_id == stream_id or (stream_id is None and turn.stream_id not in answered_lanes))
+        if turn.stream_id == stream_id or (stream_id is None and turn.stream_id not in answered_lanes)
     )
+    running: Final = next((index for index in on_its_lane if turns[index].response_id is not None), None)
+    suspects: Final = tuple(index for index in on_its_lane if turns[index].response_id is None)
     answered_in_order: Final = all(not turns[index].held and turns[index].stream_id == stream_id for index in suspects)
-    answered_out_of_turn: Final = running is not None or other_frames_sent
+    answered_out_of_turn: Final = running is not None or other_frames_unanswered
     if suspects and answered_in_order and not answered_out_of_turn:
         closed: Final = turns[suspects[0]].with_event(event)
         return _WsErrorPlacement((*turns[: suspects[0]], closed, *turns[suspects[0] + 1 :]), closed=closed)
@@ -3362,6 +3388,40 @@ def _place_ws_error(
             for index, turn in enumerate(turns)
         ),
         logged_alone=keeps_error is None,
+    )
+
+
+_MAX_OTHER_WS_FRAMES_UNANSWERED: Final = 256
+
+
+def _with_other_frame_unanswered(
+    other_frame_lanes: tuple[str | None, ...], stream_id: str | None
+) -> tuple[str | None, ...]:
+    """The lanes of the frames that are not a ``response.create`` still waiting for an ``error``, once the
+    client has sent one more. The provider accepts most such frames with no reply, so no more than
+    ``_MAX_OTHER_WS_FRAMES_UNANSWERED`` are remembered."""
+    if len(other_frame_lanes) >= _MAX_OTHER_WS_FRAMES_UNANSWERED:
+        return other_frame_lanes
+    return (*other_frame_lanes, stream_id)
+
+
+def _other_frames_still_unanswered(
+    other_frame_lanes: tuple[str | None, ...], error: Mapping[str, object]
+) -> tuple[str | None, ...]:
+    """The lanes of the frames that are not a ``response.create`` still waiting for an ``error``, once this one
+    has arrived. It answers the oldest of them on its lane, or the oldest of all when it has no ``stream_id``
+    and none is on the default lane, since the provider may not echo a ``stream_id``. An ``error`` on a lane
+    none of them is on answers none of them. Once as many are waiting as are remembered, how many more the
+    client sent is unknown, so none is ever counted as answered again."""
+    if len(other_frame_lanes) >= _MAX_OTHER_WS_FRAMES_UNANSWERED:
+        return other_frame_lanes
+    stream_id: Final = _ws_stream_id(error)
+    answered: Final = next(
+        (index for index, lane in enumerate(other_frame_lanes) if lane == stream_id),
+        0 if stream_id is None and other_frame_lanes else None,
+    )
+    return (
+        other_frame_lanes if answered is None else (*other_frame_lanes[:answered], *other_frame_lanes[answered + 1 :])
     )
 
 
@@ -3465,9 +3525,10 @@ class ResponsesWebSocketStreaming:
         self.custom_llm_provider: str | None = custom_llm_provider
         self._open_turns: tuple[_ResponsesWsTurn, ...] = ()
         self._answered_lanes: frozenset[str] = frozenset()
-        self._other_frames_sent = False
-        """True once the client has sent the provider a frame that is not a ``response.create``. The provider
-        answers such a frame out of turn, so from then on no ``error`` is taken as one turn's answer."""
+        self._other_frames_unanswered: tuple[str | None, ...] = ()
+        """How many frames that are not a ``response.create`` the client has sent the provider with no ``error``
+        seen for them yet. The provider answers such a frame out of turn, so while one is outstanding no
+        ``error`` is taken as one turn's answer, and each ``error`` accounts for one of them."""
         self._failure: Exception | None = None
         self.first_message = first_message
         self.guardrail_callbacks: Sequence[PresidioGuardrailCallback] = guardrail_callbacks or []
@@ -3542,7 +3603,9 @@ class ResponsesWebSocketStreaming:
                 stream_id=_ws_stream_id(frame),
             )
         else:
-            self._other_frames_sent = True
+            self._other_frames_unanswered = _with_other_frame_unanswered(
+                self._other_frames_unanswered, None if frame is None else _ws_stream_id(frame)
+            )
 
     async def _guard_frame(self, message: str) -> GuardedResponsesWsFrame | None:
         """Run the proxy's pre_call guardrails on one ``response.create`` frame.
@@ -3624,7 +3687,7 @@ class ResponsesWebSocketStreaming:
             self._log_error_alone(turn.unmatched_error)
 
     def _turn_taking_response_event(self, event: Mapping[str, object]) -> _ResponsesWsTurn:
-        matched: Final = _turn_index_for_event(self._open_turns, event)
+        matched: Final = _turn_index_for_event(self._open_turns, event, self._answered_lanes)
         if matched is None:
             self._start_turn(None, stream_id=_ws_stream_id(event))
         index: Final = len(self._open_turns) - 1 if matched is None else matched
@@ -3636,9 +3699,10 @@ class ResponsesWebSocketStreaming:
         placement: Final = _place_ws_error(
             self._open_turns,
             error,
-            other_frames_sent=self._other_frames_sent,
+            other_frames_unanswered=bool(self._other_frames_unanswered),
             answered_lanes=self._answered_lanes,
         )
+        self._other_frames_unanswered = _other_frames_still_unanswered(self._other_frames_unanswered, error)
         self._open_turns = placement.turns
         if placement.logged_alone:
             self._log_error_alone(error)
@@ -4870,10 +4934,13 @@ class ManagedResponsesWebSocketHandler:
         """
         Main loop: accept ``response.create`` events sequentially and handle
         each one before waiting for the next message.
+
+        Each turn runs in its own task, so the request-scoped context a turn sets, such as how much of the cold
+        storage sign-in wait it used up, stays with that turn the way it stays with one HTTP request.
         """
         try:
             if self.first_message is not None and not await self._reject_buffer_first_frame(self.first_message):
-                await self._process_response_create(self.first_message)
+                await asyncio.create_task(self._process_response_create(self.first_message))
 
             while True:
                 try:
@@ -4882,7 +4949,7 @@ class ManagedResponsesWebSocketHandler:
                     verbose_logger.debug("ManagedResponsesWS: client disconnected: %s", exc)
                     break
 
-                await self._process_response_create(message, self.turn_admission)
+                await asyncio.create_task(self._process_response_create(message, self.turn_admission))
 
         except Exception as exc:
             verbose_logger.exception("ManagedResponsesWS: unexpected error: %s", exc)

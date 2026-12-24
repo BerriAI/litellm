@@ -16,9 +16,8 @@ from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import JsonValue, TypeAdapter
 
 _HAIKU: Final = "us.anthropic.claude-haiku-5-5"
-_FABLE: Final = "us.anthropic.claude-fable-5"
 _SONNET: Final = "us.anthropic.claude-sonnet-4-6"
-_NEITHER_KEY: Final = "us.anthropic.claude-opus-4-7"
+_NEITHER_KEY: Final = "us.anthropic.claude-sonnet-4-20250514-v1:0"
 _OPT_IN: Final = _NEITHER_KEY
 _BEDROCK_KEY_ONLY: Final = "us.anthropic.claude-sonnet-5-5"
 _UNFORCEABLE_TOOL: Final = "anthropic.claude-opus-5-5"
@@ -261,8 +260,6 @@ def _bedrock_schema_fault(schema: JsonValue) -> str | None:
 def _rejection(model_id: str, native: dict[str, JsonValue] | None) -> str | None:
     if native is None:
         return None
-    if model_id == _FABLE:
-        return _FABLE_REJECTION
     if "anthropic." not in model_id:
         return None
     return _bedrock_schema_fault(native)
@@ -760,19 +757,20 @@ def test_a_deployment_native_output_opt_in_stays_on_the_deployment_that_sets_it(
         assert _sent_native_schema(gateway, wire, entry, opted_in) == _SCHEMA
 
 
-def test_fable_5_json_schema_takes_the_json_tool_instead_of_the_native_output_bedrock_rejects(
-    gateway: Gateway,
+@pytest.mark.parametrize(
+    "entry", ["converse_chat", "converse_responses", "converse_messages", "invoke_chat", "invoke_messages"]
+)
+def test_a_deployment_native_output_opt_out_turns_native_output_off_on_every_route(
+    gateway: Gateway, entry: str
 ) -> None:
-    marker, marker_hex = _marker()
+    route: Final = entry.split("_", 1)[0]
     with wire_server(_bedrock) as wire, gateway.scenario() as scenario:
-        model: Final = _deployment(scenario, wire, "converse", _FABLE)
-        response: Final = gateway.request(
-            "POST", "/v1/chat/completions", _chat_body(model, marker, response_format=_response_format(_SCHEMA))
+        opted_out: Final = _deployment(
+            scenario, wire, route, _BEDROCK_KEY_ONLY, {"supports_native_structured_output": False}
         )
-        assert _content_json(_chat_message(response)) == _payload(marker_hex), response.text
-        _, body = _one_call(wire, marker_hex)
-        assert "outputConfig" not in body, body
-        assert _tools(body, False)[_JSON_TOOL]["properties"] == _SCHEMA["properties"], body
+        sibling: Final = _deployment(scenario, wire, route, _BEDROCK_KEY_ONLY)
+        assert _sent_native_schema(gateway, wire, entry, sibling) is not None
+        assert _sent_native_schema(gateway, wire, entry, opted_out) is None
 
 
 def _limits_answer(gateway: Gateway, entry: str, model: str, marker: str) -> JsonValue:
@@ -890,16 +888,21 @@ def test_non_anthropic_native_model_gets_the_callers_schema_with_objects_closed(
         assert _native_schema(body, False) == expected, body
 
 
+def _inlines_schema(body: Mapping[str, JsonValue], schema: Mapping[str, JsonValue]) -> bool:
+    prompt: Final = json.dumps(body["messages"])
+    return all(name in prompt for name in object_value(schema["properties"]))
+
+
 @pytest.mark.parametrize(
-    ("schema", "native"),
+    ("schema", "inlined_retries"),
     [
-        (_SCHEMA, True),
-        (_DICT_SCHEMA, False),
+        (_SCHEMA, 0),
+        (_DICT_SCHEMA, 1),
     ],
     ids=["closed_schema_native", "open_object_inlined"],
 )
 def test_messages_on_bedrock_invoke_follows_the_bedrock_native_key_without_thinking(
-    gateway: Gateway, schema: dict[str, JsonValue], native: bool
+    gateway: Gateway, schema: dict[str, JsonValue], inlined_retries: int
 ) -> None:
     marker, marker_hex = _marker()
     with wire_server(_bedrock) as wire, gateway.scenario() as scenario:
@@ -910,11 +913,12 @@ def test_messages_on_bedrock_invoke_follows_the_bedrock_native_key_without_think
             _messages_body(model, marker, output_config={"format": {"type": "json_schema", "schema": schema}}),
         )
         assert _messages_text(_messages_blocks(response)) == _payload(marker_hex), response.text
-        _, body = _one_call(wire, marker_hex)
-        sent: Final = _native_schema(body, True)
-        assert (sent is not None) is native, body
-        prompt: Final = json.dumps(body["messages"])
-        assert all((name in prompt) is not native for name in object_value(schema["properties"])), body
+        native, *retried = (_JSON.validate_json(request.body) for request in wire.drain())
+        assert _native_schema(native, True) is not None, native
+        assert not _inlines_schema(native, schema), native
+        assert len(retried) == inlined_retries, retried
+        assert all(_native_schema(body, True) is None and _inlines_schema(body, schema) for body in retried), retried
+        assert all(marker_hex in json.dumps(body["messages"]) for body in retried), retried
 
 
 @pytest.mark.parametrize(
@@ -948,17 +952,17 @@ def test_malformed_schema_on_a_native_model_reaches_bedrock_once_without_a_proxy
 
 
 @pytest.mark.parametrize(
-    ("route", "backend", "thinking", "schema", "native"),
+    ("route", "backend", "thinking", "schema"),
     [
-        ("converse", _SONNET, False, _NUMERIC_FORMATS_SCHEMA, True),
-        ("invoke", _BEDROCK_KEY_ONLY, True, _NUMERIC_FORMATS_SCHEMA, True),
-        ("converse", _SONNET, False, _WIDE_SCHEMA, True),
-        ("converse", _BEDROCK_KEY_ONLY, True, _WIDE_SCHEMA, False),
+        ("converse", _SONNET, False, _NUMERIC_FORMATS_SCHEMA),
+        ("invoke", _BEDROCK_KEY_ONLY, True, _NUMERIC_FORMATS_SCHEMA),
+        ("converse", _SONNET, False, _WIDE_SCHEMA),
+        ("converse", _BEDROCK_KEY_ONLY, True, _WIDE_SCHEMA),
     ],
     ids=["numeric_formats_old_key", "numeric_formats_new_key_invoke", "wide_old_key", "wide_new_key"],
 )
 def test_numeric_formats_and_wide_schemas_follow_the_bedrock_native_key(
-    gateway: Gateway, route: str, backend: str, thinking: bool, schema: dict[str, JsonValue], native: bool
+    gateway: Gateway, route: str, backend: str, thinking: bool, schema: dict[str, JsonValue]
 ) -> None:
     marker, marker_hex = _marker()
     extra: Final[dict[str, JsonValue]] = {"thinking": _ADAPTIVE} if thinking else {}
@@ -971,11 +975,7 @@ def test_numeric_formats_and_wide_schemas_follow_the_bedrock_native_key(
         )
         assert _content_json(_chat_message(response)) == _payload(marker_hex), response.text
         _, body = _one_call(wire, marker_hex)
-        invoke: Final = route == "invoke"
-        assert (_native_schema(body, invoke) == schema) is native, body
-        tools: Final = _tools(body, invoke)
-        assert (_JSON_TOOL in tools) is not native, body
-        assert native or tools[_JSON_TOOL]["properties"] == schema["properties"], body
+        _assert_native_without_tools(body, route == "invoke", schema)
 
 
 def _rejecting_native_output(message: str) -> Callable[[Request], Reply]:
