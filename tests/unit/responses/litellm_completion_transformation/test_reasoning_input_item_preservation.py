@@ -1364,6 +1364,82 @@ async def test_a_turn_whose_code_steps_its_reasoning_carries_keeps_every_thinkin
     )
 
 
+def _bash_call(step: str, arguments: str) -> dict[str, object]:
+    return {
+        "id": f"srvtoolu_{step}",
+        "type": "function",
+        "function": {"name": "bash_code_execution", "arguments": arguments},
+        "index": 0,
+    }
+
+
+def _responses_output_of_two_code_steps(
+    second_call: Mapping[str, object], second_position: Mapping[str, object]
+) -> Sequence[object]:
+    turn: Final = litellm.ModelResponse(
+        choices=[
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "thinking_blocks": [_thinking("sig-plan"), _thinking("sig-check")],
+                    "tool_calls": [
+                        {
+                            "id": "toolu_inventory",
+                            "type": "function",
+                            "function": {"name": "get_inventory", "arguments": '{"sku": "SKU-3379"}'},
+                        }
+                    ],
+                    "provider_specific_fields": {
+                        "server_tool_calls": [_bash_call("calc", '{"command": "echo 3379"}'), dict(second_call)],
+                        "tool_results": [_bash_result("calc", "3379\n"), _bash_result("verify", "3367\n")],
+                        "code_execution_positions": [
+                            {"id": "srvtoolu_calc", "text_offset": 0, "thinking_offset": 1},
+                            dict(second_position),
+                        ],
+                    },
+                },
+            }
+        ]
+    )
+    return LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input=[_CALCULATION], responses_api_request={}, chat_completion_response=turn
+    ).output
+
+
+_VERIFY_POSITION: Final = {"id": "srvtoolu_verify", "text_offset": 0, "thinking_offset": 1}
+
+
+@pytest.mark.parametrize(
+    ("second_call", "second_position"),
+    [
+        pytest.param(
+            _bash_call("verify", '{"command": "echo $((3379 - 12))"}'),
+            {"id": "srvtoolu_verify", "text_offset": "zero", "thinking_offset": 1},
+            id="position-without-a-whole-number-offset",
+        ),
+        pytest.param(_bash_call("verify", "echo $((3379 - 12))"), _VERIFY_POSITION, id="arguments-that-are-not-json"),
+        pytest.param(
+            _bash_call("verify", '["echo", "3367"]'), _VERIFY_POSITION, id="arguments-that-are-not-a-json-object"
+        ),
+    ],
+)
+def test_a_code_step_litellm_cannot_rebuild_stays_out_and_the_rest_of_the_turn_goes_back(
+    second_call: Mapping[str, object], second_position: Mapping[str, object]
+) -> None:
+    output: Final = _responses_output_of_two_code_steps(second_call, second_position)
+
+    assert [getattr(item, "type", None) for item in output] == ["reasoning", "function_call"]
+    assert json.loads(getattr(output[0], "encrypted_content", "")) == [
+        _thinking("sig-plan"),
+        _bash("calc", "echo 3379"),
+        _bash_result("calc", "3379\n"),
+        _thinking("sig-check"),
+    ]
+
+
 def _bridged_reasoning_item(model: str, written: Sequence[Mapping[str, object]]) -> Sequence[object]:
     reasoning_item: Final = {
         "type": "reasoning",
