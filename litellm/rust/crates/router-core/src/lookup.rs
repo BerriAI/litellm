@@ -776,6 +776,7 @@ fn empty() -> &'static Map<String, Value> {
 mod tests {
     use std::collections::BTreeSet;
 
+    use rstest::{fixture, rstest};
     use serde_json::json;
 
     use super::*;
@@ -928,14 +929,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_teams_access_groups_read_only_the_config_wildcards_the_team_may_use() {
+    #[fixture]
+    fn config_wildcards() -> Registry {
         let wildcard = |id: &str, info: Value| {
             let mut info = info.as_object().cloned().unwrap_or_default();
             info.insert("id".to_owned(), json!(id));
             json!({"model_name": "vendor/*", "litellm_params": {"model": "openai/*"}, "model_info": info})
         };
-        let registry = registry(json!([
+        registry(json!([
             wildcard(
                 "x",
                 json!({"team_id": "team-x", "access_groups": ["x-tag"]})
@@ -945,37 +946,34 @@ mod tests {
                 json!({"team_id": "team-y", "access_groups": ["y-tag"]})
             ),
             wildcard("open", json!({"access_groups": ["open-tag"]})),
-        ]));
-        let lookup = Lookup::new(&registry);
+        ]))
+    }
+
+    #[rstest]
+    #[case::owning_team(Some("team-x"), &["x-tag", "open-tag"])]
+    #[case::team_owning_none(Some("team-z"), &["open-tag"])]
+    #[case::no_team(None, &["x-tag", "y-tag", "open-tag"])]
+    fn a_teams_access_groups_read_only_the_config_wildcards_the_team_may_use(
+        config_wildcards: Registry,
+        #[case] team: Option<&str>,
+        #[case] expected: &[&str],
+    ) {
+        let lookup = Lookup::new(&config_wildcards);
         let scope = ListScope {
             aliases: Vec::new(),
             groups: Vec::new(),
             wildcard: vec!["vendor/m".to_owned()],
             only: None,
         };
-        let groups = |team: Option<&str>| -> BTreeSet<String> {
-            lookup
-                .access_groups(Some("vendor/m"), None, team, &scope)
-                .unwrap()
-                .into_iter()
-                .map(|(group, _)| group)
-                .collect()
-        };
+        let groups: BTreeSet<String> = lookup
+            .access_groups(Some("vendor/m"), None, team, &scope)
+            .unwrap()
+            .into_iter()
+            .map(|(group, _)| group)
+            .collect();
         assert_eq!(
-            groups(Some("team-x")),
-            BTreeSet::from(["x-tag".to_owned(), "open-tag".to_owned()])
-        );
-        assert_eq!(
-            groups(Some("team-z")),
-            BTreeSet::from(["open-tag".to_owned()])
-        );
-        assert_eq!(
-            groups(None),
-            BTreeSet::from([
-                "x-tag".to_owned(),
-                "y-tag".to_owned(),
-                "open-tag".to_owned()
-            ])
+            groups,
+            expected.iter().map(|group| (*group).to_owned()).collect()
         );
     }
 }
