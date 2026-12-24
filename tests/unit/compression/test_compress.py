@@ -13,14 +13,19 @@ from typing import Final
 import httpx
 import pytest
 import respx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.compression.compress import compress, get_protected_indices
 from litellm.litellm_core_utils import get_llm_provider_logic
 from litellm.litellm_core_utils.token_counter import token_counter
+from litellm.types.compression import CompressedResult
 from litellm.types.utils import CallTypes
 from tests.unit.conftest import write_cost_map_field
 
+
+_COMPRESSED_STUB_KEY: Final = TypeAdapter(str)
+_TOOL_RESULT_BLOCKS: Final = TypeAdapter(list[dict[str, object]])
 
 def test_protects_system_last_user_and_last_assistant():
     messages = [
@@ -306,6 +311,141 @@ def test_a_left_out_tool_exchange_whose_result_turn_holds_a_bare_string_is_sent_
     assert result["messages"][1:3] == [tool_call, tool_result]
 
 
+def _tool_exchange(call_id: str, name: str, result: object) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {"role": "assistant", "content": [{"type": "tool_use", "id": call_id, "name": name, "input": {"id": call_id}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": result}]},
+    )
+
+
+def _compress_anthropic(messages: Sequence[Mapping[str, object]], trigger: int, target: int) -> CompressedResult:
+    return compress(
+        messages, model="gpt-4o", call_type=CallTypes.anthropic_messages, compression_trigger=trigger, compression_target=target
+    )
+
+
+def test_compression_that_would_send_more_tokens_sends_the_session_unchanged() -> None:
+    messages: Final = [
+        *(
+            {"role": "user" if turn % 2 == 0 else "assistant", "content": f"Status {turn} ok."}
+            for turn in range(60)
+        ),
+        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=500)
+
+    assert result["messages"] == messages
+    assert result["cache"] == {}
+    assert result["tools"] == []
+
+
+@pytest.mark.parametrize(
+    "unshrinkable_result",
+    [
+        "ok",
+        [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" * 400}}],
+    ],
+)
+def test_a_left_out_tool_result_a_stub_cannot_shrink_or_read_back_is_sent_whole(unshrinkable_result: object) -> None:
+    long_call, long_result = _tool_exchange("toolu_long", "read_log", "Disk usage climbed past 90 percent.\n" * 300)
+    short_call, short_result = _tool_exchange("toolu_short", "take_screenshot", unshrinkable_result)
+    messages: Final = [
+        {"role": "user", "content": "Check the server."},
+        long_call,
+        long_result,
+        short_call,
+        short_result,
+        {"role": "assistant", "content": "Both checks are done."},
+        {"role": "user", "content": "Draft a packing list for a beach holiday in Bali."},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=500)
+
+    assert result["messages"][2] != long_result
+    assert result["messages"][3:5] == [short_call, short_result]
+
+
+def test_a_left_out_web_search_turn_reads_back_what_it_searched_and_found() -> None:
+    search_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "Let me look that up.\n" * 200},
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "Paris rainfall"}},
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "title": "Paris climate",
+                        "url": "https://example.com/paris-climate",
+                        "encrypted_content": "opaque",
+                    }
+                ],
+            },
+        ],
+    }
+    messages: Final = [
+        {"role": "user", "content": "How wet is Paris?"},
+        search_turn,
+        {"role": "user", "content": "Thanks."},
+        {"role": "assistant", "content": "Any time."},
+        {"role": "user", "content": "Draft a packing list for a beach holiday in Bali."},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=300, target=100)
+
+    stub_key: Final = _COMPRESSED_STUB_KEY.validate_python(result["messages"][1]["content"]).split()[1]
+    assert "Paris rainfall" in result["cache"][stub_key]
+    assert "https://example.com/paris-climate" in result["cache"][stub_key]
+
+
+def test_a_session_of_left_out_tool_calls_stays_within_its_target() -> None:
+    exchanges: Final = [
+        message
+        for call in range(40)
+        for message in _tool_exchange(f"toolu_{call}", "read_file", f"Line {call} of the config.\n" * 120)
+    ]
+    messages: Final = [
+        {"role": "user", "content": "Read every config file."},
+        *exchanges,
+        {"role": "assistant", "content": "All files are read."},
+        {"role": "user", "content": "Draft a packing list for a beach holiday in Bali."},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=20_000, target=10_000)
+
+    assert result["cache"]
+    assert result["compressed_tokens"] <= 10_000
+
+
+def test_a_stubbed_tool_result_and_a_stubbed_message_naming_the_same_file_read_back_their_own_text() -> None:
+    file_call, file_result = _tool_exchange("toolu_1", "read_file", "# auth.py\n" + "def login(): pass\n" * 300)
+    notes: Final = "# auth.py\n" + "Notes: rotate the session secret.\n" * 300
+    messages: Final = [
+        {"role": "user", "content": "Read the auth module."},
+        file_call,
+        file_result,
+        {"role": "assistant", "content": "Read it."},
+        {"role": "user", "content": notes},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Draft a packing list for a beach holiday in Bali."},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=100)
+
+    result_key: Final = _COMPRESSED_STUB_KEY.validate_python(
+        _TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"]
+    ).split()[1]
+    notes_key: Final = _COMPRESSED_STUB_KEY.validate_python(result["messages"][4]["content"]).split()[1]
+    assert result_key != notes_key
+    assert (result["cache"][result_key], result["cache"][notes_key]) == (
+        "# auth.py\n" + "def login(): pass\n" * 300,
+        notes,
+    )
+
+
 @pytest.mark.respx(assert_all_called=True)
 def test_embedding_scorer(respx_mock: respx.MockRouter) -> None:
     auth_context: Final = "Authentication code " * 2000
@@ -475,7 +615,7 @@ def test_bound_thinking_is_dropped_once_the_history_kept_with_it_is_over_the_tri
 ) -> None:
     write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
     messages: Final = [
-        {"role": "user", "content": "Short question about the weather."},
+        {"role": "user", "content": "Notes on the garden: " + "Tomatoes need six hours of sun. " * 80},
         {"role": "assistant", "content": "Sure."},
         {"role": "user", "content": "Call get_weather for Paris."},
         {

@@ -392,20 +392,6 @@ def _native_messages_config(
     )
 
 
-def serves_messages_natively(model: str, kwargs: Mapping[str, object]) -> bool:
-    """Whether /v1/messages sends this deployment's calls to a provider's own Messages API, the only route whose
-    agentic loop answers a server-side tool the proxy added."""
-    custom_llm_provider: Final = optional_str(kwargs.get("custom_llm_provider"))
-    api_base: Final = optional_str(kwargs.get("api_base"))
-    try:
-        resolved_model, resolved_provider, _, _ = _resolve_requested_provider(
-            model, custom_llm_provider, GenericLiteLLMParams(api_base=api_base, custom_llm_provider=custom_llm_provider)
-        )
-    except litellm.BadRequestError:
-        return False
-    return _native_messages_config(resolved_model, resolved_provider, kwargs.get("model_info"), api_base) is not None
-
-
 async def _proxy_classifies(model: str, safeguards: object, native_config: BaseAnthropicMessagesConfig | None) -> bool:
     if not proxy_serves_safeguards(safeguards):
         return False
@@ -1142,3 +1128,23 @@ def anthropic_messages_handler(
         partial(_proxy_classifies, model, safeguard_kwargs.get("safeguards"), anthropic_messages_provider_config),
         partial(_native_safeguards_evaluator, safeguard_kwargs, messages),
     )
+
+
+def serves_messages_natively(model: str, kwargs: Mapping[str, object]) -> bool:
+    """Whether /v1/messages sends this deployment's calls to a provider's own Messages API, the only route whose
+    agentic loop answers a server-side tool the proxy added."""
+    custom_llm_provider: Final = optional_str(kwargs.get("custom_llm_provider"))
+    api_base: Final = optional_str(kwargs.get("api_base"))
+    litellm_params: Final = GenericLiteLLMParams(
+        **{name: value for name, value in kwargs.items() if name not in ("api_key", "api_base", "custom_llm_provider")},
+        api_key=optional_str(kwargs.get("api_key")),
+        api_base=api_base,
+        custom_llm_provider=custom_llm_provider,
+    )
+    try:
+        resolved_model, resolved_provider, _, _ = _resolve_requested_provider(
+            model, custom_llm_provider, litellm_params
+        )
+    except litellm.BadRequestError:
+        return False
+    return _native_messages_config(resolved_model, resolved_provider, kwargs.get("model_info"), api_base) is not None

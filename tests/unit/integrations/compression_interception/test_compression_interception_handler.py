@@ -858,10 +858,16 @@ async def test_a_deployment_that_turns_thinking_binding_off_compresses_its_follo
     assert model_turn in _MESSAGES.validate_python(sent["messages"])
 
 
+_WEATHER_REPORT: Final = "Wind gusts reach 47 km/h from the north-northwest. " * 150
 _LONG_SESSION: Final = (
-    {"role": "user", "content": "Garden notes: " + "Tomatoes need six hours of sun and deep watering. " * 200},
-    {"role": "assistant", "content": "Noted the garden notes."},
-    {"role": "user", "content": "History notes: " + "The Hanseatic League tied Baltic trading towns together. " * 200},
+    {"role": "user", "content": "Check the weather in Paris."},
+    {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}],
+    },
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": _WEATHER_REPORT}]},
+    {"role": "assistant", "content": "Bring a jacket."},
+    {"role": "user", "content": "History notes:\n" + "The Hanseatic League tied Baltic trading towns together.\n" * 200},
     {"role": "assistant", "content": "Noted the history notes."},
     {"role": "user", "content": "Which month should I book the plumber for?"},
 )
@@ -869,17 +875,25 @@ _LONG_SESSION: Final = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("deployment", "compressed"),
+    ("deployment", "stubs_tool_results"),
     [
         ({"model": "anthropic/claude-haiku-5-5"}, True),
         ({"model": "bedrock/us.anthropic.claude-sonnet-4-5"}, True),
         ({"model": "openai/gpt-5.5", "model_info": {"supported_endpoints": ["/v1/messages"]}}, True),
+        (
+            {
+                "model": "github_copilot/claude-sonnet-4-5",
+                "litellm_credential_name": "copilot-team",
+                "github_copilot_auth_type": "per_user_oauth",
+            },
+            True,
+        ),
         ({"model": "openai/gpt-5.5"}, False),
         ({"model": "gemini/gemini-3-pro"}, False),
     ],
 )
-async def test_compresses_only_where_the_route_answers_the_retrieval_tool(
-    deployment: dict[str, object], compressed: bool
+async def test_stubs_tool_results_only_where_the_route_answers_the_retrieval_tool(
+    deployment: dict[str, object], stubs_tool_results: bool
 ) -> None:
     logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
 
@@ -888,7 +902,9 @@ async def test_compresses_only_where_the_route_answers_the_retrieval_tool(
         call_type=CallTypes.anthropic_messages,
     )
 
-    forwarded: Final = {"messages": list(_LONG_SESSION)} if sent is None else sent
-    offered_tools: Final = _MESSAGES.validate_python(forwarded.get("tools", []))
-    assert (forwarded["messages"] != list(_LONG_SESSION)) is compressed
-    assert any(tool.get("name") == "litellm_content_retrieve" for tool in offered_tools) is compressed
+    assert sent is not None
+    forwarded: Final = _MESSAGES.validate_python(sent["messages"])
+    sent_result: Final = _MESSAGES.validate_python(forwarded[2]["content"])[0]["content"]
+    assert forwarded[1] == _LONG_SESSION[1]
+    assert forwarded[4] != _LONG_SESSION[4]
+    assert (sent_result != _WEATHER_REPORT) is stubs_tool_results

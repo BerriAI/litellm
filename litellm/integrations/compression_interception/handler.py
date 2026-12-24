@@ -174,13 +174,6 @@ class CompressionInterceptionLogger(CustomLogger):
         thinking_block_binding: Final = model_info.get("supports_thinking_block_binding")
         if not isinstance(messages, list) or not isinstance(model, str):
             return None
-        if not self._route_answers_retrieval(model, kwargs):
-            verbose_logger.debug(
-                "CompressionInterception: compression skipped, since this route cannot answer %s [model=%s]",
-                LITELLM_CONTENT_RETRIEVE_TOOL_NAME,
-                model,
-            )
-            return None
 
         if self._has_retrieval_tool(kwargs.get("tools")):
             return None
@@ -198,6 +191,7 @@ class CompressionInterceptionLogger(CustomLogger):
             custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
             base_model=base_model if isinstance(base_model, str) else None,
             thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
+            stub_tool_results=self._route_answers_retrieval(model, kwargs),
         )
 
         cache: Final = compressed.get("cache", {})
