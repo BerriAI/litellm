@@ -518,12 +518,7 @@ class _KeptLayer:
 
     def sent_tools(self) -> tuple[object, ...]:
         kept_input: Final = _input_items(self.fields) if self.input is None else self.input
-        return (
-            *(self.tools or ()),
-            *(self.functions or ()),
-            *_web_search_options_tools(self.fields),
-            *_tools_in_items(kept_input),
-        )
+        return (*(self.tools or ()), *(self.functions or ()), *_tools_in_items(kept_input))
 
     def kept_lists(self) -> dict[str, object]:
         lists: Final = (

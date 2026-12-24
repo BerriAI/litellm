@@ -3105,7 +3105,7 @@ class TestToolPermissionGuardrailAnthropicMessages:
         assert (await self._run_pre_call(guardrail, data, "acompletion"))["extra_body"] == {}
 
     @pytest.mark.asyncio
-    async def test_rewrite_keeps_allowed_web_search_options_and_a_choice_they_can_still_satisfy(self) -> None:
+    async def test_rewrite_keeps_allowed_web_search_options_without_forcing_a_tool_that_is_gone(self) -> None:
         guardrail = self._pre_call([{"id": "deny_delete", "tool_name": r"^delete_db$", "decision": "deny"}], "rewrite")
         data = {
             "model": "m",
@@ -3117,7 +3117,7 @@ class TestToolPermissionGuardrailAnthropicMessages:
 
         result = await self._run_pre_call(guardrail, data, "acompletion")
 
-        assert (result["tools"], result["web_search_options"], result["tool_choice"]) == ([], {}, "required")
+        assert (result["tools"], result["web_search_options"], result["tool_choice"]) == ([], {}, "none")
 
     @pytest.mark.asyncio
     async def test_pre_call_ignores_null_web_search_options(self) -> None:
