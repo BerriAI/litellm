@@ -12,7 +12,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { useZodForm } from "@/lib/forms/useZodForm";
 
 import { buildS3LoggingSchema, metadataWithLogging, storedLogging } from "./s3Logging";
-import { useOrgPatch, type PatchOrganization } from "./useOrgPatch";
+import { useOrgPatch, type OrgPatchOptions, type PatchOrganization } from "./useOrgPatch";
 
 interface S3LoggingFormProps {
   org: Organization;
@@ -24,12 +24,13 @@ const S3LoggingForm = ({ org, onClose, patchOrganization }: S3LoggingFormProps) 
   const { t } = useTranslation();
   const schema = React.useMemo(() => buildS3LoggingSchema(t), [t]);
   const form = useZodForm(schema, { defaultValues: { s3_logging: storedLogging(org.metadata) } });
-  const mutation = useOrgPatch({
+  const patchOptions: OrgPatchOptions = {
     org,
     onSaved: onClose,
     onError: (message) => form.setError("s3_logging", { message }),
     patchOrganization,
-  });
+  };
+  const mutation = useOrgPatch(patchOptions);
 
   const onSubmit = form.handleSubmit(({ s3_logging }) =>
     mutation.mutate((metadata) => ({ metadata: metadataWithLogging(metadata, s3_logging) })),

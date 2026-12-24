@@ -1,4 +1,4 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient, type UseMutationOptions } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 
 import { organizationKeys } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
@@ -20,20 +20,22 @@ const defaultPatchOrganization: PatchOrganization = async (organizationId, body)
   return data;
 };
 
+export interface OrgPatchOptions {
+  org: Organization;
+  onSaved: () => void;
+  onError: (message: string) => void;
+  patchOrganization?: PatchOrganization;
+}
+
 export const useOrgPatch = ({
   org,
   onSaved,
   onError,
   patchOrganization = defaultPatchOrganization,
-}: {
-  org: Organization;
-  onSaved: () => void;
-  onError: (message: string) => void;
-  patchOrganization?: PatchOrganization;
-}) => {
+}: OrgPatchOptions) => {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-  return useMutation({
+  const mutationOptions: UseMutationOptions<void, unknown, BuildOrgPatch> = {
     scope: { id: `organization-patch-${org.organization_id}` },
     mutationFn: async (buildPatch: BuildOrgPatch) => {
       const orgKey = organizationKeys.detail(org.organization_id);
@@ -49,7 +51,8 @@ export const useOrgPatch = ({
       queryClient.invalidateQueries({ queryKey: organizationKeys.all });
       onSaved();
     },
-    onError: (error: unknown) =>
+    onError: (error) =>
       onError(error instanceof Error ? error.message : t("organizations.settingsForm.toasts.updateFailed")),
-  });
+  };
+  return useMutation(mutationOptions);
 };

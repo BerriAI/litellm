@@ -20,7 +20,7 @@ import { toast } from "@/lib/toast";
 
 import { buildOrgPatch, orgToForm } from "./mapper";
 import { buildOrgEditSchema } from "./schema";
-import { useOrgPatch, type PatchOrganization } from "./useOrgPatch";
+import { useOrgPatch, type OrgPatchOptions, type PatchOrganization } from "./useOrgPatch";
 
 export const NO_RESET = "never";
 
@@ -49,12 +49,13 @@ export const OrgSettingsForm = ({ org, accessToken, onCancel, onSaved, patchOrga
   const budgetDurationOptions = budgetDurationItems(t);
   const { isDirty } = form.formState;
 
-  const mutation = useOrgPatch({
+  const patchOptions: OrgPatchOptions = {
     org,
     onSaved,
     onError: (message) => toast.fromError(message),
     patchOrganization,
-  });
+  };
+  const mutation = useOrgPatch(patchOptions);
 
   const onSubmit = form.handleSubmit((values) => {
     const dirty = pickDirty(values, form.formState.dirtyFields);
