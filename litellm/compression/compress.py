@@ -566,6 +566,15 @@ def _select_kept_indices_for_budget(
     return kept_indices, truncated_overrides
 
 
+def _structural_responses_indices(
+    original_messages: Sequence[Mapping[str, object]],
+    call_type: str,
+) -> set[int]:
+    if not _is_responses_call_type(call_type):
+        return set()
+    return {idx for idx, msg in enumerate(original_messages) if not _is_compressible_responses_item(msg)}
+
+
 def _get_dropped_tool_span_indices(kept_indices: set[int], tool_exchange_spans: list[set[int]]) -> set[int]:
     dropped_tool_span_indices: Final[set[int]] = set()
     for span in tool_exchange_spans:
@@ -716,14 +725,7 @@ def compress(
     # Protected messages are never compressed
     protected_indices: Final = get_protected_indices(original_messages)
     kept_indices: set[int] = set(protected_indices)
-
-    if _is_responses_call_type(call_type_str):
-        # Preserve non-compressible structural Responses items (function_call,
-        # reasoning, item_reference, etc.) verbatim so call_id and reasoning
-        # item invariants stay valid for the Responses API.
-        for idx, msg in enumerate(original_messages):
-            if not _is_compressible_responses_item(msg):
-                kept_indices.add(idx)
+    kept_indices.update(_structural_responses_indices(original_messages, call_type_str))
 
     tool_exchange_spans: list[set[int]] = []
     if _is_anthropic_call_type(call_type_str):
