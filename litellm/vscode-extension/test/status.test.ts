@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { ContextKeys } from "../src/ids";
+import { budgetDetails } from "../src/account";
 import { effectiveSettings } from "../src/policy";
 import type { CredentialLookup, StoredSession } from "../src/session";
 import { StatusController, type StatusSessions } from "../src/status";
@@ -201,13 +202,27 @@ describe("the last request in the tooltip", () => {
 });
 
 describe("the budget that stopped the last request", () => {
-  it("is remembered for View budget details until the session changes", async () => {
+  it("is marked until a later request on the same session is answered, and kept through other failures", async () => {
+    const { controller } = statusFor(new SwitchableSessions({ kind: "key", apiKey: "sk-first" }));
+    await controller.refresh();
+    const blocked = { model: "m", answeredBy: undefined, answered: false, cost: undefined, blockedBy: "key" } as const;
+    const marked = "Key budget: $1.00 of $10 (stopped your last request)";
+
+    controller.recordRequest(blocked);
+    expect(budgetDetails(controller.snapshot, controller.lastBlockedBy)).toEqual([marked]);
+    controller.recordRequest({ model: "m", answeredBy: undefined, answered: true, cost: 0.1, blockedBy: undefined });
+    expect(budgetDetails(controller.snapshot, controller.lastBlockedBy)).toEqual(["Key budget: $1.00 of $10"]);
+
+    controller.recordRequest(blocked);
+    controller.recordRequest({ model: "m", answeredBy: undefined, answered: false, cost: undefined, blockedBy: undefined });
+    expect(budgetDetails(controller.snapshot, controller.lastBlockedBy)).toEqual([marked]);
+  });
+
+  it("is forgotten when the session changes", async () => {
     const sessions = new SwitchableSessions({ kind: "key", apiKey: "sk-first" });
     const { controller } = statusFor(sessions);
     await controller.refresh();
     controller.recordRequest({ model: "m", answeredBy: undefined, answered: false, cost: undefined, blockedBy: "user" });
-    controller.recordRequest({ model: "m", answeredBy: undefined, answered: true, cost: 0.1, blockedBy: undefined });
-    expect(controller.lastBlockedBy).toBe("user");
     sessions.current = { kind: "key", apiKey: "sk-second" };
     await controller.refresh();
     expect(controller.lastBlockedBy).toBeUndefined();

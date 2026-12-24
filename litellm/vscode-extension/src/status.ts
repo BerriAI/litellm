@@ -104,6 +104,7 @@ export class StatusController implements vscode.Disposable {
       this.blockedBy = summary.blockedBy;
     }
     if (summary.answered) {
+      this.blockedBy = undefined;
       this.lastRequest = { model: summary.model, answeredBy: summary.answeredBy, cost: summary.cost };
       if (this.renderedRoot !== undefined) {
         this.renderSignedIn(this.deps.settings.current(), this.renderedRoot);
