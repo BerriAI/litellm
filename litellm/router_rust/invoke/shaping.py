@@ -81,6 +81,7 @@ if TYPE_CHECKING:
 # only names a Redis span when a read misses through to Redis.
 ROUTER_CLIENTS_TARGET: Final = "router_clients"
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
+_RECORDED_AWS_FIELD_PATHS: Final = TypeAdapter(tuple[str, ...])
 _FORWARDED_CREDENTIAL_ISOLATION_PROVIDERS: Final = frozenset({"chatgpt", "anthropic"})
 _CALLER_KEY_ORIGIN_PROVIDERS: Final = frozenset({LlmProviders.ANTHROPIC.value})
 _BEDROCK_RUNTIME_DESTINATION: Final = (
@@ -729,6 +730,7 @@ def attempt_inherited_request(
     router_defaults: Mapping[str, object],
     rechecks_header_scope: bool,
     header_forwarding_admits: Callable[[], bool],
+    names_a_deployment: bool = True,
 ) -> Mapping[str, object]:
     """The caller's request as an attempt inherits it, before a fallback target's own params apply: without a caller
     key meant for Anthropic on a deployment with auth of its own, and without the client headers the proxy forwarded
@@ -738,8 +740,9 @@ def attempt_inherited_request(
     drops_key: Final = leaves_caller_key_behind(
         request, target_params, owner_provider, deployment_params, router_defaults
     )
-    inherited: Final = _without_caller_aws_fields_the_deployment_does_not_opt_in(
-        without(request, "api_key") if drops_key else request, deployment_params
+    keyed: Final = without(request, "api_key") if drops_key else request
+    inherited: Final = (
+        without_caller_aws_fields_the_target_does_not_opt_in(keyed, deployment_params) if names_a_deployment else keyed
     )
     stamp: Final = forwarded_client_headers(request)
     if stamp is None or "headers" in target_params:
@@ -750,15 +753,30 @@ def attempt_inherited_request(
     return _without_forwarded_headers(inherited, stamp, removed)
 
 
-def _without_caller_aws_fields_the_deployment_does_not_opt_in(
-    request: Mapping[str, object], deployment_params: Mapping[str, object]
+def without_caller_aws_fields_the_target_does_not_opt_in(
+    request: Mapping[str, object], target_params: Mapping[str, object]
 ) -> Mapping[str, object]:
+    """The request without the AWS fields a proxy caller sent that ``target_params`` (a deployment's or a search
+    tool's litellm params) does not opt in to. SDK calls, which carry no proxy key, keep every field."""
     if request_user_api_key_auth(request) is None:
         return request
     from litellm.proxy.auth.auth_utils import without_unopted_aws_fields
     from litellm.proxy.proxy_server import current_general_settings
 
-    return without_unopted_aws_fields(request, deployment_params, current_general_settings())
+    return without_unopted_aws_fields(
+        request, target_params, current_general_settings(), _caller_aws_field_paths(request)
+    )
+
+
+def _caller_aws_field_paths(request: Mapping[str, object]) -> frozenset[str] | None:
+    proxy_request: Final = as_str_mapping(request.get("proxy_server_request"))
+    recorded: Final = proxy_request.get("caller_aws_fields") if proxy_request is not None else None
+    if not isinstance(recorded, tuple):
+        return None
+    try:
+        return frozenset(_RECORDED_AWS_FIELD_PATHS.validate_python(recorded))
+    except ValidationError:
+        return None
 
 
 def forwarded_caller_authorization(kwargs: Mapping[str, object], deployment_params: Mapping[str, object]) -> str | None:

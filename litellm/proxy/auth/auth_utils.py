@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     clientside_credential_keys,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
+from litellm.litellm_core_utils.core_helpers import prompt_management_callback_names
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -419,15 +420,22 @@ _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS: Final = _AWS_CREDENTIAL_READING
 )
 
 
-_AGENT_MODEL_PREFIX: Final = f"{LlmProviders.LITELLM_AGENT.value}/"
+def _is_prompt_management_prefix(prefix: str) -> bool:
+    known: Final = litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage]  # the router picks prompt-management deployments from this same list
+    return prefix in prompt_management_callback_names(known)
+
+
+def _wrapped_model(model: str) -> str:
+    prefix, separator, wrapped = model.partition("/")
+    return wrapped if separator and _is_prompt_management_prefix(prefix) else model
 
 
 def _deployment_provider(litellm_params: Mapping[str, object]) -> str | None:
     match litellm_params:
-        case {"custom_llm_provider": str(declared)} if declared and declared != LlmProviders.LITELLM_AGENT.value:
+        case {"custom_llm_provider": str(declared)} if declared and not _is_prompt_management_prefix(declared):
             return declared
         case {"model": str(model)}:
-            return inferred_provider(model.removeprefix(_AGENT_MODEL_PREFIX))
+            return inferred_provider(_wrapped_model(model))
         case _:
             return None
 
@@ -1535,18 +1543,41 @@ def _unopted_aws_fields(body: Mapping[str, object], opt_ins: CONFIGURABLE_CLIENT
     )
 
 
+def _iter_aws_field_paths(request_body: Mapping[str, object]) -> Iterator[str]:
+    yield from (param for param in AWS_CREDENTIAL_AND_REGION_PARAMS if param in request_body)
+    for key in _NESTED_CONFIG_KEYS:
+        nested = _coerce_metadata_to_dict(request_body.get(key))
+        if nested is not None:
+            yield from (f"{key}.{param}" for param in AWS_CREDENTIAL_AND_REGION_PARAMS if param in nested)
+
+
+def caller_aws_field_paths(request_body: Mapping[str, object]) -> tuple[str, ...]:
+    return tuple(_iter_aws_field_paths(request_body))
+
+
+def _caller_sent(path: str, caller_paths: frozenset[str] | None) -> bool:
+    return caller_paths is None or path in caller_paths
+
+
 def _nested_without_unopted_aws_fields(
-    value: object, opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS
+    key: str, value: object, opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS, caller_paths: frozenset[str] | None
 ) -> Mapping[str, object] | None:
     body: Final = _coerce_metadata_to_dict(value)
-    unopted: Final = _unopted_aws_fields(body, opt_ins) if body is not None else frozenset[str]()
+    unopted: Final = (
+        frozenset(param for param in _unopted_aws_fields(body, opt_ins) if _caller_sent(f"{key}.{param}", caller_paths))
+        if body is not None
+        else frozenset[str]()
+    )
     if body is None or not unopted:
         return None
-    return MappingProxyType({key: item for key, item in body.items() if key not in unopted})
+    return MappingProxyType({name: item for name, item in body.items() if name not in unopted})
 
 
 def without_unopted_aws_fields(
-    request: Mapping[str, object], deployment_params: Mapping[str, object], general_settings: Mapping[str, object]
+    request: Mapping[str, object],
+    deployment_params: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    caller_paths: frozenset[str] | None,
 ) -> Mapping[str, object]:
     provider: Final = _deployment_provider(deployment_params)
     if general_settings.get("allow_client_side_credentials") is True or (
@@ -1554,11 +1585,13 @@ def without_unopted_aws_fields(
     ):
         return request
     opt_ins: Final = _deployment_opt_ins(deployment_params)
-    unopted: Final = _unopted_aws_fields(request, opt_ins)
+    unopted: Final = frozenset(
+        param for param in _unopted_aws_fields(request, opt_ins) if _caller_sent(param, caller_paths)
+    )
     nested: Final = {
         key: stripped
         for key in _NESTED_CONFIG_KEYS
-        if (stripped := _nested_without_unopted_aws_fields(request.get(key), opt_ins)) is not None
+        if (stripped := _nested_without_unopted_aws_fields(key, request.get(key), opt_ins, caller_paths)) is not None
     }
     if not unopted and not nested:
         return request

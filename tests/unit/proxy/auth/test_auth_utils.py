@@ -6250,11 +6250,21 @@ def test_a_strategy_router_group_needs_an_opt_in_before_it_forwards_aws_fields(p
     [
         ({"model": "litellm_agent/bedrock/us.anthropic.claude-haiku-5-5"}, False),
         ({"model": "bedrock/us.anthropic.claude-haiku-5-5", "custom_llm_provider": "litellm_agent"}, False),
+        ({"model": "dotprompt/bedrock/us.anthropic.claude-haiku-5-5"}, False),
+        ({"model": "langfuse/bedrock/us.anthropic.claude-haiku-5-5"}, False),
         ({"model": "litellm_agent/openai/gpt-6-luna"}, True),
+        ({"model": "dotprompt/openai/gpt-6-luna"}, True),
     ],
-    ids=["agent_prefix_on_bedrock", "agent_provider_on_bedrock", "agent_prefix_on_openai"],
+    ids=[
+        "agent_prefix_on_bedrock",
+        "agent_provider_on_bedrock",
+        "dotprompt_prefix_on_bedrock",
+        "langfuse_prefix_on_bedrock",
+        "agent_prefix_on_openai",
+        "dotprompt_prefix_on_openai",
+    ],
 )
-def test_an_agent_deployment_is_judged_by_the_provider_it_wraps(
+def test_a_prompt_managed_deployment_is_judged_by_the_provider_it_wraps(
     param: str, agent_params: dict[str, str], is_allowed: bool
 ) -> None:
     check: Final = partial(
