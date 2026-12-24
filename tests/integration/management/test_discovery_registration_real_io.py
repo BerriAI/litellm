@@ -206,7 +206,6 @@ async def test_params_and_credentials_that_can_reach_a_foundry_agent(
 async def test_a_credential_holding_the_project_address(store: Store, monkeypatch: pytest.MonkeyPatch, key: str) -> None:
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 
-    # Neither agent has an api_base or a card URL of its own, so the call takes the credential's address under either name.
     saved: Final = CredentialItem(credential_name="foundry", credential_values={key: PROJECT}, credential_info={})
     monkeypatch.setattr(litellm, "credential_list", [saved])
     params: Final = {"custom_llm_provider": "azure_ai", "model": AGENT_B, "litellm_credential_name": "foundry"}
@@ -219,5 +218,5 @@ async def test_a_credential_holding_the_project_address(store: Store, monkeypatc
         )
         await tx.db.execute("""INSERT INTO "LiteLLM_AgentsTable" VALUES ('one','a',%s,'{}')""", (Jsonb(params),))
         answer: Final = registration(FOUNDRY, FOUNDRY.scope + "/agentB", await registrations(tx.db), True)
-    assert answer.status == "registered"
+    assert answer.status == "registered", f"an agent with no address of its own takes the credential's {key}"
     assert [agent.name for agent in answer.agents] == ["a", "config"]
