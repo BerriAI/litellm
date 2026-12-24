@@ -594,6 +594,64 @@ def test_virtual_key_llm_api_routes_rejects_non_get_mcp_server_discovery(route, 
     assert exc_info.value.status_code == 403
 
 
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/skill-hub/skills",
+        "/skill-hub/skills/abc-123",
+        "/skill-hub/skills/abc-123/archive",
+    ],
+)
+@pytest.mark.parametrize("allowed_route", ["llm_api_routes", "llm_api_routes_without_mcp"])
+def test_virtual_key_llm_api_routes_allows_get_skill_hub_catalog(route, allowed_route):
+    """Regression test: virtual keys with allowed_routes=["llm_api_routes"] must
+    be able to read the skill hub catalog via GET /skill-hub/skills[/{name}[/archive]].
+    """
+
+    valid_token = UserAPIKeyAuth(
+        user_id="test_user",
+        allowed_routes=[allowed_route],
+    )
+
+    result = RouteChecks.is_virtual_key_allowed_to_call_route(
+        route=route,
+        valid_token=valid_token,
+        request=_mock_request("GET"),
+    )
+
+    assert result is True
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/skill-hub/skills",
+        "/skill-hub/skills/abc-123",
+        "/skill-hub/skills/abc-123/archive",
+    ],
+)
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+def test_virtual_key_llm_api_routes_rejects_non_get_skill_hub_catalog(route, method):
+    """Method-aware: the skill hub catalog carve-out is GET-only.
+
+    Writes on the same paths must not be reachable via llm_api_routes.
+    """
+
+    valid_token = UserAPIKeyAuth(
+        user_id="test_user",
+        allowed_routes=["llm_api_routes"],
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        RouteChecks.is_virtual_key_allowed_to_call_route(
+            route=route,
+            valid_token=valid_token,
+            request=_mock_request(method),
+        )
+
+    assert exc_info.value.status_code == 403
+
+
 def test_virtual_key_llm_api_routes_allows_model_group_info():
     """Regression test: the UI mints virtual keys with key_type="llm_api", which
     maps to allowed_routes=["llm_api_routes"]. The Playground model picker loads
