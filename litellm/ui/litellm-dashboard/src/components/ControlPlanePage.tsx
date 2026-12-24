@@ -4,7 +4,7 @@ import { useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
-import type { ControlPlaneApi } from "@/lib/http/controlPlane";
+import { fleetDriftRowKey, type ControlPlaneApi } from "@/lib/http/controlPlane";
 import { Page, PageContent } from "@/components/shared/Page";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -79,6 +79,57 @@ function FleetInventory({ api, section }: { api: ControlPlaneApi; section: "flee
             row.spend,
           ])}
         />
+      )}
+    </>
+  );
+}
+
+const driftStates = ["drifted", "missing", "unmanaged", "error"] as const;
+
+function FleetDrift({ api }: { api: ControlPlaneApi }) {
+  const { t } = useTranslation("translation", { keyPrefix: "controlPlane" });
+  const report = useQuery({ queryKey: ["fleet", "drift"], queryFn: api.drift });
+  const count = (state: (typeof driftStates)[number]) =>
+    report.data?.items.filter((item) => item.state === state).length ?? 0;
+  return (
+    <>
+      <ControlPlaneSectionHeader section="drift" />
+      <ErrorNotice error={report.error} />
+      {report.isPending && <p role="status">{t("loadingFleet")}</p>}
+      {report.data && <Coverage result={report.data} />}
+      {report.data && (
+        <>
+          <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            {driftStates.map((state) => (
+              <div key={state} className="rounded border p-3">
+                <dt className="text-sm text-muted-foreground">{t(`fleetDriftReport.state.${state}`)}</dt>
+                <dd className="text-2xl font-semibold">{count(state)}</dd>
+              </div>
+            ))}
+          </dl>
+          <ResultsTable
+            stateKey="cp-drift"
+            onRefresh={() => void report.refetch()}
+            isFetching={report.isFetching}
+            columns={[
+              t("fleetDriftReport.kind"),
+              t("fleetDriftReport.name"),
+              t("dataplane"),
+              t("fleetDriftReport.stateLabel"),
+              t("fleetDriftReport.fields"),
+              t("fleetDriftReport.regionalId"),
+            ]}
+            rowKeys={report.data.items.map(fleetDriftRowKey)}
+            rows={report.data.items.map((item) => [
+              t(`fleetDriftReport.kindName.${item.kind}`),
+              item.name ?? item.regional_id,
+              item.dataplane_id,
+              t(`fleetDriftReport.state.${item.state}`),
+              item.error ?? item.fields.join(", "),
+              item.regional_id,
+            ])}
+          />
+        </>
       )}
     </>
   );
@@ -202,6 +253,7 @@ export function ControlPlanePage({ section }: { section: string }) {
           />
         )}
         {(section === "fleet-models" || section === "fleet-teams") && <FleetInventory api={api} section={section} />}
+        {section === "drift" && <FleetDrift api={api} />}
         {section === "fleet-usage" && <Usage api={api} />}
         {isAdminSection && (
           <ControlPlaneAdmin section={section} api={api} principal={principal} planes={session.planes} />

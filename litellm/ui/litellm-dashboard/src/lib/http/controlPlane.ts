@@ -141,6 +141,7 @@ export function controlPlaneApi(prefix: string, accessToken?: string, onSessionE
     adoptKey: (data: Schema["FleetKeyAdoption"]) =>
       request<Schema["ManagedFleetKey"]>("/fleet/keys/adopt", "POST", data),
     teams: () => request<Schema["FleetTeamsResponse"]>("/fleet/teams"),
+    drift: () => request<Schema["FleetDriftReport"]>("/fleet/drift"),
     usageSummary: (query?: URLSearchParams) =>
       request<Schema["UsageSummaryResponse"]>("/usage/summary", "GET", undefined, query),
     usageDaily: (query?: URLSearchParams) =>
@@ -158,3 +159,6 @@ export function controlPlaneApi(prefix: string, accessToken?: string, onSessionE
 }
 
 export type ControlPlaneApi = ReturnType<typeof controlPlaneApi>;
+
+export const fleetDriftRowKey = ({ kind, dataplane_id, regional_id }: Schema["FleetDriftItem"]) =>
+  JSON.stringify([kind, dataplane_id, regional_id]);
