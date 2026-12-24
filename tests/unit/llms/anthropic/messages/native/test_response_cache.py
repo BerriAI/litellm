@@ -1357,6 +1357,72 @@ async def test_a_cached_safeguards_verdict_stays_inside_the_callers_exact_cache_
     assert (upstream.call_count, classifier.call_count) == provider_calls
 
 
+@pytest.mark.parametrize(
+    "cache_mode, cache_controls",
+    [
+        pytest.param(CacheMode.default_on, None, id="default-cache"),
+        pytest.param(CacheMode.default_off, {"use-cache": True}, id="opt-in-cache"),
+    ],
+)
+@pytest.mark.parametrize(
+    "model_params, upstream_url, upstream_body",
+    [
+        pytest.param(_OPENAI_MODEL, _RESPONSES_URL, _WEATHER_CALL_RESPONSES_BODY, id="responses-bridge"),
+        pytest.param(_SELF_HOSTED_MODEL, _VLLM_CHAT_URL, _WEATHER_CALL_CHAT_BODY, id="chat-bridge"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_safeguards_verdict_is_reused_only_under_the_cache_key_its_reply_was_stored_under(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+    cache_mode: CacheMode,
+    cache_controls: Mapping[str, object] | None,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL, mode=cache_mode))
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}
+    )
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+    classifier: Final = respx_mock.post(url__regex=_CLASSIFIER_URL).mock(
+        return_value=httpx.Response(200, json=_CLASSIFIER_BODY)
+    )
+    classifier_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "classifier",
+                "litellm_params": {"model": "openai/classifier", "api_key": "<API_KEY>"},
+            }
+        ],
+        cache_responses=True,
+    )
+
+    async def keyed_call(cache_key: str) -> None:
+        await handler.anthropic_messages(
+            **model_params,
+            max_tokens=16,
+            messages=[{"role": "user", "content": "what is the weather in paris?"}],
+            tools=[_WEATHER_TOOL],
+            safeguards=[{"type": "dangerous_tool_use"}],
+            litellm_router=classifier_router,
+            cache_key=cache_key,
+            **({} if cache_controls is None else {"cache": dict(cache_controls)}),
+        )
+        await _await_cache_writes()
+
+    first_key: Final = f"first-{uuid.uuid4()}"
+    second_key: Final = f"second-{uuid.uuid4()}"
+    for cache_key in (first_key, second_key, second_key, first_key):
+        await keyed_call(cache_key)
+
+    assert (upstream.call_count, classifier.call_count) == (2, 2)
+
+
 async def _responses_call(cache_key: str) -> object:
     return await litellm.aresponses(**_OPENAI_MODEL, input="which greek letter?", cache_key=cache_key)
 

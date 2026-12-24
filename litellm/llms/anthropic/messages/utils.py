@@ -403,7 +403,8 @@ def proxy_sub_call_logging_kwargs(parent_kwargs: Mapping[str, object]) -> ProxyS
     sub-call off its configured model, and redaction headers already ride in ``proxy_sub_call_metadata``. Beside it
     goes the Langfuse trace the parent logs to, as ``langfuse_existing_trace_id``, so the sub-call lands in that trace
     without renaming it. When the parent's translated call owns a keyed cache entry, the parent's cache controls go
-    too, so a cache hit reuses the sub-call's earlier result instead of paying for it again."""
+    too, namespaced by the parent's cache key, so a cache hit reuses the result the sub-call gave that key instead of
+    paying for it again, and that result lives as long as the reply stored under the key."""
     parent_logging: Final = litellm_logging_obj_from_kwargs(parent_kwargs)
     session: Final = _parent_session(parent_kwargs)
     parent_params: Final[ProxySubCallLoggingKwargs] = (
