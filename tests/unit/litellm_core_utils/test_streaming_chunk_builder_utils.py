@@ -1936,7 +1936,6 @@ def test_get_combined_tool_content_joins_id_pieces_that_arrive_without_a_name_be
 def test_get_combined_tool_content_keeps_the_latest_id_when_it_changes_after_the_arguments_started(
     later_name: str | None,
 ) -> None:
-    """An upstream that mints a fresh id for each argument fragment of one call keeps one id, never the ids glued."""
     processor: Final = ChunkProcessor.__new__(ChunkProcessor)
     chunks: Final = [
         _tool_call_delta_chunk(tool_call)

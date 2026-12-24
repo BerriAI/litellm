@@ -350,7 +350,6 @@ def _tool_call_kind_switched(
     index: _ToolCallKey,
     delta_names: tuple[tuple[Literal["name", "custom_name"], str], ...],
 ) -> bool:
-    """Whether a delta brings name pieces of the other tool-call kind than the ones accumulated for the index."""
     accumulated_kinds: Final = {
         name_kind for (piece_index, name_kind), pieces in name_pieces.items() if piece_index == index and pieces
     }
@@ -824,8 +823,8 @@ class ChunkProcessor:
                     accumulated = tool_call_map[index]
                     if delta_id and accumulated.id is not None and delta_id != accumulated.id:
                         # A relay splits an id before the call's arguments start. A differing id after they started
-                        # is a new call reusing the index, and one that brings argument text without a name is the
-                        # upstream replacing the id, as OCI does when it mints an id for every argument fragment.
+                        # is a new call reusing the index, and one that brings argument text without a name replaces
+                        # the id, as LiteLLM's OCI adapter does when it fills in an id OCI left out.
                         if delta_names and (
                             accumulated.arguments_started or _tool_call_kind_switched(name_pieces, index, delta_names)
                         ):
