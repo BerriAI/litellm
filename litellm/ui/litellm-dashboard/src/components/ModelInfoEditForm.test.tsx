@@ -37,6 +37,7 @@ const renderForm = ({
   modelInfo = {} as Record<string, unknown>,
   teams = [] as Team[],
   premiumUser = true,
+  canEditAccessGroups = true,
 } = {}) => {
   mockUseAuthorized.mockReturnValue({ premiumUser });
   return render(
@@ -58,6 +59,7 @@ const renderForm = ({
       onCancel={vi.fn()}
       onSubmit={onSubmit}
       modelAccessGroups={[]}
+      canEditAccessGroups={canEditAccessGroups}
       guardrailsList={[]}
       tagsList={{}}
       credentialsList={credentialsList}
@@ -91,6 +93,18 @@ describe("ModelInfoEditForm team picker", () => {
 
     await user.hover(screen.getByText("Team").querySelector("svg")!);
     expect(await screen.findByText(/This is an enterprise-only feature/)).toBeInTheDocument();
+  });
+});
+
+describe("ModelInfoEditForm model access groups", () => {
+  it.each([
+    { who: "a proxy admin", canEditAccessGroups: true, editable: true },
+    { who: "a team admin", canEditAccessGroups: false, editable: false },
+  ])("lets $who edit them only when allowed, and always shows them", ({ canEditAccessGroups, editable }) => {
+    renderForm({ canEditAccessGroups, modelInfo: { access_groups: ["team-group"] } });
+
+    expect(screen.getByText("team-group")).toBeInTheDocument();
+    expect(screen.queryByPlaceholderText("Select existing groups or type to create new ones") !== null).toBe(editable);
   });
 });
 

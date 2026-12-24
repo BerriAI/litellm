@@ -331,6 +331,25 @@ describe("EditAutoRouterModal keyword matching", () => {
   // These keys are rewritten from form state on save, so if the modal renders the controls
   // without hydrating them, an untouched save silently wipes the stored configuration. This
   // drives the real component; a test of the payload builder alone cannot see that bug.
+  it.each([
+    { who: "a proxy admin", userRole: "Admin", sentGroups: ["restricted"] },
+    { who: "a team admin", userRole: "Internal User", sentGroups: undefined },
+  ])("sends the stored access groups on save only for $who", async ({ userRole, sentGroups }) => {
+    const user = userEvent.setup();
+    renderModal({
+      userRole,
+      modelData: { ...MODEL_DATA, model_info: { id: "auto-1", access_groups: ["restricted"] } },
+    });
+
+    await screen.findByRole("combobox", { name: "How often to classify" });
+    await waitFor(() => expect(screen.getByRole("button", { name: /save changes/i })).toBeEnabled());
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() => expect(modelPatchUpdateCall).toHaveBeenCalled());
+    const [, payload] = modelPatchUpdateCall.mock.calls.at(-1) ?? [];
+    expect(payload?.model_info?.access_groups).toEqual(sentGroups);
+  });
+
   it("preserves stored keyword matching through an untouched open-and-save", async () => {
     const user = userEvent.setup();
     renderModal();

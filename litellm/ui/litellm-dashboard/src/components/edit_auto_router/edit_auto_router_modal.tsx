@@ -11,6 +11,7 @@ import { getForecastConfigError, isForecastClassifier } from "../add_model/forec
 import React, { useEffect, useMemo, useState } from "react";
 import SwitchyardRouterForm from "../add_model/SwitchyardRouterForm";
 import { useTranslation } from "react-i18next";
+import { modelInfoToWrite } from "@/utils/modelPermissions";
 import {
   complexityRouterSchema,
   semanticRouterSchema,
@@ -582,6 +583,7 @@ const ExistingEditAutoRouterModal: React.FC<EditAutoRouterModalProps> = ({
         ...modelData.model_info,
         access_groups: values.model_access_group || [],
       };
+      const writtenModelInfo = modelInfoToWrite(updatedModelInfo, userRole === "Admin");
 
       await modelPatchUpdateCall(
         accessToken,
@@ -592,7 +594,7 @@ const ExistingEditAutoRouterModal: React.FC<EditAutoRouterModalProps> = ({
                 complexity_router_default_model: defaultModel,
               },
             }
-          : { model_name: values.auto_router_name, litellm_params: updatedLitellmParams, model_info: updatedModelInfo },
+          : { model_name: values.auto_router_name, litellm_params: updatedLitellmParams, model_info: writtenModelInfo },
         modelData.model_info.id,
       );
 
@@ -625,7 +627,7 @@ const ExistingEditAutoRouterModal: React.FC<EditAutoRouterModalProps> = ({
     const updateData = {
       model_name: values.auto_router_name,
       litellm_params: updatedLitellmParams,
-      model_info: updatedModelInfo,
+      model_info: modelInfoToWrite(updatedModelInfo, userRole === "Admin"),
     };
 
     await modelPatchUpdateCall(accessToken, updateData, modelData.model_info.id);

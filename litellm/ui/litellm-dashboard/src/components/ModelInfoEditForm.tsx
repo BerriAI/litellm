@@ -101,6 +101,7 @@ interface ModelInfoEditFormProps {
   onCancel: () => void;
   onSubmit: (values: ModelEditSubmitValues, isFieldTouched: (field: TouchedPricingField) => boolean) => Promise<void>;
   modelAccessGroups: string[] | null;
+  canEditAccessGroups: boolean;
   guardrailsList: string[];
   tagsList: Record<string, Tag>;
   credentialsList: CredentialItem[];
@@ -187,6 +188,7 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
   onCancel,
   onSubmit,
   modelAccessGroups,
+  canEditAccessGroups,
   guardrailsList,
   tagsList,
   credentialsList,
@@ -487,7 +489,7 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
 
             <div>
               <FieldLabel>{t("modelInfoEditForm.fields.modelAccessGroups.label")}</FieldLabel>
-              {isEditing ? (
+              {isEditing && canEditAccessGroups ? (
                 tagsField(
                   "model_access_group",
                   (modelAccessGroups ?? []).map((group) => ({ value: group, label: group })),

@@ -6,7 +6,9 @@ import {
   canCreateModels,
   canEditAutoRouter,
   canModifyModel,
+  canSetModelAccessGroups,
   modelCreationScope,
+  withoutAccessGroups,
 } from "./modelPermissions";
 
 const teamWhere = (userId: string, role: string, teamId = "team-1"): Team[] =>
@@ -163,5 +165,24 @@ describe("team member auto routers", () => {
   ] as const)("allows own configuration edits only: %s", (...args) => {
     const [, actor, eligibleTeam, origin, expected] = args;
     expect(canEditAutoRouter(actor, [eligibleTeam], origin)).toBe(expected);
+  });
+});
+
+describe("canSetModelAccessGroups", () => {
+  it.each([
+    { who: "a proxy admin", actor: PROXY_ADMIN, allowed: true },
+    { who: "a team admin", actor: TEAM_ADMIN, allowed: false },
+    { who: "a view-only admin session", actor: VIEW_ONLY_ADMIN, allowed: false },
+  ])("answers $allowed for $who", ({ actor, allowed }) => {
+    expect(canSetModelAccessGroups(actor)).toBe(allowed);
+  });
+});
+
+describe("withoutAccessGroups", () => {
+  it("drops only access_groups", () => {
+    expect(withoutAccessGroups({ id: "m", team_id: "team-1", access_groups: ["g"] })).toEqual({
+      id: "m",
+      team_id: "team-1",
+    });
   });
 });

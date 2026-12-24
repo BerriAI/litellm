@@ -1020,6 +1020,7 @@ class TestModelManagementAuthChecks:
             ({"access_groups": [7]}, [7]),
             ({"access_groups": {"my-tag": True}}, None),
             ({"team_id": "other_team"}, ["a"]),
+            ({"access_groups": ["a"]}, ["a", 7]),
         ],
     )
     def test_team_admin_may_keep_or_remove_a_models_access_groups(
@@ -1043,6 +1044,8 @@ class TestModelManagementAuthChecks:
             ({"access_groups": [7]}, ["7"]),
             ({"access_groups": "ab"}, ["a", "b"]),
             ({"access_groups": ["a"]}, "abc"),
+            ({"access_groups": [True]}, [1]),
+            ({"access_groups": [1.0]}, [1]),
             ({"team_id": "other_team", "access_groups": ["a", "my-tag"]}, ["a"]),
         ],
     )

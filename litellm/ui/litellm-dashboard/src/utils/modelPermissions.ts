@@ -78,6 +78,14 @@ export interface ModelRowOrigin {
 }
 
 /** May this actor edit or delete this specific deployment? */
+export const canSetModelAccessGroups = (actor: ModelActor): boolean => isWritableProxyAdmin(actor);
+
+export const withoutAccessGroups = (modelInfo: Record<string, unknown>): Record<string, unknown> =>
+  Object.fromEntries(Object.entries(modelInfo).filter(([key]) => key !== "access_groups"));
+
+export const modelInfoToWrite = (modelInfo: Record<string, unknown>, canSetAccessGroups: boolean) =>
+  canSetAccessGroups ? modelInfo : withoutAccessGroups(modelInfo);
+
 export const canModifyModel = (
   actor: ModelActor,
   teams: Team[] | null,

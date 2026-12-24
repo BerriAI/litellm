@@ -2985,6 +2985,14 @@ def _access_group_names(value: object) -> frozenset[str] | None:
     return frozenset(names) if len(names) == len(items) else None
 
 
+def _listed_access_group_names(value: object) -> frozenset[str]:
+    try:
+        items: Final = _OBJECT_LIST.validate_python(value)
+    except ValidationError:
+        return frozenset()
+    return frozenset(item for item in items if isinstance(item, str))
+
+
 class ModelManagementAuthChecks:
     """
     Common auth checks for model management endpoints
@@ -3100,8 +3108,8 @@ class ModelManagementAuthChecks:
         requested: Final = _access_groups_value(model_info)
         written: Final = stored if requested is None else requested
         written_names: Final = _access_group_names(written)
-        if written == stored or (
-            written_names is not None and written_names <= (_access_group_names(stored) or frozenset())
+        if _DECODED_JSON.dump_json(written) == _DECODED_JSON.dump_json(stored) or (
+            written_names is not None and written_names <= _listed_access_group_names(stored)
         ):
             return True
         raise ProxyException(
