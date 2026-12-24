@@ -39,6 +39,7 @@ afterEach(() => {
   vi.resetModules();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 it("shows a loading placeholder while the Aria chunk downloads", async () => {
@@ -128,6 +129,7 @@ it("loads Aria again when the session changes while a chunk load is failing", as
 });
 
 const importDashboard = async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
   vi.resetModules();
   vi.doMock("./AriaSession", () => chunk.load());
   const { LiteAdminFrame: Frame, LiteAdminPage: Page } = await import("./LiteAdmin");
@@ -135,7 +137,10 @@ const importDashboard = async () => {
   return frame;
 };
 
-const nextTasks = () => new Promise((resolve) => setTimeout(resolve, 50));
+const leaveTabOpen = async () => {
+  await vi.advanceTimersByTimeAsync(10_000);
+  await vi.dynamicImportSettled();
+};
 
 it.each([
   ["with idle callbacks", (task: () => void) => window.setTimeout(task)],
@@ -147,7 +152,7 @@ it.each([
   chunk.load = () => Promise.resolve({ default: () => "Aria conversation" });
   const frame = await importDashboard();
   const { rerender } = render(frame(false));
-  await nextTasks();
+  await leaveTabOpen();
 
   chunk.load = () => Promise.reject(new Error("ChunkLoadError"));
   rerender(frame(true));
@@ -161,7 +166,7 @@ it("opens Aria when only the background download failed", async () => {
   chunk.load = load;
   const frame = await importDashboard();
   const { rerender } = render(frame(false));
-  await nextTasks();
+  await leaveTabOpen();
   expect(load).toHaveBeenCalledTimes(1);
 
   chunk.load = () => Promise.resolve({ default: () => "Aria conversation" });
@@ -176,7 +181,21 @@ it("does not download Aria for a user who cannot open it", async () => {
   auth.userId = "";
   const frame = await importDashboard();
   render(frame(false));
-  await nextTasks();
+  await leaveTabOpen();
 
   expect(load).not.toHaveBeenCalled();
+});
+
+it("leaves the network to the dashboard while it loads in a browser without idle callbacks", async () => {
+  const load = vi.fn(() => Promise.resolve({ default: () => "Aria conversation" }));
+  chunk.load = load;
+  vi.stubGlobal("requestIdleCallback", undefined);
+  const frame = await importDashboard();
+  render(frame(false));
+  await vi.advanceTimersByTimeAsync(1_000);
+  await vi.dynamicImportSettled();
+  expect(load).not.toHaveBeenCalled();
+
+  await leaveTabOpen();
+  expect(load).toHaveBeenCalledTimes(1);
 });

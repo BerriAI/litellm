@@ -25,9 +25,10 @@ import { LiteAdminContext } from "./LiteAdminContext";
 const importAriaSession = () => import("./AriaSession");
 const loadAriaSession = () => lazy(importAriaSession);
 const preloadAriaSession = () => void importAriaSession().catch(() => undefined);
+const PRELOAD_DELAY_WITHOUT_IDLE_CALLBACK_MS = 3_000;
 const whenBrowserIdle = (task: () => void) => {
   if (typeof window.requestIdleCallback !== "function") {
-    const timer = window.setTimeout(task);
+    const timer = window.setTimeout(task, PRELOAD_DELAY_WITHOUT_IDLE_CALLBACK_MS);
     return () => window.clearTimeout(timer);
   }
   const request = window.requestIdleCallback(task);
