@@ -38,6 +38,7 @@ from litellm.proxy.client.cli.commands.auth import save_token
 from litellm.proxy.client.cli.commands.claude_settings import ClaudeSettingsError
 from litellm.proxy.client.cli.commands.config import save_config
 from litellm.proxy.client.cli.main import cli as lite
+from litellm.proxy.common_utils.codex_model_catalog import CODEX_CATALOG_BYTE_LIMIT
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -1283,6 +1284,32 @@ class TestCodexModelSync:
             "gpt-5.5": "Served gpt-5.5",
             "plain": None,
         }
+
+    def test_the_written_catalog_keeps_configured_descriptions_past_what_codex_discovery_reads(
+        self, tmp_path: Path
+    ) -> None:
+        names: Final = tuple(f"model-{index}" for index in range(20))
+        description: Final = "d" * (CODEX_CATALOG_BYTE_LIMIT // len(names))
+        self._sync(
+            self._listing(*(self._row(name) for name in names)),
+            tmp_path,
+            run=_FakeRun(version="codex-cli 0.180.0"),
+            model_info=self._deployments(*(self._deployment(name, description="Configured") for name in names)),
+            served=_FakeResponse(
+                200,
+                {
+                    "models": [
+                        {"slug": name, "display_name": name, "description": description, "priority": 0}
+                        | {"visibility": "list"}
+                        for name in names
+                    ]
+                },
+            ),
+        )
+
+        entries: Final = self._entries(tmp_path)
+        assert (tmp_path / "litellm-models.json").stat().st_size > CODEX_CATALOG_BYTE_LIMIT
+        assert [entries[name]["description"] for name in names] == [description] * len(names)
 
     def test_a_description_only_a_teams_copy_sets_takes_the_one_the_proxy_serves_that_teams_key(
         self, tmp_path: Path

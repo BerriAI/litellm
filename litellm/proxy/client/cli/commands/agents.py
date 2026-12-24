@@ -1003,8 +1003,9 @@ def codex_model_catalog(
     entry, with the same base instructions Codex itself uses so the agent never
     runs without a system prompt, and offers the reasoning efforts `groups` gives its model group
     that the installed Codex, at `client_version`, can parse. Every entry takes the display name,
-    description and service tiers `configured` holds for its id, so apart from aliases, and the window the
-    deployments' `model_info.max_input_tokens` gives a model Codex knows, the catalog is the one
+    description and service tiers `configured` holds for its id. Apart from aliases, the window the
+    deployments' `model_info.max_input_tokens` gives a model Codex knows, and configured descriptions
+    kept past 1 MiB, since no Codex limits a `model_catalog_json` file, the catalog is the one
     `/v1/models?client_version=...` serves, built from the installed Codex's own entries instead of
     the proxy's vendored ones.
     """
@@ -1016,6 +1017,7 @@ def codex_model_catalog(
         byte_limit=None,
         alias_defaults="deployment",
         client_version=client_version,
+        fit_discovery_limit=False,
     )
     return body.json if body.listed else None
 

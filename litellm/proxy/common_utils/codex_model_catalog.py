@@ -79,6 +79,7 @@ CODEX_BEDROCK_MODELS_PATHS: Final[Mapping[CodexBedrockEndpoint, Path]] = Mapping
 )
 CODEX_CATALOG_BYTE_LIMIT: Final = 1024 * 1024
 _FIRST_CODEX_WITHOUT_CATALOG_BYTE_LIMIT: Final = "0.166.0-alpha.1"
+_FIRST_CODEX_WITH_DISCOVERY_BYTE_LIMIT: Final = "0.174.0-alpha.6"
 CODEX_CHAT_MODES: Final = frozenset({"chat", "responses"})
 
 _BODY_PREFIX: Final = '{"models":['
@@ -646,6 +647,7 @@ def codex_models_response_json(
     byte_limit: int | None = CODEX_CATALOG_BYTE_LIMIT,
     alias_defaults: CodexAliasDefaults = "codex",
     client_version: str | None = None,
+    fit_discovery_limit: bool = True,
 ) -> CodexCatalogBody:
     """Codex's `ModelsResponse` body for `rows`, in listing order, cut to Codex's byte limit.
 
@@ -666,12 +668,14 @@ def codex_models_response_json(
     the same rows without their configured descriptions keep a model the catalog leaves out, every configured
     description is left out, while Codex's own text for a model it knows stays. With no byte
     limit, configured descriptions are left out the same way when they alone push the body past
-    `CODEX_CATALOG_BYTE_LIMIT`, which Codex 0.174 and newer still applies to a catalog it discovers without
-    `model_catalog_url`.
+    `CODEX_CATALOG_BYTE_LIMIT`, but only for a `client_version` of 0.174 or newer, which applies that limit to a
+    catalog it discovers without `model_catalog_url`. `fit_discovery_limit=False` keeps them for a catalog
+    Codex reads from a `model_catalog_json` file, which no Codex limits.
     """
     drivable: Final = tuple(row for row in rows if _codex_can_drive(row.id, row.mode))
     body: Final = _response_body(drivable, stock, instructions, byte_limit, alias_defaults, client_version)
-    if not _describes_any(drivable) or not _may_drop_descriptions(body, byte_limit):
+    discovery_limited: Final = fit_discovery_limit and _limits_discovery(client_version)
+    if not _describes_any(drivable) or not _may_drop_descriptions(body, byte_limit, discovery_limited):
         return body
     plain: Final = _response_body(
         _without_descriptions(drivable), stock, instructions, byte_limit, alias_defaults, client_version
@@ -685,12 +689,20 @@ def codex_models_response_json(
     return plain
 
 
+def _limits_discovery(client_version: str | None) -> bool:
+    """Codex reads at most 1 MiB of a catalog it discovers without `model_catalog_url` since 0.174.0-alpha.6,
+    `codex-rs/model-provider/src/models_endpoint.rs` at rust-v0.174.0-alpha.6 against rust-v0.174.0-alpha.5."""
+    return codex_version_at_least(client_version, _FIRST_CODEX_WITH_DISCOVERY_BYTE_LIMIT)
+
+
 def _over_discovery_limit(json_body: str) -> bool:
     return len(json_body.encode()) > CODEX_CATALOG_BYTE_LIMIT
 
 
-def _may_drop_descriptions(body: CodexCatalogBody, byte_limit: int | None) -> bool:
-    return bool(body.left_out) if byte_limit is not None else _over_discovery_limit(body.json)
+def _may_drop_descriptions(body: CodexCatalogBody, byte_limit: int | None, discovery_limited: bool) -> bool:
+    if byte_limit is not None:
+        return bool(body.left_out)
+    return discovery_limited and _over_discovery_limit(body.json)
 
 
 def _within_discovery_limit(body: CodexCatalogBody, plain: CodexCatalogBody) -> CodexCatalogBody:
@@ -744,7 +756,8 @@ def merged_codex_catalog(
 ) -> str | None:
     """`upstream_body`'s catalog with the `rows` it lacks added after its own models, cut to the byte limit the way
     `codex_models_response_json` cuts, so a configured description never costs an added model its place, and with
-    no byte limit never alone pushes the catalog past `CODEX_CATALOG_BYTE_LIMIT`."""
+    no byte limit never alone pushes the catalog past `CODEX_CATALOG_BYTE_LIMIT` for a `client_version` of 0.174 or
+    newer."""
     try:
         top: Final = _JSON_OBJECT.validate_json(upstream_body)
         upstream: Final = _JSON_OBJECTS.validate_python(top.get("models"))
@@ -774,7 +787,9 @@ def merged_codex_catalog(
     if not chosen.kept:
         return None
     merged: Final = _merged_json(top, upstream, chosen)
-    if byte_limit is not None or not _describes_any(added) or not _over_discovery_limit(merged):
+    if byte_limit is not None or not _limits_discovery(client_version):
+        return merged
+    if not _describes_any(added) or not _over_discovery_limit(merged):
         return merged
     plain: Final = _merged_json(
         top,

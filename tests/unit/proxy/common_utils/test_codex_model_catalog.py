@@ -626,16 +626,27 @@ def _rows_just_under_the_discovery_limit() -> tuple[CodexCatalogRow, ...]:
     return _discovered_rows(CODEX_CATALOG_BYTE_LIMIT // len(one_plain.json.encode()))
 
 
-def test_without_a_byte_limit_descriptions_never_push_the_catalog_past_what_discovery_reads() -> None:
+_DISCOVERY_LIMITED_VERSIONS: Final = (
+    pytest.param("0.170.0", "d" * 1_000, id="0.170.0_reads_any_size"),
+    pytest.param("0.174.0-alpha.5", "d" * 1_000, id="0.174.0-alpha.5_reads_any_size"),
+    pytest.param("0.174.0-alpha.6", None, id="0.174.0-alpha.6_limits_discovery"),
+    pytest.param("0.174.0", None, id="0.174.0_limits_discovery"),
+)
+
+
+@pytest.mark.parametrize(("client_version", "description"), _DISCOVERY_LIMITED_VERSIONS)
+def test_without_a_byte_limit_descriptions_pass_what_discovery_reads_only_for_a_codex_that_reads_any_size(
+    client_version: str, description: str | None
+) -> None:
     rows: Final = _rows_just_under_the_discovery_limit()
 
     body: Final = codex_models_response_json(
-        rows, stock=_STOCK, instructions=_LARGE_PROMPT, byte_limit=None, client_version="0.180.0"
+        rows, stock=_STOCK, instructions=_LARGE_PROMPT, byte_limit=None, client_version=client_version
     )
 
     assert (len(body.listed), body.left_out) == (len(rows), ())
-    assert len(body.json.encode()) <= CODEX_CATALOG_BYTE_LIMIT
-    assert _descriptions(body.json) == [None] * len(rows)
+    assert (len(body.json.encode()) > CODEX_CATALOG_BYTE_LIMIT) is (description is not None)
+    assert _descriptions(body.json) == [description] * len(rows)
 
 
 def test_without_a_byte_limit_descriptions_stay_when_the_catalog_fits_what_discovery_reads() -> None:
@@ -648,15 +659,20 @@ def test_without_a_byte_limit_descriptions_stay_when_the_catalog_fits_what_disco
     assert _descriptions(body.json) == ["d" * 1_000] * len(rows)
 
 
-def test_without_a_byte_limit_the_merged_catalog_leaves_out_descriptions_that_alone_pass_what_discovery_reads() -> None:
+@pytest.mark.parametrize(("client_version", "description"), _DISCOVERY_LIMITED_VERSIONS)
+def test_without_a_byte_limit_merged_descriptions_pass_what_discovery_reads_only_for_a_codex_that_reads_any_size(
+    client_version: str, description: str | None
+) -> None:
     upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
     rows: Final = _rows_just_under_the_discovery_limit()
 
-    merged: Final = merged_codex_catalog(upstream, rows, stock=_STOCK, instructions=_LARGE_PROMPT, byte_limit=None)
+    merged: Final = merged_codex_catalog(
+        upstream, rows, stock=_STOCK, instructions=_LARGE_PROMPT, byte_limit=None, client_version=client_version
+    )
 
-    assert len(merged.encode()) <= CODEX_CATALOG_BYTE_LIMIT
+    assert (len(merged.encode()) > CODEX_CATALOG_BYTE_LIMIT) is (description is not None)
     assert [(entry["slug"], entry.get("description")) for entry in json.loads(merged)["models"][1:]] == [
-        (row.id, None) for row in rows
+        (row.id, description) for row in rows
     ]
 
 def test_priority_is_listing_order():

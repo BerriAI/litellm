@@ -322,6 +322,8 @@ class _AuthAs(Protocol):
         *,
         team_id: str | None = None,
         team_models: list[str] | None = None,
+        models: list[str] | None = None,
+        aliases: dict[str, str] | None = None,
     ) -> AbstractContextManager[UserAPIKeyAuth]: ...
 
 
@@ -474,6 +476,21 @@ def test_a_team_key_reads_the_description_of_the_deployment_it_routes_to(
 
     assert response.status_code == 200
     assert listing.descriptions(response) == expected
+
+
+@pytest.mark.usefixtures("router_with_model_descriptions")
+@pytest.mark.parametrize("listing", _DESCRIBED_LISTINGS)
+def test_a_key_alias_the_key_lists_shows_its_targets_description(
+    client: TestClient, auth_as: _AuthAs, listing: _DescribedListing
+) -> None:
+    with auth_as(LitellmUserRoles.INTERNAL_USER, models=["my-coder", "described"], aliases={"my-coder": "described"}):
+        response = listing.get(client, {})
+
+    assert response.status_code == 200
+    assert listing.descriptions(response) == {
+        "my-coder": "A configured model description",
+        "described": "A configured model description",
+    }
 
 
 @pytest.mark.parametrize("path", ["/v1/models", "/models"])
