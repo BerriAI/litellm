@@ -295,6 +295,14 @@ def test_routes_that_stay_on_the_dataplane_are_denied_with_their_reason(method: 
         ("GET", "/router_settings"),
         ("GET", "/healthz"),
         ("GET", "/v1/mcp/oauth/token"),
+        # Behind the change request switch: while it is off these paths belong to a customer's pass-through.
+        ("GET", "/v1/change_requests"),
+        ("POST", "/v1/change_requests"),
+        ("GET", "/v1/change_requests/agents"),
+        ("GET", "/v1/change_requests/change-id"),
+        ("POST", "/v1/change_requests/change-id/decide"),
+        ("POST", "/v1/change_requests/change-id/withdraw"),
+        ("POST", "/v1/agents/agent-id/rollback"),
     ],
 )
 def test_a_method_and_path_the_dataplane_does_not_serve_is_denied(method: str, path: str) -> None:

@@ -2976,7 +2976,7 @@ class MCPServerManager:
             upstream returns empty or fails),
           - a listing as an earlier caller timed out or found no instructions
             within the longer caller cooldown, so a hung upstream does not hold
-            every initialize. A listing the upstream answers with an error starts
+            every initialize. A listing the upstream answers with a 4xx starts
             no cooldown, since it says nothing about the next caller.
         """
         if server.spec_path:
@@ -3047,8 +3047,9 @@ class MCPServerManager:
             listing.result()
         except Exception as e:
             fault: Final = classify_list_exception(e)
-            # A 429 can be one caller's own rate limit, so it never quiets the server for everyone.
-            if fault.tag in _INITIALIZE_LISTING_FAULTS_OF_THE_UPSTREAM and fault.status_code != 429:
+            # A 4xx can be the upstream refusing one caller, so it never quiets the server for everyone.
+            answered_for_every_caller: Final = fault.status_code is None or fault.status_code >= 500
+            if fault.tag in _INITIALIZE_LISTING_FAULTS_OF_THE_UPSTREAM and answered_for_every_caller:
                 self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
             raise
         if not self._upstream_initialize_instructions_by_server_id.get(server.server_id):
