@@ -671,6 +671,70 @@ async def test_advisor_creds_honored_when_proxy_opt_in_enabled():
     assert captured["api_base"] == "https://other.example"
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("api_base", "sent_thinking"),
+    [
+        ("https://gateway.example.com", None),
+        (
+            "https://adb-1.azuredatabricks.net/serving-endpoints",
+            {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
+        ),
+    ],
+    ids=["gateway_route", "workspace_route"],
+)
+async def test_advisor_with_its_own_api_base_drops_thinking_only_on_a_native_route(
+    api_base: str, sent_thinking: dict[str, object] | None
+):
+    from litellm.llms.anthropic.messages.native.interceptors.advisor import (
+        AdvisorOrchestrationHandler,
+    )
+
+    advisor_tool = {
+        "type": "advisor_20260301",
+        "name": "advisor",
+        "model": "databricks/databricks-claude-sonnet-5",
+        "api_base": api_base,
+        "api_key": "sk-other",
+    }
+    responses = iter(
+        (
+            _make_advisor_tool_use_response(tool_id="toolu_01"),
+            _make_text_response("advice", model="databricks-claude-sonnet-5"),
+            _make_text_response("final answer"),
+        )
+    )
+    calls = []
+
+    async def mock_call(**kwargs):
+        calls.append(kwargs)
+        return next(responses)
+
+    with (
+        patch(
+            "litellm.llms.anthropic.messages.native.interceptors.advisor._call_messages_handler",
+            side_effect=mock_call,
+        ),
+        patch("litellm.llms.anthropic.messages.native.interceptors.advisor.validate_url"),
+        patch(
+            "litellm.llms.anthropic.messages.native.interceptors.advisor._allow_client_side_advisor_credentials",
+            return_value=True,
+        ),
+    ):
+        await AdvisorOrchestrationHandler().handle(
+            model="openai/gpt-4o-mini",
+            messages=MESSAGES,
+            tools=[advisor_tool],
+            stream=False,
+            max_tokens=512,
+            custom_llm_provider="openai",
+        )
+
+    assert calls[1]["api_base"] == api_base
+    assert calls[1].get("thinking") == sent_thinking
+
+
 # ---------------------------------------------------------------------------
 # 13. The proxy gate itself: _allow_client_side_advisor_credentials() and the
 #     full handle() driven by the real proxy general_settings flag.

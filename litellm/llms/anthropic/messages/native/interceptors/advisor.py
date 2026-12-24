@@ -176,11 +176,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
                 advisor_response: AnthropicMessagesResponse = await send_dropping_mismatched_thinking(
                     (lambda request: advisor_router.aanthropic_messages(**request))
                     if advisor_router is not None
-                    else (
-                        lambda request: _call_messages_handler(
-                            **request, custom_llm_provider=None, api_key=advisor_api_key, api_base=advisor_api_base
-                        )
-                    ),
+                    else (lambda request: _call_messages_handler(**request)),
                     {
                         "model": advisor_model,
                         "messages": advisor_messages,
@@ -189,6 +185,11 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
                         "max_tokens": max_tokens,
                         "metadata": advisor_metadata,
                         **advisor_drop_params,
+                        **(
+                            {}
+                            if advisor_router is not None
+                            else {"custom_llm_provider": None, "api_key": advisor_api_key, "api_base": advisor_api_base}
+                        ),
                     },
                     caller_request=kwargs,
                     deployments=advisor_deployments,
