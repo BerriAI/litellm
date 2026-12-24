@@ -283,8 +283,7 @@ export const buildGuardrailUpdatePayload = ({
     const formValue = (paramName: string): unknown =>
       providerValue(paramName) ??
       (paramName in optionalFields ? readRecord(values.optional_params, paramName) : undefined);
-    const shouldSave = (paramName: string): boolean =>
-      !modeChanged || editedFields.has(paramName) || editedFields.has(`optional_params.${paramName}`);
+    const shouldSave = (paramName: string): boolean => !modeChanged || editedFields.has(paramName);
     const syncedNames = [
       ...syncedOptionalNames(guardrailData, guardrailProviderSpecificParams),
       ...nestedFirstNames,

@@ -265,7 +265,8 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({
     return subscribe({
       formState: { values: true },
       callback: ({ name, type }) => {
-        if (name && type === "change") editedFields.current.add(name);
+        if (!name || type !== "change") return;
+        editedFields.current.add(name.startsWith("optional_params.") ? name.split(".")[1] : name);
       },
     });
   }, [guardrailData, reset, subscribe]);

@@ -28,7 +28,7 @@ const field = (type: string, fields?: Record<string, Descriptor>): Descriptor =>
 const editedNames = (edits: Record<string, unknown>): ReadonlySet<string> =>
   new Set(
     Object.entries(edits).flatMap(([name, value]) =>
-      name === "optional_params" ? Object.keys(value as object).map((key) => `optional_params.${key}`) : [name],
+      name === "optional_params" ? Object.keys(value as object) : [name],
     ),
   );
 
@@ -180,10 +180,8 @@ describe("a guardrail with optional_params", () => {
     it("saves an edit to both copies", () => {
       const edits = tier === "provider" ? { [setting]: 5 } : { optional_params: { [setting]: 5 } };
       expect(saveForm(stored, setting, { mode: ["post_call"], ...edits }, { tier })).toEqual({
-        guardrail,
+        ...storedTwice(guardrail, setting, 5, 5).litellm_params,
         mode: "post_call",
-        [setting]: 5,
-        optional_params: { [setting]: 5, untouched: "kept" },
       });
     });
   });

@@ -270,6 +270,21 @@ describe("editing guardrail modes", () => {
     });
   });
 
+  it("saves an edit inside a dictionary setting alongside the new mode", async () => {
+    const limits = { type: "dict", description: "Limits", dict_key_options: ["email"], dict_value_type: "number" };
+    vi.mocked(networking.getGuardrailProviderSpecificParams).mockResolvedValue({
+      bedrock: { optional_params: { type: "nested", fields: { limits } } },
+    });
+    const stored = { limits: { email: 2 } };
+    const user = await openEditor({ ...stored, optional_params: stored });
+    fireEvent.change(await screen.findByPlaceholderText("Enter email value"), { target: { value: "5" } });
+    await toggleMode(user, "post_call");
+    const edited = { limits: { email: 5 } };
+    expect(await save(user)).toEqual({
+      litellm_params: { mode: ["pre_call", "post_call"], ...edited, optional_params: edited },
+    });
+  });
+
   it("saves an edited setting to both stored copies alongside the new mode and leaves the others alone", async () => {
     vi.mocked(networking.getGuardrailProviderSpecificParams).mockResolvedValue(providerFields);
     const topLevel = { severity_threshold: 4, timeout: 5 };
