@@ -159,6 +159,25 @@ def _build_langfuse_proxy_target(
     return str(updated_url), custom_headers
 
 
+def _basic_auth_fields(authorization: str) -> tuple[str, ...]:
+    try:
+        return tuple(base64.b64decode(authorization.replace("Basic ", "")).decode("utf-8").split(":"))
+    except ValueError:
+        return ()
+
+
+def _secret_key_from_basic_auth(authorization: str) -> str:
+    fields: Final = _basic_auth_fields(authorization)
+    if len(fields) < 2:
+        raise ProxyException(
+            message="Authentication Error, expected Basic credentials of base64(langfuse_public_key:litellm_api_key)",
+            type=ProxyErrorTypes.auth_error,
+            param=None,
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
+    return fields[1]
+
+
 @router.api_route(
     "/langfuse/{endpoint:path}",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -177,14 +196,7 @@ async def langfuse_proxy_route(
     from litellm.proxy.proxy_server import proxy_config
 
     ## CHECK FOR LITELLM API KEY IN THE QUERY PARAMS - ?..key=LITELLM_API_KEY
-    api_key = request.headers.get("Authorization") or ""
-
-    ## decrypt base64 hash
-    api_key = api_key.replace("Basic ", "")
-
-    decoded_bytes: Final = base64.b64decode(api_key)
-    decoded_str: Final = decoded_bytes.decode("utf-8")
-    api_key = decoded_str.split(":")[1]  # assume api key is passed in as secret key
+    api_key: Final = _secret_key_from_basic_auth(request.headers.get("Authorization") or "")
 
     user_api_key_dict: Final = await user_api_key_auth(request=request, api_key=f"Bearer {api_key}")
 
@@ -240,6 +252,7 @@ async def langfuse_proxy_route(
         target=target_url,
         custom_headers=target_headers,
         query_params=dict(request.query_params),
+        validate_redirects=dynamic_host_supplied,
     )  # dynamically construct pass-through endpoint based on incoming path
     received_value: Final = await endpoint_func(
         request,

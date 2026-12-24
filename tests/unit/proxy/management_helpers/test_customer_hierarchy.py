@@ -344,6 +344,7 @@ class Database:
         self.advisory_locks = advisory_locks
         self.held_locks: tuple[asyncio.Lock, ...] = ()
         self.locked_organization_ids: tuple[str, ...] = ()
+        self.executed: tuple[tuple[str, tuple[object, ...]], ...] = ()
 
     def has_budget_reference(self, budget_id: str, relation: str) -> bool:
         references: Final = {
@@ -420,11 +421,13 @@ class Database:
             parameters: Final = {str(index): None if arg is None else str(arg) for index, arg in enumerate(args, 1)}
             return tuple(dict(row) for row in connection.execute(sql, parameters))
 
+    async def execute_raw(self, query: str, *args: object) -> int:
+        self.executed = (*self.executed, (query, args))
+        return 0
+
     async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
         if " AS entity_id" in query:
             return self.budget_sort_rows(query, args)
-        if "set_config('lock_timeout'" in query:
-            return ()
         if "pg_advisory_xact_lock" in query:
             return await self.acquire_advisory_lock(query, args)
         if "SELECT EXISTS" in query:
@@ -512,6 +515,19 @@ class CapacityErrorDatabase(Database):
                 {"user_facing_error": {"meta": {"code": self.error_code, "message": "advisory lock failed"}}}
             )
         return await super().query_raw(query, *args)
+
+
+@pytest.mark.asyncio
+async def test_capacity_lock_wait_is_bounded_without_pinning_rds_proxy_connections() -> None:
+    database: Final = Database()
+    hierarchy: Final = CustomerHierarchy(
+        cast("Prisma", database), premium_user=False, clock=lambda: NOW
+    )  # cast-ok: in-memory Prisma edge
+
+    created: Final = await hierarchy.create_organization(OrganizationCreate(customer_org_id="a"), "admin")
+
+    assert not isinstance(created, Failure)
+    assert database.executed == (("SET LOCAL lock_timeout = 1000", ()),)
 
 
 @pytest.mark.asyncio

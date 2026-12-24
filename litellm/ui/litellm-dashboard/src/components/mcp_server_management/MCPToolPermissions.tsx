@@ -341,7 +341,7 @@ const MCPToolPermissions: React.FC<MCPToolPermissionsProps> = ({
                     </label>
                   </RadioGroup>
                 )}
-                {!disabled && (
+                {!disabled && tools.length > 0 && (
                   <>
                     <button
                       type="button"

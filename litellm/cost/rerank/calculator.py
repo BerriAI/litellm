@@ -25,6 +25,7 @@ def response_billed_units(completion_response: object) -> RerankBilledUnits | No
     return RerankBilledUnits(
         search_units=billed_units.get("search_units"),
         total_tokens=billed_units.get("total_tokens"),
+        input_tokens=billed_units.get("input_tokens"),
     )
 
 

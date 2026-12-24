@@ -164,7 +164,12 @@ class GetBlogPosts:
         return posts
 
     @classmethod
-    async def aget_blog_posts(cls, url: str, fetch: Callable[[str], Awaitable[bytes]]) -> tuple[BlogPost, ...]:
+    async def aget_blog_posts(
+        cls,
+        url: str,
+        fetch: Callable[[str], Awaitable[bytes]],
+        refresh_allowed: Callable[[], Awaitable[bool]],
+    ) -> tuple[BlogPost, ...]:
         if is_offline_mode() or os.getenv("LITELLM_LOCAL_BLOG_POSTS", "").lower() == "true":
             return cls.load_local_blog_posts()
 
@@ -180,6 +185,8 @@ class GetBlogPosts:
             refreshed: Final = cls._cached_posts
             if refreshed is not None and (time.time() - cls._last_fetch_time) < BLOG_POSTS_TTL_SECONDS:
                 return refreshed
+            if not await refresh_allowed():
+                return ()
             return await cls._refresh_blog_posts(url, fetch)
 
     @classmethod

@@ -89,7 +89,16 @@ def team_window_counter(team_id: str, budget_duration: str) -> str:
 
 
 def team_member_counter(user_id: str, team_id: str) -> str:
-    return f"spend:team_member:{user_id}:{team_id}"
+    return f"spend:team_member:{user_id}:{team_id.replace('%', '%25').replace(':', '%3A')}"
+
+
+def parse_team_member_counter(counter_key: str) -> tuple[str, str] | None:
+    if not counter_key.startswith("spend:team_member:"):
+        return None
+    user_id, separator, team_id = counter_key.removeprefix("spend:team_member:").rpartition(":")
+    if not separator:
+        return None
+    return user_id, team_id.replace("%3A", ":").replace("%25", "%")
 
 
 def user_counter(user_id: str) -> str:

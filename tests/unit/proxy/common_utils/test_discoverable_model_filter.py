@@ -4,6 +4,8 @@ listing endpoints: a deployment marked `model_info: {discoverable: false}` is
 hidden from listings for callers without the admin view while it still routes.
 """
 
+from typing import Final
+
 import pytest
 
 from litellm import Router
@@ -12,6 +14,7 @@ from litellm.proxy.common_utils.discoverable_model_filter import (
     discoverable_rows,
     undiscoverable_model_names,
 )
+from litellm.types.router import DeploymentTypedDict
 
 
 def _deployment(model_name: str, model: str = "openai/gpt-4o", **model_info):
@@ -107,6 +110,26 @@ def test_flagged_team_model_is_undiscoverable_for_its_team_member():
     )
 
     assert undiscoverable_model_names(["gpt-4", "team-gpt"], router, member, "team1") == {"team-gpt"}
+
+
+@pytest.mark.parametrize("wildcard", [(), (_deployment("*", model="openai/*"),)])
+def test_alias_written_with_a_flagged_team_public_name_is_undiscoverable_for_its_team_member(
+    wildcard: tuple[DeploymentTypedDict, ...],
+):
+    router: Final = _router(
+        *wildcard,
+        _deployment("gpt-4"),
+        _deployment("model_name_team1_abc", team_id="team1", team_public_model_name="team-gpt", discoverable=False),
+        _deployment("model_name_team1_def", team_id="team1", team_public_model_name="team-open"),
+        model_group_alias={"team-gpt-alias": "team-gpt", "team-open-alias": "team-open", "chat": "gpt-4"},
+    )
+    member: Final = UserAPIKeyAuth(
+        api_key="sk-test", user_role=LitellmUserRoles.INTERNAL_USER, team_id="team1", team_models=["team-gpt"]
+    )
+    names: Final = ["gpt-4", "chat", "team-gpt", "team-gpt-alias", "team-open", "team-open-alias"]
+
+    assert undiscoverable_model_names(names, router, member, "team1") == {"team-gpt", "team-gpt-alias"}
+    assert undiscoverable_model_names(names, router, _admin(), "team1") == frozenset()
 
 
 def test_hidden_model_still_routes_for_direct_requests():

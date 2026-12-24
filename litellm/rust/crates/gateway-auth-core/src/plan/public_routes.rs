@@ -1,6 +1,6 @@
 use litellm_config::{GeneralSettings, RouteList};
 
-use crate::routes::{RouteGroup, RouteGroups, matches_wildcard, table::METRICS};
+use crate::routes::{RouteGroup, RouteGroups, grants_route, table::METRICS};
 
 /// Routes a request reaches without any credential.
 #[derive(Clone, Debug, Default)]
@@ -46,7 +46,7 @@ impl PublicRoutes {
             || self
                 .configured
                 .iter()
-                .any(|pattern| matches_wildcard(route, pattern))
+                .any(|pattern| grants_route(route, pattern))
     }
 }
 

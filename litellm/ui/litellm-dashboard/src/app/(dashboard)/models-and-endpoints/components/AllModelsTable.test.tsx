@@ -60,6 +60,7 @@ const baseProps = {
   userRole: "Admin",
   userID: "alice",
   isViewOnly: false,
+  premiumUser: true,
   onModelIdClick: vi.fn(),
   onTeamIdClick: vi.fn(),
   onDeleteClick: vi.fn(),
@@ -253,6 +254,48 @@ describe("AllModelsTable", () => {
     expect(screen.getByText("Defined in config")).toBeInTheDocument();
   });
 
+  describe("creator of a DB model whose audit fields are absent", () => {
+    const withoutAuditFields = makeModel({
+      model_info: { created_by: undefined, created_at: undefined } as ModelData["model_info"],
+    });
+
+    const showCreatedByColumn = async () => {
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("button", { name: /columns/i }));
+      await user.click(await screen.findByRole("menuitemcheckbox", { name: /^created by$/i }));
+      await user.keyboard("{Escape}");
+    };
+
+    it("says the creator is an Enterprise feature on an unlicensed proxy", async () => {
+      render(<AllModelsTable {...baseProps} premiumUser={false} data={[withoutAuditFields]} />);
+      await showCreatedByColumn();
+
+      expect(screen.getByText("Enterprise feature")).toBeInTheDocument();
+      expect(screen.queryByText("Unknown")).not.toBeInTheDocument();
+      expect(screen.queryByText("Unknown date")).not.toBeInTheDocument();
+    });
+
+    it("shows the creator the proxy returned even when the session still says unlicensed", async () => {
+      const withCreator = makeModel({
+        model_info: { created_by: "admin@example.com", created_at: undefined } as ModelData["model_info"],
+      });
+      render(<AllModelsTable {...baseProps} premiumUser={false} data={[withCreator]} />);
+      await showCreatedByColumn();
+
+      expect(screen.getByText("admin@example.com")).toBeInTheDocument();
+      expect(screen.queryByText("Enterprise feature")).not.toBeInTheDocument();
+    });
+
+    it("still reads as unknown on a licensed proxy", async () => {
+      render(<AllModelsTable {...baseProps} data={[withoutAuditFields]} />);
+      await showCreatedByColumn();
+
+      expect(screen.getByText("Unknown")).toBeInTheDocument();
+      expect(screen.getByText("Unknown date")).toBeInTheDocument();
+      expect(screen.queryByText("Enterprise feature")).not.toBeInTheDocument();
+    });
+  });
+
   it("renders input and output costs and a dash when both are missing", () => {
     const { rerender } = render(<AllModelsTable {...baseProps} />);
     expect(screen.getByText("$30")).toBeInTheDocument();
@@ -295,6 +338,76 @@ describe("AllModelsTable", () => {
     expect(screen.getByText("$0.60")).toBeInTheDocument();
     expect(screen.getByText("$0.015/s")).toBeInTheDocument();
     expect(screen.queryByText("$0.00")).not.toBeInTheDocument();
+  });
+
+  it("renders the input per-second rate for an audio model priced only per second of input", () => {
+    const { rerender } = render(
+      <AllModelsTable
+        {...baseProps}
+        data={[makeModel({ input_cost: null, output_cost: null, input_cost_per_second: 0.000075 })]}
+      />,
+    );
+    expect(screen.getByRole("cell", { name: "IN$0.000075/s" })).toBeInTheDocument();
+
+    const withZeroOutputRate = {
+      input_cost: "0.00",
+      output_cost: "0.00",
+      input_cost_per_second: 0.0001,
+      output_cost_per_second: 0,
+    };
+    rerender(<AllModelsTable {...baseProps} data={[makeModel(withZeroOutputRate)]} />);
+    expect(screen.getByRole("cell", { name: "IN$0.0001/sOUT$0.00/s" })).toBeInTheDocument();
+  });
+
+  it("renders the row of a model whose input per-second rate has more leading zeros than a number can show", () => {
+    render(
+      <AllModelsTable
+        {...baseProps}
+        data={[makeModel({ input_cost: null, output_cost: null, input_cost_per_second: 1e-98 })]}
+      />,
+    );
+    expect(screen.getByRole("cell", { name: `IN$0.${"0".repeat(97)}1/s` })).toBeInTheDocument();
+  });
+
+  it("renders one input price for a model with both a token price and an input per-second rate", () => {
+    render(
+      <AllModelsTable
+        {...baseProps}
+        data={[makeModel({ input_cost: "2.50", output_cost: "10.00", input_cost_per_second: 0.0001 })]}
+      />,
+    );
+    expect(screen.getByRole("cell", { name: "IN$2.50OUT$10.00" })).toBeInTheDocument();
+  });
+
+  it("keeps a zero output token price next to an input per-second rate", () => {
+    render(
+      <AllModelsTable
+        {...baseProps}
+        data={[makeModel({ input_cost: "0.00", output_cost: "0.00", input_cost_per_second: 0.0001 })]}
+      />,
+    );
+    expect(screen.getByRole("cell", { name: "OUT$0.00IN$0.0001/s" })).toBeInTheDocument();
+  });
+
+  it("renders only the output per-second rate of a transcription model, the one it is billed", () => {
+    const pricedBothWays = {
+      input_cost: "0.00",
+      output_cost: "0.00",
+      input_cost_per_second: 0.0001,
+      output_cost_per_second: 0.0002,
+    };
+    const transcription = { mode: "audio_transcription" } as ModelData["model_info"];
+    const { rerender } = render(
+      <AllModelsTable {...baseProps} data={[makeModel({ ...pricedBothWays, model_info: transcription })]} />,
+    );
+    expect(screen.getByRole("cell", { name: "OUT$0.0002/s" })).toBeInTheDocument();
+
+    rerender(<AllModelsTable {...baseProps} data={[makeModel(pricedBothWays)]} />);
+    expect(screen.getByRole("cell", { name: "OUT$0.0002/s" })).toBeInTheDocument();
+
+    const realtime = { mode: "realtime" } as ModelData["model_info"];
+    rerender(<AllModelsTable {...baseProps} data={[makeModel({ ...pricedBothWays, model_info: realtime })]} />);
+    expect(screen.getByRole("cell", { name: "IN$0.0001/sOUT$0.0002/s" })).toBeInTheDocument();
   });
 
   it("collapses extra access groups behind a +N more badge", async () => {
