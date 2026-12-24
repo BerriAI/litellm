@@ -714,6 +714,7 @@
         "supports_vision": true
     },
     "amazon.nova-lite-v1:0": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 1.5e-08,
         "input_cost_per_token": 6e-08,
@@ -733,13 +734,16 @@
         "supports_vision": true,
         "supports_tool_choice": true,
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         }
     },
     "amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 7.5e-08,
         "cache_read_input_token_cost_flex": 3.75e-08,
@@ -773,6 +777,7 @@
         "supports_vision": true
     },
     "amazon.nova-2-pro-preview-20251202-v1:0": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 3.125e-07,
         "input_cost_per_token": 1.25e-06,
@@ -801,13 +806,16 @@
         "supports_video_input": true,
         "supports_vision": true,
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         }
     },
     "apac.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 9.9e-08,
@@ -842,6 +850,7 @@
         "supports_vision": true
     },
     "apac.amazon.nova-2-pro-preview-20251202-v1:0": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 3.4375e-07,
@@ -868,13 +877,16 @@
         "supports_video_input": true,
         "supports_vision": true,
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         }
     },
     "eu.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.0725e-07,
@@ -909,6 +921,7 @@
         "supports_vision": true
     },
     "eu.amazon.nova-2-pro-preview-20251202-v1:0": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 3.4375e-07,
@@ -935,13 +948,16 @@
         "supports_video_input": true,
         "supports_vision": true,
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         }
     },
     "us.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 8.25e-08,
         "cache_read_input_token_cost_flex": 4.125e-08,
@@ -975,6 +991,7 @@
         "supports_vision": true
     },
     "us.amazon.nova-2-pro-preview-20251202-v1:0": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 3.4375e-07,
         "input_cost_per_token": 1.375e-06,
@@ -1003,6 +1020,7 @@
         "supports_video_input": true,
         "supports_vision": true,
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         }
     },
@@ -1027,8 +1045,10 @@
     },
     "amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 8.75e-09,
         "input_cost_per_token": 3.5e-08,
@@ -1048,8 +1068,10 @@
     },
     "amazon.nova-premier-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 6.25e-07,
         "cache_read_input_token_cost_flex": 3.125e-07,
@@ -1076,6 +1098,7 @@
         "supports_vision": true
     },
     "amazon.nova-pro-v1:0": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 2e-07,
         "cache_read_input_token_cost_flex": 1e-07,
@@ -1101,6 +1124,7 @@
         "supports_vision": true,
         "supports_tool_choice": true,
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         }
     },
@@ -5260,6 +5284,7 @@
         "supports_function_calling": true
     },
     "apac.amazon.nova-lite-v1:0": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.575e-08,
@@ -5280,13 +5305,16 @@
         "supports_vision": true,
         "supports_tool_choice": true,
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         }
     },
     "apac.amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 9.25e-09,
@@ -5306,6 +5334,7 @@
         "supports_tool_choice": true
     },
     "apac.amazon.nova-pro-v1:0": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.1e-07,
@@ -5332,6 +5361,7 @@
         "supports_vision": true,
         "supports_tool_choice": true,
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         }
     },
@@ -19322,6 +19352,7 @@
         "supports_vision": false
     },
     "bedrock/us-gov-east-1/amazon.nova-pro-v1:0": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.4e-07,
@@ -19342,6 +19373,7 @@
         "supports_vision": true,
         "supports_tool_choice": true,
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         }
     },
@@ -19492,6 +19524,7 @@
         "supports_audio_input": true
     },
     "bedrock/us-gov-west-1/amazon.nova-lite-v1:0": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 1.8e-08,
         "input_cost_per_token": 7.2e-08,
@@ -19511,13 +19544,16 @@
         "supports_vision": true,
         "supports_tool_choice": true,
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         }
     },
     "bedrock/us-gov-west-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 1.05e-08,
         "input_cost_per_token": 4.2e-08,
@@ -19536,6 +19572,7 @@
         "supports_tool_choice": true
     },
     "bedrock/us-gov-west-1/amazon.nova-pro-v1:0": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 2.4e-07,
         "cache_read_input_token_cost_flex": 1.2e-07,
@@ -19561,6 +19598,7 @@
         "supports_vision": true,
         "supports_tool_choice": true,
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         }
     },
@@ -32483,6 +32521,7 @@
         "supports_embedding_image_input": true
     },
     "eu.amazon.nova-lite-v1:0": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.95e-08,
@@ -32503,13 +32542,16 @@
         "supports_vision": true,
         "supports_tool_choice": true,
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         }
     },
     "eu.amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.15e-08,
@@ -32529,6 +32571,7 @@
         "supports_tool_choice": true
     },
     "eu.amazon.nova-pro-v1:0": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.625e-07,
@@ -32556,6 +32599,7 @@
         "supports_vision": true,
         "supports_tool_choice": true,
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         }
     },
@@ -44518,8 +44562,10 @@
     },
     "global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 7.5e-08,
         "cache_read_input_token_cost_flex": 3.75e-08,
@@ -64246,6 +64292,7 @@
         "source": "https://aws.amazon.com/polly/pricing/"
     },
     "us.amazon.nova-lite-v1:0": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 1.5e-08,
         "input_cost_per_token": 6e-08,
@@ -64265,13 +64312,16 @@
         "supports_vision": true,
         "supports_tool_choice": true,
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         }
     },
     "us.amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 8.75e-09,
         "input_cost_per_token": 3.5e-08,
@@ -64290,6 +64340,7 @@
         "supports_tool_choice": true
     },
     "us.amazon.nova-pro-v1:0": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 2e-07,
         "cache_read_input_token_cost_flex": 1e-07,
@@ -64315,6 +64366,7 @@
         "supports_vision": true,
         "supports_tool_choice": true,
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         }
     },
@@ -102596,8 +102648,10 @@
     },
     "jp.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 9.9e-08,
         "cache_read_input_token_cost_flex": 4.95e-08,
@@ -130266,8 +130320,10 @@
     },
     "bedrock/ap-east-2/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 3.6e-07,
@@ -130319,8 +130375,10 @@
     },
     "bedrock/ap-northeast-1/amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 9.9e-08,
@@ -130374,8 +130432,10 @@
     },
     "bedrock/ap-northeast-1/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.8e-08,
@@ -130399,8 +130459,10 @@
     },
     "bedrock/ap-northeast-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.05e-08,
@@ -130422,8 +130484,10 @@
     },
     "bedrock/ap-northeast-1/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.4e-07,
@@ -130453,8 +130517,10 @@
     },
     "bedrock/ap-northeast-1/apac.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.8e-08,
@@ -130478,8 +130544,10 @@
     },
     "bedrock/ap-northeast-1/apac.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.4e-07,
@@ -130532,8 +130600,10 @@
     },
     "bedrock/ap-northeast-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 3.6e-07,
@@ -131216,8 +131286,10 @@
     },
     "bedrock/ap-northeast-2/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.775e-08,
@@ -131241,8 +131313,10 @@
     },
     "bedrock/ap-northeast-2/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.025e-08,
@@ -131264,8 +131338,10 @@
     },
     "bedrock/ap-northeast-2/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.375e-07,
@@ -131295,8 +131371,10 @@
     },
     "bedrock/ap-northeast-2/apac.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.775e-08,
@@ -131320,8 +131398,10 @@
     },
     "bedrock/ap-northeast-2/apac.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.375e-07,
@@ -131351,8 +131431,10 @@
     },
     "bedrock/ap-northeast-2/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 3.6e-07,
@@ -131386,8 +131468,10 @@
     },
     "bedrock/ap-south-1/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.775e-08,
@@ -131411,8 +131495,10 @@
     },
     "bedrock/ap-south-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.025e-08,
@@ -131434,8 +131520,10 @@
     },
     "bedrock/ap-south-1/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.35e-07,
@@ -131465,8 +131553,10 @@
     },
     "bedrock/ap-south-1/apac.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.775e-08,
@@ -131490,8 +131580,10 @@
     },
     "bedrock/ap-south-1/apac.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.35e-07,
@@ -131544,8 +131636,10 @@
     },
     "bedrock/ap-south-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 3.5e-07,
@@ -132334,8 +132428,10 @@
     },
     "bedrock/ap-southeast-1/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.025e-08,
@@ -132359,8 +132455,10 @@
     },
     "bedrock/ap-southeast-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.175e-08,
@@ -132382,8 +132480,10 @@
     },
     "bedrock/ap-southeast-1/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.7e-07,
@@ -132413,8 +132513,10 @@
     },
     "bedrock/ap-southeast-1/apac.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.025e-08,
@@ -132438,8 +132540,10 @@
     },
     "bedrock/ap-southeast-1/apac.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.7e-07,
@@ -132469,8 +132573,10 @@
     },
     "bedrock/ap-southeast-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 4.1e-07,
@@ -132504,8 +132610,10 @@
     },
     "bedrock/ap-southeast-2/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.575e-08,
@@ -132529,8 +132637,10 @@
     },
     "bedrock/ap-southeast-2/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 9.25e-09,
@@ -132552,8 +132662,10 @@
     },
     "bedrock/ap-southeast-2/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.1e-07,
@@ -132606,8 +132718,10 @@
     },
     "bedrock/ap-southeast-2/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 3.2e-07,
@@ -132945,8 +133059,10 @@
     },
     "bedrock/ap-southeast-3/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 3.2e-07,
@@ -133245,8 +133361,10 @@
     },
     "bedrock/ap-southeast-4/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.625e-08,
@@ -133270,8 +133388,10 @@
     },
     "bedrock/ap-southeast-4/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.175e-07,
@@ -133301,8 +133421,10 @@
     },
     "bedrock/ap-southeast-4/apac.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.175e-07,
@@ -133332,8 +133454,10 @@
     },
     "bedrock/ap-southeast-4/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 3.3e-07,
@@ -133367,8 +133491,10 @@
     },
     "bedrock/ap-southeast-5/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.8e-08,
@@ -133392,8 +133518,10 @@
     },
     "bedrock/ap-southeast-5/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 4.1e-07,
@@ -133427,8 +133555,10 @@
     },
     "bedrock/ap-southeast-6/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 3.2e-07,
@@ -133462,8 +133592,10 @@
     },
     "bedrock/ap-southeast-7/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.8e-08,
@@ -133487,8 +133619,10 @@
     },
     "bedrock/ap-southeast-7/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 4.1e-07,
@@ -133522,8 +133656,10 @@
     },
     "bedrock/ca-central-1/amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 8.8e-08,
@@ -133560,8 +133696,10 @@
     },
     "bedrock/ca-central-1/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.6e-08,
@@ -133585,8 +133723,10 @@
     },
     "bedrock/ca-central-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 3.2e-07,
@@ -133683,8 +133823,10 @@
     },
     "bedrock/ca-west-1/amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 9.35e-08,
@@ -133721,8 +133863,10 @@
     },
     "bedrock/ca-west-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 3.4e-07,
@@ -133756,8 +133900,10 @@
     },
     "bedrock/eu-central-1/amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.0725e-07,
@@ -133794,8 +133940,10 @@
     },
     "bedrock/eu-central-1/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.95e-08,
@@ -133819,8 +133967,10 @@
     },
     "bedrock/eu-central-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.15e-08,
@@ -133842,8 +133992,10 @@
     },
     "bedrock/eu-central-1/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.625e-07,
@@ -133896,8 +134048,10 @@
     },
     "bedrock/eu-central-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 3.9e-07,
@@ -134254,8 +134408,10 @@
     },
     "bedrock/eu-north-1/amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 9.075e-08,
@@ -134309,8 +134465,10 @@
     },
     "bedrock/eu-north-1/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.625e-08,
@@ -134334,8 +134492,10 @@
     },
     "bedrock/eu-north-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 9.5e-09,
@@ -134357,8 +134517,10 @@
     },
     "bedrock/eu-north-1/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.175e-07,
@@ -134388,8 +134550,10 @@
     },
     "bedrock/eu-north-1/eu.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 9.075e-08,
@@ -134426,8 +134590,10 @@
     },
     "bedrock/eu-north-1/eu.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.625e-08,
@@ -134451,8 +134617,10 @@
     },
     "bedrock/eu-north-1/eu.amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 9.5e-09,
@@ -134474,8 +134642,10 @@
     },
     "bedrock/eu-north-1/eu.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.175e-07,
@@ -134505,8 +134675,10 @@
     },
     "bedrock/eu-north-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 3.3e-07,
@@ -134704,8 +134876,10 @@
     },
     "bedrock/eu-south-1/amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.32e-07,
@@ -134742,8 +134916,10 @@
     },
     "bedrock/eu-south-1/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.4e-08,
@@ -134767,8 +134943,10 @@
     },
     "bedrock/eu-south-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.4e-08,
@@ -134790,8 +134968,10 @@
     },
     "bedrock/eu-south-1/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 3.2e-07,
@@ -134844,8 +135024,10 @@
     },
     "bedrock/eu-south-1/eu.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.32e-07,
@@ -134882,8 +135064,10 @@
     },
     "bedrock/eu-south-1/eu.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.4e-08,
@@ -134907,8 +135091,10 @@
     },
     "bedrock/eu-south-1/eu.amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.4e-08,
@@ -134930,8 +135116,10 @@
     },
     "bedrock/eu-south-1/eu.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 3.2e-07,
@@ -134961,8 +135149,10 @@
     },
     "bedrock/eu-south-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 4.81e-07,
@@ -135645,8 +135835,10 @@
     },
     "bedrock/eu-south-2/amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 9.075e-08,
@@ -135683,8 +135875,10 @@
     },
     "bedrock/eu-south-2/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.65e-08,
@@ -135708,8 +135902,10 @@
     },
     "bedrock/eu-south-2/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 9.75e-09,
@@ -135731,8 +135927,10 @@
     },
     "bedrock/eu-south-2/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.2e-07,
@@ -135762,8 +135960,10 @@
     },
     "bedrock/eu-south-2/eu.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 9.075e-08,
@@ -135800,8 +136000,10 @@
     },
     "bedrock/eu-south-2/eu.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.65e-08,
@@ -135825,8 +136027,10 @@
     },
     "bedrock/eu-south-2/eu.amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 9.75e-09,
@@ -135848,8 +136052,10 @@
     },
     "bedrock/eu-south-2/eu.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.2e-07,
@@ -135879,8 +136085,10 @@
     },
     "bedrock/eu-south-2/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 3.3e-07,
@@ -135914,8 +136122,10 @@
     },
     "bedrock/eu-west-1/amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 9.35e-08,
@@ -135952,8 +136162,10 @@
     },
     "bedrock/eu-west-1/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.725e-08,
@@ -135977,8 +136189,10 @@
     },
     "bedrock/eu-west-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1e-08,
@@ -136000,8 +136214,10 @@
     },
     "bedrock/eu-west-1/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.3e-07,
@@ -136054,8 +136270,10 @@
     },
     "bedrock/eu-west-1/eu.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 9.35e-08,
@@ -136092,8 +136310,10 @@
     },
     "bedrock/eu-west-1/eu.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.725e-08,
@@ -136117,8 +136337,10 @@
     },
     "bedrock/eu-west-1/eu.amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1e-08,
@@ -136140,8 +136362,10 @@
     },
     "bedrock/eu-west-1/eu.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.3e-07,
@@ -136205,8 +136429,10 @@
     },
     "bedrock/eu-west-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 3.4e-07,
@@ -136966,8 +137192,10 @@
     },
     "bedrock/eu-west-2/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 8.4e-08,
@@ -136990,8 +137218,10 @@
     },
     "bedrock/eu-west-2/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 4.9e-08,
@@ -137012,8 +137242,10 @@
     },
     "bedrock/eu-west-2/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 1.13e-06,
@@ -137086,8 +137318,10 @@
     },
     "bedrock/eu-west-2/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 4.2e-07,
@@ -137790,8 +138024,10 @@
     },
     "bedrock/eu-west-3/amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.21e-07,
@@ -137828,8 +138064,10 @@
     },
     "bedrock/eu-west-3/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.2e-08,
@@ -137853,8 +138091,10 @@
     },
     "bedrock/eu-west-3/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.3e-08,
@@ -137876,8 +138116,10 @@
     },
     "bedrock/eu-west-3/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.95e-07,
@@ -137907,8 +138149,10 @@
     },
     "bedrock/eu-west-3/eu.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.21e-07,
@@ -137945,8 +138189,10 @@
     },
     "bedrock/eu-west-3/eu.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.2e-08,
@@ -137970,8 +138216,10 @@
     },
     "bedrock/eu-west-3/eu.amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.3e-08,
@@ -137993,8 +138241,10 @@
     },
     "bedrock/eu-west-3/eu.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.95e-07,
@@ -138041,8 +138291,10 @@
     },
     "bedrock/eu-west-3/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 4.4e-07,
@@ -138110,8 +138362,10 @@
     },
     "bedrock/il-central-1/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.875e-08,
@@ -138135,8 +138389,10 @@
     },
     "bedrock/il-central-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.1e-08,
@@ -138158,8 +138414,10 @@
     },
     "bedrock/il-central-1/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.5e-07,
@@ -138189,8 +138447,10 @@
     },
     "bedrock/il-central-1/apac.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.875e-08,
@@ -138214,8 +138474,10 @@
     },
     "bedrock/il-central-1/apac.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2.5e-07,
@@ -138245,8 +138507,10 @@
     },
     "bedrock/il-central-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 3.8e-07,
@@ -138280,8 +138544,10 @@
     },
     "bedrock/me-central-1/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.5e-08,
@@ -138305,8 +138571,10 @@
     },
     "bedrock/me-central-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 8.75e-09,
@@ -138328,8 +138596,10 @@
     },
     "bedrock/me-central-1/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2e-07,
@@ -138359,8 +138629,10 @@
     },
     "bedrock/me-central-1/apac.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2e-07,
@@ -139102,8 +139374,10 @@
     },
     "bedrock/us-east-1/amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 8.25e-08,
@@ -139140,8 +139414,10 @@
     },
     "bedrock/us-east-1/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.5e-08,
@@ -139165,8 +139441,10 @@
     },
     "bedrock/us-east-1/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 8.75e-09,
@@ -139188,8 +139466,10 @@
     },
     "bedrock/us-east-1/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2e-07,
@@ -139219,8 +139499,10 @@
     },
     "bedrock/us-east-2/amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 8.25e-08,
@@ -139257,8 +139539,10 @@
     },
     "bedrock/us-east-2/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.5e-08,
@@ -139282,8 +139566,10 @@
     },
     "bedrock/us-east-2/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 8.75e-09,
@@ -139305,8 +139591,10 @@
     },
     "bedrock/us-east-2/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2e-07,
@@ -139336,8 +139624,10 @@
     },
     "bedrock/us-west-1/amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.0725e-07,
@@ -139374,8 +139664,10 @@
     },
     "bedrock/us-west-1/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 7.7e-08,
@@ -139398,8 +139690,10 @@
     },
     "bedrock/us-west-1/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 1.03e-06,
@@ -139426,8 +139720,10 @@
     },
     "bedrock/us-west-1/global.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 3.9e-07,
@@ -139461,8 +139757,10 @@
     },
     "bedrock/us-west-1/us.amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.0725e-07,
@@ -139499,8 +139797,10 @@
     },
     "bedrock/us-west-1/us.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 7.7e-08,
@@ -139523,8 +139823,10 @@
     },
     "bedrock/us-west-1/us.amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "input_cost_per_token": 1.03e-06,
@@ -139569,8 +139871,10 @@
     },
     "bedrock/us-west-2/amazon.nova-2-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 8.25e-08,
@@ -139624,8 +139928,10 @@
     },
     "bedrock/us-west-2/amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.5e-08,
@@ -139649,8 +139955,10 @@
     },
     "bedrock/us-west-2/amazon.nova-micro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 8.75e-09,
@@ -139672,8 +139980,10 @@
     },
     "bedrock/us-west-2/amazon.nova-pro-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 2e-07,
@@ -139703,8 +140013,10 @@
     },
     "ca.amazon.nova-lite-v1:0": {
         "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true,
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_creation_input_token_cost_batches": 0.0,
         "cache_read_input_token_cost": 1.6e-08,

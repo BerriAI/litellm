@@ -3341,7 +3341,7 @@ class AmazonConverseConfig(BaseConfig):
                         ),
                         capability_model,
                     ),
-                    _data,
+                    capability_model,
                 )
             )
         except TypeError as error:
@@ -3514,7 +3514,7 @@ class AmazonConverseConfig(BaseConfig):
                         ),
                         capability_model,
                     ),
-                    _data,
+                    capability_model,
                 )
             )
         except TypeError as error:

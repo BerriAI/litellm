@@ -1550,6 +1550,15 @@ def bedrock_converse_supports_tool_result_images(model: str) -> bool:
     return all(entry.get("supports_bedrock_converse_tool_result_images") is not False for entry in entries)
 
 
+def bedrock_converse_supports_cache_point_after_non_pdf_document(model: str) -> bool:
+    """Whether Converse takes a cachePoint right after a non-PDF document with no earlier cachePoint in its message.
+
+    Missing means no, which is what Claude answers with a 400. A price-map row sets
+    ``bedrock_supports_converse_cache_point_after_non_pdf_document`` to true where Bedrock accepts it, as Nova does.
+    """
+    return _bedrock_price_map_flag(model, "bedrock_supports_converse_cache_point_after_non_pdf_document")
+
+
 _BEDROCK_INVOKE_BODY_FLAGS: Final = frozenset({"supports_bedrock_invoke_messages", "supports_bedrock_invoke_prompt"})
 
 
