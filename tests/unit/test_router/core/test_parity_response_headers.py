@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 from typing import Final
 
 import pytest
-from pydantic import ValidationError
 
 import litellm
 from litellm.exceptions import BadRequestError, EndpointNotSupportedByModelError
@@ -63,24 +62,24 @@ def test_a_sync_call_reads_the_remaining_usage_of_its_group(
     assert stamped[FALLBACK_COUNT] == 0
 
 
-async def test_an_unreadable_group_limit_leaves_the_counts_off_the_response(
+async def test_an_unreadable_group_limit_is_left_off_an_answered_response(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
     answered: Final = completion_response()
     host.answer("openai/d1", answered)
     core: Final = make_core(model_list=[deployment("g", "d1", model_info=UNREADABLE_LIMIT)], num_retries=0)
-    with pytest.raises(ValidationError):
-        await complete(core, "g")
+    await complete(core, "g")
     stamped: Final = headers(answered)
     assert stamped["x-litellm-model-group"] == "g"
-    assert RETRY_COUNT not in stamped
-    assert FALLBACK_COUNT not in stamped
+    assert "x-ratelimit-limit-requests" not in stamped
+    assert (stamped[RETRY_COUNT], stamped[FALLBACK_COUNT]) == (0, 0)
 
 
-def test_a_sync_call_reads_the_group_limit_too(make_core: MakeCore) -> None:
+def test_a_sync_call_leaves_an_unreadable_group_limit_off_too(make_core: MakeCore) -> None:
     core: Final = make_core(model_list=[deployment("g", "d1", model_info=UNREADABLE_LIMIT)], num_retries=0)
-    with pytest.raises(ValidationError):
-        complete_sync(core, "g")
+    stamped: Final = headers(complete_sync(core, "g"))
+    assert "x-ratelimit-limit-requests" not in stamped
+    assert stamped[RETRY_COUNT] == 0
 
 
 def test_a_sync_call_opens_at_most_one_event_loop(make_core: MakeCore, monkeypatch: pytest.MonkeyPatch) -> None:
