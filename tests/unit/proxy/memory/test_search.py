@@ -6,10 +6,18 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from starlette.datastructures import Headers
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.proxy._types import LiteLLM_TeamMembership, LiteLLM_TeamTableCachedObj, LiteLLM_UserTable, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLM_BudgetTable,
+    LiteLLM_EndUserTable,
+    LiteLLM_TeamMembership,
+    LiteLLM_TeamTableCachedObj,
+    LiteLLM_UserTable,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.common_utils.semantic_text_index import embedding_spend_metadata, router_embedder
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.memory.search import MemoryVectors, embed, s3, space_tag
@@ -251,7 +259,61 @@ async def test_memory_embeds_for_callers_whose_request_meets_the_embeddings_rout
     assert await embed("note", store.encode) == ((1.0,) if embedded else ())
 
 
-@pytest.mark.parametrize("headers", ({}, {"X-LiteLLM-Trace-Id": "trace-1"}), ids=("no-trace", "caller-trace"))
+@pytest.mark.parametrize(
+    ("general_settings", "headers"),
+    (
+        ({}, ()),
+        ({"reject_clientside_metadata_tags": True}, (("x-litellm-tags", "billing"),)),
+        ({}, (("x-litellm-customer-id", "spent-customer"),)),
+        (
+            {"required_customer_headers": ["x-customer-id"]},
+            (("x-customer-id", "acme"), ("x-customer-id", "")),
+        ),
+    ),
+    ids=("customer-sharing-the-user-id", "client-tags", "customer-header", "duplicate-header-ending-blank"),
+)
+@pytest.mark.asyncio
+async def test_memory_embeds_whatever_else_the_memory_request_carries(
+    proxy_auth_state: ProxyAuthState,
+    monkeypatch: pytest.MonkeyPatch,
+    general_settings: Mapping[str, object],
+    headers: tuple[tuple[str, str], ...],
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.memory import scoped
+
+    router: Final = Router(
+        model_list=[{"model_name": _EMBED, "litellm_params": {"model": "openai/embed", "api_key": "placeholder"}}]
+    )
+    provider: Final = AsyncMock(return_value=MagicMock())
+    provider.return_value.model_dump.return_value = {"data": [{"embedding": [1.0]}]}
+    monkeypatch.setattr(router, "aembedding", provider)
+    proxy_auth_state.serve(router)
+    proxy_auth_state.seed(
+        LiteLLM_TeamTableCachedObj(team_id="t-1", models=[_EMBED]),
+        *_MEMBER,
+        *(
+            LiteLLM_EndUserTable(
+                user_id=customer, blocked=False, spend=2.0, litellm_budget_table=LiteLLM_BudgetTable(max_budget=1.0)
+            )
+            for customer in ("user-1", "spent-customer")
+        ),
+    )
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
+    monkeypatch.setattr(litellm, "beta_memory_features_enabled", True)
+    monkeypatch.setattr(litellm, "memory_embedding_model", _EMBED)
+    caller: Final = UserAPIKeyAuth(api_key="key-rules", user_id="user-1", team_id="t-1", request_route="/v1/memory")
+
+    store: Final = await scoped.store_for(caller, Headers(raw=[(k.encode(), v.encode()) for k, v in headers]))
+
+    assert await embed("note", store.encode) == (1.0,), f"{headers} kept the memory from being embedded"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    ({}, {"X-LiteLLM-Trace-Id": "trace-1"}, {"x-litellm-trace-id": ""}),
+    ids=("no-trace", "caller-trace", "blank-trace"),
+)
 @pytest.mark.asyncio
 async def test_memory_embeds_for_an_agent_whose_calls_require_a_trace(
     proxy_auth_state: ProxyAuthState, monkeypatch: pytest.MonkeyPatch, headers: Mapping[str, str]
