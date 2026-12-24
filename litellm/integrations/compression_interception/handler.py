@@ -8,7 +8,7 @@ litellm_content_retrieve tool calls server-side via the typed agentic loop plan.
 import itertools
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import ClassVar, Final, Protocol, cast
 
 from pydantic import TypeAdapter, ValidationError
@@ -20,6 +20,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.allowed_tools_tool_choice import allowed_tools_tool_choice_with_function
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import int_of
+from litellm.llms.anthropic.messages.native.handler import serves_messages_natively
 from litellm.llms.anthropic.messages.utils import object_mapping
 from litellm.types.integrations.compression_interception import (
     CompressionInterceptionConfig,
@@ -117,6 +118,7 @@ class CompressionInterceptionLogger(CustomLogger):
         compression_target: int | None = None,
         embedding_model: str | None = None,
         embedding_model_params: dict[str, object] | None = None,
+        route_answers_retrieval: Callable[[str, Mapping[str, object]], bool] = serves_messages_natively,
     ):
         super().__init__()
         self.enabled = enabled
@@ -124,6 +126,7 @@ class CompressionInterceptionLogger(CustomLogger):
         self.compression_target = compression_target
         self.embedding_model = embedding_model
         self.embedding_model_params = embedding_model_params
+        self._route_answers_retrieval = route_answers_retrieval
         self._compression_cache_by_call_id: dict[str, tuple[dict[str, str], float]] = {}
 
     @classmethod
@@ -170,6 +173,13 @@ class CompressionInterceptionLogger(CustomLogger):
         base_model: Final = kwargs.get("base_model") or model_info.get("base_model")
         thinking_block_binding: Final = model_info.get("supports_thinking_block_binding")
         if not isinstance(messages, list) or not isinstance(model, str):
+            return None
+        if not self._route_answers_retrieval(model, kwargs):
+            verbose_logger.debug(
+                "CompressionInterception: compression skipped, since this route cannot answer %s [model=%s]",
+                LITELLM_CONTENT_RETRIEVE_TOOL_NAME,
+                model,
+            )
             return None
 
         if self._has_retrieval_tool(kwargs.get("tools")):

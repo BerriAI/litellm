@@ -654,6 +654,10 @@ async def test_pre_call_hook_lets_an_allowed_tools_choice_allow_the_retrieval_to
     assert entries[:-1] == (tool_choice.get("tools") or tool_choice["allowed_tools"]["tools"])
 
 
+def _route_that_answers_retrieval(model: str, kwargs: Mapping[str, object]) -> bool:
+    return True
+
+
 def _notes(topic: str, sentence: str) -> dict[str, object]:
     return {"role": "user", "content": f"Notes on {topic}: " + sentence * 60}
 
@@ -674,7 +678,9 @@ async def test_follow_up_resends_the_compressed_history_its_replayed_thinking_wa
 ) -> None:
     write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", False)
     write_cost_map_field(monkeypatch, binding_row, "supports_thinking_block_binding", True)
-    logger: Final = CompressionInterceptionLogger(compression_trigger=2000, compression_target=1000)
+    logger: Final = CompressionInterceptionLogger(
+        compression_trigger=2000, compression_target=1000, route_answers_retrieval=_route_that_answers_retrieval
+    )
     client_tools: Final = [
         {"name": "get_weather", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}
     ]
@@ -779,7 +785,9 @@ async def test_session_whose_thinking_was_dropped_never_replays_it_against_anoth
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
-    logger: Final = CompressionInterceptionLogger(compression_trigger=3000, compression_target=1500)
+    logger: Final = CompressionInterceptionLogger(
+        compression_trigger=3000, compression_target=1500, route_answers_retrieval=_route_that_answers_retrieval
+    )
     client_tools: Final = [
         {"name": "get_quote", "input_schema": {"type": "object", "properties": {"lane": {"type": "integer"}}}}
     ]
@@ -813,7 +821,9 @@ async def test_a_deployment_that_turns_thinking_binding_off_compresses_its_follo
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
-    logger: Final = CompressionInterceptionLogger(compression_trigger=2000, compression_target=1000)
+    logger: Final = CompressionInterceptionLogger(
+        compression_trigger=2000, compression_target=1000, route_answers_retrieval=_route_that_answers_retrieval
+    )
     model_turn: Final = {
         "role": "assistant",
         "content": [
@@ -846,3 +856,39 @@ async def test_a_deployment_that_turns_thinking_binding_off_compresses_its_follo
     assert sent is not None
     assert notes not in _MESSAGES.validate_python(sent["messages"])
     assert model_turn in _MESSAGES.validate_python(sent["messages"])
+
+
+_LONG_SESSION: Final = (
+    {"role": "user", "content": "Garden notes: " + "Tomatoes need six hours of sun and deep watering. " * 200},
+    {"role": "assistant", "content": "Noted the garden notes."},
+    {"role": "user", "content": "History notes: " + "The Hanseatic League tied Baltic trading towns together. " * 200},
+    {"role": "assistant", "content": "Noted the history notes."},
+    {"role": "user", "content": "Which month should I book the plumber for?"},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment", "compressed"),
+    [
+        ({"model": "anthropic/claude-haiku-5-5"}, True),
+        ({"model": "bedrock/us.anthropic.claude-sonnet-4-5"}, True),
+        ({"model": "openai/gpt-5.5", "model_info": {"supported_endpoints": ["/v1/messages"]}}, True),
+        ({"model": "openai/gpt-5.5"}, False),
+        ({"model": "gemini/gemini-3-pro"}, False),
+    ],
+)
+async def test_compresses_only_where_the_route_answers_the_retrieval_tool(
+    deployment: dict[str, object], compressed: bool
+) -> None:
+    logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={**deployment, "messages": list(_LONG_SESSION)},
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    forwarded: Final = {"messages": list(_LONG_SESSION)} if sent is None else sent
+    offered_tools: Final = _MESSAGES.validate_python(forwarded.get("tools", []))
+    assert (forwarded["messages"] != list(_LONG_SESSION)) is compressed
+    assert any(tool.get("name") == "litellm_content_retrieve" for tool in offered_tools) is compressed

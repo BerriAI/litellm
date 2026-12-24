@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.bridged_audio_output import (
     bridged_audio_output_request,
     raise_audio_output_refusal,
 )
+from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -389,6 +390,20 @@ def _native_messages_config(
         cache_control_ttl=_deployment_supports_cache_control_ttl(model_info),
         thinking_capabilities=_deployment_thinking_capabilities(model_info),
     )
+
+
+def serves_messages_natively(model: str, kwargs: Mapping[str, object]) -> bool:
+    """Whether /v1/messages sends this deployment's calls to a provider's own Messages API, the only route whose
+    agentic loop answers a server-side tool the proxy added."""
+    custom_llm_provider: Final = optional_str(kwargs.get("custom_llm_provider"))
+    api_base: Final = optional_str(kwargs.get("api_base"))
+    try:
+        resolved_model, resolved_provider, _, _ = _resolve_requested_provider(
+            model, custom_llm_provider, GenericLiteLLMParams(api_base=api_base, custom_llm_provider=custom_llm_provider)
+        )
+    except litellm.BadRequestError:
+        return False
+    return _native_messages_config(resolved_model, resolved_provider, kwargs.get("model_info"), api_base) is not None
 
 
 async def _proxy_classifies(model: str, safeguards: object, native_config: BaseAnthropicMessagesConfig | None) -> bool:
