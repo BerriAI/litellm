@@ -626,7 +626,11 @@ from litellm.proxy.common_utils.codex_catalog_source import codex_catalog_source
 from litellm.proxy.common_utils.codex_model_catalog import CodexCatalogRow, codex_catalog_rows, codex_model_list_body
 from litellm.proxy.common_utils.config_includes import resolve_include_file_path, resolve_includes
 from litellm.proxy.common_utils.config_sync_pubsub import ConfigSyncSubscriber
-from litellm.proxy.common_utils.credential_hydration import decrypted_or_stored, resolved_credentials
+from litellm.proxy.common_utils.credential_hydration import (
+    decrypted_or_stored,
+    environment_reference,
+    resolved_credentials,
+)
 from litellm.proxy.common_utils.custom_openapi_spec import JsonObject
 from litellm.proxy.common_utils.debug_utils import init_verbose_loggers
 from litellm.proxy.common_utils.debug_utils import router as debugging_endpoints_router
@@ -6227,8 +6231,15 @@ class _EnvironmentVariablesConfigData(TypedDict):
 
 
 class _ConfigWithBaseline(dict[str, object]):
-    def __init__(self, config: Mapping[str, object], *, custom_guardrail_classes: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self,
+        config: Mapping[str, object],
+        *,
+        custom_guardrail_classes: tuple[str, ...] = (),
+        unresolved_credential_list: object = None,
+    ) -> None:
         self.custom_guardrail_classes: Final = custom_guardrail_classes
+        self.unresolved_credential_list: Final = unresolved_credential_list
         super().__init__(config)
         self._baseline: Mapping[str, object] = MappingProxyType(
             {key: copy.deepcopy(value) for key, value in config.items()}
@@ -6244,6 +6255,41 @@ class _ConfigWithBaseline(dict[str, object]):
 
 def _local_guardrail_classes(config: object) -> tuple[str, ...]:
     return config.custom_guardrail_classes if isinstance(config, _ConfigWithBaseline) else ()
+
+
+def _environment_variable(reference: str) -> str:
+    return reference.removeprefix("os.environ/")
+
+
+def _environment_references(values: Mapping[str, object]) -> Mapping[str, str]:
+    return MappingProxyType(
+        {key: reference for key, value in values.items() if (reference := environment_reference(key, value))}
+    )
+
+
+class _ConfigCredential(TypedDict):
+    credential_name: ReadOnly[str]
+    credential_values: ReadOnly[Mapping[str, object]]
+
+
+_CONFIG_CREDENTIALS: Final = TypeAdapter(tuple[_ConfigCredential, ...])
+
+
+def _credential_environment_references(credential_list: object) -> Mapping[str, Mapping[str, str]]:
+    credentials: Final = _CONFIG_CREDENTIALS.validate_python(credential_list or ())
+    return MappingProxyType(
+        {
+            credential["credential_name"]: _environment_references(credential["credential_values"])
+            for credential in reversed(credentials)
+        }
+    )
+
+
+def _variables_read_by(references: Mapping[str, Mapping[str, str]]) -> frozenset[str]:
+    return frozenset(
+        _environment_variable(reference)
+        for reference in itertools.chain.from_iterable(keyed.values() for keyed in references.values())
+    )
 
 
 _EMPTY_SETTINGS_MAPPING: Final[Mapping[str, SettingsJsonValue]] = MappingProxyType({})
@@ -6616,6 +6662,8 @@ class ProxyConfig:
         self._bucket_config_accepted: Mapping[str, object] = MappingProxyType({})
         self._bucket_credentials_accepted: tuple[CredentialItem, ...] = ()
         self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
+        self._config_credential_references: Mapping[str, Mapping[str, str]] = MappingProxyType({})
+        self._config_credential_db_values: Mapping[str, str] = MappingProxyType({})
         self._bucket_config_unreadable_reason: str | None = None
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
         self._bucket_models_refused: tuple[Mapping[str, object], frozenset[str]] | None = None
@@ -7336,6 +7384,7 @@ class ProxyConfig:
             if bucket_name is None
             else ()
         )
+        unresolved_credential_list: Final = config.get("credential_list")
         self._load_yaml_settings_stores(config)
 
         ## UPDATE CONFIG WITH DB
@@ -7373,7 +7422,11 @@ class ProxyConfig:
 
         self.update_config_state(config=config)
 
-        return _ConfigWithBaseline(config, custom_guardrail_classes=custom_guardrail_classes)
+        return _ConfigWithBaseline(
+            config,
+            custom_guardrail_classes=custom_guardrail_classes,
+            unresolved_credential_list=unresolved_credential_list,
+        )
 
     def update_config_state(self, config: Mapping[str, object]) -> None:
         self.config = MappingProxyType({key: copy.deepcopy(value) for key, value in config.items()})
@@ -8398,6 +8451,9 @@ class ProxyConfig:
         credential_list_dict: Final = self.load_credential_list(config=config)
         litellm.credential_list = credential_list_dict
         self._bucket_credentials_accepted = tuple(credential_list_dict)
+        self._config_credential_references = _credential_environment_references(
+            config.unresolved_credential_list if isinstance(config, _ConfigWithBaseline) else None
+        )
 
         ## NON-LLM CONFIGS eg. MCP tools, vector stores, etc.
         await self._init_non_llm_configs(config=config, config_file_path=config_file_path)
@@ -9601,6 +9657,52 @@ class ProxyConfig:
             self._db_environment_revision = revision
         self.environment_variables.apply_db_row("environment_variables", _as_settings_mapping(stored_values))
         self._apply_otel_background_service_spans(applied, previous_keys - self._db_environment_keys)
+        self._resolve_config_credentials_against_db_environment(environment_before_db)
+
+    def _resolve_config_credentials_against_db_environment(self, environment_before_db: Mapping[str, str]) -> None:
+        if ProxyStartupEvent.bucket_config_reload_enabled():
+            return
+        set_only_by_db: Final = frozenset(
+            variable
+            for variable in _variables_read_by(self._config_credential_references)
+            if variable not in environment_before_db
+        )
+        db_values: Final = MappingProxyType(
+            {variable: os.environ[variable] for variable in set_only_by_db if variable in os.environ}
+        )
+        resolved_against: Final = self._config_credential_db_values
+        if db_values == resolved_against:
+            return
+        changed: Final = frozenset(
+            variable for variable in set_only_by_db if db_values.get(variable) != resolved_against.get(variable)
+        )
+        for credential_name, references in self._config_credential_references.items():
+            self._resolve_config_credential(credential_name, references, changed)
+        self._config_credential_db_values = db_values
+
+    def _resolve_config_credential(
+        self, credential_name: str, references: Mapping[str, str], changed: frozenset[str]
+    ) -> None:
+        live: Final = CredentialAccessor.find_credential(credential_name)
+        if live is None or live.source != "config":
+            return
+        resolved: Final = {
+            key: self._resolved_config_value(key=key, value=reference, depth=0, max_depth=DEFAULT_MAX_RECURSE_DEPTH)
+            for key, reference in references.items()
+            if _environment_variable(reference) in changed
+        }
+        for key, value in resolved.items():
+            if value is None and _environment_variable(references[key]) not in os.environ:
+                verbose_proxy_logger.warning(
+                    "Credential '%s' reads its %s from %s, which the database no longer stores, so calls that use "
+                    "it now fall back to the provider's default, such as a key set in the proxy's own environment",
+                    credential_name,
+                    key,
+                    _environment_variable(references[key]),
+                )
+        values: Final = {**live.credential_values, **resolved}
+        if values != live.credential_values:
+            CredentialAccessor.upsert_credentials([live.model_copy(update={"credential_values": values})])
 
     def _environment_variables_owned_by_bucket_file(self, keys: frozenset[str]) -> frozenset[str]:
         if not ProxyStartupEvent.bucket_config_reload_enabled():

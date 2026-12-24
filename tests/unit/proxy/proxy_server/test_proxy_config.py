@@ -9232,6 +9232,191 @@ async def test_sso_key_the_environment_variables_row_drops_is_unset_when_sso_set
     assert os.environ.get("GOOGLE_CLIENT_ID") is None
 
 
+_CREDENTIAL_SYNC_KEYS: Final = ("LUNA_DB_ONLY_KEY", "LUNA_EDITED_KEY", "LUNA_POD_KEY")
+
+
+@pytest.fixture
+def credential_sync_environment(revision_test_environment: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "pod-default-key")
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "openai_key", None)
+    for key in _CREDENTIAL_SYNC_KEYS:
+        monkeypatch.setenv(key, "restored-by-monkeypatch")
+        monkeypatch.delenv(key)
+
+
+def _luna_vault_config(api_base: str, api_key: str) -> Mapping[str, object]:
+    return {
+        "credential_list": [
+            {**_LUNA_CREDENTIAL, "credential_values": {"api_key": api_key, "api_base": api_base}},
+        ],
+        "model_list": [
+            {
+                "model_name": "luna-vault",
+                "litellm_params": {"model": "openai/gpt-6-luna", "litellm_credential_name": "luna-vault"},
+            }
+        ],
+    }
+
+
+def _write_config_file(config_file: Path, config: Mapping[str, object]) -> None:
+    _ = config_file.write_text(yaml.safe_dump(dict(config)))
+
+
+async def _boot_from_config_file(
+    monkeypatch: pytest.MonkeyPatch, config_file: Path, config: Mapping[str, object]
+) -> tuple[ProxyConfig, litellm.Router]:
+    from litellm.proxy import proxy_server
+
+    _write_config_file(config_file, config)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(proxy_server, "llm_model_list", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "user_config_file_path", str(config_file))
+    monkeypatch.setattr(litellm, "credential_list", [])
+    proxy_config: Final = ProxyConfig()
+    router, _, _ = await proxy_config.load_config(router=None, config_file_path=str(config_file))
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    return proxy_config, router
+
+
+async def _sync_credentials_from_the_database(
+    monkeypatch: pytest.MonkeyPatch,
+    proxy_config: ProxyConfig,
+    environment_variables: Mapping[str, str | None],
+    revision: int,
+    stored_credentials: Sequence[Mapping[str, object]] = (),
+) -> None:
+    from litellm.proxy import proxy_server
+
+    row: Final = _environment_variables_row(environment_variables, revision)
+    prisma_client: Final = _rows_database(row, row)
+    prisma_client.db.litellm_credentialstable.find_many = AsyncMock(return_value=list(stored_credentials))
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    await _evict_config_rows()
+    await proxy_config.get_credentials(prisma_client=prisma_client)
+    await _evict_config_rows()
+
+
+def _credential_fallback_warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
+    return tuple(
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "no longer stores" in record.getMessage()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("credential_sync_environment")
+async def test_a_config_file_credential_sends_a_key_only_the_db_stores_and_follows_its_rotation_and_removal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    stored_rows: Final = (
+        {"LUNA_DB_ONLY_KEY": "stored-key-one"},
+        {"LUNA_DB_ONLY_KEY": "stored-key-two"},
+        {"LUNA_DB_ONLY_KEY": None},
+        {"LUNA_DB_ONLY_KEY": None},
+    )
+
+    with _luna_upstream() as (api_base, authorizations), caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        proxy_config, router = await _boot_from_config_file(
+            monkeypatch, tmp_path / "config.yaml", _luna_vault_config(api_base, "os.environ/LUNA_DB_ONLY_KEY")
+        )
+        for revision, stored in enumerate(stored_rows, start=1):
+            await _sync_credentials_from_the_database(monkeypatch, proxy_config, stored, revision)
+            await router.acompletion(model="luna-vault", messages=list(_HI))
+
+    assert authorizations == [
+        "Bearer stored-key-one",
+        "Bearer stored-key-two",
+        "Bearer pod-default-key",
+        "Bearer pod-default-key",
+    ]
+    assert [
+        ("'luna-vault'" in warning, "LUNA_DB_ONLY_KEY" in warning) for warning in _credential_fallback_warnings(caplog)
+    ] == [(True, True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("credential_sync_environment")
+async def test_a_config_file_credential_keeps_the_pods_own_key_when_the_db_stores_another_for_that_variable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("LUNA_POD_KEY", "pod-key-one")
+
+    with _luna_upstream() as (api_base, authorizations):
+        proxy_config, router = await _boot_from_config_file(
+            monkeypatch, tmp_path / "config.yaml", _luna_vault_config(api_base, "os.environ/LUNA_POD_KEY")
+        )
+        await _sync_credentials_from_the_database(monkeypatch, proxy_config, {"LUNA_POD_KEY": "stored-key-one"}, 1)
+        await router.acompletion(model="luna-vault", messages=list(_HI))
+
+    assert authorizations == ["Bearer pod-key-one"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("credential_sync_environment")
+async def test_a_db_credential_named_like_a_config_file_credential_keeps_its_key_when_db_env_vars_change(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with _luna_upstream() as (api_base, authorizations):
+        stored_credential: Final = {
+            "credential_name": "luna-vault",
+            "credential_values": {
+                "api_key": encrypt_value_helper("stored-credential-key"),
+                "api_base": encrypt_value_helper(api_base),
+            },
+            "credential_info": {},
+        }
+        proxy_config, router = await _boot_from_config_file(
+            monkeypatch, tmp_path / "config.yaml", _luna_vault_config(api_base, "os.environ/LUNA_DB_ONLY_KEY")
+        )
+        await _sync_credentials_from_the_database(
+            monkeypatch, proxy_config, {"LUNA_DB_ONLY_KEY": "stored-key-one"}, 1, (stored_credential,)
+        )
+        await _sync_environment_variables_row(proxy_config, {"LUNA_DB_ONLY_KEY": "stored-key-two"}, revision=2)
+        await router.acompletion(model="luna-vault", messages=list(_HI))
+
+    assert authorizations == ["Bearer stored-credential-key"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("credential_sync_environment")
+async def test_a_db_env_sync_leaves_a_reloading_bucket_configs_credentials_to_the_bucket_reload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _luna_upstream() as (api_base, authorizations):
+        bucket: Final = _FakeBucket(_luna_vault_config(api_base, "os.environ/LUNA_DB_ONLY_KEY"))
+        proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+        await _sync_environment_variables_row(proxy_config, {"LUNA_DB_ONLY_KEY": "stored-key-one"}, revision=1)
+        await router.acompletion(model="luna-vault", messages=list(_HI))
+
+    assert authorizations == ["Bearer pod-default-key"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("credential_sync_environment")
+async def test_a_config_file_credential_edited_after_boot_follows_the_variable_it_booted_with(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    stored: Final = {"LUNA_DB_ONLY_KEY": "stored-key-one", "LUNA_EDITED_KEY": "stored-key-two"}
+
+    with _luna_upstream() as (api_base, authorizations):
+        proxy_config, router = await _boot_from_config_file(
+            monkeypatch, config_file, _luna_vault_config(api_base, "os.environ/LUNA_DB_ONLY_KEY")
+        )
+        _write_config_file(config_file, _luna_vault_config(api_base, "os.environ/LUNA_EDITED_KEY"))
+        await _sync_credentials_from_the_database(monkeypatch, proxy_config, stored, 1)
+        await router.acompletion(model="luna-vault", messages=list(_HI))
+
+    assert authorizations == ["Bearer stored-key-one"]
+
+
 # ---------------------------------------------------------------------------
 # ProxyConfig agents from config.yaml
 # ---------------------------------------------------------------------------
