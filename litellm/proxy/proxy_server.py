@@ -956,6 +956,9 @@ from litellm.proxy.management_endpoints.ui_sso import router as ui_sso_router
 from litellm.proxy.management_endpoints.user_agent_analytics_endpoints import (
     router as user_agent_analytics_router,
 )
+from litellm.proxy.management_endpoints.vscode_copilot_endpoints import (
+    router as vscode_copilot_router,
+)
 from litellm.proxy.management_endpoints.workflow_management_endpoints import (
     router as workflow_management_router,
 )
@@ -23484,6 +23487,7 @@ include_router(app, model_deprecation_alerts_router, RouteCategory.MANAGEMENT)
 include_router(app, alerts_router, RouteCategory.MANAGEMENT)
 include_router(app, coordination_redis_settings_router, RouteCategory.MANAGEMENT)
 include_router(app, user_agent_analytics_router, RouteCategory.MANAGEMENT)
+include_router(app, vscode_copilot_router, RouteCategory.MANAGEMENT)
 include_router(app, gateway_request_router, RouteCategory.MANAGEMENT)
 include_router(app, request_error_router, RouteCategory.MANAGEMENT)
 include_router(app, telemetry_router, RouteCategory.MANAGEMENT)

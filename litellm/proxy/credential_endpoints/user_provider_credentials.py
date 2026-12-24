@@ -18,6 +18,7 @@ from typing import (
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 
@@ -25,7 +26,9 @@ if TYPE_CHECKING:
     from litellm.caching.redis_cache import RedisCache
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.constants import (
+    GITHUB_COPILOT_AUTH_TYPE_KEY,
     GITHUB_COPILOT_DEFAULT_HOST,
+    GITHUB_COPILOT_PER_USER_AUTH_TYPE,
     GITHUB_COPILOT_USER_CREDENTIAL_CACHE_TTL_SECONDS,
     USER_PROVIDER_CREDENTIAL_CACHE_PREFIX,
     USER_PROVIDER_CREDENTIAL_NOT_CONNECTED,
@@ -52,6 +55,14 @@ class GithubCopilotUserConnectionPayload(BaseModel):
     access_token: str = Field(repr=False)
     github_login: str
     github_host: str = GITHUB_COPILOT_DEFAULT_HOST
+
+
+def per_user_credential_names() -> tuple[str, ...]:
+    return tuple(
+        credential.credential_name
+        for credential in (litellm.credential_list or ())
+        if credential.credential_values.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE
+    )
 
 
 class _UserProviderCredentialsRepository(PrismaTableRepository["prisma_models.LiteLLM_UserProviderCredentials"]):

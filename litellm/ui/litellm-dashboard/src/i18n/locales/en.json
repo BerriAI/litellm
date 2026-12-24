@@ -9618,6 +9618,7 @@
       "accessGroups": "Manage access groups for role-based permissions",
       "budgets": "Set and monitor spending budgets",
       "modelHubTable": "Explore available AI models and providers",
+      "vscodeCopilot": "Roll out the LiteLLM VS Code extension and see who is connected and what it costs",
       "caching": "Configure response caching and coordination Redis settings",
       "transformRequest": "Set up request transformation rules",
       "costTracking": "Track and analyze API costs",
@@ -17158,6 +17159,7 @@
         "aider": "AI pair programming in the terminal",
         "openaiAgents": "OpenAI Agents SDK",
         "githubActions": "CI workflows",
+        "litellmVscode": "LiteLLM's VS Code extension",
         "litellmSdk": "litellm Python SDK",
         "openaiSdk": "OpenAI client library",
         "anthropicSdk": "Anthropic client library",
@@ -23231,6 +23233,7 @@
   },
   "vscodeCopilot": {
     "description": "Put every developer's Copilot Chat in VS Code behind the gateway, then see who is connected and what it cost",
+    "period": "{{start}} to {{end}}",
     "tabs": {
       "rollout": "Rollout",
       "developers": "Developers",
@@ -23240,7 +23243,9 @@
       "settingsTitle": "Rollout settings",
       "settingsDescription": "Choose what every developer's VS Code is allowed to do",
       "gatewayUrl": "Gateway URL",
-      "gatewayUrlHint": "Filled in for the developer and locked",
+      "gatewayUrlHint": "The address every developer's VS Code sends requests to",
+      "organization": "Organization",
+      "organizationHint": "Optional. Shown in the extension's status bar tooltip as who set these settings",
       "signIn": "Sign-in",
       "signInHint": "No virtual keys are handed out",
       "signInKeyHint": "Each developer pastes a virtual key",
@@ -23249,31 +23254,25 @@
       "lockConnection": "Models come from the gateway only",
       "lockConnectionHint": "Developers cannot add their own endpoints or keys",
       "hideModels": "Hide models that bypass the gateway",
-      "hideModelsHint": "Built-in Copilot models are removed from the picker",
+      "hideModelsHint": "Applied through your GitHub Copilot organization policy or VS Code's enterprise policies, not by this file",
       "connectSeat": "Connect each developer's Copilot seat",
-      "connectSeatHint": "Needed for the {{count}} Copilot seat models on this gateway",
+      "connectSeatHint": "Needed when the gateway serves models on each developer's own GitHub Copilot seat",
       "policyTitle": "Managed policy",
-      "policyDescription": "Push with Intune, Jamf, or Group Policy. {{count}} developers are in scope",
+      "policyDescription": "Push this file with Intune, Jamf, or Group Policy to the path for each operating system",
       "copy": "Copy policy for MDM",
       "copied": "Copied",
-      "downloadMobileconfig": "Download .mobileconfig",
-      "downloadAdmx": "Download .admx"
+      "download": "Download {{file}}",
+      "locationsTitle": "Where the file goes"
     },
     "developers": {
-      "updated": "Updated {{time}}",
       "stats": {
-        "inRollout": "developers in the rollout",
-        "connected": "connected and sending requests",
+        "developers": "developers used the extension",
+        "connected": "connected",
         "needAttention": "need attention",
-        "bypassed": "requests that bypassed the gateway",
-        "notMeasured": "Not measured"
+        "requests": "requests"
       },
       "filters": {
-        "all": "All",
-        "connected": "Connected",
-        "notSignedIn": "Not signed in",
-        "seatNotConnected": "Copilot seat not connected",
-        "failing": "Requests failing"
+        "all": "All"
       },
       "columns": {
         "developer": "Developer",
@@ -23281,40 +23280,43 @@
         "extension": "Extension",
         "status": "Status",
         "reason": "What is wrong",
-        "lastRequest": "Last request",
-        "action": "Action"
+        "lastRequest": "Last request"
       },
       "status": {
         "connected": "Connected",
-        "notSignedIn": "Not signed in",
         "seatNotConnected": "Seat not connected",
-        "failing": "Requests failing"
+        "failing": "Failing"
+      },
+      "reason": {
+        "failing_one": "The only request on {{date}} failed",
+        "failing_other": "All {{count}} requests on {{date}} failed",
+        "seatNotConnected": "GitHub Copilot seat not connected"
       },
       "showing": "Showing {{shown}} of {{total}}",
       "seeSpend": "See spend by team",
       "search": "Search developers",
-      "empty": "No developers match"
+      "noMatch": "No developers match",
+      "empty": "No developer has used the extension in this period",
+      "loadError": "Could not load developers"
     },
     "spend": {
-      "period": "{{range}}",
       "export": "Export CSV",
       "stats": {
         "spend": "spend through the gateway",
         "requests": "requests",
-        "routed": "developers routed through the gateway",
-        "avg": "average spend per connected developer"
+        "teams": "teams"
       },
-      "routedValue": "{{connected}} of {{total}}",
       "columns": {
         "team": "Team",
-        "developers": "Connected developers",
+        "developers": "Developers",
         "requests": "Requests",
         "spend": "Spend",
-        "perDeveloper": "Spend per developer",
         "share": "Share of spend"
       },
       "total": "Total",
-      "note": "Copilot seat models are billed by GitHub and count as $0.00 of gateway spend. Their requests are still counted"
+      "noTeam": "No team",
+      "empty": "No spend from the extension in this period",
+      "loadError": "Could not load team spend"
     }
   },
   "lensSpendInsights": {

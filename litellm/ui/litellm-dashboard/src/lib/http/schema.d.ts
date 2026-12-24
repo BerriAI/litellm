@@ -27603,6 +27603,50 @@ export interface paths {
         patch: operations["vllm_proxy_route_vllm__endpoint__patch"];
         trace?: never;
     };
+    "/vscode-copilot/developers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Vscode Copilot Developers
+         * @description Every developer who used the LiteLLM VS Code extension in the period, with team, extension version,
+         *     status and last request. ``failing`` means every request on their last active day failed, and
+         *     ``seat_not_connected`` means the gateway serves models on per-user GitHub Copilot seats and the developer
+         *     connected none of them.
+         */
+        get: operations["list_vscode_copilot_developers_vscode_copilot_developers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/vscode-copilot/team-spend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Vscode Copilot Team Spend
+         * @description The LiteLLM VS Code extension's spend, requests and developers per team in the period. Traffic from a
+         *     key or session with no team is reported under a row whose ``team_id`` is null.
+         */
+        get: operations["vscode_copilot_team_spend_vscode_copilot_team_spend_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/watsonx/{endpoint}": {
         parameters: {
             query?: never;
@@ -36830,6 +36874,11 @@ export interface components {
             /** Tag */
             tag: string;
         };
+        /**
+         * DeveloperStatus
+         * @enum {string}
+         */
+        DeveloperStatus: "connected" | "seat_not_connected" | "failing";
         /** DirectShare */
         DirectShare: {
             /**
@@ -58491,6 +58540,70 @@ export interface components {
             user_email?: string | null;
             /** User Id */
             user_id?: string | null;
+        };
+        /** VSCodeCopilotDeveloper */
+        VSCodeCopilotDeveloper: {
+            /** Extension Version */
+            extension_version?: string | null;
+            /** Last Active Date */
+            last_active_date: string;
+            /** Last Active Day Failed Requests */
+            last_active_day_failed_requests: number;
+            /** Last Request At */
+            last_request_at?: string | null;
+            /** Requests */
+            requests: number;
+            /** Spend */
+            spend: number;
+            status: components["schemas"]["DeveloperStatus"];
+            /** Teams */
+            teams: components["schemas"]["VSCodeCopilotTeam"][];
+            /** User Alias */
+            user_alias?: string | null;
+            /** User Email */
+            user_email?: string | null;
+            /** User Id */
+            user_id: string;
+        };
+        /** VSCodeCopilotDevelopersResponse */
+        VSCodeCopilotDevelopersResponse: {
+            /** Copilot Seat Required */
+            copilot_seat_required: boolean;
+            /** Developers */
+            developers: components["schemas"]["VSCodeCopilotDeveloper"][];
+            /** End Date */
+            end_date: string;
+            /** Start Date */
+            start_date: string;
+        };
+        /** VSCodeCopilotTeam */
+        VSCodeCopilotTeam: {
+            /** Team Alias */
+            team_alias?: string | null;
+            /** Team Id */
+            team_id: string;
+        };
+        /** VSCodeCopilotTeamSpend */
+        VSCodeCopilotTeamSpend: {
+            /** Developers */
+            developers: number;
+            /** Requests */
+            requests: number;
+            /** Spend */
+            spend: number;
+            /** Team Alias */
+            team_alias?: string | null;
+            /** Team Id */
+            team_id?: string | null;
+        };
+        /** VSCodeCopilotTeamSpendResponse */
+        VSCodeCopilotTeamSpendResponse: {
+            /** End Date */
+            end_date: string;
+            /** Start Date */
+            start_date: string;
+            /** Teams */
+            teams: components["schemas"]["VSCodeCopilotTeamSpend"][];
         };
         /** ValidationError */
         ValidationError: {
@@ -101669,6 +101782,74 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_vscode_copilot_developers_vscode_copilot_developers_get: {
+        parameters: {
+            query?: {
+                /** @description First UTC day of the period (YYYY-MM-DD), 30 days before end */
+                start_date?: string | null;
+                /** @description Last UTC day of the period (YYYY-MM-DD), today by default */
+                end_date?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VSCodeCopilotDevelopersResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    vscode_copilot_team_spend_vscode_copilot_team_spend_get: {
+        parameters: {
+            query?: {
+                /** @description First UTC day of the period (YYYY-MM-DD), 30 days before end */
+                start_date?: string | null;
+                /** @description Last UTC day of the period (YYYY-MM-DD), today by default */
+                end_date?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VSCodeCopilotTeamSpendResponse"];
                 };
             };
             /** @description Validation Error */

@@ -4,15 +4,15 @@ import { Download } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { downloadBlob } from "@/components/EntityUsageExport/utils";
+import { getGatewayBaseUrl } from "@/components/networking";
 import CopyButton from "@/components/shared/CopyButton";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { ROLLOUT } from "./mockData";
-
-type SignIn = "sso" | "key";
+import { POLICY_FILENAME, POLICY_LOCATIONS, policyJson, type RolloutSettings, type SignIn } from "./rolloutPolicy";
 
 function SettingRow({ label, hint, children }: { label: string; hint: string; children: React.ReactNode }) {
   return (
@@ -26,22 +26,27 @@ function SettingRow({ label, hint, children }: { label: string; hint: string; ch
   );
 }
 
+const downloadPolicy = (policy: string) =>
+  downloadBlob(new Blob([policy], { type: "application/json" }), POLICY_FILENAME);
+
 export default function RolloutTab() {
   const { t } = useTranslation();
-  const [gatewayUrl, setGatewayUrl] = useState(ROLLOUT.gatewayUrl);
+  const [gatewayUrl, setGatewayUrl] = useState(getGatewayBaseUrl);
+  const [organization, setOrganization] = useState("");
   const [signIn, setSignIn] = useState<SignIn>("sso");
   const [lockConnection, setLockConnection] = useState(true);
   const [hideModels, setHideModels] = useState(true);
   const [connectSeat, setConnectSeat] = useState(true);
 
-  const settings = {
-    "litellm.gatewayUrl": gatewayUrl,
-    "litellm.signIn": signIn,
-    "litellm.lockConnection": lockConnection,
-    "litellm.hideModelsOutsideGateway": hideModels,
-    "litellm.connectCopilotSeat": connectSeat,
+  const settings: RolloutSettings = {
+    gatewayUrl,
+    signIn,
+    lockConnection,
+    connectCopilotSeat: connectSeat,
+    hideModelsOutsideGateway: hideModels,
+    organization,
   };
-  const policy = JSON.stringify(settings, null, 2);
+  const policy = policyJson(settings);
 
   return (
     <div className="grid items-start gap-6 *:min-w-0 lg:grid-cols-2">
@@ -57,6 +62,17 @@ export default function RolloutTab() {
               className="w-64 max-w-full font-mono text-xs"
               value={gatewayUrl}
               onChange={(event) => setGatewayUrl(event.target.value)}
+            />
+          </SettingRow>
+          <SettingRow
+            label={t("vscodeCopilot.rollout.organization")}
+            hint={t("vscodeCopilot.rollout.organizationHint")}
+          >
+            <Input
+              aria-label={t("vscodeCopilot.rollout.organization")}
+              className="w-64 max-w-full"
+              value={organization}
+              onChange={(event) => setOrganization(event.target.value)}
             />
           </SettingRow>
           <SettingRow
@@ -97,10 +113,7 @@ export default function RolloutTab() {
               onCheckedChange={setHideModels}
             />
           </SettingRow>
-          <SettingRow
-            label={t("vscodeCopilot.rollout.connectSeat")}
-            hint={t("vscodeCopilot.rollout.connectSeatHint", { count: ROLLOUT.copilotSeatModels })}
-          >
+          <SettingRow label={t("vscodeCopilot.rollout.connectSeat")} hint={t("vscodeCopilot.rollout.connectSeatHint")}>
             <Switch
               aria-label={t("vscodeCopilot.rollout.connectSeat")}
               checked={connectSeat}
@@ -112,12 +125,13 @@ export default function RolloutTab() {
       <Card>
         <CardHeader>
           <CardTitle>{t("vscodeCopilot.rollout.policyTitle")}</CardTitle>
-          <CardDescription>
-            {t("vscodeCopilot.rollout.policyDescription", { count: ROLLOUT.developersInScope })}
-          </CardDescription>
+          <CardDescription>{t("vscodeCopilot.rollout.policyDescription")}</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
-          <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-lg bg-muted p-4 font-mono text-xs leading-relaxed text-foreground">
+          <pre
+            aria-label={t("vscodeCopilot.rollout.policyTitle")}
+            className="overflow-x-auto whitespace-pre-wrap break-all rounded-lg bg-muted p-4 font-mono text-xs leading-relaxed text-foreground"
+          >
             {policy}
           </pre>
           <div className="flex flex-wrap items-center gap-2">
@@ -128,14 +142,21 @@ export default function RolloutTab() {
               copiedLabel={t("vscodeCopilot.rollout.copied")}
               className="h-8 px-3 text-sm text-foreground"
             />
-            <Button variant="outline" size="sm">
+            <Button variant="outline" size="sm" onClick={() => downloadPolicy(policy)}>
               <Download />
-              {t("vscodeCopilot.rollout.downloadMobileconfig")}
+              {t("vscodeCopilot.rollout.download", { file: POLICY_FILENAME })}
             </Button>
-            <Button variant="outline" size="sm">
-              <Download />
-              {t("vscodeCopilot.rollout.downloadAdmx")}
-            </Button>
+          </div>
+          <div className="flex flex-col gap-2 border-t pt-4">
+            <p className="text-sm font-medium text-foreground">{t("vscodeCopilot.rollout.locationsTitle")}</p>
+            <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
+              {POLICY_LOCATIONS.map((location) => (
+                <div key={location.os} className="contents">
+                  <dt className="text-muted-foreground">{location.os}</dt>
+                  <dd className="break-all font-mono text-xs leading-5 text-foreground">{location.path}</dd>
+                </div>
+              ))}
+            </dl>
           </div>
         </CardContent>
       </Card>

@@ -81,6 +81,7 @@ from .user_provider_credentials import (
     invalidate_user_provider_credential_cache,
     list_user_provider_credentials,
     list_user_provider_credentials_for_credential,
+    per_user_credential_names,
     set_user_provider_credential_cache,
     upsert_user_provider_credential,
 )
@@ -651,17 +652,6 @@ def _per_user_credential_or_404(credential_name: str) -> CredentialItem:
     return credential
 
 
-def _per_user_credential_names() -> tuple[str, ...]:
-    return tuple(
-        credential.credential_name
-        for credential in litellm.credential_list
-        if cast(  # cast-ok: credential_values is a plain dict at runtime
-            Mapping[object, object], credential.credential_values
-        ).get(GITHUB_COPILOT_AUTH_TYPE_KEY)
-        == GITHUB_COPILOT_PER_USER_AUTH_TYPE
-    )
-
-
 @router.get(
     "/credentials/user_connections",
     openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
@@ -700,7 +690,7 @@ async def list_user_connections(
                     github_login=github_logins.get(name),
                     connected_at=connected_at.get(name),
                 )
-                for name in _per_user_credential_names()
+                for name in per_user_credential_names()
             ]
         )
     except Exception as e:  # noqa: BLE001  # endpoint boundary: every failure becomes the proxy error contract
