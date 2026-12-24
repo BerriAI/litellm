@@ -42,6 +42,8 @@ _ENV_PREFIX: Final = "os.environ/"
 _TYPO_CUTOFF: Final = 0.8
 _FALLBACK_KEYS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 _MODEL_ENTRY_KEYS: Final = frozenset({"model_name", "litellm_params", "model_info"})
+_MAX_NODE_EVENTS: Final = 1_000_000
+_EXPANDS_TOO_FAR: Final = f"YAML aliases expand the config past {_MAX_NODE_EVENTS:,} entries, so it is not checked"
 _GATEWAY_GENERAL_SETTINGS: Final = frozenset(
     {
         "admission_queue_timeout_seconds",
@@ -696,9 +698,34 @@ def _with_includes(config: Mapping[str, object], config_path: Path) -> Mapping[s
         return resolve_include_file_path(include_file, declared_in, root)
 
     async def read(file_path: str) -> Mapping[str, object]:
-        return _MAPPING.validate_python(yaml.safe_load(Path(file_path).read_text(encoding="utf-8")))
+        return _included_mapping(file_path)
 
     return asyncio.run(resolve_includes(config=config, location=root, resolve=resolve, read=read))
+
+
+def _included_mapping(file_path: str) -> Mapping[str, object]:
+    with Path(file_path).open(encoding="utf-8") as stream:
+        included: Final = _mapping(_OBJECT.validate_python(yaml.safe_load(stream)))
+    if included is None:
+        raise ValueError(f"{file_path}: must be a YAML mapping")
+    return included
+
+
+def _include_problem(error: OSError | ValueError | yaml.YAMLError) -> str:
+    match error:
+        case yaml.MarkedYAMLError(problem_mark=yaml.Mark() as mark):
+            return f"{mark.name}:{mark.line + 1}: invalid YAML: {error.problem}"
+        case UnicodeDecodeError():
+            return "an included file is not UTF-8 text"
+        case yaml.YAMLError():
+            return "an included file is not valid YAML"
+        case _:
+            return str(error)
+
+
+def _capped_events(location: str) -> tuple[tuple[PathKey, int] | Finding, ...]:
+    node: Final = _compose(Path(location).read_text(encoding="utf-8"))
+    return tuple(itertools.islice(_node_events(node, ()), _MAX_NODE_EVENTS + 1)) if node is not None else ()
 
 
 def _included_files(pending: tuple[tuple[str, str], ...], seen: frozenset[str], root: str) -> tuple[str, ...]:
@@ -715,9 +742,10 @@ def _included_files(pending: tuple[tuple[str, str], ...], seen: frozenset[str], 
     return (location, *_included_files((*pending[1:], *nested), seen | {location}, root))
 
 
-def _included_node_findings(location: str, line: int | None) -> Iterator[Finding]:
-    node: Final = _compose(Path(location).read_text(encoding="utf-8"))
-    for event in _node_events(node, ()) if node is not None else ():
+def _included_node_findings(
+    location: str, events: Sequence[tuple[PathKey, int] | Finding], line: int | None
+) -> Iterator[Finding]:
+    for event in events:
         if isinstance(event, Finding):
             yield Finding(
                 event.severity, ("include",), f"{location}:{event.line}: {_dotted(event.path)}: {event.message}", line
@@ -746,7 +774,9 @@ def _lint_file(config_path: Path, environ: Mapping[str, str], *, require_explici
     config: Final = _mapping(loaded)
     if root_node is None or config is None:
         return (Finding("error", (), "config must be a YAML mapping"),)
-    events: Final = tuple(_node_events(root_node, ()))
+    events: Final = tuple(itertools.islice(_node_events(root_node, ()), _MAX_NODE_EVENTS + 1))
+    if len(events) > _MAX_NODE_EVENTS:
+        return (Finding("error", (), _EXPANDS_TOO_FAR),)
     lines: Final = MappingProxyType(dict(event for event in events if not isinstance(event, Finding)))
     node_findings: Final = tuple(event for event in events if isinstance(event, Finding))
     try:
@@ -754,11 +784,19 @@ def _lint_file(config_path: Path, environ: Mapping[str, str], *, require_explici
     except (OSError, ValueError, yaml.YAMLError) as error:
         return (
             *node_findings,
-            Finding("error", ("include",), f"cannot load included config: {error}", lines.get(("include",))),
+            Finding(
+                "error",
+                ("include",),
+                f"cannot load included config: {_include_problem(error)}",
+                lines.get(("include",)),
+            ),
         )
     root: Final = str(config_path.resolve())
     entries: Final = tuple((entry, root) for entry in _sequence(config.get("include")) or () if isinstance(entry, str))
     locations: Final = _included_files(entries, frozenset(), root)
+    included_events: Final = tuple((location, _capped_events(location)) for location in locations)
+    if len(events) + sum(len(found) for _, found in included_events) > _MAX_NODE_EVENTS:
+        return (*node_findings, Finding("error", ("include",), _EXPANDS_TOO_FAR, lines.get(("include",))))
     included_items: Final = itertools.chain.from_iterable(_included_items(location) for location in locations)
     replaced: Final = frozenset(
         key for key, value in included_items if not (isinstance(config.get(key), list) and isinstance(value, list))
@@ -768,7 +806,7 @@ def _lint_file(config_path: Path, environ: Mapping[str, str], *, require_explici
         for found in lint_config(merged, environ, require_explicit_prices=require_explicit_prices)
     )
     included_node_findings: Final = itertools.chain.from_iterable(
-        _included_node_findings(location, lines.get(("include",))) for location in locations
+        _included_node_findings(location, found, lines.get(("include",))) for location, found in included_events
     )
     return tuple(
         sorted((*node_findings, *included_node_findings, *located), key=lambda found: (found.line or 0, found.severity))

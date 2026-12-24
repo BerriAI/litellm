@@ -147,6 +147,42 @@ def test_alias_that_refers_to_itself_in_an_included_file_is_reported(tmp_path: P
     ]
 
 
+def _alias_bomb(levels: int) -> str:
+    first: Final = f"  L0: &l0 [{', '.join('x' * 10)}]\n"
+    rest: Final = "".join(f"  L{level}: &l{level} [{', '.join([f'*l{level - 1}'] * 10)}]\n" for level in range(1, levels))
+    return f"environment_variables:\n{first}{rest}"
+
+
+def test_alias_expansion_past_the_cap_is_an_error_instead_of_a_hang(tmp_path: Path) -> None:
+    assert _lint(tmp_path, VALID + _alias_bomb(8)) == [
+        "config.yaml: error: <root>: YAML aliases expand the config past 1,000,000 entries, so it is not checked"
+    ]
+
+
+def test_alias_expansion_past_the_cap_in_an_included_file_is_an_error_at_the_include_line(tmp_path: Path) -> None:
+    (tmp_path / "settings.yaml").write_text(_alias_bomb(8), encoding="utf-8")
+    assert _lint(tmp_path, VALID + "include:\n  - settings.yaml\n") == [
+        "config.yaml:20: error: include: YAML aliases expand the config past 1,000,000 entries, so it is not checked"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("included_text", "problem"),
+    [
+        ("master_key: [private-value-from-the-file\n", "{path}:2: invalid YAML: expected ',' or ']', but got '<stream end>'"),
+        ("private-value-from-the-file\n", "{path}: must be a YAML mapping"),
+    ],
+)
+def test_included_file_that_cannot_load_is_named_without_echoing_its_contents(
+    tmp_path: Path, included_text: str, problem: str
+) -> None:
+    included: Final = tmp_path / "settings.yaml"
+    included.write_text(included_text, encoding="utf-8")
+    assert _lint(tmp_path, VALID + "include:\n  - settings.yaml\n") == [
+        f"config.yaml:20: error: include: cannot load included config: {problem.format(path=included)}"
+    ]
+
+
 def test_unset_environment_variable_is_reported_unless_declared_in_config(tmp_path: Path) -> None:
     assert _lint(tmp_path, VALID, {"LITELLM_MASTER_KEY": "sk-test", "ANTHROPIC_API_KEY": "sk-test"}) == [
         "config.yaml:5: warning: model_list[0].litellm_params.api_key: environment variable OPENAI_API_KEY is not set"
