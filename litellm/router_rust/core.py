@@ -602,11 +602,8 @@ def _raised_before_provider(error: BaseException) -> bool:
     from litellm.exceptions import UnsupportedParamsError
 
     body: Final = getattr(error, "body", None)
-    flagged: Final = any(
-        getattr(link, PROXY_REJECTED_BEFORE_ROUTING_KEY, False) is True for link in _context_chain(error)
-    )
     return (
-        flagged
+        getattr(error, PROXY_REJECTED_BEFORE_ROUTING_KEY, False) is True
         or isinstance(error, UnsupportedParamsError)
         or (not getattr(error, "llm_provider", "") and isinstance(body, Mapping) and body.get("param") == "priority")
     )

@@ -69,7 +69,11 @@ from litellm.types.proxy.guardrails.guardrail_hooks.tool_permission import (
     ToolPermissionRule,
     ToolResult,
 )
-from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
+from litellm.types.proxy.policy_engine.pipeline_types import (
+    DETECT_ONLY_PIPELINE_ACTIONS,
+    GuardrailPipeline,
+    PipelineStep,
+)
 from litellm.types.utils import (
     CallTypes,
     CallTypesLiteral,
@@ -324,7 +328,6 @@ class _PolicyPipeline:
 class _PipelineStepFor:
     policy_name: str
     step: PipelineStep
-    is_last: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,15 +370,11 @@ def _pre_call_pipelines(data: Mapping[str, object]) -> tuple[_PolicyPipeline, ..
 
 
 def _pipeline_steps(found: _PolicyPipeline) -> tuple[_PipelineStepFor, ...]:
-    last_index: Final = len(found.pipeline.steps) - 1
-    return tuple(
-        _PipelineStepFor(found.policy_name, step, index == last_index)
-        for index, step in enumerate(found.pipeline.steps)
-    )
+    return tuple(_PipelineStepFor(found.policy_name, step) for step in found.pipeline.steps)
 
 
 def _file_decision_for_step(found: _PipelineStepFor, detection_message: str) -> _FileDecision:
-    if found.step.on_fail == "allow" or (found.step.on_fail == "next" and found.is_last):
+    if found.step.on_fail in DETECT_ONLY_PIPELINE_ACTIONS:
         return _LetFileThrough(detection_message)
     if found.step.on_fail == "modify_response":
         return _ReplaceResponse(
