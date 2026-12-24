@@ -80,7 +80,7 @@ def stub_tool_result_text(content: str, key: str) -> str:
     line_count: Final = content.count("\n") + 1
     return (
         f"[Compressed after you read it: this tool result had {line_count} lines. "
-        f'Call litellm_content_retrieve with key "{key}" to read it again.]'
+        f'Call litellm_content_retrieve on "{key}" to read it again.]'
     )
 
 

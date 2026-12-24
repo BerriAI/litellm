@@ -30,7 +30,7 @@ _TOOL_RESULT_BLOCKS: Final = TypeAdapter(list[dict[str, object]])
 
 
 def _stub_key(tool_result_stub: object) -> str:
-    match: Final = re.search(r'key "([^"]+)"', _COMPRESSED_STUB_KEY.validate_python(tool_result_stub))
+    match: Final = re.search(r'on "([^"]+)"', _COMPRESSED_STUB_KEY.validate_python(tool_result_stub))
     assert match is not None, tool_result_stub
     return match.group(1)
 
