@@ -217,12 +217,7 @@ type teamRoster struct {
 var teamRosterTimeout = 60 * time.Second
 
 func getTeamRoster(client *Client, teamID string) (*teamRoster, error) {
-	bounded := *client
-	httpClient := *client.httpClient
-	httpClient.Timeout = teamRosterTimeout
-	bounded.httpClient = &httpClient
-
-	resp, err := MakeRequest(&bounded, "GET", fmt.Sprintf("%s?team_id=%s", endpointTeamInfo, url.QueryEscape(teamID)), nil)
+	resp, err := MakeRequest(client.withTimeout(teamRosterTimeout), "GET", fmt.Sprintf("%s?team_id=%s", endpointTeamInfo, url.QueryEscape(teamID)), nil)
 	if err != nil {
 		return nil, fmt.Errorf("error reading team members: %w", err)
 	}
