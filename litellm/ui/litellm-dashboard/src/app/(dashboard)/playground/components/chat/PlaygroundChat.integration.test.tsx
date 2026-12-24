@@ -30,7 +30,7 @@ vi.mock("@/components/llm_calls/responses_api", () => ({ makeOpenAIResponsesRequ
 vi.mock("@/components/networking", () => ({
   tagListCall: vi.fn().mockResolvedValue({}),
   vectorStoreListCall: vi.fn().mockResolvedValue({ data: [] }),
-  getGuardrailsList: vi.fn().mockResolvedValue({ guardrails: [{ guardrail_name: "pii-mask" }] }),
+  getUsableGuardrailsList: vi.fn().mockResolvedValue({ guardrails: [{ guardrail_name: "pii-mask" }] }),
   getPoliciesList: vi.fn().mockResolvedValue({ policies: [] }),
   fetchMCPServers: vi.fn().mockResolvedValue([]),
   fetchMCPToolsets: vi.fn().mockResolvedValue([]),

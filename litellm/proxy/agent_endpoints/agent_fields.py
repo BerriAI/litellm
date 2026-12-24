@@ -37,7 +37,8 @@ PARAMS: Final[Mapping[str, ParamKind]] = MappingProxyType(
             "cache_read_input_token_cost cache_creation_input_token_cost timeout temperature top_p".split(),
             "amount",
         ),
-        **dict.fromkeys(("max_tokens", "max_retries"), "count"),
+        "max_budget_per_session": "amount",
+        **dict.fromkeys(("max_tokens", "max_retries", "max_iterations"), "count"),
         **dict.fromkeys(("drop_params", "stream", "require_trace_id_on_calls_to_agent"), "flag"),
         "guardrails": "names",
         "extra_headers": "headers",
@@ -63,6 +64,7 @@ _PUBLIC_COLUMNS: Final = frozenset(
 _URL_CLOSING: Final = re.compile(r'[ \t\r\n"<>]')
 _URL_STOP: Final = re.compile(rf"://|{_URL_CLOSING.pattern}")
 _PARAMETERS: Final = re.compile("[;?#]")
+_PORT: Final = re.compile(r":\d*$")
 # Where an address may start: a ":" before a slash or backslash, or two of those in a row. URL parsers accept both
 # kinds of slash, any number of them, and drop the tabs and line breaks in between. A space does not count.
 _ADDRESS: Final = re.compile(r"(?::[\t\r\n]*[/\\]|[/\\][\t\r\n]*[/\\])(?:[\t\r\n]*[/\\])*[\t\r\n]*")
@@ -100,9 +102,11 @@ def public_url(url: str) -> str:
     """Scheme, host, port, and path. Credentials hide in the rest, so an unclear sign-in hides the whole address."""
     try:
         parts: Final = urlsplit(url)
-        port: Final = "" if parts.port is None else f":{parts.port}"
+        _ = parts.port
     except ValueError:
         return REDACTED_BY_LITELM_STRING
+    written_port: Final = _PORT.search(parts.netloc)
+    port: Final = "" if written_port is None else written_port[0]
     # A "/", "?" or "#" inside a password ends the host early, which leaves the "@" behind it.
     after_host: Final = f"{parts.path}{parts.query}{parts.fragment}"
     unclear_sign_in: Final = "@" in after_host or ("@" in url and _URL_CLOSING.search(url) is not None)

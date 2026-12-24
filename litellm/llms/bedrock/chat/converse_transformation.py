@@ -8,7 +8,7 @@ import re
 import time
 import types
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from itertools import chain, takewhile
+from itertools import accumulate, chain, takewhile
 from typing import TYPE_CHECKING, Final, Literal, cast, overload
 
 import httpx
@@ -45,7 +45,10 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    invalid_type_message,
+    thinking_block_without_text_offset,
+)
 from litellm.litellm_core_utils.prompt_templates.factory import (
     BedrockConverseMessagesProcessor,
     _bedrock_converse_messages_pt,
@@ -100,7 +103,6 @@ from litellm.llms.bedrock.chat.converse_to_openai import as_json_object
 from litellm.llms.bedrock.chat.tool_result_images import place_tool_result_images
 from litellm.llms.bedrock.chat.tool_use_ids import with_mistral_tool_use_ids
 from litellm.llms.bedrock.common_utils import (
-    bedrock_chat_opts_into_native_structured_output,
     bedrock_chat_uses_native_structured_output,
     bedrock_cleaned_output_schema,
     bedrock_converse_rejects_assistant_prefill,
@@ -108,11 +110,9 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_model_is_unknown,
     bedrock_model_supports_regex_lookaround,
     bedrock_native_output_format,
-    bedrock_native_output_is_opt_in,
     bedrock_native_output_retry_requested,
     bedrock_supports_tool_search,
     deployment_model_info,
-    requests_output_config_format,
     resolve_bedrock_service_tier,
 )
 from litellm.llms.bedrock.request_metadata import (
@@ -1719,23 +1719,11 @@ class AmazonConverseConfig(BaseConfig):
     def _supports_native_structured_outputs(
         model: str,
         custom_llm_provider: str | None,
-        will_think: bool,
-        thinking_requested: bool,
         model_info: Mapping[str, object] | None,
     ) -> bool:
-        """Check if the Bedrock model takes native structured outputs (outputConfig.textFormat) for this request.
-
-        ``supports_native_structured_output`` or ``supports_bedrock_native_structured_output_by_default`` in
-        ``litellm.model_cost`` turns it on for every request, and
-        ``supports_bedrock_native_structured_output`` (the deployment's ``model_info`` first) also when Claude
-        will think, which the json tool path would drop. When the request does not ask for thinking, a model
-        that cannot force the json tool gets it unless that key is false.
-        Ref: https://docs.aws.amazon.com/bedrock/latest/userguide/structured-output.html
-        """
+        """Check if the Bedrock model takes native structured outputs."""
         return bedrock_chat_uses_native_structured_output(
             model,
-            will_think=will_think,
-            thinking_requested=thinking_requested,
             custom_llm_provider=custom_llm_provider or "bedrock_converse",
             model_info=model_info,
         )
@@ -1780,14 +1768,9 @@ class AmazonConverseConfig(BaseConfig):
         self,
         model: str,
         json_schema: Mapping[str, object],
-        *,
-        will_think: bool,
-        thinking_requested: bool,
         model_info: Mapping[str, object] | None,
     ) -> Mapping[str, object] | None:
-        if not self._supports_native_structured_outputs(
-            model, self.custom_llm_provider, will_think, thinking_requested, model_info
-        ):
+        if not self._supports_native_structured_outputs(model, self.custom_llm_provider, model_info):
             return None
         if BedrockModelInfo.get_base_model(model).startswith("anthropic"):
             return bedrock_cleaned_output_schema(model, json_schema, self.custom_llm_provider or "bedrock_converse")
@@ -2170,13 +2153,10 @@ class AmazonConverseConfig(BaseConfig):
             return optional_params
 
         request_params: Final = REQUEST_PARAMS.validate_python(non_default_params)
-        thinking_requested: Final = self.is_thinking_requested(request_params)
         native_schema: Final = (
             self._native_output_schema(
                 model,
                 json_schema,
-                will_think=AnthropicModelInfo.will_think(model, "bedrock", request_params),
-                thinking_requested=thinking_requested,
                 model_info=model_info,
             )
             if json_schema is not None
@@ -2224,10 +2204,8 @@ class AmazonConverseConfig(BaseConfig):
         # returns {} instead of the requested JSON. The model already
         # returns JSON when the prompt asks for it.
 
-        # A request that goes native without asking for thinking keeps the json tool's faked stream, so it still
-        # needs only bedrock:InvokeModel, unless the model takes native output on every request.
-        streams_natively: Final = native_schema is not None and bedrock_chat_opts_into_native_structured_output(
-            model, thinking_requested, self.custom_llm_provider or "bedrock_converse", model_info
+        streams_natively: Final = native_schema is not None and bedrock_chat_uses_native_structured_output(
+            model, self.custom_llm_provider or "bedrock_converse", model_info
         )
         if json_schema is not None and not streams_natively and non_default_params.get("stream", False) is True:
             optional_params["fake_stream"] = True
@@ -2238,18 +2216,6 @@ class AmazonConverseConfig(BaseConfig):
     @staticmethod
     def sends_native_text_format(optional_params: Mapping[str, object]) -> bool:
         return _has_native_text_format(optional_params.get("outputConfig"))
-
-    def uses_opt_in_native_output(
-        self, model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
-    ) -> bool:
-        native_output_requested: Final = (
-            optional_params.get("json_mode") is True and self.sends_native_text_format(optional_params)
-        ) or requests_output_config_format(optional_params)
-        return native_output_requested and bedrock_native_output_is_opt_in(
-            bedrock_capability_model(model, litellm_params.get("base_model")),
-            self.custom_llm_provider or "bedrock_converse",
-            deployment_model_info(litellm_params),
-        )
 
     def uses_native_output(
         self, model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
@@ -3587,6 +3553,85 @@ class AmazonConverseConfig(BaseConfig):
         return thinking_blocks_list
 
     @staticmethod
+    def _text_length(content: ContentBlock) -> int:
+        if "text" not in content:
+            return 0
+        return len(parse_content_for_reasoning(content["text"])[1] or "")
+
+    @staticmethod
+    def _citation_text_length(content: ContentBlock) -> int:
+        if "citationsContent" not in content:
+            return 0
+        return sum(
+            len(text)
+            for part in content["citationsContent"].get("content") or ()
+            if isinstance(text := part.get("text"), str)
+        )
+
+    @staticmethod
+    def _text_written_before_reasoning(content_blocks: Sequence[ContentBlock]) -> tuple[int, ...]:
+        """
+        For each ``reasoningContent`` block, the length of the response text written before it.
+        """
+        written_before: Final = tuple(
+            accumulate(
+                (
+                    AmazonConverseConfig._text_length(content) + AmazonConverseConfig._citation_text_length(content)
+                    for content in content_blocks
+                ),
+                initial=0,
+            )
+        )
+        return tuple(
+            before + AmazonConverseConfig._text_length(content)
+            for content, before in zip(content_blocks, written_before)
+            if "reasoningContent" in content
+        )
+
+    @staticmethod
+    def _at_text_offset(
+        block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, text_offset: int
+    ) -> ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock:
+        if not text_offset:
+            return block
+        if block["type"] == "thinking":
+            return {**block, "text_offset": text_offset}
+        return {**block, "text_offset": text_offset}
+
+    @staticmethod
+    def _without_text_offsets(
+        thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None,
+    ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
+        return cast(  # cast-ok: the same blocks minus text_offset
+            "tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]",
+            tuple(thinking_block_without_text_offset(block) for block in thinking_blocks or ()),
+        )
+
+    @staticmethod
+    def _written_after_text(
+        thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+        content_blocks: Sequence[ContentBlock],
+    ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
+        """
+        A thinking block is signed over the text written before it, so a block
+        that follows text carries the length of that text as ``text_offset``.
+        """
+        signed_positions: Final = tuple(
+            index
+            for index, block in enumerate(
+                content["reasoningContent"] for content in content_blocks if "reasoningContent" in content
+            )
+            if "reasoningText" in block or "redactedContent" in block
+        )
+        offsets: Final = AmazonConverseConfig._text_written_before_reasoning(content_blocks)
+        if len(signed_positions) != len(thinking_blocks):
+            return tuple(thinking_blocks)
+        return tuple(
+            AmazonConverseConfig._at_text_offset(block, offsets[position])
+            for block, position in zip(thinking_blocks, signed_positions)
+        )
+
+    @staticmethod
     def _parse_cache_details(usage: ConverseTokenUsageBlock) -> "CacheCreationTokenDetails | None":
         """Split ``cacheDetails`` into 5m/1h buckets, or ``None`` unless the split fully
         accounts for ``cacheWriteInputTokens``, since a partial or unrecognized-ttl
@@ -3963,6 +4008,10 @@ class AmazonConverseConfig(BaseConfig):
                 if "annotations" in chat_completion_message:
                     del chat_completion_message["annotations"]  # rebind-ok: response is built in place
                 chat_completion_message["content"] = json_mode_content_str
+                if "thinking_blocks" in chat_completion_message:
+                    chat_completion_message["thinking_blocks"] = list(  # rebind-ok: response is built in place
+                        AmazonConverseConfig._without_text_offsets(chat_completion_message["thinking_blocks"])
+                    )
             return None
 
         # Mixed: filter out json_tool_call, keep real tools.
@@ -4082,7 +4131,11 @@ class AmazonConverseConfig(BaseConfig):
 
         if reasoningContentBlocks is not None:
             chat_completion_message["reasoning_content"] = self._transform_reasoning_content(reasoningContentBlocks)
-            chat_completion_message["thinking_blocks"] = self._transform_thinking_blocks(reasoningContentBlocks)
+            chat_completion_message["thinking_blocks"] = list(
+                self._written_after_text(
+                    self._transform_thinking_blocks(reasoningContentBlocks), message["content"] if message else ()
+                )
+            )
         chat_completion_message["content"] = content_str
         sent_tools: Final = _with_extra_body_fields(optional_params, True).get("tools")
         tools_as_sent: Final = None if sent_tools is None else _TOOLS_AS_SENT.validate_python(sent_tools)

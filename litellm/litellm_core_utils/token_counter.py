@@ -1415,9 +1415,13 @@ def _count_messages(
         return num_tokens
     for message in messages:
         num_tokens += params.tokens_per_message
+        msg_map = as_str_mapping(message)
+        thinking_block_texts = _thinking_block_texts(msg_map.get("thinking_blocks")) if msg_map is not None else ()
         for key, value in message.items():
             if value is None:
                 pass
+            elif key == "reasoning_content" and thinking_block_texts:
+                continue
             elif key in ("tool_calls", "function_call"):
                 num_tokens += _count_function_call_tokens(key, value, message, params.count_function)
             elif key == "tool_call_id" and isinstance(value, str):
@@ -1436,6 +1440,8 @@ def _count_messages(
                     media_models=params.media_models,
                     text_field_by_block_type=params.text_field_by_block_type,
                 )
+            elif key == "thinking_blocks":
+                num_tokens += sum(map(params.count_function, thinking_block_texts))
             elif key == "provider_specific_fields":
                 num_tokens += sum(map(params.count_function, _compaction_summaries(value)))
             elif key == "search_results" and isinstance(value, list):
@@ -1454,6 +1460,19 @@ def _count_messages(
 
 _OBJECT_LIST: Final = TypeAdapter(list[object])
 REPLY_PRIMER_TOKENS: Final = 3
+
+
+def _thinking_block_texts(thinking_blocks: object) -> tuple[str, ...]:
+    if not isinstance(thinking_blocks, Sequence) or isinstance(thinking_blocks, (str, bytes, bytearray)):
+        return ()
+    return tuple(
+        thinking
+        for item in _OBJECT_LIST.validate_python(thinking_blocks)
+        if (block := as_str_mapping(item)) is not None
+        and block.get("type") == "thinking"
+        and isinstance(thinking := block.get("thinking"), str)
+        and thinking
+    )
 
 
 def _compaction_summaries(provider_specific_fields: object) -> tuple[str, ...]:

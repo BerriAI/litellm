@@ -1,4 +1,5 @@
 import json
+import socket
 from collections.abc import Mapping
 from contextlib import nullcontext
 from itertools import chain
@@ -435,3 +436,29 @@ def test_vertex_refresh_sends_the_key_signature_only_as_a_post():
     with patch("httpx.stream") as stream, pytest.raises(PermissionError):
         refresh_vertex_token("https://oauth2.googleapis.com/token", "GET", {}, b"")
     stream.assert_not_called()
+
+
+@pytest.mark.usefixtures("foundry_identity")
+@pytest.mark.parametrize(
+    ("answer", "raised"),
+    [(socket.EAI_NONAME, ScopeMismatch), (socket.EAI_AGAIN, Retryable)],
+    ids=["no_such_host", "lookup_failed"],
+)
+def test_foundry_account_whose_host_does_not_exist_is_a_wrong_scope(
+    monkeypatch: pytest.MonkeyPatch, answer: int, raised: type[Exception]
+) -> None:
+    def unresolved(*args: object, **kwargs: object) -> object:
+        raise socket.gaierror(answer, "synthetic lookup failure")
+
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(socket, "getaddrinfo", unresolved)
+    listing: Final = httpx.stream
+
+    def stream(method: str, url: str, **kwargs: object) -> object:
+        if method == "POST":
+            return nullcontext(httpx.Response(200, json={"access_token": "issued"}))
+        return listing(method, url, **kwargs)
+
+    with patch("httpx.stream", side_effect=stream), pytest.raises(raised):
+        Reader(FOUNDRY).read_page(None)

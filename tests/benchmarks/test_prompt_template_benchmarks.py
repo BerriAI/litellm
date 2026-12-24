@@ -1,4 +1,6 @@
+import json
 from collections.abc import Mapping
+from itertools import chain
 from typing import Final
 
 import pytest
@@ -39,3 +41,97 @@ def test_bedrock_tools_pt_claude_tool_with_a_long_chain_of_defs() -> None:
     )[0]["toolSpec"]["inputSchema"]["json"]
 
     assert sent["$defs"] == defs
+
+
+CHAINED_CODE_RUNS: Final = 2_000
+
+
+def _code_result(code_run: int) -> dict[str, object]:
+    return {
+        "type": "code_execution_tool_result",
+        "tool_use_id": f"srvtoolu_{code_run:05d}",
+        "content": {
+            "type": "code_execution_result",
+            "stdout": "sunny\n",
+            "stderr": "",
+            "return_code": 0,
+            "content": [],
+        },
+    }
+
+
+def _chained_code_run(code_run: int) -> tuple[dict[str, object], dict[str, object]]:
+    code_run_id: Final = f"srvtoolu_{code_run:05d}"
+    tool_call_id: Final = f"toolu_{code_run:05d}"
+    code_call: Final = {
+        "id": code_run_id,
+        "type": "function",
+        "function": {"name": "code_execution", "arguments": json.dumps({"code": "print(get_weather('Paris'))"})},
+    }
+    weather_call: Final = {
+        "id": tool_call_id,
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": json.dumps({"city": "Paris"})},
+        "caller": {"type": "code_execution_20260120", "tool_id": code_run_id},
+    }
+    previous_result: Final = {"tool_results": [_code_result(code_run - 1)]} if code_run else {}
+    assistant: Final = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [weather_call],
+        "provider_specific_fields": {
+            "server_tool_calls": [code_call],
+            "container": {"id": "container_01"},
+            **previous_result,
+        },
+    }
+    return assistant, {"role": "tool", "tool_call_id": tool_call_id, "content": "sunny"}
+
+
+@pytest.mark.benchmark
+def test_anthropic_messages_pt_long_chain_of_programmatic_code_runs() -> None:
+    messages: Final = [
+        {"role": "user", "content": "Check the weather in Paris every hour."},
+        *chain.from_iterable(map(_chained_code_run, range(CHAINED_CODE_RUNS))),
+    ]
+
+    result: Final = anthropic_messages_pt(messages=messages, model="claude-sonnet-5-5", llm_provider="anthropic")
+
+    blocks: Final = chain.from_iterable(message["content"] for message in result)
+    assert [block["tool_use_id"] for block in blocks if block["type"] == "code_execution_tool_result"] == [
+        f"srvtoolu_{code_run:05d}" for code_run in range(CHAINED_CODE_RUNS - 1)
+    ]
+
+
+MCP_CONNECTOR_TURNS: Final = 2_000
+
+
+def _mcp_connector_turn(turn: int) -> tuple[dict[str, object], dict[str, object]]:
+    connector_result: Final = {
+        "type": "mcp_tool_result",
+        "tool_use_id": f"mcptoolu_{turn:05d}",
+        "is_error": False,
+        "content": [{"type": "text", "text": "in stock"}],
+    }
+    return (
+        {"role": "user", "content": f"Is item {turn} in stock?"},
+        {
+            "role": "assistant",
+            "content": f"Item {turn} is in stock.",
+            "provider_specific_fields": {"tool_results": [connector_result]},
+        },
+    )
+
+
+@pytest.mark.benchmark
+def test_anthropic_messages_pt_long_mcp_connector_chat() -> None:
+    messages: Final = [
+        *chain.from_iterable(map(_mcp_connector_turn, range(MCP_CONNECTOR_TURNS))),
+        {"role": "user", "content": "Thanks."},
+    ]
+
+    result: Final = anthropic_messages_pt(messages=messages, model="claude-sonnet-5-5", llm_provider="anthropic")
+
+    assert [message["content"] for message in result if message["role"] == "assistant"] == [
+        [{"type": "text", "text": f"Item {turn} is in stock."}] for turn in range(MCP_CONNECTOR_TURNS)
+    ]
