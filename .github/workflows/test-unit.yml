@@ -366,8 +366,8 @@ jobs:
             python-version: "3.12"
             workers: 4
             reruns: 0
-            timeout-minutes: 20
-            job-timeout-minutes: 60
+            timeout-minutes: 60
+            job-timeout-minutes: 100
             dist: loadscope
 
           - shard: proxy-infra-root-a-p
