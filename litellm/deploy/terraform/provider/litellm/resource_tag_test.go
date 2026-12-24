@@ -542,6 +542,13 @@ func TestResourceLiteLLMTag_LinkedBudgetPlan(t *testing.T) {
 			[]string{"tpm_limit"},
 		},
 		{
+			"the first inline limit with an empty budget_id is planned",
+			map[string]interface{}{"name": "prod"},
+			map[string]interface{}{"name": "prod", "budget_id": "", "tpm_limit": 100, "model_max_budget": perModel},
+			map[string]string{"budget_id": "", "model_max_budget": perModel},
+			[]string{"tpm_limit", "model_max_budget"},
+		},
+		{
 			"the literal string null on a tag without a per-model budget",
 			map[string]interface{}{"name": "prod"},
 			map[string]interface{}{"name": "prod", "model_max_budget": "null"},

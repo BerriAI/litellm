@@ -157,7 +157,14 @@ func tagSuppressLimitAbsentFromLinkedBudget(_, oldValue, _ string, d *schema.Res
 }
 
 func tagLinksConfiguredBudget(d *schema.ResourceData) bool {
-	return d != nil && d.Id() != "" && !d.GetRawConfig().IsNull() && !tagAttributeNotConfigured(d, "budget_id")
+	if d == nil || d.Id() == "" || d.GetRawConfig().IsNull() {
+		return false
+	}
+	budgetID, diags := d.GetRawConfigAt(cty.GetAttrPath("budget_id"))
+	if diags.HasError() || budgetID.IsNull() {
+		return false
+	}
+	return !budgetID.IsKnown() || budgetID.AsString() != ""
 }
 
 // The proxy stores model_max_budget as written on create and in its canonical
