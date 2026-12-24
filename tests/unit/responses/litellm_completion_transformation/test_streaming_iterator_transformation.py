@@ -3409,3 +3409,53 @@ async def test_a_refusal_right_after_thinking_written_after_text_completes_as_it
         ["output_text"],
         ["refusal"],
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_bridge_completes_with_the_cost_the_stream_billed(sync_mode: bool) -> None:
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    logging_obj: Final = Logging(
+        model="opencode_go/kimi-k2",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-billed-cost",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="kimi-k2", custom_llm_provider="opencode_go"
+    )
+    list_cost: Final = 0.00412
+    chunks: Final = [
+        _chunk("Thurs"),
+        _chunk("day"),
+        _chunk("", finish_reason="stop").model_copy(
+            update={
+                "usage": Usage(
+                    prompt_tokens=12, completion_tokens=2, total_tokens=14, cost=0, opencode={"list_cost": list_cost}
+                )
+            }
+        ),
+    ]
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="kimi-k2",
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=ModelResponseListIterator(model_responses=chunks),
+            model="kimi-k2",
+            logging_obj=logging_obj,
+            custom_llm_provider="opencode_go",
+            stream_options={"include_usage": True},
+        ),
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="opencode_go",
+    )
+
+    events: Final = [event for event in stream] if sync_mode else [event async for event in stream]
+
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    assert completed.response.model_dump()["usage"].get("cost") == pytest.approx(list_cost)

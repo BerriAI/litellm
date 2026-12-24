@@ -189,6 +189,16 @@ def _next_sync_or_exhausted(it: Iterator[object]) -> object:
         return _SYNC_ITER_EXHAUSTED
 
 
+def _with_usage_of(
+    retained: _CompleteStreamingResponse,
+    complete_response: ModelResponse | TextCompletionResponse | ModelResponseStream,
+) -> _CompleteStreamingResponse:
+    usage: Final[object] = getattr(complete_response, "usage", None)
+    if retained is None or not isinstance(usage, Usage):
+        return retained
+    return retained.model_copy(update={"usage": usage.model_copy(deep=True)})
+
+
 def _stamp_usage_cost(
     usage_chunk: ModelResponse | TextCompletionResponse | ModelResponseStream,
     complete_response: ModelResponse | TextCompletionResponse | ModelResponseStream,
@@ -3160,7 +3170,7 @@ class CustomStreamWrapper:
                 response = self._new_usage_chunk()
                 logs_stream_end: Final = not self.sent_stream_usage
                 if complete_streaming_response is not None and built_before_usage_chunk is None:
-                    self.complete_streaming_response = self._retained_copy(complete_streaming_response)
+                    retained_copy: Final = self._retained_copy(complete_streaming_response)
                     self._propagate_usage_cost_to_hidden_params(
                         complete_streaming_response, self.custom_llm_provider, self.chunks
                     )
@@ -3173,6 +3183,7 @@ class CustomStreamWrapper:
                     _stamp_served_service_tier(response, complete_streaming_response)
                     _stamp_streamed_metrics(response, complete_streaming_response)
                     _stamp_usage_cost(response, complete_streaming_response)
+                    self.complete_streaming_response = _with_usage_of(retained_copy, complete_streaming_response)
                     self._record_final_response_cost(complete_streaming_response)
                     try:
                         _cache_copy = complete_streaming_response.model_copy(deep=True)
@@ -3406,7 +3417,6 @@ class CustomStreamWrapper:
             )
             response: Final = self._new_usage_chunk()
             if complete_streaming_response is not None and built_before_usage_chunk is None:
-                self.complete_streaming_response = retained_copy
                 self._propagate_usage_cost_to_hidden_params(
                     complete_streaming_response, self.custom_llm_provider, self.chunks
                 )
@@ -3419,6 +3429,7 @@ class CustomStreamWrapper:
                 _stamp_served_service_tier(response, complete_streaming_response)
                 _stamp_streamed_metrics(response, complete_streaming_response)
                 _stamp_usage_cost(response, complete_streaming_response)
+                self.complete_streaming_response = _with_usage_of(retained_copy, complete_streaming_response)
                 await self._async_record_final_response_cost(complete_streaming_response)
                 caching_handler: Final = self.logging_obj.llm_caching_handler
                 if not cache_hit and caching_handler is not None:
