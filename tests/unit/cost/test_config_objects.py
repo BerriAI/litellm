@@ -26,18 +26,40 @@ PROVIDER_CONFIGS: Final = (
 )
 
 
-@pytest.mark.parametrize("config", MODEL_CONFIGS)
-def test_a_shared_model_flag_the_object_leaves_out_is_unset(config: type[ChatModelCostMapConfig]) -> None:
-    read: Final = config.model_validate({"supports_vision": True})
+GENERIC_MODEL_KEYS: Final = (
+    {"supports_vision": True},
+    {"supports_function_calling": True},
+    {"default_reasoning_effort": "medium"},
+    {"reasoning_effort_levels": ["low", "high"]},
+    {"input_cost_per_token": 3e-6},
+    {"output_cost_per_token": 1.5e-5},
+    {"cache_creation_input_token_cost": 3.75e-6},
+    {"cache_read_input_token_cost": 3e-7},
+)
+GENERIC_PROVIDER_KEYS: Final = (
+    {"supports_tool_choice": True},
+    {"supports_prompt_caching": True},
+    {"supports_response_schema": True},
+    {"supports_web_search": True},
+)
 
-    assert (read.supports_vision, read.supports_audio_input, read.default_reasoning_effort) == (True, None, None)
+
+@pytest.mark.parametrize("config", MODEL_CONFIGS)
+@pytest.mark.parametrize("written", GENERIC_MODEL_KEYS, ids=lambda written: next(iter(written)))
+def test_a_key_every_chat_model_has_is_refused_in_a_model_config(
+    config: type[ChatModelCostMapConfig], written: dict[str, object]
+) -> None:
+    with pytest.raises(ValidationError):
+        config.model_validate(written)
 
 
 @pytest.mark.parametrize("config", PROVIDER_CONFIGS)
-def test_a_shared_provider_flag_the_object_leaves_out_is_unset(config: type[BaseProviderCostMapConfig]) -> None:
-    read: Final = config.model_validate({"supports_tool_choice": True})
-
-    assert (read.supports_tool_choice, read.supports_native_streaming) == (True, None)
+@pytest.mark.parametrize("written", GENERIC_PROVIDER_KEYS, ids=lambda written: next(iter(written)))
+def test_a_key_every_provider_has_is_refused_in_a_provider_config(
+    config: type[BaseProviderCostMapConfig], written: dict[str, object]
+) -> None:
+    with pytest.raises(ValidationError):
+        config.model_validate(written)
 
 
 @pytest.mark.parametrize(
@@ -45,52 +67,15 @@ def test_a_shared_provider_flag_the_object_leaves_out_is_unset(config: type[Base
     [
         (
             AnthropicChatModelCostMapConfig,
-            {
-                "supports_adaptive_thinking": True,
-                "supports_function_calling": True,
-                "supports_none_reasoning_effort": False,
-                "supports_parallel_function_calling": True,
-                "supports_pdf_input": True,
-                "supports_per_turn_effort": True,
-                "supports_reasoning": True,
-                "supports_system_messages": True,
-                "supports_vision": True,
-                "supports_xhigh_reasoning_effort": True,
-                "thinking_on_by_default": True,
-            },
+            {"supports_adaptive_thinking": True, "supports_per_turn_effort": True, "thinking_on_by_default": True},
         ),
         (
             GeminiChatModelCostMapConfig,
-            {
-                "supports_function_calling": True,
-                "supports_media_in_tool_response": True,
-                "supports_part_media_resolution": True,
-                "supports_pdf_input": True,
-                "supports_reasoning": True,
-                "supports_system_messages": True,
-                "supports_vision": True,
-            },
+            {"supports_media_in_tool_response": True, "supports_part_media_resolution": True},
         ),
-        (OpenAIChatModelCostMapConfig, {"supports_reasoning": True}),
-        (
-            AnthropicProviderCostMapConfig,
-            {
-                "supports_mid_conversation_system": True,
-                "supports_prompt_caching": True,
-                "supports_response_schema": True,
-                "supports_tool_choice": True,
-                "supports_tool_search": True,
-            },
-        ),
-        (
-            GeminiProviderCostMapConfig,
-            {
-                "supports_prompt_caching": True,
-                "supports_response_schema": True,
-                "supports_tool_choice": True,
-                "supports_web_search": True,
-            },
-        ),
+        (OpenAIChatModelCostMapConfig, {}),
+        (AnthropicProviderCostMapConfig, {}),
+        (GeminiProviderCostMapConfig, {}),
         (BedrockProviderCostMapConfig, {}),
         (FireworksAIProviderCostMapConfig, {}),
         (OpenAIProviderCostMapConfig, {}),
@@ -106,14 +91,16 @@ def test_a_config_defaults_exactly_the_keys_a_new_model_of_its_type_gets_and_mar
 
 
 def test_a_row_that_writes_null_for_a_defaulted_key_reads_unset_and_marks_the_key_as_written() -> None:
-    read: Final = AnthropicChatModelCostMapConfig.model_validate({"supports_reasoning": None, "supports_vision": False})
-
-    assert (read.supports_reasoning, read.supports_vision, read.supports_pdf_input, read.model_fields_set) == (
-        None,
-        False,
-        True,
-        {"supports_reasoning", "supports_vision"},
+    read: Final = AnthropicChatModelCostMapConfig.model_validate(
+        {"supports_adaptive_thinking": None, "thinking_on_by_default": False}
     )
+
+    assert (
+        read.supports_adaptive_thinking,
+        read.thinking_on_by_default,
+        read.supports_per_turn_effort,
+        read.model_fields_set,
+    ) == (None, False, True, {"supports_adaptive_thinking", "thinking_on_by_default"})
 
 
 def test_a_provider_specific_key_the_object_leaves_out_is_unset() -> None:
@@ -135,9 +122,8 @@ def test_a_realtime_key_reads_as_written_on_the_gemini_realtime_model_config() -
         pytest.param(GeminiChatModelCostMapConfig, {"supports_tool_choice": True}, id="provider_key_in_model_config"),
         pytest.param(GeminiProviderCostMapConfig, {"supports_vision": True}, id="model_key_in_provider_config"),
         pytest.param(VertexAIProviderCostMapConfig, {"audio_api": "lyria"}, id="unknown_audio_api"),
-        pytest.param(GeminiChatModelCostMapConfig, {"default_reasoning_effort": "highest"}, id="unknown_effort"),
-        pytest.param(GeminiChatModelCostMapConfig, {"supports_vision": "yes"}, id="shared_flag_written_as_text"),
-        pytest.param(GeminiChatModelCostMapConfig, {"supports_vision": 1}, id="shared_flag_written_as_number"),
+        pytest.param(GeminiChatModelCostMapConfig, {"supports_image_size": "yes"}, id="flag_written_as_text"),
+        pytest.param(GeminiChatModelCostMapConfig, {"supports_image_size": 1}, id="flag_written_as_number"),
         pytest.param(GeminiRealtimeModelCostMapConfig, {"native_audio": "true"}, id="provider_flag_written_as_text"),
         pytest.param(GeminiChatModelCostMapConfig, {"native_audio": True}, id="realtime_key_on_chat_config"),
         pytest.param(GeminiChatModelCostMapConfig, {"supports_multimodal": True}, id="embedding_key_on_chat_config"),
@@ -149,9 +135,9 @@ def test_a_realtime_key_reads_as_written_on_the_gemini_realtime_model_config() -
         pytest.param(
             BedrockProviderCostMapConfig, {"token_count_model": {"region": "us-east-1"}}, id="count_model_without_model"
         ),
-        pytest.param(AnthropicChatModelCostMapConfig, {"input_cost_per_token": -1e-6}, id="negative_price"),
-        pytest.param(AnthropicChatModelCostMapConfig, {"input_cost_per_token": "3e-6"}, id="price_written_as_text"),
-        pytest.param(AnthropicChatModelCostMapConfig, {"input_cost_per_token": True}, id="price_written_as_flag"),
+        pytest.param(AnthropicChatModelCostMapConfig, {"input_cost_per_second": -1e-6}, id="negative_price"),
+        pytest.param(AnthropicChatModelCostMapConfig, {"input_cost_per_second": "3e-6"}, id="price_written_as_text"),
+        pytest.param(AnthropicChatModelCostMapConfig, {"input_cost_per_second": True}, id="price_written_as_flag"),
         pytest.param(
             AnthropicChatModelCostMapConfig,
             {"cache_creation_input_token_cost_above_12hr": 6e-6},
@@ -191,16 +177,7 @@ def test_a_key_or_value_the_object_does_not_declare_is_refused(
 
 def test_a_config_object_is_frozen() -> None:
     with pytest.raises(ValidationError):
-        setattr(GeminiChatModelCostMapConfig(), "supports_vision", True)
-
-
-@pytest.mark.parametrize("config", MODEL_CONFIGS)
-def test_a_shared_price_reads_as_written_and_a_price_the_object_leaves_out_is_unset(
-    config: type[ChatModelCostMapConfig],
-) -> None:
-    read: Final = config.model_validate({"input_cost_per_token": 3e-6, "cache_read_input_token_cost": 0})
-
-    assert (read.input_cost_per_token, read.cache_read_input_token_cost, read.output_cost_per_token) == (3e-6, 0, None)
+        setattr(GeminiChatModelCostMapConfig(), "supports_image_size", True)
 
 
 def test_the_one_hour_cache_write_price_is_on_the_anthropic_model_config() -> None:

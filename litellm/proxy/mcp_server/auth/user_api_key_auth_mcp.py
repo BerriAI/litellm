@@ -1680,6 +1680,7 @@ class MCPRequestHandler:
             # per-KEY limits do not apply, there being no key.)
             user_tpm_limit=user_object.tpm_limit,
             user_rpm_limit=user_object.rpm_limit,
+            user_max_parallel_requests=user_object.max_parallel_requests,
         )
         # Server-only marker, set AFTER construction: the before-validator strips it from any validated
         # input, so caller-supplied data (key metadata, JWT claims) can never forge it.
@@ -2698,6 +2699,7 @@ class MCPRequestHandler:
         scoped_server: MCPServer | None = None,
         native_tool_name: str | None = None,
         allowed_mcp_servers: Sequence[MCPServer] | None = None,
+        client_ip: str | None = None,
     ) -> UserAPIKeyAuth:
         """The auth object a tool call's SPEND should be recorded against.
 
@@ -2713,18 +2715,18 @@ class MCPRequestHandler:
             from litellm.proxy.mcp_server.operations import (
                 _get_allowed_mcp_servers,
                 _resolve_display_name_to_original,
-                resolve_scoped_mcp_server,
+                single_scoped_server,
             )
 
             servers_for_name_resolution: Final = (
                 allowed_mcp_servers
                 if allowed_mcp_servers is not None
-                else await _get_allowed_mcp_servers(auth, mcp_servers)
+                else await _get_allowed_mcp_servers(auth, mcp_servers, client_ip)
             )
             resolved_tool_name: Final = _resolve_display_name_to_original(tool_name, servers_for_name_resolution)
             server: Final = (
                 scoped_server
-                or (await resolve_scoped_mcp_server(auth, mcp_servers) if mcp_servers is not None else None)
+                or single_scoped_server(mcp_servers, servers_for_name_resolution)
                 or global_mcp_server_manager.get_mcp_server_from_tool_name(resolved_tool_name)
                 or global_mcp_server_manager.server_owning_tool_name_prefix(resolved_tool_name)
             )
@@ -2806,6 +2808,33 @@ class MCPRequestHandler:
             native_tool_name=tool_name,
             allowed_mcp_servers=allowed_mcp_servers,
         )
+
+    @staticmethod
+    async def guardrail_auths_for_listing(
+        user_api_key_auth: UserAPIKeyAuth, server: MCPServer
+    ) -> tuple[UserAPIKeyAuth, ...]:
+        """The auths whose guardrail selections apply to listing ``server``'s tools: the caller, or for a
+        personal key reaching the server only through team grants, one copy per granting team in ``team_id``
+        order carrying that team's id, alias, and metadata, since ``guardrail_auth_for_call`` picks among
+        those teams by the tool called and a listing names no tool."""
+        if not MCPRequestHandler.is_personal_key_inheriting_team_grants(user_api_key_auth):
+            return (user_api_key_auth,)
+        sources: Final = sorted(
+            (
+                granting
+                for granting, access in await MCPRequestHandler.personal_key_team_server_grants(user_api_key_auth)
+                if server.server_id in access.server_ids and granting.team_id
+            ),
+            key=lambda granting: granting.team_id or "",
+        )
+        return tuple(
+            user_api_key_auth.model_copy(
+                update=MappingProxyType(
+                    {"team_id": source.team_id, "team_alias": source.team_alias, "team_metadata": source.team_metadata}
+                )
+            )
+            for source in sources
+        ) or (user_api_key_auth,)
 
     @staticmethod
     async def _personal_key_team_auth_context(
@@ -2949,6 +2978,7 @@ class MCPRequestHandler:
                 update=MappingProxyType(
                     {
                         "team_id": team.team_id,
+                        "team_alias": team.team_alias,
                         "org_id": auth.org_id or team.organization_id,
                         "team_metadata": TypeAdapter(Mapping[str, object]).validate_python(
                             team.model_dump().get("metadata") or {}

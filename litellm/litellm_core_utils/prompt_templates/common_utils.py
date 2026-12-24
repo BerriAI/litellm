@@ -634,30 +634,64 @@ def content_parts(message: Mapping[str, object]) -> Sequence[object]:
     return _CONTENT_PARTS.validate_python(content) if isinstance(content, list) else ()
 
 
-def _has_pdf_file_part(message: Mapping[str, object]) -> bool:
-    return any(is_pdf_file_part(part) for part in content_parts(message))
+def is_anthropic_pdf_document(block: object) -> bool:
+    match block:
+        case {
+            "type": "document",
+            "source": {"type": "base64", "data": str() as data, "media_type": str() as media_type},
+        } if data and media_type:
+            return media_type.startswith("application/pdf")
+        case {"type": "document", "source": {"type": "base64", "data": str() as data}} if data:
+            return True
+        case _:
+            return False
+
+
+_Message = TypeVar("_Message", bound=Mapping[str, object])
+
+
+def _has_pdf_part(message: Mapping[str, object], is_pdf: Callable[[object], bool]) -> bool:
+    return any(is_pdf(part) for part in content_parts(message))
+
+
+def _message_without_pdf_parts(message: _Message, is_pdf: Callable[[object], bool]) -> _Message:
+    if not _has_pdf_part(message, is_pdf):
+        return message
+    kept: Final = [part for part in content_parts(message) if not is_pdf(part)]
+    return cast(_Message, {**message, "content": kept})  # cast-ok: same message with fewer content parts
+
+
+def _is_pdf_only_user_turn(message: Mapping[str, object], is_pdf: Callable[[object], bool]) -> bool:
+    parts: Final = content_parts(message)
+    return message.get("role") == "user" and bool(parts) and all(is_pdf(part) for part in parts)
+
+
+def _messages_without_pdf_parts(messages: Sequence[_Message], is_pdf: Callable[[object], bool]) -> tuple[_Message, ...]:
+    return tuple(
+        _message_without_pdf_parts(message, is_pdf)
+        for message in messages
+        if not _is_pdf_only_user_turn(message, is_pdf)
+    )
 
 
 def messages_have_pdf_file_part(messages: Sequence[Mapping[str, object]]) -> bool:
-    return any(_has_pdf_file_part(message) for message in messages)
+    return any(_has_pdf_part(message, is_pdf_file_part) for message in messages)
 
 
-def _message_without_pdf_file_parts(message: AllMessageValues) -> AllMessageValues:
-    if not _has_pdf_file_part(message):
-        return message
-    kept: Final = [part for part in content_parts(message) if not is_pdf_file_part(part)]
-    return cast(AllMessageValues, {**message, "content": kept})  # cast-ok: same message with fewer content parts
+def messages_without_pdf_file_parts(messages: Sequence[_Message]) -> tuple[_Message, ...]:
+    return _messages_without_pdf_parts(messages, is_pdf_file_part)
 
 
-def _is_pdf_only_user_turn(message: AllMessageValues) -> bool:
-    parts: Final = content_parts(message)
-    return message["role"] == "user" and bool(parts) and all(is_pdf_file_part(part) for part in parts)
+def messages_have_user_turn(messages: Sequence[Mapping[str, object]]) -> bool:
+    return any(message.get("role") == "user" for message in messages)
 
 
-def messages_without_pdf_file_parts(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
-    return tuple(
-        _message_without_pdf_file_parts(message) for message in messages if not _is_pdf_only_user_turn(message)
-    )
+def messages_have_anthropic_pdf_document(messages: Sequence[Mapping[str, object]]) -> bool:
+    return any(_has_pdf_part(message, is_anthropic_pdf_document) for message in messages)
+
+
+def messages_without_anthropic_pdf_documents(messages: Sequence[_Message]) -> tuple[_Message, ...]:
+    return _messages_without_pdf_parts(messages, is_anthropic_pdf_document)
 
 
 _CONTENT_PART: Final = TypeAdapter(Mapping[str, object])
@@ -1556,6 +1590,30 @@ def strip_litellm_response_only_fields(message: AllMessageValues) -> AllMessageV
 def strip_litellm_internal_message_fields(message: AllMessageValues) -> AllMessageValues:
     """``strip_litellm_response_only_fields`` plus ``reasoning_content``, for endpoints that reject it too."""
     return _message_without_fields(message, LITELLM_INTERNAL_MESSAGE_FIELDS)
+
+
+_REPLAYED_TOOL_CALL_RESPONSE_ONLY_FIELDS: Final = frozenset({"index", "caller"})
+
+
+def _tool_call_without_response_only_fields(tool_call: object) -> object:
+    fields: Final = as_str_mapping(tool_call)
+    if fields is None or _REPLAYED_TOOL_CALL_RESPONSE_ONLY_FIELDS.isdisjoint(fields):
+        return tool_call
+    return {key: value for key, value in fields.items() if key not in _REPLAYED_TOOL_CALL_RESPONSE_ONLY_FIELDS}
+
+
+def _tool_calls_of(message: Mapping[str, object]) -> Sequence[object] | None:
+    return as_object_list(message.get("tool_calls"))
+
+
+def strip_replayed_tool_call_response_only_fields(message: AllMessageValues) -> AllMessageValues:
+    tool_calls: Final = _tool_calls_of(message)
+    if tool_calls is None:
+        return message
+    return cast(  # cast-ok: same message with each tool call minus its streaming index and Anthropic caller
+        AllMessageValues,
+        {**message, "tool_calls": [_tool_call_without_response_only_fields(tool_call) for tool_call in tool_calls]},
+    )
 
 
 def strip_prefill_prefix_field(message: AllMessageValues) -> AllMessageValues:
