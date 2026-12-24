@@ -1263,10 +1263,9 @@ def _masked_reply_without_stream_logprobs(run: _GuardrailHookRun) -> object:
         and any(isinstance(getattr(choice, "logprobs", None), RebuiltStreamLogprobs) for choice in unmasked.choices)
     ):
         return masked
-    for choice in masked.choices:
-        if getattr(choice, "logprobs", None) is not None:
-            choice.logprobs = None
-    return masked
+    return masked.model_copy(
+        update={"choices": [choice.model_copy(update={"logprobs": None}) for choice in masked.choices]}
+    )
 
 
 def _loggable_messages(messages: object) -> _LoggableMessages | ValidationError:
