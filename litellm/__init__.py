@@ -1995,6 +1995,9 @@ if TYPE_CHECKING:
     from .llms.cloudflare.decisions.transformation import (
         CloudflareDecisionsConfig as CloudflareDecisionsConfig,
     )
+    from .llms.snowflake.decisions.transformation import (
+        SnowflakeDecisionsConfig as SnowflakeDecisionsConfig,
+    )
     from .llms.cloudflare.extraction.transformation import (
         CloudflareExtractionConfig as CloudflareExtractionConfig,
     )

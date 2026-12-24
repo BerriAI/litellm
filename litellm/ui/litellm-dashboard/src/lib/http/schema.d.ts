@@ -100856,6 +100856,15 @@ export interface operations {
                     "application/json": components["schemas"]["ListGuardrailsResponse"];
                 };
             };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
         };
     };
     info_key_fn_v2_v2_key_info_post: {

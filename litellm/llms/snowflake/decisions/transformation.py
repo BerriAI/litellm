@@ -1,0 +1,87 @@
+import re
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Final
+from urllib.parse import urlsplit, urlunsplit
+
+from pydantic import TypeAdapter, ValidationError
+
+from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
+from litellm.llms.snowflake.utils import snowflake_account_api_base, snowflake_auth_headers
+from litellm.secret_managers.main import get_secret_str
+
+_API_V2: Final = "/api/v2"
+_DEFAULT_GATEWAY: Final = "/aigateways/SNOWFLAKE"
+_GATEWAY_PATH: Final = re.compile(r"/aigateways/[^/]+")
+_SYSTEMONE_ROUTE: Final = "v1/systemone"
+_MAPPING: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
+def snowflake_gateway_base(api_base: str) -> str:
+    parts: Final = urlsplit(api_base)
+    path: Final = parts.path.rstrip("/").removesuffix("/systemone").removesuffix("/v1")
+    gateway: Final = _GATEWAY_PATH.search(path)
+    gateway_path: Final = (
+        path[: gateway.end()] if gateway is not None else f"{path.partition(_API_V2)[0]}{_API_V2}{_DEFAULT_GATEWAY}"
+    )
+    return urlunsplit((parts.scheme, parts.netloc, gateway_path, parts.query, ""))
+
+
+def _mapping(value: object) -> Mapping[str, object] | None:
+    try:
+        return _MAPPING.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _systemone_usage(usage: Mapping[str, object]) -> Mapping[str, object]:
+    if "input_tokens" in usage or "output_tokens" in usage:
+        return usage
+    return MappingProxyType(
+        {
+            **usage,
+            "input_tokens": usage.get("prompt_tokens", 0),
+            "output_tokens": usage.get("completion_tokens", 0),
+        }
+    )
+
+
+class SnowflakeDecisionsConfig(BaseDecisionsConfig):
+    api_key_env = ("SNOWFLAKE_JWT",)
+
+    def get_default_api_base(self) -> str | None:
+        account_id: Final = get_secret_str("SNOWFLAKE_ACCOUNT_ID")
+        return None if account_id is None else snowflake_account_api_base(account_id)
+
+    def missing_api_base_message(self, custom_llm_provider: str) -> str:
+        return (
+            "Snowflake Decisions needs api_base set to https://<account>.snowflakecomputing.com/api/v2 or a Cortex AI "
+            "Gateway endpoint, or SNOWFLAKE_ACCOUNT_ID set"
+        )
+
+    def missing_api_key_message(self, custom_llm_provider: str) -> str:
+        return "Snowflake Decisions needs api_key or SNOWFLAKE_JWT set to a key-pair JWT or to pat/<programmatic token>"
+
+    def get_complete_url(self, api_base: str, model: str) -> str:
+        return join_api_base(snowflake_gateway_base(api_base), _SYSTEMONE_ROUTE)
+
+    def validate_environment(
+        self,
+        headers: Mapping[str, str],
+        model: str,
+        api_key: str | None,
+        litellm_params: Mapping[str, object],
+    ) -> Mapping[str, str]:
+        return {
+            **super().validate_environment(headers=headers, model=model, api_key=None, litellm_params=litellm_params),
+            **(snowflake_auth_headers(api_key) if api_key is not None else {}),
+            "Accept": "application/json",
+        }
+
+    def unwrap_response(self, payload: object) -> object:
+        response: Final = _mapping(payload)
+        usage: Final = None if response is None else _mapping(response.get("usage"))
+        if response is None or usage is None:
+            return payload
+        return MappingProxyType({**response, "usage": _systemone_usage(usage)})

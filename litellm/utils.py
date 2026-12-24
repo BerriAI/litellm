@@ -11662,6 +11662,7 @@ class ProviderConfigManager:
             LlmProviders.AZURE_AI,
             LlmProviders.EU_JEV,
             LlmProviders.PARALLEL_AI,
+            LlmProviders.SNOWFLAKE,
             LlmProviders.VERCEL_AI_GATEWAY,
             LlmProviders.LITELLM_PROXY,
         ):
@@ -11674,6 +11675,7 @@ class ProviderConfigManager:
                 LlmProviders.AZURE_AI: litellm.AzureAIDecisionsConfig,
                 LlmProviders.EU_JEV: litellm.EuJevDecisionsConfig,
                 LlmProviders.PARALLEL_AI: litellm.ParallelAIDecisionsConfig,
+                LlmProviders.SNOWFLAKE: litellm.SnowflakeDecisionsConfig,
                 LlmProviders.VERCEL_AI_GATEWAY: litellm.VercelAIGatewayDecisionsConfig,
                 LlmProviders.LITELLM_PROXY: litellm.LiteLLMProxyDecisionsConfig,
             }
