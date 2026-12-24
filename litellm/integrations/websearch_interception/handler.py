@@ -30,6 +30,7 @@ from litellm.integrations.websearch_interception.tools import (
     get_litellm_web_search_tool_responses,
     is_anthropic_native_web_search_tool,
     is_chat_completion_request_web_search_tool,
+    is_client_defined_web_search_tool,
     is_web_search_tool,
     is_web_search_tool_chat_completion,
     is_web_search_tool_responses,
@@ -344,6 +345,15 @@ def _tools_without_search(
     tools: object, is_search_tool: Callable[[Mapping[str, object]], bool]
 ) -> tuple[Mapping[str, object], ...]:
     return tuple(tool for tool in _TOOL_MAPPINGS.validate_python(tools or ()) if not is_search_tool(tool))
+
+
+def _intercepted_tool_calls(
+    tool_calls: Sequence[Mapping[str, object]],
+    tools: Sequence[Mapping[str, object]] | None,
+) -> tuple[Mapping[str, object], ...]:
+    if not any(is_client_defined_web_search_tool(tool) for tool in (tools or ())):
+        return tuple(tool_calls)
+    return tuple(call for call in tool_calls if call.get("name") != "web_search")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1181,13 +1191,14 @@ class WebSearchInterceptionLogger(CustomLogger):
             return False, {}
 
         # Detect WebSearch tool_use in response (Anthropic format)
-        should_intercept, tool_calls = WebSearchTransformation.transform_request(
+        should_intercept, detected_tool_calls = WebSearchTransformation.transform_request(
             response=response,
             stream=stream,
             response_format="anthropic",
         )
+        tool_calls: Final = list(_intercepted_tool_calls(detected_tool_calls, tools))
 
-        if not should_intercept:
+        if not should_intercept or not tool_calls:
             verbose_logger.debug("WebSearchInterception: No WebSearch tool_use detected in response")
             return False, {}
 
@@ -1279,13 +1290,14 @@ class WebSearchInterceptionLogger(CustomLogger):
             return False, {}
 
         # Detect WebSearch tool_calls in response (OpenAI format)
-        should_intercept, tool_calls = WebSearchTransformation.transform_request(
+        should_intercept, detected_tool_calls = WebSearchTransformation.transform_request(
             response=response,
             stream=stream,
             response_format="openai",
         )
+        tool_calls: Final = list(_intercepted_tool_calls(detected_tool_calls, tools))
 
-        if not should_intercept:
+        if not should_intercept or not tool_calls:
             verbose_logger.debug("WebSearchInterception: No WebSearch tool_calls detected in response")
             return False, {}
 
