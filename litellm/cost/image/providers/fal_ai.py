@@ -7,9 +7,11 @@ from typing import Final
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.cost.shared.utils import deployment_pricing, resolve_image_model_info
+from litellm.cost.shared.image_token_cost import resolve_image_model_info
+from litellm.cost.shared.rate_keys import deployment_pricing
 from litellm.cost.video.pricing import video_clip_cost
 from litellm.litellm_core_utils.core_helpers import get_provider_response_headers_from_hidden_params
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.types.utils import ImageObject, ImageResponse, ModelInfo
 
 FAL_KEYED_PRICING_DEFAULT_QUALITY: Final[str] = "high"
@@ -31,6 +33,7 @@ _OBJECT_MAP: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str,
 
 FAL_AI_QUEUE_DEFAULT_BASE: Final[str] = "https://queue.fal.run"
 FAL_BILLABLE_UNITS_HEADER: Final[str] = "x-fal-billable-units"
+_UNIT_RATE_FIELD: Final[str] = "output_cost_per_billable_unit"
 
 
 def fal_ai_queue_base() -> str:
@@ -136,11 +139,41 @@ def _flat_cost_per_image(
     return output_cost_per_pixel * FAL_PIXELS_PER_MEGAPIXEL * megapixels
 
 
+def _registered_fields(raw_entry: object) -> frozenset[str]:
+    return raw_entry.registered_fields if isinstance(raw_entry, AliasedCostEntry) else frozenset()
+
+
+def _registers_another_output_price(raw_entry: object) -> bool:
+    """
+    An operator's ``register_model`` price replaces the catalog unit rate it did not name, unless the catalog
+    row has an output price of its own besides that rate: there the operator changed one estimate of a
+    row that still bills by the unit.
+    """
+    registered: Final = _registered_fields(raw_entry)
+    if _UNIT_RATE_FIELD in registered or not isinstance(raw_entry, Mapping):
+        return False
+    row: Final = _OBJECT_MAP.validate_python(raw_entry)
+    other_prices: Final = frozenset(
+        name
+        for name, value in row.items()
+        if name.startswith("output_cost_per_") and name != _UNIT_RATE_FIELD and value is not None
+    )
+    return bool(other_prices) and other_prices <= registered
+
+
+def _raw_entry(key: str) -> object:
+    return litellm.model_cost.get(key)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # global catalog is untyped
+
+
 def _entry(key: str) -> Mapping[str, object] | None:
-    raw_entry: Final[object] = litellm.model_cost.get(key)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # global catalog is untyped
+    raw_entry: Final = _raw_entry(key)
+    unit_rate_replaced: Final = _registers_another_output_price(raw_entry)
     if not isinstance(raw_entry, Mapping):
         return None
-    return _OBJECT_MAP.validate_python(raw_entry)
+    entry: Final = _OBJECT_MAP.validate_python(raw_entry)
+    if unit_rate_replaced and _UNIT_RATE_FIELD in entry:
+        return {name: value for name, value in entry.items() if name != _UNIT_RATE_FIELD}
+    return entry
 
 
 def _resolution_key(resolution: object) -> str | None:
@@ -173,7 +206,7 @@ def fal_ai_reports_billable_units(headers: Mapping[str, str] | None) -> bool:
 
 
 def _billable_unit_rate(prices: Mapping[str, object] | None) -> float | None:
-    unit_cost: Final = None if prices is None else prices.get("output_cost_per_billable_unit")
+    unit_cost: Final = None if prices is None else prices.get(_UNIT_RATE_FIELD)
     if isinstance(unit_cost, bool) or not isinstance(unit_cost, (int, float)):
         return None
     return float(unit_cost)
@@ -208,20 +241,29 @@ def _passthrough_app_unit_rate(path: str) -> float | None:
     """
     Fal serves a queue result at `{owner}/{app}/requests/{id}`, without the endpoint's subpath, so a
     result can only be priced when every cost map entry at or under that path has the same unit rate.
+    When the unit rates differ, the one an operator registered is the app's rate.
     """
     key: Final = f"{litellm.LlmProviders.FAL_AI.value}/{path}"
     prefix: Final = f"{key}/"
-    rates: Final = frozenset(
-        _billable_unit_rate(_entry(candidate))
+    rows: Final = tuple(
+        (
+            _billable_unit_rate(_entry(candidate)),
+            _UNIT_RATE_FIELD in _registered_fields(_raw_entry(candidate)),
+        )
         for candidate in _cost_map_keys()
         if candidate == key or candidate.startswith(prefix)
     )
-    return next(iter(rates)) if len(rates) == 1 else None
+    rates: Final = frozenset(rate for rate, _ in rows)
+    if len(rates) == 1:
+        return next(iter(rates))
+    registered_rates: Final = frozenset(rate for rate, registered in rows if registered)
+    return next(iter(registered_rates)) if None not in rates and len(registered_rates) == 1 else None
 
 
 def fal_ai_passthrough_bills_from_result(model: str) -> bool:
     app: Final = "/".join(model.split("/")[:2])
-    return _billable_unit_rate(_passthrough_entry(model)) is not None and _passthrough_app_unit_rate(app) is not None
+    unit_rate: Final = _billable_unit_rate(_passthrough_entry(model))
+    return unit_rate is not None and unit_rate == _passthrough_app_unit_rate(app)
 
 
 def fal_ai_passthrough_result_cost(path: str, response_headers: Mapping[str, str]) -> float | None:
@@ -234,7 +276,7 @@ def fal_ai_passthrough_result_cost(path: str, response_headers: Mapping[str, str
 
 def fal_ai_passthrough_cost(model: str, request_body: Mapping[str, object]) -> float | None:
     entry: Final = _passthrough_entry(model)
-    if entry is None or entry.get("output_cost_per_billable_unit") is not None:
+    if entry is None or entry.get(_UNIT_RATE_FIELD) is not None:
         return None
     clip_cost: Final = video_clip_cost(entry, request_body.get("duration"), request_body.get("resolution"))
     if clip_cost is not None:

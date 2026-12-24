@@ -3,13 +3,16 @@ Map any exception litellm logs to one stable ``normalized_error`` code so dashbo
 failures without parsing free-text messages that embed team names, token counts, model names, etc.
 """
 
+import json
 import re
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final, Protocol, runtime_checkable
 
 import httpx
+from pydantic import TypeAdapter, ValidationError
 
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.exceptions import (
     APIConnectionError,
     AuthenticationError,
@@ -109,6 +112,7 @@ _PROXY_ERROR_TYPE_MAP: Final[Mapping[str, str]] = MappingProxyType(
         "key_vector_store_access_denied": PERMISSION_DENIED,
         "team_vector_store_access_denied": PERMISSION_DENIED,
         "org_vector_store_access_denied": PERMISSION_DENIED,
+        "project_vector_store_access_denied": PERMISSION_DENIED,
         "user_vector_store_access_denied": PERMISSION_DENIED,
         "key_search_tool_access_denied": PERMISSION_DENIED,
         "team_search_tool_access_denied": PERMISSION_DENIED,
@@ -118,6 +122,52 @@ _PROXY_ERROR_TYPE_MAP: Final[Mapping[str, str]] = MappingProxyType(
         "not_found_error": RESOURCE_NOT_FOUND,
     }
 )
+
+_RELAYED_EXCEPTION_PREFIX: Final = re.compile(r"(?:(?:litellm\.\w+: )+\w+Exception - )+(?=\{)")
+_JSON_DECODER: Final = json.JSONDecoder()
+_DECODED_JSON: Final = TypeAdapter(object)
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
+
+
+def is_proxy_model_access_denial(text: str) -> bool:
+    body: Final = text if text.startswith("{") else _relayed_body(text)
+    return body is not None and _carries_model_access_denial(body, DEFAULT_MAX_RECURSE_DEPTH)
+
+
+def proxy_denial_readable_text(error: BaseException) -> str:
+    body: Final = _json_object(getattr(error, "body", None))
+    message: Final = None if body is None else body.get("message")
+    return message if isinstance(message, str) and is_proxy_model_access_denial(message) else str(error)
+
+
+def _relayed_body(message: str) -> str | None:
+    prefix: Final = _RELAYED_EXCEPTION_PREFIX.match(message)
+    return None if prefix is None else message[prefix.end() :]
+
+
+def _json_object(value: object) -> Mapping[str, object] | None:
+    try:
+        return _JSON_OBJECT.validate_python(value, strict=True)
+    except ValidationError:
+        return None
+
+
+def _carries_model_access_denial(body: str, hops_left: int) -> bool:
+    try:
+        decoded: Final = _DECODED_JSON.validate_python(_JSON_DECODER.raw_decode(body)[0])
+    except (ValueError, RecursionError):
+        return False
+    envelope: Final = _json_object(decoded)
+    error: Final = None if envelope is None else _json_object(envelope.get("error"))
+    if error is None:
+        return False
+    proxy_type: Final = error.get("litellm_error_type")
+    if isinstance(proxy_type, str):
+        return _PROXY_ERROR_TYPE_MAP.get(proxy_type) == MODEL_ACCESS_DENIED
+    message: Final = error.get("message")
+    relayed: Final = _relayed_body(message) if isinstance(message, str) and hops_left > 0 else None
+    return relayed is not None and _carries_model_access_denial(relayed, hops_left - 1)
+
 
 _STATUS_CODE_MAP: Final[Mapping[str, str]] = MappingProxyType(
     {

@@ -20,7 +20,6 @@ from pydantic import TypeAdapter
 if TYPE_CHECKING:
     from litellm.types.utils import LiteLLMBatch
 
-from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
 from litellm_enterprise.proxy.hooks.managed_files import (
     PROXY_LiteLLMManagedFiles,
     _provider_file_retrieve_credentials,
@@ -28,6 +27,7 @@ from litellm_enterprise.proxy.hooks.managed_files import (
 
 from litellm import Router
 from litellm.caching import DualCache
+from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import get_format_from_file_id
 from litellm.proxy._types import CallTypes, LiteLLM_ManagedFileTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.openai_files_endpoints.common_utils import (
@@ -6077,6 +6077,56 @@ async def test_a_retrieve_never_hides_an_unmanaged_batch_from_the_cost_poller_th
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("poller_owns", "reported_status", "stored_statuses"),
+    (
+        (True, "cancelled", []),
+        (True, "expired", []),
+        (True, "failed", []),
+        (True, "completed", ["completed"]),
+        (False, "cancelled", ["cancelled"]),
+    ),
+    ids=(
+        "managed_cancelled_stays_for_the_poller",
+        "managed_expired_stays_for_the_poller",
+        "managed_failed_stays_for_the_poller",
+        "managed_completed_is_stored",
+        "managed_cancelled_is_stored_without_poller",
+    ),
+)
+async def test_a_retrieve_never_hides_a_managed_batch_from_the_cost_poller_that_bills_it(
+    poller_owns: bool, reported_status: str, stored_statuses: list[str]
+):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    prisma_client = AsyncMock()
+    prisma_client.db.litellm_managedobjecttable.update_many.return_value = 1
+    prisma_client.db.litellm_managedobjecttable.find_first.return_value = _owned_record(
+        created_by="user_a", team_id="team_a"
+    )
+    proxy_managed_files = PROXY_LiteLLMManagedFiles(MagicMock(async_set_cache=AsyncMock()), prisma_client=prisma_client)
+    unified_batch_id = proxy_managed_files.get_unified_batch_id(batch_id=RAW_PROVIDER_BATCH_ID, model_id="model-123")
+    response = _batch_response(unified_batch_id, status=reported_status)
+
+    await proxy_managed_files.async_post_call_success_hook(
+        data={
+            "batch_id": unified_batch_id,
+            "litellm_metadata": {"batch_ignore_default_logging": True} if poller_owns else {},
+        },
+        user_api_key_dict=UserAPIKeyAuth(user_id="user_b", team_id="team_a", parent_otel_span=MagicMock()),
+        response=response,
+    )
+
+    row_writes: Final = [
+        call.kwargs["data"]
+        for call in prisma_client.db.litellm_managedobjecttable.update_many.await_args_list
+        if "file_object" in call.kwargs["data"]
+    ]
+    assert [write["status"] for write in row_writes if "status" in write] == stored_statuses
+    assert [json.loads(write["file_object"])["status"] for write in row_writes] == [reported_status]
+
+
+@pytest.mark.asyncio
 async def test_post_call_batch_sync_stores_output_file_ownership_from_batch_row():
     """
     When a synced batch reports a provider-format output file id, an
@@ -6906,6 +6956,30 @@ async def test_responses_input_checks_managed_file_access(nested: bool) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("part_type", ["input_file", "input_video_reference", "input_image"])
+async def test_responses_content_part_with_another_users_managed_file_is_denied(part_type: str) -> None:
+    unified_file_id: Final = (
+        base64.urlsafe_b64encode(
+            b"litellm_proxy:video/mp4;unified_id,owned-by-user-a;target_model_names,gpt-6.3-astra"
+            b";llm_output_file_id,file-provider;llm_output_file_model_id,model-123"
+        )
+        .decode()
+        .rstrip("=")
+    )
+    row: Final = _team_a_output_row().model_copy(update={"unified_file_id": unified_file_id, "created_by": "user-a"})
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    request: Final = {
+        "model": "gpt-6.3-astra",
+        "input": [{"role": "user", "content": [{"type": part_type, "file_id": unified_file_id}]}],
+    }
+
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(UserAPIKeyAuth(user_id="user-b"), DualCache(), request, "aresponses")
+
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("version", ["v1", "v1beta"])
 @pytest.mark.parametrize(("media_type", "field"), [("input_image", "image_url"), ("input_file", "file_url")])
 @pytest.mark.parametrize("nested", [False, True], ids=["direct", "message-content"])
@@ -7477,3 +7551,43 @@ async def test_image_edit_naming_64_distinct_files_is_not_rejected_for_size() ->
     )
 
     assert _REQUEST_KWARGS.validate_python(result)["images"] == data["images"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("update_kind", ["add", "replace"])
+@pytest.mark.parametrize(
+    "stored_rows",
+    [[], [SimpleNamespace(vector_store_id="uuid-other-team", team_id="team-owner")]],
+    ids=["unknown-store", "other-team-store"],
+)
+async def test_responses_denies_an_inaccessible_managed_vector_store_in_configuration_update_tools(
+    update_kind: str,
+    stored_rows: list[SimpleNamespace],
+) -> None:
+    unified_id: Final = "litellm_proxy:vector_store;unified_id,uuid-other-team;resource_id,vs_other_team;model_id,m"
+    managed_vector_store_id: Final = base64.urlsafe_b64encode(unified_id.encode()).decode().rstrip("=")
+    hook: Final = PROXY_LiteLLMManagedFiles(internal_usage_cache=MagicMock(), prisma_client=AsyncMock())
+    file_search: Final = {"type": "file_search", "vector_store_ids": [managed_vector_store_id]}
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch(
+            "litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids",
+            AsyncMock(return_value=stored_rows),
+        ),
+        pytest.raises(HTTPException) as denied,
+    ):
+        await hook.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(user_id="caller", team_id="team-caller"),
+            cache=DualCache(),
+            data={
+                "model": "gpt-6.3-astra",
+                "input": [
+                    {"role": "user", "content": "Search the handbook."},
+                    {"type": "configuration_update", "tools": {update_kind: [{"definition": file_search}]}},
+                ],
+            },
+            call_type="aresponses",
+        )
+
+    assert denied.value.status_code == 403, denied.value.detail

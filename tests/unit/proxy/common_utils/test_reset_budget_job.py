@@ -6640,3 +6640,29 @@ async def test_existing_daily_budgets_stay_on_local_midnight_after_fall_back(dur
         assert scalar.budget_reset_at.astimezone(timezone.utc) == expected
         assert datetime.fromisoformat(str(changed["reset_at"])) == expected
         assert get_budget_window_start(changed, settings) == boundary
+
+
+@pytest.mark.parametrize("unusable_duration", ("2mo", "9999999d"))
+def test_a_budget_with_no_next_reset_time_does_not_stop_the_other_budgets_from_resetting(
+    reset_budget_job, mock_prisma_client, unusable_duration: str
+) -> None:
+    mock_prisma_client.data["budget"] = [
+        _budget_row(budget_id="unusable", budget_duration=unusable_duration, budget_reset_at=None),
+        _budget_row(budget_id="healthy", budget_duration="1d"),
+    ]
+    mock_prisma_client.db.litellm_endusertable.set_find_many_results(
+        [types.SimpleNamespace(user_id="customer", budget_id="healthy", spend=1.0)]
+    )
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert _replay_spend_writes(_enduser_writes(mock_prisma_client), 1.0) == 0.0
+    linked_writes: Final = list(
+        itertools.chain.from_iterable(
+            _batch_writes(mock_prisma_client, table)
+            for table in ("tag", "project", "model_access_group", "org", "team_membership")
+        )
+    )
+    assert linked_writes
+    assert all(write["where"]["budget_id"] == {"in": ["healthy"]} for write in linked_writes)
+    assert [write["where"] for write in _batch_writes(mock_prisma_client, "budget")] == [{"budget_id": "healthy"}]

@@ -156,7 +156,9 @@ class SkillPromptInjectionHandler:
         if use_anthropic_format:
             # Anthropic messages API: use top-level 'system' parameter
             current_system: Final = data.get("system", "")
-            if current_system:
+            if isinstance(current_system, list) and current_system:
+                return {**data, "system": [*current_system, {"type": "text", "text": skill_section.strip()}]}
+            if current_system and not isinstance(current_system, list):
                 data["system"] = current_system + skill_section
             else:
                 data["system"] = skill_section.strip()

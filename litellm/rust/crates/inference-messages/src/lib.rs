@@ -48,7 +48,7 @@ pub use types::{
     MessagesBody, MessagesCall, MessagesCallResponse, MessagesSettings, MessagesShaping,
     VertexShaping, litellm_params, messages_body,
 };
-pub use usage::{Unpriced, detect_unpriced};
+pub use usage::{Unpriced, detect_unpriced, searches};
 pub use workload_identity::WorkloadIdentity;
 
 #[derive(Clone)]

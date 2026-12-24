@@ -1,9 +1,12 @@
 import asyncio
 import importlib
+import json
 from collections.abc import Iterator
 from typing import Final
 
+import httpx
 import pytest
+import respx
 
 import litellm
 from litellm import get_llm_provider
@@ -234,3 +237,34 @@ def test_hyperbolic_is_not_inferred_off_the_default_https_origin(
     _, provider, dynamic_api_key, _ = get_llm_provider(model="glm-5.3-flash", api_base=api_base)
 
     assert (provider, dynamic_api_key) == (None, None)
+
+
+@pytest.mark.parametrize("stream_options", [{"include_usage": True}, {"include_usage": False}])
+def test_hyperbolic_stream_request_carries_stream_options_and_the_completion_token_cap(
+    respx_mock: respx.MockRouter, stream_options: dict[str, bool]
+) -> None:
+    messages: Final = [{"role": "user", "content": "hi"}]
+    route: Final = respx_mock.post("https://api.hyperbolic.ai/inference/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=b"data: [DONE]\n\n"
+        )
+    )
+
+    list(
+        litellm.completion(
+            model="hyperbolic/glm-5.3-flash",
+            messages=messages,
+            stream=True,
+            stream_options=stream_options,
+            max_completion_tokens=50,
+            api_key="-".join(("test", "key")),
+        )
+    )
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "glm-5.3-flash",
+        "messages": messages,
+        "stream": True,
+        "stream_options": stream_options,
+        "max_tokens": 50,
+    }

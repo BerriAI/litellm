@@ -13,7 +13,8 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import suppress
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeVar
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, TypeVar
 from urllib.parse import urlsplit
 
 import httpx
@@ -30,20 +31,26 @@ if TYPE_CHECKING:
     from aiohttp import ClientSession
 
 import litellm
-from litellm.exceptions import error_response_without_credentials
+from litellm._logging import verbose_logger
+from litellm.exceptions import Timeout, error_response_without_credentials
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object, iter_items
-from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning_params
+from litellm.litellm_core_utils.reasoning_effort_utils import REASONING_PARAMS, warn_dropped_reasoning_params
 from litellm.litellm_core_utils.token_counter import token_counter, usage_tokenizer_model
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, RelayOnlyBodyLLMException
 from litellm.llms.custom_httpx.accept_encoding import ACCEPT_ENCODING_HEADER
+from litellm.llms.custom_httpx.first_output_deadline import first_output_deadline_hooks
 from litellm.llms.custom_httpx.http2_graceful_goaway import drain_http2_connections_on_graceful_goaway
 from litellm.llms.custom_httpx.http_handler import (
     _DEFAULT_TTL_FOR_HTTPX_CLIENTS,
     AsyncHTTPHandler,
+    build_httpx_limits,
     get_ssl_configuration,
     http2_enabled,
+    normalize_keepalive_timeout,
 )
+from litellm.llms.openai_like.common_utils import accepts_openai_key
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import CreateBatchRequest, CreateFileRequest
 
 
@@ -113,11 +120,20 @@ _CAUSES_THAT_CANNOT_HAVE_CREATED_ANYTHING: Final = (
     httpx.UnsupportedProtocol,
 )
 _METHODS_THAT_CREATE_NOTHING: Final = frozenset({"GET", "HEAD", "OPTIONS"})
+_LOOKUPS_SENT_AS_POST: Final = (":fetchPredictOperation",)
 _STATUSES_THE_SDK_RETRIES: Final = frozenset({408, 409, 429})
 _REQUEST_TIMEOUT: Final = 408
 _GATEWAY_TIMEOUT: Final = 504
 _LONGEST_CAUSE_CHAIN: Final = 10
+
+
+class CreatedButUnreadable(BaseLLMException):
+    pass
+
+
 _WIRE_FAILURES: Final = (httpx.TransportError, httpx.HTTPStatusError, openai.APIStatusError)
+_LITELLM_WRAPPERS: Final = (openai.APIError, BaseLLMException)
+_ERRORS_LITELLM_WRAPS_IMPLICITLY: Final = (BaseLLMException, Timeout, httpx.TransportError, httpx.HTTPStatusError)
 
 
 def _cannot_have_created(error: openai.APIError) -> bool:
@@ -165,9 +181,9 @@ def _answer_says_it_may_exist(response: httpx.Response) -> bool:
 def _error_it_wraps(error: BaseException) -> BaseException | None:
     if error.__cause__ is not None:
         return error.__cause__
-    if isinstance(error, litellm.Timeout) and isinstance(error.__context__, httpx.TimeoutException):
-        return error.__context__
-    return None
+    if error.__suppress_context__ or not isinstance(error, _LITELLM_WRAPPERS):
+        return None
+    return error.__context__ if isinstance(error.__context__, _ERRORS_LITELLM_WRAPS_IMPLICITLY) else None
 
 
 def _cause_chain(error: BaseException | None, links_left: int = _LONGEST_CAUSE_CHAIN) -> tuple[BaseException, ...]:
@@ -197,12 +213,41 @@ def _failed_on_a_read(failure: BaseException) -> bool:
     if not isinstance(failure, _WIRE_FAILURES):
         return False
     request: Final = _request_it_sent(failure)
-    return request is not None and request.method in _METHODS_THAT_CREATE_NOTHING
+    return request is not None and (
+        request.method in _METHODS_THAT_CREATE_NOTHING or request.url.path.endswith(_LOOKUPS_SENT_AS_POST)
+    )
+
+
+CreatedResource: TypeAlias = Literal["file", "batch", "video", "character", "container"]
+
+NON_IDEMPOTENT_CREATES: Final[Mapping[str, CreatedResource]] = MappingProxyType(
+    {
+        "acreate_file": "file",
+        "acreate_batch": "batch",
+        "avideo_generation": "video",
+        "avideo_remix": "video",
+        "avideo_edit": "video",
+        "avideo_extension": "video",
+        "avideo_create_character": "character",
+        "acreate_container": "container",
+    }
+)
+
+
+def read_create_answer(read: Callable[[], _CreatedT]) -> _CreatedT:
+    try:
+        return read()
+    except (BaseLLMException, openai.APIError):
+        raise
+    except Exception as failure:
+        raise CreatedButUnreadable(
+            status_code=502, message=f"The provider accepted the create, but its answer could not be read: {failure}"
+        ) from failure
 
 
 def create_may_already_exist(error: BaseException) -> bool:
     chain: Final = _cause_chain(error)
-    if any(isinstance(link, CreatedOnSomeDeployments) for link in chain):
+    if any(isinstance(link, (CreatedOnSomeDeployments, CreatedButUnreadable)) for link in chain):
         return True
     wire_failures: Final = tuple(link for link in chain if isinstance(link, _WIRE_FAILURES))
     if wire_failures and _failed_on_a_read(wire_failures[-1]):
@@ -304,6 +349,7 @@ class OpenAIHTTPClient(httpx.Client):
             limits=_OPENAI_HTTPX_CONNECTION_LIMITS,
             follow_redirects=True,
             headers=ACCEPT_ENCODING_HEADER,
+            event_hooks=first_output_deadline_hooks(),
         )
 
     def __del__(self) -> None:
@@ -380,6 +426,10 @@ class RelayOnlyBodyOpenAIError(OpenAIError, RelayOnlyBodyLLMException):
     pass
 
 
+class OpenAIRejectedResendError(OpenAIError):
+    """The provider answered 422 again after the drop_params resend, so the request itself is invalid."""
+
+
 def upstream_error_response(error: Exception) -> httpx.Response | None:
     if not isinstance(error, (openai.APIStatusError, httpx.HTTPStatusError)):
         return None
@@ -405,7 +455,7 @@ def drop_params_from_unprocessable_entity_error(
     drop_params_gated: bool,
 ) -> dict[str, object]:
     """Return a copy of ``data`` without the params a 422 response names as invalid."""
-    invalid_params: Final[list[str]] = []
+    invalid_params: Final[list[object]] = []  # mutable-ok: collected from error response details
     if isinstance(e, httpx.HTTPStatusError):
         error_json: Final = decoded_json_object(_DECODED_JSON.validate_python(e.response.json()))
         error_message: Final = error_json.get("error", {})
@@ -431,14 +481,23 @@ def drop_params_from_unprocessable_entity_error(
                 ):
                     invalid_params.append(error_dict["loc"][1])
 
+    dropped_params: Final = [param for param in invalid_params if isinstance(param, str) and param in data]
     new_data: Final = {k: v for k, v in data.items() if k not in invalid_params}
     warn_dropped_reasoning_params(
-        invalid_params,
+        dropped_params,
         data,
         model,
         "the provider answered 422 naming it an invalid param.",
         drop_params_gated=drop_params_gated,
     )
+    dropped_non_reasoning: Final = [param for param in dropped_params if param not in REASONING_PARAMS]
+    if dropped_non_reasoning:
+        verbose_logger.warning(
+            "Dropping %s for model=%r%s because the provider answered 422 naming them invalid params.",
+            ", ".join(dropped_non_reasoning),
+            model,
+            " (drop_params=True)" if drop_params_gated else "",
+        )
 
     return new_data
 
@@ -604,6 +663,7 @@ class BaseOpenAILLM:
             "max_retries",
             "organization",
             "api_base",
+            "keepalive_timeout",
             "workload_identity_config",
         )
         openai_client_fields: Final = (
@@ -630,6 +690,7 @@ class BaseOpenAILLM:
     @staticmethod
     def _get_async_http_client(
         shared_session: Optional["ClientSession"] = None,
+        keepalive_timeout: float | None = None,
     ) -> httpx.AsyncClient | DefaultAsyncHttpxClient | None:
         if litellm.aclient_session is not None:
             return litellm.aclient_session
@@ -641,18 +702,28 @@ class BaseOpenAILLM:
 
         # Get unified SSL configuration
         ssl_config: Final = get_ssl_configuration()
+        use_http2: Final = http2_enabled()
+        replaces_aiohttp: Final = use_http2 and AsyncHTTPHandler.should_use_aiohttp_transport()
+        normalized_keepalive: Final = normalize_keepalive_timeout(keepalive_timeout)
+        limits: Final = build_httpx_limits(replaces_aiohttp=replaces_aiohttp, keepalive_timeout=normalized_keepalive)
         transport: Final = AsyncHTTPHandler.create_async_transport(
             ssl_context=(ssl_config if isinstance(ssl_config, ssl.SSLContext) else None),
             ssl_verify=ssl_config if isinstance(ssl_config, bool) else None,
             shared_session=shared_session,
+            http2=use_http2,
+            limits=limits,
+            keepalive_timeout=normalized_keepalive,
         )
 
         return httpx.AsyncClient(
             verify=ssl_config,
             transport=transport,
-            mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(transport, verify=ssl_config, cert=None),
+            mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(
+                transport, verify=ssl_config, cert=None, http2=use_http2, limits=limits
+            ),
+            limits=limits,
             follow_redirects=True,
-            http2=http2_enabled(),
+            http2=use_http2,
             headers=ACCEPT_ENCODING_HEADER,
         )
 
@@ -660,8 +731,9 @@ class BaseOpenAILLM:
     def get_async_http_client(
         cls,
         shared_session: Optional["ClientSession"] = None,
+        keepalive_timeout: float | None = None,
     ) -> httpx.AsyncClient | None:
-        return cls._get_async_http_client(shared_session)
+        return cls._get_async_http_client(shared_session, keepalive_timeout)
 
     @staticmethod
     def _get_sync_http_client() -> httpx.Client | DefaultHttpxClient | None:
@@ -684,6 +756,7 @@ class BaseOpenAILLM:
             follow_redirects=True,
             http2=use_http2,
             headers=ACCEPT_ENCODING_HEADER,
+            event_hooks=first_output_deadline_hooks(),
         )
 
     @classmethod
@@ -697,23 +770,52 @@ class OpenAICredentials(NamedTuple):
     organization: str | None
 
 
-def get_openai_credentials(
-    api_base: str | None = None,
-    api_key: str | None = None,
-    organization: str | None = None,
-) -> OpenAICredentials:
-    """Resolve OpenAI credentials from params, litellm globals, and env vars."""
-    resolved_api_base: Final = (
+def resolve_openai_compatible_api_base(api_base: str | None) -> str:
+    return (
         api_base
         or litellm.api_base
         or os.getenv("OPENAI_BASE_URL")
         or os.getenv("OPENAI_API_BASE")
         or "https://api.openai.com/v1"
     )
+
+
+def resolve_openai_compatible_api_key(
+    api_key: str | None,
+    custom_llm_provider: str | None,
+    api_base: str | None = None,
+    read_openai_key: Callable[[str], str | None] = os.getenv,
+) -> str | None:
+    own_api_key: Final = api_key or litellm.api_key
+    if custom_llm_provider == "hosted_vllm" and (api_base or litellm.api_base):
+        return own_api_key or get_secret_str("HOSTED_VLLM_API_KEY") or "fake-api-key"
+    if accepts_openai_key(custom_llm_provider) or custom_llm_provider == "hosted_vllm":
+        return own_api_key or litellm.openai_key or read_openai_key("OPENAI_API_KEY")
+    return own_api_key
+
+
+def get_openai_credentials(
+    api_base: str | None = None,
+    api_key: str | None = None,
+    organization: str | None = None,
+    custom_llm_provider: str | None = None,
+) -> OpenAICredentials:
+    """Resolve OpenAI credentials from params, litellm globals, and env vars."""
+    resolved_api_base: Final = resolve_openai_compatible_api_base(api_base)
     resolved_organization = organization or litellm.organization or os.getenv("OPENAI_ORGANIZATION", None) or None
-    resolved_api_key: Final = api_key or litellm.api_key or litellm.openai_key or os.getenv("OPENAI_API_KEY")
+    resolved_api_key: Final = resolve_openai_compatible_api_key(api_key, custom_llm_provider, api_base)
     return OpenAICredentials(
         api_base=resolved_api_base,
         api_key=resolved_api_key,
         organization=resolved_organization,
+    )
+
+
+def rejected_resend_error(error: openai.UnprocessableEntityError) -> OpenAIRejectedResendError:
+    return OpenAIRejectedResendError(
+        status_code=error.status_code,
+        message=error.message,
+        response=upstream_error_response(error),
+        headers=error.response.headers,
+        body=error.body,
     )

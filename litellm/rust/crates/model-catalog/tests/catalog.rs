@@ -57,7 +57,6 @@ fn error_text(document: Value) -> Vec<String> {
 
 #[rstest]
 #[case::decisions("decisions", Mode::Decisions)]
-#[case::legacy_evaluation("evaluation", Mode::Evaluation)]
 #[case::three_d_generation("3d_generation", Mode::ThreeDGeneration)]
 fn parses_modes(#[case] mode: &str, #[case] expected: Mode) {
     let catalog = catalog(json!({"Test": {"litellm_provider": "test", "mode": mode}}));

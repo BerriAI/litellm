@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { MultiSelect } from "@/components/shared/MultiSelect";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { SimpleTooltip } from "@/components/ui/tooltip";
@@ -18,6 +19,7 @@ import {
   CLEARED_ON_INVALIDATION,
   isHeldOAuthTokenStale,
   preservedAdminCredentials,
+  preservedFormCredentials,
   preservedDeclaredAppCredentials,
   withoutMintedTokenCredentials,
   OAUTH_FLOW,
@@ -54,8 +56,10 @@ import EnvVarsSection from "./EnvVarsSection";
 import { validateMCPServerUrl, validateMCPServerName, normalizeToolOverrideMap } from "./utils";
 import { AUTH_TYPES_REQUIRING_AUTH_VALUE } from "./createServerPayload";
 import { EditServerFormValues, buildEditServerPayload, editPayloadErrorMessage } from "./editServerPayload";
+import { buildPartialViewPayload } from "./editServerChanges";
 import { DUPLICATE_IDENTIFIER_MESSAGE_KEY, findDuplicateMcpServer, mcpSubmitErrorReason } from "./duplicateServerCheck";
 import { toast } from "@/lib/toast";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { getEditToolPreview } from "./editToolPreview";
 import { useMcpOAuthFlow, type McpDcrCredentials } from "@/hooks/useMcpOAuthFlow";
 import {
@@ -70,8 +74,10 @@ import { useMcpFormSchema } from "./schema";
 import { requiredRule, validatorRules } from "@/components/common_components/formRules";
 import {
   allFieldsValue,
+  editedPaths,
   mountedPaths,
   resetFields,
+  savedMountedValues,
   setFieldsValue,
   singleBranchChange,
   useMountedValues,
@@ -90,6 +96,8 @@ import { codeSamples } from "@/i18n/untranslated/codeSamples";
 
 interface MCPServerEditProps {
   mcpServer: MCPServer;
+  /** Some settings in `mcpServer` are hidden, shortened or missing, so a save sends only the edited fields. */
+  showsPartialView?: boolean;
   accessToken: string | null;
   userID?: string | null;
   onCancel: () => void;
@@ -101,8 +109,19 @@ interface MCPServerEditProps {
 
 export const EDIT_OAUTH_UI_STATE_KEY = "litellm-mcp-oauth-edit-state";
 
+// After the OAuth redirect, a draft is a set of edits to the server it was opened from, not to today's.
+const openedFrom = (latest: MCPServer): MCPServer => {
+  try {
+    const draft = JSON.parse(getSecureItem(EDIT_OAUTH_UI_STATE_KEY) || "null");
+    return (draft?.serverId === latest.server_id && draft.opened) || latest;
+  } catch {
+    return latest;
+  }
+};
+
 const MCPServerEdit: React.FC<MCPServerEditProps> = ({
-  mcpServer,
+  mcpServer: latest,
+  showsPartialView = false,
   accessToken,
   userID,
   onCancel,
@@ -112,6 +131,10 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
   stdioEnabled = true,
 }) => {
   const { t } = useTranslation();
+  // A refetch behind an open form must not turn someone else's change into one of ours.
+  const [opened] = useState(() => (showsPartialView ? openedFrom(latest) : latest));
+  const mcpServer = showsPartialView ? opened : latest;
+  const controlPlane = useControlPlane();
   const authTypeItems = mcpAuthTypeItems(t);
   const initialValues = React.useMemo(() => mapMcpEditDefaults(mcpServer), [mcpServer]);
   const { schema, registerValidation } = useMcpFormSchema();
@@ -133,6 +156,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
   const [toolNameToDescription, setToolNameToDescription] = useState<Record<string, string>>({});
   const [pendingRestoredValues, setPendingRestoredValues] = useState<Record<string, any> | null>(null);
   const [logoUrl, setLogoUrl] = useState<string | undefined>(mcpServer.mcp_info?.logo_url || undefined);
+  const [logoPending, setLogoPending] = useState(false);
   const authType = mountedValues.auth_type as string | undefined;
   const transportType = mountedValues.transport as string | undefined;
   const isStdioTransport = transportType === "stdio";
@@ -184,6 +208,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
           allowedTools,
           hasToolAllowlistInteraction,
           aliasManuallyEdited,
+          ...(showsPartialView && { opened }),
         }),
       );
     } catch (err) {
@@ -271,7 +296,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
       dcrClientRef.current = registeredClient?.dcr_server_url ? registeredClient : null;
       const current = (allFieldsValue(form).credentials as Record<string, unknown> | undefined) ?? {};
       const nextCredentials = {
-        ...(preservedAdminCredentials(current) ?? {}),
+        ...(preservedFormCredentials(current) ?? {}),
         ...(current.scopes !== undefined && { scopes: current.scopes }),
         access_token: token.access_token,
         ...(token.refresh_token && { refresh_token: token.refresh_token }),
@@ -287,7 +312,8 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
       toast.success(t("mcpServers.serverEdit.toasts.oauthAuthorized"));
     },
     onBeforeRedirect: persistEditUiState,
-    flowSource: "edit",
+    // Under another form's name, a sign-in started before the view became partial is not picked up here.
+    flowSource: showsPartialView ? "edit-partial-view" : "edit",
   });
 
   // antd applies `initialValues` only at first mount. When the server loads after
@@ -349,6 +375,8 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
       // The saved server may still be loading on the first render after the redirect.
       // Consume this snapshot only after the matching server can restore it.
       window.sessionStorage.removeItem(EDIT_OAUTH_UI_STATE_KEY);
+      // A draft without `opened` holds the whole server's values, which a partial view must not write back.
+      if (showsPartialView && !parsed.opened) return;
       if (parsed.formValues) {
         // Rebuild credentials from the declared app in EITHER the loaded server or the saved snapshot,
         // then strip minted token material. Merging the two (server under snapshot) before stripping is
@@ -385,7 +413,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
       console.error("Failed to restore MCP edit state", err);
       window.sessionStorage.removeItem(EDIT_OAUTH_UI_STATE_KEY);
     }
-  }, [form, mcpServer]);
+  }, [form, mcpServer, showsPartialView]);
 
   useEffect(() => {
     if (!pendingRestoredValues) {
@@ -413,7 +441,10 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
     }
   }, [mcpServer]);
 
-  const toolPreview = getEditToolPreview(allFieldsValue(form), initialValues, t);
+  // Previewing an edit would call the URL in the form, which in a partial view may be only its host.
+  const toolPreview = showsPartialView
+    ? ({ kind: "saved" } as const)
+    : getEditToolPreview(allFieldsValue(form), initialValues, t);
   const toolPreviewKey = JSON.stringify(toolPreview);
 
   useEffect(() => {
@@ -422,7 +453,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
     setTools([]);
     setToolsError(null);
     setIsLoadingTools(false);
-    if (!accessToken || !mcpServer.server_id) return;
+    if (controlPlane || !accessToken || !mcpServer.server_id) return;
     if (toolPreview.kind === "incomplete") {
       setToolsError(toolPreview.message ?? t("mcpServers.serverEdit.tools.incompleteSettings"));
       return;
@@ -438,7 +469,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
       clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mcpServer, accessToken, userID, oauthTokenResponse?.access_token, toolPreviewKey]);
+  }, [mcpServer, accessToken, controlPlane, userID, oauthTokenResponse?.access_token, toolPreviewKey]);
 
   // Invalidate a token authorized in this edit session once any mint-relevant field diverges from the
   // identity it was minted against (url, auth_type, oauth_flow_type, client creds/scopes, or the
@@ -460,7 +491,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
     resetOAuthFlow();
     // The admin-typed app is upstream-scoped config, not minted material, so it survives every
     // invalidation; only the held token is discarded. Token-shaped keys are excluded by the filter.
-    const keptAdminCredentials = preservedAdminCredentials(allFieldsValue(form).credentials);
+    const keptAdminCredentials = preservedFormCredentials(allFieldsValue(form).credentials);
     resetFields(form, [...CLEARED_ON_INVALIDATION], initialValues as MountedFormValues);
     if (keptAdminCredentials) {
       setFieldsValue(form, { credentials: keptAdminCredentials });
@@ -583,7 +614,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
         setTools([]);
         setToolsError(
           isBrowserHeldTokenMode
-            ? t("mcpServers.serverEdit.tools.authorizeUpstream")
+            ? t(`mcpServers.serverEdit.${showsPartialView ? "authorizeElsewhere" : "tools.authorizeUpstream"}`)
             : t("mcpServers.serverEdit.tools.authenticateInToolsTab"),
         );
         return;
@@ -683,6 +714,13 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
 
   const isOAuthPending = ["authorizing", "exchanging"].includes(oauthStatus);
 
+  // A partial view holds a shortened URL and hidden headers, so it offers no sign-in.
+  const oauthFlow = showsPartialView
+    ? undefined
+    : { startOAuthFlow, status: oauthStatus, error: oauthError, tokenResponse: oauthTokenResponse };
+  const hasSignIn = (isOAuthAuthType && !isM2MFlow) || isClientForwardedTokenMode(authType);
+  const saysWhoCanAuthorize = showsPartialView && !isStdioTransport && hasSignIn;
+
   const handleCancel = () => {
     window.sessionStorage.removeItem(EDIT_OAUTH_UI_STATE_KEY);
     resetOAuthFlow();
@@ -690,9 +728,16 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
   };
 
   const submitForm = async () => {
-    if (isOAuthPending) return;
-    const isValid = await form.trigger(mountedPaths(registry) as string[]);
+    if (isOAuthPending || logoPending) return;
+    const isSameSession = captureProxySession();
+    // A hidden or shortened value would fail a check the saved one passed.
+    const paths = showsPartialView ? editedPaths(registry, form, initialValues) : mountedPaths(registry);
+    const isValid = await form.trigger(paths as string[]);
     if (!isValid) {
+      return;
+    }
+    if (!isSameSession()) {
+      toast.error(t("controlPlane.dataplaneChanged"));
       return;
     }
     await handleSave(projectMountedValues(registry, form.getValues) as unknown as EditServerFormValues);
@@ -700,6 +745,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
 
   const handleSave = async (values: EditServerFormValues) => {
     if (!accessToken) return;
+    const isSameSession = captureProxySession();
     const duplicate = findDuplicateMcpServer(
       existingServers,
       values.server_name || mcpServer.server_name,
@@ -724,20 +770,31 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
         toolNameToDescription,
         removeStoredApp,
       };
-      const built = buildEditServerPayload(values, uiState);
-      if (built.kind !== "ok") {
+      const built = showsPartialView
+        ? buildPartialViewPayload(values, savedMountedValues(registry, initialValues), uiState, latest)
+        : buildEditServerPayload(values, uiState);
+      if (built.kind === "conflict") {
+        toast.error(t("mcpServers.serverEdit.toasts.conflict"));
+        return;
+      }
+      if (built.kind === "hidden_value") {
+        toast.error(t("mcpServers.serverEdit.toasts.hiddenValue", { names: built.names }));
+        return;
+      }
+      const nothingToSave = built.kind === "unchanged";
+      if (!nothingToSave && built.kind !== "ok") {
         toast.fromError(editPayloadErrorMessage(built, t));
         return;
       }
-      const payload = built.payload;
 
-      const updated = await updateMCPServer(accessToken, payload);
+      const updated = nothingToSave ? mcpServer : await updateMCPServer(accessToken, built.payload);
 
       // Persist the token staged via "Authorize & Fetch" (mirrors the create flow's
       // commit-on-submit): OBO writes the per-user token to the DB; legacy passthrough and the
       // client-forwarded modes (true_passthrough / oauth_delegate) keep it in sessionStorage and
       // never in the server row. M2M/static auth resolve server-side and need neither.
       if (oauthTokenResponse?.access_token) {
+        if (!isSameSession()) throw new Error(t("controlPlane.dataplaneChanged"));
         const oauthMode = getMcpOAuthMode({
           auth_type: values.auth_type,
           oauth2_flow: isM2MFlow ? MCP_OAUTH2_FLOW_M2M : null,
@@ -772,7 +829,8 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
         }
       }
 
-      toast.success(t("mcpServers.serverEdit.toasts.updated"));
+      if (nothingToSave && !oauthTokenResponse) toast.info(t("mcpServers.serverEdit.toasts.noChanges"));
+      else toast.success(t("mcpServers.serverEdit.toasts.updated"));
       setAppMayNotMatchUpstream(false);
       onSuccess(updated);
     } catch (error: any) {
@@ -843,7 +901,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
                     />
                   )}
                 </MountedFormField>
-                <MCPLogoSelector value={logoUrl} onChange={setLogoUrl} />
+                <MCPLogoSelector value={logoUrl} onChange={setLogoUrl} onPendingChange={setLogoPending} />
                 <MountedFormField
                   label={t("mcpServers.serverEdit.fields.transport")}
                   name="transport"
@@ -987,12 +1045,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
                     <TruePassthroughWarning authType={authType} />
                     <PassthroughAuthorizeSection
                       authType={authType}
-                      oauthFlow={{
-                        startOAuthFlow,
-                        status: oauthStatus,
-                        error: oauthError,
-                        tokenResponse: oauthTokenResponse,
-                      }}
+                      oauthFlow={oauthFlow}
                       isEditing
                       savedAuthType={mcpServer.auth_type}
                       removeStoredApp={removeStoredApp}
@@ -1094,17 +1147,12 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
                         <AlertDescription>{t("mcpServers.serverEdit.missingOAuthFlow.description")}</AlertDescription>
                       </Alert>
                     )}
-                    <OAuthFormFields
-                      isM2M={isM2MFlow}
-                      isEditing
-                      oauthFlow={{
-                        startOAuthFlow,
-                        status: oauthStatus,
-                        error: oauthError,
-                        tokenResponse: oauthTokenResponse,
-                      }}
-                    />
+                    <OAuthFormFields isM2M={isM2MFlow} isEditing oauthFlow={oauthFlow} />
                   </>
+                )}
+
+                {saysWhoCanAuthorize && (
+                  <p className="text-sm text-muted-foreground">{t("mcpServers.serverEdit.authorizeElsewhere")}</p>
                 )}
 
                 {!isStdioTransport && isTokenExchangeAuthType && <TokenExchangeFormFields isEditing />}
@@ -1316,7 +1364,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
                   <Button variant="outline" onClick={handleCancel}>
                     {t("mcpServers.serverEdit.actions.cancel")}
                   </Button>
-                  <Button type="submit" disabled={isOAuthPending}>
+                  <Button type="submit" disabled={isOAuthPending || logoPending}>
                     {t("mcpServers.serverEdit.actions.save")}
                   </Button>
                 </div>
@@ -1333,7 +1381,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
               <Button variant="outline" onClick={handleCancel}>
                 {t("mcpServers.serverEdit.actions.cancel")}
               </Button>
-              <Button onClick={() => void submitForm()} disabled={isOAuthPending}>
+              <Button onClick={() => void submitForm()} disabled={isOAuthPending || logoPending}>
                 {t("mcpServers.serverEdit.actions.save")}
               </Button>
             </div>

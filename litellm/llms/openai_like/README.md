@@ -79,6 +79,9 @@ That's it! The provider will be automatically loaded and available.
     // {"type": "web_search"} tool next to the request's function tools
     // web_search_sources_as_annotations turns each message.web_search source
     // the answer cites as [n] or [n](url) into a url_citation annotation
+    // rejects_native_responses_websocket marks a /v1/responses provider that
+    // refuses OpenAI's native WebSocket handshake, so a Responses WebSocket
+    // session runs through LiteLLM's HTTP bridge instead
     "special_handling": {
       "convert_content_list_to_string": true
     },

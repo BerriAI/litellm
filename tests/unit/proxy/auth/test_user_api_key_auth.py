@@ -6,9 +6,11 @@ import contextlib
 import json
 import logging
 import time
+import uuid
 import warnings
 from typing import Dict, Final, List, Mapping, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs
 
 import httpx
 import jwt
@@ -446,6 +448,73 @@ def _serve_jwks(monkeypatch: pytest.MonkeyPatch, litellm_jwtauth: LiteLLM_JWTAut
 
 
 @pytest.mark.asyncio
+async def test_configured_authorization_jwt_reaches_copilot_token_exchange(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.llms.microsoft_365_copilot.chat.handler import completion
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from litellm.types.utils import ModelResponse
+
+    server: Final = litellm.proxy.proxy_server
+    _serve_jwks(monkeypatch, LiteLLM_JWTAuth(admin_jwt_scope="proxy-admin", admin_allowed_routes=["openai_routes"]))
+    settings: Final = {"enable_jwt_auth": True, "litellm_key_header_name": "Authorization"}
+    monkeypatch.setattr(server, "general_settings", settings)
+    token: Final = _signed_jwt({"sub": "copilot-caller", "scope": "proxy-admin"})
+    request: Final = StarletteRequest(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [(b"authorization", f"Bearer {token}".encode())],
+        }
+    )
+    auth: Final = await user_api_key_auth_builder(
+        request=request,
+        api_key=None,
+        azure_api_key_header="",
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        request_data={},
+    )
+    assert auth_module.is_iap_authenticated(request)
+    data: Final = await add_litellm_data_to_request(
+        data={"model": "copilot", "messages": []},
+        request=request,
+        user_api_key_dict=auth,
+        proxy_config=server.proxy_config,
+        general_settings=settings,
+    )
+    graph_token: Final = uuid.uuid4().hex
+
+    def upstream(call: httpx.Request) -> httpx.Response:
+        if call.url.host == "idp.example":
+            assert parse_qs(call.content.decode())["assertion"] == [token]
+            return httpx.Response(200, json={"access_token": graph_token, "expires_in": 3600})
+        assert call.headers["authorization"] == f"Bearer {graph_token}"
+        if call.url.path == "/beta/copilot/conversations":
+            return httpx.Response(201, json={"id": "test-conversation"})
+        return httpx.Response(200, json={"messages": [{"text": "Copilot reply"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(upstream)) as client:
+        response: Final = completion(
+            model="microsoft_365_copilot/chat",
+            messages=[{"role": "user", "content": "Hello"}],
+            api_key=None,
+            litellm_params={
+                "token_exchange_endpoint": "https://idp.example/token",
+                "token_exchange_profile": "jwt_bearer_obo",
+                "client_id": "integration-client",
+                "client_secret": uuid.uuid4().hex,
+            },
+            optional_params={},
+            secret_fields=data["secret_fields"],
+            client=HTTPHandler(client=client),
+        )
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "Copilot reply"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("team_source", ("claim", "header", "alias"))
 async def test_unknown_jwt_team_returns_generic_auth_error(
     monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, team_source: str
@@ -670,6 +739,54 @@ async def test_user_access_group_rules_are_enforced_at_central_authorization(
             await _authorize_authenticated_request(
                 principal, request, {"model": model}, "/chat/completions", "synthetic", force_virtual_key_checks=True
             )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule_matches", (True, False))
+async def test_access_group_rule_grants_keep_the_team_aliases_of_an_identity_without_a_key(
+    monkeypatch: pytest.MonkeyPatch, rule_matches: bool
+) -> None:
+    server: Final = litellm.proxy.proxy_server
+    cache: Final = UserApiKeyCache()
+    group: Final = LiteLLM_AccessGroupTable(
+        access_group_id="science-id", access_group_name="science", access_model_names=["model-x"]
+    )
+    cache.set_cache(AuthObject.access_group_rule_name("science"), group, model_type=LiteLLM_AccessGroupTable)
+    cache.set_cache(AuthObject.access_group("science-id"), group, model_type=LiteLLM_AccessGroupTable)
+    cache.set_cache(AuthObject.user("science"), LiteLLM_UserTable(user_id="science"), model_type=LiteLLM_UserTable)
+    monkeypatch.setattr(
+        server,
+        "general_settings",
+        {
+            "access_group_rules": [
+                {"attribute": "user_id", "equals": "science" if rule_matches else "other", "access_group": "science"}
+            ]
+        },
+    )
+    monkeypatch.setattr(server, "user_api_key_cache", cache)
+    monkeypatch.setattr(server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(
+        server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {"model_name": name, "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "test-api-key"}}
+                for name in ("model-x", "model-a")
+            ]
+        ),
+    )
+    monkeypatch.setattr(server, "user_custom_auth", None)
+    principal: Final = UserAPIKeyAuth(
+        user_id="science", team_id="team-1", team_models=["model-x"], team_model_aliases={"team-alias": "model-a"}
+    )
+    request: Final = StarletteRequest({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []})
+
+    assert (
+        await _authorize_authenticated_request(
+            principal, request, {"model": "team-alias"}, "/chat/completions", "synthetic"
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -1051,6 +1168,43 @@ async def test_user_api_key_auth_fails_with_prohibited_params(prohibited_param):
     assert "is not allowed in request body" in error_message
 
 
+async def _authenticate_with_body(body: Mapping[str, object]) -> UserAPIKeyAuth:
+    from fastapi import Request
+
+    setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    request: Final = Request(scope={"type": "http", "method": "POST", "path": "/chat/completions", "headers": []})
+    request._url = URL(url="/chat/completions")
+
+    async def return_body() -> bytes:
+        return bytes(json.dumps(body), "utf-8")
+
+    request.body = return_body
+    return await user_api_key_auth(request=request, api_key="Bearer " + MASTER_KEY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routing", [{"model": "sap/gpt-4o"}, {"model": "model-a"}, {"model": None}, {}])
+async def test_user_api_key_auth_refuses_a_service_key_document_in_the_body_api_key(
+    routing: Mapping[str, object],
+) -> None:
+    from litellm.proxy._types import ProxyException
+
+    document: Final = json.dumps({"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"})
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _authenticate_with_body({**routing, "api_key": document})
+
+    assert exc_info.value.code == "401"
+    assert "api_key is not allowed in request body" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_user_api_key_auth_accepts_a_plain_key_in_the_body_api_key() -> None:
+    result: Final = await _authenticate_with_body({"model": "sap-grp", "api_key": "PLAIN_KEY_STUB"})
+
+    assert result.user_role == LitellmUserRoles.PROXY_ADMIN
+
+
 @pytest.mark.asyncio()
 @pytest.mark.parametrize(
     "route, should_raise_error",
@@ -1294,6 +1448,20 @@ def test_get_api_key_from_custom_header_different_casing():
 
 
 @pytest.mark.parametrize(
+    ("enable_jwt_auth", "is_jwt", "accepted"), [(True, True, True), (False, True, False), (True, False, False)]
+)
+def test_custom_auth_header_accepts_only_raw_jwts_and_only_with_jwt_auth(
+    enable_jwt_auth: bool, is_jwt: bool, accepted: bool
+) -> None:
+    value: Final = jwt.encode({"sub": "caller"}, JWT_SIGNING_KEY, algorithm="RS256") if is_jwt else "raw-key"
+    request: Final = StarletteRequest({"type": "http", "headers": [(b"x-iap-assertion", value.encode())]})
+
+    assert get_api_key_from_custom_header(request, "X-Iap-Assertion", jwt_auth_enabled=enable_jwt_auth) == (
+        value if accepted else ""
+    )
+
+
+@pytest.mark.parametrize(
     "user_role, auth_user_id, requested_user_id, expected_result",
     [
         (LitellmUserRoles.PROXY_ADMIN, "1234", None, True),
@@ -1314,22 +1482,6 @@ def test_allowed_route_inside_route(user_role, auth_user_id, requested_user_id, 
         )
         == expected_result
     )
-
-
-def test_read_request_body():
-    from fastapi import Request
-
-    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
-
-    payload = "()" * 1000000
-    request = Request(scope={"type": "http"})
-
-    async def return_body():
-        return payload
-
-    request.body = return_body
-    result = read_request_body(request)
-    assert result is not None
 
 
 @pytest.mark.asyncio
@@ -1684,6 +1836,25 @@ async def test_auth_object_role_for_user_with_null_stored_role(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [2, None])
+async def test_auth_object_carries_the_key_owners_parallel_request_cap(cap: int | None) -> None:
+    from datetime import datetime
+
+    from litellm.proxy.auth.user_api_key_auth import return_user_api_key_auth_obj
+
+    auth_obj: Final = await return_user_api_key_auth_obj(
+        user_obj=LiteLLM_UserTable(user_id="1234", user_role="internal_user", max_parallel_requests=cap),
+        api_key="test-api-key",
+        parent_otel_span=None,
+        valid_token_dict={"token": "hash", "max_parallel_requests": 7},
+        route="/chat/completions",
+        start_time=datetime.now(),
+    )
+
+    assert (auth_obj.user_max_parallel_requests, auth_obj.max_parallel_requests) == (cap, 7)
+
+
+@pytest.mark.asyncio
 async def test_user_api_key_auth_websocket():
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
 
@@ -1715,7 +1886,9 @@ async def test_user_api_key_auth_websocket():
         assert mock_user_api_key_auth.call_args.kwargs["api_key"] == "Bearer some_api_key"
 
 
-def _websocket_with_authorization(sent: list[Message], authorization: str) -> WebSocket:
+def _websocket_with_authorization(
+    sent: list[Message], authorization: str, client: tuple[str, int] | None = None
+) -> WebSocket:
     async def receive() -> Message:
         return {"type": "websocket.connect"}
 
@@ -1728,10 +1901,147 @@ def _websocket_with_authorization(sent: list[Message], authorization: str) -> We
             "path": "/v1/responses",
             "query_string": b"model=gpt-5.4",
             "headers": [(b"authorization", authorization.encode())],
+            "client": client,
         },
         receive,
         send,
     )
+
+
+@pytest.mark.asyncio
+async def test_websocket_uses_the_configured_proxy_auth_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
+
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "general_settings", {"litellm_key_header_name": "X-Iap-Assertion"}
+    )
+    sent: Final[list[Message]] = []
+    websocket: Final = _websocket_with_authorization(sent, "Basic provider-credential")
+    websocket.scope["headers"].append((b"x-iap-assertion", f"Bearer {MASTER_KEY}".encode()))
+
+    identity: Final = await user_api_key_auth_websocket(websocket)
+
+    assert identity.api_key == LITELLM_PROXY_MASTER_KEY_ALIAS
+    assert sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("origin", "allowed"),
+    [
+        (None, True),
+        ("https://proxy.example.test", True),
+        ("https://allowed.example.test", True),
+        ("https://other.example.test", False),
+        ("http://proxy.example.test", False),
+        ("null", False),
+    ],
+)
+async def test_iap_websocket_only_accepts_same_or_explicitly_allowed_origins(
+    origin: str | None, allowed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
+
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "general_settings",
+        {"enable_jwt_auth": True, "litellm_key_header_name": "x-iap-assertion"},
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "origins", ["*", "https://allowed.example.test"])
+    assertion: Final = jwt.encode({"sub": "iap-user"}, "websocket-test-signing-secret", algorithm="HS256")
+    sent: Final[list[Message]] = []
+    websocket: Final = _websocket_with_authorization(sent, "Basic provider-credential")
+    websocket.scope["scheme"] = "wss"
+    websocket.scope["headers"].extend([(b"host", b"proxy.example.test"), (b"x-iap-assertion", assertion.encode())])
+    if origin is not None:
+        websocket.scope["headers"].append((b"origin", origin.encode()))
+    admission: Final = AsyncMock(return_value=UserAPIKeyAuth(user_id="iap-user"))
+    with patch("litellm.proxy.auth.user_api_key_auth.user_api_key_auth", admission):
+        if allowed:
+            assert (await user_api_key_auth_websocket(websocket)).user_id == "iap-user"
+            admission.assert_awaited_once()
+            assert sent == []
+        else:
+            with pytest.raises(HTTPException) as refused:
+                await user_api_key_auth_websocket(websocket)
+            assert refused.value.status_code == 403
+            assert sent[0]["type"] == "websocket.close"
+            admission.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("coalesced", [False, True])
+async def test_iap_rejects_multiple_assertion_values(coalesced: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.auth.user_api_key_auth import _reject_disallowed_iap_origin, has_iap_jwt
+
+    settings: Final = {"enable_jwt_auth": True, "litellm_key_header_name": "X-Iap-Assertion"}
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", settings)
+    assertion: Final = jwt.encode({"sub": "caller"}, JWT_SIGNING_KEY, algorithm="RS256").encode()
+    values: Final = [b"not-a-jwt, " + assertion] if coalesced else [b"not-a-jwt", assertion]
+    request: Final = FastAPIRequest({
+        "type": "http",
+        "method": "GET",
+        "path": "/user/info",
+        "headers": [(b"x-iap-assertion", value) for value in values],
+    })
+
+    with pytest.raises(HTTPException) as detection:
+        has_iap_jwt(request, settings)
+    assert detection.value.status_code == 401
+    with pytest.raises(HTTPException) as origin:
+        _reject_disallowed_iap_origin(request, settings)
+    assert origin.value.status_code == 401
+    with pytest.raises(ProxyException) as authentication:
+        await user_api_key_auth(request=request, api_key="")
+    assert (authentication.value.code, authentication.value.message) == (
+        "401", "Multiple values for the configured proxy auth header"
+    )
+
+
+@pytest.mark.parametrize(
+    ("configured_url", "trusted_peer", "allowed"),
+    [(True, False, True), (False, True, True), (False, False, False)],
+    ids=["public-url", "trusted-forwarding", "untrusted-forwarding"],
+)
+def test_iap_origin_matches_the_external_tls_endpoint(
+    configured_url: bool, trusted_peer: bool, allowed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from secrets import token_bytes
+
+    from litellm.proxy.auth.user_api_key_auth import _reject_disallowed_iap_origin
+
+    if configured_url:
+        monkeypatch.setenv("PROXY_BASE_URL", "https://proxy.example.test/root")
+    else:
+        monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    settings: Final = {
+        "enable_jwt_auth": True,
+        "litellm_key_header_name": "x-iap-assertion",
+        "use_x_forwarded_for": True,
+        "mcp_trusted_proxy_ranges": ["127.0.0.1/32"],
+    }
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", settings)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "origins", ["*"])
+    assertion: Final = jwt.encode({"sub": "iap-user"}, token_bytes(32), algorithm="HS256")
+    request: Final = FastAPIRequest({
+        "type": "http",
+        "scheme": "http",
+        "path": "/user/info",
+        "client": ("127.0.0.1" if trusted_peer else "192.0.2.10", 4000),
+        "headers": [
+            (b"host", b"internal.example.test"),
+            (b"x-forwarded-proto", b"https"),
+            (b"x-forwarded-host", b"proxy.example.test"),
+            (b"origin", b"https://proxy.example.test"),
+            (b"x-iap-assertion", assertion.encode()),
+        ],
+    })
+    if allowed:
+        _reject_disallowed_iap_origin(request, settings)
+    else:
+        with pytest.raises(HTTPException, match="Invalid Origin header"):
+            _reject_disallowed_iap_origin(request, settings)
 
 
 @pytest.mark.asyncio
@@ -1752,6 +2062,35 @@ async def test_user_api_key_auth_websocket_accepts_a_non_canonical_case_of_the_b
     assert authorized.user_role == LitellmUserRoles.PROXY_ADMIN
     assert authorized.api_key == LITELLM_PROXY_MASTER_KEY_ALIAS
     assert sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("peer", "allowed"), [("192.0.2.9", True), ("198.51.100.9", False)])
+async def test_websocket_checks_the_virtual_keys_ip_allowlist_against_the_peer(
+    monkeypatch: pytest.MonkeyPatch, peer: str, allowed: bool
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
+
+    server: Final = litellm.proxy.proxy_server
+    key: Final = "sk-" + "websocket-allowlist-test"
+    token: Final = hash_token(key)
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(AuthObject.virtual_key(token), UserAPIKeyAuth(token=token, allowed_ips=["192.0.2.0/24"]))
+    monkeypatch.setattr(server, "user_api_key_cache", cache)
+    monkeypatch.setattr(server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "prisma_client", _NoMembershipRowPrisma())
+    sent: Final[list[Message]] = []
+    websocket: Final = _websocket_with_authorization(sent, f"Bearer {key}", client=(peer, 8000))
+
+    if allowed:
+        auth: Final = await user_api_key_auth_websocket(websocket)
+        assert auth.token == token and sent == []
+        return
+    with pytest.raises(HTTPException) as rejected:
+        await user_api_key_auth_websocket(websocket)
+    assert rejected.value.status_code == 403
+    assert "Client IP is not allowed" in rejected.value.detail
 
 
 @pytest.mark.asyncio
@@ -2823,6 +3162,57 @@ async def test_jwt_path_skips_user_model_budget_only_for_zero_spend_mcp_methods(
 
     assert result.user_id == "jwt-user"
     assert user_model_budget_check.await_count == (1 if expect_user_model_budget_check else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type, body",
+    [
+        pytest.param(
+            "Multipart/Form-data; boundary=x",
+            b'{"model": "model-a", "api_base": "http://other-host"}',
+            id="mixed-case-form-label",
+        ),
+        pytest.param(
+            "application/json",
+            '{"model": "model-a", "api_base": "http://other-host"}'.encode("utf-16"),
+            id="utf-16-json",
+        ),
+        pytest.param(
+            "application/x-protobuf",
+            b'{"model": "model-a", "api_base": "http://other-host", "score": NaN}',
+            id="nan-json-under-x-protobuf",
+        ),
+    ],
+)
+async def test_user_api_key_auth_refuses_api_base_however_the_body_is_labelled_or_encoded(
+    content_type: str, body: bytes
+) -> None:
+    from fastapi import Request
+
+    from litellm.proxy._types import ProxyException
+
+    setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    chunks: Final = iter((body,))
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": next(chunks, b""), "more_body": False}
+
+    request: Final = Request(
+        scope={
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/rerank",
+            "headers": [(b"content-type", content_type.encode())],
+            "query_string": b"",
+        },
+        receive=receive,
+    )
+    request._url = URL(url="/v1/rerank")
+
+    with pytest.raises(ProxyException) as exc_info:
+        await user_api_key_auth(request=request, api_key="Bearer " + MASTER_KEY)
+    assert "is not allowed in request body" in exc_info.value.message
 
 
 @pytest.mark.asyncio

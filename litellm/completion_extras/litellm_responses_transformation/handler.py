@@ -5,8 +5,8 @@ Handler for transforming /chat/completions api requests to litellm.responses req
 from collections.abc import AsyncIterable, Coroutine, Iterable, Mapping
 from typing import (
     TYPE_CHECKING,
-    Any,
     Final,
+    TypeAlias,
     Union,
     cast,  # noqa: TID251  # optional_params reaches the bridge as an untyped dict
 )
@@ -18,9 +18,12 @@ from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.types.integrations.custom_logger import CHAT_COMPLETION_AGENTIC_SURFACE
 from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED
 from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.proxy.guardrails.guardrail_hooks.headroom import HEADROOM_REQUEST_CONTEXT_KEY
 
 if TYPE_CHECKING:
-    from litellm import CustomStreamWrapper, LiteLLMLoggingObj, ModelResponse
+    from litellm import LiteLLMLoggingObj, ModelResponse
+
+_PostProcessedStream: TypeAlias = object
 
 
 class ResponsesToCompletionBridgeHandlerInputKwargs(TypedDict):
@@ -167,9 +170,9 @@ class ResponsesToCompletionBridgeHandler:
     def completion(
         self, *args: object, **kwargs: object
     ) -> Union[
-        Coroutine[None, None, Union["ModelResponse", "CustomStreamWrapper"]],
+        Coroutine[None, None, Union["ModelResponse", _PostProcessedStream]],
         "ModelResponse",
-        "CustomStreamWrapper",
+        _PostProcessedStream,
     ]:
         if kwargs.get("acompletion") is True:
             return self.acompletion(**kwargs)
@@ -210,6 +213,8 @@ class ResponsesToCompletionBridgeHandler:
         request_data["model"] = _restore_routing_prefix(model, custom_llm_provider)
         if kwargs.get("cache") is not None:
             request_data["cache"] = kwargs["cache"]
+        if kwargs.get(HEADROOM_REQUEST_CONTEXT_KEY) is not None:
+            request_data[HEADROOM_REQUEST_CONTEXT_KEY] = kwargs[HEADROOM_REQUEST_CONTEXT_KEY]
         result: Final = responses(**request_data, **PROMPT_MANAGEMENT_APPLIED)
 
         from litellm.types.utils import ModelResponse
@@ -287,7 +292,7 @@ class ResponsesToCompletionBridgeHandler:
             )
             return self._apply_post_stream_processing(streamwrapper, model, custom_llm_provider)
 
-    async def acompletion(self, *args: object, **kwargs: object) -> Union["ModelResponse", "CustomStreamWrapper"]:
+    async def acompletion(self, *args: object, **kwargs: object) -> Union["ModelResponse", _PostProcessedStream]:
         from litellm import aresponses
         from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 
@@ -326,6 +331,8 @@ class ResponsesToCompletionBridgeHandler:
         request_data["model"] = _restore_routing_prefix(model, custom_llm_provider)
         if kwargs.get("cache") is not None:
             request_data["cache"] = kwargs["cache"]
+        if kwargs.get(HEADROOM_REQUEST_CONTEXT_KEY) is not None:
+            request_data[HEADROOM_REQUEST_CONTEXT_KEY] = kwargs[HEADROOM_REQUEST_CONTEXT_KEY]
         result: Final = await aresponses(
             **request_data,
             **PROMPT_MANAGEMENT_APPLIED,
@@ -415,7 +422,7 @@ class ResponsesToCompletionBridgeHandler:
         custom_llm_provider: str,
         logging_obj: "LiteLLMLoggingObj",
         json_mode: bool | None,
-    ) -> "CustomStreamWrapper":
+    ) -> _PostProcessedStream:
         from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
         from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 
@@ -435,10 +442,10 @@ class ResponsesToCompletionBridgeHandler:
 
     @staticmethod
     def _apply_post_stream_processing(
-        stream: "CustomStreamWrapper",
+        stream: object,
         model: str,
         custom_llm_provider: str,
-    ) -> Any:
+    ) -> _PostProcessedStream:
         """Apply provider-specific post-stream processing if available."""
         from litellm.types.utils import LlmProviders
         from litellm.utils import ProviderConfigManager

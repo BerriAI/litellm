@@ -50,7 +50,8 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
     get_custom_llm_provider_from_request_headers,
     get_custom_llm_provider_from_request_query,
 )
-from litellm.proxy.common_utils.openai_error_payload import with_notice_when_the_create_may_exist
+from litellm.proxy.common_utils.openai_error_payload import with_notice_when_the_file_or_batch_create_may_exist
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     BATCH_CREATE_HIDDEN_PARAM,
     _is_base64_encoded_unified_file_id,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -84,7 +85,7 @@ from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.router import Router
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest
-from litellm.types.utils import LiteLLMBatch, LLMResponseTypes
+from litellm.types.utils import CallTypes, LiteLLMBatch, LLMResponseTypes
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_ManagedObjectTable
@@ -331,6 +332,10 @@ async def create_batch(
             "Request received by LiteLLM:\n%s",
             json.dumps(data, indent=4),
         )
+        # Resolved even with no response cache yet, so rows stay partitioned if caching starts mid-batch.
+        cache_partition: Final = LiteLLMProxyRequestSetup.get_configured_exact_cache_partition(
+            user_api_key_dict, proxy_config
+        )
         base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
         (
             data,
@@ -493,6 +498,7 @@ async def create_batch(
                     provider=executed_provider,
                     user_api_key_dict=user_api_key_dict,
                     request_tags=request_tags_from_request_data(_create_batch_data),
+                    cache_partition=cache_partition,
                 )
                 if executed_provider is not None
                 else await _create_provider_batch_for_managed_file(
@@ -585,11 +591,20 @@ async def create_batch(
         return response
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.acreate_batch.value,
         )
         litellm_call_id: Final = request_litellm_call_id(data)
         log_llm_api_exception(e, litellm_call_id)
-        raise with_notice_when_the_create_may_exist(handle_exception_on_proxy(e, litellm_call_id), e, "batch")
+        raise with_notice_when_the_file_or_batch_create_may_exist(
+            handle_exception_on_proxy(e, litellm_call_id),
+            e,
+            "batch",
+            proxy_logging_obj.get_proxy_hook("managed_files"),
+            user_api_key_dict,
+        )
 
 
 @router.get(
@@ -696,6 +711,16 @@ async def retrieve_batch(
         if executed_batch and response is None:
             raise batch_error(404, f"No batch found with id '{batch_id}'.")
 
+        accounting_metadata: Final = await _batch_accounting_metadata(batch_id, unified_batch_id, prisma_client)
+        if accounting_metadata:
+            _litellm_metadata_of(data).update(accounting_metadata)
+        elif not unified_batch_id:
+            # Set on the logging object, not in request metadata, which every logging callback receives
+            litellm_logging_obj.recorded_batch_cost = await recorded_unmanaged_batch_cost(
+                batch_id, prisma_client, user_api_key_dict.team_id
+            )
+        poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging") is True
+
         # If batch is in a terminal state, return immediately.
         # Include "complete" (DB-normalized form of "completed").
         if response is not None and (
@@ -749,16 +774,6 @@ async def retrieve_batch(
             verbose_proxy_logger.debug(
                 "Batch %s is in non-terminal state %s, syncing with provider", batch_id, response.status
             )
-
-        accounting_metadata: Final = await _batch_accounting_metadata(batch_id, unified_batch_id, prisma_client)
-        if accounting_metadata:
-            _litellm_metadata_of(data).update(accounting_metadata)
-        elif not unified_batch_id:
-            # Set on the logging object, not in request metadata, which every logging callback receives
-            litellm_logging_obj.recorded_batch_cost = await recorded_unmanaged_batch_cost(
-                batch_id, prisma_client, user_api_key_dict.team_id
-            )
-        poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging") is True
 
         # Retrieve from provider (for non-terminal states or if DB lookup failed)
         # SCENARIO 1: Batch ID is encoded with model info
@@ -894,7 +909,10 @@ async def retrieve_batch(
         return response
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.aretrieve_batch.value,
         )
         litellm_call_id: Final = request_litellm_call_id(data)
         log_llm_api_exception(e, litellm_call_id)
@@ -1080,6 +1098,7 @@ async def list_batches(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data={**data, "after": after, "limit": limit},
+            dispatched_call_type="alist_batches",
         )
         litellm_call_id: Final = request_litellm_call_id(data)
         log_llm_api_exception(e, litellm_call_id)
@@ -1287,6 +1306,11 @@ async def cancel_batch(
             verbose_proxy_logger=verbose_proxy_logger,
         )
         response.endpoint = created_batch_endpoint(response, stored_batch)
+        accounting_metadata: Final = await _batch_accounting_metadata(batch_id, unified_batch_id, prisma_client)
+        if accounting_metadata:
+            request_data: Final = cast("MutableMapping[str, object]", data)  # cast-ok: the request body is untyped
+            _litellm_metadata_of(request_data).update(accounting_metadata)
+        poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging") is True
         await update_batch_in_database(
             batch_id=batch_id,
             unified_batch_id=unified_batch_id,
@@ -1297,6 +1321,7 @@ async def cancel_batch(
             db_batch_object=db_batch_object,
             operation="cancel",
             user_api_key_dict=user_api_key_dict,
+            poller_owns_accounting=poller_owns_accounting,
         )
 
         ### CALL HOOKS ### - modify outgoing data
@@ -1330,7 +1355,10 @@ async def cancel_batch(
         return response
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.acancel_batch.value,
         )
         litellm_call_id: Final = request_litellm_call_id(data)
         log_llm_api_exception(e, litellm_call_id)

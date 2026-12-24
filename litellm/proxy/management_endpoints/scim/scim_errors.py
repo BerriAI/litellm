@@ -191,11 +191,14 @@ class ScimRoute(APIRoute):
 
         async def answer_errors_as_scim(request: Request) -> Response:
             try:
-                return await handler(request)
+                response: Final = await handler(request)
             except Exception as exc:
                 answered: Final = _scim_error_for(exc)
                 if is_user_create:
                     await _log_refused_create(request, answered)
                 raise answered from exc
+            if "content-type" in response.headers:
+                response.headers["content-type"] = SCIM_CONTENT_TYPE
+            return response
 
         return answer_errors_as_scim

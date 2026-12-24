@@ -1282,6 +1282,50 @@ def test_per_call_web_search_path_bills_the_count_the_usage_reports(local_model_
     assert cost == pytest.approx(3 * per_search)
 
 
+def _cost(model: str, provider: str, server_tool_use: ServerToolUse | None) -> float:
+    usage: Final = Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100, server_tool_use=server_tool_use)
+    return litellm.completion_cost(ModelResponse(model=model, usage=usage), model=model, custom_llm_provider=provider)
+
+
+@pytest.mark.parametrize("web_search_requests", [0, 1, 3])
+@pytest.mark.parametrize(
+    ("row", "model", "provider"),
+    [
+        pytest.param(
+            "global.anthropic.claude-sonnet-5-5", "global.anthropic.claude-sonnet-5-5", "bedrock", id="bedrock"
+        ),
+        pytest.param(
+            "global.anthropic.claude-sonnet-5-5",
+            "global.anthropic.claude-sonnet-5-5",
+            "bedrock_converse",
+            id="bedrock_converse",
+        ),
+        pytest.param(
+            "bedrock_mantle/anthropic.claude-opus-5-5", "anthropic.claude-opus-5-5", "bedrock_mantle", id="mantle"
+        ),
+    ],
+)
+def test_bedrock_claude_web_search_fee_follows_the_reported_count(
+    local_model_cost_map: None, row: str, model: str, provider: str, web_search_requests: int
+) -> None:
+    """A tool search only response reports zero web searches and must not be billed one."""
+    per_search: Final = litellm.model_cost[row]["search_context_cost_per_query"]["search_context_size_medium"]
+    server_tool_use: Final = ServerToolUse(web_search_requests=web_search_requests, tool_search_requests=1)
+    usage: Final = Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100, server_tool_use=server_tool_use)
+
+    assert per_search > 0
+    assert _cost(model, provider, server_tool_use) - _cost(model, provider, None) == pytest.approx(
+        web_search_requests * per_search
+    )
+    assert StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+        model=model,
+        response_object=ModelResponse(model=model, usage=usage),
+        usage=usage,
+        custom_llm_provider=provider,
+        standard_built_in_tools_params=None,
+    ) == pytest.approx(web_search_requests * per_search)
+
+
 def _image_tool_deployment(deployment_id: str, rates: dict[str, float]) -> dict[str, object]:
     return {
         "model_name": "gpt-image-2",
@@ -1638,3 +1682,70 @@ def test_responses_image_generation_svg_usage_without_tool_model_and_invalid_svg
         custom_llm_provider="openai",
         standard_built_in_tools_params=None,
     ) == pytest.approx(expected_image_cost)
+
+
+def test_bedrock_search_result_citations_add_no_web_search_cost(local_model_cost_map):
+    """Bedrock Converse cites the caller's own search results with url_citation annotations, and AWS bills no web
+    search for them, so the annotations must not add the model's search_context_cost_per_query."""
+    from litellm.types.utils import Choices, Message
+
+    model: Final = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+
+    def cited_response(annotations: list[dict[str, object]] | None) -> ModelResponse:
+        response: Final = ModelResponse(
+            choices=[
+                Choices(
+                    finish_reason="stop",
+                    index=0,
+                    message=Message(content="The default port is 7443.", role="assistant", annotations=annotations),
+                )
+            ],
+            model=model,
+        )
+        response.usage = Usage(prompt_tokens=1384, completion_tokens=60, total_tokens=1444)
+        return response
+
+    annotated: Final = cited_response(
+        [
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "start_index": 0,
+                    "end_index": 25,
+                    "title": "Docs",
+                    "url": "https://docs.example.com/0",
+                },
+            }
+        ]
+    )
+
+    assert StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+        model=model, response_object=annotated, usage=annotated.usage, custom_llm_provider="bedrock"
+    ) == pytest.approx(0.0)
+    assert litellm.completion_cost(
+        completion_response=annotated, model=model, custom_llm_provider="bedrock"
+    ) == pytest.approx(
+        litellm.completion_cost(completion_response=cited_response(None), model=model, custom_llm_provider="bedrock")
+    )
+
+
+def test_a_zero_reported_count_outside_bedrock_still_bills_the_search_the_response_shows(
+    local_model_cost_map: None,
+) -> None:
+    model: Final = "gpt-4o-search-preview"
+    per_search: Final = litellm.model_cost[model]["search_context_cost_per_query"]["search_context_size_medium"]
+    usage: Final = Usage(
+        prompt_tokens=1000,
+        completion_tokens=100,
+        total_tokens=1100,
+        server_tool_use=ServerToolUse(web_search_requests=0),
+    )
+
+    assert per_search > 0
+    assert StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+        model=model,
+        response_object=ModelResponse(model=model, usage=usage),
+        usage=usage,
+        custom_llm_provider="openai",
+        standard_built_in_tools_params=None,
+    ) == pytest.approx(per_search)

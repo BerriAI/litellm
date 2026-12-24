@@ -14,6 +14,7 @@ use litellm_http::Phases;
 use litellm_llms::base_llm::{
     auth::Authenticated,
     messages::{
+        context::MessagesTransformContext,
         streaming::{ByteStream, StreamDecoder},
         transformation::BaseMessagesConfig,
     },
@@ -482,8 +483,11 @@ async fn send_recovering<'a>(
     let config = request.provider.config();
     let mut body = std::borrow::Cow::Borrowed(&request.wire.body);
     let mut attempt = 1;
+    let mut send_attempt: usize = 0;
     let mut recovered: Vec<(u16, String)> = Vec::new();
+    let mut earlier_reasons: Vec<litellm_host::interceptors::RetryReason> = Vec::new();
     loop {
+        send_attempt += 1;
         log_request_body(request.provider.as_str(), request.stream, &body);
         if let Some(value) = &request.unencodable_request_header {
             return Err(Error::transport(UnencodableHeader::Sent(value.clone())));
@@ -587,8 +591,25 @@ async fn send_recovering<'a>(
                 &request.identity.model,
             )
         }) {
+            let failed_attempt = send_attempt;
+            let trigger = "native_output_rebuild".to_owned();
+            let recovered_error = build_recovered_provider_error(
+                failed_attempt,
+                failure.status,
+                &failure.text,
+                trigger.clone(),
+            );
+            tracing::warn!(
+                status = failure.status,
+                trigger = %trigger,
+                model = %request.identity.model,
+                attempt = failed_attempt + 1,
+                max_attempts = MESSAGES_HTTP_ERROR_ATTEMPTS,
+                "Anthropic /v1/messages: retrying after a recoverable HTTP error"
+            );
             let rebuilt = fallback.body(config)?;
-            let replayed = replayed_recoveries(config, rebuilt, &recovered, request);
+            let mut replayed = replayed_recoveries(config, rebuilt, &recovered, request);
+            replayed.recovered_error = Some(recovered_error);
             body = std::borrow::Cow::Owned(replayed.body.clone());
             context.provider_request_retried(replayed).await?;
             continue;
@@ -600,20 +621,127 @@ async fn send_recovering<'a>(
                 failure.status,
                 &failure.text,
                 &body,
-                &request.transform_context,
+                &retry_context(request.transform_context, attempt + 1, &earlier_reasons),
             )
         };
-        let Some(retried) = retried else {
+        let Some(mut retried) = retried else {
             return Err(failure.into());
         };
-        attempt += 1;
+        let failed_attempt = send_attempt;
+        if takes_a_budgeted_attempt(&earlier_reasons, &retried.reasons) {
+            attempt += 1;
+        }
         recovered.push((failure.status, failure.text.clone()));
-        tracing::debug!(
-            "Anthropic /v1/messages: retrying after a recoverable HTTP error (attempt {attempt}/{MESSAGES_HTTP_ERROR_ATTEMPTS})."
+        earlier_reasons.extend(retried.reasons.iter().cloned());
+        let trigger = recovery_trigger(&retried.reasons);
+        retried.recovered_error = Some(build_recovered_provider_error(
+            failed_attempt,
+            failure.status,
+            &failure.text,
+            trigger.clone(),
+        ));
+        tracing::warn!(
+            status = failure.status,
+            trigger = %trigger,
+            model = %request.identity.model,
+            attempt = failed_attempt + 1,
+            max_attempts = MESSAGES_HTTP_ERROR_ATTEMPTS,
+            "Anthropic /v1/messages: retrying after a recoverable HTTP error"
         );
         body = std::borrow::Cow::Owned(retried.body.clone());
         context.provider_request_retried(retried).await?;
     }
+}
+
+fn recovery_trigger(reasons: &[litellm_host::interceptors::RetryReason]) -> String {
+    let names: Vec<&'static str> = reasons
+        .iter()
+        .map(|reason| match reason {
+            litellm_host::interceptors::RetryReason::ThinkingSignature => "thinking_strip",
+            litellm_host::interceptors::RetryReason::ToolUseIdRename => "tool_use_id_rename",
+            litellm_host::interceptors::RetryReason::StrictTools { .. } => "strict_tools_drop",
+        })
+        .collect();
+    if names.is_empty() {
+        "http_error_retry".to_owned()
+    } else {
+        names.join(",")
+    }
+}
+
+fn build_recovered_provider_error(
+    attempt: usize,
+    status_code: u16,
+    raw_text: &str,
+    trigger: String,
+) -> litellm_host::interceptors::RecoveredProviderError {
+    let parsed: Option<Value> = serde_json::from_str(raw_text).ok();
+    let (error_type, error_message) = parsed
+        .as_ref()
+        .and_then(Value::as_object)
+        .map(|obj| {
+            if let Some(nested) = obj.get("error").and_then(Value::as_object) {
+                let err_type = nested
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let err_msg = nested
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(raw_text)
+                    .to_owned();
+                (err_type, err_msg)
+            } else {
+                let err_type = obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && *s != "error")
+                    .map(str::to_owned);
+                let err_msg = obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(raw_text)
+                    .to_owned();
+                (err_type, err_msg)
+            }
+        })
+        .unwrap_or_else(|| (None, raw_text.to_owned()));
+    let truncated_message: String = error_message.chars().take(1000).collect();
+    litellm_host::interceptors::RecoveredProviderError {
+        attempt,
+        status_code,
+        trigger,
+        error_type,
+        error_message: truncated_message,
+    }
+}
+
+fn retry_context(
+    context: MessagesTransformContext,
+    retried_attempt: usize,
+    earlier_reasons: &[litellm_host::interceptors::RetryReason],
+) -> MessagesTransformContext {
+    MessagesTransformContext {
+        final_http_error_retry: retried_attempt == MESSAGES_HTTP_ERROR_ATTEMPTS,
+        thinking_stripped_by_an_earlier_retry: earlier_reasons
+            .contains(&litellm_host::interceptors::RetryReason::ThinkingSignature),
+        ..context
+    }
+}
+
+/// The first retry that removes thinking stays out of the retry budget, since every later thinking error
+/// removes every thinking block, so thinking recovery never takes more of the budget than one retry.
+fn takes_a_budgeted_attempt(
+    earlier: &[litellm_host::interceptors::RetryReason],
+    reasons: &[litellm_host::interceptors::RetryReason],
+) -> bool {
+    let removes_thinking = |reasons: &[litellm_host::interceptors::RetryReason]| {
+        reasons.contains(&litellm_host::interceptors::RetryReason::ThinkingSignature)
+    };
+    !removes_thinking(reasons) || removes_thinking(earlier)
 }
 
 fn replayed_recoveries(
@@ -622,28 +750,45 @@ fn replayed_recoveries(
     recovered: &[(u16, String)],
     request: &ProviderCall,
 ) -> litellm_host::interceptors::RetriedRequest {
-    recovered.iter().fold(
-        litellm_host::interceptors::RetriedRequest {
-            reasons: Vec::new(),
-            body: rebuilt,
-        },
-        |replayed, (status, text)| match config.retry_after_http_error(
+    let (replayed, _) = recovered.iter().fold(
+        (
+            litellm_host::interceptors::RetriedRequest {
+                reasons: Vec::new(),
+                body: rebuilt,
+                recovered_error: None,
+            },
+            1,
+        ),
+        |(replayed, attempt), (status, text)| match config.retry_after_http_error(
             *status,
             text,
             &replayed.body,
-            &request.transform_context,
+            &retry_context(request.transform_context, attempt + 1, &replayed.reasons),
         ) {
-            Some(retried) => litellm_host::interceptors::RetriedRequest {
-                reasons: replayed
-                    .reasons
-                    .into_iter()
-                    .chain(retried.reasons)
-                    .collect(),
-                body: retried.body,
-            },
-            None => replayed,
+            Some(retried) => {
+                let next_attempt = if takes_a_budgeted_attempt(&replayed.reasons, &retried.reasons)
+                {
+                    attempt + 1
+                } else {
+                    attempt
+                };
+                (
+                    litellm_host::interceptors::RetriedRequest {
+                        reasons: replayed
+                            .reasons
+                            .into_iter()
+                            .chain(retried.reasons)
+                            .collect(),
+                        body: retried.body,
+                        recovered_error: None,
+                    },
+                    next_attempt,
+                )
+            }
+            None => (replayed, attempt + 1),
         },
-    )
+    );
+    replayed
 }
 
 async fn send(

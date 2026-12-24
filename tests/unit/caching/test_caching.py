@@ -25,31 +25,33 @@ from opentelemetry.trace import NonRecordingSpan, SpanContext
 from pydantic import BaseModel, ConfigDict
 
 import litellm
-from litellm import CustomLLM, acompletion, aembedding, completion, embedding
 import litellm.caching.redis_cache as redis_cache_module
+from litellm import CustomLLM, acompletion, aembedding, completion, embedding
 from litellm._internal_context import current_service_target
 from litellm.caching.caching import Cache, CacheMode, enable_cache, response_cache_phase, update_cache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
-from litellm.constants import (
-    CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
-    CALLER_MESSAGE_COUNT_KEY,
-    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
-    SEMANTIC_CACHE_POLICY_KEY,
-)
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache, RedisTimeoutLogThrottle
+from litellm.constants import (
+    CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
+    CALLER_MESSAGE_COUNT_KEY,
+    EXACT_CACHE_NO_PARTITION,
+    EXACT_CACHE_PARTITION_METADATA_KEY,
+    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
+    SEMANTIC_CACHE_POLICY_KEY,
+)
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.caching import (
     DEFAULT_CACHING_SUPPORTED_CALL_TYPES,
+    EMBEDDING_CACHE_FORMAT_VERSION,
     CachingSupportedCallTypes,
     CallerMessageCount,
-    EMBEDDING_CACHE_FORMAT_VERSION,
     LiteLLMCacheType,
     SemanticCacheScope,
 )
 from litellm.types.semantic_cache import SemanticCacheParams, SemanticCachePolicy
-from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.types.utils import Embedding, EmbeddingResponse, ModelResponse, Usage
 
 _CACHING_TEST_MESSAGES: Final = [{"role": "user", "content": "who is ishaan 5222"}]
@@ -119,6 +121,22 @@ def test_cache_key_debug_log_does_not_include_prompt_material(caplog):
     assert created_cache_key_logs
     assert all(prompt_marker not in message for message in created_cache_key_logs)
     assert any(cache_key in message for message in created_cache_key_logs)
+
+
+def test_cache_opt_in_debug_log_does_not_include_prompt_material(caplog: pytest.LogCaptureFixture) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, mode=CacheMode.default_off)
+    prompt_marker: Final = "secret prompt material"
+
+    with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
+        used: Final = cache.should_use_cache(
+            model="anthropic/claude-sonnet-4-5",
+            messages=[{"role": "user", "content": prompt_marker}],
+            system=prompt_marker,
+            cache={"use-cache": True},
+        )
+
+    assert used is True
+    assert prompt_marker not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -254,6 +272,118 @@ def test_semantic_cache_key_isolates_tenants():
     assert key_a != key_team
 
 
+_VIRTUAL_KEY_STAMP: Final = {"user_api_key_hash": "hash-B", "user_api_key": "hash-B", "user_api_key_team_id": "team-1"}
+_JWT_STAMP: Final = {
+    "user_api_key_hash": None,
+    "user_api_key": None,
+    "user_api_key_user_id": "jwt-user",
+    "user_api_key_team_id": "team-1",
+}
+_FORGED_IDENTITY: Final = {"user_api_key": "hash-A", "user_api_key_team_id": "team-1"}
+_FORGED_STAMP: Final = {"user_api_key_hash": "hash-A", **_FORGED_IDENTITY}
+_FORGED_LITELLM_PARAMS: Final = {"litellm_params": {"metadata": _FORGED_STAMP, "litellm_metadata": _FORGED_STAMP}}
+
+
+@pytest.mark.parametrize(
+    "stamped, forged",
+    [
+        pytest.param(
+            {"litellm_metadata": _VIRTUAL_KEY_STAMP},
+            {"metadata": _FORGED_IDENTITY},
+            id="client-metadata-beside-a-litellm_metadata-stamp",
+        ),
+        pytest.param(
+            {"litellm_metadata": _JWT_STAMP},
+            {"metadata": _FORGED_IDENTITY},
+            id="client-metadata-beside-a-jwt-stamp",
+        ),
+        pytest.param({"metadata": _JWT_STAMP}, _FORGED_LITELLM_PARAMS, id="jwt-stamp-in-metadata"),
+        pytest.param({"litellm_metadata": _JWT_STAMP}, _FORGED_LITELLM_PARAMS, id="jwt-stamp-in-litellm_metadata"),
+    ],
+)
+def test_semantic_cache_scope_comes_only_from_the_proxy_stamp(
+    stamped: dict[str, dict[str, object]], forged: dict[str, object]
+):
+    messages: Final = [{"role": "user", "content": "What color is the sky?"}]
+    cache: Final = _semantic_cache()
+
+    def key(request: Mapping[str, object]) -> str:
+        return cache.get_cache_key(model="gpt-4o-mini", messages=messages, **copy.deepcopy(dict(request)))
+
+    own_key: Final = key(stamped)
+
+    assert key({**forged, **stamped}) == own_key
+    assert own_key != key({"metadata": _FORGED_IDENTITY})
+
+
+@pytest.mark.parametrize(
+    "request_metadata, same_scope_as",
+    [
+        pytest.param(
+            {"metadata": {"user_api_key": "tenant-1"}, "litellm_metadata": {"user_api_key": "tenant-2"}},
+            {"metadata": {"user_api_key": "tenant-1"}},
+            id="both-fields-set",
+        ),
+        pytest.param(
+            {"metadata": {"user_api_key_team_id": "team-x"}, "litellm_metadata": {"user_api_key": None}},
+            {"metadata": {"user_api_key_team_id": "team-x"}},
+            id="fields-split-across-both",
+        ),
+    ],
+)
+def test_semantic_cache_scope_without_a_proxy_stamp_reads_metadata_first_field_by_field(
+    request_metadata: dict[str, dict[str, object]], same_scope_as: dict[str, dict[str, object]]
+):
+    messages: Final = [{"role": "user", "content": "What color is the sky?"}]
+    cache: Final = _semantic_cache()
+
+    def key(request: Mapping[str, object]) -> str:
+        return cache.get_cache_key(model="gpt-4o-mini", messages=messages, **copy.deepcopy(dict(request)))
+
+    assert key(request_metadata) == key(same_scope_as)
+
+
+@pytest.mark.parametrize(
+    "request_metadata, same_scope_as",
+    [
+        pytest.param(
+            {
+                "metadata": {"user_api_key_hash": "hash-1"},
+                "litellm_metadata": {"user_api_key": "tenant-1", "user_api_key_team_id": "team-1"},
+            },
+            {"metadata": {"user_api_key": "tenant-1", "user_api_key_team_id": "team-1"}},
+            id="identity-beside-a-stamp-without-it",
+        ),
+        pytest.param(
+            {
+                "metadata": {"user_api_key_hash": "hash-3", "user_api_key": "tenant-3"},
+                "litellm_metadata": {"user_api_key_team_id": "team-y"},
+            },
+            {"metadata": {"user_api_key": "tenant-3", "user_api_key_team_id": "team-y"}},
+            id="team-beside-a-stamp-without-one",
+        ),
+        pytest.param(
+            {
+                "metadata": {"user_api_key_hash": "hash-3", "user_api_key": "tenant-3"},
+                "litellm_params": {"metadata": {"user_api_key_team_id": "team-y"}},
+            },
+            {"metadata": {"user_api_key": "tenant-3"}},
+            id="never-from-a-litellm_params-copy",
+        ),
+    ],
+)
+def test_semantic_cache_scope_fills_fields_a_stamp_lacks_from_the_request_metadata(
+    request_metadata: dict[str, dict[str, object]], same_scope_as: dict[str, dict[str, object]]
+):
+    messages: Final = [{"role": "user", "content": "What color is the sky?"}]
+    cache: Final = _semantic_cache()
+
+    def key(request: Mapping[str, object]) -> str:
+        return cache.get_cache_key(model="gpt-4o-mini", messages=messages, **copy.deepcopy(dict(request)))
+
+    assert key(request_metadata) == key(same_scope_as)
+
+
 _SEMANTICALLY_IDENTICAL_PROMPTS = (
     [{"role": "user", "content": "What color is the sky?"}],
     [{"role": "user", "content": "Tell me the colour of the daytime sky."}],
@@ -366,6 +496,212 @@ def test_semantic_cache_key_still_separates_models_and_params():
     assert cache.get_cache_key(
         model="gpt-4o-mini", messages=messages, temperature=0, metadata=dict(tenant)
     ) != cache.get_cache_key(model="gpt-4o-mini", messages=messages, temperature=1, metadata=dict(tenant))
+
+
+class _CacheWithItsOwnKeys(Cache):
+    def get_cache_key(self, **kwargs: object) -> str:
+        return "shared"
+
+
+def _cache_with_a_custom_key_function() -> Cache:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.get_cache_key = lambda **_: "shared"
+    return cache
+
+
+@pytest.mark.parametrize(
+    ("make_cache", "request_kwargs", "derived"),
+    [
+        (lambda: Cache(type=LiteLLMCacheType.LOCAL), {}, True),
+        (lambda: Cache(type=LiteLLMCacheType.LOCAL), {"cache_key": "shared"}, False),
+        (lambda: Cache(type=LiteLLMCacheType.LOCAL), {"cache_key": None}, False),
+        (lambda: Cache(type=LiteLLMCacheType.LOCAL), {"litellm_params": {"preset_cache_key": "shared"}}, False),
+        (lambda: Cache(type=LiteLLMCacheType.LOCAL), {"litellm_params": {}}, True),
+        (_cache_with_a_custom_key_function, {}, False),
+        (lambda: _CacheWithItsOwnKeys(type=LiteLLMCacheType.LOCAL), {}, False),
+        (_semantic_cache, {}, False),
+    ],
+    ids=[
+        "own-hash",
+        "caller-key",
+        "caller-none-key",
+        "caller-preset-key",
+        "caller-litellm-params-without-key",
+        "custom-key-function",
+        "subclass-key",
+        "semantic",
+    ],
+)
+def test_only_litellms_exact_hash_derives_the_cache_key_from_the_request(
+    make_cache: Callable[[], Cache], request_kwargs: Mapping[str, object], derived: bool
+) -> None:
+    request: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "a"}], **request_kwargs}
+    assert make_cache().derives_key_from_request(request) is derived
+
+
+def test_a_preset_key_litellm_hashed_from_the_same_request_still_derives_the_key_from_the_request() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "a"}], "litellm_params": {}}
+    cache.get_cache_key(**request)
+    assert cache.derives_key_from_request(request) is True
+    assert cache.derives_key_from_request({**request, "messages": [{"role": "user", "content": "b"}]}) is False
+
+
+_SKY_QUESTION: Final = [{"role": "user", "content": "What color is the sky?"}]
+_SKY_QUESTION_UNSCOPED_KEY: Final = "0cccdb277bfd0d1637a4a033621e2d60a57e0188ce818e263771cb80bd3ff9a9"
+_TEAM_A_PARTITION: Final = "e7ca10db5f804c755b85896a23adb4d3d79a0cf2f96f47f698019dee5b926264"
+_TEAM_A_SKY_KEY: Final = f"{_SKY_QUESTION_UNSCOPED_KEY}:{_TEAM_A_PARTITION}"
+
+
+def _proxy_stamp(partition: str | None) -> Mapping[str, object]:
+    return {
+        "user_api_key": "hash-a",
+        "user_api_key_hash": "hash-a",
+        "user_api_key_org_id": "org-a",
+        "user_api_key_team_id": "team-a",
+        "user_api_key_user_id": "user-a",
+        "user_api_key_end_user_id": "alice",
+        **({} if partition is None else {EXACT_CACHE_PARTITION_METADATA_KEY: partition}),
+    }
+
+
+def _sky_key(response_cache: Cache, request: Mapping[str, object]) -> str:
+    return response_cache.get_cache_key(model="gpt-5.6", messages=_SKY_QUESTION, **request)
+
+
+@pytest.mark.parametrize(
+    "sdk_request",
+    [
+        {},
+        {"metadata": {"user_api_key": None, "tags": ["sdk"]}},
+        {"metadata": _proxy_stamp(None)},
+        {"litellm_params": {"metadata": _proxy_stamp(_TEAM_A_PARTITION)}},
+    ],
+    ids=["no_metadata", "metadata_without_identity", "identity_without_partition", "partition_in_litellm_params"],
+)
+def test_exact_cache_key_without_a_partition_is_the_unscoped_request_hash(sdk_request: Mapping[str, object]) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    assert _sky_key(cache, copy.deepcopy(sdk_request)) == _SKY_QUESTION_UNSCOPED_KEY
+    assert (
+        _sky_key(cache, {"cache": {"namespace": "ns"}, **copy.deepcopy(sdk_request)})
+        == f"ns:{_SKY_QUESTION_UNSCOPED_KEY}"
+    )
+
+
+@pytest.mark.parametrize("stamp_field", ["metadata", "litellm_metadata"])
+def test_exact_cache_key_appends_the_stamped_partition(stamp_field: str) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    stamp: Final = {stamp_field: _proxy_stamp(_TEAM_A_PARTITION)}
+    assert _sky_key(cache, stamp) == _TEAM_A_SKY_KEY
+    assert _sky_key(cache, {"cache": {"namespace": "ns"}, **stamp}) == f"ns:{_TEAM_A_SKY_KEY}"
+
+
+def test_exact_cache_key_reads_the_litellm_metadata_partition_before_metadata() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    stamped: Final = {"litellm_metadata": _proxy_stamp(_TEAM_A_PARTITION), "metadata": _proxy_stamp("another-team")}
+    assert _sky_key(cache, stamped) == _TEAM_A_SKY_KEY
+
+
+def test_semantic_cache_scope_does_not_change_exact_cache_keys() -> None:
+    stamp: Final = {"metadata": _proxy_stamp(_TEAM_A_PARTITION)}
+    key_scope: Final = _sky_key(Cache(type=LiteLLMCacheType.LOCAL, semantic_cache_scope="key"), stamp)
+    end_user_scope: Final = _sky_key(Cache(type=LiteLLMCacheType.LOCAL, semantic_cache_scope="end_user"), stamp)
+    assert key_scope == end_user_scope == _TEAM_A_SKY_KEY
+
+
+@pytest.mark.parametrize(
+    ("semantic_cache_scope", "expected_key"),
+    [
+        ("key", "8e23cc69c894f3df39074877876a38a34439ef4ad5898e9f4a788532d6eb67b1"),
+        ("end_user", "6f91b5bde65d90b1bf6bedeac184ba008918f093695c5548bea5b84a46f6c814"),
+    ],
+)
+def test_semantic_cache_key_ignores_the_exact_cache_partition(semantic_cache_scope: str, expected_key: str) -> None:
+    cache: Final = _semantic_cache(semantic_cache_scope=semantic_cache_scope)
+    assert _sky_key(cache, {"metadata": _proxy_stamp(None)}) == expected_key
+    assert _sky_key(cache, {"metadata": _proxy_stamp(_TEAM_A_PARTITION)}) == expected_key
+
+
+def test_sdk_cache_key_reads_and_writes_that_exact_entry() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.add_cache({"answer": "sdk entry"}, cache_key="sdk-chosen-key")
+    assert cache.get_cache(cache_key="sdk-chosen-key") == {"answer": "sdk entry"}
+    assert _sky_key(cache, {"litellm_params": {"preset_cache_key": "sdk-preset"}}) == "sdk-preset"
+
+
+@pytest.mark.parametrize("caller_key_field", ["cache_key", "preset_cache_key"])
+def test_caller_chosen_cache_key_stays_inside_the_stamped_partition(caller_key_field: str) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    team_a: Final = {"metadata": _proxy_stamp(_TEAM_A_PARTITION)}
+    team_b: Final = {"metadata": _proxy_stamp("team-b-partition")}
+
+    def chosen(stamp: Mapping[str, object], key: str = "release-notes") -> dict[str, object]:
+        if caller_key_field == "cache_key":
+            return {"cache_key": key, **stamp}
+        return {"litellm_params": {"preset_cache_key": key}, **stamp}
+
+    cache.add_cache({"answer": "team a"}, model="gpt-5.6", messages=_SKY_QUESTION, **chosen(team_a))
+    assert cache.get_cache(model="gpt-5.6", messages=[], **chosen(team_a)) == {"answer": "team a"}
+    assert cache.get_cache(model="gpt-5.6", messages=_SKY_QUESTION, **chosen(team_b)) is None
+    assert cache.get_cache(model="gpt-5.6", messages=_SKY_QUESTION, **chosen({})) is None
+    assert cache.get_cache(cache_key=f"release-notes:{_TEAM_A_PARTITION}") == {"answer": "team a"}
+    team_a_key: Final = f"release-notes:{_TEAM_A_PARTITION}"
+    assert cache.get_cache(model="gpt-5.6", messages=[], **chosen(team_a, team_a_key)) == {"answer": "team a"}
+    assert cache.get_cache(model="gpt-5.6", messages=[], **chosen(team_b, team_a_key)) is None
+
+
+async def test_async_reads_scope_a_caller_chosen_cache_key_like_sync_reads() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    team_a: Final = _proxy_stamp(_TEAM_A_PARTITION)
+    await cache.async_add_cache({"answer": "team a"}, cache_key="release-notes", metadata=team_a)
+    assert await cache.async_get_cache(cache_key="release-notes", metadata=team_a) == {"answer": "team a"}
+    assert await cache.async_get_cache(cache_key="release-notes") is None
+    assert await cache.async_get_cache(cache_key="release-notes", metadata=_proxy_stamp("team-b-partition")) is None
+
+
+def test_an_entry_written_before_partitioning_is_not_read_by_a_partitioned_caller() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.add_cache({"answer": "written before the upgrade"}, cache_key=_SKY_QUESTION_UNSCOPED_KEY)
+    assert cache.get_cache(model="gpt-5.6", messages=_SKY_QUESTION) == {"answer": "written before the upgrade"}
+    assert cache.get_cache(model="gpt-5.6", messages=_SKY_QUESTION, metadata=_proxy_stamp(_TEAM_A_PARTITION)) is None
+
+
+@pytest.mark.parametrize("stamp_field", ["metadata", "litellm_metadata"])
+async def test_request_stamped_with_no_partition_never_reads_or_writes_the_exact_cache(stamp_field: str) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.add_cache({"answer": "unscoped"}, cache_key=_SKY_QUESTION_UNSCOPED_KEY)
+    cache.add_cache({"answer": "chosen"}, cache_key="release-notes")
+    withheld: Final = {stamp_field: _proxy_stamp(EXACT_CACHE_NO_PARTITION)}
+    cache.add_cache({"answer": "written"}, model="gpt-5.6", messages=_SKY_QUESTION, **withheld)
+    await cache.async_add_cache({"answer": "written"}, cache_key="other-notes", **withheld)
+    reads: Final = (
+        cache.get_cache(model="gpt-5.6", messages=_SKY_QUESTION, **withheld),
+        cache.get_cache(cache_key="release-notes", **withheld),
+        await cache.async_get_cache(model="gpt-5.6", messages=_SKY_QUESTION, **withheld),
+        await cache.async_get_cache(cache_key="release-notes", **withheld),
+        cache.resolve_cache_key({"cache_key": "release-notes", **withheld}),
+    )
+    assert reads == (None,) * len(reads)
+    assert sorted(cache.cache.cache_dict) == sorted([_SKY_QUESTION_UNSCOPED_KEY, "release-notes"])
+
+
+def test_semantic_cache_ignores_the_no_partition_stamp() -> None:
+    withheld: Final = {"metadata": _proxy_stamp(EXACT_CACHE_NO_PARTITION)}
+    assert _semantic_cache(semantic_cache_scope="key").should_use_cache(**withheld) is True
+
+
+@pytest.mark.parametrize("stamp_field", ["metadata", "litellm_metadata"])
+def test_a_partitioned_request_still_derives_its_cache_key_from_the_request(stamp_field: str) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {
+        "model": "gpt-5.6",
+        "messages": _SKY_QUESTION,
+        "litellm_params": {},
+        stamp_field: _proxy_stamp(_TEAM_A_PARTITION),
+    }
+    assert cache.get_cache_key(**request) == _TEAM_A_SKY_KEY
+    assert cache.derives_key_from_request(request) is True
+    assert cache.derives_key_from_request({**request, "messages": [{"role": "user", "content": "b"}]}) is False
 
 
 def test_exact_cache_key_still_includes_prompt():
@@ -1341,7 +1677,6 @@ def test_redis_caching_multiple_namespaces():
 
     import litellm
     from litellm import completion
-    from litellm._uuid import uuid
     from litellm.caching import Cache
 
     # Use a fixed uuid to ensure consistent cache keys
@@ -1849,6 +2184,49 @@ def test_caching_kwargs_input(monkeypatch: pytest.MonkeyPatch) -> None:
     second: Final = completion(**request, mock_response="not stored")
 
     assert first.id == second.id
+
+
+def test_explicit_null_cache_controls_derive_the_same_key_as_omitted_controls() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, namespace="instance")
+    request: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "null cache controls"}]}
+
+    omitted: Final = cache.get_cache_key(**request)
+    null_controls: Final = cache.get_cache_key(**request, cache=None)
+    request_namespace: Final = cache.get_cache_key(**request, cache={"namespace": "request"})
+
+    assert omitted.startswith("instance:"), omitted
+    assert null_controls == omitted
+    assert request_namespace == omitted.replace("instance:", "request:", 1)
+
+
+def test_completion_with_explicit_null_cache_controls_reads_the_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": f"null cache controls {uuid.uuid4().hex}"}],
+        "caching": True,
+    }
+
+    first: Final = completion(**request, mock_response="stored")
+    second: Final = completion(**request, cache=None, mock_response="not stored")
+
+    assert second.id == first.id
+
+
+@pytest.mark.asyncio
+async def test_acompletion_with_explicit_null_cache_controls_reads_the_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": f"null cache controls {uuid.uuid4().hex}"}],
+        "caching": True,
+    }
+
+    first: Final = await acompletion(**request, mock_response="stored")
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    second: Final = await acompletion(**request, cache=None, mock_response="not stored")
+
+    assert second.id == first.id
 
 
 def test_caching_reasoning_args_hit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2381,9 +2759,10 @@ async def test_redis_response_cache_keeps_worker_write_during_shared_read(
             reader.in_memory_cache = worker
             assert await reader.async_get_cache(cache_key="shared-entry", cache=controls) == redis_response
         else:
-            assert await cache.async_get_cache(
-                dynamic_cache_object=dual, cache_key="shared-entry", cache=controls
-            ) == redis_response
+            assert (
+                await cache.async_get_cache(dynamic_cache_object=dual, cache_key="shared-entry", cache=controls)
+                == redis_response
+            )
     assert cache.get_cache(dynamic_cache_object=dual, cache_key="shared-entry") == worker_response
 
 
@@ -2867,6 +3246,38 @@ def test_excluded_call_types_leave_the_callers_lists_and_later_defaults_intact()
     assert Cache(type=LiteLLMCacheType.LOCAL).supported_call_types == list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
 
 
+def test_editing_one_caches_call_types_leaves_other_and_later_default_caches_intact() -> None:
+    edited: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    untouched: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    assert edited.supported_call_types is not None
+
+    edited.supported_call_types.remove("completion")
+
+    assert untouched.supported_call_types == list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
+    assert Cache(type=LiteLLMCacheType.LOCAL).supported_call_types == list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
+
+
+@pytest.mark.parametrize("configure_cache", [enable_cache, update_cache], ids=["enable_cache", "update_cache"])
+def test_editing_a_cache_from_a_setup_helper_leaves_the_helpers_next_default_intact(
+    monkeypatch: pytest.MonkeyPatch, configure_cache: Callable[..., None]
+) -> None:
+    monkeypatch.setattr(litellm, "cache", None)
+    monkeypatch.setattr(litellm, "input_callback", list(litellm.input_callback))
+    monkeypatch.setattr(litellm, "success_callback", list(litellm.success_callback))
+    monkeypatch.setattr(litellm, "_async_success_callback", list(litellm._async_success_callback))
+    configure_cache(type=LiteLLMCacheType.LOCAL)
+    edited: Final = litellm.cache
+    assert edited is not None
+    assert edited.supported_call_types is not None
+
+    edited.supported_call_types.remove("completion")
+    monkeypatch.setattr(litellm, "cache", None)
+    configure_cache(type=LiteLLMCacheType.LOCAL)
+
+    assert litellm.cache is not None
+    assert litellm.cache.supported_call_types == list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
+
+
 class _FloatConversionFails:
     def __init__(self, error: type[Exception]) -> None:
         self.error = error
@@ -2968,6 +3379,29 @@ async def test_local_response_cache_refresh_without_usable_request_ttl_keeps_liv
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("litellm_params", [{}, {"preset_cache_key": "key-of-the-whole-batch"}])
+async def test_multi_input_embedding_with_litellm_params_caches_each_input_under_its_own_key(
+    litellm_params: dict[str, object],
+) -> None:
+    cache: Final = Cache(type="local")
+    inputs: Final = ["alpha cat", "beta dog", "gamma fish"]
+    response: Final = EmbeddingResponse(
+        model="text-embedding-3-small",
+        data=[Embedding(embedding=[float(i)], index=i, object="embedding") for i in range(len(inputs))],
+        usage=Usage(prompt_tokens=6, completion_tokens=0, total_tokens=6),
+    )
+
+    await cache.async_add_cache_pipeline(
+        response, model="text-embedding-3-small", input=inputs, litellm_params=litellm_params
+    )
+
+    cached: Final = [
+        await cache.async_get_cache(model="text-embedding-3-small", input=text, litellm_params={}) for text in inputs
+    ]
+    assert [entry and entry["embedding"] for entry in cached] == [[0.0], [1.0], [2.0]]
+
+
+@pytest.mark.asyncio
 async def test_local_embedding_cache_refresh_restarts_entry_lifetime_from_request_ttl() -> None:
     clock: Final = _ManualClock(1_000_000.0)
     cache: Final = Cache(type="local")
@@ -3062,7 +3496,6 @@ def test_a_recorded_model_prefix_leaves_the_stored_response_unchanged_for_every_
     assert _stored_chat_entry("databricks/")["response"] == _stored_chat_entry(None)["response"]
 
 
-
 def _sync_cache_hit(model_prefix: str | None, monkeypatch: pytest.MonkeyPatch) -> ModelResponse:
     cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
     monkeypatch.setattr(litellm, "cache", cache)
@@ -3079,6 +3512,40 @@ def _sync_cache_hit(model_prefix: str | None, monkeypatch: pytest.MonkeyPatch) -
     return completion(model="databricks/served-model", messages=messages, caching=True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_a_cache_hit_returns_the_same_body_whether_or_not_its_writer_asked_for_vllm_prompt_fields(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    async def hit(writer_params: Mapping[str, object]) -> ModelResponse:
+        cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+        monkeypatch.setattr(litellm, "cache", cache)
+        stored: Final = ModelResponse(
+            id="chatcmpl-stored",
+            created=1,
+            model="hosted_vllm/served-model",
+            choices=[{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+        )
+        cache.add_cache(stored, model="hosted_vllm/served-model", messages=messages, **writer_params)
+        response: Final = (
+            await litellm.acompletion(
+                model="hosted_vllm/served-model", messages=messages, caching=True, **writer_params
+            )
+            if is_async
+            else completion(model="hosted_vllm/served-model", messages=messages, caching=True, **writer_params)
+        )
+        assert isinstance(response, ModelResponse)
+        return response
+
+    asked: Final = await hit({"extra_body": {"return_token_ids": True}})
+    not_asked: Final = await hit({})
+
+    assert asked.model_dump() == not_asked.model_dump()
+    assert asked._hidden_params.get("cache_hit") is True
+
+
 def test_a_sync_cache_hit_returns_the_same_body_and_keeps_the_recorded_model_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3088,3 +3555,16 @@ def test_a_sync_cache_hit_returns_the_same_body_and_keeps_the_recorded_model_pre
     assert prefixed.model_dump() == unprefixed.model_dump()
     assert prefixed._hidden_params.get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM) == "databricks/"
     assert LITELLM_MODEL_PREFIX_HIDDEN_PARAM not in unprefixed._hidden_params
+
+
+def test_responses_cache_key_differs_when_only_the_storage_routing_key_differs():
+    cache: Final = Cache()
+
+    def key_for(routing_key: str) -> str:
+        return cache.get_cache_key(
+            model="gpt-4.1-mini", input="hi", store=True, storage_routing={"routing_key": routing_key}
+        )
+
+    assert key_for("tenant-a") == key_for("tenant-a")
+    assert key_for("tenant-a") != key_for("tenant-b")
+    assert key_for("tenant-a") != cache.get_cache_key(model="gpt-4.1-mini", input="hi", store=True)

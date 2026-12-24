@@ -451,11 +451,28 @@ async def test_a_dismissed_prompt_cache_incident_stays_the_only_one_for_its_conf
 
 
 @pytest.mark.asyncio
-async def test_daily_summaries_carry_metric_alerts_and_never_prompt_cache_alerts(alerts: Alerts) -> None:
-    spend: Final = await alerts.repository.record(alerts.detection("spend"))
-    cache: Final = await alerts.repository.record(alerts.detection("prompt_cache"))
-    assert [summary.id for summary in await alerts.repository.summaries(int(spend.id) - 1, int(spend.id))] == [spend.id]
-    assert await alerts.repository.summaries(int(cache.id) - 1, int(cache.id)) == ()
+async def test_each_daily_summary_carries_only_its_own_alert_types(alerts: Alerts) -> None:
+    expected: Final = {
+        "all": {"spend", "traffic", "latency", "reliability", "prompt_cache"},
+        "service": {"traffic", "latency", "reliability"},
+        "spend": {"spend", "prompt_cache"},
+    }
+    for kind in ("spend", "traffic", "latency", "reliability", "prompt_cache", "model_deprecation"):
+        sent: Final = await alerts.repository.record(alerts.detection(kind))
+        for group, kinds in expected.items():
+            found: Final = await alerts.repository.summaries(int(sent.id) - 1, int(sent.id), group)
+            assert [summary.id for summary in found] == ([sent.id] if kind in kinds else []), (kind, group)
+
+
+@pytest.mark.asyncio
+async def test_prompt_cache_summary_names_the_model_and_the_miss_count(alerts: Alerts) -> None:
+    sent: Final = await alerts.repository.record(alerts.detection("prompt_cache"))
+    (found,) = await alerts.repository.summaries(int(sent.id) - 1, int(sent.id), "spend")
+    assert (found.resource_name, found.misses, found.evidence) == (
+        PROMPT_CACHE_EVIDENCE["provider_model"],
+        PROMPT_CACHE_EVIDENCE["consecutive_misses"],
+        None,
+    )
 
 
 @pytest.mark.asyncio
@@ -508,7 +525,7 @@ async def test_daily_performance_summary_deduplicates_workers_and_keeps_failed_d
 
     destination: Final = f"test:{alerts.resource_id}"
     notifier: Final = PerformanceAlertNotifier(alerts.config, alerts.repository)
-    first: Final = await alerts.repository.record(alerts.detection())
+    first: Final = await alerts.repository.record(alerts.detection("latency"))
     now: Final = first.created_at + timedelta(minutes=1)
     delivered: Final[list[str]] = []  # mutable-ok: captures the external delivery boundary
 
@@ -522,7 +539,7 @@ async def test_daily_performance_summary_deduplicates_workers_and_keeps_failed_d
     await notifier.deliver(destination, send, now)
     assert len(delivered) == 1
     for day in range(1, 8):
-        await alerts.repository.record(alerts.detection(day=day))
+        await alerts.repository.record(alerts.detection("latency", day))
     restarted: Final = PerformanceAlertNotifier(alerts.config, alerts.repository)
     await restarted.deliver(destination, send, now + timedelta(hours=23))
     assert len(delivered) == 1
@@ -548,7 +565,7 @@ async def test_first_summary_does_not_replay_old_alerts(alerts: Alerts) -> None:
     from litellm.integrations.performance_alert_notifications import PerformanceAlertNotifier
     from litellm.models.alert import AlertSummary
 
-    saved: Final = await alerts.repository.record(alerts.detection())
+    saved: Final = await alerts.repository.record(alerts.detection("latency"))
     delivered: Final[list[tuple[AlertSummary, ...]]] = []  # mutable-ok: captures the external delivery boundary
 
     async def send(rows: Sequence[AlertSummary], receipt: str) -> bool:
@@ -559,7 +576,7 @@ async def test_first_summary_does_not_replay_old_alerts(alerts: Alerts) -> None:
     now: Final = saved.created_at + timedelta(days=2)
     await notifier.deliver(f"test:{alerts.resource_id}", send, now)
     assert delivered == []
-    recent: Final = await alerts.repository.record(alerts.detection(day=1))
+    recent: Final = await alerts.repository.record(alerts.detection("latency", 1))
     await notifier.deliver(f"test:{alerts.resource_id}", send, now + timedelta(minutes=5))
     assert tuple(row.id for row in delivered[0]) == (recent.id,)
 
@@ -570,8 +587,8 @@ async def test_failed_first_summary_does_not_replay_old_alerts_on_retry(alerts: 
     from litellm.integrations.performance_alert_notifications import PerformanceAlertNotifier
     from litellm.models.alert import AlertSummary
 
-    old: Final = await alerts.repository.record(alerts.detection())
-    recent: Final = await alerts.repository.record(alerts.detection(day=1))
+    old: Final = await alerts.repository.record(alerts.detection("latency"))
+    recent: Final = await alerts.repository.record(alerts.detection("latency", 1))
     now: Final = recent.created_at + timedelta(days=2)
     write_rows('UPDATE "LiteLLM_Alert" SET created_at=%s WHERE id=%s', (now, int(recent.id)))
     write_rows('UPDATE "LiteLLM_Alert" SET created_at=%s WHERE id=%s', (now - timedelta(days=2), int(old.id)))
@@ -614,3 +631,20 @@ async def test_model_deprecation_preference_persists_without_changing_performanc
         assert refreshed.json() == updated.json()
     finally:
         await alerts.config.set_model_deprecations_enabled(before["model_deprecations_enabled"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", (True, False))
+async def test_prompt_cache_alert_switch_persists_without_changing_other_monitoring(
+    gateway: Gateway, enabled: bool
+) -> None:
+    previous: Final = gateway.request("GET", "/alerts/monitoring")
+    assert previous.status_code == 200, previous.text
+    try:
+        updated: Final = gateway.request("PATCH", "/alerts/monitoring", {"prompt_cache_alerts_enabled": enabled})
+        assert updated.status_code == 200, updated.text
+        assert updated.json() == {**previous.json(), "prompt_cache_alerts_enabled": enabled}
+        refreshed: Final = gateway.request("GET", "/alerts/monitoring")
+        assert refreshed.json() == updated.json()
+    finally:
+        write_rows('DELETE FROM "LiteLLM_Config" WHERE param_name=%s', ("prompt_cache_alerts_enabled",))

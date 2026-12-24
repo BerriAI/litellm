@@ -4,6 +4,7 @@ import litellm
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
+from litellm.llms.openai.chat.gpt_reasoning_transformation import refuses_tool_choice_when_listed_without_it
 from litellm.types.utils import LlmProviders, LlmProvidersSet
 
 
@@ -134,7 +135,11 @@ def get_supported_openai_params(
                 return transcription_provider_config.get_supported_openai_params(model=model)
             else:
                 raise ValueError(f"Unsupported provider config: {transcription_provider_config} for model: {model}")
-        return litellm.OpenAIConfig().get_supported_openai_params(model=model)
+        return list(
+            litellm.OpenAIConfig().supported_openai_params(
+                model, gpt_5_refuses_tool_choice=refuses_tool_choice_when_listed_without_it
+            )
+        )
     elif custom_llm_provider == "sap":
         if request_type == "chat_completion":
             return litellm.GenAIHubOrchestrationConfig().get_supported_openai_params(model=model)
@@ -157,7 +162,7 @@ def get_supported_openai_params(
         if request_type == "chat_completion":
             return litellm.MistralConfig().get_supported_openai_params(model=model)
         elif request_type == "embeddings":
-            return litellm.MistralEmbeddingConfig().get_supported_openai_params()
+            return litellm.MistralEmbeddingConfig().get_supported_openai_params(model=model)
         elif request_type == "transcription":
             from litellm.llms.mistral.audio_transcription.transformation import (
                 MistralAudioTranscriptionConfig,

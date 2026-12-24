@@ -6,6 +6,7 @@ Databricks Apps: POST {app}/responses
 """
 
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 from urllib.parse import quote, urlsplit
 
@@ -16,7 +17,7 @@ import litellm
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
 )
-from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
 from litellm.llms.databricks.agent.responses_output import (
     AgentResponse,
     DatabricksAgentResponsesIterator,
@@ -437,3 +438,16 @@ class DatabricksAgentConfig(BaseConfig):
         self, error_message: str, status_code: int, headers: Mapping[str, str] | httpx.Headers
     ) -> BaseLLMException:
         return DatabricksException(status_code=status_code, message=error_message)
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        api_base, api_key = self.resolve_api_base_and_key(
+            api_base=target.api_base or litellm.api_base,
+            api_key=target.api_key or litellm.api_key,
+        )
+        return replace(
+            target,
+            api_base=api_base,
+            api_key=api_key,
+            headers=target.headers or litellm.headers,
+            litellm_params={**target.litellm_params, "api_base": api_base},
+        )
