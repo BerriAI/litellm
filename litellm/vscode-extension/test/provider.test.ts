@@ -1338,7 +1338,7 @@ describe("a blocked team", () => {
     const sessions = new FakeSessions("sso-token");
     const { provider, errors } = harness({ gateway: client, sessions });
     const shown =
-      "You were signed out of LiteLLM: Authentication Error, Team=team-payments is blocked. Update via `/team/unblock` if you're an admin. Your chat is kept";
+      "You were signed out of LiteLLM: Authentication Error, Team=team-payments is blocked. Update via /team/unblock if you're an admin. Your chat is kept";
     await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(shown);
     expect(sessions.ended).toEqual(["sso-token"]);
     expect(errors.map((notice) => notice.message)).toEqual([shown]);
@@ -1349,7 +1349,7 @@ describe("a blocked team", () => {
     const { provider, errors } = harness({ gateway: fakeGateway({ kind: "http_error", status: 401, body: blockedBody }), sessions });
     expect(await provider.provideLanguageModelChatInformation(prepare(undefined), token())).toEqual([]);
     expect(errors.map((notice) => notice.message)).toEqual([
-      "You were signed out of LiteLLM: Authentication Error, Team=team-payments is blocked. Update via `/team/unblock` if you're an admin. Your chat is kept",
+      "You were signed out of LiteLLM: Authentication Error, Team=team-payments is blocked. Update via /team/unblock if you're an admin. Your chat is kept",
     ]);
   });
 });

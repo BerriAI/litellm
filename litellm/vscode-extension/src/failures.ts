@@ -251,13 +251,15 @@ export const SIGNED_OUT_NOTICE: FailureNotice = {
   action: { label: "Sign in again", command: Commands.signIn },
 };
 
+export const plainGatewayText = (text: string): string => text.replace(/`/g, "").trim();
+
 export const sessionEndedNotice = (reason: string | undefined): FailureNotice =>
   reason === undefined
     ? SIGNED_OUT_NOTICE
-    : { message: `You were signed out of LiteLLM: ${reason.trim().replace(/\.+$/, "")}. Your chat is kept`, action: SIGNED_OUT_NOTICE.action };
+    : { message: `You were signed out of LiteLLM: ${plainGatewayText(reason).replace(/\.+$/, "")}. Your chat is kept`, action: SIGNED_OUT_NOTICE.action };
 
 export const keyRejectedNotice = (reason: string | undefined): FailureNotice => ({
-  message: reason === undefined ? "Your LiteLLM key was rejected" : `Your LiteLLM key was rejected: ${reason}`,
+  message: reason === undefined ? "Your LiteLLM key was rejected" : `Your LiteLLM key was rejected: ${plainGatewayText(reason)}`,
   action: { label: "Sign in again", command: Commands.signIn },
 });
 

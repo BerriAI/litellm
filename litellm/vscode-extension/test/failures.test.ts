@@ -2,6 +2,8 @@ import { APIConnectionError, APIConnectionTimeoutError, APIError, APIUserAbortEr
 import { describe, expect, it } from "vitest";
 import {
   budgetNamedIn,
+  keyRejectedNotice,
+  sessionEndedNotice,
   fallbackWarning,
   classifyHttpFailure,
   classifyThrown,
@@ -273,5 +275,17 @@ describe("which budget stopped the request", () => {
     expect(describeFailure(team, withResets).message).toBe("You have used $5.00 of $5.00 on the Payments Platform team budget. Resets on January 1");
     const unnamed = classifyHttpFailure(429, envelope("Budget has been exceeded! Current cost: 5.0, Max budget: 5.0", "budget_exceeded", 429));
     expect(describeFailure(unnamed, withResets).message).toBe("You have used $5.00 of $5.00");
+  });
+});
+
+describe("gateway text quoted in notices", () => {
+  it("drops the markdown backticks VS Code would show literally", () => {
+    const reason = "Authentication Error, Team=team-payments is blocked. Update via `/team/unblock` if you're an admin.";
+    expect(sessionEndedNotice(reason).message).toBe(
+      "You were signed out of LiteLLM: Authentication Error, Team=team-payments is blocked. Update via /team/unblock if you're an admin. Your chat is kept",
+    );
+    expect(keyRejectedNotice("Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.").message).toBe(
+      "Your LiteLLM key was rejected: Authentication Error, Key is blocked. Update via /key/unblock if you're an admin.",
+    );
   });
 });

@@ -14,7 +14,7 @@ import {
   readRegistryPolicy,
   policyLogLines,
   sessionRouteRefusal,
-  withinOneEdit,
+  editDistance,
   type PolicyLoad,
   type CommandResult,
   type RunCommand,
@@ -374,12 +374,13 @@ describe("a policy key that looks like a known one", () => {
     );
   });
 
-  it("counts one insertion, deletion, or substitution as one edit", () => {
-    expect(withinOneEdit("lockConnection", "lockConection")).toBe(true);
-    expect(withinOneEdit("lockConnection", "lockConnections")).toBe(true);
-    expect(withinOneEdit("lockConnection", "lockConnectiom")).toBe(true);
-    expect(withinOneEdit("lockConnection", "lokConectio")).toBe(false);
-    expect(withinOneEdit("signIn", "signOut")).toBe(false);
+  it("counts insertions, deletions, substitutions, and swaps of adjacent letters as one edit each", () => {
+    expect(editDistance("lockconnection", "lockconnection")).toBe(0);
+    expect(editDistance("lockconnection", "lockconection")).toBe(1);
+    expect(editDistance("lockconnection", "lockconnectoin")).toBe(1);
+    expect(editDistance("lockconnection", "lokconectio")).toBe(3);
+    expect(editDistance("signin", "signout")).toBe(3);
+    expect(editDistance("", "abc")).toBe(3);
   });
 });
 
@@ -397,6 +398,42 @@ describe("near-misses of keys that do not decide routing or sign-in", () => {
   it("still blocks on a lookalike of a key that decides where requests go or how developers sign in", () => {
     ["litellm.gatewayurl", "litellm.signin", "litellm.lockconnection", "litellm.connectCopilotSeats"].forEach((key) =>
       expect(parsePolicy(JSON.stringify({ [key]: true })).kind).toBe("broken"),
+    );
+  });
+});
+
+describe("lookalikes after normalizing the key", () => {
+  const withGateway = (extra: Record<string, unknown>): string => JSON.stringify({ "litellm.gatewayUrl": "https://litellm.corp.example.com", ...extra });
+
+  it("blocks a swapped-letter, snake_case, or dashed spelling of a routing key instead of dropping the lock", () => {
+    const cases: readonly (readonly [string, string])[] = [
+      ["litellm.lockConnectoin", "litellm.lockConnection"],
+      ["litellm.lock_connection", "litellm.lockConnection"],
+      ["litellm.Lock-Connection", "litellm.lockConnection"],
+      ["litellm.gateway_url", "litellm.gatewayUrl"],
+      ["litellm.sign_in", "litellm.signIn"],
+      ["litellm.connect_copilot_seat", "litellm.connectCopilotSeat"],
+      ["litellm.lockConectoin", "litellm.lockConnection"],
+    ];
+    cases.forEach(([key, meant]) =>
+      expect([key, parsePolicy(withGateway({ [key]: true }))]).toEqual([key, { kind: "broken", reason: `${key} is not a LiteLLM policy key but looks like ${meant}` }]),
+    );
+  });
+
+  it("refuses the nested litellm object form and says keys must be flat", () => {
+    expect(parsePolicy(JSON.stringify({ litellm: { gatewayUrl: "https://litellm.corp.example.com", lockConnection: true } }))).toEqual({
+      kind: "broken",
+      reason: 'policy keys must use the flat litellm.<name> form, such as "litellm.lockConnection", not a nested "litellm" object',
+    });
+  });
+
+  it("keeps only logging keys that are not close to a routing key", () => {
+    ["litellm.supportUrl", "litellm.organisation", "litellm.hide_models_outside_gateway", "litellm.lock"].forEach((key) =>
+      expect(parsePolicy(withGateway({ [key]: "x" }))).toEqual({
+        kind: "loaded",
+        policy: expect.anything(),
+        warnings: [`${key} is not a LiteLLM policy key, ignoring it`],
+      }),
     );
   });
 });

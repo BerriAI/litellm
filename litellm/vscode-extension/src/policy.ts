@@ -158,28 +158,57 @@ const field = <T>(
     : { value: undefined, problem: `${key} must be ${expected}, not ${String(JSON.stringify(value)).slice(0, MAX_SHOWN_VALUE)}` };
 };
 
-const POLICY_KEY_PREFIX = "litellm.";
+const POLICY_NAMESPACE = "litellm";
+const MAX_LOOKALIKE_EDITS = 2;
 
-export const withinOneEdit = (left: string, right: string): boolean => {
-  if (Math.abs(left.length - right.length) > 1) {
-    return false;
-  }
-  const [shorter, longer] = left.length <= right.length ? [left, right] : [right, left];
-  const firstDifference = [...shorter].findIndex((character, index) => character !== longer[index]);
-  if (firstDifference === -1) {
-    return true;
-  }
-  return shorter.length === longer.length
-    ? shorter.slice(firstDifference + 1) === longer.slice(firstDifference + 1)
-    : shorter.slice(firstDifference) === longer.slice(firstDifference + 1);
+const nextDistanceRow = (
+  left: readonly string[],
+  right: readonly string[],
+  i: number,
+  previous: readonly number[],
+  beforePrevious: readonly number[],
+): readonly number[] =>
+  right.reduce<readonly number[]>(
+    (row, character, index) => {
+      const j = index + 1;
+      const substitution = (previous[j - 1] ?? Number.POSITIVE_INFINITY) + (left[i - 1] === character ? 0 : 1);
+      const deletion = (previous[j] ?? Number.POSITIVE_INFINITY) + 1;
+      const insertion = (row[j - 1] ?? Number.POSITIVE_INFINITY) + 1;
+      const swap =
+        i > 1 && j > 1 && left[i - 1] === right[j - 2] && left[i - 2] === right[j - 1]
+          ? (beforePrevious[j - 2] ?? Number.POSITIVE_INFINITY) + 1
+          : Number.POSITIVE_INFINITY;
+      return [...row, Math.min(substitution, deletion, insertion, swap)];
+    },
+    [i],
+  );
+
+export const editDistance = (leftText: string, rightText: string): number => {
+  const left = [...leftText];
+  const right = [...rightText];
+  const firstRow: readonly number[] = [0, ...right.map((_, index) => index + 1)];
+  const [, last] = left.reduce<readonly [readonly number[], readonly number[]]>(
+    ([beforePrevious, previous], _, index) => [previous, nextDistanceRow(left, right, index + 1, previous, beforePrevious)],
+    [firstRow, firstRow],
+  );
+  return last[right.length] ?? Number.POSITIVE_INFINITY;
+};
+
+const normalizedPolicyKey = (key: string): string | undefined => {
+  const lower = key.toLowerCase();
+  return lower.startsWith(POLICY_NAMESPACE) ? `${POLICY_NAMESPACE}${lower.slice(POLICY_NAMESPACE.length).replace(/[_.-]/g, "")}` : undefined;
 };
 
 const ROUTING_KEYS: readonly string[] = [POLICY_KEYS.gatewayUrl, POLICY_KEYS.signIn, POLICY_KEYS.lockConnection, POLICY_KEYS.connectCopilotSeat];
 
-export const knownKeyLike = (key: string): string | undefined =>
-  ROUTING_KEYS.find(
-    (known) => known.toLowerCase() === key.toLowerCase() || (key.toLowerCase().startsWith(POLICY_KEY_PREFIX) && withinOneEdit(known, key)),
-  );
+export const knownKeyLike = (key: string): string | undefined => {
+  const normalized = normalizedPolicyKey(key);
+  return normalized === undefined
+    ? undefined
+    : ROUTING_KEYS.find((known) => editDistance(normalizedPolicyKey(known) ?? known, normalized) <= MAX_LOOKALIKE_EDITS);
+};
+
+export const NESTED_POLICY_PROBLEM = `policy keys must use the flat ${POLICY_NAMESPACE}.<name> form, such as "${POLICY_KEYS.lockConnection}", not a nested "${POLICY_NAMESPACE}" object`;
 
 const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
 const isNonEmptyString = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
@@ -201,7 +230,8 @@ export const parsePolicy = (text: string): PolicyLoad => {
   const connectCopilotSeat = field(document, POLICY_KEYS.connectCopilotSeat, isBoolean, "true or false");
   const hideModels = field(document, POLICY_KEYS.hideModelsOutsideGateway, isBoolean, "true or false");
   const organization = field(document, POLICY_KEYS.organization, isNonEmptyString, "a non-empty string");
-  const unknown = Object.keys(document).filter((key) => !KNOWN_KEYS.has(key));
+  const nested = isRecord(document[POLICY_NAMESPACE]) && !Array.isArray(document[POLICY_NAMESPACE]) ? [NESTED_POLICY_PROBLEM] : [];
+  const unknown = Object.keys(document).filter((key) => !KNOWN_KEYS.has(key) && (nested.length === 0 || key !== POLICY_NAMESPACE));
   const lookalikes = unknown.flatMap((key) => {
     const meant = knownKeyLike(key);
     return meant === undefined ? [] : [`${key} is not a LiteLLM policy key but looks like ${meant}`];
@@ -215,6 +245,7 @@ export const parsePolicy = (text: string): PolicyLoad => {
     ...[gatewayUrl, signIn, lockConnection, connectCopilotSeat, hideModels, organization]
       .map((parsed) => parsed.problem)
       .filter((problem): problem is string => problem !== undefined),
+    ...nested,
     ...lockWithoutGateway,
     ...lookalikes,
   ];
