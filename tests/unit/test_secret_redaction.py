@@ -295,8 +295,8 @@ torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB"""
     [
         pytest.param(
             _UPSTREAM_TRACEBACK,
-            "OpenAIException - torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB",
-            id="upstream_reason_kept",
+            "OpenAIException -",
+            id="upstream_reason_stays_in_the_log",
         ),
         pytest.param(
             "litellm.APIConnectionError: 'str' object has no attribute 'get'\nTraceback (most recent call last):\n"
@@ -333,8 +333,8 @@ torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB"""
             "Traceback (most recent call last):\n"
             '  File "/srv/app/main.py", line 7, in handler\n'
             "RuntimeError: routing gave up",
-            "lookup failed RuntimeError: routing gave up",
-            id="chained_traceback_keeps_the_final_reason",
+            "lookup failed",
+            id="chained_traceback_dropped_whole",
         ),
         pytest.param(
             "first failed\nTraceback (most recent call last):\n"
@@ -347,15 +347,15 @@ torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB"""
             "Traceback (most recent call last):\n"
             '  File "/srv/app/main.py", line 7, in handler\n'
             "RuntimeError: routing gave up",
-            "first failed KeyError: 'deployment'",
-            id="later_chain_does_not_replace_the_first_reason",
+            "first failed",
+            id="everything_from_the_first_traceback_dropped",
         ),
         pytest.param(
             "litellm.BadRequestError: invalid request\nTraceback (most recent call last):\n"
             '  File "/srv/app/main.py", line 3, in handler\n'
             "ValueError: invalid",
-            "litellm.BadRequestError: invalid request ValueError: invalid",
-            id="reason_text_inside_the_message_is_still_kept",
+            "litellm.BadRequestError: invalid request",
+            id="reason_after_the_message_dropped",
         ),
         pytest.param(
             "upstream failed Traceback (most recent call last): see the log\nValueError: boom",
@@ -364,7 +364,7 @@ torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB"""
         ),
     ],
 )
-def test_client_redaction_drops_a_traceback_but_keeps_its_reason(
+def test_client_redaction_drops_an_embedded_traceback_whole(
     monkeypatch: pytest.MonkeyPatch, native: bool, message: str, expected: str
 ) -> None:
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")

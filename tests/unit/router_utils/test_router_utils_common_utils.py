@@ -684,7 +684,8 @@ def test_skipped_fallback_note_survives_a_truncated_fallback_traceback_in_the_cl
 
     assert "Fallback to restricted-model was skipped because the caller is not authorized to call it." in client_message
     assert "Fallback to chat-only was skipped because it cannot serve this call type." in client_message
-    assert client_message.endswith("Fallback to dead-allowed also failed: ValueError: boom")
+    assert client_message.endswith("Fallback to dead-allowed also failed:")
+    assert "ValueError: boom" not in client_message
     assert "Traceback" not in client_message
     assert "/srv/app" not in client_message
 

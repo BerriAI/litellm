@@ -211,20 +211,9 @@ def embedded_traceback_reason(value: str) -> str | None:
     return _traceback_reason(traceback_text) if marker else None
 
 
-def _already_names(kept: str, reason: str) -> bool:
-    message: Final = reason.partition(": ")[2] or reason
-    return reason in kept or any(line.endswith(message) for line in kept.splitlines())
-
-
 def _without_traceback(segment: str) -> str:
-    head, marker, traceback_text = segment.partition(_TRACEBACK_MARKER)
-    if not marker:
-        return segment
-    kept: Final = head.rstrip()
-    reason: Final = _traceback_reason(traceback_text)
-    if reason is None or _already_names(kept, reason):
-        return kept
-    return f"{kept} {reason}".lstrip()
+    head, marker, _ = segment.partition(_TRACEBACK_MARKER)
+    return head.rstrip() if marker else segment
 
 
 def strip_embedded_traceback(value: str) -> str:
