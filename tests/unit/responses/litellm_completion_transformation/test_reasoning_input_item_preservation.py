@@ -355,6 +355,40 @@ class TestEncryptedReasoningRoundTrip:
         assert [message["thinking_blocks"] for message in assistants] == [hosted_turn_blocks[-1:], client_turn_blocks]
         assert [[call["id"] for call in message["tool_calls"]] for message in assistants] == [["call_1"], ["call_2"]]
 
+    @pytest.mark.parametrize(
+        ("tools", "kept_blocks"),
+        [
+            pytest.param(
+                [{"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"}],
+                1,
+                id="remote_mcp_offered",
+            ),
+            pytest.param([], 2, id="client_tools_only"),
+        ],
+    )
+    def test_a_request_offering_remote_mcp_replays_only_the_newest_block_of_a_client_tool_call_turn(
+        self, tools: list[dict[str, object]], kept_blocks: int
+    ) -> None:
+        blocks: Final = [
+            {"type": "thinking", "thinking": "", "signature": "sig-before-mcp"},
+            {"type": "thinking", "thinking": "", "signature": "sig-after-mcp"},
+        ]
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Read the wiki, then record the result."},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
+                {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "recorded"},
+            ],
+            responses_api_request={
+                "tools": [*tools, {"type": "function", "name": "record_result", "parameters": {"type": "object"}}]
+            },
+            replay_reasoning=True,
+        )
+        assistants: Final = [message for message in messages if message["role"] == "assistant"]
+        assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
+        assert [len(message["tool_calls"]) for message in assistants] == [1]
+
     def test_merge_keeps_only_the_newest_block(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
             [

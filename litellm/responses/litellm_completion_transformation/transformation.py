@@ -985,22 +985,15 @@ def _reasoning_run_as_one_message_with_its_newest_block(run: Sequence[object]) -
     )
 
 
-def _with_only_the_newest_thinking_block_per_step_of_the_last_turn(
-    messages: Sequence[_MessageT],
-) -> Sequence[_MessageT]:
+def _with_only_the_newest_thinking_block_per_step(turn: Sequence[_MessageT]) -> Sequence[_MessageT]:
     """
     A turn can hold a tool step that is not replayed, such as code execution or
     remote MCP. Claude wrote its thinking blocks on both sides of that step and
     rejects them side by side, so each run of reasoning messages in that turn
     becomes one message with only its newest block.
     """
-    turn_length: Final = sum(
-        1 for _ in takewhile(lambda message: message_field(message, "role") == "assistant", reversed(messages))
-    )
-    turn: Final = messages[len(messages) - turn_length :]
-    return (
-        *messages[: len(messages) - turn_length],
-        *chain.from_iterable(
+    return tuple(
+        chain.from_iterable(
             (
                 cast(  # cast-ok: a run of reasoning messages as one reasoning message
                     _MessageT, _reasoning_run_as_one_message_with_its_newest_block(tuple(run))
@@ -1009,7 +1002,13 @@ def _with_only_the_newest_thinking_block_per_step_of_the_last_turn(
             if is_reasoning
             else run
             for is_reasoning, run in groupby(turn, _is_reasoning_only_message)
-        ),
+        )
+    )
+
+
+def _last_assistant_turn_start(messages: Sequence[object]) -> int:
+    return len(messages) - sum(
+        1 for _ in takewhile(lambda message: message_field(message, "role") == "assistant", reversed(messages))
     )
 
 
@@ -2111,12 +2110,11 @@ class LiteLLMCompletionResponsesConfig:
         sent_input: Final = _without_item_keys(
             read_input, _dropped_item_keys(item_cache_control, tool_call_provider_fields)
         )
+        request_tools: Final = LiteLLMCompletionResponsesConfig.request_tools(responses_api_request)
         names: Final = (
             tool_names
             if tool_names is not None
-            else LiteLLMCompletionResponsesConfig.sent_tool_names(
-                LiteLLMCompletionResponsesConfig.request_tools(responses_api_request), member_name
-            )
+            else LiteLLMCompletionResponsesConfig.sent_tool_names(request_tools, member_name)
         )
         convert_input: Final = partial(
             LiteLLMCompletionResponsesConfig._transform_response_input_param_to_chat_completion_message,
@@ -2127,6 +2125,7 @@ class LiteLLMCompletionResponsesConfig:
             member_name=member_name,
             keep_tool_references=keep_tool_references,
             use_tool_call_cache=use_tool_call_cache,
+            request_has_remote_mcp=any(tool.get("type") == "mcp" for tool in request_tools or ()),
         )
         try:
             converted: Final = (
@@ -2366,6 +2365,7 @@ class LiteLLMCompletionResponsesConfig:
         member_name: Callable[[str, str], str] = chat_member_name,
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
+        request_has_remote_mcp: bool = False,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -2374,6 +2374,11 @@ class LiteLLMCompletionResponsesConfig:
 
         See ``transform_responses_api_input_to_messages`` for what
         ``replay_reasoning`` means.
+
+        ``request_has_remote_mcp`` is on when the request offers a remote MCP
+        tool. Claude returns no item for a remote MCP step, so the thinking
+        blocks it wrote on both sides of that step arrive in one reasoning item
+        and every turn is read as one that may hold such a step.
         """
         messages: list[
             AllMessageValues
@@ -2392,7 +2397,11 @@ class LiteLLMCompletionResponsesConfig:
             )
             turns: Final = tuple(accumulate(int(_starts_a_turn(item)) for item in input_items))
             turns_with_an_unreplayed_tool_step: Final = (
-                _turns_with_an_unreplayed_tool_step(turns, input_items) if replay_reasoning else frozenset[int]()
+                frozenset[int]()
+                if not replay_reasoning
+                else frozenset(turns)
+                if request_has_remote_mcp
+                else _turns_with_an_unreplayed_tool_step(turns, input_items)
             )
             for turn, _input in zip(turns, input_items, strict=True):
                 chat_completion_messages = (
@@ -2412,8 +2421,8 @@ class LiteLLMCompletionResponsesConfig:
                 if turn in turns_with_an_unreplayed_tool_step and (
                     _input.get("type") == "reasoning" or _is_unreplayed_tool_step(_input)
                 ):
-                    messages[:] = _with_only_the_newest_thinking_block_per_step_of_the_last_turn(
-                        (*messages, *chat_completion_messages)
+                    messages[_last_assistant_turn_start(messages) :] = _with_only_the_newest_thinking_block_per_step(
+                        (*messages[_last_assistant_turn_start(messages) :], *chat_completion_messages)
                     )
                     continue
 
