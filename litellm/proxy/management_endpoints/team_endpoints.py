@@ -133,6 +133,7 @@ from litellm.proxy.auth.auth_utils import (
     enforce_vector_store_index_grants_are_admin_only,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
+from litellm.proxy.auth.litellm_license import LicenseCheck
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     broadcast_evictions,
@@ -310,6 +311,7 @@ if TYPE_CHECKING:
     from prisma import Prisma
     from prisma import models as prisma_models
     from prisma import types as prisma_types
+    from prisma.client import TransactionManager
 
 router: Final = APIRouter()
 
@@ -1469,6 +1471,17 @@ _ORG_TEAM_ALLOCATION_LOCK_SQL: Final = (
     "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext('org_team_allocation'), hashtext($1))"
 )
 
+_ORG_TEAM_ALLOCATIONS_SQL: Final = """
+SELECT team_id, tpm_limit, rpm_limit,
+       jsonb_strip_nulls(jsonb_build_object(
+           'model_rpm_limit', metadata -> 'model_rpm_limit',
+           'model_tpm_limit', metadata -> 'model_tpm_limit'
+       )) AS metadata
+FROM "LiteLLM_TeamTable"
+WHERE organization_id = $1
+"""
+_TEAM_ALLOCATION_ROWS: Final = TypeAdapter(list[LiteLLM_TeamTable])
+
 
 def _requests_guaranteed_throughput(data: NewTeamRequest | UpdateTeamRequest) -> bool:
     metadata: Final[Mapping[str, object]] = data.metadata or {}
@@ -1492,9 +1505,11 @@ async def _recheck_org_guaranteed_throughput_locked(
     data: NewTeamRequest | UpdateTeamRequest,
 ) -> None:
     """Holds the organization's allocation lock until `tx` ends, so the team write that follows on `tx` is
-    checked against every allocation committed before it."""
+    checked against every allocation committed before it. Saves queue on that lock inside the transaction
+    timeout, so the read under it fetches only the columns the check sums."""
     await tx.query_raw(_ORG_TEAM_ALLOCATION_LOCK_SQL, org_table.organization_id)
-    await _check_org_guaranteed_throughput(org_table, data, tx.litellm_teamtable)
+    rows: Final = await tx.query_raw(_ORG_TEAM_ALLOCATIONS_SQL, org_table.organization_id)
+    _check_org_guaranteed_throughput_against(org_table, data, _TEAM_ALLOCATION_ROWS.validate_python(rows))
 
 
 async def _check_org_guaranteed_throughput(
@@ -1505,11 +1520,18 @@ async def _check_org_guaranteed_throughput(
     teams: Final = await team_table.find_many(
         where={"organization_id": org_table.organization_id},
     )
+    _check_org_guaranteed_throughput_against(
+        org_table, data, [LiteLLM_TeamTable.model_validate(team.model_dump()) for team in teams]
+    )
 
+
+def _check_org_guaranteed_throughput_against(
+    org_table: LiteLLM_OrganizationTable,
+    data: NewTeamRequest | UpdateTeamRequest,
+    teams: Sequence[LiteLLM_TeamTable],
+) -> None:
     updated_team_id: Final = data.team_id if isinstance(data, UpdateTeamRequest) else None
-    team_objs: Final = [
-        LiteLLM_TeamTable.model_validate(team.model_dump()) for team in teams if team.team_id != updated_team_id
-    ]
+    team_objs: Final = [team for team in teams if team.team_id != updated_team_id]
 
     check_org_team_model_specific_limits(
         teams=team_objs,
@@ -1673,6 +1695,15 @@ class _OrgAllocation:
     data: UpdateTeamRequest
 
 
+_ORG_ALLOCATION_TX_TIMEOUT: Final = timedelta(seconds=30)
+
+
+def _team_update_tx(prisma_client: PrismaClient, org_allocation: "_OrgAllocation | None") -> "TransactionManager":
+    """Saves of one organization's teams queue on its allocation lock inside the transaction, so that wait must
+    fit in the transaction's timeout or the save fails with a 500."""
+    return prisma_client.tx(timeout=_ORG_ALLOCATION_TX_TIMEOUT) if org_allocation is not None else prisma_client.tx()
+
+
 async def _write_team_update(
     prisma_client: PrismaClient | None,
     team_id: str,
@@ -1683,7 +1714,7 @@ async def _write_team_update(
 ) -> "prisma_models.LiteLLM_TeamTable | None":
     rebases_windows: Final = "budget_limits" in team_update_data or "budget_duration" in team_update_data
     if (rebases_windows or org_allocation is not None) and prisma_client is not None:
-        async with prisma_client.tx() as tx_ctx:
+        async with _team_update_tx(prisma_client, org_allocation) as tx_ctx:
             tx: Final = cast("_TeamUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
             if org_allocation is not None:
                 await _recheck_org_guaranteed_throughput_locked(
@@ -1861,6 +1892,13 @@ def _should_auto_add_team_creator(
 
 
 #### TEAM MANAGEMENT ####
+async def _license_blocks_new_team(license_check: LicenseCheck, prisma_client: PrismaClient) -> bool:
+    if license_check.team_limit() is None:
+        return False
+    total_teams: Final = await _team_db(prisma_client).count()
+    return total_teams > 0 and license_check.is_team_count_over_limit(team_count=total_teams)
+
+
 @router.post(
     "/team/new",
     tags=["team management"],
@@ -2060,9 +2098,7 @@ async def new_team(
         )
 
         # Check if license is over limit
-        if _license_check.team_limit() is not None and _license_check.is_team_count_over_limit(
-            team_count=await _team_db(prisma_client).count()
-        ):
+        if await _license_blocks_new_team(_license_check, prisma_client):
             raise HTTPException(
                 status_code=403,
                 detail="License is over limit. Please contact support@berri.ai to upgrade your license.",
@@ -7063,7 +7099,7 @@ class _TeamsWithModelTable:
 
 
 _TEAM_IDS_WITH_MEMBER_SQL: Final = """SELECT team_id FROM "LiteLLM_TeamTable"
- WHERE members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $1::text))
+ WHERE members_with_roles @> $1::text::jsonb
  ORDER BY ctid"""
 
 
@@ -7132,8 +7168,9 @@ async def _authorize_and_filter_teams(
         # Proxy admin: all teams
         return list(await _raw_team_db(TeamRepository(prisma_client)).find_many(include={"litellm_model_table": True}))
 
+    member_filter: Final = json.dumps([{"user_id": user_id}], ensure_ascii=True)
     member_team_ids: Final = [
-        str(row["team_id"]) for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, user_id)
+        str(row["team_id"]) for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, member_filter)
     ]
     teams_by_id: Final = {
         team.team_id: team
@@ -7820,9 +7857,6 @@ class _TeamDailyActivityScope(NamedTuple):
     api_key_filter: str | list[str] | None  # mutable-ok: downstream daily-activity signatures take str | list unions
 
 
-_EVERY_TEAM_ALIAS_SQL: Final = 'SELECT team_id, team_alias FROM "LiteLLM_TeamTable"'
-
-
 class _TeamAliasRow(TypedDict):
     team_id: ReadOnly[str]
     team_alias: ReadOnly[str | None]
@@ -7834,7 +7868,7 @@ _TEAM_ALIAS_ROWS: Final = TypeAdapter(tuple[_TeamAliasRow, ...])
 async def _alias_metadata_of_every_team(
     prisma_client: PrismaClient,
 ) -> dict[str, dict[str, object]]:  # mutable-ok: entity_metadata_field shape
-    rows: Final = _TEAM_ALIAS_ROWS.validate_python(await prisma_client.db.query_raw(_EVERY_TEAM_ALIAS_SQL))
+    rows: Final = _TEAM_ALIAS_ROWS.validate_python(await _team_db(prisma_client).group_by(by=["team_id", "team_alias"]))
     return {row["team_id"]: {"team_alias": row["team_alias"]} for row in rows}
 
 

@@ -85,8 +85,10 @@ from litellm.proxy.management_helpers.audit_logs import (
 from litellm.proxy.mcp_server.role_toolsets import check_role_toolset
 from litellm.proxy.mcp_server.role_view import server_shown, servers_shown, submission_shown
 from litellm.proxy.mcp_server.role_writes import (
+    check_role_adds,
     check_role_decides,
     check_role_deletes,
+    check_role_deletes_accounts,
     prepare_role_edit,
     submission_changed,
 )
@@ -2319,6 +2321,7 @@ if MCP_AVAILABLE:
         status_code=status.HTTP_201_CREATED,
     )
     @management_endpoint_wrapper
+    @role_route(Permission.MCP_SERVER_CREATE)
     async def add_mcp_server(
         payload: AdminNewMCPServerRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -2336,14 +2339,15 @@ if MCP_AVAILABLE:
         validate_and_normalize_mcp_server_payload(payload)
         stamp_omitted_oauth2_flow(payload)
 
-        # AuthZ - restrict only proxy admins to create mcp servers
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
+        # AuthZ - restrict only proxy admins and roles that may create mcp servers
+        if not may(user_api_key_dict, Permission.MCP_SERVER_CREATE):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
                     "error": "User does not have permission to create mcp servers. You can only create mcp servers if you are a PROXY_ADMIN."
                 },
             )
+        await check_role_adds(prisma_client, (payload,), user_api_key_dict)
 
         # Block reserved special server IDs
         if (
@@ -2373,8 +2377,10 @@ if MCP_AVAILABLE:
         payload.approval_status = MCPApprovalStatus.active
         payload.submitted_by = None
         payload.submitted_at = None
-        payload.mcp_info = stamp_admin_oauth_url_trust(  # rebind-ok: stamp before save
-            payload.mcp_info, payload=payload
+        payload.mcp_info = (  # rebind-ok: stamp before save
+            stamp_admin_oauth_url_trust(payload.mcp_info, payload=payload)
+            if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+            else strip_admin_oauth_url_trust(payload.mcp_info)
         )
 
         # The database write is the commit point: if it fails nothing was
@@ -2409,7 +2415,7 @@ if MCP_AVAILABLE:
                 "MCP server %s created but in-memory registry refresh failed: %s", new_mcp_server.server_id, e
             )
 
-        return _redact_mcp_credentials(new_mcp_server)
+        return _answer_after_write(new_mcp_server, user_api_key_dict)
 
     @router.post(
         "/server/import",
@@ -2419,6 +2425,7 @@ if MCP_AVAILABLE:
         status_code=status.HTTP_200_OK,
     )
     @management_endpoint_wrapper
+    @role_route(Permission.MCP_SERVER_CREATE)
     async def import_mcp_servers(
         payload: MCPConnectorImportRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # noqa: B008  # FastAPI dependency injection
@@ -2431,7 +2438,7 @@ if MCP_AVAILABLE:
         """
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
 
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
+        if not may(user_api_key_dict, Permission.MCP_SERVER_CREATE):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
@@ -2513,6 +2520,8 @@ if MCP_AVAILABLE:
             )
 
         classified: Final = tuple(_classify(index, conversion) for index, conversion in enumerate(conversions))
+        creating: Final = (entry.request for entry in classified if isinstance(entry, ConvertedConnector))
+        await check_role_adds(prisma_client, creating, user_api_key_dict)
         outcomes: Final = tuple(
             [await _create(entry) if isinstance(entry, ConvertedConnector) else entry for entry in classified]
         )
@@ -3030,12 +3039,14 @@ if MCP_AVAILABLE:
                 tx, _identifiers_only_this_server_answers_to(deleted)
             )
 
+        by_role: Final = user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
         mcp_server_record_deleted: Final = await delete_mcp_server(
             prisma_client,
             server_id,
             drop_grants=drop_access_group_grants,  # pyright: ignore[reportArgumentType]  # untyped Prisma client behind the pin
             audit=audit_mcp_server("deleted", user_api_key_dict, litellm_changed_by),
-            lock_first=user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN,
+            lock_first=by_role,
+            judge_locked=partial(check_role_deletes_accounts, server_id, user_api_key_dict) if by_role else None,
         )
         await invalidate_access_group_caches(touched_access_group_ids)
 

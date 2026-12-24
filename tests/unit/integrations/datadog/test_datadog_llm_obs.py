@@ -25,6 +25,7 @@ import respx
 
 import litellm
 from litellm.integrations.datadog.datadog_llm_obs import DataDogLLMObsLogger
+from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import StandardLoggingGuardrailInformation
@@ -127,6 +128,28 @@ async def test_batch_tags_leave_dd_tags_to_each_span(logger: DataDogLLMObsLogger
     assert [tag for tag in [*attributes["tags"], *attributes["spans"][0]["tags"]] if tag.startswith("team:")] == [
         "team:payments"
     ]
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "expected"),
+    [
+        ({"litellm_session_id": "conversation-1", "metadata": {}}, {"session_id": "conversation-1"}),
+        ({"metadata": {"session_id": "conversation-1"}}, {"session_id": "conversation-1"}),
+        ({"metadata": {}}, {}),
+        ({"litellm_session_id": "", "metadata": {}}, {}),
+        (get_litellm_params(metadata={"trace_id": "trace-1"}), {}),
+    ],
+    ids=["request-session", "metadata-session", "no-session", "empty-session", "trace-id-only"],
+)
+def test_a_span_carries_the_session_id_only_when_the_request_has_one(
+    logger: DataDogLLMObsLogger, litellm_params: dict[str, object], expected: dict[str, str]
+) -> None:
+    kwargs: Final = {**build_payload(), "litellm_params": litellm_params}
+    start: Final = datetime(2026, 9, 1, 12, 0, 0)
+
+    span: Final = json.loads(safe_dumps(logger.create_llm_obs_payload(kwargs, start, start + timedelta(seconds=2))))
+
+    assert {key: value for key, value in span.items() if key == "session_id"} == expected
 
 
 @pytest.mark.parametrize("choices", [["hello"], [None], [], "hello"], ids=["text", "null", "empty", "not-a-list"])
