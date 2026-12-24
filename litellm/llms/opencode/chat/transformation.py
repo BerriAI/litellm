@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, Final
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import TypeAdapter
@@ -331,13 +332,11 @@ class OpenCodeGeminiChatConfig(_OpenCodeReportedCostMixin, GoogleAIStudioGeminiC
         litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
-        base: Final = ensure_api_route(
-            opencode_api_base(api_base, model=model, provider=self.llm_provider)
-            .rstrip("/")
-            .removesuffix("/v1beta")
-            .removesuffix("/v1"),
-            "v1beta/models",
+        root: Final = opencode_api_base(api_base, model=model, provider=self.llm_provider).rstrip("/")
+        version_suffix: Final = next(
+            (suffix for suffix in ("/v1beta", "/v1") if urlsplit(root).path.endswith(suffix)), ""
         )
+        base: Final = ensure_api_route(root.removesuffix(version_suffix), "v1beta/models")
         action: Final = "streamGenerateContent?alt=sse" if stream else "generateContent"
         return f"{base}/{model}:{action}"
 
