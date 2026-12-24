@@ -823,6 +823,30 @@ async def test_router_fallback_targets_are_admitted_and_settled_like_python(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("own_key", "settled_key_tokens"),
+    (pytest.param(None, None, id="signed_in_without_a_key"), pytest.param("jwt-session-alice", 12, id="own_key")),
+)
+async def test_only_a_caller_without_a_key_keeps_its_logged_session_key_out_of_the_key_token_count(
+    own_key: str | None, settled_key_tokens: int | None
+) -> None:
+    auth: Final = UserAPIKeyAuth(user_id="alice", api_key=own_key)
+    request: Final = Request(
+        auth,
+        _CHAT,
+        logged_metadata={"user_api_key_hash": "jwt-session-alice"},
+        logged={"litellm_params": {"metadata": {"model_group": "gpt-4o", "user_api_key_auth": auth}}},
+    )
+    side: Final = _side(_clock(None))
+
+    assert await _run(side, 0, _admit, request) is None
+    await _run(side, 0, _end, request)
+
+    scope: Final = RateLimitScope("api_key", "jwt-session-alice")
+    assert side.limiter.rate_limits.local((scope.counter("tokens"),)) == (settled_key_tokens,)
+
+
+@pytest.mark.asyncio
 async def test_post_call_charging_without_reservation_matches_python(
     backend: int | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

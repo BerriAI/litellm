@@ -44,9 +44,13 @@ from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 async def user_api_key_auth(request: Request, api_key: str) -> UserAPIKeyAuth:
     if api_key == os.environ["LITELLM_MASTER_KEY"]:
         return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.PROXY_ADMIN)
-    _, team_id, user_id, own_key, own_token = api_key.split(":")
+    _, team_id, user_id, own_key, own_token, own_key_tpm_limit = api_key.split(":")
     return UserAPIKeyAuth(
-        team_id=team_id, user_id=user_id or None, api_key=own_key or None, token=own_token or None
+        team_id=team_id,
+        user_id=user_id or None,
+        api_key=own_key or None,
+        token=own_token or None,
+        tpm_limit=int(own_key_tpm_limit) if own_key_tpm_limit else None,
     )
 """
 
@@ -74,8 +78,15 @@ class CustomAuthProxy:
     gateway: Gateway
     provider: Wire
 
-    def token(self, team_id: str, subject: str | None = None, own_key: str = "", own_token: str = "") -> str:
-        return f"custom:{team_id}:{subject or ''}:{own_key}:{own_token}"
+    def token(
+        self,
+        team_id: str,
+        subject: str | None = None,
+        own_key: str = "",
+        own_token: str = "",
+        own_key_tpm_limit: int | None = None,
+    ) -> str:
+        return f"custom:{team_id}:{subject or ''}:{own_key}:{own_token}:{own_key_tpm_limit or ''}"
 
 
 def _chat_completion(marker: str) -> dict[str, JsonValue]:
@@ -533,6 +544,32 @@ def test_custom_auth_callers_with_their_own_key_or_no_user_keep_their_logged_key
 
         assert with_a_key == sha256(own_key.encode()).hexdigest()
         assert without_a_user == ""
+
+
+@pytest.mark.parametrize("keyless_proxy", ["custom_auth"], indirect=True)
+def test_a_custom_auth_key_named_like_its_users_session_key_keeps_its_token_limit(
+    keyless_proxy: CustomAuthProxy,
+) -> None:
+    proxy: Final = keyless_proxy.gateway
+    with proxy.scenario() as scenario:
+        model: Final = scenario.model()
+        user: Final = scenario.user(user_role="internal_user")
+        team: Final = scenario.team(models=[model], members_with_roles=[{"role": "user", "user_id": user}])
+        unlimited: Final = _chat(proxy, model, keyless_proxy.token(team, user, f"partner-{uuid.uuid4().hex}"))
+        assert unlimited.status_code == 200, unlimited.text
+        tokens_per_reply: Final = unlimited.json()["usage"]["total_tokens"]
+        fits_three_replies: Final = 3 * tokens_per_reply + tokens_per_reply // 2
+        token: Final = keyless_proxy.token(team, user, f"jwt-session-{user}", own_key_tpm_limit=fits_three_replies)
+
+        def status_once_settled() -> int:
+            response: Final = _chat(proxy, model, token)
+            if response.status_code == 200:
+                assert _logged_key(proxy, response) == f"jwt-session-{user}"
+            return response.status_code
+
+        statuses: Final = [status_once_settled() for _ in range(4)]
+
+        assert statuses == [200, 200, 200, 429]
 
 
 @pytest.mark.parametrize("keyless_proxy", ["custom_auth"], indirect=True)

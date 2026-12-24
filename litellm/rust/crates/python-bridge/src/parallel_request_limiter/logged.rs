@@ -39,6 +39,8 @@ const METADATA_MEMBERS: [&str; 14] = [
 ];
 /// `INTERNAL_CALL_ORIGIN_METADATA_KEY`.
 const ORIGIN_MEMBER: &str = "internal_call_origin";
+/// The request metadata's `UserAPIKeyAuth`.
+const AUTH_MEMBER: &str = "user_api_key_auth";
 /// How deep a dict is read before its members count only for their truthiness.
 const DEPTH: usize = 8;
 
@@ -273,24 +275,48 @@ fn text(value: Option<Bound<'_, PyAny>>) -> Option<String> {
     Some(text.to_string_lossy().into_owned())
 }
 
-/// `get_litellm_metadata_from_kwargs(kwargs).get(INTERNAL_CALL_ORIGIN_METADATA_KEY)`.
-fn origin(kwargs: &Bound<'_, PyAny>) -> PyResult<Value> {
+/// `get_litellm_metadata_from_kwargs(kwargs)`.
+fn request_metadata<'py>(kwargs: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
     let Some(params) = member(kwargs, "litellm_params") else {
-        return Ok(Value::Null);
+        return Ok(None);
     };
-    let mut metadata = None;
     for name in ["litellm_metadata", "metadata"] {
         if let Some(candidate) = member(&params, name)
             && candidate.is_truthy()?
         {
-            metadata = Some(candidate);
-            break;
+            return Ok(Some(candidate));
         }
     }
-    match metadata.and_then(|metadata| member(&metadata, ORIGIN_MEMBER)) {
+    Ok(None)
+}
+
+/// The request metadata's `INTERNAL_CALL_ORIGIN_METADATA_KEY`.
+fn origin(metadata: Option<&Bound<'_, PyAny>>) -> PyResult<Value> {
+    match metadata.and_then(|metadata| member(metadata, ORIGIN_MEMBER)) {
         Some(origin) => lenient(&origin, DEPTH),
         None => Ok(Value::Null),
     }
+}
+
+/// Whether the request's `UserAPIKeyAuth` has no key of its own, as
+/// `LiteLLMProxyRequestSetup.get_own_api_key` reads it. A call without that record keeps its key.
+fn keyless(metadata: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
+    let Some(auth) = metadata.and_then(|metadata| member(metadata, AUTH_MEMBER)) else {
+        return Ok(false);
+    };
+    let field = |name: &str| auth.getattr(name).ok().filter(|value| !value.is_none());
+    if field("api_key").is_some() {
+        return Ok(false);
+    }
+    let session_token = match field("is_session_token") {
+        Some(flag) => flag.is_truthy()?,
+        None => false,
+    };
+    let aliased = match field("key_alias") {
+        Some(alias) => alias.is_truthy()?,
+        None => false,
+    };
+    Ok(!(session_token && aliased))
 }
 
 /// A logging callback's call: its ids, the standard logging metadata, and its response and
@@ -310,10 +336,11 @@ pub(super) fn logged_call<'py>(
             }
         }
     }
+    let request_metadata = request_metadata(kwargs)?;
     Ok(LoggedCall {
         call_id: text(member(kwargs, "litellm_call_id")),
         call_type: text(member(kwargs, "call_type")),
-        origin: origin(kwargs)?,
+        origin: origin(request_metadata.as_ref())?,
         user: match member(kwargs, "user") {
             Some(user) => lenient(&user, DEPTH)?,
             None => Value::Null,
@@ -323,6 +350,7 @@ pub(super) fn logged_call<'py>(
         combined: logged_object(&classes, member(kwargs, "combined_usage_object"), None)?,
         provider_billed: false,
         ended_before_slot_reuse: false,
+        keyless: keyless(request_metadata.as_ref())?,
     })
 }
 

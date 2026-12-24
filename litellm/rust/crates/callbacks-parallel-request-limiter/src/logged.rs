@@ -118,6 +118,10 @@ pub struct LoggedCall {
     /// slot is now that call's to release.
     #[serde(default)]
     pub ended_before_slot_reuse: bool,
+    /// Whether the caller signed in without a key of its own, so the logged key is only the name
+    /// its spend is recorded under.
+    #[serde(default)]
+    pub keyless: bool,
 }
 
 /// A model the settlement may charge, as the router and the key's records resolve it.
@@ -415,7 +419,9 @@ impl LoggedCall {
             app_id: member("user_api_key_app_id"),
             app_group_id: member("user_api_key_app_group_id"),
             user_api_key_hash: member("user_api_key_hash").filter(|hash| {
-                jwt_session_key(user_id.as_deref().unwrap_or_default()).as_ref() != Some(hash)
+                !self.keyless
+                    || jwt_session_key(user_id.as_deref().unwrap_or_default()).as_ref()
+                        != Some(hash)
             }),
             user_api_key_user_id: user_id,
             user_api_key_team_id: member("user_api_key_team_id"),
@@ -786,18 +792,26 @@ mod tests {
     }
 
     #[rstest]
-    #[case::virtual_key("0f3a", "alice", Some("0f3a"))]
-    #[case::own_jwt_session_key("jwt-session-alice", "alice", None)]
-    #[case::another_users_jwt_session_key("jwt-session-bob", "alice", Some("jwt-session-bob"))]
-    fn a_keyless_jwt_callers_logged_key_names_no_key_scope(
+    #[case::virtual_key("0f3a", "alice", false, Some("0f3a"))]
+    #[case::keyless_callers_session_key("jwt-session-alice", "alice", true, None)]
+    #[case::own_key_named_like_a_session_key(
+        "jwt-session-alice",
+        "alice",
+        false,
+        Some("jwt-session-alice")
+    )]
+    #[case::another_users_session_key("jwt-session-bob", "alice", true, Some("jwt-session-bob"))]
+    fn only_a_keyless_callers_session_key_names_no_key_scope(
         #[case] logged_key: &str,
         #[case] user_id: &str,
+        #[case] keyless: bool,
         #[case] expected: Option<&str>,
     ) {
         let call = LoggedCall {
             metadata: members(
                 json!({"user_api_key_hash": logged_key, "user_api_key_user_id": user_id}),
             ),
+            keyless,
             ..LoggedCall::default()
         };
         let facts = call.success_facts(&Resolved::default(), TokenRateLimitType::Total, true);
