@@ -21,7 +21,7 @@ def _header(
     service_tier: str | None = None,
     data_residency: str | None = None,
     vertex_location: str | None = None,
-) -> dict[str, object]:
+) -> Mapping[str, object]:
     return {
         "candidates": [{"model": model, "provider": provider}],
         "source": {"from": "catalog"},
@@ -35,7 +35,7 @@ def _header(
     }
 
 
-def price_query(kind: str, header: Mapping[str, object], **facts: object) -> RustReceipt | None:
+def price_query(kind: str, header: Mapping[str, object], facts: Mapping[str, object]) -> RustReceipt | None:
     try:
         return model_cost_inputs.price_query({"kind": kind, **header, **facts})
     except (ValueError, TypeError):
@@ -50,7 +50,7 @@ def _split(receipt: RustReceipt | None) -> tuple[float, float] | None:
 def rust_rerank_cost(
     model: str, custom_llm_provider: str, billed_units: RerankBilledUnits | None
 ) -> tuple[float, float] | None:
-    return _split(price_query("rerank", _header(model, custom_llm_provider), billed_units=billed_units))
+    return _split(price_query("rerank", _header(model, custom_llm_provider), {"billed_units": billed_units}))
 
 
 def rust_speech_cost(
@@ -67,8 +67,7 @@ def rust_speech_cost(
         price_query(
             "speech",
             _header(model, custom_llm_provider, service_tier, data_residency),
-            prompt_characters=prompt_characters,
-            usage=billed_usage(usage),
+            {"prompt_characters": prompt_characters, "usage": billed_usage(usage)},
         )
     )
 
@@ -84,15 +83,17 @@ def rust_ocr_cost(
         price_query(
             "ocr",
             _header(model, custom_llm_provider),
-            pages_processed=usage_info.pages_processed,
-            annotation_pages=usage_info.pages_processed_annotation or 0,
-            credits=credits if isinstance(credits, int | float) else None,
-            batch=False,
+            {
+                "pages_processed": usage_info.pages_processed,
+                "annotation_pages": usage_info.pages_processed_annotation or 0,
+                "credits": credits if isinstance(credits, int | float) else None,
+                "batch": False,
+            },
         )
     )
 
 
-def _duration(seconds: float) -> dict[str, int]:
+def _duration(seconds: float) -> Mapping[str, int]:
     whole: Final = int(seconds)
     return {"secs": whole, "nanos": round((seconds - whole) * 1_000_000_000)}
 
@@ -112,9 +113,7 @@ def rust_transcription_cost(
         price_query(
             "transcription",
             _header(model, pricing_provider, service_tier, data_residency),
-            duration=_duration(billed_duration),
-            reports_tokens=reports_tokens,
-            usage=billed_usage(usage),
+            {"duration": _duration(billed_duration), "reports_tokens": reports_tokens, "usage": billed_usage(usage)},
         )
     )
 
@@ -130,8 +129,7 @@ def rust_search_cost(
         price_query(
             "search",
             _header(pricing_model, custom_llm_provider),
-            queries=number_of_queries,
-            max_results=10 if max_results is None else max_results,
+            {"queries": number_of_queries, "max_results": 10 if max_results is None else max_results},
         )
     )
 
@@ -150,7 +148,7 @@ def rust_token_kind_cost(
         price_query(
             kind,
             _header(model, custom_llm_provider, service_tier, data_residency, vertex_location),
-            usage=billed_usage(usage),
+            {"usage": billed_usage(usage)},
         )
     )
 
@@ -168,9 +166,11 @@ def rust_video_cost(
     receipt: Final = price_query(
         "video",
         _header(model, custom_llm_provider),
-        duration=_duration(duration_seconds),
-        resolution=resolution,
-        video_count=video_count,
-        billable_input_images=billable_input_images,
+        {
+            "duration": _duration(duration_seconds),
+            "resolution": resolution,
+            "video_count": video_count,
+            "billable_input_images": billable_input_images,
+        },
     )
     return None if receipt is None else receipt.total

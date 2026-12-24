@@ -95,6 +95,7 @@ mod tests {
     use super::{QUERY, RerankBilledUnits, RerankQuery, price};
     use crate::price::Meter;
     use crate::query::Provider;
+    use crate::receipt::PriceOutcome;
     use crate::testing::{TestSource, candidate, header, total_of, unit_row};
 
     #[rstest]
@@ -121,5 +122,34 @@ mod tests {
             }),
         };
         assert_eq!(total_of(price(&source, &query)), expected);
+    }
+
+    #[rstest]
+    #[case::scaleway_bills_total_tokens("scaleway", &[(Meter::TEXT_INPUT, 0.5)], Some(0.5 * 24.0))]
+    #[case::qwencloud_bills_total_tokens("qwencloud", &[(Meter::TEXT_INPUT, 0.5)], Some(0.5 * 24.0))]
+    #[case::fireworks_without_a_query_rate_is_left_to_the_host("fireworks_ai", &[(Meter::TEXT_INPUT, 0.5)], None)]
+    #[case::fireworks_bills_search_units_at_the_query_rate("fireworks_ai", &[(QUERY, 0.002)], Some(0.002 * 3.0))]
+    fn bills_by_the_rule_of_the_providers_config(
+        #[case] provider: &str,
+        #[case] rates: &[(Meter, f64)],
+        #[case] expected: Option<f64>,
+    ) {
+        let source = TestSource::with_row("some/reranker", unit_row(rates));
+        let query = RerankQuery {
+            header: header(vec![candidate(
+                Provider::Other(provider.into()),
+                "some/reranker",
+            )]),
+            billed_units: Some(RerankBilledUnits {
+                search_units: Some(3),
+                input_tokens: None,
+                total_tokens: Some(24),
+            }),
+        };
+        let priced = match price(&source, &query) {
+            outcome @ PriceOutcome::Priced(_) => Some(total_of(outcome)),
+            PriceOutcome::Unpriced(_) => None,
+        };
+        assert_eq!(priced, expected);
     }
 }
