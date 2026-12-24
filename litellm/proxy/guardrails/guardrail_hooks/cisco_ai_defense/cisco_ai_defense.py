@@ -2545,21 +2545,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 "_unscanned": True,
             }
 
-        upstream_status_code = getattr(error, "status_code", None)
-        if isinstance(upstream_status_code, int) and 400 <= upstream_status_code < 500:
-            # Relay upstream client/configuration errors (for example, a
-            # missing policy returns 400 or 428) so callers can diagnose and
-            # fix the request/connection configuration. A 503 would imply the
-            # inspection service is unavailable, which is misleading here.
-            raise HTTPException(
-                status_code=upstream_status_code,
-                detail={
-                    "error": "Cisco AI Defense inspection request failed",
-                    "message": str(error),
-                    "error_type": type(error).__name__,
-                },
-            )
-
+        # Do not relay upstream status codes or response bodies to API callers.
+        # The detailed exception has already been recorded in LiteLLM logs.
         raise HTTPException(
             status_code=503,
             detail={

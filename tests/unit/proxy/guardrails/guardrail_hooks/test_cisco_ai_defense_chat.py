@@ -6,6 +6,9 @@ from openai.types.responses.response_function_web_search import (
     ActionOpenPage,
     ActionSearch,
 )
+from litellm.proxy.guardrails.guardrail_hooks.cisco_ai_defense.cisco_ai_defense import (
+    CiscoAIDefenseGuardrailAPIError,
+)
 
 from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils import (
     CHAT_URL,
@@ -3527,6 +3530,35 @@ class TestCiscoAIDefenseRedactAction:
 
 
 class TestCiscoAIDefenseJsonRpcError:
+
+    @pytest.mark.asyncio
+    async def test_upstream_4xx_is_generic_503_with_details_only_in_logs(self):
+        g = _make_guardrail(name="cisco-chat", fallback_on_error="block")
+        upstream_error = CiscoAIDefenseGuardrailAPIError(
+            "Cisco AI Defense chat API returned HTTP 401: Unauthorized",
+            status_code=401,
+        )
+        data = {"messages": [{"role": "user", "content": "hello"}]}
+
+        with _patch_inspection_post(g, AsyncMock(side_effect=upstream_error)):
+            with pytest.raises(HTTPException) as exc:
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=DualCache(),
+                    data=data,
+                    call_type="completion",
+                )
+
+        assert exc.value.status_code == 503
+        assert exc.value.detail == {
+            "error": "Cisco AI Defense guardrail unavailable",
+            "message": (
+                "Cisco AI Defense scanning service is temporarily unavailable and fallback_on_error='block'"
+            ),
+            "error_type": "CiscoAIDefenseGuardrailAPIError",
+        }
+        logged = data["metadata"]["standard_logging_guardrail_information"][0]
+        assert "HTTP 401: Unauthorized" in logged["guardrail_response"]["error"]
 
     @pytest.mark.parametrize(
         "fallback_on_error,cisco_body,expects_block",
