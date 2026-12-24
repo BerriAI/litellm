@@ -573,6 +573,8 @@ _PROXY_CREDENTIAL_ENV_VARS: Final = (
     "BEDROCK_MANTLE_API_KEY",
     "AZURE_OPENAI_AD_TOKEN",
     "AZURE_USERNAME",
+    "AZURE_CLIENT_SECRET",
+    "AWS_ROLE_NAME",
     "WATSONX_TOKEN",
     "WATSONX_ZENAPIKEY",
     "GIGACHAT_ACCESS_TOKEN",
@@ -612,9 +614,10 @@ def proxy_holds_no_self_hosted_keys(monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.param({"model": "azure/gpt-5.4-mini", "api_base": "https://caller.openai.azure.com"}, id="azure"),
         pytest.param({"model": _BEDROCK_MODEL, "aws_access_key_id": "caller-key-id"}, id="bedrock_half_key_pair"),
         pytest.param(
-            {"model": _BEDROCK_MODEL, **{k: v for k, v in _CALLER_AWS_KEYS.items() if k != "aws_region_name"}},
-            id="bedrock_key_pair_without_region_or_session_token_signs_with_the_default_chain",
+            {"model": _BEDROCK_MODEL, **_CALLER_AWS_KEYS, "aws_role_name": "arn:aws:iam::123456789012:role/proxy-role"},
+            id="a_role_the_proxy_already_runs_as_signs_with_its_identity",
         ),
+        pytest.param({"model": "sap/gpt-5.4-mini", "api_key": "caller-key"}, id="sap_key_that_is_no_service_key"),
         pytest.param(
             {"model": _BEDROCK_MODEL, **_CALLER_AWS_KEYS, "aws_profile_name": "proxy-host-profile"},
             id="bedrock_host_profile_outranks_keys",
@@ -734,6 +737,21 @@ def test_a_credential_the_call_would_not_use_does_not_count(request_body: Mappin
             id="null_default_is_skipped",
         ),
         pytest.param(_one_deployment({"model": _BEDROCK_MODEL, **_CALLER_AWS_KEYS}), id="bedrock_keys"),
+        pytest.param(
+            _one_deployment({"model": _BEDROCK_MODEL, **{k: v for k, v in _CALLER_AWS_KEYS.items() if k != "aws_region_name"}}),
+            id="bedrock_keys_without_region",
+        ),
+        pytest.param(
+            _one_deployment({"model": "azure_ai/gpt-5.4-mini", "azure_ad_token": "caller"}), id="azure_ai_ad_token"
+        ),
+        pytest.param(
+            _one_deployment({"model": "watsonx/ibm/granite-4-h-small", "watsonx_credentials": {"apikey": "caller"}}),
+            id="watsonx_credentials",
+        ),
+        pytest.param(
+            _one_deployment({"model": "sap/gpt-5.4-mini", "api_key": {"clientid": "caller", "clientsecret": "caller"}}),
+            id="sap_service_key",
+        ),
         pytest.param(
             _one_deployment(
                 {
@@ -8313,6 +8331,18 @@ def test_a_search_tool_that_takes_no_key_is_allowed_without_one(proxy_holds_no_s
             id="azure_env_ad_token_outranks_api_key",
         ),
         pytest.param(
+            _one_deployment({"model": "azure/gpt-5.4-mini", "azure_ad_token": "caller"}),
+            "AZURE_CLIENT_SECRET",
+            "/v1/responses",
+            id="azure_env_entra_client_outranks_a_callers_token",
+        ),
+        pytest.param(
+            _one_deployment({"model": _BEDROCK_MODEL, **_CALLER_AWS_KEYS}),
+            "AWS_ROLE_NAME",
+            "/v1/chat/completions",
+            id="aws_env_role_outranks_keys",
+        ),
+        pytest.param(
             {"user_config": {"search_tools": [{"search_tool_name": "caller-search", "litellm_params": {"search_provider": "duckduckgo"}}]}},
             "DUCKDUCKGO_API_BASE",
             "/v1/search",
@@ -8334,16 +8364,10 @@ def test_a_caller_credential_the_proxys_own_env_outranks_does_not_count(
         _check_user_config(request_body, route=route)
 
 
-def test_a_region_from_the_proxy_env_completes_the_callers_aws_keys(
-    proxy_holds_no_self_hosted_keys: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    keys_without_region: Final = {k: v for k, v in _CALLER_AWS_KEYS.items() if k != "aws_region_name"}
-    request_body: Final = _one_deployment({"model": _BEDROCK_MODEL, **keys_without_region})
-    with pytest.raises(ValueError, match="carries no bedrock credential of its own"):
-        _check_user_config(request_body)
+def test_a_bedrock_bearer_counts_on_image_generation(proxy_holds_no_self_hosted_keys: None) -> None:
+    request_body: Final = _one_deployment({"model": "bedrock/amazon.nova-canvas-v1:0", "api_key": "caller-bearer"})
 
-    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
-    assert _check_user_config(request_body) is True
+    assert _check_user_config(request_body, route="/v1/images/generations") is True
 
 
 @pytest.mark.parametrize(

@@ -1386,13 +1386,20 @@ def _is_login_and_password(value: object) -> bool:
     return _is_non_blank_string(value) and ":" in str(value)
 
 
+def _is_watsonx_credentials(value: object) -> bool:
+    document: Final = _coerce_metadata_to_dict(value)
+    return document is not None and any(
+        _is_non_blank_string(document.get(key)) for key in ("apikey", "api_key", "token")
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _CallerCredential:
     fields: tuple[str, ...]
     accepts: Callable[[object], bool] = _is_non_blank_string
     call_types: frozenset[str] | None = None
     outranked_by_env: tuple[str, ...] = ()
-    env_fallbacks: Mapping[str, str] = MappingProxyType({})
+    outranked_by_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1402,19 +1409,19 @@ class _KeylessProvider:
 
 
 _CALLER_API_KEY: Final = _CallerCredential(("api_key",))
-_AWS_ENV_OUTRANKING_CALLER_KEYS: Final = ("AWS_PROFILE_NAME", "AWS_WEB_IDENTITY_TOKEN", "AWS_BEARER_TOKEN_BEDROCK")
+_AWS_ENV_OUTRANKING_CALLER_KEYS: Final = (
+    "AWS_PROFILE_NAME",
+    "AWS_ROLE_NAME",
+    "AWS_WEB_IDENTITY_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+)
 
 
-def _caller_aws_keys(outranked_by_env: tuple[str, ...]) -> tuple[_CallerCredential, ...]:
-    return (
-        _CallerCredential(
-            ("aws_access_key_id", "aws_secret_access_key", "aws_region_name"),
-            outranked_by_env=outranked_by_env,
-            env_fallbacks=MappingProxyType({"aws_region_name": "AWS_REGION_NAME"}),
-        ),
-        _CallerCredential(
-            ("aws_access_key_id", "aws_secret_access_key", "aws_session_token"), outranked_by_env=outranked_by_env
-        ),
+def _caller_aws_keys(outranked_by_env: tuple[str, ...]) -> _CallerCredential:
+    return _CallerCredential(
+        ("aws_access_key_id", "aws_secret_access_key"),
+        outranked_by_env=outranked_by_env,
+        outranked_by_fields=("aws_role_name",),
     )
 
 
@@ -1431,12 +1438,19 @@ _BEDROCK_BEARER: Final = _CallerCredential(
             CallTypes.anthropic_messages,
             CallTypes.responses,
             CallTypes.aresponses,
+            CallTypes.text_completion,
+            CallTypes.atext_completion,
+            CallTypes.image_generation,
+            CallTypes.aimage_generation,
+            CallTypes.image_edit,
+            CallTypes.aimage_edit,
         )
     ),
 )
+_AZURE_ENV_ENTRA_CREDENTIALS: Final = ("AZURE_USERNAME", "AZURE_CLIENT_SECRET")
 _CALLER_AZURE_CREDENTIALS: Final = (
-    _CallerCredential(("api_key",), outranked_by_env=("AZURE_OPENAI_AD_TOKEN", "AZURE_USERNAME")),
-    _CallerCredential(("azure_ad_token",)),
+    _CallerCredential(("api_key",), outranked_by_env=("AZURE_OPENAI_AD_TOKEN", *_AZURE_ENV_ENTRA_CREDENTIALS)),
+    _CallerCredential(("azure_ad_token",), outranked_by_env=_AZURE_ENV_ENTRA_CREDENTIALS),
     _CallerCredential(("tenant_id", "client_id", "client_secret")),
     _CallerCredential(("azure_username", "azure_password", "client_id")),
 )
@@ -1449,22 +1463,32 @@ _CALLER_WATSONX_CREDENTIALS: Final = (
     _CallerCredential(("token",)),
     _CallerCredential(("zen_api_key",), outranked_by_env=("WATSONX_TOKEN",)),
     _CallerCredential(("api_key",), outranked_by_env=("WATSONX_TOKEN", "WATSONX_ZENAPIKEY")),
+    _CallerCredential(
+        ("watsonx_credentials",),
+        accepts=_is_watsonx_credentials,
+        outranked_by_env=("WATSONX_TOKEN", "WATSONX_ZENAPIKEY"),
+    ),
+    _CallerCredential(
+        ("wx_credentials",), accepts=_is_watsonx_credentials, outranked_by_env=("WATSONX_TOKEN", "WATSONX_ZENAPIKEY")
+    ),
 )
 _CALLER_CREDENTIALS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerCredential, ...]]] = MappingProxyType(
     {
-        LlmProviders.BEDROCK.value: (_BEDROCK_BEARER, *_CALLER_AWS_KEYS),
+        LlmProviders.BEDROCK.value: (_BEDROCK_BEARER, _CALLER_AWS_KEYS),
         LlmProviders.BEDROCK_MANTLE.value: (
             _CALLER_API_KEY,
-            *_caller_aws_keys((*_AWS_ENV_OUTRANKING_CALLER_KEYS, "BEDROCK_MANTLE_API_KEY")),
+            _caller_aws_keys((*_AWS_ENV_OUTRANKING_CALLER_KEYS, "BEDROCK_MANTLE_API_KEY")),
         ),
-        LlmProviders.SAGEMAKER.value: _CALLER_AWS_KEYS,
-        LlmProviders.SAGEMAKER_CHAT.value: _CALLER_AWS_KEYS,
-        LlmProviders.SAGEMAKER_NOVA.value: _CALLER_AWS_KEYS,
-        LlmProviders.AWS_POLLY.value: _CALLER_AWS_KEYS,
+        LlmProviders.SAGEMAKER.value: (_CALLER_AWS_KEYS,),
+        LlmProviders.SAGEMAKER_CHAT.value: (_CALLER_AWS_KEYS,),
+        LlmProviders.SAGEMAKER_NOVA.value: (_CALLER_AWS_KEYS,),
+        LlmProviders.AWS_POLLY.value: (_CALLER_AWS_KEYS,),
         LlmProviders.VERTEX_AI.value: _CALLER_VERTEX_CREDENTIALS,
         LlmProviders.VERTEX_AI_BETA.value: _CALLER_VERTEX_CREDENTIALS,
         LlmProviders.AZURE.value: _CALLER_AZURE_CREDENTIALS,
         LlmProviders.AZURE_TEXT.value: _CALLER_AZURE_CREDENTIALS,
+        LlmProviders.AZURE_AI.value: (_CALLER_API_KEY, _CallerCredential(("azure_ad_token",))),
+        LlmProviders.SAP_GENERATIVE_AI_HUB.value: (_CallerCredential(("api_key",), accepts=_is_credential_document),),
         LlmProviders.WATSONX.value: _CALLER_WATSONX_CREDENTIALS,
         LlmProviders.WATSONX_TEXT.value: _CALLER_WATSONX_CREDENTIALS,
         LlmProviders.GIGACHAT.value: (
@@ -1537,10 +1561,7 @@ def _first_proxy_credential_refusal(deployment: _UserConfigDeployment, call_type
 def _proxy_credential_refusal(
     layers: tuple[Mapping[str, object], ...], provider: str | None, call_types: frozenset[str]
 ) -> str | None:
-    host_param: Final = next(
-        (param for param in _PROXY_HOST_CREDENTIAL_PARAMS if any(layer.get(param) is not None for layer in layers)),
-        None,
-    )
+    host_param: Final = next((param for param in _PROXY_HOST_CREDENTIAL_PARAMS if _any_layer_sets(layers, param)), None)
     if host_param is not None:
         return f"sets {host_param}, which names a credential on the proxy host. Send your own credential instead."
     name: Final = provider or "provider"
@@ -1568,7 +1589,7 @@ def _runs_keyless_on_the_callers_server(layers: tuple[Mapping[str, object], ...]
     keyless: Final = _KEYLESS_PROVIDERS.get(provider or "")
     if keyless is None or litellm.api_key or any(get_secret_str_with_env_fallback(env) for env in keyless.key_env_vars):
         return False
-    if _field_carried(layers, "api_base", _is_non_blank_string, None):
+    if _field_carried(layers, "api_base", _is_non_blank_string):
         return True
     return keyless.public_default_base_env_vars is not None and not any(
         get_secret_str_with_env_fallback(env_var) for env_var in keyless.public_default_base_env_vars
@@ -1623,21 +1644,20 @@ def _carries(
 ) -> bool:
     if credential.call_types is not None and not (call_types and call_types <= credential.call_types):
         return False
-    if _outranked_by_proxy_env(credential):
+    if _outranked_by_proxy_env(credential) or any(
+        _any_layer_sets(layers, field) for field in credential.outranked_by_fields
+    ):
         return False
-    return all(
-        _field_carried(layers, field, credential.accepts, credential.env_fallbacks.get(field))
-        for field in credential.fields
-    )
+    return all(_field_carried(layers, field, credential.accepts) for field in credential.fields)
 
 
-def _field_carried(
-    layers: tuple[Mapping[str, object], ...], field: str, accepts: Callable[[object], bool], env_fallback: str | None
-) -> bool:
+def _any_layer_sets(layers: tuple[Mapping[str, object], ...], field: str) -> bool:
+    return any(layer.get(field) is not None for layer in layers)
+
+
+def _field_carried(layers: tuple[Mapping[str, object], ...], field: str, accepts: Callable[[object], bool]) -> bool:
     values: Final = tuple(layer[field] for layer in layers if field in layer)
-    if not values:
-        return env_fallback is not None and bool(get_secret_str_with_env_fallback(env_fallback))
-    return all(map(accepts, values))
+    return bool(values) and all(map(accepts, values))
 
 
 def _nested_configs(params: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
