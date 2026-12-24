@@ -234,7 +234,7 @@ class ClaudeCodeRoutingNames:
         registry: Final = self.llm_router.registry()
         usable: Final = (
             deployment
-            for deployment in registry.deployments(lookup_id, source="named") or ()
+            for deployment in registry.deployments(lookup_id, source="all", team_id=self.team_id) or ()
             if registry.includes(deployment, team_id=self.team_id)
         )
         return next((name for name in map(_anthropic_name, usable) if name is not None), None)

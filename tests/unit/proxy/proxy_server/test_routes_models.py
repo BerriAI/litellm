@@ -462,6 +462,37 @@ def test_claude_code_lists_anthropic_model_names_in_its_own_view(
     }
 
 
+@pytest.mark.parametrize("team_model", ["team-sonnet", "model_name_team-1_sonnet"], ids=["public", "internal"])
+def test_a_team_key_lists_its_team_model_under_its_anthropic_model_name(
+    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, team_model: str
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-1_sonnet",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"},
+                "model_info": {
+                    "team_id": "team-1",
+                    "team_public_model_name": "team-sonnet",
+                    "anthropic_model_name": "claude-team-sonnet",
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    with auth_as(team_id="team-1", team_models=[team_model]):
+        openai_shape = client.get("/v1/models")
+        anthropic_shape = client.get("/v1/models", headers={"anthropic-version": "2023-06-01"})
+
+    assert [row["id"] for row in openai_shape.json()["data"]] == ["team-sonnet"]
+    assert [(row["id"], row["display_name"]) for row in anthropic_shape.json()["data"]] == [
+        ("claude-team-sonnet", "team-sonnet")
+    ]
+
+
 def test_anthropic_shape_lists_a_visible_alias_named_like_an_anthropic_model_name_once(
     client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch
 ) -> None:

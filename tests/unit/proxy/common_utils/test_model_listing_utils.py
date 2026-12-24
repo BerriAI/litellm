@@ -286,11 +286,13 @@ def test_a_team_anthropic_name_resolves_only_for_that_team():
             )
         ]
     )
-    entries = (("team-sonnet", "model_name_team-a_sonnet"),)
+    names = ClaudeCodeRoutingNames(router, "team-a")
 
-    assert dict(ClaudeCodeRoutingNames(router, "team-a").listed_anthropic_names(entries)) == {
+    assert dict(names.listed_anthropic_names((("team-sonnet", "model_name_team-a_sonnet"),))) == {
         "team-sonnet": "claude-team-sonnet"
     }
+    assert dict(names.listed_anthropic_names((("team-sonnet", "team-sonnet"),))) == {"team-sonnet": "claude-team-sonnet"}
+    assert dict(ClaudeCodeRoutingNames(router, "team-b").listed_anthropic_names((("team-sonnet", "team-sonnet"),))) == {}
     assert claude_code_requested_group("claude-team-sonnet", router, "team-a") == "team-sonnet"
     assert claude_code_requested_group("claude-team-sonnet", router, "team-b") is None
     assert claude_code_requested_group("claude-team-sonnet", router, None) is None
