@@ -12,7 +12,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
 from datetime import datetime, timezone
 from functools import wraps
-from typing import TYPE_CHECKING, Final, ParamSpec, TypeVar, cast
+from typing import TYPE_CHECKING, Final, Literal, ParamSpec, TypeVar, cast
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -45,7 +45,9 @@ _unsent_transform: Final[ContextVar[bool]] = ContextVar("unsent_transform", defa
 
 _resent_on: Final[ContextVar[Callable[[Exception], bool] | None]] = ContextVar("resent_on", default=None)
 
-_nested_tool_call_failure: Final[ContextVar[bool]] = ContextVar("nested_tool_call_failure", default=False)
+_nested_tool_call_failure: Final[ContextVar[Literal["marks_request_span", "spares_request_span"] | None]] = ContextVar(
+    "nested_tool_call_failure", default=None
+)
 
 _request_parent_otel_span: Final[ContextVar[Span | None]] = ContextVar("request_parent_otel_span", default=None)
 
@@ -208,8 +210,9 @@ def is_resent_failure(error: Exception) -> bool:
 
 
 @contextmanager
-def nested_tool_call_failure() -> Generator[None]:
-    token: Final = _nested_tool_call_failure.set(True)
+def nested_tool_call_failure(*, spares_request_span: bool = False) -> Generator[None]:
+    """``spares_request_span``: OTEL loggers put no error on the span of the request around the call, nor end it."""
+    token: Final = _nested_tool_call_failure.set("spares_request_span" if spares_request_span else "marks_request_span")
     try:
         yield
     finally:
@@ -217,7 +220,17 @@ def nested_tool_call_failure() -> Generator[None]:
 
 
 def reporting_nested_tool_call_failure() -> bool:
-    return _nested_tool_call_failure.get()
+    return _nested_tool_call_failure.get() is not None
+
+
+def nested_failure_spares_request_span() -> bool:
+    return _nested_tool_call_failure.get() == "spares_request_span"
+
+
+def is_tool_error_answered_to_model(error: object) -> bool:
+    """A model's tool answered isError: no LLM alert, no incident, still counted as a tool call."""
+    answered: Final[object] = getattr(error, "answered_to_model", False)
+    return answered is True
 
 
 def set_request_parent_otel_span(span: Span) -> None:

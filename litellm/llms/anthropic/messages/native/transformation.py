@@ -56,6 +56,7 @@ from ...common_utils import (
     disables_thinking,
     drop_clear_thinking_edits_for_model,
     is_billing_header,
+    is_claude_code_attribution_block,
     is_claude_model_target,
     is_malformed_billing_header,
     merge_anthropic_beta_headers,
@@ -67,6 +68,7 @@ from ...common_utils import (
     strip_unsignable_thinking_blocks_for_claude,
     supports_per_turn_effort,
     tools_without_custom_field,
+    with_resolved_native_advisor_models,
 )
 from .mid_conversation_system import (
     as_system_content_blocks,
@@ -123,6 +125,10 @@ def _ensure_stop_sequence(response: AnthropicMessagesResponse) -> AnthropicMessa
 
 
 _MESSAGES_ADAPTER: Final = TypeAdapter(list[dict[str, object]])
+
+
+def _never_dropped(_text: str) -> bool:
+    return False
 
 
 class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
@@ -204,6 +210,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             "reasoning_effort",
             "safeguards",
             "thread",
+            "resumption",
+            "server_timeout_minutes",
             # TODO: Add Anthropic `metadata` support
             # "metadata",
         ]
@@ -215,6 +223,20 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         return is_beta_header_supported_by_bundled_config(
             ANTHROPIC_BETA_HEADER_VALUES.MESSAGE_THREADS_2026_08_12.value, self._beta_headers_provider
         )
+
+    def supports_resumption(self) -> bool:
+        """
+        Whether the upstream platform takes ``resumption`` and ``server_timeout_minutes``. Both need
+        the resumption beta, so a platform whose beta map has no cell for it rejects them as extra inputs.
+        """
+        return is_beta_header_supported_by_bundled_config(
+            ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value, self._beta_headers_provider
+        )
+
+    def drop_unserved_resumption(self, params: dict[str, object]) -> None:  # mutable-ok: pops the request's own dict
+        if not self.supports_resumption():
+            params.pop("resumption", None)
+            params.pop("server_timeout_minutes", None)
 
     def supports_safeguards(self) -> bool:
         """
@@ -284,6 +306,15 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         """
         return False
 
+    def should_strip_only_leading_billing_metadata(self) -> bool:
+        """
+        Whether the drop stops at the first kept system block.
+
+        Vertex AI and Bedrock only mind the prefix at the start of the system prompt, so a later
+        block that starts with it is the caller's own text and stays.
+        """
+        return False
+
     def _strips_some_billing_metadata(self) -> bool:
         return self.should_strip_billing_metadata() or self.should_strip_malformed_billing_metadata()
 
@@ -298,18 +329,25 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         )
 
     @staticmethod
-    def _filter_billing_headers_from_system(system_param, only_malformed: bool = False):
+    def _filter_billing_headers_from_system(system_param, only_malformed: bool = False, only_leading: bool = False):
         """
         Filter out x-anthropic-billing-header metadata from system parameter.
 
         Args:
             system_param: Can be a string or a list of system message content blocks
             only_malformed: Keep Claude Code's own billing header and drop other text with the prefix
+            only_leading: Drop the blocks ahead of the first kept one, so text further down that
+                happens to start with the prefix still reaches the model. Unless only_malformed is set,
+                Claude Code's own billing header is still dropped further down, since its value differs
+                per conversation and would change the cached prompt prefix
 
         Returns:
             Filtered system parameter (string or list), or None if all content was filtered
         """
         is_dropped: Final = is_malformed_billing_header if only_malformed else is_billing_header
+        is_dropped_after_kept_block: Final = (
+            is_dropped if not only_leading else _never_dropped if only_malformed else is_claude_code_attribution_block
+        )
         if isinstance(system_param, str):
             # If it's a string and starts with billing header, filter it out
             if is_dropped(system_param):
@@ -322,8 +360,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 if isinstance(content_block, dict):
                     text = content_block.get("text", "")
                     content_type = content_block.get("type", "")
-                    # Skip text blocks that start with billing header
-                    if content_type == "text" and isinstance(text, str) and is_dropped(text):
+                    drops = is_dropped_after_kept_block if filtered_list else is_dropped
+                    if content_type == "text" and isinstance(text, str) and drops(text):
                         continue
                     filtered_list.append(content_block)
                 else:
@@ -416,7 +454,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ]
         filtered_system: Final = (
             self._filter_billing_headers_from_system(
-                system_content, only_malformed=not self.should_strip_billing_metadata()
+                system_content,
+                only_malformed=not self.should_strip_billing_metadata(),
+                only_leading=self.should_strip_only_leading_billing_metadata(),
             )
             if self._strips_some_billing_metadata()
             else system_content
@@ -836,6 +876,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ):
             anthropic_messages_optional_request_params.pop("safeguards")  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
 
+        self.drop_unserved_resumption(anthropic_messages_optional_request_params)  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
+
         output_format: Final[object] = anthropic_messages_optional_request_params.get("output_format")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the request params arrive as a bare dict
         if (
             output_format is not None
@@ -912,7 +954,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         system_param: Final = anthropic_messages_optional_request_params.get("system")
         if self._strips_some_billing_metadata() and system_param is not None:
             filtered_system: Final = self._filter_billing_headers_from_system(
-                system_param, only_malformed=not self.should_strip_billing_metadata()
+                system_param,  # pyright: ignore[reportUnknownArgumentType]  # the base signature types this as a bare dict
+                only_malformed=not self.should_strip_billing_metadata(),
+                only_leading=self.should_strip_only_leading_billing_metadata(),
             )
             if filtered_system is not None and len(filtered_system) > 0:
                 anthropic_messages_optional_request_params["system"] = filtered_system
@@ -941,8 +985,11 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         # Auto-strip advisor blocks from history if advisor tool is absent.
         # Prevents Anthropic 400: advisor_tool_result in history requires advisor tool.
         # A thread continue turn omits tools by contract and the stored tools still apply, so it keeps them.
-        tools: Final = anthropic_messages_optional_request_params.get("tools")
-        _tools: Final = tools or []
+        tools: Final = with_resolved_native_advisor_models(
+            anthropic_messages_optional_request_params.get("tools"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the request params arrive as a bare dict
+            {bucket: litellm_params.get(bucket) for bucket in ("metadata", "litellm_metadata")},
+        )
+        _tools: Final = tools if isinstance(tools, list) else []
         _has_advisor: Final = any(isinstance(t, dict) and t.get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE for t in _tools)
         if not _has_advisor and not continues_message_thread(
             anthropic_messages_optional_request_params.get("thread")  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the request params arrive as a bare dict
@@ -1055,6 +1102,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         - output_format: adds 'structured-outputs-2025-11-13'
         - speed: adds 'fast-mode-2026-02-01'
         - a message carrying output_config: adds 'per-turn-control-2026-07-01'
+        - resumption or server_timeout_minutes: adds 'resumption-2026-10-08'
 
         Args:
             headers: Request headers dict
@@ -1104,6 +1152,14 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             beta_map_provider or custom_llm_provider,
         ):
             beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value)
+
+        resumable: Final = optional_params.get("resumption") is not None  # pyright: ignore[reportUnknownMemberType]  # the optional params arrive as a bare dict
+        server_timed: Final = optional_params.get("server_timeout_minutes") is not None  # pyright: ignore[reportUnknownMemberType]  # the optional params arrive as a bare dict
+        if (resumable or server_timed) and is_beta_header_supported_by_bundled_config(
+            ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value,
+            beta_map_provider or custom_llm_provider,
+        ):
+            beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value)
 
         if messages_carry_output_config(scanned_messages):
             beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01.value)

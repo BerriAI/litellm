@@ -1800,6 +1800,9 @@ DEVIATIONS_FROM_THE_OPENAI_SHAPE = {
         422: (litellm.APIError, 422),
         500: (litellm.APIError, 500),
     },
+    "cysuo": {
+        422: (litellm.BadRequestError, 400),
+    },
     "inferenceapis": {
         422: (litellm.BadRequestError, 400),
     },
@@ -1839,6 +1842,7 @@ PROVIDERS_WITH_A_HANDLER = (
     "bedrock",
     "cloudflare",
     "cohere",
+    "cysuo",
     "databricks",
     "deepseek",
     "fireworks_ai",
@@ -2155,6 +2159,7 @@ PROVIDERS_THAT_RECOGNISE_A_FULL_CONTEXT_WINDOW = (
     "anthropic",
     "azure",
     "azure_ai",
+    "cysuo",
     "databricks",
     "deepseek",
     "fireworks_ai",
@@ -3301,10 +3306,7 @@ def test_completion_perplexity_exception_on_openai_client(monkeypatch):
             model="perplexity/mistral-7b-instruct",
             messages=[{"role": "user", "content": "hello"}],
         )
-    assert (
-        "The api_key client option must be set either by passing api_key to the client or by setting the PERPLEXITY_API_KEY environment variable"
-        in str(exc_info.value)
-    )
+    assert "No API key found for perplexity" in str(exc_info.value)
 
 
 @pytest.mark.asyncio

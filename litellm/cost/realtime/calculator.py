@@ -26,7 +26,7 @@ from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.transcription.calculator import ADDON_PRICING_MODELS as _ADDON_PRICING_MODELS
 from litellm.cost.transcription.pricing import first_declared_transcription_rate as _first_declared_transcription_rate
 from litellm.cost.transcription.pricing import transcription_usage_cost as _transcription_usage_cost
-from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
+from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds, realtime_speech_characters
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.llms.base import CachedTokensDetails, LiteLLMBaseModel
@@ -181,8 +181,11 @@ class RealtimeAPITokenUsageProcessor(BaseTokenUsageProcessor):
         usage: Usage, results: OpenAIRealtimeStreamList
     ) -> LiteLLMRealtimeStreamLoggingObject:
         translated_input_seconds, _ = _translation_session_seconds(results)
+        characters: Final = sum(map(realtime_speech_characters, results))
         return LiteLLMRealtimeStreamLoggingObject(
-            usage=usage.model_copy(update={"seconds": translated_input_seconds})
+            usage=usage.model_copy(update={"input_characters": characters})
+            if characters
+            else usage.model_copy(update={"seconds": translated_input_seconds})
             if translated_input_seconds > 0
             else usage,
             results=results,
@@ -396,7 +399,7 @@ def _live_session_wall_clock_seconds(litellm_logging_obj: LitellmLoggingObject |
 def _live_model_rate(
     model_name: str,
     custom_llm_provider: str,
-    rate_field: Literal["input_cost_per_second", "input_cost_per_text_message"],
+    rate_field: Literal["input_cost_per_second", "input_cost_per_text_message", "input_cost_per_character"],
 ) -> float | None:
     model_info: Final = _lookup_model_info_or_none(model_name, custom_llm_provider)
     if model_info is None:
@@ -410,7 +413,7 @@ def _live_model_rate(
 def _first_live_model_rate(
     potential_model_names: Sequence[str | None],
     custom_llm_provider: str,
-    rate_field: Literal["input_cost_per_second", "input_cost_per_text_message"],
+    rate_field: Literal["input_cost_per_second", "input_cost_per_text_message", "input_cost_per_character"],
 ) -> float:
     return next(
         (
@@ -691,6 +694,20 @@ def handle_realtime_stream_cost_calculation(
     text_message_cost: Final = (xai_metered.text_messages if xai_metered is not None else 0) * _first_live_model_rate(
         potential_model_names, custom_llm_provider, "input_cost_per_text_message"
     )
+    characters: Final = (
+        sum(map(realtime_speech_characters, results)) if custom_llm_provider == LlmProviders.ELEVENLABS.value else 0
+    )
+    character_rate: Final = token_model_info.get("input_cost_per_character") if token_model_info is not None else None
+    speech_cost: Final = (
+        characters
+        * (
+            character_rate
+            if character_rate is not None
+            else _first_live_model_rate(potential_model_names, custom_llm_provider, "input_cost_per_character")
+        )
+        if characters
+        else 0.0
+    )
     live_response_costs: Final = tuple(
         _live_response_token_costs(
             response=response,
@@ -711,6 +728,7 @@ def handle_realtime_stream_cost_calculation(
         + live_voice_cost
         + audio_duration_cost
         + text_message_cost
+        + speech_cost
     )
     additional_costs: Final = tuple(
         (cost_name, cost)
@@ -720,6 +738,7 @@ def handle_realtime_stream_cost_calculation(
             ("live_voice_cost", live_voice_cost),
             ("audio_duration_cost", audio_duration_cost),
             ("text_message_cost", text_message_cost),
+            ("speech_cost", speech_cost),
         )
         if cost > 0
     )

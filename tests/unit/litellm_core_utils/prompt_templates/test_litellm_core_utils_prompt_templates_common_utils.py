@@ -1574,3 +1574,23 @@ def test_defs_unpacked_counts_the_annotations_next_to_a_ref_against_the_inlining
     }
     with pytest.raises(ValueError, match="byte budget"):
         defs_unpacked(schema, keep_ref_siblings=True)
+
+
+
+def test_anthropic_pdf_check_reads_the_media_type_without_copying_the_document() -> None:
+    data: Final = "A" * (8 * 1024 * 1024)
+    messages: Final = (
+        {
+            "role": "user",
+            "content": [{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}}],
+        },
+    )
+    tracemalloc.start()
+    try:
+        found: Final = common_utils.messages_have_anthropic_pdf_document(messages)
+        peak_bytes: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert found
+    assert peak_bytes < len(data)
