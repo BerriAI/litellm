@@ -189,6 +189,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/fleet/drift": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fleet Drift
+         * @description Diff every dataplane's full team, model, and key inventory against desired state.
+         *
+         *     Managed objects report the drifted managed fields. Callers who may adopt (`fleet:write`) also see objects
+         *     no fleet resource links, listed as unmanaged adoption candidates. Dataplanes that do not answer are listed
+         *     as unreachable.
+         */
+        get: operations["fleet_drift_api_v1_fleet_drift_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/fleet/keys": {
         parameters: {
             query?: never;
@@ -818,6 +842,46 @@ export interface components {
             id: string;
             metrics: components["schemas"]["SpendMetrics"];
         };
+        /**
+         * FleetDriftItem
+         * @description One regional object on one dataplane. Unmanaged objects are candidates for adoption.
+         */
+        FleetDriftItem: {
+            /** Dataplane Id */
+            dataplane_id: string;
+            /** Error */
+            error?: string | null;
+            /**
+             * Fields
+             * @default []
+             */
+            fields: string[];
+            /** Fleet Id */
+            fleet_id: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "team" | "model" | "key";
+            /** Name */
+            name: string | null;
+            /** Regional Id */
+            regional_id: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "in_sync" | "drifted" | "missing" | "pending" | "error" | "unmanaged";
+        };
+        /** FleetDriftReport */
+        FleetDriftReport: {
+            /** Items */
+            items: components["schemas"]["FleetDriftItem"][];
+            /** Partial */
+            partial: boolean;
+            /** Unreachable */
+            unreachable: components["schemas"]["UnreachableDataplane"][];
+        };
         /** FleetKeyAdoption */
         FleetKeyAdoption: {
             /** Dataplanes */
@@ -864,6 +928,11 @@ export interface components {
         FleetKeyPut: {
             /** Dataplanes */
             dataplanes: string[];
+            /**
+             * Expected Revision
+             * @description Reject the update if the fleet revision changed.
+             */
+            expected_revision?: string | null;
             /** Max Budget */
             max_budget?: number | null;
             /**
@@ -980,6 +1049,11 @@ export interface components {
         FleetModelPut: {
             /** Dataplanes */
             dataplanes: string[];
+            /**
+             * Expected Revision
+             * @description Reject the update if the fleet revision changed.
+             */
+            expected_revision?: string | null;
             /** Litellm Params */
             litellm_params: {
                 [key: string]: components["schemas"]["JsonValue"];
@@ -1359,6 +1433,22 @@ export interface components {
             subject: string;
             /** Token Kind */
             token_kind: string;
+        };
+        /**
+         * ProblemDetail
+         * @description RFC 9457 problem details, served as `application/problem+json`.
+         */
+        ProblemDetail: {
+            /** Allowed */
+            allowed?: string[] | null;
+            /** Detail */
+            detail: string;
+            /** Status */
+            status: number;
+            /** Title */
+            title: string;
+            /** Type */
+            type: string;
         };
         /** RoleListResponse */
         RoleListResponse: {
@@ -2113,6 +2203,40 @@ export interface operations {
             };
         };
     };
+    fleet_drift_api_v1_fleet_drift_get: {
+        parameters: {
+            query?: {
+                /** @description Limit the report to these kinds. */
+                kind?: ("team" | "model" | "key")[];
+                /** @description Restrict a fleet-wide call to one dataplane id. */
+                dataplane?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FleetDriftReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     managed_keys_api_v1_fleet_keys_get: {
         parameters: {
             query?: never;
@@ -2205,7 +2329,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["KeyAdoptionProblem"];
+                    "application/json": components["schemas"]["KeyAdoptionProblem"] | components["schemas"]["ProblemDetail"];
                 };
             };
             /** @description Validation Error */
@@ -2443,7 +2567,10 @@ export interface operations {
     };
     put_model_api_v1_fleet_models__fleet_model_id__put: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Reject an existing fleet model ID without updating it. */
+                create_only?: boolean;
+            };
             header?: never;
             path: {
                 fleet_model_id: string;
@@ -2471,7 +2598,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ModelAdoptionProblem"];
+                    "application/json": components["schemas"]["ModelAdoptionProblem"] | components["schemas"]["ProblemDetail"];
                 };
             };
             /** @description Validation Error */

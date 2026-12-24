@@ -893,6 +893,11 @@ def _storable_text(text: str) -> str:
     return text.replace(_POSTGRES_UNSTORABLE_CHARACTER, "")
 
 
+def _storable_end_user_id(end_user_id: str | None) -> str | None:
+    """An id Postgres cannot store names no customer row, and stripping it could name someone else's."""
+    return None if end_user_id is None or _POSTGRES_UNSTORABLE_CHARACTER in end_user_id else end_user_id
+
+
 def _storable_json_value(value: JsonValue) -> JsonValue:
     if isinstance(value, str):
         return _storable_text(value)
@@ -1134,8 +1139,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         than overwriting it with whichever deployment served the retrieve.
 
         persist_attribution is set only by the batch and background response creates,
-        the callers that can speak for the creator; it gates the api_key, request_tags, and,
-        for a response, end_user_id columns that the cost poll jobs bill against, so a later poll or
+        the callers that can speak for the creator; it gates the api_key, request_tags, and
+        end_user_id columns that the cost poll jobs bill against, so a later poll or
         retrieve of the same object cannot record itself as the paying key. Like created_by and team_id,
         they are written only in the upsert create branch, never on update.
 
@@ -1182,7 +1187,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         from prisma import Json
 
         api_key = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict) or None
-        end_user_id: Final = user_api_key_dict.end_user_id if file_purpose == "response" else None
+        end_user_id: Final = _storable_end_user_id(user_api_key_dict.end_user_id)
         billing_context: Final = creator_billing_context(user_api_key_dict) if persist_attribution else None
         attribution_columns = (
             {
@@ -2341,7 +2346,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         - A string (no files)
         - A list of input items, where each item can have:
           - type: "input_file" with file_id
-          - content: a list that can contain items with type: "input_file" and file_id
+          - content: a list whose parts of any type (input_file, input_image, input_video_reference) can have a file_id
         """
         file_ids: List[str] = []
 
@@ -2361,11 +2366,10 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 if isinstance(file_id, str) and file_id:
                     file_ids.append(file_id)
 
-            # Check for input_file in content array
             content = item.get("content")
             if isinstance(content, list):
                 for content_item in content:
-                    if isinstance(content_item, dict) and content_item.get("type") == "input_file":
+                    if isinstance(content_item, dict):
                         file_id = content_item.get("file_id")
                         if isinstance(file_id, str) and file_id:
                             file_ids.append(file_id)

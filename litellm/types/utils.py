@@ -14,6 +14,7 @@ from typing import (
     Literal,
     TypeAlias,
     get_args,
+    overload,
 )
 from urllib.parse import urlsplit
 
@@ -178,7 +179,20 @@ class LiteLLMCommonStrings(Enum):
 
 
 def is_decisions_model_mode(mode: str | None) -> bool:
-    return mode in ("decisions", "evaluation")
+    return mode == "decisions"
+
+
+@overload
+def normalize_legacy_decisions_mode(mode: str) -> str: ...
+@overload
+def normalize_legacy_decisions_mode(mode: None) -> None: ...
+def normalize_legacy_decisions_mode(mode: str | None) -> str | None:
+    """Map the legacy "evaluation" spelling to "decisions".
+
+    Only health checks and the decisions media capability gate use this, so a proxy on a pinned
+    older cost map or an old deployment config keeps working. Everything else is decisions only.
+    """
+    return "decisions" if mode == "evaluation" else mode
 
 
 SupportedCacheControls: Final = ["ttl", "s-maxage", "no-cache", "no-store"]
@@ -217,6 +231,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_video_input: ReadOnly[bool | None]
     supports_box_questions: ReadOnly[bool | None]
     supports_embedding_image_input: bool | None
+    supports_embedding_dimensions: ReadOnly[bool | None]
     supports_audio_output: bool | None
     supports_pdf_input: bool | None
     supports_part_media_resolution: ReadOnly[bool | None]
@@ -228,6 +243,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_bedrock_native_structured_output_by_default: ReadOnly[bool | None]
     supports_parallel_function_calling: bool | None
     supports_web_search: bool | None
+    supports_service_tier: ReadOnly[bool | None]
     supports_reasoning: bool | None
     supports_sampling_params: ReadOnly[bool | None]
     supports_adaptive_thinking: bool | None
@@ -522,7 +538,6 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
             "audio_speech",
             "responses",
             "decisions",
-            "evaluation",
             "extraction",
             "ocr",
             "realtime",
@@ -551,14 +566,17 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_bedrock_runtime_chat_completions_tools_with_reasoning: ReadOnly[bool | None]
     supports_bedrock_tool_cache_point: ReadOnly[bool | None]
     supports_continuous_language_detection: ReadOnly[bool | None]
+    supports_embedding_dimensions: ReadOnly[bool | None]
     supports_fast_mode: ReadOnly[bool | None]
     supports_forced_tool_use: ReadOnly[bool | None]
     supports_image_input: ReadOnly[bool | None]
     supports_logit_bias: ReadOnly[bool | None]
     supports_logprobs: ReadOnly[bool | None]
+    supports_max_completion_tokens: ReadOnly[bool | None]
     supports_multimodal: ReadOnly[bool | None]
     supports_parallel_tool_use_config: ReadOnly[bool | None]
     supports_search_tools_with_functions: ReadOnly[bool | None]
+    supports_stream_options: ReadOnly[bool | None]
     supports_speed: ReadOnly[bool | None]
     supports_stop_sequences: ReadOnly[bool | None]
     supports_tool_schema_defs: ReadOnly[bool | None]
@@ -630,24 +648,6 @@ class CallTypes(str, Enum):
     pass_through = "pass_through_endpoint"
     anthropic_messages = "anthropic_messages"
     aanthropic_messages = "aanthropic_messages"
-    get_assistants = "get_assistants"
-    aget_assistants = "aget_assistants"
-    create_assistants = "create_assistants"
-    acreate_assistants = "acreate_assistants"
-    delete_assistant = "delete_assistant"
-    adelete_assistant = "adelete_assistant"
-    acreate_thread = "acreate_thread"
-    create_thread = "create_thread"
-    aget_thread = "aget_thread"
-    get_thread = "get_thread"
-    a_add_message = "a_add_message"
-    add_message = "add_message"
-    aget_messages = "aget_messages"
-    get_messages = "get_messages"
-    arun_thread = "arun_thread"
-    run_thread = "run_thread"
-    arun_thread_stream = "arun_thread_stream"
-    run_thread_stream = "run_thread_stream"
     afile_retrieve = "afile_retrieve"
     file_retrieve = "file_retrieve"
     afile_delete = "afile_delete"
@@ -974,58 +974,6 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
     ],
     "/files/{file_id}/content": [CallTypes.afile_content, CallTypes.file_content],
     "/v1/files/{file_id}/content": [CallTypes.afile_content, CallTypes.file_content],
-    # Assistants
-    "/assistants": [
-        CallTypes.aget_assistants,
-        CallTypes.get_assistants,
-        CallTypes.acreate_assistants,
-        CallTypes.create_assistants,
-    ],
-    "/v1/assistants": [
-        CallTypes.aget_assistants,
-        CallTypes.get_assistants,
-        CallTypes.acreate_assistants,
-        CallTypes.create_assistants,
-    ],
-    "/assistants/{assistant_id}": [
-        CallTypes.adelete_assistant,
-        CallTypes.delete_assistant,
-    ],
-    "/v1/assistants/{assistant_id}": [
-        CallTypes.adelete_assistant,
-        CallTypes.delete_assistant,
-    ],
-    # Threads
-    "/threads": [CallTypes.acreate_thread, CallTypes.create_thread],
-    "/v1/threads": [CallTypes.acreate_thread, CallTypes.create_thread],
-    "/threads/{thread_id}": [CallTypes.aget_thread, CallTypes.get_thread],
-    "/v1/threads/{thread_id}": [CallTypes.aget_thread, CallTypes.get_thread],
-    # Thread Messages
-    "/threads/{thread_id}/messages": [
-        CallTypes.a_add_message,
-        CallTypes.add_message,
-        CallTypes.aget_messages,
-        CallTypes.get_messages,
-    ],
-    "/v1/threads/{thread_id}/messages": [
-        CallTypes.a_add_message,
-        CallTypes.add_message,
-        CallTypes.aget_messages,
-        CallTypes.get_messages,
-    ],
-    # Thread Runs
-    "/threads/{thread_id}/runs": [
-        CallTypes.arun_thread,
-        CallTypes.run_thread,
-        CallTypes.arun_thread_stream,
-        CallTypes.run_thread_stream,
-    ],
-    "/v1/threads/{thread_id}/runs": [
-        CallTypes.arun_thread,
-        CallTypes.run_thread,
-        CallTypes.arun_thread_stream,
-        CallTypes.run_thread_stream,
-    ],
     # Fine-tuning Jobs
     "/fine_tuning/jobs": [
         CallTypes.acreate_fine_tuning_job,
@@ -2926,18 +2874,18 @@ def _parse_image_svg_usage(value: object) -> ImageSVGUsage | None:
 
 
 class ImageUsageInputTokensDetails(BaseLiteLLMOpenAIResponseObject):
-    image_tokens: int
+    image_tokens: int = 0
     """The number of image tokens in the input prompt."""
 
-    text_tokens: int
+    text_tokens: int = 0
     """The number of text tokens in the input prompt."""
 
     cached_tokens: int = 0
     cached_tokens_details: CachedTokensDetails | None = None
 
-    @field_validator("cached_tokens", mode="before")
+    @field_validator("image_tokens", "text_tokens", "cached_tokens", mode="before")
     @classmethod
-    def normalize_null_cached_tokens(cls, value: object) -> object:
+    def normalize_null_token_counts(cls, value: object) -> object:
         return 0 if value is None else value
 
 
@@ -3785,6 +3733,7 @@ class StandardLoggingPayloadErrorInformation(TypedDict, total=False):
     error_budget_spend: float | None
     error_cooldown_deployments: ReadOnly[tuple[CooldownDeploymentInfo, ...] | None]
     normalized_error: ReadOnly[str | None]
+    provider_specific_fields: ReadOnly[Mapping[str, object] | None]
 
 
 class GuardrailMode(TypedDict, total=False):
@@ -4254,6 +4203,7 @@ class StandardCallbackDynamicParams(TypedDict, total=False):
     arize_success_sampling_rate: ReadOnly[float | None]
     arize_error_sampling_rate: ReadOnly[float | None]
     arize_otlp_protocol: ReadOnly[ArizeOtlpProtocol | None]
+    arize_project_name: ReadOnly[str | None]
 
     # PostHog dynamic params
     posthog_api_key: str | None
@@ -4851,7 +4801,9 @@ class LlmProviders(str, Enum):
     COHERE_CHAT = "cohere_chat"
     CLARIFAI = "clarifai"
     ANTHROPIC = "anthropic"
+    CLAUDE_SUBSCRIPTION = "claude_subscription"
     ANTHROPIC_TEXT = "anthropic_text"
+    ANTHROPIC_GOOGLE_CLOUD = "anthropic_google_cloud"
     BYTEZ = "bytez"
     REPLICATE = "replicate"
     REDUCTO = "reducto"
@@ -5057,6 +5009,16 @@ LITELLM_EXECUTED_BATCH_PROVIDERS: Final[frozenset[str]] = frozenset({LlmProvider
 ListBatchesSupportedProvider = Literal["openai", "azure", "hosted_vllm", "litellm_proxy", "vertex_ai", "xai"]
 
 LIST_BATCHES_SUPPORTED_PROVIDERS: Final[frozenset[str]] = frozenset(get_args(ListBatchesSupportedProvider))
+
+CANCEL_BATCH_SUPPORTED_PROVIDERS: Final[frozenset[str]] = frozenset(
+    {
+        *OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS,
+        LlmProviders.AZURE.value,
+        LlmProviders.VERTEX_AI.value,
+        LlmProviders.BEDROCK.value,
+        LlmProviders.XAI.value,
+    }
+)
 
 
 class SearchProviders(str, Enum):

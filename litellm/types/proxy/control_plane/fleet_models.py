@@ -94,7 +94,7 @@ class ModelTargets(BaseModel):
 
 
 class FleetModelPut(FleetModelConfig, ModelTargets):
-    pass
+    expected_revision: str | None = Field(default=None, description="Reject the update if the fleet revision changed.")
 
 
 class FleetModelAdoption(ModelTargets):

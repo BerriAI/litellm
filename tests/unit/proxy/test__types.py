@@ -15,16 +15,19 @@ from litellm.proxy._types import (
     LiteLLM_AuditLogs,
     LiteLLM_BudgetTable,
     LiteLLM_EndUserTable,
+    LiteLLM_OrganizationTableUpdate,
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
     LiteLLM_UserTable,
     LitellmUserRoles,
     NewCustomerRequest,
     NewMCPServerRequest,
+    NewOrganizationRequest,
     NewTeamRequest,
     NewUserRequest,
     NewUserResponse,
     OrganizationMemberUpdateRequest,
+    OrganizationUpdateRequestV2,
     RegenerateKeyRequest,
     ResetSpendRequest,
     UpdateCustomerRequest,
@@ -51,6 +54,17 @@ SERVER_ONLY_MARKERS = (
     "via_virtual_key",
 )
 from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
+
+
+@pytest.mark.parametrize(
+    "request_type", [NewOrganizationRequest, LiteLLM_OrganizationTableUpdate, OrganizationUpdateRequestV2]
+)
+@pytest.mark.parametrize("invalid", [{"0": ["ops@example.com"]}, {"101": ["ops@example.com"]}, {"50": []}])
+def test_organization_writes_reject_invalid_budget_alert_thresholds(
+    request_type: type[BaseModel], invalid: object
+) -> None:
+    with pytest.raises(ValidationError, match="max_budget_alert_emails"):
+        request_type.model_validate({"organization_alias": "lab", "metadata": {"max_budget_alert_emails": invalid}})
 
 
 def _server_only_marker_value(marker: str, value: str) -> str | tuple[str, ...]:
@@ -799,3 +813,10 @@ def test_sdk_callers_of_proxy_types_import_and_validate_allowed_ips_without_fast
         "['192.0.2.0/24', '2001:db8::1']",
         "Value error, allowed_ips must be a list of valid IP addresses or CIDR ranges",
     ]
+
+
+def test_config_update_keeps_the_request_parser_setting() -> None:
+    from litellm.proxy._types import ConfigGeneralSettings
+
+    settings: Final = ConfigGeneralSettings.model_validate({"parse_request_body_like_route": False})
+    assert settings.model_dump(exclude_unset=True)["parse_request_body_like_route"] is False

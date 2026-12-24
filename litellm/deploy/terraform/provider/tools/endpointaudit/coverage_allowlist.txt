@@ -133,7 +133,6 @@ GET /prompts/{prompt_id}
 GET /prompts/{prompt_id}/versions
 PATCH /guardrails/{guardrail_id}
 PATCH /prompts/{prompt_id}
-PATCH /team/{team_id}
 POST /team/model/add
 POST /team/model/delete
 

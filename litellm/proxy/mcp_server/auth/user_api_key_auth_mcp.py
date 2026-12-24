@@ -102,6 +102,7 @@ from litellm.repositories.table_repositories import (
 from litellm.rust_bridge._rust import RustAuth, RustAuthSettings
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
+from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -608,7 +609,7 @@ def _admission_failure_fallback(
         )
     ):
         verbose_logger.debug("MCP pass-through cold start: deferring admission to route 401 emitter")
-        return UserAPIKeyAuth()
+        return MCPUnsignedCaller()
     if _is_gateway_dcr_challenge_scope(
         route=request_route,
         mcp_servers=mcp_servers,
@@ -761,7 +762,10 @@ class MCPRequestHandler:
       contents (``UnloadableEntitlementError`` -> deny). A fault so early we cannot tell whether the
       principal is entitled at all leaves no ceiling, because that is the state that existed before
       the level did; denying there would refuse MCP to every caller, most of whom have no entitlement
-      configured, for the duration of a cold-cache or DB fault.
+      configured, for the duration of a cold-cache or DB fault. On the per-server tools axis
+      (``get_allowed_tools_for_server``), any unexpected error escaping resolution still fails closed
+      (``[]``) so restricted keys never collapse to allow-all (``None``); soft-degraded org ceilings
+      catch locally in ``_apply_agent_and_org_tool_ceilings`` while preserving key/team restrictions.
     """
 
     LITELLM_API_KEY_HEADER_NAME_PRIMARY = SpecialHeaders.custom_litellm_api_key.value
@@ -855,7 +859,7 @@ class MCPRequestHandler:
             request_route: Final = get_request_route(request)
             # Only OAuth metadata routes registered under /.well-known/ are public.
             if request_route.startswith("/.well-known/"):
-                validated_user_api_key_auth = UserAPIKeyAuth()
+                validated_user_api_key_auth = MCPUnsignedCaller()  # rebind-ok: pre-existing rebinding
             elif (
                 has_explicit_litellm_key
                 and oauth2_headers
@@ -904,7 +908,7 @@ class MCPRequestHandler:
                 and not mcp_server_auth_headers
                 and not mcp_auth_header
             ):
-                validated_user_api_key_auth = UserAPIKeyAuth()
+                validated_user_api_key_auth = MCPUnsignedCaller()  # rebind-ok: pre-existing rebinding
             elif (
                 bridge_delegate_target := MCPRequestHandler._single_dcr_bridge_delegate_target(
                     path=request_route,
@@ -1160,6 +1164,7 @@ class MCPRequestHandler:
         """
         from litellm.proxy.mcp_server.mcp_server_manager import (
             global_mcp_server_manager,
+            has_upstream_auth_boundary,
         )
         from litellm.types.mcp import MCPAuth
 
@@ -1169,7 +1174,7 @@ class MCPRequestHandler:
 
         for name in target_names:
             server = global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip)
-            if server is None or server.auth_type != MCPAuth.true_passthrough:
+            if server is None or server.auth_type != MCPAuth.true_passthrough or not has_upstream_auth_boundary(server):
                 return False
         return True
 
@@ -1299,7 +1304,7 @@ class MCPRequestHandler:
             allowed: Final = frozenset(await global_mcp_server_manager.get_allowed_mcp_servers(identity))
             if all(server.server_id in allowed for server in targets):
                 return identity.model_copy(update={"mcp_forwards_caller_authorization": True})
-        return UserAPIKeyAuth().model_copy(update={"mcp_forwards_caller_authorization": True})
+        return MCPUnsignedCaller().model_copy(update={"mcp_forwards_caller_authorization": True})
 
     @staticmethod
     def _single_dcr_bridge_delegate_target(
@@ -2803,6 +2808,33 @@ class MCPRequestHandler:
         )
 
     @staticmethod
+    async def guardrail_auths_for_listing(
+        user_api_key_auth: UserAPIKeyAuth, server: MCPServer
+    ) -> tuple[UserAPIKeyAuth, ...]:
+        """The auths whose guardrail selections apply to listing ``server``'s tools: the caller, or for a
+        personal key reaching the server only through team grants, one copy per granting team in ``team_id``
+        order carrying that team's id, alias, and metadata, since ``guardrail_auth_for_call`` picks among
+        those teams by the tool called and a listing names no tool."""
+        if not MCPRequestHandler.is_personal_key_inheriting_team_grants(user_api_key_auth):
+            return (user_api_key_auth,)
+        sources: Final = sorted(
+            (
+                granting
+                for granting, access in await MCPRequestHandler.personal_key_team_server_grants(user_api_key_auth)
+                if server.server_id in access.server_ids and granting.team_id
+            ),
+            key=lambda granting: granting.team_id or "",
+        )
+        return tuple(
+            user_api_key_auth.model_copy(
+                update=MappingProxyType(
+                    {"team_id": source.team_id, "team_alias": source.team_alias, "team_metadata": source.team_metadata}
+                )
+            )
+            for source in sources
+        ) or (user_api_key_auth,)
+
+    @staticmethod
     async def _personal_key_team_auth_context(
         auth: UserAPIKeyAuth,
         source: UserAPIKeyAuth,
@@ -2944,6 +2976,7 @@ class MCPRequestHandler:
                 update=MappingProxyType(
                     {
                         "team_id": team.team_id,
+                        "team_alias": team.team_alias,
                         "org_id": auth.org_id or team.organization_id,
                         "team_metadata": TypeAdapter(Mapping[str, object]).validate_python(
                             team.model_dump().get("metadata") or {}
@@ -3493,25 +3526,40 @@ class MCPRequestHandler:
                 server_id, user_api_key_auth, keyless_source=keyless_source
             )
 
-        except Exception as e:
-            # An entitlement known to exist but unreadable denies for BOTH caller shapes, so [] rather
-            # than the None (allow-all) key auth gets for an indeterminate fault.
-            unreadable_entitlement: Final = isinstance(e, UnloadableEntitlementError)
-            if unreadable_entitlement:
+        except Exception as e:  # noqa: BLE001  # Any unresolved tool policy must deny access.
+            if isinstance(e, UnloadableEntitlementError):
                 verbose_logger.warning("Denying MCP tools, entitlement unreadable: %s", e)
             else:
                 verbose_logger.warning("Failed to get allowed tools for server: %s", e)
-            # Fail CLOSED for a keyless admitted subject: ANY error must deny the server's tools ([]),
-            # not collapse to allow-all (None); key/JWT auth keeps its prior allow-all-on-error. Both
-            # keyless_source AND the marker are needed: each source resolves through an UNMARKED auth, so
-            # without keyless_source a fault under a source returns None and wins the union as allow-all.
-            deny_all: Final = (
-                unreadable_entitlement
-                or keyless_source
-                or is_mcp_admitted_user_subject(user_api_key_auth)
-                or personal_key_inherits_team_grants(user_api_key_auth)
-            )
-            return [] if deny_all else None
+            # Fail CLOSED on any unexpected error resolving tool permissions for a server:
+            # returning None would collapse restricted virtual keys/JWTs to allow-all.
+            return []
+
+    @staticmethod
+    async def _team_tool_policy(
+        auth: UserAPIKeyAuth, server_id: str, *, keyless_source: bool
+    ) -> tuple[LiteLLM_ObjectPermissionTable | None, Sequence[str] | None]:
+        """Resolve team permissions and group grants together so a confirmed absence skips both."""
+        from litellm.proxy.auth.auth_checks import TeamNotFoundError
+
+        try:
+            permission: Final = await MCPRequestHandler._get_team_object_permission(auth)
+        except TeamNotFoundError:
+            # Custom auth can use an external team ID for attribution. Keep resolving all other scopes.
+            if keyless_source or auth.via_virtual_key or not auth.authenticated_by_custom_auth:
+                raise
+            from litellm.proxy.proxy_server import general_settings_view
+
+            if general_settings_view().get("custom_auth_run_common_checks", False):
+                raise
+            if (
+                auth.team_blocked
+                or auth.team_object_permission_id is not None
+                or auth.team_object_permission is not None
+            ):
+                raise
+            return None, None
+        return permission, await MCPRequestHandler._team_access_group_tools_for_server(auth, server_id)
 
     @staticmethod
     async def _single_credential_tools(
@@ -3522,9 +3570,10 @@ class MCPRequestHandler:
     ) -> list[str] | None:  # mutable-ok: resolver returns a list
         """Tool allowlist on ``server_id`` for one credential pinned to at most one team: the key's own
         and its team's tool rules under the end-user, user, agent-caller, agent and org ceilings."""
-        # Get key and team object permissions (already loaded in main auth flow)
         key_obj_perm: Final = MCPRequestHandler._get_key_object_permission(user_api_key_auth)
-        team_obj_perm: Final = await MCPRequestHandler._get_team_object_permission(user_api_key_auth)
+        team_obj_perm, team_group_tools = await MCPRequestHandler._team_tool_policy(
+            user_api_key_auth, server_id, keyless_source=keyless_source
+        )
 
         # Extract tool permissions for this server. Dict keys may be
         # server_ids OR names/aliases; normalize to server_id-keyed form
@@ -3576,9 +3625,6 @@ class MCPRequestHandler:
         # as the team's direct tool permissions do, mirroring the key path above
         team_toolset_tools: Final = await MCPRequestHandler._toolset_tools_for_server(
             team_obj_perm, server_id, requires_fresh_policy=user_api_key_auth.requires_fresh_policy
-        )
-        team_group_tools: Final = await MCPRequestHandler._team_access_group_tools_for_server(
-            user_api_key_auth, server_id
         )
         team_tools: Final = MCPRequestHandler._union_tool_grants(
             team_direct_tools, team_toolset_tools, team_group_tools
@@ -3762,6 +3808,10 @@ class MCPRequestHandler:
         except Exception as e:
             verbose_logger.warning("Failed to get key access group MCP server grants: %s", e)
             return []
+
+    @staticmethod
+    async def get_key_access_group_mcp_server_extras(user_api_key_auth: UserAPIKeyAuth) -> Sequence[str]:
+        return await MCPRequestHandler._get_key_access_group_mcp_server_extras(user_api_key_auth)
 
     @staticmethod
     def _server_grants_with_group_scope(

@@ -28,7 +28,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from openai.types.responses import ResponseItemList
 from openai.types.responses.response_create_params import ResponseInputParam
-from pydantic import BeforeValidator, ConfigDict, TypeAdapter, ValidationError, with_config
+from pydantic import BeforeValidator, ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
@@ -54,6 +54,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
+    apply_best_effort_alias,
     as_str_mapping,
     get_metadata_variable_name_from_kwargs,
 )
@@ -482,7 +483,7 @@ async def responses_api(
         # Run pre-call checks (rate limits, guardrails, budget) BEFORE creating
         # polling ID. This ensures rate-limited requests get a synchronous 429
         # instead of a polling ID that immediately fails in the background task.
-        processor = ProxyBaseLLMRequestProcessing(data=data)
+        processor = ProxyBaseLLMRequestProcessing(data=data, route_type="aresponses")
         try:
             # A background request runs after its polling id is returned, so a total_timeout it
             # cannot apply is refused (or a header one dropped) before the id is handed out.
@@ -1931,7 +1932,9 @@ async def _responses_input_tokens(
     general_settings: Mapping[str, object],
 ) -> JSONResponse | _ResponsesInputTokensResult:
     body_call_id: Final = error_body_call_id(general_settings, litellm_call_id)
-    data: Final = await read_request_body(request=request)
+    request_data: Final[Mapping[str, JsonValue]] = await read_request_body(request=request)
+    data: Final = {**request_data}
+    apply_best_effort_alias(data)
     model_name: Final = data.get("model")
     input_value: Final = data.get("input")
     if not isinstance(model_name, str) or not model_name:
@@ -1982,6 +1985,14 @@ async def _responses_input_tokens(
                 param=str(e.errors(include_url=False)[0]["loc"][0]),
                 code=None,
                 body_call_id=body_call_id,
+            ),
+            litellm_call_id,
+            model_name,
+        )
+    except litellm.BadRequestError as e:
+        return rejected_token_count(
+            _responses_invalid_request_response(
+                message=str(e.message), param=e.param, code=None, body_call_id=body_call_id
             ),
             litellm_call_id,
             model_name,

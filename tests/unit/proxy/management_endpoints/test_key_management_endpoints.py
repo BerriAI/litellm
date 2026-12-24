@@ -10704,6 +10704,31 @@ async def test_explicit_shorter_member_duration_takes_precedence_at_generation(
         )
 
 
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        pytest.param(None, None, id="no-duration-requested"),
+        pytest.param("7d", datetime(2026, 2, 12, 12, tzinfo=timezone.utc), id="7d-requested"),
+    ],
+)
+@pytest.mark.parametrize("cleared", ["", "  "])
+async def test_cleared_team_member_key_duration_leaves_the_requested_expiry(
+    monkeypatch: pytest.MonkeyPatch, cleared: str, requested: str | None, expected: datetime | None
+) -> None:
+    import time_machine
+
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team", metadata={"team_member_key_duration": cleared})
+    _wire_key_generation_prisma(monkeypatch)
+    with time_machine.travel(datetime(2026, 2, 5, 12, tzinfo=timezone.utc), tick=False):
+        result: Final = await _common_key_generation_helper(
+            data=GenerateKeyRequest(user_id="member", team_id=team.team_id, duration=requested),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+            litellm_changed_by=None,
+            team_table=team,
+        )
+    assert result.expires == expected
+
+
 async def test_team_member_key_keeps_the_expiry_approved_by_its_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     import time_machine
 
@@ -14145,7 +14170,14 @@ def _make_regenerate_mock_prisma():
         return_value=None
     )
     mock_prisma_client.jsonify_object = MagicMock(side_effect=lambda data: data)
+    _run_transactions_on_db(mock_prisma_client)
     return mock_prisma_client
+
+
+def _run_transactions_on_db(mock_prisma_client: MagicMock) -> None:
+    mock_prisma_client.tx = MagicMock()
+    mock_prisma_client.tx.return_value.__aenter__ = AsyncMock(return_value=mock_prisma_client.db)
+    mock_prisma_client.tx.return_value.__aexit__ = AsyncMock(return_value=None)
 
 
 def _make_regenerate_user_api_key_dict():
@@ -16299,6 +16331,7 @@ async def test_execute_virtual_key_regeneration_cache_invalidation_with_token_ha
     )
     mock_prisma_client.db.litellm_verificationtoken.create = AsyncMock(return_value=None)
     mock_prisma_client.jsonify_object = MagicMock(side_effect=lambda data: data)
+    _run_transactions_on_db(mock_prisma_client)
 
     mock_user_api_key_cache = MagicMock()
     mock_proxy_logging_obj = MagicMock()
@@ -19399,6 +19432,80 @@ async def test_update_key_non_admin_omits_permissions_succeeds(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [{}, {"allow_pii_controls": True}, None], ids=["empty", "non_empty", "null_column"])
+async def test_update_key_non_admin_resending_stored_permissions_succeeds(monkeypatch, stored):
+    mock_prisma_client = AsyncMock()
+    mock_prisma_client.jsonify_object = lambda data: data
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+
+    existing_key_row = _make_personal_key_row_for_alice()
+    existing_key_row.permissions = stored
+
+    raised: HTTPException | None = None
+    try:
+        await _validate_update_key_data(
+            data=UpdateKeyRequest(key="sk-alice-personal", tpm_limit=42, permissions=dict(stored or {})),
+            existing_key_row=existing_key_row,
+            user_api_key_dict=_make_alice_internal_user(),
+            llm_router=None,
+            premium_user=True,
+            prisma_client=mock_prisma_client,
+            user_api_key_cache=MagicMock(),
+        )
+    except HTTPException as exc:
+        raised = exc
+    assert raised is None, f"resending stored permissions {stored!r} was rejected: {raised.detail}"
+
+
+@pytest.mark.asyncio
+async def test_prepare_key_update_data_does_not_rewrite_resent_stored_permissions():
+    existing_key_row = _make_personal_key_row_for_alice()
+    existing_key_row.permissions = {"allow_pii_controls": True}
+
+    prepared = await prepare_key_update_data(
+        data=UpdateKeyRequest(key="sk-alice-personal", tpm_limit=42, permissions={"allow_pii_controls": True}),
+        existing_key_row=existing_key_row,
+    )
+
+    assert prepared["tpm_limit"] == 42
+    assert "permissions" not in prepared
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        ({"allow_pii_controls": True}, {"allow_pii_controls": False}),
+        ({"allow_pii_controls": True}, {"allow_pii_controls": 1}),
+        ({"allow_pii_controls": True}, {}),
+        ({}, {"allow_pii_controls": True}),
+        ({}, None),
+    ],
+    ids=["value_changed", "int_for_bool", "cleared", "added", "null"],
+)
+async def test_update_key_non_admin_changing_stored_permissions_rejected(monkeypatch, stored, sent):
+    mock_prisma_client = AsyncMock()
+    mock_prisma_client.jsonify_object = lambda data: data
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+
+    existing_key_row = _make_personal_key_row_for_alice()
+    existing_key_row.permissions = stored
+
+    with pytest.raises(HTTPException) as exc:
+        await _validate_update_key_data(
+            data=UpdateKeyRequest(key="sk-alice-personal", permissions=sent),
+            existing_key_row=existing_key_row,
+            user_api_key_dict=_make_alice_internal_user(),
+            llm_router=None,
+            premium_user=True,
+            prisma_client=mock_prisma_client,
+            user_api_key_cache=MagicMock(),
+        )
+    assert exc.value.status_code == 403
+    assert exc.value.detail == {"error": "Only proxy admins can set `permissions`."}
+
+
+@pytest.mark.asyncio
 async def test_update_key_admin_can_set_permissions(monkeypatch):
     """`_validate_update_key_data` accepts a PROXY_ADMIN caller for every
     shape of `permissions` in the request body."""
@@ -21039,6 +21146,170 @@ async def test_execute_virtual_key_regeneration_stamps_settings_updated_at():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("send_invite_email", [True, False])
+async def test_regenerate_key_update_leaves_send_invite_email_out_of_the_key_row(send_invite_email: bool) -> None:
+    updated: Final = await prepare_key_update_data(
+        data=RegenerateKeyRequest(max_budget=42.0, send_invite_email=send_invite_email),
+        existing_key_row=LiteLLM_VerificationToken(token="hashed"),
+    )
+
+    assert updated == {"max_budget": 42.0, "metadata": {}}
+
+
+@pytest.mark.asyncio
+async def test_regenerate_key_update_leaves_new_master_key_out_of_the_key_row() -> None:
+    updated: Final = await prepare_key_update_data(
+        data=RegenerateKeyRequest(max_budget=42.0, new_master_key="next-master"),
+        existing_key_row=LiteLLM_VerificationToken(token="hashed"),
+    )
+
+    assert updated == {"max_budget": 42.0, "metadata": {}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "existing_budget_id,soft_budget,budget_write,key_row_budget_id",
+    [
+        (None, 3.0, {"soft_budget": 3.0, "created_by": "admin-user", "updated_by": "admin-user"}, "new-budget"),
+        ("tier", 3.0, {"where": {"budget_id": "tier"}, "soft_budget": 3.0, "updated_by": "admin-user"}, None),
+        ("tier", None, {"where": {"budget_id": "tier"}, "soft_budget": None, "updated_by": "admin-user"}, None),
+        (None, None, None, None),
+    ],
+    ids=["new_budget_row", "existing_budget_row", "clear_existing", "clear_without_budget_row"],
+)
+async def test_regenerate_key_writes_soft_budget_to_the_budget_row_not_the_key_row(
+    existing_budget_id: str | None,
+    soft_budget: float | None,
+    budget_write: dict[str, object] | None,
+    key_row_budget_id: str | None,
+) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import _execute_virtual_key_regeneration
+
+    database: Final = _make_regenerate_mock_prisma()
+    database.tx = MagicMock()
+    tx: Final = database.tx.return_value.__aenter__.return_value
+    database.tx.return_value.__aexit__ = AsyncMock(return_value=None)
+    tx.litellm_verificationtoken.update = AsyncMock(return_value={"token": "new-hashed-token"})
+    tx.litellm_budgettable.create = AsyncMock(return_value=SimpleNamespace(budget_id="new-budget"))
+    tx.litellm_budgettable.update = AsyncMock()
+
+    with _patch_regenerate_side_effects():
+        response: Final = await _execute_virtual_key_regeneration(
+            prisma_client=database,
+            key_in_db=_make_regenerate_existing_key().model_copy(update={"budget_id": existing_budget_id}),
+            hashed_api_key="abc123",
+            key="abc123",
+            data=RegenerateKeyRequest(soft_budget=soft_budget),
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    key_row: Final = tx.litellm_verificationtoken.update.await_args.kwargs["data"]
+    budget_calls: Final = [call.kwargs["data"] for call in tx.litellm_budgettable.create.await_args_list] + [
+        {"where": call.kwargs["where"], **call.kwargs["data"]} for call in tx.litellm_budgettable.update.await_args_list
+    ]
+    assert response.key is not None
+    assert "soft_budget" not in key_row
+    assert key_row.get("budget_id") == key_row_budget_id
+    assert budget_calls == ([budget_write] if budget_write is not None else [])
+    assert database.db.litellm_verificationtoken.update.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_body",
+    [RegenerateKeyRequest(soft_budget=-1.0), RegenerateKeyRequest(soft_budget=3.0, budget_id="other")],
+    ids=["negative_soft_budget", "soft_budget_with_budget_id"],
+)
+async def test_regenerate_key_rejects_an_unusable_soft_budget_before_writing(request_body: RegenerateKeyRequest) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import _execute_virtual_key_regeneration
+
+    database: Final = _make_regenerate_mock_prisma()
+
+    with _patch_regenerate_side_effects(), pytest.raises(HTTPException) as exc:
+        await _execute_virtual_key_regeneration(
+            prisma_client=database,
+            key_in_db=_make_regenerate_existing_key(),
+            hashed_api_key="abc123",
+            key="abc123",
+            data=request_body,
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    assert exc.value.status_code == 400
+    assert database.db.litellm_deletedverificationtoken.create.await_count == 0
+    assert database.db.litellm_deletedverificationtoken.create_many.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_body",
+    [
+        RegenerateKeyRequest(soft_budget=3.0),
+        RegenerateKeyRequest(grace_period="1h"),
+        RegenerateKeyRequest(
+            grace_period="1h",
+            object_permission=LiteLLM_ObjectPermissionBase(vector_stores=["store-from-losing-request"]),
+        ),
+        None,
+    ],
+    ids=["soft_budget", "grace_period", "object_permission", "no_body"],
+)
+async def test_regenerate_key_that_lost_a_concurrent_rotation_writes_nothing(
+    request_body: RegenerateKeyRequest | None,
+) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import _execute_virtual_key_regeneration
+
+    database: Final = _make_regenerate_mock_prisma()
+    database.tx = MagicMock()
+    tx: Final = database.tx.return_value.__aenter__.return_value
+    database.tx.return_value.__aexit__ = AsyncMock(return_value=None)
+    tx.litellm_verificationtoken.update = AsyncMock(return_value=None)
+    tx.litellm_budgettable.create = AsyncMock(return_value=SimpleNamespace(budget_id="new-budget"))
+    database.db.litellm_objectpermissiontable.find_unique = AsyncMock(return_value=None)
+
+    with (
+        patch(  # test-quality-ok: deterministic token setup, the grace-period and archive writes run for real
+            "litellm.proxy.management_endpoints.key_management_endpoints.get_new_token",
+            new_callable=AsyncMock,
+            return_value="replacement-key",
+        ),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await _execute_virtual_key_regeneration(
+            prisma_client=database,
+            key_in_db=_make_regenerate_existing_key(),
+            hashed_api_key="abc123",
+            key="abc123",
+            data=request_body,
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    assert exc.value.status_code == 404
+    assert database.tx.return_value.__aexit__.await_args.args[0] is HTTPException
+    grace_table: Final = database.db.litellm_deprecatedverificationtoken
+    archive_table: Final = database.db.litellm_deletedverificationtoken
+    writes_outside_the_transaction: Final = (
+        database.db.litellm_objectpermissiontable.upsert,
+        grace_table.upsert,
+        grace_table.create,
+        archive_table.create,
+        archive_table.create_many,
+    )
+    assert [write.await_count for write in writes_outside_the_transaction] == [0, 0, 0, 0, 0]
+    assert tx.litellm_deprecatedverificationtoken.upsert.await_count == 0
+    assert tx.litellm_deletedverificationtoken.create_many.await_count == 0
+
+
+@pytest.mark.asyncio
 async def test_block_key_stamps_settings_updated_at(monkeypatch):
     """Blocking a key is a config change, not spend activity."""
     from datetime import datetime, timezone
@@ -21726,7 +21997,7 @@ async def test_update_key_syncs_access_group_assigned_key_ids_in_both_directions
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ) as invalidate_cache,
     ):
@@ -21756,10 +22027,7 @@ async def test_update_key_syncs_access_group_assigned_key_ids_in_both_directions
             (_DETACH_KEY_SQL, ACCESS_GROUP_SYNC_TOKEN, ["ag-drop"]),
         ]
     )
-    assert {call.args[0] for call in invalidate_cache.call_args_list} == {
-        "ag-drop",
-        "ag-add",
-    }
+    assert sorted(tuple(call.args[0]) for call in invalidate_cache.await_args_list) == [("ag-add",), ("ag-drop",)]
 
     authorized_models = await _authorized_models_for_key(
         access_groups,
@@ -21861,7 +22129,7 @@ async def test_bulk_update_keys_syncs_access_group_assigned_key_ids(monkeypatch)
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
         patch(
@@ -21928,7 +22196,7 @@ async def test_delete_key_withdraws_token_from_its_access_groups(monkeypatch):
     mock_cache.delete_cache = MagicMock()
 
     with patch(
-        "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+        "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
         new_callable=AsyncMock,
     ):
         await delete_verification_tokens(
@@ -21974,7 +22242,7 @@ async def test_generate_key_records_token_in_its_access_groups(monkeypatch):
     monkeypatch.setattr("litellm.store_audit_logs", False)
 
     with patch(
-        "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+        "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
         new_callable=AsyncMock,
     ):
         await generate_key_helper_fn(
@@ -22041,7 +22309,7 @@ async def test_regenerate_key_repoints_access_group_assigned_key_ids(monkeypatch
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
     ):
@@ -22117,7 +22385,7 @@ async def test_key_write_paths_revoke_the_key_cache_before_syncing_access_groups
             side_effect=lambda **kwargs: order.append("revoke_key_cache"),
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
     ):
@@ -22181,7 +22449,7 @@ async def test_update_key_syncs_many_access_groups_in_one_statement_per_directio
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
     ):
@@ -22268,7 +22536,7 @@ async def test_regenerate_key_repoints_live_membership_not_the_key_row_it_read(
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
     ):
@@ -24141,6 +24409,66 @@ async def test_regenerate_checks_project_team_ownership(
         permission_upsert.assert_awaited_once()
 
     assert mock_prisma_client.db.litellm_verificationtoken.update.await_count == expected_updates
+
+
+@pytest.mark.parametrize(
+    ("requested", "env_default"),
+    [("banana", ""), ("24", ""), ("-1h", "1h")],
+)
+@pytest.mark.asyncio
+async def test_regenerate_rejects_an_unparseable_grace_period_before_rotating_the_key(
+    requested: str,
+    env_default: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_KEY_ROTATION_GRACE_PERIOD", env_default)
+    mock_prisma_client: Final = _make_regenerate_mock_prisma()
+
+    with _patch_regenerate_side_effects(), pytest.raises(HTTPException) as error:
+        await _execute_virtual_key_regeneration(
+            prisma_client=mock_prisma_client,
+            key_in_db=_make_regenerate_existing_key(),
+            hashed_api_key="abc123",
+            key="abc123",
+            data=RegenerateKeyRequest(grace_period=requested),
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    assert error.value.status_code == 400
+    assert f"Invalid grace_period: '{requested}'" in str(error.value.detail)
+    assert mock_prisma_client.db.litellm_verificationtoken.update.await_count == 0
+
+
+@pytest.mark.parametrize("requested", [None, "banana"])
+@pytest.mark.asyncio
+async def test_regenerate_with_an_unparseable_default_grace_period_still_rotates_and_revokes_the_old_key_at_once(
+    requested: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_KEY_ROTATION_GRACE_PERIOD", "banana")
+    mock_prisma_client: Final = _make_regenerate_mock_prisma()
+    deprecated_key_table: Final = MagicMock()
+    deprecated_key_table.upsert = AsyncMock()
+    mock_prisma_client.db.litellm_deprecatedverificationtoken = deprecated_key_table
+
+    with _patch_regenerate_side_effects():
+        await _execute_virtual_key_regeneration(
+            prisma_client=mock_prisma_client,
+            key_in_db=_make_regenerate_existing_key(),
+            hashed_api_key="abc123",
+            key="abc123",
+            data=RegenerateKeyRequest(grace_period=requested),
+            user_api_key_dict=_make_regenerate_user_api_key_dict(),
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    assert mock_prisma_client.db.litellm_verificationtoken.update.await_count == 1
+    deprecated_key_table.upsert.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

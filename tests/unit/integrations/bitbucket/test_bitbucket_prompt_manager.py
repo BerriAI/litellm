@@ -520,3 +520,40 @@ def test_bitbucket_client_reads_repository_info_and_branches_from_the_api() -> N
     assert client.get_repository_info() == {"full_name": "test-workspace/test-repo", "is_private": True}
     assert [branch["name"] for branch in client.get_branches()] == ["main", "dev"]
     assert client.test_connection() is True
+
+
+@pytest.mark.parametrize(
+    ("config_overrides", "expected_url"),
+    [
+        (
+            {"base_url": "https://bitbucket.internal.example.com/api/2.0"},
+            "https://bitbucket.internal.example.com/api/2.0/repositories/test-workspace/test-repo/src/main/team/guard.prompt",
+        ),
+        (
+            {"base_url": "https://bitbucket.internal.example.com/api/2.0/"},
+            "https://bitbucket.internal.example.com/api/2.0/repositories/test-workspace/test-repo/src/main/team/guard.prompt",
+        ),
+        ({}, "https://api.bitbucket.org/2.0/repositories/test-workspace/test-repo/src/main/team/guard.prompt"),
+        (
+            {"base_url": None},
+            "https://api.bitbucket.org/2.0/repositories/test-workspace/test-repo/src/main/team/guard.prompt",
+        ),
+    ],
+    ids=["configured_base_url", "base_url_with_trailing_slash", "base_url_omitted", "base_url_null"],
+)
+def test_bitbucket_client_sends_requests_to_the_configured_base_url(
+    config_overrides: dict[str, str | None], expected_url: str
+) -> None:
+    requested_urls: list[str] = []
+
+    def bitbucket_api(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(200, text="prompt body", headers={"content-type": "text/plain"})
+
+    client = BitBucketClient(
+        {"workspace": "test-workspace", "repository": "test-repo", "access_token": "test-token", **config_overrides}
+    )
+    client.http_handler = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(bitbucket_api)))
+
+    assert client.get_file_content("team/guard.prompt") == "prompt body"
+    assert requested_urls == [expected_url]

@@ -303,6 +303,17 @@ def test_fleet_key_writes_require_fleet_write_and_runtime_storage(
     assert transport.calls == []
 
 
+def test_fleet_key_put_documents_both_conflict_responses() -> None:
+    client, _, _ = rig({})
+    schema: Final = client.get("/api/v1/openapi.json").json()
+    put: Final = schema["paths"]["/api/v1/fleet/keys/{fleet_key_id}"]["put"]
+    conflict: Final = put["responses"]["409"]["content"]["application/json"]["schema"]
+    assert {variant["$ref"] for variant in conflict.get("anyOf", [conflict])} == {
+        "#/components/schemas/KeyAdoptionProblem",
+        "#/components/schemas/ProblemDetail",
+    }
+
+
 @pytest.mark.parametrize("problem_type", [KeyAdoptionProblem, ModelAdoptionProblem])
 def test_fleet_adoption_problem_is_frozen(problem_type: type[KeyAdoptionProblem | ModelAdoptionProblem]) -> None:
     problem: Final = problem_type(

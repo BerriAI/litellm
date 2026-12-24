@@ -14426,10 +14426,10 @@ async def test_metadata_fetched_before_invalidation_does_not_repopulate_the_cach
     started: Final = asyncio.Event()
     release: Final = asyncio.Event()
 
-    async def slow_get(url: str, headers: dict[str, str]) -> MagicMock:
+    async def slow_get(url: str, headers: dict[str, str], follow_redirects: bool) -> MagicMock:
         started.set()
         await release.wait()
-        return MagicMock(status_code=200, json=MagicMock(return_value={"authorization_servers": ["old-idp"]}))
+        return MagicMock(status_code=200, is_redirect=False, json=MagicMock(return_value={"authorization_servers": ["old-idp"]}))
 
     client = MagicMock()
     client.get = slow_get
@@ -14471,10 +14471,12 @@ async def test_fetch_waiting_on_a_lock_handoff_stays_tracked_through_invalidatio
     started: Final = asyncio.Event()
     release: Final = asyncio.Event()
 
-    async def slow_get(url: str, headers: dict[str, str]) -> MagicMock:
+    async def slow_get(url: str, headers: dict[str, str], follow_redirects: bool) -> MagicMock:
         started.set()
         await release.wait()
-        return MagicMock(status_code=200, json=MagicMock(return_value={"authorization_servers": ["pre-save-idp"]}))
+        return MagicMock(
+            status_code=200, is_redirect=False, json=MagicMock(return_value={"authorization_servers": ["pre-save-idp"]})
+        )
 
     client = MagicMock()
     client.get = slow_get
@@ -17035,3 +17037,550 @@ async def test_callback_warns_only_when_redirect_url_exceeds_8kb_without_logging
         assert endpoints._MANAGED_AUTH_CODE_PREFIX not in matching[0]
     else:
         assert matching == [], warnings
+
+
+class _MissingEntryOAuthRedis:
+    def __init__(self, *, fail_get: bool = False) -> None:
+        self.fail_get: Final = fail_get
+
+    async def async_set_cache(self, key: str | None, value: object, *, ttl: int | None = None) -> bool | None:
+        return True
+
+    async def async_get_cache(self, key: str) -> object:
+        if self.fail_get:
+            raise RuntimeError("redis connection error")
+        return None
+
+    async def async_delete_cache(self, key: str) -> object:
+        return False
+
+
+def _callback_request_with_cookies(cookies: "Mapping[str, str] | None" = None) -> Request:
+    from starlette.requests import Request
+
+    headers: Final[tuple[tuple[bytes, bytes], ...]] = (
+        ((b"host", b"proxy.example.com"), (b"cookie", "; ".join(f"{n}={v}" for n, v in cookies.items()).encode()))
+        if cookies
+        else ((b"host", b"proxy.example.com"),)
+    )
+    return Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "scheme": "https",
+            "server": ("proxy.example.com", 443),
+            "path": "/callback",
+            "root_path": "",
+            "query_string": b"",
+            "headers": headers,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_callback_missing_cookie_for_state_handle_returns_invalid_state_without_decrypt_error(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import secrets
+
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    handle: Final = secrets.token_urlsafe(32)
+
+    with caplog.at_level(logging.INFO, logger="LiteLLM"), caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
+        response: Final = await endpoints.callback(
+            request=_callback_request_with_cookies(),
+            code="test-upstream-code",
+            state=handle,
+        )
+
+    body: Final = bytes(response.body).decode()
+    assert response.status_code == 400
+    assert "invalid_state" in body
+    assert "session cookie" in body
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("mcp oauth callback: no usable state cookie" in msg and handle[:8] in msg for msg in warnings), warnings
+    all_logs: Final = "\n".join(r.getMessage() for r in caplog.records)
+    assert "Incorrect padding" not in all_logs
+    assert "salt key" not in all_logs
+
+
+@pytest.mark.asyncio
+async def test_callback_idp_error_with_missing_cookie_for_state_handle_skips_decrypt(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import secrets
+
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    handle: Final = secrets.token_urlsafe(32)
+
+    with caplog.at_level(logging.INFO, logger="LiteLLM"), caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
+        response: Final = await endpoints.callback(
+            request=_callback_request_with_cookies(),
+            state=handle,
+            error="access_denied",
+            error_description="User cancelled",
+        )
+
+    body: Final = bytes(response.body).decode()
+    assert response.status_code == 400
+    assert "access_denied" in body
+    assert "User cancelled" in body
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("mcp oauth callback: no usable state cookie" in msg and handle[:8] in msg for msg in warnings), warnings
+    all_logs: Final = "\n".join(r.getMessage() for r in caplog.records)
+    assert "Incorrect padding" not in all_logs
+    assert "salt key" not in all_logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case_kind", "expected_warning"),
+    [
+        ("unsigned", "invalid or unsigned Redis cookie"),
+        ("no-cache", "Redis cache is not configured"),
+        ("missing-entry", "Redis entry missing, expired, already consumed, or failed to unseal"),
+        ("read-error", "mcp oauth state: redis read failed"),
+    ],
+    ids=["unsigned-redis-cookie", "redis-not-configured", "missing-entry", "redis-read-error"],
+)
+async def test_callback_redis_cookie_failure_returns_invalid_state_without_decrypt_error(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case_kind: str,
+    expected_warning: str,
+) -> None:
+    import logging
+    import secrets
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    cache_stub: Final = None if case_kind == "no-cache" else _MissingEntryOAuthRedis(fail_get=case_kind == "read-error")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", cache_stub)
+    handle: Final = secrets.token_urlsafe(32)
+    if case_kind == "unsigned":
+        cookie_val: Final = "redis:forged.bad-signature"
+    else:
+        nonce: Final = secrets.token_urlsafe(32)
+        sig: Final = endpoints._sign_oauth_state_redis_nonce(handle, nonce)
+        assert sig is not None
+        cookie_val = f"{endpoints._OAUTH_STATE_REDIS_COOKIE_PREFIX}{nonce}.{sig}"
+    request: Final = _callback_request_with_cookies({endpoints._oauth_state_cookie_name(handle): cookie_val})
+
+    with caplog.at_level(logging.INFO, logger="LiteLLM"), caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
+        response: Final = await endpoints.callback(
+            request=request,
+            code="test-upstream-code",
+            state=handle,
+        )
+
+    body: Final = bytes(response.body).decode()
+    assert response.status_code == 400
+    assert "invalid_state" in body
+    assert "set-cookie" not in response.headers
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(expected_warning in msg for msg in warnings), warnings
+    all_logs: Final = "\n".join(r.getMessage() for r in caplog.records)
+    assert "Incorrect padding" not in all_logs
+    assert "salt key" not in all_logs
+
+
+@pytest.mark.asyncio
+async def test_callback_legacy_encrypted_state_without_cookie_still_redirects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import parse_qs, urlparse
+
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    encrypted_state: Final = endpoints.encode_state_with_base_url(
+        base_url="https://proxy.example.com",
+        original_state="client-state-legacy",
+        client_redirect_uri="http://127.0.0.1:33418/callback",
+    )
+
+    response: Final = await endpoints.callback(
+        request=_callback_request_with_cookies(),
+        code="test-upstream-code",
+        state=encrypted_state,
+    )
+
+    assert response.status_code == 302
+    query: Final = parse_qs(urlparse(response.headers["location"]).query)
+    assert query["state"] == ["client-state-legacy"]
+    assert query["code"] == ["test-upstream-code"]
+
+
+@pytest.mark.asyncio
+async def test_exchange_token_with_server_blocks_ssrf_token_url_and_disables_redirects():
+    from litellm.proxy.mcp_server import discoverable_endpoints
+
+    request = MagicMock(spec=Request)
+    request.base_url = "https://llm.example.com/"
+    request.headers = {}
+
+    ssrf_server = _create_oauth2_server()
+    ssrf_server.token_url = "http://169.254.169.254/latest/meta-data/"
+    mock_client = AsyncMock()
+    with patch.object(discoverable_endpoints, "get_async_httpx_client", return_value=mock_client):
+        with pytest.raises(HTTPException) as exc_info:
+            await discoverable_endpoints.exchange_token_with_server(
+                request=request,
+                mcp_server=ssrf_server,
+                grant_type="authorization_code",
+                code="test-code",
+                redirect_uri="https://client.example.com/callback",
+                client_id="cid",
+                client_secret="sec",
+                code_verifier=None,
+            )
+    assert exc_info.value.status_code == 400
+    mock_client.post.assert_not_called()
+
+    pub_server = _create_oauth2_server()
+    pub_server.token_url = "https://idp.example.com/oauth/token"
+    ok_resp = MagicMock()
+    ok_resp.status_code = 200
+    ok_resp.headers = {"content-type": "application/json"}
+    ok_resp.json.return_value = {"access_token": "tok-ok", "token_type": "Bearer", "expires_in": 300}
+    mock_client.post.return_value = ok_resp
+    with patch.object(discoverable_endpoints, "get_async_httpx_client", return_value=mock_client):
+        resp = await discoverable_endpoints.exchange_token_with_server(
+            request=request,
+            mcp_server=pub_server,
+            grant_type="authorization_code",
+            code="test-code",
+            redirect_uri="https://client.example.com/callback",
+            client_id="cid",
+            client_secret="sec",
+            code_verifier=None,
+        )
+    assert resp.status_code == 200
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("registration", "from_config", "stored", "permitted"),
+    [
+        ("https://mcp.example.org:443/register", False, None, False),
+        ("https://issuer.example.org/register", True, "https://issuer.example.org/register", True),
+        ("https://mcp.example.org:8443/register", False, None, False),
+        ("https://issuer.example.org/register", True, "https://issuer.example.org/other", False),
+        ("https://issuer.example.org/register", False, "https://issuer.example.org/register", False),
+    ],
+)
+async def test_dcr_requires_explicit_config_or_public_dns(
+    registration: str, from_config: bool, stored: str | None, permitted: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    import httpx
+
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    server: Final = _bridge_server(
+        url="https://mcp.example.org/mcp",
+        registration_url=registration,
+        configured_registration_url=stored,
+        oauth_endpoints_from_config=from_config,
+    )
+    monkeypatch.setattr(socket, "getaddrinfo", MagicMock(side_effect=socket.gaierror("no public DNS")))
+    client: Final = AsyncMock()
+    client.post.return_value = httpx.Response(201, request=httpx.Request("POST", registration))
+    monkeypatch.setattr(endpoints, "get_async_httpx_client", lambda **kw: client)
+    if permitted:
+        response: Final = await endpoints._post_dcr_registration(registration, {}, server)
+        assert response.status_code == 201
+        assert client.post.await_args.kwargs["follow_redirects"] is False
+    else:
+        with pytest.raises(HTTPException) as error:
+            await endpoints._post_dcr_registration(registration, {}, server)
+        assert error.value.status_code == 400
+        client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_post_dcr_registration_blocks_ssrf_registration_url_and_disables_redirects():
+    from litellm.proxy.mcp_server import discoverable_endpoints
+
+    mock_client = AsyncMock()
+    with patch.object(discoverable_endpoints, "get_async_httpx_client", return_value=mock_client):
+        with pytest.raises(HTTPException) as exc_info:
+            await discoverable_endpoints._post_dcr_registration(
+                "http://169.254.169.254/latest/meta-data/",
+                {"client_name": "test"},
+                _bridge_server(),
+            )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "Blocked OAuth registration endpoint URL"
+    mock_client.post.assert_not_called()
+
+    ok_resp = MagicMock()
+    ok_resp.status_code = 201
+    ok_resp.json.return_value = {"client_id": "dcr-1"}
+    mock_client.post.return_value = ok_resp
+    with patch.object(discoverable_endpoints, "get_async_httpx_client", return_value=mock_client):
+        resp = await discoverable_endpoints._post_dcr_registration(
+            "https://idp.example.com/oauth/register",
+            {"client_name": "test"},
+            _bridge_server(),
+        )
+    assert resp.json()["client_id"] == "dcr-1"
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False
+
+
+@pytest.mark.asyncio
+async def test_pinned_private_issuer_blocks_unallowlisted_same_origin_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    from litellm.litellm_core_utils.url_utils import SSRFError
+    from litellm.proxy.mcp_server.mcp_server_manager import (
+        MCPOAuthMetadata,
+        MCPServerManager,
+    )
+    from litellm.proxy.mcp_server.oauth_utils import validate_mcp_oauth_endpoint
+
+    manager: Final = MCPServerManager()
+    manager._oauth_discovery_on_startup = True
+    monkeypatch.setattr(socket, "getaddrinfo", MagicMock(side_effect=socket.gaierror("no public DNS")))
+    monkeypatch.setattr(
+        manager,
+        "_fetch_issuer_anchored_oauth_metadata",
+        AsyncMock(
+            return_value=MCPOAuthMetadata(
+                authorization_url="https://idp.corp.internal/authorize",
+                token_url="https://idp.corp.internal/token",
+                registration_url="http://169.254.169.254/register",
+                discovered_issuer="https://idp.corp.internal",
+            )
+        ),
+    )
+
+    await manager.load_servers_from_config(
+        {
+            "pinned_private_idp": {
+                "url": "https://mcp.corp.internal/mcp",
+                "transport": "http",
+                "auth_type": "oauth2",
+                "oauth2_flow": "authorization_code",
+                "issuer": "https://idp.corp.internal",
+            }
+        }
+    )
+
+    server = next(iter(manager.config_mcp_servers.values()))
+    assert server.token_url is None
+    assert server.registration_url is None
+    with pytest.raises(SSRFError):
+        await validate_mcp_oauth_endpoint("https://idp.corp.internal/token", server, "token")
+    with pytest.raises(SSRFError):
+        await validate_mcp_oauth_endpoint("http://169.254.169.254/token", server, "token")
+
+
+@pytest.mark.asyncio
+async def test_pinned_network_backend_dials_validated_ips_with_fallback_and_blocks_mismatch() -> None:
+    import asyncio
+    import socket
+
+    from litellm.litellm_core_utils.url_utils import SSRFError, async_validate_outbound_url
+    from litellm.proxy.mcp_server.oauth_utils import (
+        _PinnedAsyncNetworkBackend,
+        _select_pinned_ips,
+    )
+
+    fake_addrinfo: Final = [
+        (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("2606:4700:4700::1111", 443, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", 443)),
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", 443)),
+    ]
+    with patch("litellm.litellm_core_utils.url_utils.socket.getaddrinfo", return_value=fake_addrinfo):
+        pinned: Final = await async_validate_outbound_url("https://idp.example.com/token")
+    assert pinned == ("2606:4700:4700::1111", "93.184.216.34")
+    assert _select_pinned_ips(pinned, force_ipv4=True) == ("93.184.216.34",)
+    assert _select_pinned_ips(pinned, force_ipv4=False) == pinned
+
+    dialed_hosts: list[str] = []
+    fake_stream: Final = object()
+
+    class _FakeInnerBackend:
+        async def connect_tcp(self, host: str, port: int, **kwargs: object) -> object:
+            dialed_hosts.append(host)
+            if host == "2606:4700:4700::1111":
+                raise OSError("ipv6 unreachable")
+            return fake_stream
+
+        async def sleep(self, seconds: float) -> None:
+            return None
+
+    backend: Final = _PinnedAsyncNetworkBackend(
+        expected_host="idp.example.com",
+        pinned_ips=pinned,
+        inner=_FakeInnerBackend(),  # type: ignore[arg-type]
+    )
+    stream: Final = await backend.connect_tcp("idp.example.com", 443)
+    assert stream is fake_stream
+    assert dialed_hosts == ["2606:4700:4700::1111", "93.184.216.34"]
+
+    with pytest.raises(SSRFError, match="Unexpected connection host"):
+        await backend.connect_tcp("other.example.com", 443)
+    with pytest.raises(SSRFError, match="Unix domain socket"):
+        await backend.connect_unix_socket("/var/run/docker.sock")
+
+    # Verify Happy Eyeballs falls back to IPv4 when IPv6 blackholes instead of exhausting the timeout.
+    ipv6_cancelled = False
+    ipv4_stream: Final = object()
+    blackhole_dialed: list[str] = []
+
+    class _BlackholeIPv6Backend:
+        async def connect_tcp(self, host: str, port: int, **kwargs: object) -> object:
+            nonlocal ipv6_cancelled
+            blackhole_dialed.append(host)
+            if host == "2606:4700:4700::1111":
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    ipv6_cancelled = True
+                    raise
+            return ipv4_stream
+
+        async def sleep(self, seconds: float) -> None:
+            return None
+
+    eyeballs_backend: Final = _PinnedAsyncNetworkBackend(
+        expected_host="idp.example.com",
+        pinned_ips=pinned,
+        inner=_BlackholeIPv6Backend(),  # type: ignore[arg-type]
+        happy_eyeballs_delay=0.01,
+    )
+    winner: Final = await eyeballs_backend.connect_tcp("idp.example.com", 443, timeout=2.0)
+    assert winner is ipv4_stream
+    assert blackhole_dialed == ["2606:4700:4700::1111", "93.184.216.34"]
+    assert ipv6_cancelled is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("disable_proxy_env", "expected_trust_env"), [(False, True), (True, False)])
+async def test_dcr_post_uses_pinned_transport_and_respects_aiohttp_proxy_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+    disable_proxy_env: bool,
+    expected_trust_env: bool,
+) -> None:
+    import socket
+
+    import httpx
+
+    import litellm
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+    from litellm.proxy.mcp_server import oauth_utils
+
+    fake_addrinfo: Final = [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", 443)),
+    ]
+    captured: dict[str, object] = {}
+
+    class _RecordingPinnedTransport(oauth_utils._PinnedAsyncHTTPTransport):
+        def __init__(self, **kwargs: object) -> None:
+            captured["transport_kwargs"] = kwargs
+            super().__init__(**kwargs)  # type: ignore[arg-type]
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            captured["request_url"] = str(request.url)
+            return httpx.Response(201, json={"client_id": "dcr-pinned"}, request=request)
+
+    orig_async_client = httpx.AsyncClient
+
+    def _recording_async_client(**kwargs: object) -> httpx.AsyncClient:
+        captured["client_kwargs"] = dict(kwargs)
+        # Keep the unit test in-process even when proxy mounts are configured.
+        kwargs["mounts"] = None
+        return orig_async_client(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.internal:8080")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRUST_ENV", "False")
+    monkeypatch.setattr(litellm, "disable_aiohttp_trust_env", disable_proxy_env)
+    monkeypatch.setattr(AsyncHTTPHandler, "should_use_aiohttp_transport", staticmethod(lambda: True))
+    monkeypatch.setattr(endpoints, "get_async_httpx_client", lambda **kw: AsyncHTTPHandler())
+    monkeypatch.setattr(oauth_utils, "_PinnedAsyncHTTPTransport", _RecordingPinnedTransport)
+    monkeypatch.setattr(oauth_utils.httpx, "AsyncClient", _recording_async_client)
+
+    with patch("litellm.litellm_core_utils.url_utils.socket.getaddrinfo", return_value=fake_addrinfo):
+        resp: Final = await endpoints._post_dcr_registration(
+            "https://münchen.example/register",
+            {"client_name": "test"},
+            _bridge_server(),
+        )
+
+    assert resp.status_code == 201
+    assert captured["transport_kwargs"]["expected_host"] == "xn--mnchen-3ya.example"  # type: ignore[index]
+    assert captured["transport_kwargs"]["pinned_ips"] == ("93.184.216.34",)  # type: ignore[index]
+    assert captured["client_kwargs"]["trust_env"] is expected_trust_env  # type: ignore[index]
+    if expected_trust_env:
+        assert captured["client_kwargs"]["mounts"] is not None  # type: ignore[index]
+    else:
+        assert captured["client_kwargs"]["mounts"] is None  # type: ignore[index]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("validation_enabled", "expected_follow"), [(True, False), (False, True)])
+async def test_mcp_oauth_post_redirects_follow_only_when_url_validation_disabled(
+    validation_enabled: bool,
+    expected_follow: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    import litellm
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+    from litellm.proxy.mcp_server.oauth_utils import should_follow_mcp_oauth_redirects
+    from litellm.proxy.mcp_server.outbound_credentials.client_credentials import (
+        post_client_credentials_grant,
+    )
+
+    monkeypatch.setattr(litellm, "user_url_validation", validation_enabled)
+    assert should_follow_mcp_oauth_redirects() is expected_follow
+
+    dcr_client: Final = AsyncMock()
+    dcr_client.post.return_value = httpx.Response(
+        201,
+        json={"client_id": "dcr-optout"},
+        request=httpx.Request("POST", "https://idp.example.com/register"),
+    )
+    monkeypatch.setattr(endpoints, "get_async_httpx_client", lambda **kw: dcr_client)
+    resp: Final = await endpoints._post_dcr_registration(
+        "https://idp.example.com/register",
+        {"client_name": "test"},
+        _bridge_server(),
+    )
+    assert resp.status_code == 201
+    assert dcr_client.post.await_args.kwargs["follow_redirects"] is expected_follow
+
+    cc_client: Final = AsyncMock()
+    cc_client.post.return_value = httpx.Response(
+        200,
+        json={"access_token": "test-token", "expires_in": 300},
+        request=httpx.Request("POST", "https://idp.example.com/token"),
+    )
+    with patch(
+        "litellm.llms.custom_httpx.http_handler.get_async_httpx_client",
+        return_value=cc_client,
+    ):
+        await post_client_credentials_grant(
+            "https://idp.example.com/token",
+            {"grant_type": "client_credentials"},
+            {},
+        )
+    assert cc_client.post.await_args.kwargs["follow_redirects"] is expected_follow

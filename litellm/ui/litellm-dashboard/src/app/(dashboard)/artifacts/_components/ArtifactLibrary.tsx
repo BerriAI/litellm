@@ -1,10 +1,11 @@
 "use client";
 
-import { ArrowRight, Compass, MoreHorizontal, RefreshCw, Search, Settings2 } from "lucide-react";
+import { ArrowRight, Compass, ExternalLink, Info, MoreHorizontal, RefreshCw, Search, Settings2 } from "lucide-react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { DateCell, UserPopoverCell } from "@/components/shared/table_cells";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import {
@@ -33,6 +34,8 @@ export function ArtifactLibrary({
   search,
   onSearch,
   isAdmin,
+  settings,
+  recommendObjectStorage,
   onRefresh,
   refreshing,
   children,
@@ -42,6 +45,8 @@ export function ArtifactLibrary({
   search: string;
   onSearch: (value: string) => void;
   isAdmin: boolean;
+  settings?: ReactNode;
+  recommendObjectStorage: boolean;
   onRefresh: () => void;
   refreshing: boolean;
   children: ReactNode;
@@ -49,7 +54,32 @@ export function ArtifactLibrary({
   const { t } = useTranslation();
   return (
     <>
-      <h1 className="text-3xl font-semibold tracking-tight">{t("artifacts.view.title")}</h1>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="text-3xl font-semibold tracking-tight">{t("artifacts.view.title")}</h1>
+        <div className="flex flex-wrap items-center gap-2">
+          {settings}
+          <a
+            href="https://github.com/BerriAI/litellm/discussions/58344#discussion-11540951"
+            target="_blank"
+            rel="noreferrer"
+            className={buttonVariants({ variant: "ghost", size: "sm", className: "text-muted-foreground" })}
+          >
+            {t("artifacts.browse.shareFeedback")}
+            <ExternalLink aria-hidden="true" data-icon="inline-end" />
+          </a>
+        </div>
+      </div>
+      {isAdmin && recommendObjectStorage && (
+        <Alert role="note">
+          <Info aria-hidden="true" />
+          <AlertDescription>
+            {t("artifacts.browse.storageRecommendation")}{" "}
+            <a href="https://docs.litellm.ai/docs/mcp_artifacts#storage" target="_blank" rel="noreferrer">
+              {t("artifacts.browse.storageSetup")}
+            </a>
+          </AlertDescription>
+        </Alert>
+      )}
       <a
         href={uiHref("artifacts/explore")}
         aria-labelledby="artifacts-explore-title artifacts-explore-action"

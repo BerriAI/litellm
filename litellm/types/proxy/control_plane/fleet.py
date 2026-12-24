@@ -1,4 +1,4 @@
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypeAlias
 
 from pydantic import ConfigDict, Field, model_validator
 from typing_extensions import Self
@@ -142,3 +142,30 @@ class FleetReleased(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     remaining: tuple[str, ...]
+
+
+FleetDriftKind: TypeAlias = Literal["team", "model", "key"]
+FleetDriftState: TypeAlias = Literal["in_sync", "drifted", "missing", "pending", "error", "unmanaged"]
+
+
+class FleetDriftItem(LiteLLMBaseModel):
+    """One regional object on one dataplane. Unmanaged objects are candidates for adoption."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: FleetDriftKind
+    dataplane_id: str
+    regional_id: str
+    name: str | None
+    fleet_id: str | None
+    state: FleetDriftState
+    fields: tuple[str, ...] = ()
+    error: str | None = None
+
+
+class FleetDriftReport(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    items: tuple[FleetDriftItem, ...]
+    partial: bool
+    unreachable: tuple[UnreachableDataplane, ...]

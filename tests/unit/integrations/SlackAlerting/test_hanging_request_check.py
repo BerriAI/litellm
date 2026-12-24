@@ -16,6 +16,7 @@ from litellm.integrations.SlackAlerting.hanging_request_check import (
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import ProxyLogging
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.integrations.slack_alerting import (
     MAX_OLDEST_HANGING_REQUESTS_TO_CHECK,
     HangingRequestData,
@@ -495,3 +496,26 @@ async def test_scan_lets_other_tasks_run_between_batches_and_sees_their_completi
 
     assert alerts_sent_when_the_worker_ran == MAX_OLDEST_HANGING_REQUESTS_TO_CHECK
     assert alerting_proxy.alerted_models() == hang_ids[:-1]
+
+
+@pytest.mark.asyncio
+async def test_hanging_alert_names_the_key_and_team_that_sent_the_request(alerting_proxy):
+    threshold: Final = alerting_proxy.logger.slack_alerting_instance.alerting_threshold
+    await alerting_proxy.logger.pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(key_alias="my-app-key", team_alias="platform-team"),
+        data={"litellm_call_id": "stuck", "model": "hang-test", "messages": [], "metadata": {}},
+        call_type="completion",
+    )
+
+    async def tracked_request() -> HangingRequestData:
+        while (entry := await alerting_proxy.checker.hanging_request_cache.async_get_cache(key="stuck")) is None:
+            await asyncio.sleep(0)
+        return entry
+
+    tracked: Final = await asyncio.wait_for(tracked_request(), timeout=DEADLOCK_GUARD_SECONDS)
+    tracked.created_at = START
+    await alerting_proxy.tick_at(threshold)
+
+    alerts: Final = [item["payload"]["text"] for item in alerting_proxy.logger.slack_alerting_instance.log_queue]
+    assert len(alerts) == 1, alerts
+    assert alerts[0].endswith("Key Alias: `my-app-key`\nTeam Alias: `platform-team`"), alerts[0]

@@ -7,6 +7,7 @@ from litellm.proxy.control_plane.common.fanout import Failure
 from litellm.proxy.control_plane.dataplanes.client import DataplaneClient, RetryPolicy
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane, DataplaneRegistry
 from litellm.proxy.control_plane.store.fleet import FleetTable, Mapped, Target
+from litellm.types.proxy.control_plane.fleet import FleetDriftKind
 from litellm.types.proxy.management_endpoints.management_v1 import ProblemDetail
 
 TargetT = TypeVar("TargetT", bound=Target)
@@ -19,6 +20,12 @@ ChangeT = TypeVar("ChangeT")
 class Conflict:
     dataplane_id: str
     reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class Inventoried:
+    regional_id: str
+    name: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,7 +43,7 @@ class FleetKind(Protocol[TargetT, MappedT, ObservedT, ChangeT]):
     """
 
     @property
-    def label(self) -> str: ...
+    def label(self) -> FleetDriftKind: ...
     @property
     def op(self) -> Literal["fleet_team", "fleet_model", "fleet_key"]: ...
     @property
@@ -49,6 +56,7 @@ class FleetKind(Protocol[TargetT, MappedT, ObservedT, ChangeT]):
     def new_id(self) -> str: ...
     def problem(self, conflicts: tuple[Conflict, ...]) -> ProblemDetail: ...
     async def select(self, client: DataplaneClient, dataplane: Dataplane, name: str) -> TargetT | Failure: ...
+    async def inventory(self, client: DataplaneClient, dataplane: Dataplane) -> tuple[Inventoried, ...] | Failure: ...
     async def insert(
         self,
         connection: AsyncConnection,
@@ -64,6 +72,7 @@ class FleetKind(Protocol[TargetT, MappedT, ObservedT, ChangeT]):
     ) -> Dataplane | Failure: ...
     async def read(self, client: DataplaneClient, dataplane: Dataplane, target: MappedT) -> ObservedT | Failure: ...
     def compare(self, target: MappedT, observed: ObservedT) -> ChangeT | Failure | None: ...
+    def fields(self, change: ChangeT) -> tuple[str, ...]: ...
     async def apply(
         self, client: DataplaneClient, dataplane: Dataplane, target: MappedT, change: ChangeT
     ) -> Failure | None: ...

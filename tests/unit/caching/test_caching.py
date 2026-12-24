@@ -2074,6 +2074,49 @@ def test_caching_kwargs_input(monkeypatch: pytest.MonkeyPatch) -> None:
     assert first.id == second.id
 
 
+def test_explicit_null_cache_controls_derive_the_same_key_as_omitted_controls() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, namespace="instance")
+    request: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "null cache controls"}]}
+
+    omitted: Final = cache.get_cache_key(**request)
+    null_controls: Final = cache.get_cache_key(**request, cache=None)
+    request_namespace: Final = cache.get_cache_key(**request, cache={"namespace": "request"})
+
+    assert omitted.startswith("instance:"), omitted
+    assert null_controls == omitted
+    assert request_namespace == omitted.replace("instance:", "request:", 1)
+
+
+def test_completion_with_explicit_null_cache_controls_reads_the_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": f"null cache controls {uuid.uuid4().hex}"}],
+        "caching": True,
+    }
+
+    first: Final = completion(**request, mock_response="stored")
+    second: Final = completion(**request, cache=None, mock_response="not stored")
+
+    assert second.id == first.id
+
+
+@pytest.mark.asyncio
+async def test_acompletion_with_explicit_null_cache_controls_reads_the_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": f"null cache controls {uuid.uuid4().hex}"}],
+        "caching": True,
+    }
+
+    first: Final = await acompletion(**request, mock_response="stored")
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    second: Final = await acompletion(**request, cache=None, mock_response="not stored")
+
+    assert second.id == first.id
+
+
 def test_caching_reasoning_args_hit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
     request: Final = {
@@ -3089,6 +3132,38 @@ def test_excluded_call_types_leave_the_callers_lists_and_later_defaults_intact()
     assert supported == ["embedding", "aembedding", "completion"]
     assert excluded == ["embedding", "aembedding"]
     assert Cache(type=LiteLLMCacheType.LOCAL).supported_call_types == list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
+
+
+def test_editing_one_caches_call_types_leaves_other_and_later_default_caches_intact() -> None:
+    edited: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    untouched: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    assert edited.supported_call_types is not None
+
+    edited.supported_call_types.remove("completion")
+
+    assert untouched.supported_call_types == list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
+    assert Cache(type=LiteLLMCacheType.LOCAL).supported_call_types == list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
+
+
+@pytest.mark.parametrize("configure_cache", [enable_cache, update_cache], ids=["enable_cache", "update_cache"])
+def test_editing_a_cache_from_a_setup_helper_leaves_the_helpers_next_default_intact(
+    monkeypatch: pytest.MonkeyPatch, configure_cache: Callable[..., None]
+) -> None:
+    monkeypatch.setattr(litellm, "cache", None)
+    monkeypatch.setattr(litellm, "input_callback", list(litellm.input_callback))
+    monkeypatch.setattr(litellm, "success_callback", list(litellm.success_callback))
+    monkeypatch.setattr(litellm, "_async_success_callback", list(litellm._async_success_callback))
+    configure_cache(type=LiteLLMCacheType.LOCAL)
+    edited: Final = litellm.cache
+    assert edited is not None
+    assert edited.supported_call_types is not None
+
+    edited.supported_call_types.remove("completion")
+    monkeypatch.setattr(litellm, "cache", None)
+    configure_cache(type=LiteLLMCacheType.LOCAL)
+
+    assert litellm.cache is not None
+    assert litellm.cache.supported_call_types == list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
 
 
 class _FloatConversionFails:

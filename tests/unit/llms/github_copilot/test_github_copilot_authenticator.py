@@ -255,6 +255,19 @@ async def test_get_access_token_refuses_device_code_login_in_event_loop() -> Non
     login.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "login_url_variable",
+    ["GITHUB_COPILOT_DEVICE_CODE_URL", "GITHUB_COPILOT_ACCESS_TOKEN_URL", "GITHUB_COPILOT_API_KEY_URL"],
+)
+async def test_token_file_mount_guidance_names_ghe_login_url_variable(login_url_variable: str) -> None:
+    auth: Final = Authenticator()
+    with patch("builtins.open", side_effect=FileNotFoundError), pytest.raises(GetAccessTokenError) as exc:
+        auth.get_access_token()
+
+    assert login_url_variable in str(exc.value), str(exc.value)
+
+
 def test_get_access_token_refuses_device_code_login_in_worker_thread() -> None:
     auth: Final = Authenticator()
     with (

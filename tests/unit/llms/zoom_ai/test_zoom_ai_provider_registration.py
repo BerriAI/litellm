@@ -34,11 +34,11 @@ def test_zoom_ai_transcription_config_is_registered() -> None:
     assert litellm.ZoomAIAudioTranscriptionConfig is ZoomAIAudioTranscriptionConfig
 
 
-def test_every_priced_zoom_ai_model_is_a_transcription_model(local_model_cost_map: None) -> None:
+def test_every_priced_zoom_ai_model_is_a_transcription_or_realtime_model(local_model_cost_map: None) -> None:
     zoom_ai_rows: Final = {
         name: row for name, row in litellm.model_cost.items() if row.get("litellm_provider") == "zoom_ai"
     }
 
     assert set(litellm.models_by_provider["zoom_ai"]) == set(zoom_ai_rows)
-    assert all(row["mode"] == "audio_transcription" for row in zoom_ai_rows.values())
+    assert {row["mode"] for row in zoom_ai_rows.values()} == {"audio_transcription", "realtime"}
     assert all(row["input_cost_per_second"] > 0 for row in zoom_ai_rows.values())

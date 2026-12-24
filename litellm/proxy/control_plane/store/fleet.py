@@ -5,7 +5,19 @@ from itertools import groupby
 from typing import Final, Generic, Protocol, TypeVar
 
 from pydantic import BaseModel
-from sqlalchemy import Column, ColumnElement, RowMapping, Select, Table, Text, exists, literal_column, select, true
+from sqlalchemy import (
+    Column,
+    ColumnElement,
+    RowMapping,
+    Select,
+    Table,
+    Text,
+    case,
+    exists,
+    literal_column,
+    select,
+    true,
+)
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from litellm.proxy.control_plane.store.postgres import PostgresTransaction
@@ -73,6 +85,10 @@ class FleetTable(Generic[MappedT]):
         )
         return tuple(self.parse(row) for row in result.mappings())
 
+    async def linked(self, connection: AsyncConnection) -> tuple[MappedT, ...]:
+        result: Final = await connection.execute(self.query.order_by(self.resources.c.id, self.targets.c.dataplane_id))
+        return tuple(self.parse(row) for row in result.mappings())
+
     async def listing(self, connection: AsyncConnection) -> tuple[tuple[MappedT, ...], ...]:
         result: Final = await connection.execute(self.query.order_by(self.resources.c.id, self.targets.c.dataplane_id))
         groups: Final = groupby((self.parse(row) for row in result.mappings()), key=lambda row: row.fleet_id)
@@ -129,14 +145,37 @@ class FleetTable(Generic[MappedT]):
         )
         await connection.execute(self.targets.update().where(self.link == fleet_id).values(retired=True))
 
-    async def release(self, connection: AsyncConnection, fleet_id: str, dataplanes: tuple[str, ...]) -> None:
+    async def release(
+        self,
+        connection: AsyncConnection,
+        fleet_id: str,
+        dataplanes: tuple[str, ...],
+        previous_revision: str,
+        revision: str | None,
+        actor: str,
+    ) -> None:
         await connection.execute(
             self.targets.delete().where(
                 self.link == fleet_id, self.targets.c.dataplane_id.in_(dataplanes) if dataplanes else true()
             )
         )
+        if revision is None:
+            await connection.execute(
+                self.resources.delete().where(self.resources.c.id == fleet_id, ~exists().where(self.link == fleet_id))
+            )
+            return
         await connection.execute(
-            self.resources.delete().where(self.resources.c.id == fleet_id, ~exists().where(self.link == fleet_id))
+            self.resources.update().where(self.resources.c.id == fleet_id).values(revision=revision, updated_by=actor)
+        )
+        applied: Final = self.targets.c.applied_revision
+        attempted: Final = self.targets.c.attempted_revision
+        await connection.execute(
+            self.targets.update()
+            .where(self.link == fleet_id, (applied == previous_revision) | (attempted == previous_revision))
+            .values(
+                applied_revision=case((applied == previous_revision, revision), else_=applied),
+                attempted_revision=case((attempted == previous_revision, revision), else_=attempted),
+            )
         )
 
     async def pending(self, engine: AsyncEngine) -> tuple[TargetKey, ...]:

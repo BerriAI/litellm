@@ -43,6 +43,7 @@ from litellm.llms.bedrock_mantle.common_utils import MANTLE_HOST_RE
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
+    end_user_id_from_metadata,
     is_collection_route,
     log_batch_registration_result,
     optional_str,
@@ -936,11 +937,15 @@ class AnthropicPassthroughLoggingHandler:
                 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 
                 _request_metadata: Final = (kwargs.get("litellm_params", {}) or {}).get("metadata", {}) or {}
+                attribution_metadata: Final = cast(  # cast-ok: request metadata is free-form JSON
+                    "Mapping[str, object]", _request_metadata
+                )
 
                 user_api_key_dict: Final = UserAPIKeyAuth(
                     user_id=_request_metadata.get("user_api_key_user_id", "default-user"),
                     api_key=optional_str(_request_metadata.get("user_api_key")),
                     team_id=_request_metadata.get("user_api_key_team_id"),
+                    end_user_id=end_user_id_from_metadata(attribution_metadata),
                     team_alias=None,
                     user_role=LitellmUserRoles.CUSTOMER,  # Use proper enum value
                     user_email=None,
@@ -969,7 +974,7 @@ class AnthropicPassthroughLoggingHandler:
                         model_object_id=model_object_id,
                         file_purpose="batch",
                         user_api_key_dict=user_api_key_dict,
-                        request_tags=request_tags_from_metadata(_request_metadata),
+                        request_tags=request_tags_from_metadata(attribution_metadata),
                         persist_attribution=True,
                     )
                 )

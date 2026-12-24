@@ -30,7 +30,6 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
     add_retry_headers_to_response,
 )
-from litellm.litellm_core_utils.attempt_settlement import RoutedAttempt
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import UPSTREAM_BOUND_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
@@ -42,7 +41,7 @@ from litellm.litellm_core_utils.routing_common_utils import get_request_team_id,
 from litellm.responses.input_items_query import INPUT_ITEMS_QUERY_KEYS
 from litellm.responses.retrieve_stream_query import without_retrieve_stream_defaults
 from litellm.router_api import RoutingContext
-from litellm.router_rust.invoke.cache_controls import report_ignored_cache_controls, with_model_cache_controls
+from litellm.router_rust.invoke.cache_controls import with_model_cache_controls
 from litellm.router_rust.invoke.shaping import (
     ROUTER_CLIENTS_TARGET,
     STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS,
@@ -64,13 +63,12 @@ from litellm.router_strategy.complexity_router.context_compaction import (
     surface_for_call,
 )
 from litellm.router_utils.dynamic_queue_router import DynamicQueueRouter, bound_request_queue
-from litellm.router_utils.endpoint_eligibility import endpoint_for_call, endpoint_selection
+from litellm.router_utils.endpoint_eligibility import endpoint_for_call
 from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
 from litellm.vector_stores.search_query import store_search_params
 
 if TYPE_CHECKING:
     from litellm.caching.dual_cache import DualCache
-    from litellm.redis.stores.router_pod_sessions import PodAttemptLease
     from litellm.redis.stores.router_usage import RouterUsage
     from litellm.router_api import RouterRegistry
     from litellm.router_rust.core import RustCore
@@ -400,6 +398,7 @@ _SELECTION_CALLS: Final[Mapping[str, str]] = MappingProxyType(
         "acompletion": "_acompletion",
         "completion": "_completion",
         "atext_completion": "_atext_completion",
+        "text_completion": "text_completion",
     }
 )
 
@@ -437,6 +436,15 @@ PLANS: Final[Mapping[str, Plan]] = MappingProxyType(
             "atext_completion",
             "atext_completion",
             "text",
+            splits_stream_timeout=True,
+            fail_key="group",
+            named=("prompt",),
+        ),
+        "text_completion": Plan(
+            "text_completion",
+            "text_completion",
+            "text",
+            sync=True,
             splits_stream_timeout=True,
             fail_key="group",
             named=("prompt",),
@@ -679,18 +687,6 @@ _UNBRANCHED: Final = frozenset(
         "cancel_interaction",
     }
 )
-_ASSISTANTS: Final = frozenset(
-    {
-        "acreate_assistants",
-        "adelete_assistant",
-        "aget_assistants",
-        "acreate_thread",
-        "aget_thread",
-        "a_add_message",
-        "aget_messages",
-        "arun_thread",
-    }
-)
 _MANAGED_AGENTS: Final[Mapping[str, str]] = MappingProxyType(
     {  # comprehension-ok: a flat walk of nested rows
         f"{prefix}{name}": f"interactions.agents.{prefix}{target}"
@@ -820,7 +816,6 @@ def endpoint_names() -> frozenset[str]:
             *_VIDEO_DIRECT,
             *_SYNC_GENERIC,
             *_UNBRANCHED,
-            *_ASSISTANTS,
             *_MANAGED_AGENTS,
             *_SYNC_VECTOR_STORE_FILES,
             *_DIRECT_ENDPOINTS,
@@ -948,6 +943,10 @@ class Counters:
     def started(self, plan: Plan, call: AttemptCall) -> None:
         if plan.total_key is not None:
             self.total_calls[self._key(plan.total_key, call.model_name, call.group)] += 1
+
+    def retract_start(self, plan: Plan, call: AttemptCall) -> None:
+        if plan.total_key is not None:
+            self.total_calls[self._key(plan.total_key, call.model_name, call.group)] -= 1
 
     def succeeded(self, plan: Plan, call: AttemptCall) -> None:
         if plan.success_key is not None:
@@ -1973,9 +1972,6 @@ class RustEndpoints:
         self._stream_timeout: Final = config.get("stream_timeout")
         # apply() flips it after construction, as on the Python core
         self._cache_responses: bool = bool(config.get("cache_responses"))
-        self._assistants_config: Final = (
-            as_dict(config.get("assistants_config")) if config.get("assistants_config") else None
-        )
         # These three are assigned by apply() after construction, as on the Python core.
         tools: Final = list(_as_items(config.get("search_tools")))
         self._search_tools: list[object] = tools  # mutable-ok: the router's live list
@@ -2116,8 +2112,6 @@ class RustEndpoints:
         """The public endpoint ``name``, bound to this core, or None when the core has none."""
         if name in _UNBRANCHED:
             return _answers_none
-        if name in _ASSISTANTS:
-            return self._assistants(name)
         if name in _MANAGED_AGENTS:
             return self._managed_agents(name)
         if name in _SYNC_VECTOR_STORE_FILES:
@@ -2392,28 +2386,6 @@ class RustEndpoints:
             return self._invoke(op)(custom_llm_provider=custom_llm_provider, client=client, **kwargs)
 
         return vector_store_file_sync_wrapper
-
-    def _assistants(self, name: str) -> Callable[..., Awaitable[object]]:
-        async def assistants_wrapper(
-            custom_llm_provider: str | None = None,
-            client: object = None,
-            **kwargs: object,  # kwargs-ok: the request
-        ) -> object:
-            """`_pass_through_assistants_endpoint_factory`."""
-            provider: object = custom_llm_provider  # rebind-ok: the assistants config's when none is given
-            sent: Final = dict(kwargs)
-            if provider is None:
-                if self._assistants_config is None:
-                    raise Exception(  # noqa: TRY002  # the Python router raises a bare Exception
-                        "'custom_llm_provider' must be set. Either via:\n `Router(assistants_config={'custom_llm_provider': ..})` \nor\n `router.arun_thread(custom_llm_provider=..)`"
-                    )
-                provider = self._assistants_config[  # rebind-ok: rebound as the Python router rebinds it
-                    "custom_llm_provider"
-                ]
-                sent.update(as_dict(self._assistants_config.get("litellm_params")))
-            return await self._direct(name, {"custom_llm_provider": provider, "client": client, **sent})
-
-        return assistants_wrapper
 
     # -- completions, priority and prompt management ----------------------------------------
 
@@ -2708,64 +2680,6 @@ class RustEndpoints:
             return await self._core.drive(plan, kwargs, _SINGLE_ATTEMPT)
         prepared: Final = prepare_request(plan, kwargs, str(model), self._core.resolved.model_group_alias)
         return await self._direct("amoderation", prepared)
-
-    def text_completion(self, request: Mapping[str, object]) -> object:
-        """The sync `text_completion`: one pick, no retries, the group name as the model."""
-        kwargs: Final = without(request, "is_retry", "is_fallback", "is_async")
-        model: Final = kwargs.get("model")
-        prompt: Final = kwargs.get("prompt")
-        if "model" not in kwargs:
-            raise TypeError("text_completion() missing 1 required positional argument: 'model'")
-        kwargs["num_retries"] = kwargs.get("num_retries", self._core.resolved.num_retries)
-        metadata_bucket(kwargs, "metadata").update({"model_group": model})
-        with endpoint_selection("text_completion", model=model):
-            picked: Final = self._core.router.pick_sync_deployment(
-                model=model,  # pyright: ignore[reportArgumentType]  # the name as given
-                messages=_user_message(prompt),
-                input=None,
-                specific_deployment=kwargs.pop("specific_deployment", None),  # pyright: ignore[reportArgumentType]  # the request's value, as given
-                request_kwargs=kwargs,
-                resolve_pods=False,
-            )
-        deployment, lease = self._core.router.reserve_pod_sync(picked, kwargs, RoutedAttempt().attempt_id)
-        try:
-            return self._invoke_text_completion(as_dict(deployment), kwargs, prompt, lease)
-        finally:
-            if lease is not None and not lease.transferred:
-                lease.close()
-
-    def _invoke_text_completion(
-        self,
-        deployment: Mapping[str, object],
-        kwargs: Mapping[str, object],
-        prompt: object,
-        lease: "PodAttemptLease | None",
-    ) -> object:
-        from litellm.litellm_core_utils.routing_common_utils import (
-            deployment_model_id_pin,
-            metadata_defaults_under_request,
-        )
-        from litellm.router_rust.invoke.streaming import hold_sync_text_stream_lease
-
-        data, merged, ignored = with_model_cache_controls(as_dict(deployment.get("litellm_params")), kwargs)
-        call_kwargs: Final = dict(merged)
-        for key, value in self._core.resolved.default_litellm_params.items():
-            if key not in call_kwargs:
-                call_kwargs[key] = value
-            elif key == "metadata":
-                metadata_bucket(call_kwargs, key).update(
-                    metadata_defaults_under_request(defaults=as_dict(value), request_metadata=as_dict(call_kwargs[key]))
-                )
-        pinned: Final = deployment_model_id_pin(data)
-        if pinned is not None:
-            call_kwargs["model_id"] = pinned
-        response: Final = self._invoke("text_completion")(
-            **{**data, "prompt": prompt, "caching": self._cache_responses, **call_kwargs}
-        )
-        report_ignored_cache_controls(response, ignored)
-        if lease is not None:
-            _ = hold_sync_text_stream_lease(response, lease)
-        return response
 
     async def aadapter_completion(
         self,

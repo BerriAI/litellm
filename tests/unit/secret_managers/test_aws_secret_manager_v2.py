@@ -5,6 +5,7 @@ Tests the write/read/delete cycle for JSON and simple string secrets.
 """
 
 import asyncio, functools, importlib, json, os, sys
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -12,12 +13,47 @@ import respx
 
 import litellm
 from litellm.secret_managers.aws_secret_manager_v2 import AWSSecretsManagerV2
-from litellm.types.secret_managers.main import KeyManagementSettings
+from litellm.secret_managers.secret_manager_handler import async_get_secret_from_manager
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm._uuid import uuid
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 _STATIC_CREDENTIALS = {"aws_access_key_id": "test-key", "aws_secret_access_key": "test-secret"}
 _CMK_ARN = "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "value"),
+    (
+        ("AWS_ACCESS_KEY_ID", _STATIC_CREDENTIALS["aws_access_key_id"]),
+        ("AWS_SECRET_ACCESS_KEY", _STATIC_CREDENTIALS["aws_secret_access_key"]),
+        ("AWS_REGION_NAME", "us-east-1"),
+        ("AWS_REGION", "us-east-1"),
+        ("AWS_BEDROCK_RUNTIME_ENDPOINT", "https://secretsmanager.us-east-1.amazonaws.com"),
+    ),
+)
+async def test_aws_bootstrap_uses_local_settings_but_explicit_async_reads_use_primary_secret(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, name: str, value: str
+) -> None:
+    monkeypatch.setattr(litellm, "secret_manager_client", None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", None)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", _STATIC_CREDENTIALS["aws_access_key_id"])
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", _STATIC_CREDENTIALS["aws_secret_access_key"])
+    monkeypatch.setenv(name, value)
+    manager: Final = AWSSecretsManagerV2(aws_region_name="us-east-1")
+    route: Final = respx_mock.post("https://secretsmanager.us-east-1.amazonaws.com/").respond(
+        json={"SecretString": json.dumps({name: "remote value"})}
+    )
+    settings: Final = KeyManagementSettings(primary_secret_name="example")
+
+    assert await async_get_secret_from_manager(
+        manager, KeyManagementSystem.AWS_SECRET_MANAGER.value, name, settings
+    ) == value
+    assert route.call_count == 0
+    assert await manager.async_read_secret(name, primary_secret_name="example") == "remote value"
+    assert route.call_count == 1
 
 
 async def _create_secret_body_for_settings(

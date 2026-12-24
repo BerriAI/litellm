@@ -15,8 +15,8 @@ export type AuditLogEntry = {
   action: string;
   table_name: string;
   object_id: string;
-  before_value: Record<string, unknown>;
-  updated_values: Record<string, unknown>;
+  before_value: unknown;
+  updated_values: unknown;
 };
 
 export const AUDIT_TABLE_NAME_DISPLAY: Record<string, ParseKeys> = {
