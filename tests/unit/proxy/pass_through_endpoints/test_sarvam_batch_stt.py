@@ -1,0 +1,79 @@
+import json
+from typing import Final
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from respx import MockRouter
+
+import litellm
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.pass_through_endpoints.sarvam_batch_stt import router
+
+_PATH: Final = "/speech-to-text/job/v1"
+
+
+def _app(role: LitellmUserRoles) -> FastAPI:
+    app: Final = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=role)
+    return app
+
+
+@pytest.mark.parametrize(
+    ("method", "suffix"),
+    (
+        ("POST", ""),
+        ("POST", "/upload-files"),
+        ("POST", "/job_example/start"),
+        ("GET", "/job_example/status"),
+        ("POST", "/download-files"),
+    ),
+)
+def test_only_administrators_can_use_the_provider_account(
+    method: str, suffix: str, respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SARVAM_API_KEY", "provider-test-value")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    path: Final = f"{_PATH}{suffix}"
+    native: Final = respx_mock.request(method=method, url__regex=rf"^https://api\.sarvam\.ai{path}(?:\?|$)").respond(
+        202, json={"result": "accepted"}, headers={"retry-after": "5"}
+    )
+    with TestClient(_app(LitellmUserRoles.INTERNAL_USER)) as client:
+        denied: Final = client.request(method, f"/sarvam{path}")
+    assert denied.status_code == 403
+    assert not native.called
+    with TestClient(_app(LitellmUserRoles.PROXY_ADMIN)) as client:
+        result: Final = client.request(
+            method,
+            f"/sarvam{path}",
+            params={"test": "example"},
+            headers={"authorization": "gateway-test-value", "api-subscription-key": "client-test-value"},
+            **({"json": {"job_parameters": {"mode": "translate"}}} if method in ("POST", "PUT") else {}),
+        )
+    assert result.status_code == 202
+    assert result.json() == {"result": "accepted"}
+    assert result.headers["retry-after"] == "5"
+    assert result.headers["cache-control"] == "no-store"
+    upstream: Final = native.calls.last.request
+    assert upstream.headers["api-subscription-key"] == "provider-test-value"
+    assert "authorization" not in upstream.headers
+    assert str(upstream.url.params) == "test=example"
+    if method in ("POST", "PUT"):
+        assert upstream.headers["content-type"] == "application/json"
+        assert json.loads(upstream.content) == {"job_parameters": {"mode": "translate"}}
+
+
+def test_propagates_provider_errors_without_retrying(respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SARVAM_API_KEY", "test")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(f"https://api.sarvam.ai{_PATH}").respond(
+        429, json={"error": "rate limited"}, headers={"retry-after": "2"}
+    )
+    with TestClient(_app(LitellmUserRoles.PROXY_ADMIN)) as client:
+        response: Final = client.post(f"/sarvam{_PATH}")
+    assert response.status_code == 429
+    assert response.json() == {"error": "rate limited"}
+    assert response.headers["retry-after"] == "2"
+    assert upstream.call_count == 1

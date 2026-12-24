@@ -20,11 +20,16 @@ def _post_with_media_types(request_media_type: str, response_media_type: str) ->
     }
 
 
-@pytest.mark.parametrize("request_type, response_type", [
-    ("application/json", "application/json"), ("application/sdp", "application/sdp"),
-    ("multipart/form-data", "application/json"),
-    ("application/connect+proto", "text/event-stream"), ("application/proto", "application/proto"),
-])
+@pytest.mark.parametrize(
+    "request_type, response_type",
+    [
+        ("application/json", "application/json"),
+        ("application/sdp", "application/sdp"),
+        ("multipart/form-data", "application/json"),
+        ("application/connect+proto", "text/event-stream"),
+        ("application/proto", "application/proto"),
+    ],
+)
 def test_a_fully_documented_post_has_no_findings(request_type: str, response_type: str) -> None:
     operation: Final = _post_with_media_types(request_type, response_type)
     assert checker.violations({"paths": {"/v1/thing": {"post": operation}}}) == ()
@@ -35,12 +40,15 @@ def test_a_documented_created_response_satisfies_the_success_schema_rule() -> No
     assert checker.violations({"paths": {"/v1/thing": {"post": operation}}}) == ()
 
 
-@pytest.mark.parametrize("responses", (
-    {},
-    {"201": {"description": "Created"}},
-    {"201": {"content": {"application/json": {"schema": {}}}}},
-    {"422": _RESPONSES["200"]},
-))
+@pytest.mark.parametrize(
+    "responses",
+    (
+        {},
+        {"201": {"description": "Created"}},
+        {"201": {"content": {"application/json": {"schema": {}}}}},
+        {"422": _RESPONSES["200"]},
+    ),
+)
 def test_an_error_schema_or_an_untyped_created_response_cannot_replace_a_success_schema(
     responses: Mapping[str, object],
 ) -> None:
@@ -95,3 +103,8 @@ def test_main_reads_a_spec_file_and_prints_one_line_per_finding(tmp_path, capsys
     spec_file.write_text('{"paths": {"/v1/thing": {"post": {"description": "x", "requestBody": {}}}}}')
     assert checker.main([str(spec_file)]) == 0
     assert capsys.readouterr().out.splitlines() == ["POST /v1/thing OA001", "POST /v1/thing OA003"]
+
+
+def test_documented_accepted_response_explains_an_async_job() -> None:
+    accepted: Final = {**_DOCUMENTED, "responses": {"202": _RESPONSES["200"]}}
+    assert checker.violations({"paths": {"/jobs": {"post": accepted}}}) == ()

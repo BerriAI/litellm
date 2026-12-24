@@ -179,6 +179,11 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         path_prefixes=("/v1/a2a/discover",),
     ),
     LazyFeature(
+        name="sarvam_batch_stt",
+        module_path="litellm.proxy.pass_through_endpoints.sarvam_batch_stt",
+        path_prefixes=("/sarvam/speech-to-text/job/v1",),
+    ),
+    LazyFeature(
         name="vector_stores",
         route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.vector_store_endpoints.endpoints",
