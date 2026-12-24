@@ -28,6 +28,7 @@ from redis.exceptions import RedisError
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call
 from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.models.alert import AlertDetection, AlertStore, PromptCacheEvidence
 from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
@@ -213,6 +214,8 @@ class _Call(BaseModel):
 
 
 def observe(kwargs: Mapping[str, object], key: bytes, succeeded: bool) -> Update | None:
+    if is_redacted_no_log_call(kwargs.get("litellm_params")):
+        return None
     try:
         call: Final = _Call.model_validate(kwargs)
     except ValidationError:

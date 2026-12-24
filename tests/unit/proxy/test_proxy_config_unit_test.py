@@ -344,6 +344,36 @@ async def test_load_config_rejects_unknown_mcp_disabled_capability(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("no_log_mode", ["Redact", "redacted", True])
+async def test_load_config_rejects_an_unknown_no_log_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_log_mode: object
+) -> None:
+    from pydantic import ValidationError
+
+    monkeypatch.setattr(litellm, "no_log_mode", "skip")
+    config_path: Final = tmp_path / "config.yaml"
+    _ = config_path.write_text(yaml.safe_dump({"litellm_settings": {"no_log_mode": no_log_mode}}))
+
+    with pytest.raises(ValidationError, match="Input should be 'skip' or 'redact'"):
+        await ProxyConfig().load_config(router=None, config_file_path=str(config_path))
+    assert litellm.no_log_mode == "skip"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("no_log_mode", ["skip", "redact"])
+async def test_load_config_sets_a_known_no_log_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_log_mode: str
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", "skip")
+    config_path: Final = tmp_path / "config.yaml"
+    _ = config_path.write_text(yaml.safe_dump({"litellm_settings": {"no_log_mode": no_log_mode}}))
+
+    _ = await ProxyConfig().load_config(router=None, config_file_path=str(config_path))
+
+    assert litellm.no_log_mode == no_log_mode
+
+
+@pytest.mark.asyncio
 async def test_proxy_config_model_fallbacks_never_becomes_the_sdk_global_fallback_list(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

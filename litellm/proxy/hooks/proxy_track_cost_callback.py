@@ -40,7 +40,11 @@ from litellm.litellm_core_utils.litellm_logging import (
     StandardLoggingPayloadSetup,
     UsageObservation,
 )
-from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS
+from litellm.litellm_core_utils.redact_messages import (
+    MESSAGE_REDACTION_ENABLE_HEADERS,
+    is_redacted_no_log_call,
+    litellm_params_with_redacted_request_body,
+)
 from litellm.litellm_core_utils.service_tier_utils import normalize_requested_service_tier
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
@@ -416,6 +420,20 @@ def _redaction_opt_in_lifted_from_litellm_metadata(
     return {"headers": opt_in_headers} if opt_in_headers else {}
 
 
+def _no_log_redaction(request_fields: ObjectMapping) -> ObjectMapping:
+    if not is_redacted_no_log_call(request_fields):
+        return {}
+    params: Final = request_fields.get("litellm_params")
+    return {
+        "standard_callback_dynamic_params": {"turn_off_message_logging": True},
+        **(
+            {"litellm_params": litellm_params_with_redacted_request_body(params)}
+            if is_str_keyed_mapping(params)
+            else {}
+        ),
+    }
+
+
 def _proxy_spend_writer() -> DBSpendUpdateWriter:
     from litellm.proxy.proxy_server import proxy_logging_obj
 
@@ -478,21 +496,20 @@ def _failure_spend_rows(
     """One ``(response_cost, kwargs)`` per spend row a failure writes: the final attempt under the
     request id, then every earlier attempt the provider also billed under its own row.
     """
+    request: Final[Mapping[str, object]] = {**request_data, **_no_log_redaction(request_data)}
     final_row: Final[Mapping[str, object]] = (
-        request_data
+        request
         if late_guardrails_snapshot is None
-        else {**request_data, "standard_logging_object": late_guardrails_snapshot}
+        else {**request, "standard_logging_object": late_guardrails_snapshot}
     )
     return (
         (final_cost, final_row),
         *(
             (
                 attempt.response_cost,
-                _attempt_spend_row_kwargs(
-                    request_data, attempt, position, _attempt_deployment(attempt, deployment_lookup)
-                ),
+                _attempt_spend_row_kwargs(request, attempt, position, _attempt_deployment(attempt, deployment_lookup)),
             )
-            for position, attempt in enumerate(_billed_failed_attempts(request_data))
+            for position, attempt in enumerate(_billed_failed_attempts(request))
         ),
     )
 

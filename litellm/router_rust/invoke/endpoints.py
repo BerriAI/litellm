@@ -25,7 +25,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._internal_context import service_target
 from litellm._logging import verbose_router_logger
-from litellm.constants import SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES
+from litellm.constants import SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES, X_LITELLM_DISABLE_CALLBACKS
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
     add_retry_headers_to_response,
@@ -1696,8 +1696,51 @@ def _generic_silent_snapshot(
             "silent_model",
         ),
         **({"extra_headers": safe_headers} if safe_headers else {}),
+        **_redacted_no_log_marker(kwargs),
         "litellm_metadata": metadata,
         "stream": False,
+    }
+
+
+_OBJECT_MAPPING: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
+def _object_mapping(value: object) -> Mapping[str, object]:
+    try:
+        return _OBJECT_MAPPING.validate_python(value)
+    except ValidationError:
+        return {}
+
+
+_CALLBACK_NAMES: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+
+
+def _callback_names(value: object) -> tuple[str, ...]:
+    try:
+        return tuple(name for name in _CALLBACK_NAMES.validate_python(value) if isinstance(name, str))
+    except ValidationError:
+        return ()
+
+
+def _redacted_no_log_marker(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    """The client's ``no-log``, and the callbacks its ``x-litellm-disable-callbacks`` header turns off as
+    ``litellm_disabled_callbacks``, for the shadow of a request that ``no_log_mode: redact`` logs, which the shadow
+    otherwise loses with the primary's ``proxy_server_request``. The shadow keeps no request headers, so its guardrails
+    read the client's headers from the same place as before."""
+    from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call
+
+    if not is_redacted_no_log_call(kwargs):
+        return {}
+    header: Final = _object_mapping(_object_mapping(kwargs.get("proxy_server_request")).get("headers")).get(
+        X_LITELLM_DISABLE_CALLBACKS
+    )
+    disabled: Final = (
+        tuple(name.strip().lower() for name in header.split(",") if name.strip()) if isinstance(header, str) else ()
+    )
+    names: Final = list(dict.fromkeys((*_callback_names(kwargs.get("litellm_disabled_callbacks")), *disabled)))
+    return {
+        "proxy_server_request": {"body": {"no-log": True}},
+        **({"litellm_disabled_callbacks": names} if disabled else {}),
     }
 
 

@@ -2757,6 +2757,89 @@ async def test_async_post_call_failure_hook_propagates_trace_id_from_logging_obj
         assert call_kwargs.get("litellm_trace_id") == "trace-id-from-logging-obj"
 
 
+_REWRITTEN_NO_LOG: Final = {"no-log": False, "turn_off_message_logging": True}
+_CODE_WORD_PROMPT: Final = "The code word is VERMILION-42. Reply OK."
+_PROMPT_SHAPES: Final = MappingProxyType(
+    {
+        "chat": {"model": "gpt-5.6", "messages": [{"role": "user", "content": _CODE_WORD_PROMPT}]},
+        "ocr": {
+            "model": "mistral-ocr-latest",
+            "document": {"type": "document_url", "document_url": "https://example.com/VERMILION-42.pdf"},
+        },
+        "gemini-format": {
+            "contents": [{"role": "user", "parts": [{"text": _CODE_WORD_PROMPT}]}],
+            "systemInstruction": {"parts": [{"text": _CODE_WORD_PROMPT}]},
+        },
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "global_disable", "client_fields", "request_fields", "code_word_is_stored"),
+    [
+        pytest.param("redact", False, {"no-log": True}, _REWRITTEN_NO_LOG, False, id="redacted-no-log-request"),
+        pytest.param(
+            "redact",
+            False,
+            {"no-log": True},
+            {**_REWRITTEN_NO_LOG, "standard_callback_dynamic_params": {"turn_off_message_logging": False}},
+            False,
+            id="redacts-over-a-caller-sent-choice",
+        ),
+        pytest.param(
+            "redact", False, {}, {"turn_off_message_logging": True}, True, id="request-without-no-log-keeps-its-row"
+        ),
+        pytest.param("redact", False, {"no-log": "true"}, {}, True, id="non-boolean-no-log-keeps-its-row"),
+        pytest.param("redact", True, {"no-log": True}, {"no-log": True}, True, id="global-disable-keeps-the-row"),
+        pytest.param("skip", False, {"no-log": True}, {"no-log": True}, True, id="skip-mode-keeps-the-row-as-before"),
+    ],
+)
+@pytest.mark.parametrize("uses_ledger", [True, False], ids=["ledger-row", "legacy-row"])
+@pytest.mark.parametrize("prompt_shape", list(_PROMPT_SHAPES))
+@pytest.mark.asyncio
+async def test_failure_spend_row_drops_the_prompt_of_a_no_log_request_that_redact_mode_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_shape: str,
+    uses_ledger: bool,
+    no_log_mode: str,
+    global_disable: bool,
+    client_fields: dict[str, object],
+    request_fields: dict[str, object],
+    code_word_is_stored: bool,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "use_spend_logs_ledger", uses_ledger)
+    monkeypatch.setenv("STORE_PROMPTS_IN_SPEND_LOGS", "true")
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    monkeypatch.setattr(litellm, "global_disable_no_log_param", global_disable)
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter)
+    writer.update_database = AsyncMock()
+    prompt_fields: Final = _PROMPT_SHAPES[prompt_shape]
+
+    await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data={
+            **prompt_fields,
+            "metadata": {},
+            "proxy_server_request": {
+                "url": "http://localhost/v1/chat/completions",
+                "body": {**prompt_fields, "temperature": 7, **client_fields},
+            },
+            **request_fields,
+        },
+        original_exception=Exception("temperature must be at most 2"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key"),
+    )
+
+    row: Final = get_logging_payload(
+        kwargs=writer.update_database.call_args.kwargs["kwargs"],
+        response_obj={},
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+    )
+    assert ("VERMILION-42" in json.dumps(row, default=str)) is code_word_is_stored
+
+
 @pytest.mark.asyncio
 async def test_enrich_failure_metadata_with_team_alias():
     """

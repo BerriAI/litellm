@@ -5119,6 +5119,7 @@ def _resolve_coordination_redis_env_refs(raw_params: Mapping[str, object]) -> di
 
 
 _CACHE_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_NO_LOG_MODE: Final[TypeAdapter[Literal["skip", "redact"]]] = TypeAdapter(Literal["skip", "redact"])
 _REDIS_BLOCK_OF_SECTION: Final = MappingProxyType(
     {"litellm_settings": "cache_params", "general_settings": "coordination_redis"}
 )
@@ -7931,6 +7932,8 @@ class ProxyConfig:
                     setattr(litellm, key, value)
                 elif key == "drop_params":
                     litellm.drop_params = parse_litellm_settings_drop_params(value)
+                elif key == "no_log_mode":
+                    litellm.no_log_mode = _NO_LOG_MODE.validate_python(value)
                 elif key == "suppress_startup_output":
                     continue
                 elif key == "model_fallbacks":

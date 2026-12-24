@@ -61,7 +61,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     request_model_access_groups_from_litellm_params,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
-from litellm.litellm_core_utils.redact_messages import numeric_compression_stats
+from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, numeric_compression_stats
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
 from litellm.litellm_core_utils.secret_redaction import redact_tokens
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
@@ -1551,9 +1551,11 @@ def _disables_prompt_storage(tenant_metadata: object) -> bool:
 
 def is_no_log_call(kwargs: Mapping[str, object]) -> bool:
     litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
+    if litellm_params is None:
+        return False
     return (
-        litellm_params is not None and litellm_params.get("no-log") is True and not litellm.global_disable_no_log_param
-    )
+        litellm_params.get("no-log") is True and not litellm.global_disable_no_log_param
+    ) or is_redacted_no_log_call(litellm_params)
 
 
 def should_store_prompts_for_call(kwargs: Mapping[str, object]) -> bool:

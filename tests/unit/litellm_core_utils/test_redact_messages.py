@@ -44,6 +44,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import Field, Patch
 from litellm.integrations.opentelemetry import OpenTelemetry
 from litellm.integrations.shadow_eval_logger import GuardrailRequestSnapshot, ShadowEvalLogger
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.redact_messages import (
@@ -2074,6 +2075,250 @@ def test_perform_redaction_drops_the_served_output_texts_from_the_callback_kwarg
     details: Final = {"litellm_params": {}, SERVED_OUTPUT_TEXTS_KEY: ("Card: <CREDIT_CARD>",)}
     perform_redaction(details, None)
     assert SERVED_OUTPUT_TEXTS_KEY not in details
+
+
+_PROVIDER_REQUEST: Final = {
+    "model": "gpt-4o",
+    "messages": [{"role": "user", "content": "secret prompt"}],
+    "tools": [{"type": "function", "function": {"name": "lookup"}}],
+    "max_tokens": 5,
+    "extra_body": {"tool_choice": "auto", "metadata": {"note": "secret prompt"}},
+}
+_PROVIDER_REQUEST_WITHOUT_CONTENT: Final = {
+    "model": "gpt-4o",
+    "messages": REDACTED_BY_LITELLM,
+    "tools": [{"type": "function", "function": {"name": "lookup"}}],
+    "max_tokens": REDACTED_BY_LITELLM,
+    "extra_body": {"tool_choice": "auto", "metadata": REDACTED_BY_LITELLM},
+}
+_RAW_RESPONSE: Final = '{"choices": [{"message": {"content": "secret answer"}}]}'
+_REQUEST_STR: Final = 'curl -X POST https://api.openai.com/v1 -d \'{"messages": "secret prompt"}\''
+_HIDDEN_PARAMS: Final = MappingProxyType(
+    {
+        "model_id": "deployment",
+        "response_cost": 0.25,
+        "custom_llm_provider": "openai",
+        "provider_response_model": "gpt-4o-2024-08-06",
+        "litellm_call_id": "call-1",
+        "_response_ms": 812.5,
+        "callback_duration_ms": 0.0,
+        "region_name": None,
+        "original_response": _RAW_RESPONSE,
+        "scaledown_response": {"summary": "secret answer"},
+    }
+)
+_HIDDEN_PARAMS_WITHOUT_CONTENT: Final = {
+    **_HIDDEN_PARAMS,
+    "original_response": REDACTED_BY_LITELLM,
+    "scaledown_response": REDACTED_BY_LITELLM,
+}
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "client_body", "provider_request", "logged"),
+    [
+        pytest.param(
+            "redact",
+            {"no-log": True},
+            _PROVIDER_REQUEST,
+            (
+                _PROVIDER_REQUEST_WITHOUT_CONTENT,
+                REDACTED_BY_LITELLM,
+                REDACTED_BY_LITELLM,
+                _HIDDEN_PARAMS_WITHOUT_CONTENT,
+            ),
+            id="redacted-no-log-request",
+        ),
+        pytest.param(
+            "redact",
+            {"no-log": True},
+            json.dumps(_PROVIDER_REQUEST),
+            ({}, REDACTED_BY_LITELLM, REDACTED_BY_LITELLM, _HIDDEN_PARAMS_WITHOUT_CONTENT),
+            id="redacted-no-log-request-with-a-text-provider-request",
+        ),
+        pytest.param(
+            "redact",
+            {},
+            _PROVIDER_REQUEST,
+            (_PROVIDER_REQUEST, _RAW_RESPONSE, _REQUEST_STR, _HIDDEN_PARAMS),
+            id="request-without-no-log",
+        ),
+        pytest.param(
+            "skip",
+            {"no-log": True},
+            _PROVIDER_REQUEST,
+            (_PROVIDER_REQUEST, _RAW_RESPONSE, _REQUEST_STR, _HIDDEN_PARAMS),
+            id="skip-mode",
+        ),
+    ],
+)
+@pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
+def test_redaction_drops_the_raw_provider_request_and_response_of_a_no_log_request_that_redact_mode_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    no_log_mode: str,
+    client_body: Mapping[str, object],
+    provider_request: object,
+    logged: tuple[object, str, str, Mapping[str, object]],
+    metadata_field: str,
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    metadata: Final[dict[str, object]] = {"hidden_params": {**_HIDDEN_PARAMS}}
+    details: Final[dict[str, object]] = {
+        "litellm_params": {
+            "no-log": False,
+            metadata_field: metadata,
+            "proxy_server_request": {"body": {"model": "gpt-4o", metadata_field: metadata, **client_body}},
+        },
+        "additional_args": {
+            "api_base": "https://api.openai.com/v1",
+            "complete_input_dict": provider_request,
+            "request_str": _REQUEST_STR,
+        },
+        "original_response": _RAW_RESPONSE,
+        "raw_request_typed_dict": {
+            "raw_request_api_base": "https://api.openai.com/v1",
+            "raw_request_body": provider_request,
+        },
+    }
+
+    perform_redaction(details, None)
+
+    assert (
+        details["additional_args"],
+        details["original_response"],
+        details["raw_request_typed_dict"],
+        metadata["hidden_params"],
+    ) == (
+        {"api_base": "https://api.openai.com/v1", "complete_input_dict": logged[0], "request_str": logged[2]},
+        logged[1],
+        {"raw_request_api_base": "https://api.openai.com/v1", "raw_request_body": logged[0]},
+        logged[3],
+    )
+
+
+_RESPONSE_HIDDEN_PARAMS: Final = MappingProxyType(
+    {
+        "model_id": "deployment",
+        "provider_response_model": "gpt-4o-2024-08-06",
+        "response_cost": 0.25,
+        "region_name": None,
+        "original_response": _RAW_RESPONSE,
+        "scaledown_response": {"summary": "secret answer"},
+        "provider_native_response": {"pages": [{"markdown": "secret answer"}]},
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "client_body", "logged"),
+    [
+        pytest.param(
+            "redact",
+            {"no-log": True},
+            {
+                **_RESPONSE_HIDDEN_PARAMS,
+                "original_response": REDACTED_BY_LITELLM,
+                "scaledown_response": REDACTED_BY_LITELLM,
+                "provider_native_response": REDACTED_BY_LITELLM,
+            },
+            id="redacted-no-log-request",
+        ),
+        pytest.param("redact", {}, _RESPONSE_HIDDEN_PARAMS, id="request-without-no-log"),
+        pytest.param("skip", {"no-log": True}, _RESPONSE_HIDDEN_PARAMS, id="skip-mode"),
+    ],
+)
+@pytest.mark.parametrize(
+    "make_response",
+    [
+        lambda: ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": SECRET}}]),
+        lambda: TextCompletionResponse(choices=[{"index": 0, "text": SECRET, "finish_reason": "stop"}]),
+    ],
+    ids=["chat", "text-completion"],
+)
+def test_redaction_drops_the_raw_provider_payloads_a_logged_no_log_response_keeps_in_its_hidden_params(
+    monkeypatch: pytest.MonkeyPatch,
+    no_log_mode: str,
+    client_body: Mapping[str, object],
+    logged: Mapping[str, object],
+    make_response: Callable[[], ModelResponse | TextCompletionResponse],
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    response: Final = make_response()
+    set_hidden_params(response, {**_RESPONSE_HIDDEN_PARAMS})
+    details: Final[dict[str, object]] = {
+        "litellm_params": {
+            "no-log": False,
+            "metadata": {},
+            "proxy_server_request": {"body": {"model": "gpt-4o", **client_body}},
+        },
+    }
+
+    redacted: Final = perform_redaction(details, response)
+
+    assert (dict(get_hidden_params(redacted) or {}), dict(get_hidden_params(response) or {})) == (
+        logged,
+        _RESPONSE_HIDDEN_PARAMS,
+    ), "only the logged copy loses the raw provider payloads"
+
+
+_OTHER_FORMAT_PROMPT_FIELDS: Final = MappingProxyType(
+    {
+        "document": {"type": "document_url", "document_url": "https://example.com/secret.pdf"},
+        "contents": [{"role": "user", "parts": [{"text": "secret prompt"}]}],
+        "systemInstruction": {"parts": [{"text": "secret system prompt"}]},
+        "system_instruction": {"parts": [{"text": "secret system prompt"}]},
+    }
+)
+
+
+def _logged_proxy_request_body(body: dict[str, object]) -> Mapping[str, object]:
+    details: Final[dict[str, object]] = {"litellm_params": {"proxy_server_request": {"body": body}}}
+    perform_redaction(details, None)
+    return TypeAdapter(dict[str, dict[str, dict[str, object]]]).validate_python(details["litellm_params"])[
+        "proxy_server_request"
+    ]["body"]
+
+
+def _logged_failure_row_body(body: dict[str, object]) -> Mapping[str, object]:
+    stored: Final = {**body}
+    perform_redaction(stored, None)
+    return stored
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "client_body", "redacted"),
+    [
+        pytest.param("redact", {"no-log": True}, True, id="redacted-no-log-request"),
+        pytest.param("redact", {}, False, id="request-without-no-log"),
+        pytest.param("skip", {"no-log": True}, False, id="skip-mode"),
+    ],
+)
+@pytest.mark.parametrize(
+    "logged_body", [_logged_proxy_request_body, _logged_failure_row_body], ids=["stored-request", "failure-row"]
+)
+def test_redaction_drops_the_ocr_document_and_gemini_prompt_from_the_stored_body_of_a_no_log_request(
+    monkeypatch: pytest.MonkeyPatch,
+    no_log_mode: str,
+    client_body: Mapping[str, object],
+    redacted: bool,
+    logged_body: Callable[[dict[str, object]], Mapping[str, object]],
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    body: Final[dict[str, object]] = {
+        "model": "gemini-3.8-flash",
+        **copy.deepcopy(dict(_OTHER_FORMAT_PROMPT_FIELDS)),
+        **client_body,
+    }
+
+    logged: Final = logged_body(body)
+
+    assert (
+        {field: logged[field] for field in _OTHER_FORMAT_PROMPT_FIELDS},
+        {field: body[field] for field in _OTHER_FORMAT_PROMPT_FIELDS},
+    ) == (
+        {field: REDACTED_BY_LITELLM if redacted else value for field, value in _OTHER_FORMAT_PROMPT_FIELDS.items()},
+        dict(_OTHER_FORMAT_PROMPT_FIELDS),
+    ), "only the logged copy of the request body loses the prompt fields"
 
 
 @pytest.mark.parametrize("callback_only", (False, True))

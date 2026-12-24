@@ -221,6 +221,7 @@ from litellm.litellm_core_utils.redact_messages import (
     DEEPCOPY_REFUSALS,
     call_details_for_callbacks,
     fully_redacted_response_obj_for_custom_logger,
+    is_redacted_no_log_call,
     keeps_mcp_tool_arguments,
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
@@ -4719,7 +4720,9 @@ class Logging(LiteLLMLoggingBaseClass):
         if self.v2_scope is not None or litellm.global_disable_no_log_param:
             return self.v2_scope
         litellm_params: Final[object] = self._model_call_details_view.get("litellm_params", {})
-        no_log: Final = require_attributes(litellm_params, _ParamsLookup, "get").get("no-log", False) is True
+        no_log: Final = require_attributes(litellm_params, _ParamsLookup, "get").get(
+            "no-log", False
+        ) is True or is_redacted_no_log_call(litellm_params)
         opt_outs: Final = self._v2_caller_opt_outs(litellm_params)
         if not (no_log or opt_outs):
             return None

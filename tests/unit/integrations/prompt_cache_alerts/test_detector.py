@@ -131,6 +131,20 @@ def test_each_logged_attempt_becomes_its_streak_update(
     assert _kind(observe(kwargs, _KEY, succeeded)) == expected
 
 
+@pytest.mark.parametrize(
+    ("no_log_mode", "client_body", "expected"),
+    [("redact", {"no-log": True}, None), ("redact", {}, "miss:0"), ("skip", {"no-log": True}, "miss:0")],
+    ids=["redacted-no-log-request", "request-without-no-log", "skip-mode"],
+)
+def test_a_no_log_request_that_redact_mode_logs_stays_out_of_the_streaks(
+    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, client_body: Mapping[str, object], expected: str | None
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    kwargs: Final = {**_kwargs(), "litellm_params": {"proxy_server_request": {"body": client_body}}}
+
+    assert _kind(observe(kwargs, _KEY, True)) == expected
+
+
 class _Script:
     """Stands in for the Lua script: records each call, answers by position and can fail or hold one."""
 

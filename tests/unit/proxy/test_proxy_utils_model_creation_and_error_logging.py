@@ -3452,6 +3452,54 @@ def test_a_failed_request_counts_its_instructions_even_after_logging_redacted_th
     assert estimated_prompt_tokens(REDACTED_BY_LITELLM) == estimated_prompt_tokens(instructions)
 
 
+NO_LOG_PROMPT: Final = "Summarize every open incident and who owns it. " * 40
+
+
+@pytest.mark.parametrize(
+    ("call_type", "logged_prompt"),
+    [
+        ("acompletion", [{"role": "user", "content": NO_LOG_PROMPT}]),
+        ("aanthropic_messages", [{"role": "user", "content": NO_LOG_PROMPT}]),
+        ("aresponses", [{"role": "user", "content": NO_LOG_PROMPT}]),
+        ("agenerate_content", NO_LOG_PROMPT),
+        ("aembedding", [NO_LOG_PROMPT]),
+    ],
+)
+def test_a_failed_no_log_request_that_redact_mode_logs_counts_the_prompt_it_sent(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, logged_prompt: object
+) -> None:
+    from litellm.litellm_core_utils.redact_messages import perform_redaction
+    from litellm.proxy.utils import _failure_usage_to_lift
+
+    monkeypatch.setattr(litellm, "no_log_mode", "redact")
+
+    def estimated_prompt_tokens(client_body: Mapping[str, object]) -> int:
+        logging_obj: Final = Logging(
+            model=FAILURE_USAGE_MODEL,
+            messages=logged_prompt,
+            stream=False,
+            call_type=call_type,
+            start_time=real_datetime.datetime.now(),
+            litellm_call_id="call-no-log",
+            function_id="fn-no-log",
+        )
+        logging_obj.update_environment_variables(optional_params={}, litellm_params={})
+        logging_obj.model_call_details["call_type"] = call_type
+        if client_body.get("no-log") is True:
+            perform_redaction(logging_obj.model_call_details, result=None)
+        lifted: Final = _failure_usage_to_lift(
+            model_call_details=logging_obj.model_call_details,
+            request_body={"litellm_logging_obj": logging_obj, "proxy_server_request": {"body": client_body}},
+            dispatched=True,
+        )
+        assert lifted is not None
+        usage: Final = lifted[0]
+        assert isinstance(usage, Usage)
+        return usage.prompt_tokens
+
+    assert estimated_prompt_tokens({"no-log": True}) == estimated_prompt_tokens({})
+
+
 TOOL_PARAMETERS: Final = {
     "type": "object",
     "properties": {"record": {"type": "string", "description": "The inventory record to look up, by its full name."}},
