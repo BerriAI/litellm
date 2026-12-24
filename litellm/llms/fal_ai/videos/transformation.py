@@ -88,7 +88,6 @@ _H3_MAX_PROFILE: Final[_ModelProfile] = _ModelProfile(
     integer_duration=False,
     reference_key="image_url",
     reference_as_list=False,
-    fractional_duration=True,
 )
 _H3_MAX_TURBO_REFERENCE_PROFILE: Final[_ModelProfile] = replace(
     _H3_MAX_PROFILE,
@@ -163,7 +162,8 @@ def _duration_value(value: object, *, fractional: bool = False) -> str | None:
     number: Final = value.strip().removesuffix("s") if isinstance(value, str) else value
     try:
         seconds: Final = float(number)
-        return str(seconds) if fractional and math.isfinite(seconds) and not seconds.is_integer() else str(int(seconds))
+        keeps_fraction: Final = fractional and math.isfinite(seconds) and seconds > 0 and not seconds.is_integer()
+        return str(seconds) if keeps_fraction else str(int(seconds))
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -207,6 +207,7 @@ def _profile_for_model(model: str) -> _ModelProfile:
         profile,
         duration_suffix="s" if entry.get("fal_ai_uses_duration_seconds_suffix") is True else profile.duration_suffix,
         default_duration=str(default_seconds) if type(default_seconds) is int else profile.default_duration,
+        fractional_duration=entry.get("fal_ai_supports_fractional_duration") is True,
     )
 
 

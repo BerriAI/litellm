@@ -121713,6 +121713,9 @@
         "output_cost_per_second_2k": 0.16,
         "output_cost_per_second_480p": 0.025,
         "output_cost_per_second_768p": 0.04,
+        "provider_specific_entry": {
+            "fal_ai_supports_fractional_duration": true
+        },
         "source": "https://fal.ai/models/minimax/h3-max-turbo/extend-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -121733,6 +121736,9 @@
         "output_cost_per_second_1080p": 0.16,
         "output_cost_per_second_480p": 0.05,
         "output_cost_per_second_768p": 0.08,
+        "provider_specific_entry": {
+            "fal_ai_supports_fractional_duration": true
+        },
         "source": "https://fal.ai/models/minimax/h3-max-turbo/reference-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -121754,6 +121760,9 @@
         "output_cost_per_second_2k": 0.32,
         "output_cost_per_second_480p": 0.05,
         "output_cost_per_second_768p": 0.08,
+        "provider_specific_entry": {
+            "fal_ai_supports_fractional_duration": true
+        },
         "source": "https://fal.ai/models/minimax/h3-max/extend-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -121773,6 +121782,9 @@
         "output_cost_per_second": 0.06,
         "output_cost_per_second_480p": 0.05,
         "output_cost_per_second_768p": 0.06,
+        "provider_specific_entry": {
+            "fal_ai_supports_fractional_duration": true
+        },
         "source": "https://fal.ai/models/minimax/h3-max/insert-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -122726,6 +122738,9 @@
         "output_cost_per_second_1080p": 0.08,
         "output_cost_per_second_480p": 0.025,
         "output_cost_per_second_768p": 0.04,
+        "provider_specific_entry": {
+            "fal_ai_supports_fractional_duration": true
+        },
         "source": "https://fal.ai/models/minimax/h3-max-turbo/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -122748,6 +122763,9 @@
         "output_cost_per_second_1080p": 0.08,
         "output_cost_per_second_480p": 0.025,
         "output_cost_per_second_768p": 0.04,
+        "provider_specific_entry": {
+            "fal_ai_supports_fractional_duration": true
+        },
         "source": "https://fal.ai/models/minimax/h3-max-turbo/text-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -122769,6 +122787,9 @@
         "output_cost_per_second_1080p": 0.16,
         "output_cost_per_second_480p": 0.05,
         "output_cost_per_second_768p": 0.08,
+        "provider_specific_entry": {
+            "fal_ai_supports_fractional_duration": true
+        },
         "source": "https://fal.ai/models/minimax/h3-max/camera-controls",
         "supported_endpoints": [
             "/v1/videos"
@@ -122791,6 +122812,9 @@
         "output_cost_per_second_1080p": 0.16,
         "output_cost_per_second_480p": 0.05,
         "output_cost_per_second_768p": 0.08,
+        "provider_specific_entry": {
+            "fal_ai_supports_fractional_duration": true
+        },
         "source": "https://fal.ai/models/minimax/h3-max/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -122813,6 +122837,9 @@
         "output_cost_per_second_1080p": 0.16,
         "output_cost_per_second_480p": 0.05,
         "output_cost_per_second_768p": 0.08,
+        "provider_specific_entry": {
+            "fal_ai_supports_fractional_duration": true
+        },
         "source": "https://fal.ai/models/minimax/h3-max/text-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -125389,6 +125416,9 @@
         "output_cost_per_second_1080p": 0.16,
         "output_cost_per_second_480p": 0.05,
         "output_cost_per_second_768p": 0.08,
+        "provider_specific_entry": {
+            "fal_ai_supports_fractional_duration": true
+        },
         "source": "https://fal.ai/models/minimax/h3-max/reference-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -157564,6 +157594,9 @@
         "output_cost_per_second_1080p": 0.16,
         "output_cost_per_second_480p": 0.05,
         "output_cost_per_second_768p": 0.08,
+        "provider_specific_entry": {
+            "fal_ai_supports_fractional_duration": true
+        },
         "source": "https://fal.ai/models/minimax/h3-max/text-to-video/loop",
         "supported_endpoints": [
             "/v1/videos"
@@ -157583,6 +157616,9 @@
         "output_cost_per_second_1080p": 0.16,
         "output_cost_per_second_480p": 0.05,
         "output_cost_per_second_768p": 0.08,
+        "provider_specific_entry": {
+            "fal_ai_supports_fractional_duration": true
+        },
         "source": "https://fal.ai/models/minimax/h3-max/image-to-video/loop",
         "supported_endpoints": [
             "/v1/videos"

@@ -157,7 +157,7 @@ async def test_fractional_duration_is_sent_and_billed_as_given(
 
 @pytest.mark.parametrize(
     ("model", "sent_duration"),
-    [(MODEL, "6"), ("fal-ai/veo3", "6s"), (H3_REFERENCE_MODEL, 6)],
+    [(MODEL, "6"), ("fal-ai/veo3", "6s"), (H3_REFERENCE_MODEL, 6), (H3_MAX_MODEL, "6")],
 )
 def test_models_without_numeric_duration_still_receive_whole_seconds(model: str, sent_duration: str | int) -> None:
     config: Final = FalAIVideoConfig()
@@ -169,6 +169,18 @@ def test_models_without_numeric_duration_still_receive_whole_seconds(model: str,
         request_data={"duration": "6.5"},
     )
     assert (video.seconds, video.usage["duration_seconds"]) == ("6", 6.0)
+
+
+def test_negative_fractional_duration_is_not_billed_as_negative_seconds() -> None:
+    config: Final = FalAIVideoConfig()
+    assert config.map_openai_params({"seconds": "-0.5"}, H3_MAX_TEXT_MODEL, False) == {"duration": "0"}
+    video: Final = config.transform_video_create_response(
+        model=H3_MAX_TEXT_MODEL,
+        raw_response=httpx.Response(200, json={"request_id": "negative-seconds"}),
+        logging_obj=None,
+        request_data={"duration": "-0.5"},
+    )
+    assert (video.seconds, video.usage["duration_seconds"]) == ("0", 0.0)
 
 
 @pytest.mark.parametrize("drop_params", [False, True])
