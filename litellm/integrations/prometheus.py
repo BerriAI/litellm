@@ -2935,7 +2935,7 @@ class PrometheusLogger(CustomLogger):
         filled: Final = {
             label: reason if label == PROVIDER_FILTER_REASON_LABEL else value for label, value in labels.items()
         }
-        series: Final = counter.labels(**filled) if filled else counter
+        series: Final = counter if not filled and not isinstance(counter, _LabeledMetric) else counter.labels(**filled)
         series.inc()
 
     def set_spend_capture_rate(self, api_provider: str, capture_rate: float | None) -> None:
