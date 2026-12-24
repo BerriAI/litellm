@@ -42,14 +42,18 @@ jobs:
         with:
           category: ui
 
-      - name: Run the diff gates on pull requests and the tree-wide checks on main and labelled pull requests
+      - name: Run the diff gates on pull requests, the tree-wide checks on main and labelled pull requests, and both on merge groups
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_NAME: ${{ github.event_name }}
           UI: ${{ steps.ui.outputs.decision }}
         run: |
-          if [ -z "${PR_NUMBER}" ]; then
+          if [ "${EVENT_NAME}" = merge_group ]; then
+            mode=full
+            skipped='[]'
+          elif [ -z "${PR_NUMBER}" ]; then
             mode=push
             skipped='["python","typecheck","ui"]'
           else

@@ -90,6 +90,7 @@ class WorkflowJob(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     defaults: JobDefaults = Field(default_factory=JobDefaults)
+    condition: str = Field(default="", alias="if")
     steps: tuple[WorkflowStep, ...] = ()
 
 
@@ -495,30 +496,78 @@ def test_merge_base_step_hands_its_consumer_the_events_base_unless_that_branch_i
     assert consumer.observe(StepRun(step, runner)) == consumer.expect(upstream, measured_ref)
 
 
-@pytest.mark.parametrize(
-    "step",
-    tuple(
-        step
-        for step in MERGE_BASE_STEPS
-        if step.job_key in {"test-linting.yml:python", "test-linting.yml:ui", "cost-map-guard.yml:cost-map-guard"}
-    ),
-    ids=lambda step: step.job_key,
+MERGE_GROUP_JOBS: Final = frozenset(
+    {
+        "test-linting.yml:python",
+        "test-linting.yml:typecheck",
+        "test-linting.yml:ui",
+        "test-unit.yml:unit",
+        "test-unit.yml:unit-python-310",
+        "cost-map-guard.yml:cost-map-guard",
+    }
 )
-def test_merge_group_steps_use_the_group_revisions_and_lint_all_ui_files(
-    upstream: StaleBaseUpstream, tmp_path: Path, step: MergeBaseStep
-) -> None:
-    context: Final = MappingProxyType(
+
+
+def _merge_group_context(upstream: StaleBaseUpstream, base_branch: str) -> Mapping[str, str]:
+    return MappingProxyType(
         {
             "github.repository": REPOSITORY,
             "github.token": "fake-token",
             "github.event_name": "merge_group",
             "github.sha": upstream.head,
             "github.event.merge_group.base_sha": upstream.tip_by_ref["main"],
-            "github.event.merge_group.base_ref": "refs/heads/main",
+            "github.event.merge_group.base_ref": f"refs/heads/{base_branch}",
             "github.event.merge_group.head_sha": upstream.head,
-            "github.event.merge_group.head_ref": "refs/heads/gh-readonly-queue/main/group",
+            "github.event.merge_group.head_ref": f"refs/heads/gh-readonly-queue/{base_branch}/group",
         }
     )
+
+
+def _plan_outputs_on_a_merge_group(
+    tmp_path: Path, upstream: StaleBaseUpstream, workflow: str, base_branch: str
+) -> Mapping[str, str]:
+    job: Final = _workflow(WORKFLOWS_DIR / workflow).jobs["plan"]
+    step: Final = next(step for step in job.steps if step.id == "plan")
+    expressions: Final = GITHUB_EXPRESSION.findall(" ".join(step.env.values()))
+    decisions: Final = {expression: "run" for expression in expressions if expression.startswith("steps.")}
+    context: Final = MappingProxyType({**_merge_group_context(upstream, base_branch), **decisions})
+    runner: Final = _runner(tmp_path, upstream, context, "main")
+    _check_out_like_the_job(job, runner)
+    _run_step(step, job, context, runner)
+    return _key_values(runner.github_output)
+
+
+def test_lint_plan_runs_every_lint_job_on_a_merge_group(tmp_path: Path, upstream: StaleBaseUpstream) -> None:
+    outputs: Final = _plan_outputs_on_a_merge_group(tmp_path, upstream, "test-linting.yml", "main")
+    excluded_by_mode: Final = f"mode != '{outputs['mode']}'"
+    assert json.loads(outputs["skipped"]) == []
+    assert not {job_id for job_id, job in _workflow(WORKFLOW).jobs.items() if excluded_by_mode in job.condition}
+
+
+@pytest.mark.parametrize(
+    ("base_branch", "release_base"),
+    (("main", "false"), ("rc/1.2.3", "true"), ("stable/1.2", "true"), ("lts/1", "true")),
+)
+def test_unit_plan_reads_the_release_base_from_a_merge_group(
+    tmp_path: Path, upstream: StaleBaseUpstream, base_branch: str, release_base: str
+) -> None:
+    outputs: Final = _plan_outputs_on_a_merge_group(tmp_path, upstream, "test-unit.yml", base_branch)
+    assert outputs["release-base"] == release_base
+
+
+@pytest.mark.parametrize(
+    "step",
+    tuple(
+        step
+        for step in MERGE_BASE_STEPS
+        if step.job_key in MERGE_GROUP_JOBS
+    ),
+    ids=lambda step: step.job_key,
+)
+def test_merge_group_steps_use_the_group_revisions_and_lint_all_ui_files(
+    upstream: StaleBaseUpstream, tmp_path: Path, step: MergeBaseStep
+) -> None:
+    context: Final = _merge_group_context(upstream, "main")
     runner: Final = _runner(tmp_path, upstream, context, "main")
     _check_out_like_the_job(step.job, runner)
     _run_step(step.step, step.job, context, runner)
