@@ -38,7 +38,7 @@ use litellm_llms::base_llm::{
         resolve_auth,
     },
     messages::{
-        context::{MessagesModelCapabilities, MessagesTransformContext},
+        context::MessagesTransformContext,
         final_turn::{final_turn_opens_with_thinking, final_turn_opens_with_unsigned_thinking},
         tools::ToolCustomField,
         transformation::{BaseMessagesConfig, FederatedEnvironment},
@@ -46,9 +46,7 @@ use litellm_llms::base_llm::{
 };
 use litellm_llms::prompt_cache;
 use litellm_llms_types::{
-    formats::messages::{
-        MessagesOptionalParams, MessagesRequest, Speed, SystemPrompt, ThinkingConfig,
-    },
+    formats::messages::{MessagesOptionalParams, MessagesRequest, Speed, SystemPrompt},
     headers::ProviderSpecificHeaders,
     recognized::Recognized,
 };
@@ -212,7 +210,7 @@ pub(super) async fn provider_call(
         inject_stream_cost: false,
     };
     let bound = if shaping.settings.litellm_runs_a_tool {
-        dropping_mismatched_thinking(effective, &shaping.capabilities)
+        config.dropping_mismatched_thinking(effective, &shaping.capabilities)
     } else {
         effective
     };
@@ -670,30 +668,6 @@ fn without_additional_drop_params(
         params: serde_json::from_value(trimmed).map_err(invalid_request)?,
         ..request
     })
-}
-
-fn dropping_mismatched_thinking(
-    request: MessagesRequest,
-    capabilities: &MessagesModelCapabilities,
-) -> MessagesRequest {
-    if !capabilities.supports_adaptive_thinking {
-        return request;
-    }
-    let thinking = match request.params.thinking {
-        None if capabilities.thinking_on_by_default => Some(Recognized::Known(
-            ThinkingConfig::adaptive(None).dropping_mismatched_blocks(),
-        )),
-        thinking => {
-            thinking.map(|thinking| thinking.map_known(ThinkingConfig::dropping_mismatched_blocks))
-        }
-    };
-    MessagesRequest {
-        params: MessagesOptionalParams {
-            thinking,
-            ..request.params
-        },
-        ..request
-    }
 }
 
 fn without_dropped_keys(

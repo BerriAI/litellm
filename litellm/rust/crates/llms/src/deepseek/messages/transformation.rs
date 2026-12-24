@@ -123,6 +123,14 @@ impl MessagesDialect for DeepSeekMessagesConfig {
         ANTHROPIC_MESSAGES_CONFIG.without_dropped_thinking(request, context)
     }
 
+    fn dropping_mismatched_thinking(
+        &self,
+        request: MessagesRequest,
+        capabilities: &MessagesModelCapabilities,
+    ) -> MessagesRequest {
+        ANTHROPIC_MESSAGES_CONFIG.dropping_mismatched_thinking(request, capabilities)
+    }
+
     fn shape_request(
         &self,
         request: MessagesRequest,

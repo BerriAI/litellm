@@ -22,7 +22,7 @@ use crate::{
     base_llm::{
         auth::AuthScheme,
         messages::{
-            context::MessagesTransformContext,
+            context::{MessagesModelCapabilities, MessagesTransformContext},
             transformation::{
                 Headers, MessagesAuth, MessagesDialect, MessagesEndpoint, MessagesReply,
                 ValidatedEnvironment,
@@ -97,6 +97,14 @@ impl MessagesDialect for EdenAiMessagesConfig {
         context: &MessagesTransformContext,
     ) -> MessagesRequest {
         ANTHROPIC_MESSAGES_CONFIG.without_dropped_thinking(request, context)
+    }
+
+    fn dropping_mismatched_thinking(
+        &self,
+        request: MessagesRequest,
+        capabilities: &MessagesModelCapabilities,
+    ) -> MessagesRequest {
+        ANTHROPIC_MESSAGES_CONFIG.dropping_mismatched_thinking(request, capabilities)
     }
 
     fn tool_custom_field(&self, _model: &str) -> crate::base_llm::messages::tools::ToolCustomField {

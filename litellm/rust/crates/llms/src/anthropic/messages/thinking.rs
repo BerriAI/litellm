@@ -19,7 +19,7 @@ use litellm_python_compat::{
     scalar::{python_number, python_value},
     truthy::truthy,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::base_llm::messages::context::{
     MessagesModelCapabilities, ThinkingBudgets, ThinkingContext,
@@ -395,6 +395,56 @@ pub fn without_dropped_thinking(
     };
     warn_removed_clear_thinking_edit(had_edit, effort_decided, &request);
     request
+}
+
+pub fn dropping_mismatched_thinking(
+    request: MessagesRequest,
+    capabilities: &MessagesModelCapabilities,
+) -> MessagesRequest {
+    if !capabilities.supports_adaptive_thinking {
+        return request;
+    }
+    let thinking = match request.params.thinking {
+        None if capabilities.thinking_on_by_default => Some(Recognized::Known(
+            dropping_mismatched_blocks(ThinkingConfig::adaptive(None)),
+        )),
+        thinking => thinking.map(|thinking| thinking.map_known(dropping_mismatched_blocks)),
+    };
+    MessagesRequest {
+        params: MessagesOptionalParams {
+            thinking,
+            ..request.params
+        },
+        ..request
+    }
+}
+
+fn dropping_mismatched_blocks(thinking: ThinkingConfig) -> ThinkingConfig {
+    match thinking {
+        ThinkingConfig::Enabled(thinking) => ThinkingConfig::Enabled(EnabledThinking {
+            extra: with_drop_block_binding(thinking.extra),
+            ..thinking
+        }),
+        ThinkingConfig::Adaptive(thinking) => ThinkingConfig::Adaptive(AdaptiveThinking {
+            extra: with_drop_block_binding(thinking.extra),
+            ..thinking
+        }),
+        other @ (ThinkingConfig::Disabled(_) | ThinkingConfig::BetweenTools(_)) => other,
+    }
+}
+
+fn with_drop_block_binding(extra: Map<String, Value>) -> Map<String, Value> {
+    if extra.contains_key("block_binding") {
+        return extra;
+    }
+    let drop_block = Map::from_iter([(
+        "prefix_mismatch_behavior".to_owned(),
+        Value::from("drop_block"),
+    )]);
+    extra
+        .into_iter()
+        .chain([("block_binding".to_owned(), Value::Object(drop_block))])
+        .collect()
 }
 
 fn effort_decides_thinking(
