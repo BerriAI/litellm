@@ -4,6 +4,7 @@ import hashlib
 import itertools
 import json
 import mimetypes
+import operator
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
@@ -2426,17 +2427,33 @@ def _block_id(block: Mapping[str, object]) -> object:
     return block.get("id")
 
 
+def _written_index_by_tool_call_id(tool_calls: Iterable[object]) -> Mapping[object, int]:
+    return {
+        message_field(tool_call, "id"): index
+        for tool_call in tool_calls
+        if isinstance(index := message_field(tool_call, "index"), int)
+    }
+
+
 def _unrun_server_tool_uses_around_tool_uses(
-    unrun_server_tool_uses: Sequence[_AnthropicToolInvokeItem], tool_uses: Sequence[_AnthropicToolInvokeItem]
+    unrun_server_tool_uses: Sequence[_AnthropicToolInvokeItem],
+    tool_uses: Sequence[_AnthropicToolInvokeItem],
+    written_index_by_id: Mapping[object, int],
 ) -> tuple[_AnthropicToolInvokeItem, ...]:
-    """Claude writes an unrun server call after the tool calls of its reply, except a code run
-    that made one of them. Signed thinking in later turns is bound to that order."""
+    """Signed thinking in later turns is bound to the order Claude wrote these calls in, which the
+    ``index`` of each call records. Without it, Claude usually writes an unrun server call after
+    the tool calls of its reply, except a code run that made one of them."""
     calling_ids: Final = frozenset(
         message_field(message_field(tool_use, "caller"), "tool_id") for tool_use in tool_uses
     )
     callers: Final = tuple(use for use in unrun_server_tool_uses if message_field(use, "id") in calling_ids)
     others: Final = tuple(use for use in unrun_server_tool_uses if message_field(use, "id") not in calling_ids)
-    return (*callers, *tool_uses, *others)
+    guessed: Final = (*callers, *tool_uses, *others)
+    written: Final = tuple(written_index_by_id.get(message_field(use, "id")) for use in guessed)
+    indexes: Final = tuple(index for index in written if index is not None)
+    if len(indexes) != len(guessed) or len(frozenset(indexes)) != len(indexes):
+        return guessed
+    return tuple(use for _, use in sorted(zip(indexes, guessed), key=operator.itemgetter(0)))
 
 
 def _unrun_server_tool_use_ids(blocks: Sequence[Mapping[str, object]]) -> frozenset[object]:
@@ -4341,7 +4358,13 @@ def anthropic_messages_pt(
                 if text_element is not None:
                     assistant_content.append(text_element)
 
-                for item in _unrun_server_tool_uses_around_tool_uses(pending_server_tool_uses, regular_tool_uses):
+                for item in _unrun_server_tool_uses_around_tool_uses(
+                    pending_server_tool_uses,
+                    regular_tool_uses,
+                    _written_index_by_tool_call_id(
+                        (*parts_of(_provider_specific_fields.get("server_tool_calls")), *(assistant_tool_calls or ()))
+                    ),
+                ):
                     item_id = item.get("id") if isinstance(item, dict) else getattr(item, "id", None)
                     if item_id and item_id in unique_tool_ids:
                         continue
