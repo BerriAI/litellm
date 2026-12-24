@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import io
 import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -41,14 +42,18 @@ _Export = TypeVar("_Export", bound="Message")
 _USER_ID_ATTRIBUTE: Final = "user.id"
 _USER_EMAIL_ATTRIBUTE: Final = "user.email"
 _USER_GROUPS_ATTRIBUTE: Final = "user.groups"
-_IDENTITY_ATTRIBUTE_KEYS: Final = frozenset({_USER_ID_ATTRIBUTE, _USER_EMAIL_ATTRIBUTE, _USER_GROUPS_ATTRIBUTE})
+_RESERVED_IDENTITY_PREFIXES: Final = ("user.", "enduser.", "identity.")
 _MAX_DECOMPRESSED_EXPORT_BYTES: Final = int(MAX_DECOMPRESSED_REQUEST_BODY_SIZE_MB * 1024 * 1024)
 _FORWARD_DEADLINE_SECONDS: Final = 5.0
 _SECRET_REFERENCE_PREFIX: Final = "os.environ/"
 _GZIP: Final = "gzip"
-_ENCODINGS: Final[Mapping[str, _Encoding]] = MappingProxyType(
-    {"application/x-protobuf": "protobuf", "application/json": "json"}
+_MEDIA_TYPES: Final[Mapping[_Encoding, str]] = MappingProxyType(
+    {"protobuf": "application/x-protobuf", "json": "application/json"}
 )
+_ENCODINGS: Final[Mapping[str, _Encoding]] = MappingProxyType(
+    {media_type: encoding for encoding, media_type in _MEDIA_TYPES.items()}
+)
+_LOGGED_HEADER_CHARACTERS: Final = 100
 _JSON: Final = TypeAdapter[JsonValue](JsonValue)
 _ATTRIBUTES: Final = "attributes"
 _RESOURCE: Final = "resource"
@@ -96,14 +101,13 @@ class _Dropped:
 
 @dataclass(frozen=True, slots=True)
 class _ExportFormat:
-    content_type: str
     encoding: _Encoding
     gzipped: bool
 
     @property
     def headers(self) -> Mapping[str, str]:
         return MappingProxyType(
-            {"Content-Type": self.content_type, **({"Content-Encoding": _GZIP} if self.gzipped else {})}
+            {"Content-Type": _MEDIA_TYPES[self.encoding], **({"Content-Encoding": _GZIP} if self.gzipped else {})}
         )
 
 
@@ -128,12 +132,31 @@ def _export_format(headers: Headers) -> _ExportFormat | _Dropped:
     content_type: Final = headers.get("content-type", "")
     encoding: Final = _ENCODINGS.get(content_type.partition(";")[0].strip().lower())
     if encoding is None:
-        return _Dropped(f"its content type {content_type!r} is neither OTLP protobuf nor OTLP JSON")
+        return _Dropped(
+            f"its content type {content_type[:_LOGGED_HEADER_CHARACTERS]!r} is neither OTLP protobuf nor OTLP JSON"
+        )
     named_coding: Final = ",".join(headers.getlist("content-encoding")).strip().lower()
     coding: Final = CODING_ALIASES.get(named_coding, named_coding)
     if coding not in ("", _GZIP):
-        return _Dropped(f"its content encoding {named_coding!r} is not gzip")
-    return _ExportFormat(content_type=content_type, encoding=encoding, gzipped=coding == _GZIP)
+        return _Dropped(f"its content encoding {named_coding[:_LOGGED_HEADER_CHARACTERS]!r} is not gzip")
+    return _ExportFormat(encoding=encoding, gzipped=coding == _GZIP)
+
+
+def _declared_length(headers: Headers) -> int | None:
+    declared: Final = headers.get("content-length", "")
+    return int(declared) if declared.isascii() and declared.isdigit() else None
+
+
+async def _capped_body(request: Request, max_bytes: int) -> bytes | _Dropped:
+    declared: Final = _declared_length(request.headers)
+    if declared is not None and declared > max_bytes:
+        return _Dropped(f"its body declares {declared} bytes, past the {max_bytes} byte cap")
+    buffer: Final = io.BytesIO()
+    async for chunk in request.stream():
+        buffer.write(chunk)
+        if buffer.tell() > max_bytes:
+            return _Dropped(f"its body runs past the {max_bytes} byte cap")
+    return buffer.getvalue()
 
 
 def _gunzipped(body: bytes, max_bytes: int) -> bytes | _Dropped:
@@ -149,9 +172,13 @@ def _gunzipped(body: bytes, max_bytes: int) -> bytes | _Dropped:
     return plain
 
 
+def _is_reserved_identity_key(key: str) -> bool:
+    return key.casefold().startswith(_RESERVED_IDENTITY_PREFIXES)
+
+
 def _restamp(attributes: _Attributes, stamps: Sequence[KeyValue]) -> None:
     stale: Final = tuple(
-        index for index, attribute in enumerate(attributes) if attribute.key in _IDENTITY_ATTRIBUTE_KEYS
+        index for index, attribute in enumerate(attributes) if _is_reserved_identity_key(attribute.key)
     )
     for index in reversed(stale):
         attributes.pop(index)
@@ -241,7 +268,10 @@ def _stamped_protobuf(signal: OtlpSignal, body: bytes, identity: _GatewayIdentit
 
 
 def _is_identity_attribute(attribute: JsonValue) -> bool:
-    return isinstance(attribute, dict) and attribute.get("key") in _IDENTITY_ATTRIBUTE_KEYS
+    if not isinstance(attribute, dict):
+        return False
+    key: Final = attribute.get("key")
+    return isinstance(key, str) and _is_reserved_identity_key(key)
 
 
 def _json_stamp(key: str, value: str) -> JsonValue:
@@ -407,7 +437,12 @@ class OtlpRelay:
         if isinstance(export_format, _Dropped):
             verbose_proxy_logger.warning("Claude Code gateway dropped a %s export: %s", signal, export_format.reason)
             return
-        body: Final = await request.body()
+        body: Final = (
+            await request.body() if export_format.gzipped else await _capped_body(request, self.max_decompressed_bytes)
+        )
+        if isinstance(body, _Dropped):
+            verbose_proxy_logger.warning("Claude Code gateway dropped a %s export: %s", signal, body.reason)
+            return
         identity: Final = await _resolve_gateway_identity(auth, self.lookup_user)
         stamped: Final = await anyio.to_thread.run_sync(
             _stamped_body, signal, export_format, body, identity, self.max_decompressed_bytes

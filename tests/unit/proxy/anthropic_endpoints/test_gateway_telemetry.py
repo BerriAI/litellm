@@ -16,7 +16,7 @@ from google.protobuf.unknown_fields import UnknownFieldSet
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
 from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceRequest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
-from opentelemetry.proto.common.v1.common_pb2 import AnyValue, InstrumentationScope, KeyValue
+from opentelemetry.proto.common.v1.common_pb2 import AnyValue, InstrumentationScope, KeyValue, KeyValueList
 from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord, ResourceLogs, ScopeLogs
 from opentelemetry.proto.metrics.v1.metrics_pb2 import (
     Exemplar,
@@ -61,12 +61,17 @@ _CLIENT_ATTRIBUTES: Final = (
     _attribute("event.name", "tool_decision"),
     _attribute("user.id", "anonymous-installation-hash"),
     _attribute("session.id", "session-1"),
+    _attribute("User.Groups", "client-claimed-admins"),
+    _attribute("vendor.user.id", "kept-vendor-label"),
+    _attribute("enduser.id", "someone-else"),
     _attribute("user.email", "someone-else@example.com"),
+    _attribute("Identity.Provider", "client-claimed-idp"),
     _attribute("decision", "accept"),
 )
 _KEPT_ATTRIBUTES: Final = (
     _attribute("event.name", "tool_decision"),
     _attribute("session.id", "session-1"),
+    _attribute("vendor.user.id", "kept-vendor-label"),
     _attribute("decision", "accept"),
 )
 _GATEWAY_ATTRIBUTES: Final = (
@@ -266,10 +271,13 @@ class _ExportBody:
         return {"type": "http.request", "body": self.data, "more_body": False}
 
 
-def _request(body: _ExportBody, content_type: str, content_encoding: str | None = None) -> Request:
+def _request(
+    body: _ExportBody, content_type: str, content_encoding: str | None = None, content_length: int | None = None
+) -> Request:
     headers: Final = (
         (b"content-type", content_type.encode()),
         *(() if content_encoding is None else ((b"content-encoding", content_encoding.encode()),)),
+        *(() if content_length is None else ((b"content-length", str(content_length).encode()),)),
     )
     return Request(
         {"type": "http", "method": "POST", "path": "/claude_code_gateway/v1/logs", "headers": list(headers)},
@@ -514,7 +522,7 @@ async def test_a_json_export_is_forwarded_as_json_with_its_hex_ids_and_the_gatew
     assert json.loads(collectors.body_for(url)) == json.loads(
         _json_logs(resource_logs, scope_logs, log_records, expected)
     )
-    assert collectors.headers_for(url) == {"Content-Type": "application/json; charset=utf-8"}
+    assert collectors.headers_for(url) == {"Content-Type": _JSON}
 
 
 async def test_every_metric_kind_in_a_json_export_gets_the_gateway_identity():
@@ -852,3 +860,105 @@ async def test_a_collector_redirect_is_logged_and_never_followed(caplog: pytest.
         record.levelname == "WARNING" and f"{redirecting.url}/v1/logs, which answered 307" in record.getMessage()
         for record in caplog.records
     )
+
+
+def _log_with_body(attributes: Sequence[KeyValue]) -> ExportLogsServiceRequest:
+    body: Final = AnyValue(kvlist_value=KeyValueList(values=[_attribute("user.id", "named-in-the-body")]))
+    return ExportLogsServiceRequest(
+        resource_logs=[ResourceLogs(scope_logs=[ScopeLogs(log_records=[LogRecord(attributes=attributes, body=body)])])]
+    )
+
+
+@pytest.mark.parametrize("encoding", [_PROTOBUF, _JSON])
+@pytest.mark.parametrize(
+    "reserved_key",
+    ["User.Id", "USER.EMAIL", "user.name", "enduser.id", "EndUser.Role", "identity.provider", "IDENTITY.groups"],
+)
+async def test_every_key_in_a_reserved_identity_namespace_is_removed_whatever_its_case(
+    reserved_key: str, encoding: str
+):
+    collectors: Final = _Collectors()
+    vendor_labels: Final = (_attribute("vendor.user.id", "kept"), _attribute("username", "kept"))
+    export: Final = _log_with_body((*vendor_labels, _attribute(reserved_key, "client-claimed")))
+    body: Final = export.SerializeToString() if encoding == _PROTOBUF else json.dumps(MessageToDict(export)).encode()
+
+    await _relay([_destination(logs=True)], collectors).forward(
+        "logs", _request(_ExportBody(body), encoding), _SIGNED_IN
+    )
+
+    forwarded: Final = collectors.body_for("https://collector.example.com/v1/logs")
+    parsed: Final = (
+        ExportLogsServiceRequest.FromString(forwarded)
+        if encoding == _PROTOBUF
+        else ParseDict(json.loads(forwarded), ExportLogsServiceRequest())
+    )
+    expected: Final = _log_with_body((*vendor_labels, *_GATEWAY_ATTRIBUTES))
+    assert parsed.resource_logs[0].scope_logs[0] == expected.resource_logs[0].scope_logs[0]
+
+
+async def test_a_plain_export_that_declares_a_body_past_the_cap_is_dropped_before_it_is_read(
+    caplog: pytest.LogCaptureFixture,
+):
+    collectors: Final = _Collectors()
+    users: Final = _Users()
+    body: Final = _ExportBody(_logs((), (), ()).SerializeToString())
+
+    await _relay([_destination(logs=True)], collectors, users, max_decompressed_bytes=1024).forward(
+        "logs", _request(body, _PROTOBUF, content_length=4096), _SIGNED_IN
+    )
+
+    assert body.reads == 0
+    assert users.looked_up == ()
+    assert collectors.received == ()
+    assert any(
+        record.levelname == "WARNING"
+        and record.getMessage()
+        == "Claude Code gateway dropped a logs export: its body declares 4096 bytes, past the 1024 byte cap"
+        for record in caplog.records
+    )
+
+
+async def test_a_plain_export_whose_body_runs_past_the_cap_is_dropped(caplog: pytest.LogCaptureFixture):
+    collectors: Final = _Collectors()
+    export: Final = _logs(_CLIENT_ATTRIBUTES, _CLIENT_ATTRIBUTES, _CLIENT_ATTRIBUTES).SerializeToString()
+    assert len(export) > 1024
+
+    await _relay([_destination(logs=True)], collectors, max_decompressed_bytes=1024).forward(
+        "logs", _request(_ExportBody(export), _PROTOBUF), _SIGNED_IN
+    )
+
+    assert collectors.received == ()
+    assert any(
+        record.levelname == "WARNING"
+        and record.getMessage() == "Claude Code gateway dropped a logs export: its body runs past the 1024 byte cap"
+        for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize(
+    ("content_type", "export", "canonical"),
+    [
+        pytest.param(
+            "application/x-protobuf; profile=" + "x" * 5000,
+            _logs((), (), ()).SerializeToString(),
+            _PROTOBUF,
+            id="protobuf_with_a_5kb_parameter",
+        ),
+        pytest.param(
+            "Application/JSON; charset=utf-8",
+            json.dumps(MessageToDict(_logs((), (), ()))).encode(),
+            _JSON,
+            id="json_with_charset",
+        ),
+    ],
+)
+async def test_the_collector_gets_the_canonical_media_type_whatever_parameters_the_client_sent(
+    content_type: str, export: bytes, canonical: str
+):
+    collectors: Final = _Collectors()
+
+    await _relay([_destination(logs=True)], collectors).forward(
+        "logs", _request(_ExportBody(export), content_type), _SIGNED_IN
+    )
+
+    assert collectors.headers_for("https://collector.example.com/v1/logs") == {"Content-Type": canonical}

@@ -4996,8 +4996,20 @@ def test_claude_gateway_settings_are_yaml_only_and_cleared_on_reload() -> None:
     from litellm.proxy._types import ProxyException
 
     key: Final = "claude_code_gateway"
+    no_telemetry: Final = {"forward_to": ()}
+    collector: Final = {
+        "url": "https://collector.example.com",
+        "headers": {},
+        "metrics": True,
+        "logs": True,
+        "traces": False,
+    }
     config: Final = proxy_server.ProxyConfig()
-    assert config.claude_code_gateway.model_dump() == {"default_team_id": None, "auto_enroll": False}
+    assert config.claude_code_gateway.model_dump() == {
+        "default_team_id": None,
+        "auto_enroll": False,
+        "telemetry": no_telemetry,
+    }
     for invalid in (
         "team-default",
         {"default_team_id": ""},
@@ -5008,20 +5020,56 @@ def test_claude_gateway_settings_are_yaml_only_and_cleared_on_reload() -> None:
         {"auto_enroll": True},
         {"default_team_id": None, "auto_enroll": True},
         {"default_team_id": "team-default", "enroll": True},
+        {"telemetry": {"forward_to": [{"url": "collector.example.com"}]}},
+        {"telemetry": {"forward_to": [{"url": "https://collector.example.com", "spans": True}]}},
     ):
         with pytest.raises(ValidationError):
             config._load_yaml_settings_stores({"general_settings": {key: invalid}})
-    config._load_yaml_settings_stores({"general_settings": {key: {"default_team_id": "team-default"}}})
-    config.settings.apply_db_row("general_settings", {key: {"default_team_id": "team-other", "auto_enroll": True}})
-    assert config.claude_code_gateway.model_dump() == {"default_team_id": "team-default", "auto_enroll": False}
+    config._load_yaml_settings_stores(
+        {
+            "general_settings": {
+                key: {
+                    "default_team_id": "team-default",
+                    "telemetry": {"forward_to": [{"url": "https://collector.example.com", "logs": True}]},
+                }
+            }
+        }
+    )
+    config.settings.apply_db_row(
+        "general_settings",
+        {
+            key: {
+                "default_team_id": "team-other",
+                "auto_enroll": True,
+                "telemetry": {"forward_to": [{"url": "https://db.example.com", "traces": True}]},
+            }
+        },
+    )
+    assert config.claude_code_gateway.model_dump() == {
+        "default_team_id": "team-default",
+        "auto_enroll": False,
+        "telemetry": {"forward_to": (collector,)},
+    }
     config._load_yaml_settings_stores({})
-    assert config.claude_code_gateway.model_dump() == {"default_team_id": None, "auto_enroll": False}
+    assert config.claude_code_gateway.model_dump() == {
+        "default_team_id": None,
+        "auto_enroll": False,
+        "telemetry": no_telemetry,
+    }
     config._load_yaml_settings_stores(
         {"general_settings": {key: {"default_team_id": "team-default", "auto_enroll": True}}}
     )
-    assert config.claude_code_gateway.model_dump() == {"default_team_id": "team-default", "auto_enroll": True}
+    assert config.claude_code_gateway.model_dump() == {
+        "default_team_id": "team-default",
+        "auto_enroll": True,
+        "telemetry": no_telemetry,
+    }
     config._load_yaml_settings_stores({"general_settings": {key: None}})
-    assert config.claude_code_gateway.model_dump() == {"default_team_id": None, "auto_enroll": False}
+    assert config.claude_code_gateway.model_dump() == {
+        "default_team_id": None,
+        "auto_enroll": False,
+        "telemetry": no_telemetry,
+    }
 
     app: Final = FastAPI()
     app.add_api_route("/config/update", proxy_server.update_config, methods=["POST"])
