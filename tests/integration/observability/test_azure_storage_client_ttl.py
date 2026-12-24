@@ -190,7 +190,7 @@ def _sink_rejection_keeps_the_caller_and_proxy_healthy(gateway: Gateway, tmp_pat
         ):
             model: Final = scenario.model(api_base=provider.url + "/v1", api_key="synthetic-provider-key")
             key: Final = scenario.key(models=[model])
-            _chat_completion(candidate, model, key, f"{marker}-a")
+            first_id, _ = _chat_completion(candidate, model, key, f"{marker}-a")
             upload_rejected: Final = (
                 (lambda methods: bool(methods))
                 if status == 403
@@ -206,11 +206,10 @@ def _sink_rejection_keeps_the_caller_and_proxy_healthy(gateway: Gateway, tmp_pat
             third_id, _ = _chat_completion(candidate, model, key, f"{marker}-c")
             eventually(
                 lambda: tuple(sink.payloads().values()),
-                lambda stored: third_id in {str(payload["id"]) for payload in stored},
+                lambda stored: {first_id, third_id} <= {str(payload["id"]) for payload in stored},
                 seconds=60,
             )
-            bodies: Final = tuple(sink.stored().values())
-            assert all(f"{marker}-a".encode() not in body for body in bodies), f"{marker}-a should be lost, not retried"
+            assert sink.duplicated() == (), f"{marker}-a should be retried into one file, {sink.duplicated()}"
 
 
 def test_sink_403_keeps_the_caller_and_proxy_healthy(gateway: Gateway, tmp_path: Path) -> None:

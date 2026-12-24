@@ -1,4 +1,6 @@
 import uuid
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
@@ -11,16 +13,30 @@ from _azure_storage_support import (
     azure_storage_config,
     azure_storage_environment,
     collect_files,
+    managed_identity_reply,
 )
 from _s3_v2_support import matched_ids, mixed_burst, surface_reply
 from integration._support.budget import readiness_seconds
-from integration._support.client import Gateway, JsonValue, eventually
-from integration._support.process import graceful_stop_seconds, group_members, owned_proxy_process
+from integration._support.client import Gateway, JsonValue, eventually, gateway_from_environment
+from integration._support.process import graceful_stop_seconds, group_members, owned_proxy, owned_proxy_process
 from integration._support.tls import server_context, write_self_signed_cert
 from integration._support.wire import wire_server
 
 WORKERS: Final = 2
 FLUSH_SECONDS: Final = "1"
+MANAGED_IDENTITY_TOKEN: Final = "synthetic-managed-identity-token"
+INHERITED_AZURE_SETTINGS: Final = (
+    "AZURE_STORAGE_ACCOUNT_KEY",
+    "AZURE_STORAGE_TENANT_ID",
+    "AZURE_STORAGE_CLIENT_ID",
+    "AZURE_STORAGE_CLIENT_SECRET",
+    "AZURE_STORAGE_USE_TEAM_PREFIX",
+    "AZURE_STORAGE_USE_KEY_PREFIX",
+    "AZURE_CLIENT_ID",
+    "AZURE_TENANT_ID",
+    "AZURE_CLIENT_SECRET",
+    "AZURE_FEDERATED_TOKEN_FILE",
+)
 
 
 def _readiness_ok(candidate: Gateway) -> bool:
@@ -235,3 +251,93 @@ def test_restarting_the_proxy_before_the_queue_flushes_bounds_the_loss_to_the_un
             f"lost {len(answered) - len(landed)} of {len(answered)} payloads; the in-memory queue is dropped on "
             f"restart by design, so at most the {len(cut)} pre-restart unflushed requests may be lost"
         )
+
+
+@dataclass(frozen=True, slots=True)
+class RetryRig:
+    gateway: Gateway
+    sink: RecordingDataLakeSink
+    openai_model: str
+    anthropic_model: str
+    key: str
+
+
+@pytest.fixture(scope="module", params=("account-key", "entra"))
+def retry_rig(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Iterator[RetryRig]:
+    """A proxy logging to the Data Lake sink with an account key, or under Entra ID with a managed identity token."""
+    entra: Final = request.param == "entra"
+    root: Final = tmp_path_factory.mktemp(f"azure-retry-{request.param}")
+    sink: Final = RecordingDataLakeSink(bearer_token=MANAGED_IDENTITY_TOKEN if entra else "")
+    cert, cert_key = write_self_signed_cert(root, SINK_HOSTS)
+    with (
+        gateway_from_environment() as gateway,
+        wire_server(surface_reply) as provider,
+        wire_server(sink.respond, tls=server_context(cert, cert_key), keep_alive=True) as store,
+        wire_server(managed_identity_reply(MANAGED_IDENTITY_TOKEN)) as identity,
+    ):
+        storage: Final = {
+            name: value
+            for name, value in azure_storage_environment(store.url, cert).items()
+            if not entra or name != "AZURE_STORAGE_ACCOUNT_KEY"
+        }
+        managed_identity: Final = (
+            {"IDENTITY_ENDPOINT": f"{identity.url}/msi/token", "IDENTITY_HEADER": "synthetic-identity-header"}
+            if entra
+            else {}
+        )
+        with (
+            owned_proxy(
+                gateway,
+                root,
+                {**storage, **managed_identity, "DEFAULT_FLUSH_INTERVAL_SECONDS": FLUSH_SECONDS},
+                config=azure_storage_config(root),
+                remove_environment=INHERITED_AZURE_SETTINGS,
+                workers=WORKERS,
+            ) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            openai_model: Final = scenario.model(api_base=provider.url + "/v1", api_key="synthetic-provider-key")
+            anthropic_model: Final = scenario.model(
+                model="anthropic/claude-sonnet-4-5-20250929", api_base=provider.url, api_key="synthetic-provider-key"
+            )
+            yield RetryRig(
+                gateway=candidate,
+                sink=sink,
+                openai_model=openai_model,
+                anthropic_model=anthropic_model,
+                key=scenario.key(models=[openai_model, anthropic_model]),
+            )
+
+
+@pytest.mark.parametrize("step", ("file", "append", "flush"))
+def test_log_whose_upload_fails_once_is_uploaded_once_by_a_later_flush_with_the_rest_of_its_batch(
+    retry_rig: RetryRig, step: str
+) -> None:
+    marker: Final = f"azure-{uuid.uuid4().hex[:8]}"
+    rig: Final = retry_rig
+    warm: Final = mixed_burst(
+        rig.gateway, rig.openai_model, rig.anthropic_model, rig.key, f"{marker}-warm", per_surface=1
+    )
+    eventually(
+        lambda: tuple(rig.sink.payloads().values()),
+        lambda stored: _present_count(stored, warm) == len(warm),
+        seconds=60,
+    )
+    files_before: Final = len(rig.sink.stored())
+    rig.sink.throttle_once(step)
+    burst: Final = mixed_burst(
+        rig.gateway, rig.openai_model, rig.anthropic_model, rig.key, f"{marker}-burst", per_surface=2
+    )
+    payloads: Final = eventually(
+        lambda: tuple(rig.sink.payloads().values()),
+        lambda stored: _present_count(stored, burst) == len(burst),
+        seconds=30,
+        return_last_on_timeout=True,
+    )
+    assert rig.sink.still_throttled() == (), f"no upload reached the {step} step, so none was failed"
+    assert _present_count(payloads, burst) == len(burst), (
+        f"lost {len(burst) - _present_count(payloads, burst)} of {len(burst)} logs after one {step} request "
+        f"was answered 429"
+    )
+    assert rig.sink.duplicated() == (), rig.sink.duplicated()
+    assert len(rig.sink.stored()) - files_before == len(burst), "a retried log must not land under a second name"

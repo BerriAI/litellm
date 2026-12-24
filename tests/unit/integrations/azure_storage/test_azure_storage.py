@@ -851,15 +851,23 @@ def _file_a_url_names(url: str) -> str:
 
 
 class _DataLakeOverRest:
-    """The REST surface the Entra ID paths use: keeps what is appended and serves it back by file path"""
+    """The REST surface the Entra ID paths use: keeps what is appended and serves it back by file path. A file named
+    in `busy_once` gets one 503 when it is created"""
 
     def __init__(self) -> None:
         self.files: Final[dict[str, bytes]] = {}
         self.asked_for: Final[list[str]] = []
+        self.created: Final[list[str]] = []
+        self.busy_once: Final[list[str]] = []
         self.hangs: Final = asyncio.Event()
         self.answers = True
 
     async def put(self, url: str, headers: dict[str, str]) -> httpx.Response:
+        file_path: Final = _file_a_url_names(url)
+        self.created.append(file_path)
+        if file_path.rsplit("/", 1)[-1] in self.busy_once:
+            self.busy_once.remove(file_path.rsplit("/", 1)[-1])
+            return httpx.Response(503, request=httpx.Request("PUT", url))
         return httpx.Response(201, request=httpx.Request("PUT", url))
 
     async def patch(self, url: str, headers: dict[str, str], data: str | None = None) -> httpx.Response:
@@ -881,27 +889,35 @@ class _DataLakeOverRest:
 
 
 class _DataLakeOverSdk:
-    """The SDK surface the account key paths use: one file system that keeps what is appended"""
+    """The SDK surface the account key paths use: one file system that keeps what is appended. A file named in
+    `busy_once` fails once when it is created"""
 
     def __init__(self) -> None:
         self.files: Final[dict[str, bytes]] = {}
+        self.created: Final[list[str]] = []
+        self.busy_once: Final[list[str]] = []
 
     def get_file_system_client(self, *, file_system: str) -> "_DataLakeOverSdk":
         return self
 
     def get_file_client(self, file_path: str) -> "_SdkFile":
-        return _SdkFile(self.files, file_path)
+        return _SdkFile(self, file_path)
 
     async def close(self) -> None:
         return None
 
 
 class _SdkFile:
-    def __init__(self, files: dict[str, bytes], file_path: str) -> None:
-        self.files: Final = files
+    def __init__(self, store: _DataLakeOverSdk, file_path: str) -> None:
+        self.store: Final = store
+        self.files: Final = store.files
         self.file_path: Final = file_path
 
     async def create_file(self) -> None:
+        self.store.created.append(self.file_path)
+        if self.file_path.rsplit("/", 1)[-1] in self.store.busy_once:
+            self.store.busy_once.remove(self.file_path.rsplit("/", 1)[-1])
+            raise RuntimeError("503 ServerBusy")
         self.files[self.file_path] = b""
 
     async def append_data(self, *, data: bytes, offset: int, length: int) -> None:
@@ -1078,6 +1094,67 @@ async def test_log_goes_in_its_team_and_key_folders_then_a_date_folder_in_both_a
     await _log_and_flush(logger, (_success_event(_request_from_a_key(team_alias, key_alias)),))
 
     assert sorted(store.files) == [f"{folders}2026-09-29/chatcmpl-folders.json"]
+
+
+def _file_names(file_paths: list[str]) -> list[str]:
+    return [file_path.rsplit("/", 1)[-1] for file_path in file_paths]
+
+
+def _chat_events(*payload_ids: str) -> tuple[tuple[dict[str, object], StandardLoggingPayload], ...]:
+    return tuple(_success_event(_logged_request(object_key=None, payload_id=payload_id)) for payload_id in payload_ids)
+
+
+@pytest.mark.asyncio
+async def test_log_whose_upload_fails_stays_queued_and_is_uploaded_by_the_next_flush_without_the_rest(data_lake):
+    logger, store = _logger_holding_a_token(), data_lake
+    store.busy_once.append("chatcmpl-2.json")
+    for kwargs, payload in _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3"):
+        await logger.async_log_success_event(kwargs, {"id": payload["id"]}, None, None)
+
+    await logger.flush_queue()
+    after_the_failure: Final = (_file_names(sorted(store.files)), [item.payload["id"] for item in logger.log_queue])
+    await logger.flush_queue()
+
+    assert after_the_failure == (["chatcmpl-1.json", "chatcmpl-3.json"], ["chatcmpl-2"])
+    assert _file_names(store.created) == ["chatcmpl-1.json", "chatcmpl-2.json", "chatcmpl-3.json", "chatcmpl-2.json"]
+    assert json.loads(store.files[store.created[-1]])["id"] == "chatcmpl-2"
+    assert logger.log_queue == []
+
+
+class _TheNextDay(_FrozenDatetime):
+    @classmethod
+    def now(cls, tz=None):
+        return _FrozenDatetime.now(tz) + timedelta(days=1)
+
+
+@pytest.mark.asyncio
+async def test_log_retried_on_a_later_day_is_written_to_the_file_its_first_attempt_named(data_lake, monkeypatch):
+    monkeypatch.setenv("AZURE_STORAGE_USE_TEAM_PREFIX", "true")
+    monkeypatch.setattr(azure_storage_module, "datetime", _FrozenDatetime)
+    logger, store = _logger_holding_a_token(), data_lake
+    store.busy_once.append("chatcmpl-folders.json")
+    kwargs, payload = _success_event(_request_from_a_key("analytics", "svc"))
+    await logger.async_log_success_event(kwargs, {"id": payload["id"]}, None, None)
+
+    await logger.flush_queue()
+    monkeypatch.setattr(azure_storage_module, "datetime", _TheNextDay)
+    await logger.flush_queue()
+
+    assert store.created == ["analytics/2026-09-29/chatcmpl-folders.json"] * 2
+    assert sorted(store.files) == ["analytics/2026-09-29/chatcmpl-folders.json"]
+
+
+@pytest.mark.asyncio
+async def test_logs_that_keep_failing_are_held_up_to_the_queue_limit_and_the_oldest_are_dropped(data_lake):
+    logger: Final = AzureBlobStorageLogger(max_queue_size=2)
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    data_lake.busy_once.extend(["chatcmpl-1.json", "chatcmpl-2.json", "chatcmpl-3.json"])
+    for kwargs, payload in _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3"):
+        await logger.async_log_success_event(kwargs, {"id": payload["id"]}, None, None)
+
+    await logger.flush_queue()
+
+    assert [item.payload["id"] for item in logger.log_queue] == ["chatcmpl-2", "chatcmpl-3"]
 
 
 @pytest.mark.asyncio
