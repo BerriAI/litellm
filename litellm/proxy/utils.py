@@ -187,7 +187,7 @@ from litellm.integrations.custom_guardrail import (
     is_guardrail_intervention,
     merged_guardrail_entries,
 )
-from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
+from litellm.integrations.custom_logger import NO_OP_STREAM_CHUNK_HOOK, CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.call import CallFacts
 from litellm.integrations.custom_logger_v2.dispatcher import HookResult
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
@@ -2605,9 +2605,23 @@ def _overrides_hook(callback: object, hook_name: str) -> bool:
     return subclass_overrides_hook(type(callback), hook_name)
 
 
-def _resolves_own_stream_chunk_hook(callback: object) -> bool:
-    hook: Final = getattr(callback, "async_post_call_streaming_hook", None)
-    return getattr(hook, "__func__", None) is not CustomLogger.async_post_call_streaming_hook
+def _resolve_callback(callback: object) -> object:
+    if not isinstance(callback, str):
+        return callback
+    return litellm.litellm_core_utils.litellm_logging.get_custom_logger_compatible_class(
+        cast(_custom_logger_compatible_callbacks_literal, callback)
+    )
+
+
+def _may_run_own_stream_chunk_hook(callback: object) -> bool:
+    try:
+        resolved: Final = _resolve_callback(callback)
+        if not isinstance(resolved, CustomLogger):
+            return False
+        hook: Final = getattr(resolved, "async_post_call_streaming_hook", None)
+        return getattr(hook, "__func__", None) is not NO_OP_STREAM_CHUNK_HOOK
+    except Exception:  # noqa: BLE001  # callback code can raise anything; the hook loop reports it if it runs
+        return True
 
 
 class LateStreamChunkHookWatch:
@@ -2615,17 +2629,17 @@ class LateStreamChunkHookWatch:
 
     def __init__(self, hook_needed_at_start: bool) -> None:
         self._watching: bool = not hook_needed_at_start and ProxyLogging.callback_capabilities().has_guardrail
-        self._unchecked_chunks: Final[list[object]] = []  # mutable-ok: grows as the stream sends chunks
+        self._sent_text: Final[list[str]] = []  # mutable-ok: grows as the stream sends chunks
 
     def text_sent_before_hook_appeared(self, chunk: object, chunk_text: Callable[[object], str]) -> str | None:
         if not self._watching:
             return None
         if not ProxyLogging.has_streaming_chunk_hook_overrides():
-            self._unchecked_chunks.append(chunk)
+            self._sent_text.append(chunk_text(chunk))
             return None
         self._watching = False
-        text: Final = "".join(chunk_text(sent) for sent in self._unchecked_chunks)
-        self._unchecked_chunks.clear()
+        text: Final = "".join(self._sent_text)
+        self._sent_text.clear()
         return text
 
 
@@ -4954,13 +4968,8 @@ class ProxyLogging:
             if isinstance(callback, CustomLoggerV2):
                 hook_callbacks.append(callback)
                 continue
-            if isinstance(callback, str):
-                resolved = litellm.litellm_core_utils.litellm_logging.get_custom_logger_compatible_class(
-                    cast(_custom_logger_compatible_callbacks_literal, callback)
-                )
-            else:
-                resolved = callback
-            if resolved is None or not isinstance(resolved, CustomLogger):
+            resolved = _resolve_callback(callback)
+            if not isinstance(resolved, CustomLogger):
                 continue
             resolved_callbacks.append(resolved)
             hook_callbacks.append(resolved)
@@ -5036,7 +5045,7 @@ class ProxyLogging:
         (the per-chunk hook, distinct from the iterator wrapper)."""
         caps: Final = ProxyLogging.callback_capabilities()
         return caps.has_streaming_chunk_override or (
-            caps.has_guardrail and any(_resolves_own_stream_chunk_hook(cb) for cb in caps.resolved_callbacks)
+            caps.has_guardrail and any(_may_run_own_stream_chunk_hook(callback) for callback in litellm.callbacks)
         )
 
     def needs_iterator_wrap(self) -> bool:
@@ -6262,7 +6271,6 @@ class ProxyLogging:
 
             for callback in litellm.callbacks:
                 try:
-                    _callback: CustomLogger | None = None
                     if isinstance(callback, CustomGuardrail):
                         if callback.guardrail_name in pipeline_gated:
                             continue
@@ -6284,13 +6292,8 @@ class ProxyLogging:
                             is not True
                         ):
                             continue
-                    if isinstance(callback, str):
-                        _callback = litellm.litellm_core_utils.litellm_logging.get_custom_logger_compatible_class(
-                            cast(_custom_logger_compatible_callbacks_literal, callback)
-                        )
-                    else:
-                        _callback = callback
-                    if _callback is not None and isinstance(_callback, CustomLogger):
+                    _callback = _resolve_callback(callback)
+                    if isinstance(_callback, CustomLogger):
                         response = _drop_token_ids_ahead_of_chunk_check(  # rebind-ok: hooks see the filtered chunk
                             _callback, response, data
                         )
