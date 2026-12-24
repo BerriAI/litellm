@@ -2129,6 +2129,8 @@ async def test_bedrock_batch_job_in_a_region_with_its_own_price_row_prices_from_
 
     assert priced_by_base_row.cost > 0
     assert priced_by_job.cost == pytest.approx(priced_by_regional_row.cost)
+    # Cost map, read 2026-12-24 from its AWS sources: GovCloud batch 1.8e-06 in and 9e-06 out,
+    # base batch 1.5e-06 in and 7.5e-06 out, so the regional row prices differently
     assert priced_by_job.cost != pytest.approx(priced_by_base_row.cost)
 
 
