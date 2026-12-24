@@ -1214,6 +1214,22 @@ async def test_logs_given_up_on_after_an_hour_still_stop_the_flush_after_three_f
 
 
 @pytest.mark.asyncio
+async def test_log_whose_hour_ends_during_a_flush_is_given_up_on_by_the_next_flush(data_lake):
+    logger: Final = AzureBlobStorageLogger(clock=lambda: 3_599.0 + 2 * len(data_lake.created))
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    data_lake.busy_once.extend(["chatcmpl-1.json"] * 2)
+    logger.log_queue.extend(replace(_queued_log(*event), first_failed_at=0.0) for event in _chat_events("chatcmpl-1"))
+
+    await logger.flush_queue()
+    held_after_the_hour_ended: Final = [item.payload["id"] for item in logger.log_queue]
+    await logger.flush_queue()
+
+    assert held_after_the_hour_ended == ["chatcmpl-1"]
+    assert logger.log_queue == []
+    assert _file_names(data_lake.created) == ["chatcmpl-1.json"] * 2
+
+
+@pytest.mark.asyncio
 async def test_failed_uploads_that_are_not_in_a_row_do_not_stop_the_flush(data_lake):
     logger: Final = _logger_holding_a_token()
     payload_ids: Final = tuple(f"chatcmpl-{number}" for number in range(7))
