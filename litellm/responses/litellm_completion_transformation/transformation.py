@@ -290,15 +290,19 @@ def _is_echoable(name: str, value: object) -> bool:
 
 
 _FIELDS_THE_BRIDGE_CHECKS: Final = MappingProxyType(
-    {"instructions": "a string", "truncation": "'auto' or 'disabled'", "text": "an object"}
+    {"instructions": "a string or a list of content parts", "truncation": "'auto' or 'disabled'", "text": "an object"}
 )
+
+
+def _bridge_can_send(name: str, value: object) -> bool:
+    return (name == "instructions" and isinstance(value, list)) or _is_echoable(name, value)
 
 
 def malformed_bridge_fields(request: Mapping[str, object]) -> tuple[tuple[str, str, object], ...]:
     return tuple(
         (name, expected, request[name])
         for name, expected in _FIELDS_THE_BRIDGE_CHECKS.items()
-        if name in request and not _is_echoable(name, request[name])
+        if name in request and not _bridge_can_send(name, request[name])
     )
 
 

@@ -170,7 +170,7 @@ async def test_responses_chat_bridge_requires_roles_only_for_messages(
 
 _MALFORMED_BRIDGE_FIELDS: Final = [
     pytest.param("instructions", 5, "invalid_type", id="numeric_instructions"),
-    pytest.param("instructions", ["be brief"], "invalid_type", id="list_instructions"),
+    pytest.param("instructions", {"text": "be brief"}, "invalid_type", id="object_instructions"),
     pytest.param("truncation", "foo", "invalid_value", id="unknown_truncation"),
     pytest.param("truncation", 1, "invalid_type", id="numeric_truncation"),
     pytest.param("text", "plain", "invalid_type", id="string_text"),
@@ -278,6 +278,27 @@ def test_drop_params_keeps_the_valid_fields_sent_beside_a_malformed_one(
     sent: Final = json.loads(upstream.calls.last.request.content)
     assert sent["messages"][0] == {"role": "system", "content": "Always answer with the single word APPLE."}
     assert sent["response_format"]["type"] == "json_schema"
+
+
+@pytest.mark.parametrize("part_type", ["text", "input_text"])
+def test_bridged_turn_sends_instructions_given_as_content_parts_unchanged(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, part_type: str
+) -> None:
+    api_base: Final = "http://provider.example/v1"
+    upstream: Final = _bridged_chat_reply(respx_mock, monkeypatch, api_base)
+    parts: Final = [{"type": part_type, "text": "Reply only with the word FRENCH."}]
+
+    result: Final = litellm.responses(
+        model="openai/chat_completions/chat-model",
+        api_base=api_base,
+        api_key="test-key",
+        input="Which language?",
+        instructions=parts,
+    )
+
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert sent["messages"][0] == {"role": "system", "content": parts}
+    assert result.output[0].content[0].text == "BANANA"
 
 _UPSTREAM_PARAM_CASES: Final = [
     pytest.param("max_tokens", "max_output_tokens", id="renamed_by_the_bridge"),
