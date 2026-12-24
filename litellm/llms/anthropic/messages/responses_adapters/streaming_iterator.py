@@ -16,7 +16,7 @@ from litellm._logging import redact_internal_details_from_client_message
 from litellm._uuid import uuid
 from litellm.exceptions import APIError, MidStreamFallbackError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, iter_items
-from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params
+from litellm.litellm_core_utils.hidden_params import PricedAtStreamEnd, fireworks_provider_headers_hidden_params
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
 )
@@ -821,7 +821,7 @@ class AnthropicResponsesStreamWrapper:
             self._sync_upstream_lock.release()
 
 
-class AnthropicResponsesSSEByteStream:
+class AnthropicResponsesSSEByteStream(PricedAtStreamEnd):
     """
     The byte stream the proxy relays for a default-route /v1/messages request.
     Keeps the Responses API iterator reachable so a client disconnect can bill
