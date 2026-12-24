@@ -288,6 +288,17 @@ def test_a_configured_catch_all_takes_the_subpaths_of_a_builtin_that_yields_to_i
     assert _dispatch(reordered, "GET", "/zeta/a/other") is fixed.endpoint
 
 
+def test_a_configured_catch_all_takes_only_the_yielding_routes_it_covers() -> None:
+    yielding: Final = _yielding("/v1/live/sessions/{session_id}/hangup", "yielding")
+    unrelated: Final = _builtin("/v1/memory", "unrelated")
+    configured: Final = _configured("/v1/{subpath:path}", "configured")
+
+    reordered: Final = configured_pass_through_routes_first([yielding, unrelated, configured], [yielding, unrelated])
+
+    assert _dispatch(reordered, "GET", "/v1/live/sessions/a/hangup") is configured.endpoint
+    assert _dispatch(reordered, "GET", "/v1/memory") is unrelated.endpoint
+
+
 def test_a_configured_catch_all_under_a_different_prefix_leaves_a_yielding_builtin_alone() -> None:
     yielding: Final = _yielding("/zeta/{session_id}/hangup", "yielding")
     configured: Final = _configured("/omega/{subpath:path}", "configured")

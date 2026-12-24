@@ -80,13 +80,43 @@ def shadowed_by_builtin_claim(path: str, builtin_routes: Collection[BaseRoute]) 
     )
 
 
+def _is_configured(route: BaseRoute) -> bool:
+    return isinstance(route, Route) and getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+
+
+def _yielding_routes_behind_their_pass_through(
+    routes: Sequence[BaseRoute], builtin_ids: frozenset[int]
+) -> list[BaseRoute]:  # mutable-ok: assigned to Router.routes, a list
+    configured: Final = tuple(index for index, route in enumerate(routes) if _is_configured(route))
+
+    def covering(index: int) -> int | None:
+        if id(routes[index]) not in builtin_ids:
+            return None
+        return next(
+            (
+                later
+                for later in configured
+                if later > index and _covers(getattr(routes[later], "path", ""), routes[index])
+            ),
+            None,
+        )
+
+    behind: Final = {index: target for index in range(len(routes)) if (target := covering(index)) is not None}
+    return list(
+        chain.from_iterable(
+            (
+                *(() if index in behind else (route,)),
+                *tuple(routes[moved] for moved in behind if behind[moved] == index),
+            )
+            for index, route in enumerate(routes)
+        )
+    )
+
+
 def configured_pass_through_routes_first(
     routes: Sequence[BaseRoute], builtin_routes: Collection[BaseRoute]
 ) -> list[BaseRoute]:  # mutable-ok: assigned to Router.routes, a list
     builtin_ids: Final = frozenset(id(route) for route in builtin_routes)
-
-    def is_configured(route: BaseRoute) -> bool:
-        return isinstance(route, Route) and getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
 
     def claim_prefix(index: int) -> str | None:
         if id(routes[index]) not in builtin_ids:
@@ -97,7 +127,6 @@ def configured_pass_through_routes_first(
         (index, prefix) for index in range(len(routes) - 1, -1, -1) if (prefix := claim_prefix(index)) is not None
     )
     earliest_claim: Final = {prefix: index for index, prefix in claimed}
-    builtin_indexes: Final = tuple(index for index in range(len(routes)) if id(routes[index]) in builtin_ids)
 
     def hoist_target(index: int) -> int | None:
         configured_path: Final = getattr(routes[index], "path", "")
@@ -106,15 +135,12 @@ def configured_pass_through_routes_first(
             for candidate in _prefix_candidates(configured_path)
             if candidate in earliest_claim
         )
-        covered: Final = tuple(
-            builtin_index for builtin_index in builtin_indexes if _covers(configured_path, routes[builtin_index])
-        )
-        target: Final = min((*hits, *covered), default=len(routes))
+        target: Final = min(hits) if hits else len(routes)
         return target if target < index else None
 
-    targets: Final = {index: hoist_target(index) for index in range(len(routes)) if is_configured(routes[index])}
+    targets: Final = {index: hoist_target(index) for index in range(len(routes)) if _is_configured(routes[index])}
     moved: Final = frozenset(index for index, target in targets.items() if target is not None)
-    return list(
+    hoisted: Final = tuple(
         chain.from_iterable(
             (
                 *tuple(routes[j] for j in targets if targets[j] == index),
@@ -123,3 +149,4 @@ def configured_pass_through_routes_first(
             for index, route in enumerate(routes)
         )
     )
+    return _yielding_routes_behind_their_pass_through(hoisted, builtin_ids)

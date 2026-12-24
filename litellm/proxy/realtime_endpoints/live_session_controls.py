@@ -163,8 +163,9 @@ async def _owned_target(
         return None
     if needs_model_access:
         await _authorize_session_model(owned.session.model, caller)
+    team_id: Final = owned.team_id if any_owner else caller.team_id
     deployment: Final = await _resolved_deployment(
-        _pinned_router_deployment(owned.session, owned.team_id) or _sole_deployment(owned.session.model, owned.team_id)
+        _pinned_router_deployment(owned.session, team_id) or _sole_deployment(owned.session.model, team_id)
     )
     if deployment is None:
         raise _unknown_session()
@@ -592,8 +593,8 @@ async def fork_live_session_socket(
     serving: Final = (
         None
         if owned is None
-        else _pinned_router_deployment(owned.session, owned.team_id)
-        or _sole_deployment(owned.session.model, owned.team_id)
+        else _pinned_router_deployment(owned.session, user_api_key_dict.team_id)
+        or _sole_deployment(owned.session.model, user_api_key_dict.team_id)
     )
     serving_info: Final = None if serving is None else as_str_mapping(serving.get("model_info"))
     serving_id: Final = None if serving_info is None else serving_info.get("id")

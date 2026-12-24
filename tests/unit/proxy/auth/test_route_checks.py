@@ -5906,6 +5906,19 @@ def test_a_pass_through_configured_on_the_live_path_keeps_the_route_checks_its_s
     assert route_skips_budget_checks(covered) is False
 
 
+def test_with_built_in_routes_first_the_live_controls_keep_their_own_route_checks(
+    live_sessions_pass_through: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.auth.auth_checks import route_skips_budget_checks
+
+    monkeypatch.setenv("LITELLM_BUILTIN_PASS_THROUGH_ROUTES_FIRST", "true")
+    ordinary: Final = UserAPIKeyAuth(token="ordinary", user_role=LitellmUserRoles.INTERNAL_USER)
+    hangup: Final = "/v1/live/sessions/live_abc/hangup"
+
+    assert _check_non_admin_route(hangup, ordinary) is None
+    assert route_skips_budget_checks(hangup) is True
+
+
 @pytest.mark.parametrize(
     ("allowed", "reachable"), [("llm_api_routes", False), ("agent_routes", False), ("management_routes", True)]
 )

@@ -984,3 +984,21 @@ def test_a_call_on_a_team_only_model_can_be_ended_by_its_owner_or_a_proxy_admin(
 
     assert response.status_code == 200, response.text
     assert hangup.call_count == 1
+
+
+def test_a_session_from_a_former_team_never_reaches_that_teams_deployment(
+    client_for: _ClientFor, team_only_model: None
+) -> None:
+    team_call: Final = _LiveSession(session_id="live_upstream", model="live-team", deployment_id="deployment-team")
+    moved_team: Final = _OWNER.model_copy(update={"team_id": "team-b"})
+
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.route(host="api.openai.com").mock(
+            return_value=httpx.Response(200, headers={"content-type": "audio/wav"}, content=b"RIFF....WAVE")
+        )
+        response: Final = client_for(moved_team).get(
+            f"/v1/live/sessions/{_session_token(team_call, _OWNER, stored=True)}/content"
+        )
+
+    assert response.status_code == 404, response.text
+    assert not upstream.called

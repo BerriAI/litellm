@@ -23,6 +23,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+from litellm.proxy.route_priority import builtin_pass_through_routes_first
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
@@ -195,7 +196,9 @@ def _served_by_configured_pass_through(route: str) -> bool:
         InitPassThroughEndpointHelpers,
     )
 
-    return InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route)
+    return not builtin_pass_through_routes_first() and InitPassThroughEndpointHelpers.is_registered_pass_through_route(
+        route=route
+    )
 
 
 def _live_session_action(route: str) -> str | None:
