@@ -4,6 +4,7 @@ while the worker sits below its CPU limit."""
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Final, Protocol
 
 if TYPE_CHECKING:
@@ -17,18 +18,25 @@ class _SettableGauge(Protocol):
     def set(self, value: float) -> object: ...
 
 
-async def _timer_lateness(loop: asyncio.AbstractEventLoop, interval_seconds: float) -> float:
-    due: Final = loop.time() + interval_seconds
-    await asyncio.sleep(interval_seconds)
-    return max(0.0, loop.time() - due)
+_Clock = Callable[[], float]
+_Sleep = Callable[[float], Awaitable[object]]
+
+
+async def _timer_lateness(clock: _Clock, sleep: _Sleep, interval_seconds: float) -> float:
+    due: Final = clock() + interval_seconds
+    await sleep(interval_seconds)
+    return max(0.0, clock() - due)
 
 
 async def sample_event_loop_lag(
-    gauge: _SettableGauge, interval_seconds: float = EVENT_LOOP_LAG_SAMPLE_INTERVAL_SECONDS
+    gauge: _SettableGauge,
+    interval_seconds: float = EVENT_LOOP_LAG_SAMPLE_INTERVAL_SECONDS,
+    clock: _Clock | None = None,
+    sleep: _Sleep = asyncio.sleep,
 ) -> None:
-    loop: Final = asyncio.get_running_loop()
+    loop_clock: Final = asyncio.get_running_loop().time if clock is None else clock
     while True:
-        gauge.set(await _timer_lateness(loop, interval_seconds))
+        gauge.set(await _timer_lateness(loop_clock, sleep, interval_seconds))
 
 
 def start_event_loop_lag_sampler(gauge_class: type[Gauge]) -> asyncio.Task[None] | None:

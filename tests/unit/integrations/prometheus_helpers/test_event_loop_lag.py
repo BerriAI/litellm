@@ -1,9 +1,9 @@
 """A worker reports how late its event loop runs timers, sampled only while the prometheus callback wants it."""
 
 import asyncio
-import time
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from typing import Final
+from unittest.mock import Mock
 
 import pytest
 from prometheus_client import REGISTRY, Gauge
@@ -15,25 +15,6 @@ from litellm.integrations.prometheus_helpers.event_loop_lag import (
     sample_event_loop_lag,
     start_event_loop_lag_sampler,
 )
-
-BLOCKED_SECONDS: Final = 0.3
-SAMPLE_INTERVAL_SECONDS: Final = 0.01
-REPORTED_AS_BLOCKED: Final = BLOCKED_SECONDS - 10 * SAMPLE_INTERVAL_SECONDS
-
-
-class _RecordingGauge:
-    def __init__(self) -> None:
-        self.values: Final[list[float]] = []
-
-    def set(self, value: float) -> None:
-        self.values.append(value)
-
-
-async def _until(condition: Callable[[], bool], seconds: float = 10.0) -> None:
-    deadline: Final = time.monotonic() + seconds
-    while not condition():
-        assert time.monotonic() < deadline, "condition not met in time"
-        await asyncio.sleep(SAMPLE_INTERVAL_SECONDS)
 
 
 def _samplers() -> frozenset[asyncio.Task[object]]:
@@ -55,22 +36,23 @@ def fresh_registry() -> Generator[None]:
     unregister_everything()
 
 
-async def test_a_blocked_loop_is_reported_as_lag_and_an_idle_loop_reports_less() -> None:
-    gauge: Final = _RecordingGauge()
-    sampler: Final = asyncio.create_task(sample_event_loop_lag(gauge, interval_seconds=SAMPLE_INTERVAL_SECONDS))
-    try:
-        await _until(lambda: len(gauge.values) > 0)
-        idle_samples: Final = len(gauge.values)
+async def test_a_timer_that_fires_late_is_reported_as_lag_and_an_early_one_as_zero() -> None:
+    interval: Final = 1.0
+    clock: Final = iter((10.0, 13.5, 13.5, 14.4))
+    samples_left: Final = iter(range(2))
+    gauge: Final = Mock(spec_set=["set"])
 
-        time.sleep(BLOCKED_SECONDS)  # noqa: ASYNC251  # blocking the loop is the condition under test
-        await _until(lambda: len(gauge.values) > idle_samples)
-        blocked_sample: Final = gauge.values[idle_samples]
-        await _until(lambda: gauge.values[-1] < REPORTED_AS_BLOCKED and len(gauge.values) > idle_samples + 1)
-    finally:
-        sampler.cancel()
+    async def sleep_until_the_readings_run_out(seconds: float) -> None:
+        assert seconds == interval
+        if next(samples_left, None) is None:
+            raise asyncio.CancelledError
 
-    assert blocked_sample >= REPORTED_AS_BLOCKED
-    assert all(value >= 0 for value in gauge.values)
+    with pytest.raises(asyncio.CancelledError):
+        await sample_event_loop_lag(
+            gauge, interval_seconds=interval, clock=lambda: next(clock), sleep=sleep_until_the_readings_run_out
+        )
+
+    assert [call.args for call in gauge.set.call_args_list] == [(2.5,), (0.0,)]
 
 
 def test_no_sampler_starts_without_a_running_loop() -> None:
@@ -111,3 +93,19 @@ async def test_a_config_that_leaves_the_metric_out_reports_no_lag_and_starts_no_
     assert REGISTRY.get_sample_value(EVENT_LOOP_LAG_METRIC) is None
     assert _samplers() == before
     await logger.async_close_proxy()
+
+
+async def test_a_metrics_config_that_lists_the_metric_reports_it(
+    fresh_registry: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "prometheus_metrics_config",
+        [{"group": "health", "metrics": [EVENT_LOOP_LAG_METRIC], "include_labels": []}],
+    )
+
+    logger: Final = PrometheusLogger()
+    reported: Final = REGISTRY.get_sample_value(EVENT_LOOP_LAG_METRIC)
+    await logger.async_close_proxy()
+
+    assert reported is not None
