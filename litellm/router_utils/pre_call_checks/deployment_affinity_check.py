@@ -228,7 +228,7 @@ class DeploymentAffinityCheck(CustomLogger):
         model_info: Final = deployment.get("model_info")
         team_model: Final = DeploymentAffinityCheck._team_model(model_info)
         if team_model is not None:
-            return team_model[1]
+            return DeploymentAffinityCheck._team_pin_group(*team_model)
 
         model_name: Final = deployment.get("model_name")
         if isinstance(model_name, str) and model_name:
@@ -260,6 +260,16 @@ class DeploymentAffinityCheck(CustomLogger):
             return None
         return (team_id, public_name) if team_id and public_name else None
 
+    @staticmethod
+    def _team_pin_group(team_id: str, public_name: str) -> str:
+        return f"team:{len(team_id)}:{team_id}:{public_name}"
+
+    @classmethod
+    def _pin_group(cls, request_kwargs: Mapping[str, object], model_group: str) -> str:
+        """The name ``model_group``'s pins are stored under, which is per team for a team-scoped deployment."""
+        team_model: Final = cls._team_model(cls._served_model_info(request_kwargs))
+        return model_group if team_model is None else cls._team_pin_group(*team_model)
+
     @classmethod
     def _served_model_info(cls, request_kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
         return next(
@@ -276,8 +286,8 @@ class DeploymentAffinityCheck(CustomLogger):
 
     @classmethod
     def _served_group(cls, request_kwargs: Mapping[str, object]) -> tuple[str | None, str | None]:
-        """``(model group, team id)`` the request's deployment is pinned under: a team-scoped deployment
-        by its team's public name, any other by its ``deployment_model_name``."""
+        """``(model group, team id)`` of the request's deployment: a team-scoped deployment belongs to
+        its team's public name, any other to its ``deployment_model_name``."""
         team_model: Final = cls._team_model(cls._served_model_info(request_kwargs))
         if team_model is not None:
             return team_model[1], team_model[0]
@@ -706,7 +716,9 @@ class DeploymentAffinityCheck(CustomLogger):
         if model_id is None or str(model_id) not in eligible_deployment_ids:
             return
         cache_key: Final = self.get_session_affinity_cache_key(
-            model_group, session_id, self.get_user_key_from_request_kwargs(request_kwargs)
+            self._pin_group(request_kwargs, model_group),
+            session_id,
+            self.get_user_key_from_request_kwargs(request_kwargs),
         )
         await claim_affinity_pin(
             self.pins,
@@ -772,10 +784,11 @@ class DeploymentAffinityCheck(CustomLogger):
             return None
 
         pin_value: Final = DeploymentAffinityCacheValue(model_id=str(model_id))
+        pin_group: Final = self._pin_group(kwargs, deployment_model_name)
 
         if enable_user_key and user_key is not None:
             try:
-                cache_key: Final = self.get_affinity_cache_key(model_group=deployment_model_name, user_key=user_key)
+                cache_key: Final = self.get_affinity_cache_key(model_group=pin_group, user_key=user_key)
                 claimed_user_pin: Final = await self._claim_caller_pin(
                     model_group=deployment_model_name,
                     team_id=team_id,
@@ -811,7 +824,7 @@ class DeploymentAffinityCheck(CustomLogger):
             try:
                 session_affinity_ttl: Final = marker_session_ttl if marker_session_ttl is not None else self.ttl_seconds
                 session_cache_key: Final = self.get_session_affinity_cache_key(
-                    model_group=deployment_model_name, session_id=session_id, user_key=user_key
+                    model_group=pin_group, session_id=session_id, user_key=user_key
                 )
                 claimed_session_pin: Final = await self._claim_pin(
                     cache_key=session_cache_key,
