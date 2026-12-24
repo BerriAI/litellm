@@ -20,6 +20,31 @@ from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypesLiteral, ModelResponseStream
 
 
+def test_has_post_call_response_headers_callbacks_ignores_empty_callbacks(
+    monkeypatch,
+):
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    assert ProxyLogging.has_post_call_response_headers_callbacks() is False
+
+
+def test_has_post_call_response_headers_callbacks_requires_override(
+    monkeypatch,
+):
+    """A vanilla ``CustomLogger`` inherits the no-op response-headers hook;
+    the capability flag must stay False so the proxy can skip the headers
+    loop entirely.  Only callbacks that *override* the hook should flip it."""
+    monkeypatch.setattr(litellm, "callbacks", [CustomLogger()])
+    assert ProxyLogging.has_post_call_response_headers_callbacks() is False
+
+    class _AddsHeaders(CustomLogger):
+        async def async_post_call_response_headers_hook(self, **kwargs):
+            return {"x-custom": "1"}
+
+    monkeypatch.setattr(litellm, "callbacks", [_AddsHeaders()])
+    assert ProxyLogging.has_post_call_response_headers_callbacks() is True
+
+
 def test_has_streaming_callbacks_uses_custom_logger_detection(monkeypatch):
     monkeypatch.setattr(litellm, "callbacks", [])
     assert ProxyLogging.has_streaming_callbacks() is False
