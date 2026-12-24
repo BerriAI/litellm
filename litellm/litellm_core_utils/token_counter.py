@@ -303,6 +303,18 @@ def image_urls_sized_once_per_call() -> Generator[None]:
         _image_sizes_this_call.reset(token)
 
 
+def forget_failed_image_sizes() -> None:
+    sizes: Final = _image_sizes_this_call.get()
+    if sizes is None:
+        return
+    for url in tuple(url for url, sizing in sizes.items() if _failed(sizing)):
+        del sizes[url]
+
+
+def _failed(sizing: Future[tuple[int, int]]) -> bool:
+    return sizing.done() and sizing.exception() is not None
+
+
 def _url_image_dimensions(url: str) -> tuple[int, int]:
     sizes: Final = _image_sizes_this_call.get()
     if sizes is None:
@@ -314,7 +326,6 @@ def _url_image_dimensions(url: str) -> tuple[int, int]:
     try:
         dimensions: Final = _image_dimensions_from_bytes(_downloaded_image(url))
     except BaseException as error:
-        del sizes[url]
         claim.set_exception(error)
         raise
     claim.set_result(dimensions)
