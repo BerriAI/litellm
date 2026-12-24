@@ -2972,7 +2972,6 @@ class _DbModelLoad:
 @dataclass(frozen=True, slots=True)
 class _LoadedDbRows:
     router: "weakref.ref[Router]"
-    registry_version: int
     versions: Mapping[str, str]
 
 
@@ -10374,7 +10373,6 @@ class ProxyConfig:
         fetched_ids: Final = frozenset(row.model_id for row in read.changed)
         self._db_rows_loaded = _LoadedDbRows(
             router=weakref.ref(router),
-            registry_version=router.registry().version,
             versions=MappingProxyType(
                 {
                     model_id: version
@@ -10401,7 +10399,7 @@ class ProxyConfig:
 
     def _rows_still_loaded_on(self, router: Router) -> Mapping[str, str]:
         loaded: Final = self._db_rows_loaded
-        if loaded is None or loaded.router() is not router or loaded.registry_version != router.registry().version:
+        if loaded is None or loaded.router() is not router:
             return MappingProxyType({})
         return loaded.versions
 

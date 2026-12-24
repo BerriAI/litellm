@@ -461,13 +461,15 @@ async def _reconcile_model_router_with_db(
     prisma_client: Final = proxy_server.prisma_client
     if prisma_client is None or not _db_backed_registries_enabled("models"):
         return proxy_server.llm_router
+    before: Final = proxy_server.llm_router
+    version_before: Final = None if before is None else before.registry().version
     outcome: Final = await proxy_server.proxy_config.reconcile_db_models(
         prisma_client=prisma_client, proxy_logging_obj=proxy_server.proxy_logging_obj, requested_at=requested_at
     )
     if not outcome.routes_current:
         return ModelRoutesUnconfirmed()
     router: Final = proxy_server.llm_router
-    if router is not None:
+    if router is not None and (router is not before or router.registry().version != version_before):
         proxy_server.llm_model_list = router.registry().deployments()
     unloaded: Final = _unloaded_names(outcome, team_id, written_model_id)
     stale: Final = tuple(

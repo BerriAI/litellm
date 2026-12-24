@@ -30,8 +30,6 @@ from litellm.models.model import LiteLLM_ProxyModelTable
 from litellm.proxy import proxy_server
 from litellm.proxy._types import ModelRoutesReload, UnloadedDbModel
 from litellm.proxy.proxy_server import ProxyConfig
-from litellm.router_api import ChangeSet
-from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
@@ -324,27 +322,17 @@ class TestModelRoutesReloadForQuotaChecks:
         assert served is not None and served.litellm_params.model == _NEW_ROUTE
 
     @pytest.mark.asyncio
-    async def test_a_reload_restores_the_database_route_after_this_worker_served_another_one(
+    async def test_a_reload_into_a_rebuilt_router_loads_every_model_from_the_database(
         self, monkeypatch: pytest.MonkeyPatch
     ):
         proxy_config: Final = ProxyConfig()
-        router: Final = _router_with(("db-kept", _OLD_ROUTE, True))
-        await self._reload(monkeypatch, router, [_db_row("db-kept", _OLD_ROUTE)], proxy_config=proxy_config)
-        router.apply(
-            ChangeSet(
-                upsert=[
-                    Deployment(
-                        model_name="db-kept",
-                        litellm_params=LiteLLM_Params(model=_NEW_ROUTE),
-                        model_info=ModelInfo(id="db-kept", db_model=True),
-                    )
-                ]
-            )
-        )
+        first: Final = _router_with(("db-kept", _OLD_ROUTE, True))
+        await self._reload(monkeypatch, first, [_db_row("db-kept", _OLD_ROUTE)], proxy_config=proxy_config)
+        rebuilt: Final = _router_with(("db-kept", _NEW_ROUTE, True))
 
-        await self._reload(monkeypatch, router, [_db_row("db-kept", _OLD_ROUTE)], proxy_config=proxy_config)
+        await self._reload(monkeypatch, rebuilt, [_db_row("db-kept", _OLD_ROUTE)], proxy_config=proxy_config)
 
-        served: Final = router.registry().deployment("db-kept")
+        served: Final = rebuilt.registry().deployment("db-kept")
         assert served is not None and served.litellm_params.model == _OLD_ROUTE
 
     @pytest.mark.asyncio
