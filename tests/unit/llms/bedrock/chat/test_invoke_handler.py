@@ -79,7 +79,7 @@ def test_converse_reasoning_deltas_index_thinking_blocks_by_reasoning_block_for_
         {"type": "thinking", "thinking": "Step 1. ", "index": 0},
         {"type": "thinking", "thinking": "Step 2.", "index": 0},
         {"type": "thinking", "thinking": "", "signature": "sig-a", "index": 0},
-        {"type": "thinking", "thinking": "Step 3.", "index": 1},
+        {"type": "thinking", "thinking": "Step 3.", "index": 1, "text_offset": 5},
         {"type": "thinking", "thinking": "", "signature": "sig-b", "index": 1},
     )
 
