@@ -3200,6 +3200,7 @@ def test_token_counter_counts_anthropic_tool_readable_content(block: Mapping[str
             {"type": "mid_conv_system", "content": [{"type": "text", "text": "Answer in French."}]},
             "Answer in French.",
         ),
+        ({"type": "mid_conv_system", "text": "Answer in French."}, "Answer in French."),
     ),
 )
 def test_token_counter_counts_the_text_of_connector_text_and_mid_conversation_system_blocks(

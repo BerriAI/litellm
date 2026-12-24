@@ -2497,7 +2497,7 @@ _ANTHROPIC_SERVER_TOOL_FIELDS: Final = MappingProxyType(
         "code_execution_output": (),
         "bash_code_execution_output": (),
         "container_upload": (),
-        "mid_conv_system": ("content",),
+        "mid_conv_system": ("content", "text"),
         "connector_text": ("connector_text",),
         "web_search_tool_result_error": ("error_code",),
         "web_fetch_tool_result_error": ("error_code",),
