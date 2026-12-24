@@ -2360,7 +2360,9 @@ class ModelResponseStream(ModelResponseBase):
         provider_specific_fields: dict[str, Any] | None = None,
         **kwargs,
     ) -> None:
-        if choices is not None and isinstance(choices, list):
+        if choices is not None:
+            if not isinstance(choices, list):
+                choices = [choices]
             new_choices: Final = []
             for choice in choices:
                 _new_choice = None
