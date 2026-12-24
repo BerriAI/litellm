@@ -665,6 +665,7 @@ class AWSEventStreamDecoder:
         self._thinking_content_block_index: int | None = None
         self._provider_reasoning_tokens: int | None = None
         self._llama_prompt_tokens: int | None = None
+        self._streamed_content_length = 0
 
     def check_empty_tool_call_args(self) -> bool:
         """
@@ -914,6 +915,7 @@ class AWSEventStreamDecoder:
                 )
             if thinking_blocks:
                 self._thinking_ran = True
+            self._streamed_content_length += len(text)
 
             trace: Final = chunk_data.get("trace")
             carries_message_content: Final = bool(trace) or any(
