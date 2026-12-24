@@ -7667,8 +7667,9 @@ class _ResponsesTextCarrier(Protocol):
 
 
 def get_response_string(response_obj: ModelResponse | ModelResponseStream) -> str:
+    has_event_type: Final = _has_event_type(response_obj)
     # Handle Responses API streaming events
-    if hasattr(response_obj, "type") and hasattr(response_obj, "response"):
+    if has_event_type and hasattr(response_obj, "response"):
         # This is a Responses API streaming event (e.g., ResponseCreatedEvent, ResponseCompletedEvent)
         # Extract text from the response object's output if available
         responses_api_response: Final[object] = getattr(response_obj, "response", None)
@@ -7690,7 +7691,7 @@ def get_response_string(response_obj: ModelResponse | ModelResponseStream) -> st
             return "".join(response_output_parts)
 
     # Handle Responses API text delta events
-    if hasattr(response_obj, "type") and hasattr(response_obj, "delta"):
+    if has_event_type and hasattr(response_obj, "delta"):
         event_type: Final = getattr(response_obj, "type", "")
         if "text.delta" in event_type or "output_text.delta" in event_type:
             delta: Final = getattr(response_obj, "delta", "")
@@ -7710,9 +7711,18 @@ def get_response_string(response_obj: ModelResponse | ModelResponseStream) -> st
     return "".join(response_parts)
 
 
+def _has_event_type(response_obj: object) -> bool:
+    # Pydantic takes microseconds to report a missing attribute, and this runs on every streamed chunk
+    if type(response_obj) is ModelResponseStream:
+        return "type" in (response_obj.model_extra or {})
+    return hasattr(response_obj, "type")
+
+
 def _answer_texts(payload: Message | Delta) -> tuple[str, ...]:
     content: Final = () if payload.content is None else (str(payload.content),)
-    refusal: Final = attribute_or_none(payload, "refusal")
+    refusal: Final[object] = (
+        (payload.model_extra or {}).get("refusal") if type(payload) is Delta else attribute_or_none(payload, "refusal")
+    )
     return (*content, refusal) if isinstance(refusal, str) else content
 
 
