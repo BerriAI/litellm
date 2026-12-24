@@ -4200,15 +4200,9 @@ class LiteLLMCompletionResponsesConfig:
     def _web_search_calls_by_call_id(
         chat_completion_response: ModelResponse,
     ) -> Mapping[str, ResponseFunctionWebSearch]:
-        return LiteLLMCompletionResponsesConfig._web_search_calls_of_messages(
-            choice.message for choice in chat_completion_response.choices
-        )
-
-    @staticmethod
-    def _web_search_calls_of_messages(messages: Iterable[Message]) -> Mapping[str, ResponseFunctionWebSearch]:
         calls: Final[dict[str, ResponseFunctionWebSearch]] = {}  # mutable-ok: indexes provider-built calls
-        for message in messages:
-            provider_fields = message.provider_specific_fields
+        for choice in chat_completion_response.choices:
+            provider_fields = choice.message.provider_specific_fields
             if not isinstance(provider_fields, Mapping):
                 continue
             web_search_calls = provider_fields.get("web_search_calls")
@@ -4230,13 +4224,6 @@ class LiteLLMCompletionResponsesConfig:
                     continue
                 calls[call.id.removeprefix("ws_")] = call
         return MappingProxyType(calls)
-
-    @staticmethod
-    def ends_on_a_pending_web_search(message: Message) -> bool:
-        return any(
-            call.status == "in_progress"
-            for call in LiteLLMCompletionResponsesConfig._web_search_calls_of_messages((message,)).values()
-        )
 
     @staticmethod
     def _map_chat_completion_finish_reason_to_responses_status(
@@ -4271,22 +4258,12 @@ class LiteLLMCompletionResponsesConfig:
         return anthropic_stop_reason(choice.message) == "pause_turn"
 
     @staticmethod
-    def _responses_status_for_choice(choice: Choices) -> ResponsesAPIStatus:
+    def responses_status_for_choice(choice: Choices) -> ResponsesAPIStatus:
         if LiteLLMCompletionResponsesConfig._is_paused_turn(choice):
             return "completed"
         return LiteLLMCompletionResponsesConfig._map_chat_completion_finish_reason_to_responses_status(
             choice.finish_reason
         )
-
-    @staticmethod
-    def output_item_status(choice: Choices, written_before_more_output: bool) -> ResponsesAPIStatus:
-        """
-        Only the item the model wrote last can be the one a cut response ended on,
-        so every item written before more output finished and says ``completed``.
-        """
-        if written_before_more_output:
-            return "completed"
-        return LiteLLMCompletionResponsesConfig._responses_status_for_choice(choice)
 
     @staticmethod
     def _incomplete_details_for_finish_reason(
@@ -4469,7 +4446,7 @@ class LiteLLMCompletionResponsesConfig:
             previous_response_id=echoed.get("previous_response_id"),
             reasoning=echoed_reasoning(responses_api_request),
             status=(
-                LiteLLMCompletionResponsesConfig._responses_status_for_choice(choices[0]) if choices else "incomplete"
+                LiteLLMCompletionResponsesConfig.responses_status_for_choice(choices[0]) if choices else "incomplete"
             ),
             text=echoed.get("text") or {},
             truncation=echoed.get("truncation"),
@@ -4670,12 +4647,7 @@ class LiteLLMCompletionResponsesConfig:
                         GenericResponseOutputItem(
                             type="reasoning",
                             id=mint_reasoning_item_id(),
-                            status=LiteLLMCompletionResponsesConfig.output_item_status(
-                                choice,
-                                bool(message.content)
-                                or openai_chat_refusal_text(message) is not None
-                                or LiteLLMCompletionResponsesConfig.ends_on_a_pending_web_search(message),
-                            ),
+                            status=LiteLLMCompletionResponsesConfig.responses_status_for_choice(choice),
                             role="assistant",
                             content=[
                                 OutputText(
@@ -4745,12 +4717,6 @@ class LiteLLMCompletionResponsesConfig:
             reasoning.model_copy(
                 update={
                     "id": reasoning.id if index == first_run else mint_reasoning_item_id(),
-                    "status": LiteLLMCompletionResponsesConfig.output_item_status(
-                        choices[0],
-                        index < len(runs) - 1
-                        or parts_after_last_thinking
-                        or LiteLLMCompletionResponsesConfig.ends_on_a_pending_web_search(chat_message),
-                    ),
                     "content": [
                         OutputText(type="output_text", text=text, annotations=[])
                         for text in ("".join(str(block.get("thinking") or "") for block in run),)
@@ -4904,9 +4870,7 @@ class LiteLLMCompletionResponsesConfig:
                     GenericResponseOutputItem(
                         type="message",
                         id=f"msg_{uuid.uuid4()}",
-                        status=LiteLLMCompletionResponsesConfig.output_item_status(
-                            choice, LiteLLMCompletionResponsesConfig.ends_on_a_pending_web_search(choice.message)
-                        ),
+                        status=LiteLLMCompletionResponsesConfig.responses_status_for_choice(choice),
                         role=choice.message.role,
                         content=list(content),
                     )
