@@ -74,7 +74,7 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
         Permission.MCP_SERVER_LIMITS_UPDATE: PermissionInfo("Change a server's rate and concurrency limits"),
         Permission.MCP_SERVER_METADATA_UPDATE: PermissionInfo("Change a server's description, logo and tool labels"),
         Permission.MCP_SERVER_CONNECTION_UPDATE: PermissionInfo(
-            "Change where a server connects, how it signs in and who can use it", trusted=True
+            "Change a server's allowed tools, instructions, timeout and protocol settings", trusted=True
         ),
         Permission.MCP_SERVER_CREATE: PermissionInfo(
             "Add and import remote servers, and test any address the gateway can reach", trusted=True

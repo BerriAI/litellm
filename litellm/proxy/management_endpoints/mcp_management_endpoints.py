@@ -3585,7 +3585,11 @@ if MCP_AVAILABLE:
         status_code=status.HTTP_202_ACCEPTED,
     )
     @management_endpoint_wrapper
-    @role_route(Permission.MCP_SERVER_LIMITS_UPDATE, Permission.MCP_SERVER_METADATA_UPDATE)
+    @role_route(
+        Permission.MCP_SERVER_LIMITS_UPDATE,
+        Permission.MCP_SERVER_METADATA_UPDATE,
+        Permission.MCP_SERVER_CONNECTION_UPDATE,
+    )
     async def edit_mcp_server(
         payload: UpdateMCPServerRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -3610,6 +3614,7 @@ if MCP_AVAILABLE:
             "Database not connected. Connect a database to your proxy - https://docs.litellm.ai/docs/simple_proxy#managing-auth---virtual-keys"
         )
 
+        sent_fields: Final = frozenset(payload.fields_set())  # a role is judged on these, as sent
         _drop_echoed_issuer(payload)
         payload_fields_set: Final = set(payload.fields_set())
 
@@ -3620,7 +3625,7 @@ if MCP_AVAILABLE:
         by_role: Final = await prepare_role_edit(
             prisma_client,
             payload,
-            frozenset(payload_fields_set),
+            sent_fields,
             user_api_key_dict,
             lambda server: _info_read(server, user_api_key_dict),
         )
