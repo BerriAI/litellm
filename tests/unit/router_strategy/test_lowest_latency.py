@@ -1816,6 +1816,26 @@ async def test_speech_clip_the_caller_hung_up_on_counts_its_request_but_not_its_
     assert sum(minute["rpm"] for minute in recorded.values() if isinstance(minute, dict)) == 2
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_response_cache_hit_adds_no_latency_sample_and_no_deployment_usage(sync_mode: bool) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestLatencyLoggingHandler(router_cache=cache)
+    model_group: Final = "cached-chat"
+    kwargs: Final = {"litellm_params": {"metadata": {"model_group": model_group}, "model_info": {"id": DEPLOYMENT_ID}}}
+    provider_call: Final = (kwargs, _chat_response(completion_tokens=5), 0.0, 2.0)
+    cache_hit: Final = ({**kwargs, "cache_hit": True}, _chat_response(completion_tokens=5), 0.0, 0.001)
+    for logged in (provider_call, cache_hit, cache_hit):
+        if sync_mode:
+            handler.log_success_event(*logged)
+        else:
+            await handler.async_log_success_event(*logged)
+
+    recorded: Final = cache.get_cache(key=f"{model_group}_map")[DEPLOYMENT_ID]
+    assert recorded["latency_normalized"] == [pytest.approx(2.0 / 5)]
+    assert [minute for minute in recorded.values() if isinstance(minute, dict)] == [{"tpm": 15, "rpm": 1}]
+
+
 CAPPED_GROUP: Final = "capped-latency-group"
 FAST_CAPPED_ID: Final = "fast-capped"
 SLOW_SPARE_ID: Final = "slow-spare"
