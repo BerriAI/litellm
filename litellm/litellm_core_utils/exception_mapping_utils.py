@@ -346,7 +346,7 @@ _IMAGE_CALL_TYPES: Final = frozenset(
         CallTypes.aimage_edit.value,
     }
 )
-_IMAGE_MODERATION_PROVIDERS: Final = frozenset({"openai", "azure"})
+_IMAGE_MODERATION_PROVIDERS: Final = frozenset({"openai", "azure", "azure_ai"})
 
 
 def _image_moderation_blocked(

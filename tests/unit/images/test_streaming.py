@@ -22,6 +22,7 @@ MODEL: Final = "openai/gpt-image-1"
 API_BASE: Final = "https://openai.test/v1"
 AZURE_API_BASE: Final = "https://azure.test"
 AZURE_API_VERSION: Final = "2025-04-01-preview"
+AZURE_AI_API_BASE: Final = "https://unit-test.services.ai.azure.com"
 PNG: Final = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 FINAL_IMAGE: Final = "RklOQUw="
 USAGE: Final = {
@@ -46,6 +47,11 @@ ROUTES: Final = {
         f"{AZURE_API_BASE}/openai/deployments/gpt-image-1-mini/images/generations?api-version={AZURE_API_VERSION}",
         "image_generation",
         {"model": "azure/gpt-image-1-mini", "api_base": AZURE_API_BASE, "api_version": AZURE_API_VERSION},
+    ),
+    "azure_ai_generation": _Route(
+        f"{AZURE_AI_API_BASE}/openai/deployments/gpt-image-2/images/generations?api-version={AZURE_API_VERSION}",
+        "image_generation",
+        {"model": "azure_ai/gpt-image-2", "api_base": AZURE_AI_API_BASE, "api_version": AZURE_API_VERSION},
     ),
 }
 KINDS: Final = tuple(ROUTES)
