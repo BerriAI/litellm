@@ -1,5 +1,7 @@
-from collections.abc import Iterator, MutableMapping
+from collections.abc import Iterator, Mapping, MutableMapping
 from typing import Final, Protocol, cast
+
+from pydantic import TypeAdapter
 
 from litellm.types.llms.base import HiddenParams
 
@@ -75,6 +77,27 @@ def _as_hidden_params_mapping(hidden_params: object | None) -> MutableMapping[st
 def get_hidden_params(obj: object) -> MutableMapping[str, object] | None:
     hidden_params: Final[object | None] = _get_hidden_params_storage(obj)
     return _as_hidden_params_mapping(hidden_params)
+
+
+_PROVIDER_HEADERS: Final = TypeAdapter(Mapping[str, object])
+_FIREWORKS_ROUTER_HEADER_PREFIX: Final = "llm_provider-x-firerouter-"
+
+
+def fireworks_provider_headers(obj: object) -> Mapping[str, object]:
+    """The FireRouter response headers a translated route keeps from the response it was translated from."""
+    headers: Final = (get_hidden_params(obj) or {}).get("additional_headers")
+    if not isinstance(headers, Mapping):
+        return {}
+    return {
+        name: value
+        for name, value in _PROVIDER_HEADERS.validate_python(headers).items()
+        if name.startswith(_FIREWORKS_ROUTER_HEADER_PREFIX)
+    }
+
+
+def fireworks_provider_headers_hidden_params(obj: object) -> Mapping[str, object]:
+    headers: Final = fireworks_provider_headers(obj)
+    return {"additional_headers": headers} if headers else {}
 
 
 def served_from_cache(obj: object) -> bool:

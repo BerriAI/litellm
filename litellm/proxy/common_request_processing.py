@@ -85,6 +85,7 @@ from litellm.litellm_core_utils.dd_tracing import NullTracer, tracer
 from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
+from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -1872,6 +1873,17 @@ def _get_cost_breakdown_from_logging_obj(
     )
 
 
+_ANTHROPIC_MESSAGES_CALL_TYPES: Final = frozenset({"anthropic_messages", "aanthropic_messages"})
+
+
+def _bridged_provider_headers(response: object, logging_obj: LiteLLMLoggingObj) -> Mapping[str, object]:
+    if not isinstance(response, dict):
+        return {}
+    if logging_obj.call_type in _ANTHROPIC_MESSAGES_CALL_TYPES:
+        return fireworks_provider_headers(logging_obj.bridged_model_response)
+    return logging_obj.bridged_provider_headers or {}
+
+
 def _header_value(value: float | None) -> str | None:
     return str(value) if value is not None else None
 
@@ -3363,7 +3375,10 @@ class ProxyBaseLLMRequestProcessing:
                         verbose_proxy_logger.exception("Error in orphaned streaming async logging: %s", e)
 
         hidden_params = get_hidden_params_dict(response)  # get any updated response headers
-        additional_headers = hidden_params.get("additional_headers", {}) or {}
+        additional_headers = {
+            **_bridged_provider_headers(response, logging_obj),
+            **(hidden_params.get("additional_headers", {}) or {}),
+        }
 
         recover_response_cost: Final = not response_cost and hidden_params.get("response_cost") is None
         computed_cost_for_headers: Final = (

@@ -1456,10 +1456,12 @@ class AnthropicSSEStream(AsyncIterator[bytes]):
     collected chunks, messages, and model; a bare async generator would hide them.
     """
 
-    def __init__(self, anthropic_wrapper: AnthropicStreamWrapper) -> None:
+    def __init__(
+        self, anthropic_wrapper: AnthropicStreamWrapper, bridged_hidden_params: Mapping[str, object] | None = None
+    ) -> None:
         self._anthropic_wrapper = anthropic_wrapper
         self._byte_stream: Final[AsyncIterator[bytes]] = anthropic_wrapper.async_anthropic_sse_wrapper()
-        self._hidden_params: dict[str, object] = {}
+        self._hidden_params: dict[str, object] = dict(bridged_hidden_params or {})  # mutable-ok: the proxy tags it
 
     @property
     def chunks(self) -> "list[ModelResponseStream] | None":
