@@ -14,6 +14,9 @@ Pins covered:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final, NoReturn
 from unittest.mock import AsyncMock, MagicMock
@@ -681,6 +684,88 @@ async def test_run_background_health_check_runs_one_cycle_then_cancels(monkeypat
         "unhealthy_count": 1,
         "sleep_invoked": True,
     }
+
+
+class _DatabaseWhereAnotherPodHoldsTheHealthCheck:
+    """Postgres as a pod sees it when another pod already claimed this interval and saved its verdict."""
+
+    def __init__(self, saved_checks: list[dict[str, object]]) -> None:
+        self.saved_checks = saved_checks
+        self.db = self
+
+    @asynccontextmanager
+    async def tx(self, timeout: timedelta) -> AsyncIterator[_DatabaseWhereAnotherPodHoldsTheHealthCheck]:
+        yield self
+
+    async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
+        if "pg_try_advisory_xact_lock" in sql:
+            return [{"locked": False}]
+        return self.saved_checks if "LiteLLM_HealthCheckTable" in sql else []
+
+    async def execute_raw(self, sql: str, *args: object) -> int:
+        return 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [None, True], ids=["setting-left-out", "setting-on"])
+async def test_background_health_check_without_redis_reuses_the_verdict_another_pod_saved_instead_of_probing(
+    monkeypatch: pytest.MonkeyPatch, configured: bool | None
+) -> None:
+    checked_at: Final = datetime.now(timezone.utc) - timedelta(seconds=30)
+    database: Final = _DatabaseWhereAnotherPodHoldsTheHealthCheck(
+        [
+            {
+                "health_check_id": "check-1",
+                "model_name": "image",
+                "model_id": "image-1",
+                "status": "healthy",
+                "checked_at": checked_at,
+                "created_at": checked_at,
+                "updated_at": checked_at,
+            }
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "health_check_interval", 60)
+    monkeypatch.setattr(proxy_server, "health_check_concurrency", 1)
+    monkeypatch.setattr(proxy_server, "health_check_details", True)
+    monkeypatch.setattr(proxy_server, "use_shared_health_check", configured)
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    monkeypatch.setattr(proxy_server, "background_health_check_loop_active", False)
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_model_list",
+        [
+            {
+                "model_name": "image",
+                "litellm_params": {"model": "gemini/image-model"},
+                "model_info": {"id": "image-1", "mode": "image_generation"},
+            }
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "health_check_results", {"healthy_endpoints": [], "unhealthy_endpoints": []})
+    probes: Final[list[object]] = []
+
+    async def _paid_probe(*args: object, **_kwargs: object) -> tuple[list[object], list[object], dict[str, object]]:
+        probes.append(args)
+        return [], [], {}
+
+    monkeypatch.setattr(proxy_server, "_run_direct_health_check_with_instrumentation", _paid_probe)
+
+    async def _stop_sleep(_seconds: float) -> NoReturn:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(proxy_server.asyncio, "sleep", _stop_sleep)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert probes == []
+    assert proxy_server.health_check_results["healthy_endpoints"] == [
+        {"model": "gemini/image-model", "model_id": "image-1"}
+    ]
+    assert proxy_server.health_check_results["unhealthy_endpoints"] == []
 
 
 @pytest.mark.asyncio

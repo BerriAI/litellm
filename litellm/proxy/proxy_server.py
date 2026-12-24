@@ -276,6 +276,7 @@ if TYPE_CHECKING:
 
     from litellm.integrations.opentelemetry import OpenTelemetry
     from litellm.proxy.common_utils.key_expiry_alert_manager import KeyExpiryAlertManager
+    from litellm.proxy.db.postgres_shared_health_check import PostgresSharedHealthCheck
     from litellm.proxy.health_check_utils.shared_health_check_manager import SharedHealthCheckManager
     from litellm.proxy.hooks.mcp_semantic_filter.hook import SemanticToolFilterConfig
     from litellm.types.proxy.model_listing import ModelInfoResponse
@@ -4448,10 +4449,10 @@ _UNEXPECTED_KWARG: Final = re.compile(r"unexpected keyword argument '(?P<name>[^
 
 
 async def _run_direct_health_check_with_instrumentation(
-    model_list: list,
+    model_list: Sequence[Mapping[str, object]],
     details: bool | None,
     max_concurrency: int | None,
-    instrumentation_context: dict,
+    instrumentation_context: Mapping[str, object],
 ):
     """Call ``perform_health_check``, dropping exactly the optional kwarg each TypeError names.
 
@@ -4548,6 +4549,36 @@ def _schedule_background_health_check_db_save(
     )
     save_job: Final = traced_background_job("health_check_db_save", _window_gated_health_check_db_save)
     asyncio.create_task(save_job(save, pod_lock_manager, lock_ttl))
+
+
+def shared_health_checks_enabled() -> bool:
+    return use_shared_health_check is not False
+
+
+def _postgres_shared_health_check() -> "PostgresSharedHealthCheck":
+    from litellm.proxy.db.postgres_shared_health_check import PostgresSharedHealthCheck
+
+    return PostgresSharedHealthCheck(_health_check_interval_seconds)
+
+
+def _health_check_interval_seconds() -> float:
+    if isinstance(health_check_interval, (int, float)) and health_check_interval > 0:
+        return float(health_check_interval)
+    return DEFAULT_HEALTH_CHECK_INTERVAL
+
+
+async def _save_shared_health_check(
+    db: PrismaClient,
+    model_list: Sequence[Mapping[str, object]],
+    healthy: Sequence[Mapping[str, object]],
+    unhealthy: Sequence[Mapping[str, object]],
+    checked_by: str,
+) -> bool:
+    from litellm.proxy.health_endpoints._health_endpoints import save_background_health_checks_to_db
+
+    return await save_background_health_checks_to_db(
+        db, list(model_list), healthy, unhealthy, time.time(), checked_by=checked_by
+    )
 
 
 def _get_endpoint_exception_status(endpoint: dict, exceptions: dict[str, object]) -> int:
@@ -4720,7 +4751,7 @@ async def _run_background_health_check():
 
     # Initialize shared health check manager if Redis is available and feature is enabled
     shared_health_manager = None
-    if use_shared_health_check and redis_usage_cache is not None:
+    if shared_health_checks_enabled() and redis_usage_cache is not None:
         from litellm.proxy.health_check_utils.shared_health_check_manager import (
             SharedHealthCheckManager,
         )
@@ -4731,6 +4762,11 @@ async def _run_background_health_check():
             lock_ttl=DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL,
         )
         verbose_proxy_logger.info("Initialized shared health check manager")
+    postgres_shared_health_check: Final = (
+        _postgres_shared_health_check()
+        if shared_health_checks_enabled() and shared_health_manager is None and prisma_client is not None
+        else None
+    )
 
     while True:
         background_health_check_cycle_seq += 1
@@ -4820,6 +4856,24 @@ async def _run_background_health_check():
                     health_check_concurrency,
                     instrumentation_context,
                 )
+        elif postgres_shared_health_check is not None and prisma_client is not None:
+            shared_outcome = await postgres_shared_health_check.run_cycle(
+                prisma_client,
+                _llm_model_list,
+                details=bool(details_bool),
+                probe=partial(
+                    _run_direct_health_check_with_instrumentation,
+                    _llm_model_list,
+                    details_bool,
+                    health_check_concurrency,
+                    instrumentation_context,
+                ),
+                save=partial(_save_shared_health_check, prisma_client, _llm_model_list),
+            )
+            if shared_outcome is None:
+                await asyncio.sleep(health_check_interval)
+                continue
+            healthy_endpoints, unhealthy_endpoints, _exceptions_by_model_id = shared_outcome
         else:
             (
                 healthy_endpoints,
@@ -4861,16 +4915,16 @@ async def _run_background_health_check():
                 health_check_interval,
             )
 
-        # Save background health checks to database (non-blocking)
-        _schedule_background_health_check_db_save(
-            prisma_client,
-            shared_health_manager,
-            _llm_model_list,
-            healthy_endpoints,
-            unhealthy_endpoints,
-            pod_lock_manager=proxy_logging_obj.db_spend_update_writer.pod_lock_manager,
-            lock_ttl=health_check_interval,
-        )
+        if postgres_shared_health_check is None:
+            _schedule_background_health_check_db_save(
+                prisma_client,
+                shared_health_manager,
+                _llm_model_list,
+                healthy_endpoints,
+                unhealthy_endpoints,
+                pod_lock_manager=proxy_logging_obj.db_spend_update_writer.pod_lock_manager,
+                lock_ttl=health_check_interval,
+            )
 
         # Write health state to router cache for health-check-driven routing
         _write_health_state_to_router_cache(list(routing_healthy), list(routing_unhealthy), _exceptions_by_model_id)
@@ -8212,7 +8266,7 @@ class ProxyConfig:
             # Enable background health checks
             use_background_health_checks = general_settings.get("background_health_checks", False)
             # Enable shared health check state across pods (requires Redis)
-            use_shared_health_check = general_settings.get("use_shared_health_check", False)
+            use_shared_health_check = general_settings.get("use_shared_health_check", True)
             health_check_interval = general_settings.get("health_check_interval", DEFAULT_HEALTH_CHECK_INTERVAL)
             health_check_concurrency = general_settings.get("health_check_concurrency", None)
             health_check_details = general_settings.get("health_check_details", True)

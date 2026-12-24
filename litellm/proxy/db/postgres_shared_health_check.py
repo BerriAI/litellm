@@ -1,0 +1,139 @@
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING, Final, TypeAlias
+
+from litellm._logging import verbose_proxy_logger
+from litellm.constants import DEFAULT_SHARED_HEALTH_CHECK_TTL
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.proxy.db.health_check_latest import LatestHealthCheckRow, query_latest_health_checks
+from litellm.proxy.db.scheduled_job_runs import IntervalSchedule, JobResult, ScheduledJob, ScheduledJobRunner
+from litellm.proxy.health_check import clean_endpoint_data
+
+if TYPE_CHECKING:
+    from litellm.proxy.utils import PrismaClient
+
+BACKGROUND_HEALTH_CHECK_JOB_NAME: Final = "background_health_check"
+_STABLE_STATUS_REWRITE_SECONDS: Final = 3600
+
+Endpoints: TypeAlias = list[Mapping[str, object]]
+HealthCheckOutcome: TypeAlias = tuple[Endpoints, Endpoints, dict[str, object]]
+Probe: TypeAlias = Callable[[], Awaitable[HealthCheckOutcome]]
+Save: TypeAlias = Callable[[Endpoints, Endpoints, str], Awaitable[bool]]
+
+
+def _deployment_id(deployment: Mapping[str, object]) -> str | None:
+    info: Final = as_str_mapping(deployment.get("model_info"))
+    model_id: Final = info.get("id") if info is not None else None
+    return str(model_id) if model_id else None
+
+
+def _exception_status(row: LatestHealthCheckRow) -> int:
+    status: Final = row.details.get("exception_status") if isinstance(row.details, dict) else None
+    return status if isinstance(status, int) else 500
+
+
+def endpoints_from_latest_checks(
+    model_list: Sequence[Mapping[str, object]],
+    rows: Sequence[LatestHealthCheckRow],
+    *,
+    details: bool,
+    not_before: datetime,
+) -> tuple[Endpoints, Endpoints]:
+    """
+    Rebuild this pod's healthy and unhealthy endpoints from the newest saved check of each deployment.
+
+    A deployment whose newest check is older than not_before, or that was never checked, is left out of both lists,
+    so a pod never routes on a verdict the fleet has stopped refreshing.
+    """
+    newest: Final[Mapping[str, LatestHealthCheckRow]] = {
+        row.model_id: row
+        for row in sorted(rows, key=lambda row: row.checked_at)
+        if row.model_id and row.checked_at >= not_before
+    }
+    healthy: Final[Endpoints] = []
+    unhealthy: Final[Endpoints] = []
+    for deployment in model_list:
+        model_id = _deployment_id(deployment)
+        row = newest.get(model_id) if model_id else None
+        params = as_str_mapping(deployment.get("litellm_params"))
+        if model_id is None or row is None or params is None:
+            continue
+        endpoint = {
+            **clean_endpoint_data(params, details),
+            "model_id": model_id,
+        }
+        if row.status == "healthy":
+            healthy.append(endpoint)
+        else:
+            unhealthy.append({**endpoint, "error": row.error_message, "exception_status": _exception_status(row)})
+    return healthy, unhealthy
+
+
+class PostgresSharedHealthCheck:
+    """
+    Runs the background health check on one pod per interval, fleet-wide, using Postgres alone.
+
+    Every pod ticks the same lease-based scheduled job. The pod that claims an occurrence probes the deployments and
+    saves the verdicts to LiteLLM_HealthCheckTable before the run is marked finished. Every other pod reads those
+    verdicts back instead of probing.
+    """
+
+    def __init__(self, interval_seconds: Callable[[], float]) -> None:
+        self._interval_seconds = interval_seconds
+        self._save: Save | None = None
+        self._probe: Probe | None = None
+        self._outcome: HealthCheckOutcome | None = None
+        self._runner = ScheduledJobRunner(
+            ScheduledJob(
+                name=BACKGROUND_HEALTH_CHECK_JOB_NAME,
+                lock_group=BACKGROUND_HEALTH_CHECK_JOB_NAME,
+                schedule=lambda: IntervalSchedule(seconds=self._interval_seconds()),
+                lease=lambda: timedelta(seconds=max(self._interval_seconds(), DEFAULT_SHARED_HEALTH_CHECK_TTL)),
+                run=self._probe_and_save,
+            )
+        )
+
+    @property
+    def worker_id(self) -> str:
+        return self._runner.worker_id
+
+    async def _probe_and_save(self, _prisma_client: "PrismaClient") -> JobResult:
+        if self._probe is None or self._save is None:
+            return "FAILED"
+        healthy, unhealthy, exceptions = await self._probe()
+        self._outcome = (healthy, unhealthy, exceptions)
+        saved: Final = await self._save(healthy, unhealthy, self.worker_id)
+        return "SUCCEEDED" if saved else "FAILED"
+
+    async def run_cycle(
+        self,
+        prisma_client: "PrismaClient",
+        model_list: Sequence[Mapping[str, object]],
+        *,
+        details: bool,
+        probe: Probe,
+        save: Save,
+    ) -> HealthCheckOutcome | None:
+        """
+        This cycle's results: probed here when this pod claimed the occurrence, otherwise read from Postgres.
+
+        None means the saved verdicts could not be read, and the caller keeps what it already has. It never probes
+        in that case, since a database outage would otherwise make every pod probe at once.
+        """
+        self._probe, self._save, self._outcome = probe, save, None
+        try:
+            await self._runner.tick(prisma_client)
+        finally:
+            self._probe, self._save = None, None
+        if self._outcome is not None:
+            return self._outcome
+        try:
+            rows: Final = await query_latest_health_checks(prisma_client)
+        except Exception as e:  # noqa: BLE001 - the next cycle reads again
+            verbose_proxy_logger.warning("Could not read shared health check results from Postgres: %s", e)
+            return None
+        max_age: Final = timedelta(seconds=_STABLE_STATUS_REWRITE_SECONDS + 2 * self._interval_seconds())
+        healthy, unhealthy = endpoints_from_latest_checks(
+            model_list, rows, details=details, not_before=datetime.now(timezone.utc) - max_age
+        )
+        return healthy, unhealthy, {}

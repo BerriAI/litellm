@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypedDict
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, TypeAdapter
-from typing_extensions import ReadOnly
+from typing_extensions import NotRequired, ReadOnly
 
 import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger
@@ -958,6 +958,8 @@ def _aggregate_health_check_results(
                     "error_message": None,
                 }
             model_results[key]["unhealthy_count"] += 1
+            if "exception_status" not in model_results[key] and isinstance(endpoint.get("exception_status"), int):
+                model_results[key]["exception_status"] = endpoint["exception_status"]
             # Use the first error message encountered
             if not model_results[key]["error_message"] and error_message:
                 model_results[key]["error_message"] = str(error_message)[:500]
@@ -973,6 +975,13 @@ class _AggregatedHealthResult(TypedDict):
     healthy_count: ReadOnly[int]
     unhealthy_count: ReadOnly[int]
     error_message: ReadOnly[str | None]
+    exception_status: NotRequired[ReadOnly[object]]
+
+
+def _exception_status_details(result: _AggregatedHealthResult) -> Mapping[str, object] | None:
+    """The failing probe's HTTP status, which pods sharing results through Postgres read back."""
+    exception_status: Final = result.get("exception_status")
+    return {"exception_status": exception_status} if isinstance(exception_status, int) else None
 
 
 def _new_health_status(result: _AggregatedHealthResult) -> str:
@@ -1045,7 +1054,7 @@ async def _save_health_check_results_if_changed(
             unhealthy_count=result["unhealthy_count"],
             error_message=result["error_message"],
             response_time_ms=(time.time() - start_time) * 1000,
-            details=None,
+            details=_exception_status_details(result),
             checked_by=checked_by,
         )
         for result in to_write
@@ -1910,9 +1919,9 @@ async def shared_health_check_status_endpoint(
 
     Returns information about Redis connectivity, lock status, and cache status.
     """
-    from litellm.proxy.proxy_server import redis_usage_cache, use_shared_health_check
+    from litellm.proxy.proxy_server import prisma_client, redis_usage_cache, shared_health_checks_enabled
 
-    if not use_shared_health_check:
+    if not shared_health_checks_enabled():
         return {
             "shared_health_check_enabled": False,
             "message": "Shared health check is not enabled",
@@ -1922,7 +1931,12 @@ async def shared_health_check_status_endpoint(
         return {
             "shared_health_check_enabled": True,
             "redis_available": False,
-            "message": "Redis is not configured",
+            "coordinated_by": "postgres" if prisma_client is not None else None,
+            "message": (
+                "Redis is not configured, pods share health checks through Postgres"
+                if prisma_client is not None
+                else "Neither Redis nor a database is configured, each pod runs its own health checks"
+            ),
         }
 
     try:
