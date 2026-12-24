@@ -649,7 +649,7 @@ async def test_lmi_failed_generation_raises_after_the_chunks_before_it(
     assert exc_info.value.message == message
 
 
-_ECHOED_SECRETS: Final = "fetch https://f.example/d?api_key='sk-q1'&x-api-key=sk-q2 with key=\"sk-q3\" in us-east-1"
+_ECHOED_SECRETS: Final = "fetch https://f.example/d?api_key='SECRETVALUE1'&x-api-key=SECRETVALUE2 with key=\"SECRETVALUE3\" in us-east-1"
 
 
 @pytest.mark.asyncio
@@ -703,7 +703,7 @@ async def test_a_streamed_error_masks_echoed_key_values_and_keeps_the_rest(
     assert _text(await anext(stream), is_messages_api) == "Hél"
     with pytest.raises(SagemakerError) as exc_info:
         await anext(stream)
-    assert "sk-q" not in exc_info.value.message
+    assert "SECRETVALUE" not in exc_info.value.message
     assert "in us-east-1" in exc_info.value.message
 
 
@@ -919,23 +919,23 @@ def _model_error_body(original_status: int) -> Mapping[str, object]:
             404,
         ),
         (_masked(_sagemaker_http_error(530, "InternalDependencyException", {"Message": "dependency failed"})), 500),
-        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(530))), 500),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(530))), 424),
         (_sagemaker_client_error("InternalDependencyException", 530), 500),
         (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(422))), 422),
-        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(503))), 503),
-        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(0))), 500),
-        (_masked(_sagemaker_http_error(424, "ModelError", {"Message": "Received error from primary"})), 500),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(503))), 424),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(0))), 424),
+        (_masked(_sagemaker_http_error(424, "ModelError", {"Message": "Received error from primary"})),424),
         (_sagemaker_client_error("ThrottlingException", 400), 429),
         (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=422), 422),
-        (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=500), 500),
-        (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=0), 500),
-        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(401))), 400),
-        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(404))), 400),
-        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(409))), 400),
+        (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=500), 424),
+        (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=0), 424),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(401))), 424),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(404))), 424),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(409))), 424),
         (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(429))), 429),
-        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(499))), 400),
-        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(424))), 400),
-        (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=424), 400),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(499))), 424),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(424))), 424),
+        (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=424), 424),
         (
             _masked(
                 _sagemaker_http_error(
@@ -957,10 +957,10 @@ def _model_error_body(original_status: int) -> Mapping[str, object]:
             ),
             503,
         ),
-        (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=404), 400),
+        (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=404), 424),
     ],
 )
-def test_throttles_answer_429_and_model_errors_answer_the_containers_status(error, expected_status):
+def test_throttles_answer_429_and_a_container_keeps_only_its_request_errors_status(error, expected_status):
     assert client_error_details(error)[0] == expected_status
 
 
@@ -984,13 +984,13 @@ def test_an_embedding_error_masks_a_key_value_and_keeps_the_rest_of_the_message(
             "Error": {"Code": "ModelError", "Message": "Received client error (400) from primary"},
             "ResponseMetadata": {"HTTPStatusCode": 424},
             "OriginalStatusCode": 400,
-            "OriginalMessage": "could not fetch https://files.example/doc?key=sk-secret-123 in us-east-1",
+            "OriginalMessage": "could not fetch https://files.example/doc?key=SECRETVALUE in us-east-1",
         },
         "InvokeEndpoint",
     )
     status, message = client_error_details(error)
     assert status == 400
-    assert "sk-secret-123" not in message
+    assert "SECRETVALUE" not in message
     assert message.startswith("could not fetch https://files.example/doc?key=")
     assert message.endswith(" in us-east-1")
 

@@ -249,12 +249,8 @@ def _container_status(original_status_code: int | None) -> int:
     match original_status_code:
         case int() if original_status_code in _CONTAINER_CLIENT_STATUSES_KEPT:
             return original_status_code
-        case int() if httpx.codes.is_client_error(original_status_code):
-            return 400
-        case int() if _is_http_error(original_status_code):
-            return original_status_code
         case _:
-            return 500
+            return httpx.codes.FAILED_DEPENDENCY
 
 
 _INFERENCE_COMPONENT_WITHOUT_CAPACITY: Final = "Inference Component has no capacity to process this request"

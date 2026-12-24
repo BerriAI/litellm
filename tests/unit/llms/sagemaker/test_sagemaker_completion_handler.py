@@ -831,7 +831,7 @@ def _sagemaker_error_response(status: int, error_type: str, body: Mapping[str, o
             424,
             "ModelError",
             {"Message": "Received server error (500) from primary", "OriginalStatusCode": 500},
-            (litellm.ServiceUnavailableError, litellm.InternalServerError),
+            litellm.BadRequestError,
         ),
         (
             424,
@@ -875,8 +875,8 @@ async def test_completion_sagemaker_error_statuses_keep_their_retry_and_failover
 @pytest.mark.usefixtures("httpx_transport")
 @pytest.mark.usefixtures("fake_provider_credentials")
 @pytest.mark.parametrize("provider", ["sagemaker", "sagemaker_chat"])
-@pytest.mark.parametrize("container_status", [401, 404, 409, 424])
-async def test_a_containers_own_client_error_keeps_its_only_deployment_in_rotation(
+@pytest.mark.parametrize("container_status", [0, 401, 404, 409, 424, 500, 503])
+async def test_a_request_the_container_fails_keeps_its_only_deployment_in_rotation(
     respx_mock: respx.MockRouter, provider: str, container_status: int
 ) -> None:
     route: Final = respx_mock.post(url__startswith=_ENDPOINT_URL).mock(
@@ -903,7 +903,7 @@ async def test_a_containers_own_client_error_keeps_its_only_deployment_in_rotati
     for _ in range(2):
         with pytest.raises(litellm.BadRequestError) as exc_info:
             await router.acompletion(model="sm", messages=[{"role": "user", "content": "hi"}])
-        assert exc_info.value.status_code == 400
+        assert exc_info.value.status_code == 424
         assert "the container refused this request" in exc_info.value.message
 
     assert route.call_count == 2
@@ -979,8 +979,8 @@ async def test_a_key_in_the_models_message_is_masked_without_losing_the_containe
             {
                 "Message": "Received client error (422) from primary",
                 "OriginalStatusCode": 422,
-                "OriginalMessage": '{"error":"could not fetch https://files.example/doc?key=sk-secret-1'
-                "&api_key=sk-secret-2&x-api-key=sk-secret-3 and API_KEY='sk-secret-4' in us-east-1\"}",
+                "OriginalMessage": '{"error":"could not fetch https://files.example/doc?key=SECRETVALUE1'
+                "&api_key=SECRETVALUE2&x-api-key=SECRETVALUE3 and API_KEY='SECRETVALUE4' in us-east-1\"}",
             },
         )
     )
@@ -992,7 +992,7 @@ async def test_a_key_in_the_models_message_is_masked_without_losing_the_containe
     assert "could not fetch https://files.example/doc?key=" in exc_info.value.message
     assert "&api_key=" in exc_info.value.message
     assert " in us-east-1" in exc_info.value.message
-    assert "sk-secret" not in exc_info.value.message
+    assert "SECRETVALUE" not in exc_info.value.message
 
 
 async def _drain_stream(request: Mapping[str, object], sync_mode: bool) -> None:
