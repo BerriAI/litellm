@@ -570,6 +570,7 @@ describe("MCPServerEdit (auth type switch)", () => {
     expect(payload.token_exchange_endpoint).toBe("https://idp.example.com/oauth2/token");
     expect(payload.audience).toBe("api://existing-resource");
     expect(payload.subject_token_type).toBe("urn:ietf:params:oauth:token-type:saml2");
+    expect(payload.preserve_explicit_oauth_settings).toBe(true);
   });
 
   it("clears the shared leg-1 endpoint and audience when switching ID-JAG to an auth type that uses neither", async () => {
@@ -610,6 +611,7 @@ describe("MCPServerEdit (auth type switch)", () => {
     expect(payload.token_exchange_endpoint).toBeNull();
     expect(payload.audience).toBeNull();
     expect(payload.subject_token_type).toBeNull();
+    expect(payload.preserve_explicit_oauth_settings).toBeUndefined();
   });
 
   it("keeps oauth2 endpoint overrides when the auth type is unchanged", async () => {
