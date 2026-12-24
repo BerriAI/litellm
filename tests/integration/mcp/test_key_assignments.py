@@ -81,7 +81,7 @@ def _ok(pod: Gateway, path: str, body: Mapping[str, JsonValue], *, key: str | No
     return object_value(response.json())
 
 
-def _read_everywhere(pod: Gateway, key: str, caller: str | None = None) -> tuple[Mapping[str, object], ...]:
+def _read_everywhere(pod: Gateway, key: str, caller: str | None = None) -> tuple[Mapping[str, JsonValue], ...]:
     """The key as /key/info, /v2/key/info and /key/list answer it. /v2/key/info carries no permission."""
     one: Final = pod.request("GET", "/key/info", key=caller, params={"key": key})
     many: Final = _ok(pod, "/v2/key/info", {"keys": [key]}, key=caller)
