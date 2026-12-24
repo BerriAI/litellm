@@ -192,18 +192,24 @@ impl Quote<'_> {
     }
 
     /// A row with no one-hour write price bills one at twice its input rate, the premium Anthropic and Bedrock publish
-    /// for a one-hour cache write (https://platform.claude.com/docs/en/about-claude/pricing). A row that lists writes
-    /// as free, or has no input rate, borrows its write rate
+    /// for a one-hour cache write (https://platform.claude.com/docs/en/about-claude/pricing), and never below its
+    /// five-minute write rate. A row that lists writes as free, or has no input rate, borrows its write rate
     fn one_hour_write_at_twice_input(&self) -> Option<Rate> {
-        let free_write = self
+        let write = self.fallback_rate(&Meter::CACHE_WRITE);
+        let lists_writes_as_free = self
             .rate(&Meter::CACHE_WRITE)
-            .is_some_and(|write| write.fallback_from.is_none() && write.unit_price.get() == 0.0);
-        match self.rate(&Meter::TEXT_INPUT) {
-            Some(input) if !free_write => Some(Rate {
+            .is_some_and(|own| own.fallback_from.is_none() && own.unit_price.get() == 0.0);
+        let twice_input = self
+            .rate(&Meter::TEXT_INPUT)
+            .filter(|_| !lists_writes_as_free)
+            .map(|input| Rate {
                 unit_price: input.unit_price.doubled(),
                 fallback_from: Some(Meter::TEXT_INPUT),
-            }),
-            _ => self.fallback_rate(&Meter::CACHE_WRITE),
+            });
+        match (twice_input, write) {
+            (Some(twice_input), Some(write)) if write.unit_price.get() > twice_input.unit_price.get() => Some(write),
+            (Some(twice_input), _) => Some(twice_input),
+            (None, write) => write,
         }
     }
 
@@ -484,6 +490,18 @@ mod tests {
         call(),
         10,
         (0.0, Some(CACHE_WRITE))
+    )]
+    #[case::the_write_rate_when_the_input_is_free(
+        &[(INPUT, Standard, BASE, 0.0), (CACHE_WRITE, Standard, BASE, 1.25)],
+        call(),
+        10,
+        (1.25, Some(CACHE_WRITE))
+    )]
+    #[case::never_below_the_write_rate(
+        &[(INPUT, Standard, BASE, 1.0), (CACHE_WRITE, Standard, BASE, 2.5)],
+        call(),
+        10,
+        (2.5, Some(CACHE_WRITE))
     )]
     fn a_one_hour_write_without_its_own_price_bills_twice_the_input(
         #[case] rates: &[(Meter, ServiceTier, Band, f64)],

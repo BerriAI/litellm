@@ -16948,21 +16948,22 @@ _ROW_OUTPUT_RATE: Final = 5e-06
 
 @pytest.mark.parametrize("custom_llm_provider", ["anthropic", "bedrock"])
 @pytest.mark.parametrize(
-    ("listed_one_hour_rate", "billed_one_hour_rate"),
+    ("input_rate", "listed_one_hour_rate", "billed_one_hour_rate"),
     [
-        pytest.param(None, 2 * _ROW_INPUT_RATE, id="unlisted-bills-twice-the-input"),
-        pytest.param(3e-06, 3e-06, id="listed-keeps-its-own-price"),
+        pytest.param(_ROW_INPUT_RATE, None, 2 * _ROW_INPUT_RATE, id="unlisted-bills-twice-the-input"),
+        pytest.param(_ROW_INPUT_RATE, 3e-06, 3e-06, id="listed-keeps-its-own-price"),
+        pytest.param(0.0, None, _ROW_WRITE_RATE, id="free-input-bills-the-write-rate"),
     ],
 )
 def test_completion_cost_bills_a_one_hour_write_the_row_has_no_price_for_at_twice_its_input_rate(
-    custom_llm_provider: str, listed_one_hour_rate: float | None, billed_one_hour_rate: float
+    custom_llm_provider: str, input_rate: float, listed_one_hour_rate: float | None, billed_one_hour_rate: float
 ) -> None:
     model: Final = "litellm-test-claude-one-hour-write"
     row: Final = ModelInfo(
         key=model,
         litellm_provider=custom_llm_provider,
         mode="chat",
-        input_cost_per_token=_ROW_INPUT_RATE,
+        input_cost_per_token=input_rate,
         output_cost_per_token=_ROW_OUTPUT_RATE,
         cache_creation_input_token_cost=_ROW_WRITE_RATE,
         cache_creation_input_token_cost_above_1hr=listed_one_hour_rate,
@@ -16989,7 +16990,7 @@ def test_completion_cost_bills_a_one_hour_write_the_row_has_no_price_for_at_twic
     )
 
     assert cost == pytest.approx(
-        400 * _ROW_INPUT_RATE + 200 * _ROW_WRITE_RATE + 400 * billed_one_hour_rate + 100 * _ROW_OUTPUT_RATE
+        400 * input_rate + 200 * _ROW_WRITE_RATE + 400 * billed_one_hour_rate + 100 * _ROW_OUTPUT_RATE
     )
 
 

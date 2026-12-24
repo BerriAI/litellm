@@ -9667,18 +9667,18 @@ def test_register_model_over_a_builtin_row_bills_explicit_cache_hits(
     [
         pytest.param(
             {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06},
-            "cache_read_input_token_cost and cache_creation_input_token_cost",
+            "cache_read_input_token_cost and cache_creation_input_token_cost and cache_creation_input_token_cost_above_1hr",
             id="input-priced",
         ),
         pytest.param(
             {"output_cost_per_token": 5e-06},
-            "cache_read_input_token_cost and cache_creation_input_token_cost",
+            "cache_read_input_token_cost and cache_creation_input_token_cost and cache_creation_input_token_cost_above_1hr",
             id="output-only",
         ),
         pytest.param({"max_tokens": 4096}, None, id="unpriced"),
         pytest.param(
             {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06, "cache_creation_input_token_cost": 1.25e-06},
-            "cache_read_input_token_cost",
+            "cache_read_input_token_cost and cache_creation_input_token_cost_above_1hr",
             id="cache-write-priced",
         ),
         pytest.param(
@@ -9720,7 +9720,8 @@ def test_register_model_warns_when_priced_tokens_leave_the_cache_read_price_unse
             else [
                 f"register_model: model={key} has custom pricing but not in built-in cost map and no prefix/region "
                 "variant matched; cache tokens without a price of their own fall back to LiteLLM's default rate, "
-                f"usually this model's input price (0 when it has none). To price them separately, add {named_prices} "
+                "usually this model's input price and twice that for a 1-hour cache write (0 when it has none). "
+                f"To price them separately, add {named_prices} "
                 "to model_info"
             ]
         )

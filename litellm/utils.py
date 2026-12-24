@@ -4955,7 +4955,11 @@ def deployment_row_registered_alone(key: str, value: Mapping[str, object]) -> Al
     return model_cost_registration_write(None, base, value)
 
 
-_CACHE_PRICE_KEYS: Final = ("cache_read_input_token_cost", "cache_creation_input_token_cost")
+_CACHE_PRICE_KEYS: Final = (
+    "cache_read_input_token_cost",
+    "cache_creation_input_token_cost",
+    "cache_creation_input_token_cost_above_1hr",
+)
 
 
 def _prices_tokens_without_cache_read_price(value: Mapping[str, object]) -> bool:
@@ -4974,7 +4978,7 @@ def _warn_unpriced_cache(unmatched: Mapping[str, Mapping[str, object]], warning_
     for key, registration in unmatched.items():
         if _prices_tokens_without_cache_read_price(registration):
             verbose_logger.warning(
-                "register_model: model=%s has custom pricing but not in built-in cost map and no prefix/region variant matched; cache tokens without a price of their own fall back to LiteLLM's default rate, usually this model's input price (0 when it has none). To price them separately, add %s to model_info",
+                "register_model: model=%s has custom pricing but not in built-in cost map and no prefix/region variant matched; cache tokens without a price of their own fall back to LiteLLM's default rate, usually this model's input price and twice that for a 1-hour cache write (0 when it has none). To price them separately, add %s to model_info",
                 warning_display_name or key,
                 _unset_cache_prices(registration),
             )
