@@ -206,7 +206,7 @@ MUSE_PUBLISHER: Final = VertexResponsesPublisher(
     checked_params=_muse_request_params,
     fixed_fields=MappingProxyType({"store": False}),
     splits_namespaced_calls=True,
-    compact_sends_bare_model=False,
+    serves_compaction=False,
 )
 
 

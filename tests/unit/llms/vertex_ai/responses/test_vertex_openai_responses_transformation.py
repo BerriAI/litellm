@@ -314,6 +314,34 @@ def test_compact_reaches_the_publisher_compact_path_with_a_bare_model(
     assert response.object == "response.compaction"
 
 
+@pytest.mark.parametrize("location", ("us-central1", "europe-west4"))
+def test_compact_refuses_a_location_vertex_does_not_serve_unless_dropped_to_global(
+    location: str, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(f"{ENDPOINT}/compact").mock(
+        return_value=httpx.Response(
+            200, json={"id": "resp_compacted", "object": "response.compaction", "created_at": 1, "output": []}
+        )
+    )
+    with pytest.raises(litellm.UnsupportedParamsError, match="global and us"):
+        litellm.compact_responses(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs are untyped
+            model="vertex_ai/openai/gpt-6.2-sol",
+            input="Summarize our chat.",
+            vertex_project="unit-project",
+            vertex_location=location,
+        )
+    assert not route.called
+    response: Final = litellm.compact_responses(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs are untyped
+        model="vertex_ai/openai/gpt-6.2-sol",
+        input="Summarize our chat.",
+        vertex_project="unit-project",
+        vertex_location=location,
+        drop_params=True,
+    )
+    assert route.called
+    assert response.object == "response.compaction"
+
+
 @pytest.mark.parametrize(("location", "endpoint"), ((None, ENDPOINT), ("us", US_ENDPOINT)), ids=("global", "us"))
 def test_get_and_delete_address_the_stored_response_under_the_publisher_path(
     location: str | None, endpoint: str, respx_mock: respx.MockRouter

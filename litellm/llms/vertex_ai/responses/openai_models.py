@@ -107,5 +107,5 @@ OPENAI_PUBLISHER: Final = VertexResponsesPublisher(
     checked_params=_openai_request_params,
     fixed_fields=MappingProxyType({}),
     splits_namespaced_calls=False,
-    compact_sends_bare_model=True,
+    serves_compaction=True,
 )

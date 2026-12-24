@@ -174,11 +174,16 @@ class VertexAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
         litellm_params: GenericLiteLLMParams,
         headers: dict[str, str],  # mutable-ok: base API passes a dict
     ) -> tuple[str, dict[str, object]]:  # mutable-ok: base API returns a dict body
-        url, data = super().transform_compact_response_api_request(  # pyright: ignore[reportUnknownMemberType]  # untyped bags
-            model, input, response_api_optional_request_params, api_base, litellm_params, headers
+        if not self._publisher.serves_compaction:
+            return super().transform_compact_response_api_request(  # pyright: ignore[reportUnknownMemberType]  # untyped bags
+                model, input, response_api_optional_request_params, api_base, litellm_params, headers
+            )
+        checked_params: Final = self._publisher.checked_params(
+            model, response_api_optional_request_params, litellm_params
         )
-        if not self._publisher.compact_sends_bare_model:
-            return url, data
+        url, data = super().transform_compact_response_api_request(  # pyright: ignore[reportUnknownMemberType]  # untyped bags
+            model, input, dict(checked_params), api_base, litellm_params, headers
+        )
         return url, {**data, "model": self._publisher.bare_model(model)}
 
     def transform_get_response_api_request(

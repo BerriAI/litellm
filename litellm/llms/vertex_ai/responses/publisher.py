@@ -22,7 +22,7 @@ class VertexResponsesPublisher:
     checked_params: Callable[[str, Mapping[str, object], GenericLiteLLMParams], Mapping[str, object]]
     fixed_fields: Mapping[str, object]
     splits_namespaced_calls: bool
-    compact_sends_bare_model: bool
+    serves_compaction: bool
 
     @property
     def path(self) -> str:
