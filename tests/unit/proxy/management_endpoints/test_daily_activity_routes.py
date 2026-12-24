@@ -1344,11 +1344,10 @@ def test_admin_gets_team_aliases_when_unqualified_sql_cannot_see_the_team_table(
         response: Final = client.get("/team/daily/activity/aggregated", params=_DATE_PARAMS)
 
     assert response.status_code == 200, response.text
-    aliases: Final = {
-        team_id: entity["metadata"]
-        for result in response.json()["results"]
-        for team_id, entity in result["breakdown"]["entities"].items()
-    }
+    entities: Final = chain.from_iterable(
+        result["breakdown"]["entities"].items() for result in response.json()["results"]
+    )
+    aliases: Final = {team_id: entity["metadata"] for team_id, entity in entities}
     assert aliases == {"team-a": {"team_alias": "Team A"}, "team-b": {"team_alias": None}}, response.text
 
 
