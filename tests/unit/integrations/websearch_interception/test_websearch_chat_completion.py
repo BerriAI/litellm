@@ -746,3 +746,42 @@ async def test_a_search_call_without_a_query_runs_no_search_and_says_so(perplexi
     assert tool_results["call_without_query"] == "No search query provided"
     assert "AI news" in tool_results["call_with_query"]
     assert perplexity_search.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_the_chat_follow_up_logs_under_its_own_record_id_beside_the_request():
+    """The follow-up logs as its own record, so it keeps the request's trace and identity but none of the log
+    record ids the request was sent with, in either metadata bucket or in a Langfuse request header."""
+    websearch_logger = WebSearchInterceptionLogger(enabled_providers=[LlmProviders.OPENAI])
+    followup_calls: list[dict] = []
+
+    async def fake_acompletion(**kwargs):
+        followup_calls.append(kwargs)
+        return ModelResponse(id="followup", model="gpt-4o", object="chat.completion")
+
+    async def fake_search(query):
+        return ("Bitcoin price is $60,000", None)
+
+    with patch.object(websearch_logger, "_execute_search", side_effect=fake_search):
+        with patch("litellm.acompletion", side_effect=fake_acompletion):
+            await websearch_logger._execute_chat_completion_agentic_loop(
+                model="gpt-4o",
+                messages=[{"role": "user", "content": "What is Bitcoin price?"}],
+                tool_calls=[{"id": "call_1", "name": "litellm_web_search", "input": {"query": "bitcoin price"}}],
+                optional_params={"tools": [{"type": "function", "function": {"name": "litellm_web_search"}}]},
+                logging_obj=MagicMock(),
+                stream=True,
+                kwargs={
+                    "metadata": {"generation_id": "gen-1", "trace_id": "trace-1", "user_api_key_team_id": "team-a"},
+                    "litellm_metadata": {"run_id": "run-1", "trace_id": "trace-1"},
+                    "proxy_server_request": {
+                        "headers": {"langfuse_generation_id": "gen-header", "langfuse_trace_id": "trace-header"}
+                    },
+                },
+            )
+
+    (followup,) = followup_calls
+    assert followup["metadata"] == {"trace_id": "trace-1", "user_api_key_team_id": "team-a"}
+    assert "run_id" not in followup["litellm_metadata"]
+    assert followup["litellm_metadata"]["trace_id"] == "trace-1"
+    assert followup["proxy_server_request"] == {"headers": {"langfuse_trace_id": "trace-header"}}
