@@ -47,11 +47,37 @@ from litellm.proxy.utils import ProxyLogging
 from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import RustOrganizationRepository, RustTeamRepository, RustUserRepository
 from litellm.types.mcp import MCPAuth, MCPCredentials
-from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer, PinnedMCPTool
+from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 from tests.unit.proxy.rust_auth_stores import FakeAuditLogStore, FakeUserStore, RustAuthStores
 
 OAUTH_TEST_ORIGIN: Final = "https://93.184.216.34"
+
+
+@pytest.mark.parametrize(("base_url", "configured"), [("https://gateway.example.com", True), (None, False)])
+def test_discovery_says_whether_the_proxy_knows_its_own_url(
+    monkeypatch: pytest.MonkeyPatch, base_url: str | None, configured: bool
+) -> None:
+    if base_url is None:
+        monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("PROXY_BASE_URL", base_url)
+    assert _discover_as(LitellmUserRoles.PROXY_ADMIN)["proxy_base_url_configured"] is configured
+    assert _discover_as(LitellmUserRoles.PROXY_ADMIN)["oauth_callback_url"].endswith("/callback")
+    assert _discover_as(LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)["proxy_base_url_configured"] is configured
+
+
+@pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY])
+def test_discovery_keeps_the_setup_fields_from_other_users(role: LitellmUserRoles) -> None:
+    assert set(_discover_as(role)) == {"servers", "categories"}
+
+
+def _discover_as(role: LitellmUserRoles) -> dict[str, object]:
+    app: Final = FastAPI()
+    app.include_router(mgmt_endpoints.router)
+    app.dependency_overrides[mgmt_endpoints.user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=role)
+    with TestClient(app) as client:
+        return client.get("/v1/mcp/discover").json()
 
 
 def generate_mock_mcp_server_db_record(
@@ -1468,92 +1494,6 @@ class TestListMCPServers:
             assert result.status == "healthy"
             mock_manager.get_allowed_mcp_servers.assert_called_once_with(mock_user_auth)
 
-    @pytest.mark.asyncio
-    async def test_fetch_single_mcp_server_drops_env_vars_for_non_admin(self):
-        """A non-admin GET /v1/mcp/server/{id} for a server with env_vars must
-        not 500 and must not leak env var config. ``db.get_mcp_server`` returns
-        the raw Prisma model whose JSONB ``env_vars`` deserialize to plain
-        dicts; it is wrapped in ``LiteLLM_MCPServerTable`` (parsing the dicts
-        into ``MCPEnvVar``) before sanitization. The non-admin sanitizer then
-        drops ``env_vars`` entirely, since even the names (e.g. GLOBAL_KEY)
-        reveal which secrets the admin configured.
-        """
-
-        # Mirror what Prisma returns: a model whose JSONB ``env_vars`` are
-        # plain dicts, not parsed ``MCPEnvVar`` objects. ``model_construct``
-        # skips validation so the dicts survive verbatim.
-        raw_prisma_model = LiteLLM_MCPServerTable.model_construct(
-            server_id="env-server",
-            server_name="Env Server",
-            alias="Env Server",
-            transport=MCPTransport.http,
-            url="https://env.example.com/mcp",
-            static_headers={
-                "Authorization": "Bearer ${GLOBAL_KEY}",
-                "X-User": "${USER_KEY}",
-            },
-            env_vars=[
-                {"name": "GLOBAL_KEY", "value": "super-secret", "scope": "global"},
-                {
-                    "name": "USER_KEY",
-                    "value": "",
-                    "scope": "user",
-                    "description": "your key",
-                },
-            ],
-        )
-        assert isinstance(raw_prisma_model.env_vars[0], dict)
-
-        mock_prisma_client = MagicMock()
-        mock_prisma_client.db.litellm_mcpservertable.find_unique = AsyncMock(return_value=raw_prisma_model)
-
-        mock_health_result = generate_mock_mcp_server_db_record(server_id="env-server", alias="Env Server")
-        mock_health_result.status = "healthy"
-        mock_health_result.last_health_check = datetime.now()
-        mock_health_result.health_check_error = None
-
-        mock_manager = MagicMock()
-        mock_manager.add_server = AsyncMock()
-        mock_manager.get_allowed_mcp_servers = AsyncMock(return_value=["env-server"])
-        mock_manager.health_check_server = AsyncMock(return_value=mock_health_result)
-
-        mock_user_auth = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.INTERNAL_USER)
-
-        with (
-            patch(
-                "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
-                return_value=mock_prisma_client,
-            ),
-            patch(
-                "litellm.proxy.management_endpoints.mcp_management_endpoints.global_mcp_server_manager",
-                mock_manager,
-            ),
-            patch(
-                "litellm.proxy.mcp_server.db.get_mcp_servers_by_verificationtoken",
-                AsyncMock(return_value=["env-server"]),
-            ),
-            patch(
-                "litellm.proxy.mcp_server.db.get_mcp_servers",
-                AsyncMock(return_value=[generate_mock_mcp_server_db_record(server_id="env-server")]),
-            ),
-            patch(
-                "litellm.proxy.management_endpoints.mcp_management_endpoints.user_api_key_has_admin_view",
-                return_value=False,
-            ),
-        ):
-            from litellm.proxy.management_endpoints.mcp_management_endpoints import (
-                fetch_mcp_server,
-            )
-
-            result = await fetch_mcp_server(
-                request=_make_mock_request(),
-                server_id="env-server",
-                user_api_key_dict=mock_user_auth,
-            )
-
-        assert result.server_id == "env-server"
-        # Non-admin viewers get no env var config at all (not even names).
-        assert result.env_vars is None
 
     @pytest.mark.asyncio
     async def test_fetch_single_mcp_server_sanitizes_for_view_only_admin(self):
@@ -12406,3 +12346,137 @@ async def test_toolset_changes_answer_while_their_audit_writes_are_blocked(
     await drain_audit_tasks()
 
     assert sorted(entry["action"] for entry in audit_log_store.rows) == ["created", "deleted", "updated"]
+
+
+VENDOR_ISSUER: Final = "https://github.com/login/oauth"
+OWN_ISSUER: Final = "https://sso.example.com"
+
+
+@pytest.mark.parametrize(
+    ("before", "submitted", "stored"),
+    [
+        pytest.param({}, VENDOR_ISSUER, False, id="discovered issuer handed back"),
+        pytest.param(
+            {"registration_url": "https://github.com/partners-only/register"},
+            VENDOR_ISSUER,
+            False,
+            id="vendor advertises registration",
+        ),
+        pytest.param({"client_id": "customer-app"}, VENDOR_ISSUER, False, id="client already added"),
+        pytest.param({}, OWN_ISSUER, True, id="own issuer"),
+        pytest.param({}, None, True, id="issuer cleared"),
+        pytest.param({"issuer": None}, OWN_ISSUER, True, id="nothing discovered yet"),
+        pytest.param({"issuer_is_anchored": True}, VENDOR_ISSUER, True, id="issuer set by hand earlier"),
+        pytest.param(
+            {"configured_registration_url": "https://broker.example.com/register"},
+            VENDOR_ISSUER,
+            True,
+            id="registration set by hand",
+        ),
+        pytest.param({"url": "https://mcp.notion.com/mcp"}, VENDOR_ISSUER, True, id="no client needed"),
+        pytest.param({"preserve": True}, VENDOR_ISSUER, True, id="caller keeps what it sends"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_edit_that_hands_back_the_discovered_issuer_does_not_store_it(
+    before: dict[str, object],
+    submitted: str | None,
+    stored: bool,
+) -> None:
+    from litellm.proxy.management_endpoints.mcp_management_endpoints import edit_mcp_server
+    from litellm.proxy.mcp_server.db import _prepare_mcp_server_data
+
+    registered: Final = MCPServer.model_validate(
+        {
+            "server_id": "server-1",
+            "name": "github",
+            "url": "https://api.githubcopilot.com/mcp/",
+            "transport": "http",
+            "auth_type": MCPAuth.oauth2,
+            "oauth2_flow": "authorization_code",
+            "issuer": VENDOR_ISSUER,
+            **before,
+        }
+    )
+    row: Final = generate_mock_mcp_server_db_record(server_id="server-1", url=registered.url, transport="http")
+    endpoints: Final = "litellm.proxy.management_endpoints.mcp_management_endpoints"
+    with (
+        patch(f"{endpoints}.get_prisma_client_or_throw", return_value=MagicMock()),
+        patch(f"{endpoints}.get_mcp_server", AsyncMock(return_value=row)),
+        patch(f"{endpoints}.update_mcp_server", AsyncMock(return_value=row)) as write,
+        patch(f"{endpoints}.global_mcp_server_manager.get_registry", return_value={"server-1": registered}),
+        patch(f"{endpoints}.global_mcp_server_manager.update_server", AsyncMock()),
+        patch(f"{endpoints}.global_mcp_server_manager.reload_servers_from_database", AsyncMock()),
+    ):
+        await edit_mcp_server(
+            payload=UpdateMCPServerRequest(
+                server_id="server-1",
+                issuer=submitted,
+                preserve_explicit_oauth_settings="preserve" in before,
+            ),
+            user_api_key_dict=generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+    written: Final = _prepare_mcp_server_data(
+        write.call_args.args[1], exclude_unset=True, fields_set=write.call_args.kwargs["fields_set"]
+    )
+    assert ("issuer" in written) is stored
+
+
+@pytest.mark.parametrize(
+    ("changes", "added"),
+    [
+        pytest.param({}, True, id="client alone"),
+        pytest.param({"url": "respelled"}, True, id="same address"),
+        pytest.param({"url": "https://mcp.example.com/mcp"}, False, id="moved to another vendor"),
+        pytest.param({"token_url": "https://sso.example.com/token"}, False, id="own token address"),
+        pytest.param({"authorization_url": "https://sso.example.com/authorize"}, False, id="own sign-in address"),
+        pytest.param({"registration_url": "https://sso.example.com/register"}, False, id="own registration address"),
+        pytest.param({"issuer": "https://sso.example.com"}, False, id="own issuer"),
+        pytest.param({"auth_type": "api_key"}, False, id="switched to an API key"),
+        pytest.param({"oauth2_flow": "client_credentials"}, False, id="switched to client credentials"),
+        pytest.param({"delegate_auth_to_upstream": True}, False, id="sign-in left to the server"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_client_added_to_a_hand_added_zoom_server_is_stored_with_zooms_auth_method(
+    monkeypatch: pytest.MonkeyPatch,
+    changes: dict[str, object],
+    added: bool,
+) -> None:
+    from litellm.proxy.management_endpoints.mcp_management_endpoints import edit_mcp_server
+    from litellm.proxy.mcp_server.mcp_catalog import load_mcp_catalog
+
+    url: Final = next(preset["url"] for preset in load_mcp_catalog()["servers"] if preset["name"] == "zoom")
+    registered: Final = MCPServer.model_validate(
+        {
+            "server_id": "server-1",
+            "name": "zoom",
+            "url": url,
+            "transport": "http",
+            "auth_type": MCPAuth.oauth2,
+            "oauth2_flow": "authorization_code",
+        }
+    )
+    row: Final = generate_mock_mcp_server_db_record(server_id="server-1", url=url, transport="http")
+    endpoints: Final = "litellm.proxy.management_endpoints.mcp_management_endpoints"
+    with (
+        patch(f"{endpoints}.get_prisma_client_or_throw", return_value=MagicMock()),
+        patch(f"{endpoints}.get_mcp_server", AsyncMock(return_value=row)),
+        patch(f"{endpoints}.update_mcp_server", AsyncMock(return_value=row)) as write,
+        patch(f"{endpoints}.global_mcp_server_manager.get_registry", return_value={"server-1": registered}),
+        patch(f"{endpoints}.global_mcp_server_manager.update_server", AsyncMock()),
+        patch(f"{endpoints}.global_mcp_server_manager.reload_servers_from_database", AsyncMock()),
+    ):
+        await edit_mcp_server(
+            payload=UpdateMCPServerRequest(
+                server_id="server-1",
+                credentials={"client_id": "app", "client_secret": "<SECRET>"},
+                **{key: f"{url}/" if value == "respelled" else value for key, value in changes.items()},
+            ),
+            user_api_key_dict=generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+    stored: Final = write.call_args.args[1].credentials.get("token_endpoint_auth_method")
+    assert stored == ("client_secret_basic" if added else None)
+

@@ -44,6 +44,9 @@ _IMAGE_TOOL_RATE_FIELDS: Final = (
     "output_cost_per_token",
 )
 _IMAGE_TOOL_RATE_SECTIONS: Final = ("litellm_params", "model_info")
+_REPORTS_ZERO_WEB_SEARCHES: Final = frozenset(
+    {LlmProviders.BEDROCK.value, "bedrock_converse", LlmProviders.BEDROCK_MANTLE.value}
+)
 
 
 def _first_set(values: Iterable[object]) -> object:
@@ -254,17 +257,17 @@ class StandardBuiltInToolCostTracking:
             model_info=model_info,
         )
         return per_call_cost * StandardBuiltInToolCostTracking._billable_web_search_calls(
-            resolved_usage, response_object
+            resolved_usage, response_object, zero_is_reported=resolved_provider in _REPORTS_ZERO_WEB_SEARCHES
         )
 
     @staticmethod
-    def _billable_web_search_calls(usage: Usage | None, response_object: object) -> int:
+    def _billable_web_search_calls(usage: Usage | None, response_object: object, *, zero_is_reported: bool) -> int:
         """
         Providers without their own calculator but whose usage carries server_tool_use.web_search_requests
         (OpenAI-compatible providers that report a per-tool count) are billed that many calls on the per-call path.
         """
         reported: Final = None if usage is None else get_web_search_requests_from_usage(usage)
-        if isinstance(reported, int) and not isinstance(reported, bool) and reported > 0:
+        if isinstance(reported, int) and not isinstance(reported, bool) and reported >= (0 if zero_is_reported else 1):
             return reported
         return StandardBuiltInToolCostTracking._count_web_search_calls(response_object)
 
@@ -1002,21 +1005,6 @@ class StandardBuiltInToolCostTracking:
                 return sessions * cost_per_session
 
         return 0.0
-
-    @staticmethod
-    def chat_completion_response_includes_annotations(
-        response_object: ModelResponse,
-    ) -> bool:
-        for _choice in response_object.choices:
-            message: Message | None = getattr(_choice, "message", None)
-            if (
-                message is not None
-                and hasattr(message, "annotations")
-                and message.annotations is not None
-                and len(message.annotations) > 0
-            ):
-                return True
-        return False
 
     @staticmethod
     def get_web_search_options(kwargs: Mapping[str, object]) -> WebSearchOptions | None:

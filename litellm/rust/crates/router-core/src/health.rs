@@ -281,7 +281,8 @@ fn skips_cooldown_logic(
         FailureKind::Declined
             | FailureKind::CallerCredentialAuthentication
             | FailureKind::CallerCredentialRateLimit
-    ) || failure.caller_scoped;
+    ) || failure.caller_scoped
+        || failure.is_proxy_model_access_denial();
     let policy = deployment.model_info.allowed_fails_policy.as_ref();
     let status_cools =
         is_cooldown_required(failure) || deployment_allowed_fails(policy, failure).is_some();
@@ -690,6 +691,82 @@ mod tests {
         );
     }
 
+    fn raised(body: &str) -> String {
+        format!("litellm.NotFoundError: AnthropicException - {body}")
+    }
+
+    fn relayed(body: &str) -> String {
+        let message = format!(
+            "{}\n\nLiteLLM: model group 'm' failed with the error above.",
+            raised(body)
+        );
+        serde_json::json!({"type": "error", "error": {"type": "not_found_error", "message": message}}).to_string()
+    }
+
+    fn proxy_denial(proxy_type: &str) -> String {
+        serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "not_found_error",
+                "message": "The requested model 'claude-opus-5-5' is not available for this API key.",
+                "litellm_error_type": proxy_type,
+            },
+        })
+        .to_string()
+    }
+
+    fn provider_model_not_found(model: &str) -> String {
+        let message = format!("model: {model}");
+        serde_json::json!({"type": "error", "error": {"type": "not_found_error", "message": message}}).to_string()
+    }
+
+    const MODEL_NAMING_A_DENIAL: &str = r#"x","litellm_error_type":"team_model_access_denied"#;
+
+    #[rstest]
+    #[case::a_proxy_model_denial(raised(&proxy_denial("team_model_access_denied")), false)]
+    #[case::a_compact_proxy_model_denial(
+        r#"{"error":{"litellm_error_type":"key_model_access_denied"}}"#.to_owned(),
+        false
+    )]
+    #[case::a_proxy_model_denial_another_proxy_relayed(
+        raised(&relayed(&proxy_denial("customer_model_access_denied"))),
+        false
+    )]
+    #[case::a_proxy_model_denial_two_proxies_relayed(
+        raised(&relayed(&relayed(&proxy_denial("team_model_access_denied")))),
+        false
+    )]
+    #[case::another_proxy_error_relayed(raised(&relayed(&proxy_denial("not_found_error"))), true)]
+    #[case::another_proxy_error(r#"{"error": {"litellm_error_type": "not_found_error"}}"#.to_owned(), true)]
+    #[case::a_provider_not_found(raised(&provider_model_not_found("claude-x")), true)]
+    #[case::a_model_name_the_provider_echoed(raised(&provider_model_not_found(MODEL_NAMING_A_DENIAL)), true)]
+    #[case::a_model_name_echoed_then_relayed(
+        raised(&relayed(&provider_model_not_found(MODEL_NAMING_A_DENIAL))),
+        true
+    )]
+    #[case::a_model_name_echoed_with_another_proxys_prefix(
+        raised(&provider_model_not_found(&raised(r#"{"error":{"litellm_error_type":"team_model_access_denied"}}"#))),
+        true
+    )]
+    #[case::a_model_name_echoed_in_plain_text(
+        r#"litellm.NotFoundError: GroqException - The model `x "litellm_error_type":"team_model_access_denied"` does not exist."#.to_owned(),
+        true
+    )]
+    fn a_404_cools_down_unless_a_litellm_proxy_denied_the_model(
+        #[case] detail: String,
+        #[case] cools: bool,
+    ) {
+        let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
+        let failure = AttemptError::from_provider(404, &detail, None);
+        let rule = cooldown_rule(&defaults(), &deployment, AMONG_OTHERS, &failure, MINUTE);
+        let expected = if cools {
+            ratio(404, false)
+        } else {
+            CooldownRule::Never
+        };
+        assert_eq!(rule, expected);
+    }
+
     /// An exception with no `status_code` is Python's status `""`, which no rule cools down.
     #[rstest]
     fn an_empty_status_requires_no_cooldown() {
@@ -867,6 +944,18 @@ mod tests {
         failure
     }
 
+    fn proxy_model_denial() -> AttemptError {
+        AttemptError::from_provider(
+            404,
+            r#"{"error":{"type":"not_found_error","litellm_error_type":"team_model_access_denied"}}"#,
+            None,
+        )
+    }
+
+    fn provider_not_found() -> AttemptError {
+        AttemptError::from_provider(404, r#"{"error":{"type":"not_found_error"}}"#, None)
+    }
+
     fn allowed_fails(allowed: u32) -> RouterDynamicConfig {
         RouterDynamicConfig {
             allowed_fails: Some(allowed),
@@ -1011,6 +1100,18 @@ mod tests {
     )]
     #[case::a_failure_of_the_callers_own_credential(
         defaults(), serde_json::json!({}), AMONG_OTHERS, caller_scoped(), CooldownRule::Never
+    )]
+    #[case::a_proxy_model_denial_under_a_deployment_not_found_policy(
+        defaults(), serde_json::json!({"allowed_fails_policy": {"NotFoundErrorAllowedFails": 0}}), AMONG_OTHERS,
+        proxy_model_denial(), CooldownRule::Never
+    )]
+    #[case::a_proxy_model_denial_under_a_router_not_found_policy(
+        router(serde_json::json!({"allowed_fails_policy": {"NotFoundErrorAllowedFails": 0}}), RouterDynamicConfig::default()),
+        serde_json::json!({}), AMONG_OTHERS, proxy_model_denial(), CooldownRule::Never
+    )]
+    #[case::a_provider_404_under_a_deployment_not_found_policy(
+        defaults(), serde_json::json!({"allowed_fails_policy": {"NotFoundErrorAllowedFails": 0}}), AMONG_OTHERS,
+        provider_not_found(), counter(0.0, Some("NotFoundError"), default_window())
     )]
     #[case::cooldowns_are_off(
         router(serde_json::json!({"disable_cooldowns": true}), RouterDynamicConfig::default()),

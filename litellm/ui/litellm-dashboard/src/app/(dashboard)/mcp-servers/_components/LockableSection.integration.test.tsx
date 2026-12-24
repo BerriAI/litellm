@@ -6,9 +6,11 @@ import { MultiSelect } from "@/components/shared/MultiSelect";
 import { PasswordInput } from "@/components/shared/PasswordInput";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { SimpleTooltip } from "@/components/ui/tooltip";
 
 import { EditableGroupsProvider, LockableSection } from "./LockableSection";
 import type { EditGroup } from "./mcpAccess";
@@ -149,6 +151,73 @@ describe("LockableSection", () => {
     );
 
     expect(field("switch", "First")).not.toBe(field("switch", "Second"));
+  });
+
+  it("still lets the keyboard reach a link and a tooltip when locked", async () => {
+    render(
+      <EditableGroupsProvider value={new Set<EditGroup>()}>
+        <LockableSection group="connection">
+          <Switch aria-label="switch" />
+          <a href="https://example.com/docs">docs</a>
+          <SimpleTooltip content="why this is locked">
+            <span tabIndex={0}>help</span>
+          </SimpleTooltip>
+        </LockableSection>
+      </EditableGroupsProvider>,
+    );
+    const link = screen.getByRole("link", { name: "docs" });
+    const help = screen.getByText("help");
+
+    // user-event skips everything inside a disabled fieldset, links included, so focus moves directly.
+    link.focus();
+    expect(link).toHaveFocus();
+    help.focus();
+    expect(help).toHaveFocus();
+    expect(help).toHaveAttribute("tabindex", "0");
+    expect(await screen.findByText("why this is locked")).toBeVisible();
+
+    field("switch", "switch").focus();
+    expect(field("switch", "switch")).not.toHaveFocus();
+  });
+
+  it("keeps what was typed and gives the controls back when a section is locked and unlocked again", async () => {
+    const Section = ({ groups }: { groups: readonly EditGroup[] }) => (
+      <EditableGroupsProvider value={new Set(groups)}>
+        <LockableSection group="connection">
+          <Input aria-label="input" />
+          <Switch aria-label="switch" />
+        </LockableSection>
+      </EditableGroupsProvider>
+    );
+    const { rerender } = render(<Section groups={["connection"]} />);
+    fireEvent.change(field("textbox", "input"), { target: { value: "typed" } });
+
+    rerender(<Section groups={[]} />);
+    expect(field("textbox", "input")).toHaveValue("typed");
+    expect(field("textbox", "input")).toBeDisabled();
+    expect(field("switch", "switch")).toHaveAttribute("aria-disabled", "true");
+
+    rerender(<Section groups={["connection"]} />);
+    expect(field("textbox", "input")).toHaveValue("typed");
+    expect(field("textbox", "input")).toBeEnabled();
+    expect(field("switch", "switch")).not.toHaveAttribute("aria-disabled");
+    await userEvent.setup().click(field("switch", "switch"));
+    expect(field("switch", "switch")).toBeChecked();
+  });
+
+  it("says every radio is unavailable when locked, not only the selected one", () => {
+    render(
+      <EditableGroupsProvider value={new Set<EditGroup>()}>
+        <LockableSection group="connection">
+          <RadioGroup defaultValue="a">
+            <RadioGroupItem value="a" aria-label="a" />
+            <RadioGroupItem value="b" aria-label="b" />
+          </RadioGroup>
+        </LockableSection>
+      </EditableGroupsProvider>,
+    );
+
+    expect(screen.getAllByRole("radio").map((radio) => radio.getAttribute("aria-disabled"))).toEqual(["true", "true"]);
   });
 
   it.each([
