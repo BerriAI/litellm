@@ -35,7 +35,11 @@ from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, metadata_variable_name_for_route
+from litellm.proxy.litellm_pre_call_utils import (
+    LiteLLMProxyRequestSetup,
+    metadata_variable_name_for_route,
+    normalized_metadata_object,
+)
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
 from litellm.proxy.utils import PrismaClient, ProxyLogging
@@ -57,7 +61,6 @@ BatchStatus: TypeAlias = Literal[
 TERMINAL_BATCH_STATUSES: Final[frozenset[str]] = frozenset({"completed", "failed", "cancelled", "expired"})
 _STOP_STATUSES: Final[frozenset[str]] = TERMINAL_BATCH_STATUSES | frozenset({"cancelling"})
 _BATCH_ENDPOINT_ADAPTER: Final[TypeAdapter[BatchEndpoint]] = TypeAdapter(BatchEndpoint)
-_JSON_VALUE: Final[TypeAdapter[object]] = TypeAdapter(object)
 _ROW_LITELLM_METADATA_FIELDS: Final = (
     LITELLM_TRACE_CONTROL_METADATA_FIELDS
     | LOGGING_INTEGRATION_ID_METADATA_KEYS
@@ -93,8 +96,8 @@ _NO_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
 class _ErrorDetail(TypedDict):
     message: ReadOnly[str]
     type: ReadOnly[str]
-    param: ReadOnly[None]
-    code: ReadOnly[None]
+    param: ReadOnly[str | None]
+    code: ReadOnly[str | None]
 
 
 class _ErrorBody(TypedDict):
@@ -135,24 +138,8 @@ def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, ob
     return {**body, "litellm_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))}
 
 
-def _decoded_json(text: str) -> object:
-    try:
-        return _JSON_VALUE.validate_json(text)
-    except ValidationError:
-        return None
-
-
 def _row_metadata_object(slot: str, value: object) -> Mapping[str, object]:
-    if value is None:
-        return {}
-    fields: Final = as_str_mapping(_decoded_json(value) if isinstance(value, str) else value)
-    if fields is None:
-        raise litellm.BadRequestError(
-            message=f"Invalid type for '{slot}': expected an object, but got {type(value).__name__} instead.",
-            model="",
-            llm_provider="",
-        )
-    return fields
+    return {} if value is None else normalized_metadata_object(slot, value)
 
 
 def _caller_tags(fields: Mapping[str, object]) -> tuple[str, ...]:
@@ -164,6 +151,12 @@ def _provider_metadata(body: Mapping[str, object], own: Mapping[str, object]) ->
     if body.get("metadata") is None:
         return {}
     return {"metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(own))}
+
+
+def _requester_metadata(body: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
+    if body.get("metadata") is None:
+        return {}
+    return {"requester_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(own))}
 
 
 def _row_caller_fields(caller: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
@@ -407,11 +400,18 @@ def _validate_endpoint(endpoint: object) -> BatchEndpoint:
 
 
 def _status_code_of(error: Exception) -> int:
+    if isinstance(error, ProxyException) and error.code.isdigit():
+        return int(error.code)
     status_code: Final[object] = getattr(error, "status_code", None)
     return status_code if isinstance(status_code, int) else 500
 
 
 def _error_body(error: Exception) -> _ErrorBody:
+    if isinstance(error, ProxyException):
+        proxy_body: Final[_ErrorBody] = {
+            "error": {"message": error.message, "type": error.type, "param": error.param, "code": error.code}
+        }
+        return proxy_body
     body: Final[_ErrorBody] = {
         "error": {"message": str(error), "type": type(error).__name__, "param": None, "code": None}
     }
@@ -735,7 +735,12 @@ class LiteLLMExecutedBatchRunner:
         routing_tags: Final = {ROUTING_REQUEST_TAGS_METADATA_KEY: list(row_tags)} if row_tags else {}
         return {
             **_provider_metadata(body, own),
-            "litellm_metadata": {**caller_fields, **self._row_metadata(run), **routing_tags},
+            "litellm_metadata": {
+                **caller_fields,
+                **_requester_metadata(body, own),
+                **self._row_metadata(run),
+                **routing_tags,
+            },
             **_session_of(caller_fields, body),
         }
 

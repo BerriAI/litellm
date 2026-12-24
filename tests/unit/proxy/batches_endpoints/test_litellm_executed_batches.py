@@ -37,7 +37,7 @@ from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     resolve_litellm_executed_provider,
     upstream_lacks_files_api,
 )
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, normalized_metadata_object
 from litellm.proxy.openai_files_endpoints.common_utils import (
     get_batch_id_from_unified_batch_id,
     is_base64_encoded_unified_file_id,
@@ -1157,11 +1157,16 @@ async def run_responses_row_through_a_router(body: Mapping[str, object], success
         model_list=[
             {
                 "model_name": BATCH_MODEL,
-                "litellm_params": {"model": "hosted_vllm/upstream-model", "api_base": UPSTREAM_BASE, "api_key": "sk-up"},
+                "litellm_params": {
+                    "model": "hosted_vllm/upstream-model",
+                    "api_base": UPSTREAM_BASE,
+                    "api_key": "sk-up",
+                },
             }
         ]
     )
-    harness: Final = make_runner(content=jsonl({"custom_id": "row-1", "method": "POST", "url": "/v1/responses", "body": body}))
+    line: Final = {"custom_id": "row-1", "method": "POST", "url": "/v1/responses", "body": body}
+    harness: Final = make_runner(content=jsonl(line))
     harness.router.aresponses.side_effect = router.aresponses
     with respx.mock() as upstream:
         route: Final = upstream.post(f"{UPSTREAM_BASE}/responses").mock(
@@ -1184,7 +1189,10 @@ async def run_responses_row_through_a_router(body: Mapping[str, object], success
     [
         ({"metadata": {"order": "row-1"}}, {"order": "row-1"}),
         ({}, None),
-        ({"metadata": {"order": "row-1", "user_api_key_alias": "other", "user_api_key_hash": "other"}}, {"order": "row-1"}),
+        (
+            {"metadata": {"order": "row-1", "user_api_key_alias": "other", "user_api_key_hash": "other"}},
+            {"order": "row-1"},
+        ),
         ({"metadata": json.dumps({"order": "row-1"})}, {"order": "row-1"}),
     ],
     ids=["row-sets-metadata", "row-without-metadata", "row-metadata-names-another-key", "row-metadata-as-json-string"],
@@ -1215,6 +1223,7 @@ async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
 
     assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
     assert row.upstream_body.get("metadata") == upstream_metadata
+    assert row.logged_metadata.get("requester_metadata") == upstream_metadata
     assert row.logged_metadata["user_api_key"] == LiteLLMProxyRequestSetup.get_logged_api_key(row.harness.user)
     assert row.logged_metadata["user_api_key_alias"] == "alias-1"
     assert row.logged_metadata["session_id"] == "session-1"
@@ -1245,15 +1254,26 @@ async def test_responses_row_trace_settings_in_metadata_reach_logging_unless_lit
     assert row.logged_payload["trace_id"] == "session-from-litellm-metadata"
 
 
-async def test_responses_row_with_metadata_that_is_not_an_object_fails_with_a_400() -> None:
-    harness: Final = make_runner(content=jsonl(responses_row("hi", metadata="not json")))
+@pytest.mark.parametrize("metadata", ["not json", 42, ["order"]], ids=["string", "number", "list"])
+async def test_responses_row_with_metadata_that_is_not_an_object_fails_like_a_direct_call(metadata: object) -> None:
+    harness: Final = make_runner(content=jsonl(responses_row("hi", metadata=metadata)))
     _, finished = await harness.create_and_finish("/v1/responses")
+    with pytest.raises(ProxyException) as direct_call:
+        normalized_metadata_object("metadata", metadata)
 
     assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
     assert harness.router.aresponses.await_count == 0
     response: Final = harness.uploads.calls[0].lines()["row-1"]["response"]
     assert isinstance(response, dict)
-    assert response["status_code"] == 400
+    assert response["status_code"] == int(direct_call.value.code)
+    assert response["body"] == {
+        "error": {
+            "message": direct_call.value.message,
+            "type": direct_call.value.type,
+            "param": direct_call.value.param,
+            "code": direct_call.value.code,
+        }
+    }
 
 
 TAG_A_BASE: Final = "http://batch-tag.invalid/v1"
@@ -1278,7 +1298,8 @@ async def test_responses_rows_route_by_their_own_tags_else_the_batch_tags(
         ],
         enable_tag_filtering=True,
     )
-    harness: Final = make_runner(content=jsonl(*(responses_row("hi", **row_metadata) | {"custom_id": f"row-{n}"} for n in range(4))))
+    rows: Final = tuple(responses_row("hi", **row_metadata) | {"custom_id": f"row-{n}"} for n in range(4))
+    harness: Final = make_runner(content=jsonl(*rows))
     harness.router.aresponses.side_effect = router.aresponses
 
     with respx.mock(assert_all_called=False) as upstream:

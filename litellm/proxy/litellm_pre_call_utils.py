@@ -829,7 +829,7 @@ def _invalid_metadata_type_error(field: str, value: object) -> ProxyException:
     )
 
 
-def _normalized_metadata_object(field: str, value: object) -> Mapping[str, object]:
+def normalized_metadata_object(field: str, value: object) -> Mapping[str, object]:
     """Return ``value`` as a metadata object or raise a 400 like OpenAI does.
 
     A JSON string that parses to an object is accepted because multipart/form-data
@@ -904,7 +904,7 @@ def _metadata_object_or_error(field: str, value: object) -> Mapping[str, object]
     if value is None:
         return {}
     try:
-        return dict(_normalized_metadata_object(field, value))
+        return dict(normalized_metadata_object(field, value))
     except ProxyException as invalid_type:
         return invalid_type
 
@@ -3746,7 +3746,7 @@ async def add_litellm_data_to_request(
         if data.get(_metadata_field) is not None
     }
     _normalized_metadata_by_field: Final = {
-        _metadata_field: _normalized_metadata_object(_metadata_field, _raw_metadata)
+        _metadata_field: normalized_metadata_object(_metadata_field, _raw_metadata)
         for _metadata_field, _raw_metadata in _raw_metadata_by_field.items()
     }
     data.update(_normalized_metadata_by_field)
