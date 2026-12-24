@@ -1124,19 +1124,21 @@ async def test_log_whose_upload_fails_stays_queued_and_is_uploaded_by_the_next_f
 
 
 @pytest.mark.asyncio
-async def test_failed_entra_sign_in_is_asked_for_once_per_flush_and_keeps_every_queued_log(mock_env_vars, monkeypatch):
+async def test_failed_entra_sign_in_is_asked_for_once_per_flush_and_keeps_the_newest_queued_logs(
+    mock_env_vars, monkeypatch
+):
     monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
     for setting in ("AZURE_STORAGE_TENANT_ID", "AZURE_STORAGE_CLIENT_ID", "AZURE_STORAGE_CLIENT_SECRET"):
         monkeypatch.delenv(setting)
     sign_in: Final = MagicMock(side_effect=RuntimeError("Entra ID refused the sign-in"))
     logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: sign_in)
-    for kwargs, payload in _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3"):
-        await logger.async_log_success_event(kwargs, {"id": payload["id"]}, None, None)
+    payload_ids: Final = tuple(f"chatcmpl-{number}" for number in range(_MAX_LOGS_HELD_FOR_RETRY + 2))
+    logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events(*payload_ids))
 
     await logger.flush_queue()
 
     assert sign_in.call_count == 1
-    assert [item.payload["id"] for item in logger.log_queue] == ["chatcmpl-1", "chatcmpl-2", "chatcmpl-3"]
+    assert [item.payload["id"] for item in logger.log_queue] == list(payload_ids[2:])
 
 
 @pytest.mark.asyncio
@@ -1159,6 +1161,27 @@ async def test_log_queued_while_entra_signs_in_is_uploaded_once_by_the_flush_aft
     await logger.flush_queue()
 
     assert _file_names(data_lake.created) == ["chatcmpl-1.json", "chatcmpl-late.json"]
+
+
+@pytest.mark.asyncio
+async def test_log_that_still_fails_an_hour_after_its_first_failure_is_given_up_on(data_lake):
+    now: Final = [1_000.0]
+    logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    data_lake.busy_once.extend(["chatcmpl-1.json"] * 3)
+    for kwargs, payload in _chat_events("chatcmpl-1"):
+        await logger.async_log_success_event(kwargs, {"id": payload["id"]}, None, None)
+
+    await logger.flush_queue()
+    now[0] += 3_600
+    await logger.flush_queue()
+    held_for_an_hour: Final = [item.payload["id"] for item in logger.log_queue]
+    now[0] += 1
+    await logger.flush_queue()
+
+    assert held_for_an_hour == ["chatcmpl-1"]
+    assert logger.log_queue == []
+    assert _file_names(data_lake.created) == ["chatcmpl-1.json"] * 3
 
 
 @pytest.mark.asyncio

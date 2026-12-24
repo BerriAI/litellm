@@ -64,6 +64,7 @@ _COLD_STORAGE_CALLBACK_NAME: Final = "azure_storage"
 _COLD_STORAGE_READ_TIMEOUT_SECONDS: Final = 5.0
 _COLD_STORAGE_SIGN_IN_WAIT_SECONDS: Final = 30.0
 _MAX_LOGS_HELD_FOR_RETRY: Final = 1_000
+_MAX_RETRY_AGE_SECONDS: Final = 3600.0
 _cold_storage_sign_in_wait_left: Final[ContextVar[float]] = ContextVar("azure_storage_cold_storage_sign_in_wait_left")
 
 
@@ -147,6 +148,7 @@ class AzureStorageLogQueueItem:
     file_name: str
     cold_storage_path: str | None = None
     date_folder: str | None = None
+    first_failed_at: float | None = None
 
 
 def _date_folder() -> str:
@@ -375,7 +377,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
     async def async_send_batch(self):
         """Uploads every queued log. The ones whose upload failed stay at the front of the queue, and raising makes
         `CustomBatchLogger.flush_queue` keep them for the next flush. Only the newest failed logs are kept, so an
-        outage holds a bounded number in memory. A failed Entra ID sign-in is asked for once and keeps the whole
+        outage holds a bounded number in memory. A failed Entra ID sign-in is asked for once and fails the whole
         batch"""
         if not self.log_queue:
             verbose_logger.exception("Datadog: log_queue does not exist")
@@ -387,8 +389,12 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         )
 
         batch: Final = tuple(self.log_queue)
-        if not self.azure_storage_account_key:
-            await self.set_valid_azure_ad_token()
+        try:
+            if not self.azure_storage_account_key:
+                await self.set_valid_azure_ad_token()
+        except Exception:
+            self.log_queue[: len(batch)] = batch[-_MAX_LOGS_HELD_FOR_RETRY:]
+            raise
         attempts: Final = tuple([await self._upload_or_keep(item) for item in batch])
         failed: Final = tuple(item for item in attempts if item is not None)
         if failed:
@@ -398,8 +404,8 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             )
 
     async def _upload_or_keep(self, item: AzureStorageLogQueueItem) -> AzureStorageLogQueueItem | None:
-        """None once the log is uploaded. A log whose upload failed comes back holding the date folder it was sent
-        to, so a retry on a later day writes the same file again"""
+        """None once the log is uploaded, or given up on after an hour of failed retries. A log whose upload failed
+        comes back holding the date folder it was sent to, so a retry on a later day writes the same file again"""
         attempt: Final = replace(item, date_folder=item.date_folder or _date_folder())
         try:
             await self.async_upload_payload_to_azure_blob_storage(
@@ -409,7 +415,10 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 date_folder=attempt.date_folder,
             )
         except Exception:  # noqa: BLE001  # whatever failed the upload, the log is kept for the next flush
-            return attempt
+            first_failed_at: Final = self._clock() if item.first_failed_at is None else item.first_failed_at
+            if self._clock() - first_failed_at <= _MAX_RETRY_AGE_SECONDS:
+                return replace(attempt, first_failed_at=first_failed_at)
+            verbose_logger.warning("AzureBlobStorageLogger - gave up on %s after an hour of retries", item.file_name)
         return None
 
     async def async_upload_payload_to_azure_blob_storage(
