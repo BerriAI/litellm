@@ -2612,6 +2612,10 @@ def _missing_provider_key_error(ctx: CompletionDispatchContext) -> Authenticatio
         return AuthenticationError(
             message="Set BIGMODEL_API_KEY or pass api_key", llm_provider="bigmodel", model=ctx.model
         )
+    if ctx.custom_llm_provider == "bettertoken" and not ctx.api_key:
+        return AuthenticationError(
+            message="Set BETTERTOKEN_API_KEY or pass api_key", llm_provider="bettertoken", model=ctx.model
+        )
     return missing_json_provider_key_error(
         ctx.custom_llm_provider,
         ctx.model,
@@ -2701,7 +2705,11 @@ def _complete_custom_openai(
     )
     organization = (
         organization
-        or (None if custom_llm_provider == "bigmodel" else litellm.organization or get_secret("OPENAI_ORGANIZATION"))
+        or (
+            None
+            if custom_llm_provider in ("bigmodel", "bettertoken")
+            else litellm.organization or get_secret("OPENAI_ORGANIZATION")
+        )
         or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
     )
     openai.organization = organization
