@@ -2638,7 +2638,9 @@ class LateStreamChunkHookWatch:
             self._sent_text.append(chunk_text(chunk))
             return None
         self._watching = False
-        return "".join(self._sent_text)
+        text: Final = "".join(self._sent_text)
+        self._sent_text.clear()
+        return text
 
 
 def routes_through_apply_guardrail(callback: CustomGuardrail) -> bool:
