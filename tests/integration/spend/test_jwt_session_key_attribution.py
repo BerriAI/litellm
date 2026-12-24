@@ -1,5 +1,6 @@
 import json
 import os
+import secrets
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
@@ -603,3 +604,31 @@ def test_shared_rollups_keep_users_whose_session_key_and_model_join_to_the_same_
             ("customer", f"jwt-session-{jane}", "claude_haiku"): 3,
             ("customer", f"jwt-session-{jane_claude}", "haiku"): 3,
         }
+
+
+@pytest.mark.parametrize("keyless_proxy", ["custom_auth"], indirect=True)
+def test_a_very_long_user_id_does_not_drop_the_daily_rows_flushed_with_it(keyless_proxy: CustomAuthProxy) -> None:
+    proxy: Final = keyless_proxy.gateway
+    with proxy.scenario() as scenario:
+        long_user: Final = scenario.user(user_id=secrets.token_hex(1200), user_role="internal_user")
+        key_user: Final = scenario.user(user_id=f"key-user-{uuid.uuid4().hex}", user_role="internal_user")
+        model: Final = scenario.model()
+        team: Final = scenario.team(
+            models=[model], members_with_roles=[{"role": "user", "user_id": user} for user in (long_user, key_user)]
+        )
+
+        for _ in range(3):
+            assert _chat(proxy, model, keyless_proxy.token(team, long_user)).status_code == 200
+            assert _chat(proxy, model, keyless_proxy.token(team, key_user)).status_code == 200
+
+        rows: Final = eventually(
+            lambda: proxy.rows(
+                """SELECT user_id, sum(api_requests)::int AS requests FROM "LiteLLM_DailyUserSpend"
+                WHERE user_id IN (%s, %s) GROUP BY user_id""",
+                (long_user, key_user),
+            ),
+            lambda found: sum(row["requests"] for row in found) == 6,
+            seconds=70,
+        )
+
+        assert {row["user_id"]: row["requests"] for row in rows} == {long_user: 3, key_user: 3}

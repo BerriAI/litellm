@@ -13193,6 +13193,21 @@ def _with_a_mapped_user_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
             id="keyless_jwt_without_a_user",
         ),
         pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="a" * 512, jwt_claims={"sub": "a"}),
+            f"jwt-session-{'a' * 512}",
+            id="keyless_jwt_with_the_longest_user_id_that_gets_a_session_key",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="a" * 513, jwt_claims={"sub": "a"}),
+            None,
+            id="keyless_jwt_with_a_user_id_too_long_for_the_rollup_index",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(user_id="é" * 257, team_id="team-1")),
+            None,
+            id="custom_auth_user_id_measured_in_bytes",
+        ),
+        pytest.param(
             UserAPIKeyAuth(api_key=_VIRTUAL_KEY_HASH, user_id="alice", jwt_claims={"sub": "alice"}),
             _VIRTUAL_KEY_HASH,
             id="jwt_mapped_to_a_virtual_key",

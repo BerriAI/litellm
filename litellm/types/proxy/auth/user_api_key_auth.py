@@ -12,7 +12,7 @@ from typing import (
 from pydantic import ConfigDict, Field, PrivateAttr, TypeAdapter, model_validator
 from typing_extensions import TypeIs  # noqa: TID251  # narrows the before-validator input without copying it
 
-from litellm.constants import JWT_SESSION_KEY_PREFIX
+from litellm.constants import JWT_SESSION_KEY_MAX_USER_ID_BYTES, JWT_SESSION_KEY_PREFIX
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.models.team import Member
 from litellm.models.verification_token import LiteLLM_VerificationToken
@@ -48,8 +48,17 @@ def is_jwt(token: str | None) -> bool:
     return len(parts) == 3
 
 
+def jwt_session_key(user_id: object) -> str | None:
+    """The daily rollups index this key next to the user id, so an id near Postgres's index row limit gets none."""
+    if not isinstance(user_id, str) or not user_id:
+        return None
+    if len(user_id.encode("utf-8", "surrogatepass")) > JWT_SESSION_KEY_MAX_USER_ID_BYTES:
+        return None
+    return f"{JWT_SESSION_KEY_PREFIX}-{user_id}"
+
+
 def is_own_jwt_session_key(api_key: object, user_id: object) -> bool:
-    return isinstance(user_id, str) and bool(user_id) and api_key == f"{JWT_SESSION_KEY_PREFIX}-{user_id}"
+    return api_key is not None and api_key == jwt_session_key(user_id)
 
 
 def hash_token(token: str) -> str:

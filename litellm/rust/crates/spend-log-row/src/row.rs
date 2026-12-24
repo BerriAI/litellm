@@ -31,6 +31,7 @@ const MCP_SPEND_LOG_MODEL_PREFIX: &str = "MCP: ";
 const MAX_SPEND_LOG_MODEL_NAME_LENGTH: usize = 256;
 const CLI_SESSION_KEY_PREFIX: &str = "cli-session";
 const JWT_SESSION_KEY_PREFIX: &str = "jwt-session";
+const JWT_SESSION_KEY_MAX_USER_ID_BYTES: usize = 512;
 const SPECIAL_USAGE_FIELDS: [&str; 3] = ["completion_tokens", "prompt_tokens", "total_tokens"];
 
 /// Whether the request succeeded, as the row's `status` column stores it.
@@ -115,9 +116,12 @@ pub fn is_sha256_hex(value: &str) -> bool {
 }
 
 /// The key a request from the JWT of `user_id` is logged under when the JWT maps to no virtual
-/// key, as `get_logged_api_key` names it.
-pub fn jwt_session_key(user_id: &str) -> String {
-    format!("{JWT_SESSION_KEY_PREFIX}-{user_id}")
+/// key, as `get_logged_api_key` names it. The daily rollups index this key next to the user id, so
+/// an id near Postgres's index row limit gets none.
+pub fn jwt_session_key(user_id: &str) -> Option<String> {
+    (1..=JWT_SESSION_KEY_MAX_USER_ID_BYTES)
+        .contains(&user_id.len())
+        .then(|| format!("{JWT_SESSION_KEY_PREFIX}-{user_id}"))
 }
 
 /// Whether `value` is spelled as a JWT user's session key, which no key row is stored under.
@@ -133,7 +137,7 @@ fn is_non_secret_key_value(value: &str, key_alias: &Value, user_id: &str) -> boo
         || HASHED_JWT.is_match(value)
         || (value.starts_with(&format!("{CLI_SESSION_KEY_PREFIX}-"))
             && matches!(key_alias, Value::Str(alias) if alias == value))
-        || (!user_id.is_empty() && value == jwt_session_key(user_id))
+        || jwt_session_key(user_id).is_some_and(|own| own == value)
 }
 
 fn redact_logged_api_key(
@@ -885,7 +889,7 @@ mod tests {
     use rstest::{fixture, rstest};
 
     use crate::py::{as_str, get};
-    use crate::{RowConfig, RowInput, SpendLogRow, SpendLogRowBuilder};
+    use crate::{RowConfig, RowInput, SpendLogRow, SpendLogRowBuilder, jwt_session_key};
 
     #[fixture]
     fn row_builder() -> SpendLogRowBuilder {
@@ -893,6 +897,18 @@ mod tests {
             RowConfig::default(),
             Arc::new(TokenRedactor::new(16, Vec::new())),
         )
+    }
+
+    #[rstest]
+    #[case::no_user_id("", None)]
+    #[case::longest_user_id_with_a_session_key(&"a".repeat(512), Some(format!("jwt-session-{}", "a".repeat(512))))]
+    #[case::one_byte_longer(&"a".repeat(513), None)]
+    #[case::bytes_not_characters(&"é".repeat(257), None)]
+    fn a_user_id_too_long_for_the_rollup_index_gets_no_session_key(
+        #[case] user_id: &str,
+        #[case] expected: Option<String>,
+    ) {
+        assert_eq!(jwt_session_key(user_id), expected);
     }
 
     fn native_row(

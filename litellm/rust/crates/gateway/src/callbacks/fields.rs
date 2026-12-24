@@ -106,10 +106,7 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
         ),
         Credential::Jwt { .. } => {
             let user_id = holder.user().map(|user| user.id().to_owned());
-            let session_key = user_id
-                .as_deref()
-                .filter(|user_id| !user_id.is_empty())
-                .map(jwt_session_key);
+            let session_key = user_id.as_deref().and_then(jwt_session_key);
             (session_key, None, user_id, None, None, None)
         }
     };
