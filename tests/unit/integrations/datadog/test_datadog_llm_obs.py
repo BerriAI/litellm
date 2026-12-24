@@ -152,38 +152,6 @@ def test_a_span_carries_the_session_id_only_when_the_request_has_one(
     assert {key: value for key, value in span.items() if key == "session_id"} == expected
 
 
-def _span_for_request_metadata(logger: DataDogLLMObsLogger, metadata: dict[str, object]) -> dict[str, Any]:
-    kwargs: Final = {**build_payload(), "litellm_params": {"metadata": metadata}}
-    start: Final = datetime(2026, 9, 1, 12, 0, 0)
-    return json.loads(safe_dumps(logger.create_llm_obs_payload(kwargs, start, start + timedelta(seconds=2))))
-
-
-@pytest.mark.parametrize(
-    "span_id", [12345, ["a"], {"a": 1}, "", None], ids=["int", "list", "dict", "empty-string", "null"]
-)
-def test_a_caller_span_id_datadog_would_refuse_is_replaced_with_a_minted_one(
-    logger: DataDogLLMObsLogger, span_id: object
-) -> None:
-    """The intake answers 400 and drops every span in the batch when one span_id is not a non-empty string."""
-    span: Final = _span_for_request_metadata(logger, {"span_id": span_id})
-
-    assert isinstance(span["span_id"], str)
-    assert span["span_id"]
-
-
-@pytest.mark.parametrize("name", [5, ["a"], "", None], ids=["int", "list", "empty-string", "null"])
-def test_a_caller_span_name_datadog_would_refuse_falls_back_to_the_default_name(
-    logger: DataDogLLMObsLogger, name: object
-) -> None:
-    assert _span_for_request_metadata(logger, {"name": name})["name"] == _span_for_request_metadata(logger, {})["name"]
-
-
-def test_a_caller_span_id_and_name_reach_the_span(logger: DataDogLLMObsLogger) -> None:
-    span: Final = _span_for_request_metadata(logger, {"span_id": "caller-span-7", "name": "checkout-agent"})
-
-    assert (span["span_id"], span["name"]) == ("caller-span-7", "checkout-agent")
-
-
 @pytest.mark.parametrize("choices", [["hello"], [None], [], "hello"], ids=["text", "null", "empty", "not-a-list"])
 def test_a_response_without_a_readable_first_choice_ships_a_span_with_no_output_messages(
     logger: DataDogLLMObsLogger, choices: object

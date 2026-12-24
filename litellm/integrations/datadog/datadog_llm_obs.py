@@ -325,17 +325,6 @@ def _text_field(source: Mapping[str, object], key: str, default: str = "") -> st
     return _safe_identifier(source.get(key, default))
 
 
-def _intake_text(metadata: Mapping[str, object], key: str) -> str | None:
-    """The caller's value for a span field Datadog takes only as a non-empty string, since the intake refuses the whole
-    batch over one span that breaks that rule."""
-    value: Final = metadata.get(key)
-    if isinstance(value, str) and value:
-        return value
-    if value is not None:
-        verbose_logger.debug("DataDogLLMObs: ignoring metadata %s, which Datadog takes only as a non-empty string", key)
-    return None
-
-
 def _content_blocks(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
     content: Final = message.get("content")
     if not isinstance(content, list):
@@ -864,8 +853,8 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         payload: Final[LLMObsPayload] = LLMObsPayload(
             parent_id=metadata_parent_id if metadata_parent_id else "undefined",
             trace_id=standard_logging_payload.get("trace_id", str(uuid.uuid4())),
-            span_id=_intake_text(metadata, "span_id") or str(uuid.uuid4()),
-            name=_intake_text(metadata, "name") or "litellm_llm_call",
+            span_id=metadata.get("span_id", str(uuid.uuid4())),
+            name=metadata.get("name", "litellm_llm_call"),
             meta=meta,
             start_ns=int(start_time.timestamp() * 1e9),
             duration=int((end_time - start_time).total_seconds() * 1e9),
