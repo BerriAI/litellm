@@ -5765,6 +5765,89 @@ async def test_anthropic_chat_tells_the_admin_to_set_base_model_when_it_resends_
     assert gateway_base.removeprefix("http://") in base_model_hints[0]
 
 
+_IMAGE_REJECTION: Final = "Invalid request: failed to decode image: invalid or unsupported image format"
+
+
+def _rate_limited() -> httpx.Response:
+    return httpx.Response(
+        429, json={"type": "error", "error": {"type": "rate_limit_error", "message": "Rate limit reached for requests"}}
+    )
+
+
+def _server_error() -> httpx.Response:
+    return httpx.Response(500, json={"type": "error", "error": {"type": "api_error", "message": "Internal server error"}})
+
+
+def _unsigned_reasoning_request(gateway_base: str, stream: bool) -> dict[str, object]:
+    return {
+        "model": "anthropic/kimi-prod",
+        "messages": [
+            _KIMI_TOOL_ROUND[0],
+            {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+            _KIMI_TOOL_ROUND[2],
+        ],
+        "tools": [_BASH_TOOL],
+        "api_base": gateway_base,
+        "api_key": "sk-test",
+        "stream": stream,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
+@pytest.mark.parametrize(
+    "resend_failure",
+    [
+        pytest.param(_rate_limited, id="429"),
+        pytest.param(_server_error, id="500"),
+        pytest.param(partial(_rejection, "Invalid request: the resend was rejected too"), id="400"),
+        pytest.param(partial(httpx.ReadTimeout, "The read operation timed out"), id="timeout"),
+    ],
+)
+async def test_anthropic_chat_raises_the_hosts_first_answer_when_the_guessed_resend_without_unsigned_thinking_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    stream: bool,
+    resend_failure: Callable[[], httpx.Response | Exception],
+    gateway_base: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[_rejection(_IMAGE_REJECTION), resend_failure()]
+        )
+        with pytest.raises(litellm.BadRequestError) as raised:
+            _ = await _replies(_unsigned_reasoning_request(gateway_base, stream), is_async=is_async, stream=stream)
+
+    assert raised.value.status_code == 400
+    assert _IMAGE_REJECTION in str(raised.value)
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == [["thinking", "tool_use"], ["tool_use"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("rejection", "sent_blocks"),
+    [
+        pytest.param(_TOOL_USE_ID_REJECTION, [["thinking", "tool_use"], ["thinking", "tool_use"]], id="tool-use-ids"),
+        pytest.param(_MISSING_SIGNATURE_REJECTION, [["thinking", "tool_use"], ["tool_use"]], id="named-signature"),
+    ],
+)
+async def test_anthropic_chat_raises_the_resends_own_error_after_a_repair_the_hosts_rejection_named(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, rejection: str, sent_blocks: list[list[str]], gateway_base: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[_rejection(rejection), _rate_limited()]
+        )
+        with pytest.raises(litellm.RateLimitError):
+            _ = await _replies(_unsigned_reasoning_request(gateway_base, stream=False), is_async=is_async, stream=False)
+
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == sent_blocks
+
+
 _STRICT_TOOL_REPLY: Final = {
     "id": "msg_strict",
     "type": "message",

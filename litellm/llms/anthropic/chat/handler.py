@@ -557,6 +557,7 @@ _REQUEST_REJECTION_STATUSES: Final = frozenset({400, 422})
 class _RequestRepair:
     request: Mapping[str, object]
     remember_unsigned_thinking_rejection: bool = False
+    is_guess: bool = False
 
 
 def _repaired_request(
@@ -592,10 +593,20 @@ def _repaired_request(
         urlparse(target.api_base).hostname,
         error.status_code,
     )
-    return _RequestRepair(request=without_unsigned_thinking)
+    return _RequestRepair(request=without_unsigned_thinking, is_guess=True)
 
 
 _MAX_REQUEST_REPAIRS: Final = 3
+
+
+def _log_failed_guess(target: _RequestTarget, error: AnthropicError, resend_error: Exception) -> None:
+    verbose_logger.warning(
+        "%s at %s failed the resend without unsigned thinking too (%s), so the caller gets its first answer, %s",
+        target.model,
+        urlparse(target.api_base).hostname,
+        resend_error.status_code if isinstance(resend_error, AnthropicError) else type(resend_error).__name__,
+        error.status_code,
+    )
 
 
 def _send_repairing_rejected_requests(
@@ -613,9 +624,15 @@ def _send_repairing_rejected_requests(
         )
         if repair is None:
             raise
-        repaired_response: Final = _send_repairing_rejected_requests(
-            send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1
-        )
+        try:
+            repaired_response: Final = _send_repairing_rejected_requests(
+                send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1
+            )
+        except Exception as resend_error:
+            if repair.is_guess:
+                _log_failed_guess(target, error, resend_error)
+                raise error from resend_error
+            raise
         if repair.remember_unsigned_thinking_rejection:
             _remember_unsigned_thinking_rejection(target)
         return repaired_response
@@ -638,9 +655,15 @@ async def _asend_repairing_rejected_requests(
         )
         if repair is None:
             raise
-        repaired_response: Final = await _asend_repairing_rejected_requests(
-            send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1
-        )
+        try:
+            repaired_response: Final = await _asend_repairing_rejected_requests(
+                send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1
+            )
+        except Exception as resend_error:
+            if repair.is_guess:
+                _log_failed_guess(target, error, resend_error)
+                raise error from resend_error
+            raise
         if repair.remember_unsigned_thinking_rejection:
             _remember_unsigned_thinking_rejection(target)
         return repaired_response
