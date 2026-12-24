@@ -78,7 +78,7 @@ def _canonical_uuid(text: str) -> str | None:
 
 def _langsmith_id(value: object) -> str | None:
     """The caller's run id in the form LangSmith takes, since it refuses the whole batch over one run whose id is not a
-    lowercase UUID. A UUID in another spelling (uppercase, braces, `urn:uuid:`) keeps its value in the canonical form."""
+    lowercase UUID. A UUID in another spelling (uppercase, braces, `urn:uuid:`) keeps its value in canonical form."""
     if value is None:
         return None
     text: Final = _id_text(value)
@@ -211,7 +211,7 @@ class LangsmithLogger(CustomBatchLogger):
         return {
             "project_name": _langsmith_text(metadata, "project_name", credentials["LANGSMITH_PROJECT"], null_ok=True),
             "run_name": _langsmith_text(metadata, "run_name", self.langsmith_default_run_name, null_ok=False),
-            "run_id": _langsmith_id(metadata.get("id", metadata.get("run_id"))),
+            "run_id": _langsmith_id(metadata.get("id")) or _langsmith_id(metadata.get("run_id")),
             "parent_run_id": metadata.get("parent_run_id", None),
             "trace_id": metadata.get("trace_id", None),
             "session_id": metadata.get("session_id", None),

@@ -662,9 +662,9 @@ class TestLangsmithRootRunIdConsistency:
             {"id": ["a"]},
             {"run_id": CALLER_RUN_ID + "-extra"},
             {"run_id": int("1" * 32)},
-            {"id": "my-request-42", "run_id": CALLER_RUN_ID},
+            {"id": "my-request-42", "run_id": "my-request-43"},
         ],
-        ids=["not-a-uuid", "int", "list", "uuid-with-a-suffix", "32-digit-int", "malformed-id-wins-over-run-id"],
+        ids=["not-a-uuid", "int", "list", "uuid-with-a-suffix", "32-digit-int", "malformed-id-and-run-id"],
     )
     def test_a_caller_run_id_langsmith_would_refuse_is_replaced_with_a_minted_root_run(self, run_ids):
         """LangSmith answers 422 and stores no run of the batch when one run's id is not a UUID."""
@@ -684,8 +684,20 @@ class TestLangsmithRootRunIdConsistency:
             ({"run_id": uuid.UUID(CALLER_RUN_ID)}, CALLER_RUN_ID),
             ({"run_id": OtherLibraryUuid()}, CALLER_RUN_ID),
             ({"id": CALLER_RUN_ID, "run_id": OTHER_RUN_ID}, CALLER_RUN_ID),
+            ({"id": "my-request-42", "run_id": CALLER_RUN_ID}, CALLER_RUN_ID),
+            ({"id": "", "run_id": CALLER_RUN_ID}, CALLER_RUN_ID),
         ],
-        ids=["uppercase", "undashed", "braced", "urn", "uuid-object", "other-library-uuid-object", "id-wins-over-run-id"],
+        ids=[
+            "uppercase",
+            "undashed",
+            "braced",
+            "urn",
+            "uuid-object",
+            "other-library-uuid-object",
+            "id-wins-over-run-id",
+            "malformed-id-falls-back-to-run-id",
+            "empty-id-falls-back-to-run-id",
+        ],
     )
     def test_a_caller_run_id_langsmith_takes_names_the_run(self, run_ids, expected):
         data = json.loads(json.dumps(self._prepare(run_ids), default=str))
