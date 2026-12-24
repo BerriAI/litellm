@@ -20,6 +20,7 @@ from integration._support.auth_accounts import (
     grants_of,
     joined_pod,
     key_hash,
+    permission_id,
     permission_of,
     row_of,
     tickets_server,
@@ -48,7 +49,7 @@ _HELD: Final[Mapping[HolderKind, str]] = MappingProxyType(
         "agent": 'SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id = %s FOR UPDATE',
     }
 )
-_KINDS: Final[tuple[HolderKind, ...]] = ("key",)
+_KINDS: Final[tuple[HolderKind, ...]] = ("team", "key")
 _OFFSETS: Final = (0.0, 0.005, 0.01, 0.02, 0.04)
 
 
@@ -310,3 +311,27 @@ def test_overlapping_edits_of_a_row_keep_the_account(
 
     assert [status for status, _ in answers] == [200, 200], answers
     assert grants_of(made.holder) == {server: "other"}
+
+
+def test_a_recreated_team_id_gets_a_row_of_its_own(
+    pod: Gateway, second: Gateway, scenario: Scenario, tickets: Tickets
+) -> None:
+    team: Final = f"team-{uuid.uuid4().hex}"
+    server: Final = tickets.server
+    holder: Final = Holder("team", team)
+    old: Final = Unassigned(holder, team)
+    scenario.gateway.post("/team/new", {"team_id": team})
+    assert old.update(pod, _mapped(server))[0] == 200
+    left_behind: Final = permission_id(holder)
+    assert pod.request("POST", "/team/delete", {"team_ids": [team]}).status_code == 200
+    scenario.team(team_id=team)
+    assert permission_of(holder) is None
+
+    answers: Final = _while_the_holder_is_held(
+        holder,
+        (lambda: old.update(pod, _mapped(server)), lambda: old.update(second, _others("team", server)["servers"])),
+    )
+
+    assert [status for status, _ in answers] == [200, 200], answers
+    assert permission_id(holder) != left_behind
+    _assert_applied(holder, server, ())

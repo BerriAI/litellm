@@ -1,4 +1,4 @@
-"""The object permission of a key, and the MCP account it names for each server.
+"""The object permission of a key or team, and the MCP account it names for each server.
 
 An endpoint plans an edit before it writes anything, saves it in its holder's transaction, and shows the maps
 on the way out. Prisma ignores ``mcp_auth_profiles``, so no other write can change a map. An account is never access.
@@ -11,12 +11,13 @@ from datetime import timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, TypeVar, overload
 
+from pydantic import BaseModel
 from typing_extensions import LiteralString
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable, StoredProfileGrantError
-from litellm.proxy._types import SpecialMCPServerName
+from litellm.proxy._types import LiteLLM_TeamTable, SpecialMCPServerName
 from litellm.proxy.common_utils.encrypt_decrypt_utils import get_salt_key
 from litellm.proxy.management_helpers.mcp_auth_assignment_types import (
     SERVER_LIST,
@@ -42,6 +43,7 @@ from litellm.proxy.management_helpers.object_permission_utils import (
 from litellm.proxy.mcp_server.auth_profile_selection import select_auth_profile
 from litellm.proxy.mcp_server.stored_auth_profiles import load_auth_profiles
 from litellm.proxy.utils import query_raw_rows
+from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.types.mcp_server.auth_profile import RESERVED_PROFILE_ID, ClientCredentialsAuthProfile, StaticAuthProfile
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
@@ -57,15 +59,19 @@ if TYPE_CHECKING:
 # The same 30 s a team save already gets to wait for its organization; Prisma's default is 5 s.
 PERMISSION_SAVE_TX_TIMEOUT: Final = timedelta(seconds=30)
 
+HolderKind: TypeAlias = Literal["key", "team"]
+
 _ACCOUNT_READERS: Final = (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
-_LOCK: Final[Mapping[Literal["key"], LiteralString]] = MappingProxyType(
+_LOCK: Final[Mapping[HolderKind, LiteralString]] = MappingProxyType(
     {
         "key": 'SELECT object_permission_id FROM "LiteLLM_VerificationToken" WHERE token = $1 FOR UPDATE',
+        "team": 'SELECT object_permission_id FROM "LiteLLM_TeamTable" WHERE team_id = $1 FOR UPDATE',
     }
 )
-_LINK: Final[Mapping[Literal["key"], LiteralString]] = MappingProxyType(
+_LINK: Final[Mapping[HolderKind, LiteralString]] = MappingProxyType(
     {
         "key": 'UPDATE "LiteLLM_VerificationToken" SET object_permission_id = $1 WHERE token = $2',
+        "team": 'UPDATE "LiteLLM_TeamTable" SET object_permission_id = $1 WHERE team_id = $2',
     }
 )
 
@@ -109,9 +115,9 @@ class _OnTransaction:
 
 @dataclass(frozen=True, slots=True)
 class PermissionHolder:
-    """A row that links a permission row. ``id`` is None until that row exists."""
+    """A key or team. ``id`` is None until its row exists."""
 
-    kind: Literal["key"]
+    kind: HolderKind
     id: str | None = None
     permission_id: str | None = None
 
@@ -120,6 +126,7 @@ class PermissionHolder:
 class _Sent:
     fields: Mapping[str, object]  # what the permission write merges over the stored row
     requested: RequestedAssignment
+    can_grant_apps: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,7 +251,7 @@ async def _planned(
     client: "_Database", caller: UserAPIKeyAuth, holder: PermissionHolder, sent: _Sent, *, on_writer: bool
 ) -> PermissionEdit:
     write: Final = await prepare_object_permission_upsert(
-        sent.fields, holder.permission_id, client, carries_accounts=on_writer
+        sent.fields, holder.permission_id, client, can_grant_apps=sent.can_grant_apps, carries_accounts=on_writer
     )
     accounts: Final = (
         None
@@ -268,6 +275,8 @@ async def plan_permission_edit(
     holder: PermissionHolder,
     fields: Mapping[str, object] | None,
     request: LiteLLM_ObjectPermissionBase | Mapping[str, object] | None,
+    *,
+    can_grant_apps: bool = False,
 ) -> PermissionEdit | None:
     """Every read and every refusal (400, 403) of an ``object_permission`` edit, before anything is written.
 
@@ -276,7 +285,7 @@ async def plan_permission_edit(
     """
     if fields is None:
         return None
-    sent: Final = _Sent(fields, requested_assignment(request))
+    sent: Final = _Sent(fields, requested_assignment(request), can_grant_apps)
     return await _planned(client, caller, holder, sent, on_writer=not isinstance(sent.requested, KeepAssignment))
 
 
@@ -313,6 +322,38 @@ async def save_permission_edit(tx: "PrismaTransaction", edit: PermissionEdit) ->
     return permission_id
 
 
+def _listed_servers(request: LiteLLM_ObjectPermissionBase | Mapping[str, object] | None) -> Sequence[str] | None:
+    if isinstance(request, LiteLLM_ObjectPermissionBase):
+        return request.mcp_servers
+    return None if request is None else SERVER_LIST.validate_python(request.get("mcp_servers"))
+
+
+async def plan_new_accounts(
+    client: "_Database", caller: UserAPIKeyAuth, request: LiteLLM_ObjectPermissionBase | Mapping[str, object] | None
+) -> Mapping[str, str] | None:
+    """The map a new holder is saved with, checked before anything is written; None when there is none."""
+    return map_to_write(
+        await _check_assignment(
+            client,
+            caller=caller,
+            stored=StoredGrant({}, ()),
+            requested=requested_assignment(request),
+            mcp_servers=_listed_servers(request),
+        )
+    )
+
+
+async def save_new_accounts(tx: "PrismaTransaction", permission_id: object, accounts: Mapping[str, str] | None) -> None:
+    """Add the planned map to the permission row the new holder's transaction just made."""
+    if accounts is not None:
+        await _save_assignment(tx, str(permission_id), accounts)
+
+
+def audited_accounts(accounts: Mapping[str, str] | None) -> Mapping[str, object]:
+    """What a team's audit entry says of the map it wrote."""
+    return {} if accounts is None else {"object_permission": {"mcp_auth_profiles": dict(accounts)}}
+
+
 _Request: TypeAlias = LiteLLM_ObjectPermissionBase | Mapping[str, object] | None
 _Listed = TypeVar("_Listed")
 
@@ -330,6 +371,8 @@ async def _shown_maps(
 
 
 def _permission_id(holder: object) -> object:
+    if isinstance(holder, LiteLLM_TeamTable):
+        return holder.object_permission_id
     if isinstance(holder, UserAPIKeyAuth):
         return None if holder.object_permission is None else holder.object_permission.object_permission_id
     info: Final = as_str_mapping(holder)
@@ -338,13 +381,49 @@ def _permission_id(holder: object) -> object:
     return info.get("object_permission_id")
 
 
+async def _team_permissions(
+    client: "PrismaClient",
+    holders: Sequence[object],
+    maps: Mapping[str, Mapping[str, str] | StoredProfileGrantError],
+    *,
+    use_writer: bool,
+) -> Mapping[str, LiteLLM_ObjectPermissionTable]:
+    """A team row carries no permission, so the rows that hold a map are read to show it on."""
+    asked: Final = tuple(
+        holder.object_permission_id
+        for holder in holders
+        if isinstance(holder, LiteLLM_TeamTable) and holder.object_permission_id in maps
+    )
+    if not asked:
+        return {}
+    permissions: Final = ObjectPermissionRepository(client)
+    table: Final = permissions.writer_table if use_writer else permissions.table
+    try:
+        rows: Final = await table.find_many(
+            where={"object_permission_id": {"in": list(asked)}}  # bounded-ok: only rows that hold a map
+        )
+    except Exception as exc:  # noqa: BLE001  # a read that only shows accounts never fails the page
+        verbose_proxy_logger.warning("MCP accounts could not be shown on teams: %s", type(exc).__name__)
+        return {}
+    return {
+        row.object_permission_id: LiteLLM_ObjectPermissionTable.model_validate(
+            {**row.model_dump(), "mcp_auth_profiles": maps[row.object_permission_id]}
+        )
+        for row in rows
+    }
+
+
 def _with_shown_map(
     holder: object,
     maps: Mapping[str, Mapping[str, str] | StoredProfileGrantError],
+    team_permissions: Mapping[str, LiteLLM_ObjectPermissionTable],
 ) -> object:
     identity: Final = _permission_id(holder)
     if not isinstance(identity, str) or identity not in maps:
         return holder
+    if isinstance(holder, LiteLLM_TeamTable):
+        row: Final = team_permissions.get(identity)
+        return holder if row is None else holder.model_copy(update={"object_permission": row})
     if isinstance(holder, UserAPIKeyAuth) and holder.object_permission is not None:
         permission: Final = holder.object_permission.model_copy(update={"mcp_auth_profiles": maps[identity]})
         return holder.model_copy(update={"object_permission": permission})
@@ -384,14 +463,32 @@ async def _shown_on(
     maps: Final = await _shown_maps(db, caller, map(_permission_id, holders))
     if not maps:
         return holders
-    return [_with_shown_map(holder, maps) for holder in holders]
+    team_permissions: Final = await _team_permissions(client, holders, maps, use_writer=use_writer)
+    return [_with_shown_map(holder, maps, team_permissions) for holder in holders]
+
+
+@overload
+async def show_saved_accounts(
+    client: "PrismaClient", caller: UserAPIKeyAuth, request: _Request, answer: Mapping[str, object]
+) -> Mapping[str, object]: ...
+
+
+@overload
+async def show_saved_accounts(
+    client: "PrismaClient", caller: UserAPIKeyAuth, request: _Request, answer: BaseModel
+) -> BaseModel | Mapping[str, object]: ...
 
 
 async def show_saved_accounts(
-    client: "PrismaClient", caller: UserAPIKeyAuth, request: _Request, answer: Mapping[str, object]
-) -> Mapping[str, object]:
+    client: "PrismaClient", caller: UserAPIKeyAuth, request: _Request, answer: object
+) -> object:
     """A write's answer, showing the map when the request named accounts. Read on the writer, just written."""
     if isinstance(requested_assignment(request), KeepAssignment):
         return answer
-    (shown,) = await _shown_on(client, caller, (answer,), use_writer=True)
-    return shown
+    if not isinstance(answer, BaseModel):
+        (shown,) = await _shown_on(client, caller, (answer,), use_writer=True)
+        return shown
+    # A written team row carries neither its permission nor the type the reads show maps on.
+    row: Final = LiteLLM_TeamTable.model_validate(answer.model_dump())
+    (team,) = await _shown_on(client, caller, (row,), use_writer=True)
+    return {**answer.model_dump(), "object_permission": team.object_permission}

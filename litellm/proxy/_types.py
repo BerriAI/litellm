@@ -1358,6 +1358,9 @@ from litellm.types.proxy.management_endpoints.request_base import (  # noqa: E40
 from litellm.types.proxy.management_endpoints.request_base import (  # noqa: E402  # re-export after the definitions above
     LiteLLM_ObjectPermissionBase as LiteLLM_ObjectPermissionBase,  # noqa: PLC0414  # public re-export
 )
+from litellm.types.proxy.management_endpoints.request_base import (  # noqa: E402  # re-export after the definitions above
+    parse_account_permission,
+)
 
 
 class GenerateKeyResponse(KeyRequestBase):
@@ -2157,6 +2160,8 @@ class NewTeamRequest(TeamBase):
     enforced_batch_output_expires_after: dict | None = None
     enforced_file_expires_after: dict | None = None
 
+    _keep_accounts = field_validator("object_permission", mode="before")(parse_account_permission)
+
     model_config = ConfigDict(protected_namespaces=())
 
     @field_validator("team_id", mode="before")
@@ -2190,6 +2195,8 @@ class UpdateTeamRequest(LiteLLMPydanticObjectBase):
     guardrails: Optional[List[str]] = None
     policies: Optional[List[str]] = None
     """
+
+    _keep_accounts = field_validator("object_permission", mode="before")(parse_account_permission)
 
     team_id: str  # required
     team_alias: str | None = None

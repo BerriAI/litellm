@@ -188,7 +188,7 @@ class AgentObjectPermission(TypedDict, total=False):
 
 def _refuse_account_map(permission: object) -> object:
     if (as_str_mapping(permission) or {}).get("mcp_auth_profiles") is not None:
-        raise ValueError("mcp_auth_profiles can only be set on keys")
+        raise ValueError("mcp_auth_profiles can only be set on keys and teams")
     return permission
 
 
