@@ -5992,6 +5992,15 @@ def _auto_routers_replaced_by(
     )
 
 
+def _db_credential_names() -> frozenset[str]:
+    """
+    The live credentials the database stores, whether a sync loaded them or the API just created them.
+
+    A bucket upload naming one of them leaves it alone, as a restart does once the database is read.
+    """
+    return frozenset(credential.credential_name for credential in litellm.credential_list if credential.source == "db")
+
+
 def _router_refusal(
     router: Router, upload: _BucketConfigUpload, upsert_ids: tuple[str, ...], replaced_ids: tuple[str, ...]
 ) -> tuple[tuple[str, ...], str] | None:
@@ -6563,7 +6572,6 @@ class ProxyConfig:
         self._bucket_config_read: Mapping[str, object] = MappingProxyType({})
         self._bucket_config_accepted: Mapping[str, object] = MappingProxyType({})
         self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
-        self._db_credential_names: frozenset[str] = frozenset()
         self._bucket_config_unreadable_reason: str | None = None
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
         self._bucket_models_refused: tuple[Mapping[str, object], frozenset[str]] | None = None
@@ -9956,10 +9964,11 @@ class ProxyConfig:
         live_credentials: Final = MappingProxyType(
             {credential.credential_name: credential for credential in credentials_before}
         )
+        stored_in_db: Final = _db_credential_names()
         changed_credentials: Final = tuple(
             credential
             for credential in upload.credentials
-            if credential.credential_name not in self._db_credential_names
+            if credential.credential_name not in stored_in_db
             and live_credentials.get(credential.credential_name) != credential
         )
         if changed_credentials:
@@ -10105,7 +10114,7 @@ class ProxyConfig:
         dropped: Final = (
             (_credential_names_in(self._bucket_config_accepted) | self._bucket_credentials_kept_in_use)
             - frozenset(credential.credential_name for credential in upload.credentials)
-            - self._db_credential_names
+            - _db_credential_names()
         )
         still_used: Final = (dropped & _credential_names_used_by(router)) if dropped else frozenset[str]()
         self._bucket_credentials_kept_in_use = still_used
@@ -11312,7 +11321,6 @@ class ProxyConfig:
         try:
             stored: Final = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
             decrypted: Final = [self.decrypt_credentials(cred) for cred in stored]
-            self._db_credential_names = frozenset(credential.credential_name for credential in decrypted)
             await self.delete_credentials(decrypted)  # delete credentials that are not in the all-up list
             credentials: Final = list(await asyncio.to_thread(resolved_credentials, decrypted))
             CredentialAccessor.upsert_credentials(credentials)  # upsert credentials that are in the all-up list
