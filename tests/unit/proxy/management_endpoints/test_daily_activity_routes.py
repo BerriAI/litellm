@@ -1313,7 +1313,8 @@ def test_admin_gets_team_aliases_without_reading_whole_team_rows_when_the_team_f
             return await super().find_many(where=where, **kwargs)
 
     teams: Final = tuple(
-        LiteLLM_TeamTable(team_id=team_id, team_alias=alias) for team_id, alias in (("team-a", "Team A"), ("team-b", None))
+        LiteLLM_TeamTable(team_id=team_id, team_alias=alias)
+        for team_id, alias in (("team-a", "Team A"), ("team-b", None))
     )
     with _daily_activity_test_client(
         _FakeRepository(_seeded_activity()), _prisma_client(litellm_teamtable=_WholeRowReadsFail(teams))
