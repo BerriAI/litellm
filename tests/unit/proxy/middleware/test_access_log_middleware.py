@@ -490,13 +490,26 @@ async def test_work_after_the_whole_response_was_sent_is_not_counted_in_its_dura
 
 
 @pytest.mark.asyncio
-async def test_a_client_that_hangs_up_before_a_response_sent_at_once_is_logged_as_499():
+async def test_a_response_sent_at_once_goes_out_before_the_event_loop_runs_anything_else():
     logger, lines = _access_logger()
-    middleware = AccessLogMiddleware(_answers_without_reading_the_body, logger=logger, trusted_proxy_cidrs=lambda: ())
+    order: list[str] = []
+    receive, record_sent = _stays_until_the_response_is_sent()
 
-    await middleware(dict(_STREAM_SCOPE), _hangs_up_after_the_request(), _discard)
+    async def answers(_: Scope, receive: Receive, send: Send) -> None:
+        await receive()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        asyncio.get_running_loop().call_soon(order.append, "event loop turned")
+        await send({"type": "http.response.body", "body": b"{}"})
 
-    assert [line["status"] for line in lines.lines] == [499]
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body":
+            order.append("response sent")
+        await record_sent(message)
+
+    await AccessLogMiddleware(answers, logger=logger, trusted_proxy_cidrs=lambda: ())(dict(_STREAM_SCOPE), receive, send)
+    await asyncio.sleep(0)
+
+    assert (order, [line["status"] for line in lines.lines]) == (["response sent", "event loop turned"], [200])
 
 
 @pytest.mark.asyncio

@@ -9,7 +9,6 @@ from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypeAlias, overload
 from urllib.parse import quote
 
-import anyio
 from opentelemetry import trace
 from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -133,25 +132,15 @@ def _error_type(status: int, failure: BaseException | None) -> str | None:
 
 
 class _ObservedResponse:
-    __slots__ = ("body_started", "call_id", "client_left_ns", "clock", "complete", "sent_ns", "status")
+    __slots__ = ("call_id", "client_left_ns", "clock", "complete", "sent_ns", "status")
 
     def __init__(self, clock: Callable[[], int]) -> None:
         self.clock: Final = clock
         self.status: int | None = None
         self.call_id: str | None = None
-        self.body_started: bool = False
         self.complete: bool = False
         self.client_left_ns: int | None = None
         self.sent_ns: int | None = None
-
-    def sends_whole_body(self, message: Message) -> bool:
-        fields: Final = _message_fields(message)
-        return (
-            not self.body_started
-            and self.client_left_ns is None
-            and fields.get("type", "") == "http.response.body"
-            and not fields.get("more_body", False)
-        )
 
     def observe(self, message: Message) -> None:
         fields: Final = _message_fields(message)
@@ -161,7 +150,6 @@ class _ObservedResponse:
             self.call_id = _header(fields.get("headers", ()), _CALL_ID_HEADER)
             return
         if message_type == "http.response.body":
-            self.body_started = True
             self.complete = not fields.get("more_body", False)
             return
         if self.status is None and message_type in _WEBSOCKET_HANDSHAKE_STATUS:
@@ -187,23 +175,6 @@ class _ObservedResponse:
         if self.sent_ns is not None:
             return self.sent_ns
         return self.clock()
-
-
-async def _waiting_message(receive: Receive) -> Message | None:
-    with anyio.CancelScope() as only_if_waiting:
-        only_if_waiting.cancel()
-        return await receive()
-    return None
-
-
-def _is_request_body(message: Message | None) -> bool:
-    return message is not None and _message_fields(message).get("type", "") == "http.request"
-
-
-async def _read_waiting_messages(receive: Receive) -> None:
-    """A body the app never read sits ahead of a disconnect in some servers' queues, so read past it."""
-    while _is_request_body(await _waiting_message(receive)):
-        pass
 
 
 async def _run_app(app: ASGIApp, scope: Scope, receive: Receive, send: Send) -> BaseException | None:
@@ -260,8 +231,6 @@ class AccessLogMiddleware:
             return message
 
         async def observing_send(message: Message) -> None:
-            if response.sends_whole_body(message):
-                await _read_waiting_messages(observing_receive)
             response.observe(message)
             try:
                 await send(message)
