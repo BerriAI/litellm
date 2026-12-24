@@ -445,6 +445,7 @@ export interface LiteLLMWellKnownUiConfig {
   gateway_base_url?: string | null;
   auto_redirect_to_sso: boolean;
   admin_ui_disabled: boolean;
+  agent_discovery_enabled?: boolean;
   sso_configured: boolean;
   hide_default_credentials_hint?: boolean;
   is_control_plane?: boolean;
