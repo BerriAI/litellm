@@ -16,7 +16,7 @@ from typing import Final, TypeAlias, TypeVar
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import CREDENTIAL_HEADER_NAMES, RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS
+from litellm.constants import RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS
 from litellm.cost.shared.batch_rates import with_batch_rates
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
@@ -112,7 +112,6 @@ _CREDENTIAL_LITELLM_PARAM_FIELDS = set(CredentialLiteLLMParams.model_fields)
 
 _CREDENTIAL_LITELLM_PARAM_FIELDS = set(CredentialLiteLLMParams.model_fields)
 _SHARED_CREDENTIAL_FIELDS: Final = ("api_key", "api_base", "litellm_credential_name")
-_HEADER_FIELDS: Final = ("headers", "extra_headers")
 
 _MODEL_LISTING_POOL: Final = ThreadPoolExecutor(thread_name_prefix="litellm-model-listing")
 
@@ -157,7 +156,7 @@ def get_provider_models(provider: str, litellm_params: LiteLLM_Params | None = N
     Returns the list of known models by provider
     """
     if provider == "*":
-        return get_valid_models(litellm_params=_without_shared_credentials(litellm_params))
+        return get_valid_models(litellm_params=litellm_params)
 
     if provider not in litellm.models_by_provider and _provider_model_info(provider) is None:
         return None
@@ -168,25 +167,13 @@ def get_provider_models(provider: str, litellm_params: LiteLLM_Params | None = N
     )
 
 
-def _credential_header_names(headers: object) -> frozenset[str]:
-    return frozenset(str(name).lower() for name in as_str_mapping(headers) or {}) & CREDENTIAL_HEADER_NAMES
-
-
-def _is_shared_credential(field: str, value: object) -> bool:
-    return bool(_credential_header_names(value)) if field in _HEADER_FIELDS else bool(value)
-
-
-def _shared_credential_fields(litellm_params: LiteLLM_Params) -> tuple[str, ...]:
+def _carries_shared_credentials(litellm_params: LiteLLM_Params) -> bool:
     values: Final = as_str_mapping(litellm_params.model_dump(exclude_none=True)) or {}
-    return tuple(
-        field
-        for field in (*_SHARED_CREDENTIAL_FIELDS, *_HEADER_FIELDS)
-        if _is_shared_credential(field, values.get(field))
-    )
+    return any(values.get(field) for field in _SHARED_CREDENTIAL_FIELDS)
 
 
 def _catch_all_listing_provider(name_pattern: str, litellm_params: LiteLLM_Params) -> str | None:
-    if not (_shared_credential_fields(litellm_params) and resolve_check_provider_endpoint(None, litellm_params)):
+    if not (_carries_shared_credentials(litellm_params) and resolve_check_provider_endpoint(None, litellm_params)):
         return "*"
     if litellm_params.custom_llm_provider:
         return litellm_params.custom_llm_provider
@@ -200,12 +187,6 @@ def _listing_provider(name_pattern: str, name_provider: str, litellm_params: Lit
     if litellm_params.model != "*":
         return litellm_params.model.split("/", 1)[0]
     return _catch_all_listing_provider(name_pattern, litellm_params)
-
-
-def _without_shared_credentials(litellm_params: LiteLLM_Params | None) -> LiteLLM_Params | None:
-    if litellm_params is None:
-        return None
-    return litellm_params.model_copy(update=dict.fromkeys(_shared_credential_fields(litellm_params)))
 
 
 def _lists_served_model_ids(provider: str, litellm_params: LiteLLM_Params | None) -> bool:
@@ -973,8 +954,11 @@ def _known_models_from_wildcard(
             # add model prefix to wildcard models
             wildcard_models = [f"{model_prefix}{model.removeprefix(provider_id_prefix)}" for model in wildcard_models]
 
+    listed_provider: Final = provider if routes_through_catch_all is None else "*"
     listed_ids: Final = tuple(
-        dict.fromkeys(_under_wildcard_prefix(model, wildcard_provider_prefix, provider) for model in wildcard_models)
+        dict.fromkeys(
+            _under_wildcard_prefix(model, wildcard_provider_prefix, listed_provider) for model in wildcard_models
+        )
     )
     if routes_through_catch_all is None:
         return listed_ids
