@@ -1908,11 +1908,18 @@ class AnthropicModelInfo(BaseLLMModelInfo):
             (ANTHROPIC_MID_CONVERSATION_TOOL_CHANGES_BETA_HEADER,) if is_mid_conversation_tool_change_used else (),
         )
 
-        # Don't send any beta headers to Vertex, except web search which is required
+        # Vertex AI's chat config adds its own betas and filters the caller's, so only the web search beta it needs
+        # comes from here, and it must not replace the caller's anthropic-beta header
         if is_vertex_request is True:
-            # Vertex AI requires web search beta header for web search to work
             if web_search_tool_used:
-                headers["anthropic-beta"] = ANTHROPIC_BETA_HEADER_VALUES.WEB_SEARCH_2025_03_05.value
+                headers["anthropic-beta"] = ",".join(
+                    sorted(
+                        {
+                            ANTHROPIC_BETA_HEADER_VALUES.WEB_SEARCH_2025_03_05.value,
+                            *filter(None, map(str.strip, user_anthropic_beta_headers or ())),
+                        }
+                    )
+                )
         elif len(all_betas) > 0:
             headers["anthropic-beta"] = ",".join(all_betas)
 

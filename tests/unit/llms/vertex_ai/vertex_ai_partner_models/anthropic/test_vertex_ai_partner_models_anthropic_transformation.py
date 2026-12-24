@@ -640,6 +640,60 @@ async def test_vertex_ai_anthropic_prompt_caching_does_not_add_beta_header(
     assert "anthropic_beta" not in json.loads(request.content)
 
 
+_COMPUTER_20250124_TOOL: Final = {
+    "type": "computer_20250124",
+    "function": {"name": "computer", "parameters": {"display_width_px": 1024, "display_height_px": 768}},
+}
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(
+    ("extra_tools", "auto_betas"),
+    [((), set()), ((_COMPUTER_20250124_TOOL,), {"computer-use-2025-01-24"})],
+    ids=["web_search_only", "web_search_and_computer"],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_vertex_ai_anthropic_web_search_keeps_the_callers_anthropic_beta_on_the_wire(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    sync_mode: bool,
+    extra_tools: tuple[dict[str, object], ...],
+    auto_betas: set[str],
+) -> None:
+    from litellm.main import vertex_partner_models_chat_completion
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(
+        vertex_partner_models_chat_completion._credentials_project_mapping,
+        ("test-vertex-credentials", "test-project"),
+        (Credentials(token="test-vertex-token"), "test-project"),
+    )
+    route: Final = respx_mock.post(
+        "https://us-east5-aiplatform.googleapis.com/v1/projects/test-project/locations/us-east5/"
+        "publishers/anthropic/models/claude-sonnet-4-6:rawPredict"
+    ).mock(return_value=httpx.Response(200, json=_VERTEX_MESSAGE_RESPONSE))
+    call_params: Final = {
+        "model": "vertex_ai/claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": "What is the population of Lyon?"}],
+        "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}, *extra_tools],
+        "extra_headers": {"anthropic-beta": "interleaved-thinking-2025-05-14, files-api-2025-04-14"},
+        "vertex_project": "test-project",
+        "vertex_location": "us-east5",
+        "vertex_credentials": "test-vertex-credentials",
+        "max_retries": 0,
+    }
+
+    if sync_mode:
+        litellm.completion(**call_params)
+    else:
+        await litellm.acompletion(**call_params)
+
+    assert route.call_count == 1
+    sent_betas: Final = set(route.calls[0].request.headers["anthropic-beta"].split(","))
+    assert sent_betas == {"web-search-2025-03-05", "interleaved-thinking-2025-05-14", *auto_betas}
+
+
 def test_vertex_ai_partner_models_anthropic_forwards_prompt_caching_scope_beta_header(
     local_beta_headers_config: None,
 ) -> None:
