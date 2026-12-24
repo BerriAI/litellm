@@ -2731,6 +2731,23 @@ class TestToolPermissionGuardrailAnthropicMessages:
         assert result["tools"] == self._kept_tools_of(shape, [self._programmatic_tool(shape, "get_time", None)])
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_type", ["acompletion", "anthropic_messages", "responses"])
+    async def test_pre_call_rewrite_leaves_a_malformed_caller_list_for_the_provider_to_reject(
+        self, call_type: CallTypesLiteral
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], "rewrite")
+        malformed = {"name": "get_weather", "input_schema": {"type": "object"}, "allowed_callers": [{"type": "direct"}]}
+        data = {
+            "model": "claude-opus-5-6",
+            "messages": [{"role": "user", "content": "Weather?"}],
+            "tools": [{"type": "code_execution_20250825", "name": "code_execution"}, malformed],
+        }
+
+        result = await self._run_pre_call(guardrail, data, call_type)
+
+        assert result["tools"] == [malformed]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("shape", ["chat", "chat_function", "messages", "responses", "responses_namespace"])
     async def test_pre_call_rewrite_keeps_direct_calls_to_a_tool_code_execution_may_also_call(self, shape: str) -> None:
         guardrail = self._pre_call([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], "rewrite")

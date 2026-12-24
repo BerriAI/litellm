@@ -356,7 +356,7 @@ def _without_denied_callers(tool: object, denied_callers: frozenset[str]) -> tup
         return (tool,)
     holder: Final = _callers_holder(fields) or fields
     callers: Final = _effective_callers(fields)
-    kept: Final = [caller for caller in callers if caller not in denied_callers]
+    kept: Final = [caller for caller in callers if not isinstance(caller, str) or caller not in denied_callers]
     if len(kept) == len(callers):
         return (tool,)
     if not kept and not _is_web_tool(fields):
