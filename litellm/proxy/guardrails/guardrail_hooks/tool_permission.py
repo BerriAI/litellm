@@ -69,11 +69,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.tool_permission import (
     ToolPermissionRule,
     ToolResult,
 )
-from litellm.types.proxy.policy_engine.pipeline_types import (
-    DETECT_ONLY_PIPELINE_ACTIONS,
-    GuardrailPipeline,
-    PipelineStep,
-)
+from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
 from litellm.types.utils import (
     CallTypes,
     CallTypesLiteral,
@@ -315,6 +311,7 @@ class _PolicyPipeline:
 class _PipelineStepFor:
     policy_name: str
     step: PipelineStep
+    is_last: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,17 +354,28 @@ def _pre_call_pipelines(data: Mapping[str, object]) -> tuple[_PolicyPipeline, ..
 
 
 def _pipeline_steps(found: _PolicyPipeline) -> tuple[_PipelineStepFor, ...]:
-    return tuple(_PipelineStepFor(found.policy_name, step) for step in found.pipeline.steps)
+    last_index: Final = len(found.pipeline.steps) - 1
+    return tuple(
+        _PipelineStepFor(found.policy_name, step, index == last_index)
+        for index, step in enumerate(found.pipeline.steps)
+    )
 
 
 def _file_decision_for_step(found: _PipelineStepFor, detection_message: str) -> _FileDecision:
-    if found.step.on_fail in DETECT_ONLY_PIPELINE_ACTIONS:
+    if found.step.on_fail == "allow" or (found.step.on_fail == "next" and found.is_last):
         return _LetFileThrough(detection_message)
     if found.step.on_fail == "modify_response":
         return _ReplaceResponse(
             found.step.modify_response_message or "Response modified by pipeline", found.policy_name
         )
     return _RejectFile(detection_message)
+
+
+def _requested_model(data: Mapping[str, object]) -> str:
+    buckets: Final = (_object_mapping(data.get(key)) for key in _PIPELINE_METADATA_KEYS)
+    model_groups: Final = (_non_empty_string(bucket.get("model_group")) for bucket in buckets if bucket is not None)
+    model: Final = next((group for group in model_groups if group is not None), None) or data.get("model")
+    return model if isinstance(model, str) else "unknown"
 
 
 def _mark_rejected_before_the_call(data: Mapping[str, object]) -> None:
@@ -1888,10 +1896,9 @@ class ToolPermissionGuardrail(CustomGuardrail):
                 return checked
             case _ReplaceResponse(message=message, policy_name=policy_name):
                 _mark_rejected_before_the_call(request)
-                model: Final = request.get("model")
                 raise ModifyResponseException(
                     message=message,
-                    model=model if isinstance(model, str) else "unknown",
+                    model=_requested_model(request),
                     request_data=request,
                     guardrail_name=f"pipeline:{policy_name}",
                 )

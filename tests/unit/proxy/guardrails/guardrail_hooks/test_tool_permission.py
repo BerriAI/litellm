@@ -2029,12 +2029,13 @@ class TestToolPermissionGuardrailContainerUploads:
             return f"replaced: {replaced.message}"
         return "through"
 
-    def _pipeline_request(self, mode: str, step: PipelineStep) -> dict[str, object]:
+    def _pipeline_request(self, mode: str, *steps: PipelineStep) -> dict[str, object]:
         return {
             **self._request(),
             "metadata": {
-                "_guardrail_pipelines": [("monitor-tools", GuardrailPipeline(mode=mode, steps=[step]))],
-                "_pipeline_managed_guardrails": frozenset({step.guardrail}),
+                "model_group": "claude-reviewed",
+                "_guardrail_pipelines": [("monitor-tools", GuardrailPipeline(mode=mode, steps=list(steps)))],
+                "_pipeline_managed_guardrails": frozenset(step.guardrail for step in steps),
             },
         }
 
@@ -2068,6 +2069,35 @@ class TestToolPermissionGuardrailContainerUploads:
         guardrail.mark_pre_call_hook_ran(request)
 
         assert await self._outcome(guardrail, request) == outcome
+
+    @pytest.mark.asyncio
+    async def test_rejects_a_file_when_a_later_pipeline_step_could_still_block_it(self) -> None:
+        guardrail = self._guardrail(
+            [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
+        )
+        request = self._pipeline_request(
+            "pre_call",
+            PipelineStep(guardrail="container-uploads", on_fail="next"),
+            PipelineStep(guardrail="strict-tools", on_fail="block"),
+        )
+        guardrail.mark_pre_call_hook_ran(request)
+
+        assert await self._outcome(guardrail, request) == "rejected"
+
+    @pytest.mark.asyncio
+    async def test_replaces_the_reply_under_the_model_name_the_client_called(self) -> None:
+        guardrail = self._guardrail(
+            [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
+        )
+        request = self._pipeline_request(
+            "pre_call", PipelineStep(guardrail="container-uploads", on_fail="modify_response")
+        )
+        guardrail.mark_pre_call_hook_ran(request)
+
+        with pytest.raises(ModifyResponseException) as replaced:
+            await self._deployment_call(guardrail, request)
+
+        assert replaced.value.model == "claude-reviewed"
 
     @pytest.mark.asyncio
     async def test_logs_a_file_a_pipeline_lets_through_as_an_intervention(self) -> None:
