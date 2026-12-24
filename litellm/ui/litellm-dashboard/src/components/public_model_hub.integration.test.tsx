@@ -415,7 +415,7 @@ describe("PublicModelHub", () => {
 
     fireEvent.click(await screen.findByRole("row", { name: "Open model example-reranker" }));
 
-    const example = (await screen.findByText(/\/v1\/rerank/)).closest("pre");
+    const example = await screen.findByText(/\/v1\/rerank/);
     expect(example).toHaveTextContent('"model": "example-reranker"');
     expect(example).toHaveTextContent('"documents": [');
     expect(example).not.toHaveTextContent("chat.completions");
