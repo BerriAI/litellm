@@ -5,8 +5,10 @@ wrote thinking after text goes back with the thinking moved ahead of the text.
 """
 
 import asyncio
+import json
 from typing import Final
 
+import httpx
 import pytest
 
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -15,6 +17,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 )
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.llms.bedrock.chat.invoke_handler import AWSEventStreamDecoder
+from litellm.types.utils import ModelResponse
 
 MODEL: Final = "us.anthropic.claude-opus-5-6"
 TOOL_CALLS: Final[list[dict[str, object]]] = [
@@ -168,3 +171,53 @@ def test_stream_marks_first_fragment_of_thinking_written_after_text():
         for block in decoder.converse_chunk_parser(event).choices[0].delta.get("thinking_blocks") or ()
     ]
     assert offsets == [None, None, 4, None, 10]
+
+
+def test_json_answer_drops_offsets_measured_on_the_text_it_replaced():
+    answer: Final = {"answer": "Linz", "confidence": "low"}
+    response_json: Final = {
+        "metrics": {"latencyMs": 100},
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [
+                    _reasoning("t0", "s0"),
+                    {"text": "My plan"},
+                    _reasoning("t1", "s1"),
+                    {"toolUse": {"toolUseId": "tooluse_001", "name": "json_tool_call", "input": answer}},
+                ],
+            }
+        },
+        "stopReason": "tool_use",
+        "usage": {"inputTokens": 50, "outputTokens": 20, "totalTokens": 70},
+    }
+    message: Final = (
+        AmazonConverseConfig()
+        ._transform_response(
+            model=MODEL,
+            response=httpx.Response(200, json=response_json),
+            model_response=ModelResponse(),
+            stream=False,
+            logging_obj=None,
+            optional_params={
+                "json_mode": True,
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "json_tool_call",
+                            "parameters": {"type": "object", "additionalProperties": True, "properties": {}},
+                        },
+                    }
+                ],
+            },
+            api_key=None,
+            data={},
+            messages=[],
+            encoding=None,
+        )
+        .choices[0]
+        .message
+    )
+    assert json.loads(message.content) == answer
+    assert message.thinking_blocks == [_thinking("t0", "s0"), _thinking("t1", "s1")]
