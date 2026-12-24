@@ -211,6 +211,7 @@ log_raw_request_response: bool = False
 log_client_error_tracebacks: bool = False
 log_auth_failure_key_identity: bool = False
 request_correlation_in_logs: bool = False
+strip_base64_files_from_logs: bool = False
 redact_messages_in_exceptions: Optional[bool] = False
 redact_user_api_key_info: Optional[bool] = False
 # When True (default — preserves historical behavior), the Router appends
@@ -747,6 +748,7 @@ wally_models: Final[Set[str]] = set()
 huawei_maas_models: Final[Set[str]] = set()
 sparkmaas_models: Final[set[str]] = set()  # mutable-ok: the shared model catalog updates this set in place
 lyceum_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+coreweave_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 zerogpu_models: Final[Set[str]] = set()
 v0_models: Set[str] = set()
 vispark_models: Final[Set[str]] = set()
@@ -943,6 +945,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "huawei_maas": huawei_maas_models,
             "sparkmaas": sparkmaas_models,
             "lyceum": lyceum_models,
+            "coreweave": coreweave_models,
             "zerogpu": zerogpu_models,
             "v0": v0_models,
             "vispark": vispark_models,
@@ -1292,6 +1295,7 @@ def _known_models() -> frozenset[str]:
         | huawei_maas_models
         | sparkmaas_models
         | lyceum_models
+        | coreweave_models
         | zerogpu_models
         | v0_models
         | vispark_models
@@ -1446,6 +1450,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "huawei_maas": huawei_maas_models,
         "sparkmaas": sparkmaas_models,
         "lyceum": lyceum_models,
+        "coreweave": coreweave_models,
         "zerogpu": zerogpu_models,
         "v0": v0_models,
         "vispark": vispark_models,

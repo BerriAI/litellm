@@ -9303,6 +9303,23 @@ async def test_get_allowed_mcp_servers_from_mcp_server_names_known_alias_returns
 
 
 @pytest.mark.asyncio
+async def test_get_allowed_mcp_servers_from_mcp_server_names_exact_server_id_beats_case_variant_name():
+    from litellm.proxy.mcp_server.operations import _get_allowed_mcp_servers_from_mcp_server_names
+
+    allowed: Final = [
+        _make_mcp_server_for_scope_filter("id-s9", "Sh9"),
+        _make_mcp_server_for_scope_filter("sh9", "sh10x"),
+    ]
+
+    result: Final = await _get_allowed_mcp_servers_from_mcp_server_names(
+        mcp_servers=["sh9"],
+        allowed_mcp_servers=allowed,
+    )
+
+    assert [s.server_id for s in result] == ["sh9"]
+
+
+@pytest.mark.asyncio
 async def test_get_allowed_mcp_servers_from_mcp_server_names_mixed_known_and_unknown():
     """
     Mixed scope (one valid + one unknown) returns only the resolved server,
@@ -10298,6 +10315,7 @@ async def test_call_tool_with_legacy_db_m2m_server_resolves_oauth2_flow():
     ):
         mock_manager.get_allowed_mcp_servers = AsyncMock(return_value=["legacy-m2m-id"])
         mock_manager.get_mcp_server_by_id = MagicMock(return_value=legacy_server)
+        mock_manager.filter_server_ids_by_ip_with_info = lambda server_ids, client_ip: (server_ids, 0)
 
         await call_mcp_tool(name="legacy_m2m-tool", arguments={}, user_api_key_auth=user_auth)
 
@@ -12916,3 +12934,19 @@ def test_a_tool_call_record_carries_the_id_of_the_server_that_owns_the_tool() ->
     record: Final = operations._get_standard_logging_mcp_tool_call(name="echo", arguments={}, server_name="other")
 
     assert record["mcp_server_id"] == "id-2"
+
+
+def test_a_tool_call_record_carries_the_called_servers_id_when_the_tool_name_matches_nothing() -> None:
+    from litellm.proxy.mcp_server import operations
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    called_server: Final = MCPServer(
+        server_id="id-called", name="called", transport=MCPTransport.http, url="http://upstream"
+    )
+
+    record: Final = operations._get_standard_logging_mcp_tool_call(
+        name="no_such_tool", arguments={}, server_name="called", resolved_server=called_server
+    )
+
+    assert record["mcp_server_id"] == "id-called"
