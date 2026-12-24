@@ -550,6 +550,24 @@ async def test_a_team_alias_chat_leaves_at_another_team_alias_is_not_listed(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("team_models", [["no-default-models"], ["fast", "openai/gpt-4.1-mini"]])
+async def test_a_team_alias_chat_leaves_at_a_team_alias_a_wildcard_route_serves_stays_listed(
+    router: Router, monkeypatch: pytest.MonkeyPatch, team_models: list[str]
+) -> None:
+    wildcard_router: Final = Router(model_list=[_deployment("openai/*", "openai/*")])
+    monkeypatch.setattr(proxy_server, "llm_router", wildcard_router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", wildcard_router.model_list)
+    caller: Final = _team_member(
+        models=["fast", "openai/gpt-4.1-mini"],
+        team_models=team_models,
+        team_model_aliases={"fast": "openai/gpt-4.1-mini", "openai/gpt-4.1-mini": "openai/gpt-4.1"},
+    )
+
+    assert await _v1_models(caller) == ["fast", "openai/gpt-4.1-mini"]
+    assert list(await _model_group_rows(caller)) == ["fast", "openai/gpt-4.1-mini"]
+
+
+@pytest.mark.asyncio
 async def test_a_team_alias_to_a_deleted_team_model_is_not_listed(router: Router) -> None:
     caller: Final = _team_member(
         models=["model_name_team1_gone"],

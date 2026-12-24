@@ -14427,6 +14427,7 @@ async def _key_model_listing(
                 _describable_model_groups(
                     listed_entries, hidden_names, user_api_key_dict, team_id, verdict.kept_alias_targets
                 ),
+                ClaudeCodeRoutingNames(llm_router, team_id or user_api_key_dict.team_id),
             )
             if entry[0] not in verdict.hid
         ),
@@ -21395,6 +21396,7 @@ async def model_group_info(
                 _describable_model_groups(
                     kept_entries, blocked_names, user_api_key_dict, requested_team_id, verdict.kept_alias_targets
                 ),
+                ClaudeCodeRoutingNames(llm_router, requested_team_id or user_api_key_dict.team_id),
             )
             if (model_group is None or entry[0] == model_group) and entry[0] not in verdict.hid
         ),
@@ -21446,14 +21448,15 @@ def _listing_with_aliases_to_unpaused_models(
     unpaused_public_entries: Sequence[tuple[str, str]],
     aliases: CallerAliases,
     deployed: Container[str],
+    routable: Container[str],
 ) -> tuple[tuple[str, str], ...]:
-    described: Final = alias_listing_entries(unpaused_public_entries, aliases, deployed)
+    described: Final = alias_listing_entries(unpaused_public_entries, aliases, deployed, routable)
     lookup_by_name: Final = MappingProxyType(dict(described))
     shown_names: Final = frozenset(name for name, _ in (*listed_entries, *unpaused_public_entries))
     return (
         *(
             (name, lookup_by_name.get(name, lookup_id))
-            for name, lookup_id in without_aliases_chat_cannot_finish(listed_entries, aliases, deployed)
+            for name, lookup_id in without_aliases_chat_cannot_finish(listed_entries, aliases, deployed, routable)
         ),
         *(entry for entry in described if entry[0] not in shown_names),
     )
