@@ -24020,6 +24020,7 @@
         ]
     },
     "dashscope/qwen-image-3.0": {
+        "input_cost_per_image": 0.003,
         "litellm_provider": "dashscope",
         "mode": "image_generation",
         "output_cost_per_image": 0.03,
@@ -25890,6 +25891,7 @@
         ]
     },
     "qwencloud/qwen-image-3.0": {
+        "input_cost_per_image": 0.003,
         "litellm_provider": "qwencloud",
         "mode": "image_generation",
         "output_cost_per_image": 0.03,
@@ -27928,6 +27930,7 @@
         ]
     },
     "qwen_ai_platform/qwen-image-3.0": {
+        "input_cost_per_image": 0.00275,
         "litellm_provider": "qwen_ai_platform",
         "mode": "image_generation",
         "output_cost_per_image": 0.024754,

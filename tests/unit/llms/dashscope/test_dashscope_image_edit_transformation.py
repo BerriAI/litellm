@@ -535,6 +535,25 @@ def test_an_alias_edit_with_no_deployment_price_is_billed_at_the_alias_row_image
 
 
 @pytest.mark.parametrize("provider", ("dashscope", "qwencloud", "qwen_ai_platform"))
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_a_qwen_image_3_edit_with_no_deployment_price_also_bills_the_input_images_dashscope_reports(
+    provider: str,
+) -> None:
+    def cost_of_an_edit(input_images: int) -> float:
+        return litellm.completion_cost(
+            completion_response=_edited_images(count=2, input_images=input_images),
+            model=f"{provider}/qwen-image-3.0",
+            call_type="aimage_edit",
+            custom_llm_provider=provider,
+        )
+
+    input_images_cost: Final = cost_of_an_edit(input_images=3) - cost_of_an_edit(input_images=0)
+
+    assert input_images_cost > 0
+    assert input_images_cost == pytest.approx(3 * litellm.model_cost[f"{provider}/qwen-image-3.0"]["input_cost_per_image"])
+
+
+@pytest.mark.parametrize("provider", ("dashscope", "qwencloud", "qwen_ai_platform"))
 @pytest.mark.parametrize("model", ("qwen-image-2.0", "qwen-image-2.0-pro", "qwen-image-3.0", "qwen-image-3.0-pro"))
 @pytest.mark.usefixtures("local_model_cost_map")
 def test_every_image_model_row_lists_the_image_edits_endpoint(provider: str, model: str) -> None:
