@@ -10,8 +10,9 @@ import respx
 import litellm
 from litellm import Router
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.types.utils import CredentialItem
 
-_OWN_KEY: Final = "sk-deployment-own"
+_OWN_KEY: Final = "<DEPLOYMENT_KEY>"
 _MESSAGES: Final = [{"role": "user", "content": "Say ok"}]
 
 
@@ -112,14 +113,64 @@ def test_bare_catch_all_leaves_a_name_no_provider_claims_to_the_usual_missing_pr
 
 
 @respx.mock
+def test_a_request_that_names_another_provider_cannot_take_a_bare_catch_alls_key_there() -> None:
+    _answer_unauthorized()
+
+    with pytest.raises(litellm.BadRequestError):
+        _router("openai/*", {"api_key": _OWN_KEY}).completion(
+            model="openai/gpt-5.4-mini", messages=_MESSAGES, custom_llm_provider="anthropic", num_retries=0
+        )
+
+    assert _hosts_sent(_OWN_KEY) == frozenset()
+
+
+@respx.mock
+def test_a_caller_sending_its_own_key_reaches_the_provider_with_that_key_alone() -> None:
+    _answer_unauthorized()
+
+    with pytest.raises(litellm.AuthenticationError):
+        _router("openai/*", {"api_key": _OWN_KEY}).completion(
+            model="openai/claude-haiku-5-5", messages=_MESSAGES, api_key="<CALLER_KEY>", num_retries=0
+        )
+
+    assert _hosts_sent("<CALLER_KEY>") == frozenset({"api.anthropic.com"})
+    assert _hosts_sent(_OWN_KEY) == frozenset()
+
+
+@respx.mock
+def test_a_bare_catch_all_whose_named_credential_holds_a_gateway_url_sends_there(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="team-gateway-credential",
+                credential_info={},
+                credential_values={"api_key": _OWN_KEY, "api_base": "http://gateway.test/v1"},
+            )
+        ],
+    )
+    _answer_unauthorized()
+
+    with pytest.raises(litellm.AuthenticationError):
+        _router("gateway/*", {"litellm_credential_name": "team-gateway-credential"}).completion(
+            model="gateway/gpt-5.4-mini", messages=_MESSAGES, num_retries=0
+        )
+
+    assert _hosts_sent(_OWN_KEY) == frozenset({"gateway.test"})
+
+
+@respx.mock
 def test_bare_catch_all_without_its_own_key_sends_each_provider_its_env_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env-anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "<ENV_ANTHROPIC_KEY>")
     _answer_unauthorized()
 
     with pytest.raises(litellm.AuthenticationError):
         _router("*", {}).completion(model="claude-haiku-5-5", messages=_MESSAGES, num_retries=0)
 
-    assert _hosts_sent("sk-env-anthropic") == frozenset({"api.anthropic.com"})
+    assert _hosts_sent("<ENV_ANTHROPIC_KEY>") == frozenset({"api.anthropic.com"})
 
 
 @respx.mock
@@ -167,7 +218,7 @@ async def test_a_file_upload_fans_out_to_no_bare_catch_all_that_would_send_its_k
     )
     router: Final = Router(
         model_list=[
-            {"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": "sk-picked", "weight": 1}},
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": "<PICKED_KEY>", "weight": 1}},
             {"model_name": "openai/*", "litellm_params": {"model": "*", "api_key": _OWN_KEY, "weight": 0}},
         ]
     )
@@ -176,7 +227,7 @@ async def test_a_file_upload_fans_out_to_no_bare_catch_all_that_would_send_its_k
         model="openai/anthropic/claude-haiku-5-5", file=("batch.jsonl", b'{"a": 1}\n'), purpose="batch"
     )
 
-    assert _hosts_sent("sk-picked") == frozenset({"api.openai.com"})
+    assert _hosts_sent("<PICKED_KEY>") == frozenset({"api.openai.com"})
     assert _hosts_sent(_OWN_KEY) == frozenset()
 
 
@@ -184,7 +235,7 @@ async def test_a_file_upload_fans_out_to_no_bare_catch_all_that_would_send_its_k
 def test_a_group_sharing_a_name_with_a_refusing_bare_catch_all_serves_every_request_from_the_other_deployment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env-anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "<ENV_ANTHROPIC_KEY>")
     respx.post("https://api.anthropic.com/v1/messages").mock(
         return_value=httpx.Response(
             200,
@@ -213,7 +264,29 @@ def test_a_group_sharing_a_name_with_a_refusing_bare_catch_all_serves_every_requ
 
     assert replies == ["ok"] * 6
     assert _hosts_sent(_OWN_KEY) == frozenset()
-    assert _hosts_sent("sk-env-anthropic") == frozenset({"api.anthropic.com"})
+    assert _hosts_sent("<ENV_ANTHROPIC_KEY>") == frozenset({"api.anthropic.com"})
+
+
+@respx.mock
+def test_a_provider_outage_behind_a_refusing_bare_catch_all_reaches_the_caller_as_the_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "<ENV_ANTHROPIC_KEY>")
+    respx.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(500, json={"type": "error", "error": {"type": "api_error", "message": "down"}})
+    )
+    router: Final = Router(
+        model_list=[
+            {"model_name": "team/*", "litellm_params": {"model": "*", "order": 1}},
+            {"model_name": "team/*", "litellm_params": {"model": "*", "api_key": _OWN_KEY, "order": 2}},
+        ],
+        num_retries=2,
+    )
+
+    with pytest.raises(litellm.InternalServerError):
+        router.completion(model="team/claude-haiku-5-5", messages=_MESSAGES)
+
+    assert _hosts_sent(_OWN_KEY) == frozenset()
 
 
 class _FailureRecorder(CustomLogger):

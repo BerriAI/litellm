@@ -37,7 +37,12 @@ from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
 from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, DEFAULT_MAX_RECURSE_DEPTH, SEMANTIC_CACHE_POLICY_KEY
-from litellm.exceptions import MissingResponsesMessageRoleError, Timeout, UnknownPreviousResponseError
+from litellm.exceptions import (
+    CredentialScopeError,
+    MissingResponsesMessageRoleError,
+    Timeout,
+    UnknownPreviousResponseError,
+)
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
@@ -5683,13 +5688,15 @@ class _Driver:
         stamp_error(self._plan, error, deployment, served)  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
         if counts_failure:
             self._core._endpoints.attempt_failed(self._plan, error, deployment, call, str(step.get("model")))  # pyright: ignore[reportPrivateUsage]  # see above
-        self._last_error = error
         if isinstance(error, (UnknownPreviousResponseError, MissingResponsesMessageRoleError)):
             self._ending_error = error
         if _answered_without_an_image(error) and self._answer_without_an_image is None:
             self._answer_without_an_image = error
         fallback_level: Final = step.get("fallback_level")
         level: Final = fallback_level if isinstance(fallback_level, int) else 0
+        earlier: Final = self._last_error
+        shown: Final = earlier if isinstance(error, CredentialScopeError) and earlier is not None else error
+        self._last_error = shown
         if level == self._base_level and self._first_base_attempt_error is None:
             self._first_base_attempt_error = error
         retry: Final = step.get("retry")
@@ -5697,7 +5704,7 @@ class _Driver:
             self._chain_to_hop_first(error, level)
             if isinstance(error, Exception) and is_guardrail_intervention(error):
                 self._ending_error = error
-        self._level_errors[level] = error
+        self._level_errors[level] = shown
         attempted_on: Final = step.get("deployment_id")
         if isinstance(attempted_on, str):
             self._attempt_errors[(level, attempted_on)] = error

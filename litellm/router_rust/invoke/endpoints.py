@@ -1054,7 +1054,7 @@ def attempt_call(
 ) -> AttemptCall:
     """``authenticated`` is the request before a fallback's own params went over it, the only place the
     virtual key's cache controls are read from."""
-    credential_refusal: Final = own_credentials_refusal(deployment, core.configured_deployment)
+    credential_refusal: Final = own_credentials_refusal(deployment, core.configured_deployment, request)
     if credential_refusal is not None:
         log_refused_pick(request, credential_refusal)
         raise credential_refusal
@@ -2814,7 +2814,7 @@ class RustEndpoints:
                 errors.append(error)
                 return None
 
-        deployments: Final = self._credential_scoped(healthy if isinstance(healthy, Sequence) else (healthy,))
+        deployments: Final = self._credential_scoped(healthy if isinstance(healthy, Sequence) else (healthy,), kwargs)
         if not deployments:
             raise Exception("No healthy deployments found.")  # noqa: TRY002  # as the Python router
         results: Final = await asyncio.gather(*(try_retrieve(as_dict(d)) for d in deployments), return_exceptions=True)
@@ -2858,11 +2858,13 @@ class RustEndpoints:
     async def acreate_file(self, model: str, **kwargs: object) -> object:  # kwargs-ok: the request
         return await self._core.drive(PLANS["acreate_file"], {**kwargs, "model": model})
 
-    def _credential_scoped(self, deployments: Iterable[object]) -> list[object]:  # mutable-ok: the fan-outs take a list
+    def _credential_scoped(
+        self, deployments: Iterable[object], request: Mapping[str, object]
+    ) -> list[object]:  # mutable-ok: the fan-outs take a list
         return [
             deployment
             for deployment in deployments
-            if own_credentials_refusal(as_dict(deployment), self._core.configured_deployment) is None
+            if own_credentials_refusal(as_dict(deployment), self._core.configured_deployment, request) is None
         ]
 
     async def create_file_everywhere(self, kwargs: Mapping[str, object], requested: str, specific: object) -> object:
@@ -2889,7 +2891,7 @@ class RustEndpoints:
             batch_upload=is_batch_upload(request),
             batch_api=True,
         )
-        deployments: Final = self._credential_scoped(healthy if isinstance(healthy, Sequence) else (healthy,))
+        deployments: Final = self._credential_scoped(healthy if isinstance(healthy, Sequence) else (healthy,), request)
         routing: Final = await self._target_routing(
             request,
             tuple(target for target in dict.fromkeys(target_model_names) if target != requested),

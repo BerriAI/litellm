@@ -1,10 +1,12 @@
 import itertools
 from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from typing import Final
 
 from litellm.constants import CREDENTIAL_HEADER_NAMES
 from litellm.exceptions import CredentialScopeError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
     get_llm_provider,
@@ -24,7 +26,8 @@ _OWN_CREDENTIAL_FIELDS: Final = frozenset(
     )
 )
 _HEADER_FIELDS: Final = ("headers", "extra_headers")
-_DESTINATION_FIELDS: Final = ("custom_llm_provider", "api_base", "base_url")
+_DESTINATION_FIELDS: Final = ("api_base", "base_url")
+_NO_REQUEST: Final[Mapping[str, object]] = MappingProxyType({})
 
 
 def carries_own_credentials(litellm_params: Mapping[str, object]) -> bool:
@@ -66,8 +69,23 @@ def _refusal_message(name: str, target: str | None, model: str, provider: str) -
     )
 
 
+def _deployment_settings(params: Mapping[str, object]) -> Mapping[str, object]:
+    credential_name: Final = params.get("litellm_credential_name")
+    if not isinstance(credential_name, str) or not credential_name:
+        return params
+    return {**CredentialAccessor.get_credential_values(credential_name), **params}
+
+
+def _provider_of(model: str, provider: object) -> str | None:
+    return (
+        _provider_when_pinned(model, provider) if isinstance(provider, str) and provider else inferred_provider(model)
+    )
+
+
 def own_credentials_refusal(
-    routed: Mapping[str, object], configured_by_id: Callable[[str], Deployment | None]
+    routed: Mapping[str, object],
+    configured_by_id: Callable[[str], Deployment | None],
+    request: Mapping[str, object] = _NO_REQUEST,
 ) -> CredentialScopeError | None:
     model_info: Final = as_str_mapping(routed.get("model_info")) or {}
     name: Final = model_info.get("team_public_model_name") or routed.get("model_name")
@@ -77,14 +95,18 @@ def own_credentials_refusal(
     configured: Final = configured_by_id(model_id)
     if configured is None or not configured.litellm_params.model.startswith("*"):
         return None
-    params: Final = as_str_mapping(routed.get("litellm_params")) or {}
-    if any(params.get(field) for field in _DESTINATION_FIELDS) or not carries_own_credentials(params):
+    deployment: Final = _deployment_settings(as_str_mapping(routed.get("litellm_params")) or {})
+    if any(deployment.get(field) for field in _DESTINATION_FIELDS):
         return None
-    model: Final = str(params.get("model"))
-    provider: Final = inferred_provider(model)
+    kept: Final = {field: value for field, value in deployment.items() if not request.get(field)}
+    if not carries_own_credentials(kept):
+        return None
+    model: Final = str(deployment.get("model"))
+    pinned: Final = deployment.get("custom_llm_provider")
+    provider: Final = _provider_of(model, request.get("custom_llm_provider") or pinned)
     if provider is None:
         return None
-    target: Final = _provider_named_by(name)
+    target: Final = pinned if isinstance(pinned, str) and pinned else _provider_named_by(name)
     if target is not None and _provider_when_pinned(model, target) == provider:
         return None
     return CredentialScopeError(
