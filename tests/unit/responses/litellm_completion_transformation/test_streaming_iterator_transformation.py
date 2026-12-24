@@ -3041,7 +3041,7 @@ async def test_a_cut_turn_that_wrote_thinking_after_text_marks_only_its_last_wri
 
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio
-async def test_a_message_written_before_a_cut_tool_call_says_completed_in_both_events(sync_mode: bool) -> None:
+async def test_a_message_written_before_a_cut_tool_call_says_incomplete_in_both_events(sync_mode: bool) -> None:
     iterator: Final = _build_iterator([_chunk("I will run it. "), _tool_call_chunk(finish_reason="length")])
 
     events: Final = await _collect_events(iterator, sync_mode)
@@ -3052,8 +3052,8 @@ async def test_a_message_written_before_a_cut_tool_call_says_completed_in_both_e
         if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE and _is_message_item(event)
     ]
     assert events[-1].type == ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE
-    assert done_statuses == ["completed"]
-    assert [item.status for item in events[-1].response.output if item.type == "message"] == ["completed"]
+    assert done_statuses == ["incomplete"]
+    assert [item.status for item in events[-1].response.output if item.type == "message"] == ["incomplete"]
 
 
 @pytest.mark.parametrize(
@@ -3066,7 +3066,7 @@ async def test_a_message_written_before_a_cut_tool_call_says_completed_in_both_e
         ),
         pytest.param(
             (_with_reasoning(_chunk(""), "Run pwd."), _tool_call_chunk(finish_reason="length")),
-            ["completed"],
+            ["incomplete"],
             id="cut_on_the_tool_call_after_it",
         ),
         pytest.param(

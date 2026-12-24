@@ -1346,7 +1346,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 **{
                     "id": self._cached_item_id,
                     "status": LiteLLMCompletionResponsesConfig.output_item_status(
-                        litellm_complete_object.choices[0], LiteLLMCompletionResponsesConfig.ends_on_a_call(message)
+                        litellm_complete_object.choices[0],
+                        LiteLLMCompletionResponsesConfig.ends_on_a_pending_web_search(message),
                     ),
                     "type": "message",
                     "role": "assistant",

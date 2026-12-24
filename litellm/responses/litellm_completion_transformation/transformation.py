@@ -4232,12 +4232,8 @@ class LiteLLMCompletionResponsesConfig:
         return MappingProxyType(calls)
 
     @staticmethod
-    def ends_on_a_call(message: Message) -> bool:
-        """
-        A turn's client tool calls come after its text, and a hosted web search
-        still waiting on its result can only be the last thing written.
-        """
-        return bool(message.tool_calls) or any(
+    def ends_on_a_pending_web_search(message: Message) -> bool:
+        return any(
             call.status == "in_progress"
             for call in LiteLLMCompletionResponsesConfig._web_search_calls_of_messages((message,)).values()
         )
@@ -4678,7 +4674,7 @@ class LiteLLMCompletionResponsesConfig:
                                 choice,
                                 bool(message.content)
                                 or openai_chat_refusal_text(message) is not None
-                                or LiteLLMCompletionResponsesConfig.ends_on_a_call(message),
+                                or LiteLLMCompletionResponsesConfig.ends_on_a_pending_web_search(message),
                             ),
                             role="assistant",
                             content=[
@@ -4753,7 +4749,7 @@ class LiteLLMCompletionResponsesConfig:
                         choices[0],
                         index < len(runs) - 1
                         or parts_after_last_thinking
-                        or LiteLLMCompletionResponsesConfig.ends_on_a_call(chat_message),
+                        or LiteLLMCompletionResponsesConfig.ends_on_a_pending_web_search(chat_message),
                     ),
                     "content": [
                         OutputText(type="output_text", text=text, annotations=[])
@@ -4909,7 +4905,7 @@ class LiteLLMCompletionResponsesConfig:
                         type="message",
                         id=f"msg_{uuid.uuid4()}",
                         status=LiteLLMCompletionResponsesConfig.output_item_status(
-                            choice, LiteLLMCompletionResponsesConfig.ends_on_a_call(choice.message)
+                            choice, LiteLLMCompletionResponsesConfig.ends_on_a_pending_web_search(choice.message)
                         ),
                         role=choice.message.role,
                         content=list(content),
