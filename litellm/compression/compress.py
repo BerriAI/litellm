@@ -7,6 +7,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from functools import partial
+from itertools import chain
 from typing import Final, cast
 
 from pydantic import TypeAdapter, ValidationError
@@ -181,6 +182,33 @@ def _extract_tool_result_ids(content: object) -> set[str]:
         if isinstance(tool_use_id, str) and tool_use_id:
             tool_result_ids.add(tool_use_id)
     return tool_result_ids
+
+
+def _server_tool_block_ids(content: object) -> tuple[frozenset[str], frozenset[str]]:
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(content)
+    except ValidationError:
+        return frozenset(), frozenset()
+    calls: Final = frozenset(
+        str(block.get("id")) for block in blocks if block.get("type") in ("server_tool_use", "mcp_tool_use")
+    )
+    results: Final = frozenset(str(block.get("tool_use_id")) for block in blocks if _is_server_tool_result(block))
+    return calls, results
+
+
+def _is_server_tool_result(block: Mapping[str, object]) -> bool:
+    block_type: Final = block.get("type")
+    return isinstance(block_type, str) and block_type.endswith("_tool_result") and block_type != "tool_result"
+
+
+def _server_tool_calls_apart_from_their_results(messages: Sequence[Mapping[str, object]]) -> frozenset[int]:
+    """Messages holding a server tool call or result whose partner sits in another message, which the provider
+    rejects once either side is rewritten."""
+    ids_by_message: Final = [_server_tool_block_ids(message.get("content")) for message in messages]
+    results_elsewhere: Final = {index: results - calls for index, (calls, results) in enumerate(ids_by_message)}
+    wanted_calls: Final = frozenset(chain.from_iterable(results_elsewhere.values()))
+    call_holders: Final = frozenset(index for index, (calls, _) in enumerate(ids_by_message) if calls & wanted_calls)
+    return call_holders | frozenset(index for index, results in results_elsewhere.items() if results)
 
 
 def _extract_anthropic_tool_exchange_spans(
@@ -756,6 +784,10 @@ def compress(
                 compression_skipped_reason=tool_sequence_error,
             )
 
+        kept_indices.update(
+            _server_tool_calls_apart_from_their_results(original_messages)
+            - frozenset(chain.from_iterable(tool_exchange_spans))
+        )
         for span in tool_exchange_spans:
             # If any message in the span is protected, keep the whole span.
             if any(idx in kept_indices for idx in span):

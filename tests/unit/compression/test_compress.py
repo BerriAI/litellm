@@ -407,6 +407,45 @@ def test_a_web_search_turn_that_fits_the_budget_keeps_its_search_results() -> No
     assert result["messages"][1] == search_turn
 
 
+def test_a_web_search_whose_result_comes_after_a_parallel_tool_call_keeps_the_search_together() -> None:
+    call_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "Paris rain"}},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+        ],
+    }
+    weather: Final = {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Rain all week.\n" * 300}],
+    }
+    search_result_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [{"type": "web_search_result", "title": "Paris rain", "url": "https://example.com/rain"}],
+            },
+            {"type": "text", "text": "It rains all week in Paris.\n" * 40},
+        ],
+    }
+    messages: Final = [
+        {"role": "user", "content": "Check the weather in Paris and search the web for its rainfall."},
+        call_turn,
+        weather,
+        search_result_turn,
+        {"role": "user", "content": "Here are my packing notes:\n" + "socks, shirts, chargers\n" * 400},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Draft a packing list for a beach holiday in Bali."},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=300)
+
+    assert result["messages"][2] != weather
+    assert (result["messages"][1], result["messages"][3]) == (call_turn, search_result_turn)
+
+
 def test_a_session_of_left_out_tool_calls_stays_within_its_target() -> None:
     exchanges: Final = [
         message
