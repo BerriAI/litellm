@@ -596,6 +596,7 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     bill_detached_stream_drains_on_shutdown,
     close_guarded_stream,
     create_response,
+    first_stream_frame_refused,
     is_azure_model_router_request,
     log_llm_api_exception,
     open_sse_before_first_byte,
@@ -12367,6 +12368,7 @@ async def async_data_generator(
             and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
             left_before_provider_output=client_disconnected
             and not provider_output_taken
+            and not first_stream_frame_refused(request)
             and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
         )
 
