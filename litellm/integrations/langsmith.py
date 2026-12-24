@@ -15,6 +15,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from itertools import chain
 from typing import Final
+from uuid import UUID
 
 import httpx
 from pydantic import BaseModel, TypeAdapter
@@ -65,19 +66,19 @@ def _langsmith_id(value: object) -> str | None:
     lowercase UUID."""
     if value is None:
         return None
-    text: Final = str(value).lower()
-    if _LANGSMITH_ID.fullmatch(text):
-        return text
+    if isinstance(value, (UUID, uuid.UUID)):
+        return str(value)
+    if isinstance(value, str) and _LANGSMITH_ID.fullmatch(value.lower()):
+        return value.lower()
     verbose_logger.debug("Langsmith: ignoring a metadata run id that is not a UUID")
     return None
 
 
-def _langsmith_text(metadata: SupportsGet, key: str, default: str | None) -> str | None:
-    value: Final = metadata.get(key)
-    if isinstance(value, str):
+def _langsmith_text(metadata: SupportsGet, key: str, default: str | None, *, null_ok: bool) -> str | None:
+    value: Final = metadata.get(key, default)
+    if isinstance(value, str) or (value is None and null_ok):
         return value
-    if value is not None:
-        verbose_logger.debug("Langsmith: ignoring metadata %s, which LangSmith takes only as a string", key)
+    verbose_logger.debug("Langsmith: ignoring metadata %s, which LangSmith refuses unless it is a string", key)
     return default
 
 
@@ -192,9 +193,9 @@ class LangsmithLogger(CustomBatchLogger):
 
     def _extract_metadata_fields(self, metadata: SupportsGet, credentials: LangsmithCredentialsObject):
         return {
-            "project_name": _langsmith_text(metadata, "project_name", credentials["LANGSMITH_PROJECT"]),
-            "run_name": _langsmith_text(metadata, "run_name", self.langsmith_default_run_name),
-            "run_id": _langsmith_id(metadata.get("id")) or _langsmith_id(metadata.get("run_id")),
+            "project_name": _langsmith_text(metadata, "project_name", credentials["LANGSMITH_PROJECT"], null_ok=True),
+            "run_name": _langsmith_text(metadata, "run_name", self.langsmith_default_run_name, null_ok=False),
+            "run_id": _langsmith_id(metadata.get("id", metadata.get("run_id"))),
             "parent_run_id": metadata.get("parent_run_id", None),
             "trace_id": metadata.get("trace_id", None),
             "session_id": metadata.get("session_id", None),
