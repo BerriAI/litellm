@@ -173,7 +173,7 @@ def _with_adaptive_thinking(params: Mapping[str, object], ctx: CompletionDispatc
     effort_display: Final = (
         {"display": "summarized"} if effort is not None and ctx.request_params.get("thinking") is None else {}
     )
-    legacy: Final = {**thinking, **_caller_adaptive_display(ctx)}
+    legacy: Final = {**thinking, **_caller_adaptive_fields(ctx)}
     return {
         **params,
         "thinking": {**effort_display, **adaptive_thinking_from_legacy(legacy, ctx.custom_llm_provider, drop_params)},
@@ -181,18 +181,29 @@ def _with_adaptive_thinking(params: Mapping[str, object], ctx: CompletionDispatc
     }
 
 
-def _caller_adaptive_display(ctx: CompletionDispatchContext) -> Mapping[str, object]:
+def _caller_adaptive_fields(ctx: CompletionDispatchContext) -> Mapping[str, object]:
     thinking: Final = as_str_mapping(ctx.request_params.get("thinking"))
-    if thinking is None or thinking.get("type") != "adaptive" or "display" not in thinking:
+    if thinking is None or thinking.get("type") != "adaptive":
         return {}
     request_kwargs: Final = validated_object_mapping(
         ctx.kwargs  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is a bare dict
     )
     dropped: Final = validated_object_list((request_kwargs or {}).get("additional_drop_params")) or ()
-    kept: Final = delete_nested_values(
-        {"thinking": {"display": thinking["display"]}}, (path for path in dropped if isinstance(path, str))
-    )
+    carried: Final = {
+        **({"display": thinking["display"]} if "display" in thinking else {}),
+        **({"block_binding": thinking["block_binding"]} if _is_block_binding(thinking.get("block_binding")) else {}),
+    }
+    kept: Final = delete_nested_values({"thinking": carried}, (path for path in dropped if isinstance(path, str)))
     return as_str_mapping(kept.get("thinking")) or {}
+
+
+def _is_block_binding(value: object) -> bool:
+    binding: Final = as_str_mapping(value)
+    return (
+        binding is not None
+        and binding.keys() == {"prefix_mismatch_behavior"}
+        and binding["prefix_mismatch_behavior"] in ("error", "drop_block")
+    )
 
 
 def _caller_budget_effort(ctx: CompletionDispatchContext, drop_params: bool) -> str | None:

@@ -460,6 +460,23 @@ def test_retry_without_a_found_model_sends_only_the_type_and_a_valid_display_of_
     assert (answer, bedrock.statuses()) == ("hi", (400, 200))
 
 
+@pytest.mark.parametrize("behavior", ["error", "drop_block"])
+def test_retry_without_a_found_model_keeps_the_callers_adaptive_block_binding(
+    router: respx.MockRouter, behavior: str
+) -> None:
+    bedrock: Final = _bedrock(router, _deny)
+    thinking: Final = {
+        "type": "adaptive",
+        "display": "summarized",
+        "block_binding": {"prefix_mismatch_behavior": behavior},
+    }
+
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", {"thinking": thinking})
+
+    _, retry = bedrock.bodies()
+    assert _thinking_of(retry) == thinking
+
+
 @pytest.mark.parametrize(
     "params",
     [pytest.param({}, id="lookup_denied"), pytest.param(RUNTIME_ENDPOINT, id="lookup_skipped")],
