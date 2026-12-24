@@ -132,7 +132,8 @@ function buildDefaultValue(prop?: InputSchemaProperty, overrideDefault?: any): a
     const base = isPlainObject(effectiveDefault) ? { ...effectiveDefault } : {};
     if (prop.properties) {
       Object.entries(prop.properties).forEach(([childKey, childProp]) => {
-        base[childKey] = buildDefaultValue(childProp, base[childKey]);
+        const childDefault = buildDefaultValue(childProp, base[childKey]);
+        if (childDefault !== undefined) base[childKey] = childDefault;
       });
     }
     return base;
@@ -159,16 +160,7 @@ function buildDefaultValue(prop?: InputSchemaProperty, overrideDefault?: any): a
   }
 
   if (effectiveDefault !== undefined) return effectiveDefault;
-  switch (prop.type) {
-    case "integer":
-    case "number":
-      return 0;
-    case "boolean":
-      return false;
-    case "string":
-    default:
-      return "";
-  }
+  return prop.type === "integer" || prop.type === "number" || prop.type === "boolean" ? undefined : "";
 }
 
 const getInitialValueForField = (prop: InputSchemaProperty): any => {

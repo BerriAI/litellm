@@ -97,7 +97,6 @@ describe("ToolTestPanel defaults", () => {
         topic: "",
         extra: {
           note: "",
-          score: 0,
         },
       },
     });

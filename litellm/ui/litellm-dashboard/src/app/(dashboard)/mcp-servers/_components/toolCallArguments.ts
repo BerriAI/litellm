@@ -160,10 +160,9 @@ function buildObjectDefault(prop: InputSchemaProperty, effectiveDefault: unknown
   return {
     ...base,
     ...Object.fromEntries(
-      Object.entries(prop.properties).map(([childKey, childProp]) => [
-        childKey,
-        buildDefaultValue(childProp, base[childKey]),
-      ]),
+      Object.entries(prop.properties)
+        .map(([childKey, childProp]) => [childKey, buildDefaultValue(childProp, base[childKey])] as const)
+        .filter(([, value]) => value !== undefined),
     ),
   };
 }
@@ -197,15 +196,7 @@ function buildDefaultValue(declared: InputSchemaProperty | undefined, overrideDe
   if (prop.type === "array") return buildArrayDefault(prop, effectiveDefault);
   if (effectiveDefault !== undefined) return effectiveDefault;
 
-  switch (prop.type) {
-    case "integer":
-    case "number":
-      return 0;
-    case "boolean":
-      return false;
-    default:
-      return "";
-  }
+  return prop.type === "integer" || prop.type === "number" || prop.type === "boolean" ? undefined : "";
 }
 
 export const initialArgumentValues = (fields: readonly ToolArgumentField[]): unknown[] =>

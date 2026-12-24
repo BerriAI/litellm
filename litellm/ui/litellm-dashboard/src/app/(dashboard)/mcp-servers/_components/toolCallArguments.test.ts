@@ -288,7 +288,30 @@ describe("initialArgumentValues", () => {
       },
     });
 
-    expect(rows).toBe(JSON.stringify([{ id: "a", n: 0 }], null, 2));
+    expect(rows).toBe(JSON.stringify([{ id: "a" }], null, 2));
+  });
+
+  it("leaves a nested number or boolean out of the seeded JSON unless the schema declares a default for it", () => {
+    const fields = toolArgumentFields({
+      type: "object",
+      properties: {
+        options: {
+          type: "object",
+          properties: {
+            dry_run: { type: "boolean" },
+            limit: { type: "integer" },
+            force: { type: "boolean", default: false },
+            offset: { type: "integer", default: 0 },
+          },
+        },
+        ids: { type: "array", items: { type: "integer" } },
+      },
+    });
+
+    expect(buildToolCallArguments(fields, initialArgumentValues(fields))).toEqual({
+      options: { force: false, offset: 0 },
+      ids: [],
+    });
   });
 
   it("does not mutate the schema it seeds from", () => {

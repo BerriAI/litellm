@@ -293,6 +293,25 @@ describe("MCPToolArgumentsForm", () => {
     await expect(submit(ref)).resolves.toEqual({});
   });
 
+  it("leaves a nested number or boolean out of the JSON it sends unless the schema declares a default for it", async () => {
+    const ref = renderForm({
+      type: "object",
+      properties: {
+        options: {
+          type: "object",
+          properties: {
+            dry_run: { type: "boolean" },
+            limit: { type: "integer" },
+            offset: { type: "integer", default: 0 },
+          },
+        },
+      },
+      required: [],
+    });
+
+    await expect(submit(ref)).resolves.toEqual({ options: { offset: 0 } });
+  });
+
   it("shows the empty state and submits nothing when the schema has no properties", async () => {
     const ref = renderForm({ type: "object" } as InputSchema);
 
