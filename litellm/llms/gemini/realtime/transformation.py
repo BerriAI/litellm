@@ -2065,6 +2065,18 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         logging_obj: LiteLLMLoggingObj,
         realtime_response_transform_input: RealtimeResponseTransformInput,
     ) -> RealtimeResponseTypedDict:
+        return self._transform_realtime_response(
+            message, model, logging_obj, realtime_response_transform_input, finish_combined_turn=True
+        )
+
+    def _transform_realtime_response(
+        self,
+        message: str | bytes,
+        model: str,
+        logging_obj: LiteLLMLoggingObj,
+        realtime_response_transform_input: RealtimeResponseTransformInput,
+        finish_combined_turn: bool,
+    ) -> RealtimeResponseTypedDict:
         """
         Keep this state less - leave the state management (e.g. tracking current_output_item_id, current_response_id, current_conversation_id, current_delta_chunks) to the caller.
         """
@@ -2094,6 +2106,23 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         current_conversation_id = realtime_response_transform_input["current_conversation_id"]
         session_configuration_request: Final = realtime_response_transform_input["session_configuration_request"]
         server_frame: Final = as_str_mapping(json_message) or {}
+        # A modelTurn chunk can carry turnComplete in the same serverContent. The chunk is
+        # mapped as a delta, so split the frame: emit the delta now and close the turn after it.
+        combined_server_content: Final = as_str_mapping(server_frame.get("serverContent"))
+        combined_turn_end: dict[str, object] | None = None
+        if (
+            finish_combined_turn
+            and combined_server_content is not None
+            and "modelTurn" in combined_server_content
+            and combined_server_content.get("turnComplete")
+        ):
+            combined_turn_end = {
+                "serverContent": {key: value for key, value in combined_server_content.items() if key != "modelTurn"}
+            }
+            if "usageMetadata" in server_frame:
+                combined_turn_end["usageMetadata"] = server_frame["usageMetadata"]
+            if isinstance(combined_server_content, dict):
+                del combined_server_content["turnComplete"]
         held_response_done: Final = (
             self._held_response_done_for_new_user_turn(
                 server_frame, current_conversation_id, session_configuration_request
@@ -2513,6 +2542,17 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 current_delta_type = _returned_message["current_delta_type"]
             else:
                 raise ValueError(f"Unknown openai event: {openai_event}")
+        # usageMetadata riding on a frame that produced client events (e.g. an audio delta)
+        # is otherwise dropped; keep it for the response.done that ends the turn.
+        # A response.done on this frame already popped the usageMetadata it billed.
+        if len(returned_message) > 0 and combined_turn_end is None:
+            delta_usage_metadata: Final = as_str_mapping(server_frame.get("usageMetadata"))
+            delta_server_content: Final = as_str_mapping(server_frame.get("serverContent")) or {}
+            if delta_usage_metadata is not None and (
+                "modelTurn" in delta_server_content or "outputTranscription" in delta_server_content
+            ):
+                self._pending_usage_metadata = self._next_pending_usage_metadata(model, delta_usage_metadata)
+
         if len(returned_message) == 0:
             unhandled_known_keys: Final = [
                 key
@@ -2554,7 +2594,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             event_type = msg.get("type") if isinstance(msg, dict) else "unknown"
             verbose_logger.debug("Realtime Response Transform: OpenAI event=%s", event_type)
 
-        return {
+        result: RealtimeResponseTypedDict = {
             "response": returned_message,
             "current_output_item_id": current_output_item_id,
             "current_response_id": current_response_id,
@@ -2563,6 +2603,28 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             "current_item_chunks": current_item_chunks,
             "current_delta_type": current_delta_type,
             "session_configuration_request": session_configuration_request,
+        }
+        if combined_turn_end is None:
+            return result
+        closing: Final = self._transform_realtime_response(
+            json.dumps(combined_turn_end),
+            model,
+            logging_obj,
+            {
+                "session_configuration_request": session_configuration_request,
+                "current_output_item_id": current_output_item_id,
+                "current_response_id": current_response_id,
+                "current_conversation_id": current_conversation_id,
+                "current_delta_chunks": current_delta_chunks,
+                "current_item_chunks": current_item_chunks,
+                "current_delta_type": current_delta_type,
+            },
+            finish_combined_turn=False,
+        )
+        closing_events = closing["response"] if isinstance(closing["response"], list) else [closing["response"]]
+        return {
+            **closing,
+            "response": [*returned_message, *closing_events],
         }
 
     def requires_session_configuration(self) -> bool:
