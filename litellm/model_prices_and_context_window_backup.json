@@ -3717,12 +3717,8 @@
             "supports_per_turn_effort": null,
             "thinking_on_by_default": true
         },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "supports_native_structured_output_by_default": true,
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"supports_native_structured_output_by_default":true,"supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-opus-4-8","region":"ap-northeast-1"}},
+        "token_count_model": {"model":"anthropic.claude-opus-4-8","litellm_provider":"bedrock_mantle","region":"ap-northeast-1"}
     },
     "jp.anthropic.claude-opus-5-5": {
         "bedrock_converse_supports_strict_tools": false,
@@ -79313,7 +79309,8 @@
         "supports_forced_tool_use": false,
         "thinking_always_on": true,
         "prompt_cache_min_tokens": 512,
-        "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json"
+        "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json",
+        "token_count_model": {"model":"anthropic.claude-sonnet-5","litellm_provider":"bedrock_mantle","region":"us-east-1"}
     },
     "bedrock_mantle/claude-sonnet-latest": {
         "alias_of": "bedrock_mantle/anthropic.claude-sonnet-5-5"
@@ -97492,12 +97489,8 @@
             "thinking_always_on": true,
             "thinking_on_by_default": null
         },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "output_config_effort_ceiling": "xhigh",
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-sonnet-5","region":"ap-southeast-4"}},
+        "token_count_model": {"model":"anthropic.claude-sonnet-5","litellm_provider":"bedrock_mantle","region":"ap-southeast-4"}
     },
     "au.anthropic.claude-sonnet-5-5": {
         "supports_between_tools_thinking": true,
@@ -97930,12 +97923,8 @@
             "thinking_always_on": true,
             "thinking_on_by_default": null
         },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "output_config_effort_ceiling": "xhigh",
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-opus-4-8","region":"ap-northeast-1"}},
+        "token_count_model": {"model":"anthropic.claude-opus-4-8","litellm_provider":"bedrock_mantle","region":"ap-northeast-1"}
     },
     "perplexity/anthropic/claude-sonnet-5-5": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -101467,13 +101456,8 @@
             "thinking_always_on": false,
             "thinking_on_by_default": true
         },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "output_config_effort_ceiling": "xhigh",
-            "supports_native_structured_output_by_default": true,
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_native_structured_output_by_default":true,"supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-opus-5","region":"eu-west-1"}},
+        "token_count_model": {"model":"anthropic.claude-opus-5","litellm_provider":"bedrock_mantle","region":"eu-west-1"}
     },
     "global.anthropic.claude-haiku-5-5": {
         "input_cost_per_token_above_100k_tokens": 5e-07,
@@ -101622,13 +101606,8 @@
             "thinking_always_on": false,
             "thinking_on_by_default": true
         },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "output_config_effort_ceiling": "xhigh",
-            "supports_native_structured_output_by_default": true,
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_native_structured_output_by_default":true,"supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-opus-4-8","region":"ap-northeast-1"}},
+        "token_count_model": {"model":"anthropic.claude-opus-4-8","litellm_provider":"bedrock_mantle","region":"ap-northeast-1"}
     },
     "perplexity/anthropic/claude-haiku-5-5": {
         "cache_creation_input_token_cost": 1.25e-07,
