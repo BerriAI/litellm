@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
@@ -108,7 +109,18 @@ func resourceLiteLLMTeamMemberCreate(d *schema.ResourceData, m interface{}) erro
 
 	log.Printf("[INFO] Team member created with ID: %s", d.Id())
 
-	return resourceLiteLLMTeamMemberRead(d, m)
+	return readAfterMemberAdd(d, m, resourceLiteLLMTeamMemberRead)
+}
+
+// The members are on the team by the time this read runs. Failing the create
+// here taints the resource, and the next apply then removes and re-adds every
+// member, which resets their team spend. The configured values stay in state
+// and the next refresh reads the proxy again.
+func readAfterMemberAdd(d *schema.ResourceData, m interface{}, read schema.ReadFunc) error {
+	if err := read(d, m); err != nil {
+		log.Printf("[WARN] Team members %s were added but could not be read back: %v", d.Id(), err)
+	}
+	return nil
 }
 
 func memberAddCreatedMembership(body io.Reader) bool {
@@ -138,12 +150,14 @@ func resourceLiteLLMTeamMemberRead(d *schema.ResourceData, m interface{}) error 
 	if err := d.Set("role", member.Role); err != nil {
 		return err
 	}
-	if member.UserEmail != "" {
+	// An empty configured email is never sent to the proxy, so storing the
+	// proxy's email for it would plan the same change on every run.
+	if member.UserEmail != "" && d.Get("user_email").(string) != "" {
 		if err := d.Set("user_email", member.UserEmail); err != nil {
 			return err
 		}
 	}
-	if !isManagedSetting(d, "max_budget_in_team") {
+	if !isManagedSetting(d, "max_budget_in_team") || !roster.reportsSettingsFor(member) {
 		return nil
 	}
 	return setMemberBudget(d, roster.settingsFor(member).MaxBudget)
@@ -192,13 +206,18 @@ type teamRoster struct {
 		MembersWithRoles []teamRosterMember `json:"members_with_roles"`
 	} `json:"team_info"`
 	TeamMemberships []struct {
-		UserID      string              `json:"user_id"`
-		BudgetTable *teamMemberSettings `json:"litellm_budget_table"`
+		UserID      string          `json:"user_id"`
+		BudgetTable json.RawMessage `json:"litellm_budget_table"`
 	} `json:"team_memberships"`
 }
 
+// Long enough for a large team on a slow proxy, short enough that a proxy that
+// accepts the connection and never answers fails the refresh instead of
+// hanging it.
+var teamRosterTimeout = 60 * time.Second
+
 func getTeamRoster(client *Client, teamID string) (*teamRoster, error) {
-	resp, err := MakeRequest(client, "GET", fmt.Sprintf("%s?team_id=%s", endpointTeamInfo, url.QueryEscape(teamID)), nil)
+	resp, err := MakeRequest(client.withTimeout(teamRosterTimeout), "GET", fmt.Sprintf("%s?team_id=%s", endpointTeamInfo, url.QueryEscape(teamID)), nil)
 	if err != nil {
 		return nil, fmt.Errorf("error reading team members: %w", err)
 	}
@@ -214,6 +233,14 @@ func getTeamRoster(client *Client, teamID string) (*teamRoster, error) {
 	var roster teamRoster
 	if err := json.NewDecoder(resp.Body).Decode(&roster); err != nil {
 		return nil, fmt.Errorf("error decoding team info response: %w", err)
+	}
+	for _, membership := range roster.TeamMemberships {
+		if len(membership.BudgetTable) == 0 {
+			continue
+		}
+		if err := json.Unmarshal(membership.BudgetTable, &teamMemberSettings{}); err != nil {
+			return nil, fmt.Errorf("error decoding team info response: %w", err)
+		}
 	}
 	return &roster, nil
 }
@@ -234,11 +261,28 @@ func (r *teamRoster) findMember(userID, userEmail string) *teamRosterMember {
 	return nil
 }
 
+// A proxy that leaves team_memberships or a membership's litellm_budget_table
+// out of the response says nothing about the member's settings, which is not
+// the same as the member having none.
+func (r *teamRoster) reportsSettingsFor(member *teamRosterMember) bool {
+	if r.TeamMemberships == nil {
+		return false
+	}
+	for _, membership := range r.TeamMemberships {
+		if membership.UserID == member.UserID {
+			return membership.BudgetTable != nil
+		}
+	}
+	return true
+}
+
 func (r *teamRoster) settingsFor(member *teamRosterMember) teamMemberSettings {
 	settings := teamMemberSettings{}
 	for _, membership := range r.TeamMemberships {
-		if membership.UserID == member.UserID && membership.BudgetTable != nil {
-			settings = *membership.BudgetTable
+		if membership.UserID == member.UserID {
+			if len(membership.BudgetTable) > 0 {
+				_ = json.Unmarshal(membership.BudgetTable, &settings)
+			}
 			break
 		}
 	}

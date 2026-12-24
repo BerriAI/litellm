@@ -2734,6 +2734,11 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
         self.fallback_headers_adopted = True
         return prepared
 
+    def provider_request_ids(self) -> httpx.Headers | None:
+        from litellm.responses.streaming_iterator import provider_request_id_headers_of_responses_stream
+
+        return provider_request_id_headers_of_responses_stream(self._billing_source)
+
     def record_relayed_reasoning(self, reasoning: str) -> None:
         if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
             self._billing_source.record_relayed_reasoning(reasoning)
