@@ -635,6 +635,10 @@ def proxy_holds_no_self_hosted_keys(monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.param({"model": "github_copilot/gpt-5.4-mini", "api_key": "caller-key"}, id="github_copilot_host_token"),
         pytest.param({"model": None}, id="no_model"),
         pytest.param({"model": "hosted_vllm/caller-model"}, id="self_hosted_without_its_own_server"),
+        pytest.param(
+            {"model": "hosted_vllm/caller-model", "api_key": "caller-key"},
+            id="a_key_does_not_make_the_proxys_self_hosted_server_the_callers",
+        ),
         pytest.param({"model": "vertex_ai/gemini-3.8-flash"}, id="vertex_default_credentials"),
         pytest.param(
             {"model": "vertex_ai/gemini-3.8-flash", "vertex_credentials": "/var/run/proxy-service-account.json"},
@@ -828,8 +832,9 @@ def test_a_keyless_self_hosted_deployment_is_allowed_only_while_the_proxy_holds_
             monkeypatch.setenv(name, "proxy-owned-key")
     else:
         monkeypatch.setattr(litellm, "api_key", "proxy-owned-key")
-    with pytest.raises(ValueError, match=r"carries no .* credential of its own"):
+    with pytest.raises(ValueError, match=r"carries no .* api_key of its own"):
         _check_user_config(_one_deployment(litellm_params))
+    assert _check_user_config(_one_deployment({**litellm_params, "api_key": "caller-key"})) is True
 
 
 @pytest.mark.parametrize(
@@ -8347,6 +8352,21 @@ def test_a_search_tool_that_takes_no_key_is_allowed_without_one(proxy_holds_no_s
             "DUCKDUCKGO_API_BASE",
             "/v1/search",
             id="duckduckgo_without_a_server_goes_to_the_proxys",
+        ),
+        pytest.param(
+            {
+                "user_config": {
+                    "search_tools": [
+                        {
+                            "search_tool_name": "caller-search",
+                            "litellm_params": {"search_provider": "duckduckgo", "api_key": "ignored-by-duckduckgo"},
+                        }
+                    ]
+                }
+            },
+            "DUCKDUCKGO_API_BASE",
+            "/v1/search",
+            id="a_key_duckduckgo_ignores_does_not_move_it_off_the_proxys_server",
         ),
     ),
 )

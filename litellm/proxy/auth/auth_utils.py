@@ -1565,12 +1565,13 @@ def _proxy_credential_refusal(
     if host_param is not None:
         return f"sets {host_param}, which names a credential on the proxy host. Send your own credential instead."
     name: Final = provider or "provider"
+    self_hosted: Final = _KEYLESS_PROVIDERS.get(provider or "")
+    if self_hosted is not None:
+        return _self_hosted_refusal(layers, name, self_hosted)
     accepted: Final = _CALLER_CREDENTIALS_BY_PROVIDER.get(provider or "", (_CALLER_API_KEY,))
     if not accepted:
         return f"uses {name}, which only runs on credentials the proxy holds."
     if any(_carries(layers, credential, call_types) for credential in accepted):
-        return None
-    if _runs_keyless_on_the_callers_server(layers, provider):
         return None
     sendable: Final = tuple(credential for credential in accepted if not _outranked_by_proxy_env(credential))
     remedy: Final = (
@@ -1585,14 +1586,23 @@ def _outranked_by_proxy_env(credential: _CallerCredential) -> bool:
     return any(get_secret_str_with_env_fallback(env_var) for env_var in credential.outranked_by_env)
 
 
-def _runs_keyless_on_the_callers_server(layers: tuple[Mapping[str, object], ...], provider: str | None) -> bool:
-    keyless: Final = _KEYLESS_PROVIDERS.get(provider or "")
-    if keyless is None or litellm.api_key or any(get_secret_str_with_env_fallback(env) for env in keyless.key_env_vars):
-        return False
+def _self_hosted_refusal(
+    layers: tuple[Mapping[str, object], ...], name: str, self_hosted: _KeylessProvider
+) -> str | None:
+    if not _runs_on_the_callers_server(layers, self_hosted):
+        return f"names no api_base of its own, so it would run on the proxy's {name} server. Set api_base in its litellm_params."
+    if _field_carried(layers, "api_key", _is_non_blank_string) or not (
+        litellm.api_key or any(get_secret_str_with_env_fallback(env) for env in self_hosted.key_env_vars)
+    ):
+        return None
+    return f"carries no {name} api_key of its own, so it would send the proxy's. Set api_key in its litellm_params."
+
+
+def _runs_on_the_callers_server(layers: tuple[Mapping[str, object], ...], self_hosted: _KeylessProvider) -> bool:
     if _field_carried(layers, "api_base", _is_non_blank_string):
         return True
-    return keyless.public_default_base_env_vars is not None and not any(
-        get_secret_str_with_env_fallback(env_var) for env_var in keyless.public_default_base_env_vars
+    return self_hosted.public_default_base_env_vars is not None and not any(
+        get_secret_str_with_env_fallback(env_var) for env_var in self_hosted.public_default_base_env_vars
     )
 
 
