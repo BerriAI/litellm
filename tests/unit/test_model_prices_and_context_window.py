@@ -92,6 +92,10 @@ def test_provider_model_info_resolves_in_its_published_mode(
         ("fal_ai/alibaba/happy-wan/prime/image-to-video", "video_generation", ("/v1/videos",)),
         ("gemini/gemini-4-live", "realtime", ("/v1/realtime",)),
         ("gemini/gemini-4-live-translate", "realtime", ("/v1/realtime",)),
+        ("cysuo/deepseek-v4.1-flash", "chat", ("/v1/chat/completions", "/v1/responses", "/v1/messages")),
+        ("cysuo/deepseek-v4.1-flash-1017", "chat", ("/v1/chat/completions", "/v1/responses", "/v1/messages")),
+        ("cysuo/ernie-5.5-flash-preview", "chat", ("/v1/chat/completions", "/v1/responses", "/v1/messages")),
+        ("cysuo/glm-5.1", "chat", ("/v1/chat/completions", "/v1/responses", "/v1/messages")),
     ),
 )
 def test_registry_models_resolve_on_their_published_endpoints(
@@ -114,6 +118,37 @@ def test_gemini_live_translate_bills_only_audio_tokens(local_model_cost_map: Non
     assert litellm.cost_per_token(model=model, usage_object=usage) == pytest.approx(
         (10 * row["input_cost_per_audio_token"], 12 * row["output_cost_per_audio_token"])
     )
+
+
+@pytest.mark.parametrize(
+    "model",
+    (
+        "cysuo/deepseek-v4-pro-0813",
+        "cysuo/deepseek-v4.1-flash",
+        "cysuo/deepseek-v4.1-flash-1017",
+        "cysuo/ernie-5.5-flash-preview",
+        "cysuo/glm-5.3",
+    ),
+)
+def test_cysuo_bills_cached_prompt_tokens_at_its_cache_read_rate(
+    local_model_cost_map: None, prices: CostMap, model: str
+) -> None:
+    input_rate: Final = prices[model]["input_cost_per_token"]
+    output_rate: Final = prices[model]["output_cost_per_token"]
+    cache_rate: Final = prices[model]["cache_read_input_token_cost"]
+    assert isinstance(input_rate, float) and isinstance(output_rate, float) and isinstance(cache_rate, float)
+    assert 0 < cache_rate < input_rate < output_rate
+
+    costs: Final = litellm.cost_per_token(
+        model=model,
+        usage_object=Usage(
+            prompt_tokens=19,
+            completion_tokens=11,
+            prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=7),
+        ),
+    )
+
+    assert costs == pytest.approx((12 * input_rate + 7 * cache_rate, 11 * output_rate))
 
 
 @pytest.mark.parametrize(
@@ -1807,6 +1842,32 @@ def test_azure_ai_claude_rows_priced_for_web_search_say_they_support_it(path: Pa
     assert priced_rows
     unflagged: Final = tuple(key for key, row in priced_rows.items() if row.get("supports_web_search") is not True)
     assert unflagged == (), unflagged
+
+
+_ANTHROPIC_BILLED_PROVIDERS: Final = ("anthropic", "anthropic_google_cloud")
+_CLAUDE_PLATFORM_PREFIX: Final = "bedrock/claude_platform/"
+
+
+def _anthropic_billing_group(key: str, row: dict[str, JsonValue]) -> str | None:
+    if key.startswith(_CLAUDE_PLATFORM_PREFIX):
+        return _CLAUDE_PLATFORM_PREFIX
+    return next((provider for provider in _ANTHROPIC_BILLED_PROVIDERS if row.get("litellm_provider") == provider), None)
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_anthropic_rows_that_support_web_search_price_it(path: Path) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    web_search_rows: Final = {
+        key: row
+        for key, row in prices.items()
+        if isinstance(row, dict)
+        and row.get("supports_web_search") is True
+        and _anthropic_billing_group(key, row) is not None
+    }
+    groups: Final = frozenset(_anthropic_billing_group(key, row) for key, row in web_search_rows.items())
+    assert groups == {*_ANTHROPIC_BILLED_PROVIDERS, _CLAUDE_PLATFORM_PREFIX}, groups
+    unpriced: Final = tuple(key for key, row in web_search_rows.items() if not row.get("search_context_cost_per_query"))
+    assert unpriced == (), unpriced
 
 
 @pytest.mark.parametrize(

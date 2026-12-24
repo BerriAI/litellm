@@ -612,11 +612,10 @@ impl AttemptError {
     fn is_thinking_binding_mismatch(&self) -> bool {
         self.status == Some(400)
             && self.kind == FailureKind::BadRequest
-            && self.detail.as_deref().is_some_and(|detail| {
-                detail
-                    .to_ascii_lowercase()
-                    .contains("bound to a different conversation")
-            })
+            && self
+                .detail
+                .as_deref()
+                .is_some_and(litellm_standard_logging::is_thinking_binding_mismatch)
     }
 
     /// The dynamic queue refused the attempt: the request ends with this error and runs no fallback.
@@ -663,6 +662,22 @@ mod tests {
         FailureKind::BadRequest,
         400,
         Some("messages.1.content.0: Invalid `signature` in `thinking` block"),
+        false
+    )]
+    #[case::a_bad_request_echoing_the_phrase_from_a_tool_name(
+        FailureKind::BadRequest,
+        400,
+        Some(
+            "litellm.BadRequestError: AnthropicException - Tool 'bound to a different conversation' not found in provided tools"
+        ),
+        false
+    )]
+    #[case::a_bad_request_echoing_the_whole_sentence(
+        FailureKind::BadRequest,
+        400,
+        Some(
+            "litellm.BadRequestError: AnthropicException - thinking: Input tag 'messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.' found using 'type' does not match any of the expected tags"
+        ),
         false
     )]
     #[case::a_bad_request_without_text(FailureKind::BadRequest, 400, None, false)]
