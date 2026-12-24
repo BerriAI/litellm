@@ -4275,6 +4275,50 @@ def test_model_info_page_shows_and_does_not_pin_limits_read_from_the_provider(
     }
 
 
+@pytest.mark.parametrize("provider", ["ollama", "ollama_chat"])
+def test_saving_the_model_info_page_does_not_pin_what_the_ollama_server_reported_for_a_dashboard_model(
+    provider: str, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy.proxy_server import _enrich_model_info_with_litellm_data
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"capabilities": ["completion", "tools"], "model_info": {"llama.context_length": 8192}}
+        )
+
+    deployment: Final = MappingProxyType(
+        {
+            "model_name": "local",
+            "litellm_params": {
+                "model": f"unlisted-{uuid.uuid4().hex}",
+                "custom_llm_provider": provider,
+                "api_base": "http://own.test",
+            },
+            "model_info": {"id": "m1"},
+        }
+    )
+    with httpx.Client(transport=httpx.MockTransport(answer)) as client:
+        monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=client))
+        router: Final = Router(model_list=[json.loads(json.dumps(dict(deployment)))])
+        shown: Final = _enrich_model_info_with_litellm_data(
+            json.loads(json.dumps(dict(deployment))), llm_router=router
+        )["model_info"]
+        assert isinstance(shown, dict)
+        assert (shown["max_input_tokens"], shown["supports_function_calling"]) == (8192, True), shown
+        result: Final = update_db_model(
+            db_model=Deployment.model_validate(dict(deployment)),
+            updated_patch=updateDeployment(model_info=ModelInfo.model_validate({**shown, "tpm": 5})),
+            llm_router=router,
+        )
+
+    stored: Final = json.loads(result["model_info"])
+    assert {field: stored.get(field) for field in ("tpm", "max_input_tokens", "supports_function_calling")} == {
+        "tpm": 5,
+        "max_input_tokens": None,
+        "supports_function_calling": None,
+    }
+
+
 @pytest.mark.parametrize("team_id", [None, "team-1"])
 async def test_saving_the_model_info_page_leaves_the_event_loop_free_while_the_model_server_answers(
     team_id: str | None, monkeypatch: pytest.MonkeyPatch
