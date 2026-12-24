@@ -4063,6 +4063,7 @@ class ProxyBaseLLMRequestProcessing:
         rate_limited_model: str | None = None,
         skip_guardrails: bool = False,
         logging_auth: UserAPIKeyAuth | None = None,
+        model_group_alias_router: Router | None = None,
     ) -> tuple[dict, LiteLLMLoggingObj]:
         start_time: Final = datetime.now()  # start before calling guardrail hooks
         self.route_type = route_type
@@ -4158,16 +4159,20 @@ class ProxyBaseLLMRequestProcessing:
         if isinstance(prepared_model, str):
             self.data["model"] = global_then_key_alias_target(prepared_model, user_api_key_dict)
 
-        if llm_router is not None and proxy_config is not None:
+        settings_router: Final = llm_router if llm_router is not None else model_group_alias_router
+        if settings_router is not None and proxy_config is not None:
+            settings_updates: Final = await hierarchical_router_settings_updates(
+                requested_model=self.data.get("model"),
+                user_api_key_dict=user_api_key_dict,
+                llm_router=settings_router,
+                proxy_config=proxy_config,
+                proxy_logging_obj=proxy_logging_obj,
+                apply_model_group_alias=True,
+            )
             self.data.update(
-                await hierarchical_router_settings_updates(
-                    requested_model=self.data.get("model"),
-                    user_api_key_dict=user_api_key_dict,
-                    llm_router=llm_router,
-                    proxy_config=proxy_config,
-                    proxy_logging_obj=proxy_logging_obj,
-                    apply_model_group_alias=True,
-                )
+                settings_updates
+                if llm_router is not None
+                else {key: value for key, value in settings_updates.items() if key == "model"}
             )
 
         aliased_model: Final = self.data.get("model")

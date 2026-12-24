@@ -62,7 +62,13 @@ from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator impor
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai.common_utils import CreatedButUnreadable, read_create_answer
 from litellm.llms.vertex_ai.gemini.long_decode import AsyncStreamResume
-from litellm.proxy._types import Litellm_EntityType, LitellmUserRoles, ProxyErrorTypes, ProxyException
+from litellm.proxy._types import (
+    Litellm_EntityType,
+    LitellmUserRoles,
+    ModelAccessDeniedProxyException,
+    ProxyErrorTypes,
+    ProxyException,
+)
 from litellm.proxy._types import UserAPIKeyAuth as ProxyUserAPIKeyAuth
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck
 from litellm.proxy.common_request_processing import (
@@ -2000,6 +2006,54 @@ class TestProxyBaseLLMRequestProcessing:
         assert router_settings_override["num_retries"] == 3
         # model_list should NOT be in the override settings
         assert "model_list" not in router_settings_override
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("key_models", "served"),
+        [([], "ws-target"), (["ws-named"], None)],
+        ids=["target-allowed", "target-not-allowed"],
+    )
+    async def test_model_group_alias_router_applies_only_the_router_settings_alias(
+        self, monkeypatch, key_models: list[str], served: str | None
+    ):
+        processing_obj = ProxyBaseLLMRequestProcessing(data={"model": "ws-named"})
+        mock_request = MagicMock(spec=Request)
+        mock_request.headers = {}
+
+        async def keep_request_data(*args, **kwargs):
+            return kwargs["data"]
+
+        monkeypatch.setattr(litellm.proxy.common_request_processing, "add_litellm_data_to_request", keep_request_data)
+        mock_proxy_logging_obj = MagicMock(spec=ProxyLogging)
+        mock_proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+        mock_proxy_config = MagicMock(spec=ProxyConfig)
+        mock_proxy_config._get_hierarchical_router_settings = AsyncMock(
+            return_value={"model_group_alias": {"ws-named": "ws-target"}, "num_retries": 3}
+        )
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+        router: Final = litellm.Router(
+            model_list=[
+                {"model_name": name, "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "<API_KEY>"}}
+                for name in ("ws-named", "ws-target")
+            ]
+        )
+        pre_call: Final = processing_obj.common_processing_pre_call_logic(
+            request=mock_request,
+            general_settings={},
+            user_api_key_dict=ProxyUserAPIKeyAuth(models=key_models),
+            proxy_logging_obj=mock_proxy_logging_obj,
+            proxy_config=mock_proxy_config,
+            route_type="_aresponses_websocket",
+            model_group_alias_router=router,
+        )
+
+        if served is None:
+            with pytest.raises(ModelAccessDeniedProxyException, match="ws-target"):
+                await pre_call
+            return
+        returned_data, _ = await pre_call
+        assert returned_data["model"] == served
+        assert "router_settings_override" not in returned_data
 
     @pytest.mark.asyncio
     async def test_stream_timeout_header_processing(self):

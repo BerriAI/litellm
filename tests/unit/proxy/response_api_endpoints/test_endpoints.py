@@ -5906,9 +5906,10 @@ class TestResponsesWSFirstFrameModelAuth:
     async def _open_socket_on_router_settings_alias(
         *,
         opening: Literal["query", "first_frame"],
-        model: str,
+        model: object,
         key_models: list[str],
         pre_call_model: str | None = None,
+        pre_call_error: Exception | None = None,
         model_group_alias: Mapping[str, str] = MappingProxyType({"ws-named": "ws-target", "ws-ghost": "ws-target"}),
     ) -> tuple[MagicMock, AsyncMock]:
         from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
@@ -5926,7 +5927,11 @@ class TestResponsesWSFirstFrameModelAuth:
         def pre_call_processor(data: dict[str, object]) -> MagicMock:
             processor: Final = MagicMock()
             admitted: Final = data if pre_call_model is None else {**data, "model": pre_call_model}
-            processor.common_processing_pre_call_logic = AsyncMock(return_value=(admitted, MagicMock()))
+            processor.common_processing_pre_call_logic = (
+                AsyncMock(side_effect=pre_call_error)
+                if pre_call_error is not None
+                else AsyncMock(return_value=(admitted, MagicMock()))
+            )
             return processor
 
         async def no_turns() -> None:
@@ -6075,37 +6080,6 @@ class TestResponsesWSFirstFrameModelAuth:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("opening", ["query", "first_frame"])
-    @pytest.mark.parametrize(
-        ("pre_call_model", "model_group_alias", "again"),
-        [
-            (None, {"ws-named": "ws-target", "ws-target": "ws-other"}, "ws-other"),
-            ("ws-ghost", {"ws-named": "ws-target", "ws-ghost": "ws-other"}, "ws-other"),
-        ],
-        ids=["chained-router-alias", "router-alias-on-what-pre-call-left"],
-    )
-    async def test_socket_is_refused_when_http_would_apply_the_router_alias_a_second_time(
-        self,
-        opening: Literal["query", "first_frame"],
-        pre_call_model: str | None,
-        model_group_alias: dict[str, str],
-        again: str,
-    ):
-        ws, routed = await self._open_socket_on_router_settings_alias(
-            opening=opening,
-            model="ws-named",
-            key_models=[],
-            pre_call_model=pre_call_model,
-            model_group_alias=model_group_alias,
-        )
-
-        routed.assert_not_awaited()
-        ws.close.assert_awaited_once_with(code=1008, reason="Pre-call error")
-        error_frame: Final = json.loads(ws.send_text.await_args.args[0])
-        assert error_frame["status"] == 400
-        assert again in error_frame["error"]["message"]
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("opening", ["query", "first_frame"])
     async def test_the_model_the_pre_call_step_settles_on_is_routed_unchanged_when_no_alias_names_it(
         self, opening: Literal["query", "first_frame"]
     ):
@@ -6115,6 +6089,25 @@ class TestResponsesWSFirstFrameModelAuth:
 
         ws.close.assert_not_awaited()
         assert routed.await_args.kwargs["data"]["model"] == "ws-named-pinned"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", [["ws-named"], {"name": "ws-named"}], ids=["list", "dict"])
+    async def test_a_first_frame_model_that_is_not_a_string_gets_the_pre_call_refusal(self, model: object):
+        from litellm.proxy._types import ProxyException
+
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening="first_frame",
+            model=model,
+            key_models=[],
+            pre_call_error=ProxyException(
+                message="'model' must be a string.", type="bad_request_error", param="model", code=400
+            ),
+        )
+
+        routed.assert_not_awaited()
+        ws.close.assert_awaited_once_with(code=1008, reason="Pre-call error")
+        error_frame: Final = json.loads(ws.send_text.await_args.args[0])
+        assert error_frame["status"] == 400
 
     @pytest.mark.asyncio
     async def test_first_frame_on_an_alias_is_refused_when_the_key_cannot_call_its_target(self):

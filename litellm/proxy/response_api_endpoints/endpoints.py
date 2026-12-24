@@ -2240,7 +2240,7 @@ _RESPONSES_WS_FIRST_FRAME_TYPES: Final = frozenset(
 async def _read_ws_model_from_first_frame(
     websocket: WebSocket,
     query_model: str | None = None,
-) -> tuple[str, str] | None:
+) -> tuple[object, str] | None:
     """Read the first WS frame and return (model, raw_message), or None on error.
 
     Sends an appropriate error frame and closes the socket before returning None.
@@ -2291,7 +2291,7 @@ async def _read_ws_model_from_first_frame(
     return model, first_message
 
 
-def _extract_model_from_first_ws_event(first_event: object) -> str | None:
+def _extract_model_from_first_ws_event(first_event: object) -> object:
     """Extract model from a response.create WS event, handling flat and nested formats.
 
     Flat:   {"type": "response.create", "model": "gpt-4o", ...}
@@ -2367,24 +2367,9 @@ async def _caller_model_group_aliases(user_api_key_dict: UserAPIKeyAuth) -> obje
     return settings.get("model_group_alias") if isinstance(settings, Mapping) else None
 
 
-def _refuse_a_second_router_alias(model: object, aliases: object) -> None:
-    again: Final = resolve_model_group_alias(aliases, model) if isinstance(model, str) else None
-    if again is None or again == model:
-        return
-    raise ProxyException(
-        message=(
-            f"router_settings.model_group_alias maps {model!r} on to {again!r}, and a Responses WebSocket follows"
-            " only one alias step, send this model over HTTP /v1/responses"
-        ),
-        type="invalid_request_error",
-        param="model",
-        code=400,
-    )
-
-
 async def _enforce_responses_ws_first_frame_model_auth(
     request: Request,
-    model: str,
+    model: object,
     user_api_key_dict: UserAPIKeyAuth,
     llm_router: "Router | None",
 ) -> None:
@@ -2985,7 +2970,9 @@ async def _responses_websocket_session(
         return
     resolved_model, first_message = result
     aliases: Final = await _caller_model_group_aliases(user_api_key_dict)
-    routed_model: Final = resolve_model_group_alias(aliases, resolved_model) or resolved_model
+    routed_model: Final = (
+        resolve_model_group_alias(aliases, resolved_model) if isinstance(resolved_model, str) else None
+    ) or resolved_model
 
     data: dict[str, object] = {
         "model": routed_model,
@@ -3041,8 +3028,8 @@ async def _responses_websocket_session(
             user_api_base=user_api_base,
             route_type="_aresponses_websocket",
             skip_guardrails=True,
+            model_group_alias_router=llm_router,
         )
-        _refuse_a_second_router_alias(data.get("model"), aliases)
     except RateLimitError as e:
         await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
         verbose_proxy_logger.info("Responses WebSocket refused at open by a rate limit: %s", e)
