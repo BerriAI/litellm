@@ -92,6 +92,18 @@ def test_a_credential_that_points_at_where_it_lives_stays_readable() -> None:
     }
 
 
+def test_settings_stored_as_a_json_string_are_hidden_whole_and_kept_on_an_echoed_save() -> None:
+    stored: Final = '{"aws_secret_access_key": "stored-secret-access-key", "aws_region_name": "us-gov-west-1"}'
+    team: Final = LiteLLM_TeamTable(team_id="team-1", metadata={"secret_manager_settings": stored})
+
+    shown_settings: Final = _settings_in_metadata(team_without_secrets(team))
+    restored: Final = team_request_with_stored_secrets(_request("metadata", shown_settings), team)
+
+    assert shown_settings == "***REDACTED***"
+    assert _settings_in_metadata(restored) == stored
+    assert not adds_masked_secrets(restored, team)
+
+
 SESSION_TAGS: Final = [{"Key": "team", "Value": "shared"}, {"Key": "cost_center", "Value": "shared"}]
 
 

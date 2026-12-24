@@ -54,14 +54,18 @@ def _with_secrets_masked(settings: object, depth: int = 0) -> object:
     return {key: _shown_value(key, value, depth) for key, value in fields.items()}
 
 
+def _shown_settings(settings: object) -> object:
+    if isinstance(settings, str) and _holds_a_secret(settings):
+        return CALLBACK_VARS_REDACTED
+    return _with_secrets_masked(settings)
+
+
 def team_without_secrets(team: _RowT) -> _RowT:
     metadata: Final = as_str_mapping(attribute_or_none(team, "metadata"))
     if metadata is None or SECRET_MANAGER_SETTINGS not in metadata:
         return team
     return team.model_copy(
-        update={
-            "metadata": {**metadata, SECRET_MANAGER_SETTINGS: _with_secrets_masked(metadata[SECRET_MANAGER_SETTINGS])}
-        }
+        update={"metadata": {**metadata, SECRET_MANAGER_SETTINGS: _shown_settings(metadata[SECRET_MANAGER_SETTINGS])}}
     )
 
 
