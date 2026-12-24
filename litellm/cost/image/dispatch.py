@@ -530,6 +530,8 @@ def _rust_token_image_cost(
     pricing: ModelInfo | None = None,
     reports_on_model_row: bool = True,
     bills_search_grounding: bool = False,
+    vertex_location: str | None = None,
+    service_tier: str | None = None,
 ) -> float | None:
     """The Rust cost core's price for a call billed on the tokens its response reports, else on each returned image,
     or on the ``images`` the request asked for where the provider bills those. ``flat`` leaves the tokens out.
@@ -551,6 +553,8 @@ def _rust_token_image_cost(
             **({} if images is None else {"images": images}),
         },
         row,
+        service_tier=service_tier,
+        vertex_location=vertex_location,
     )
     if receipt is None:
         return None
@@ -582,6 +586,8 @@ def _rust_token_image_cost(
                 model_info=reported_row
                 if reported_row is not None
                 else get_model_info(model=model, custom_llm_provider=custom_llm_provider),
+                vertex_location=vertex_location,
+                service_tier=service_tier,
                 current_time=current_billing_time(),
             ),
         )
@@ -597,14 +603,13 @@ def _rust_first_token_image_cost(
     *,
     infer_full_cache_split: bool = False,
     images: int | None = None,
-    regional: bool = False,
     reports_on_model_row: bool = True,
     bills_search_grounding: bool = False,
+    vertex_location: str | None = None,
+    service_tier: str | None = None,
 ) -> float | None:
-    """The Rust cost core's price for a token-billed image call. None for a ``regional`` call that names a Vertex AI
-    location or a service tier, which the provider's Python calculator handles."""
-    if regional:
-        return None
+    """The Rust cost core's price for a token-billed image call, on the Vertex AI location and service tier it ran
+    on."""
     if images is not None and images < 0:
         return None
     return _rust_token_image_cost(
@@ -618,6 +623,8 @@ def _rust_first_token_image_cost(
         pricing=pricing,
         reports_on_model_row=reports_on_model_row,
         bills_search_grounding=bills_search_grounding,
+        vertex_location=vertex_location,
+        service_tier=service_tier,
     )
 
 
@@ -674,7 +681,8 @@ def _vertex_ai_image_cost(
         image_response,
         pricing,
         report_token_cost,
-        regional=vertex_location is not None or service_tier is not None,
+        vertex_location=vertex_location,
+        service_tier=service_tier,
         bills_search_grounding=True,
     )
     if rust_cost is not None:

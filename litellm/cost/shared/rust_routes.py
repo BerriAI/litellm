@@ -402,10 +402,22 @@ def rust_image_cost(
 
 
 def rust_image_receipt(
-    model: str, custom_llm_provider: str, facts: Mapping[str, object], row: Mapping[str, object] | None = None
+    model: str,
+    custom_llm_provider: str,
+    facts: Mapping[str, object],
+    row: Mapping[str, object] | None = None,
+    *,
+    service_tier: str | None = None,
+    vertex_location: str | None = None,
 ) -> RustReceipt | None:
-    """The receipt behind ``rust_image_cost``, for a caller that also stores the input and output shares."""
-    return price_query("image", _header(model, custom_llm_provider), facts, row)
+    """The receipt behind ``rust_image_cost``, for a caller that also stores the input and output shares. A Vertex AI
+    call names the ``service_tier`` and ``vertex_location`` it ran on."""
+    return price_query(
+        "image",
+        _header(model, custom_llm_provider, service_tier=service_tier, vertex_location=vertex_location),
+        facts,
+        row,
+    )
 
 
 def rust_image_tool_token_cost(

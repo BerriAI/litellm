@@ -290,9 +290,7 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
             .as_ref()
             .is_some_and(|tokens| tokens.usage.web_search.is_some());
         let stays_in_python = match rule {
-            Rule::GroundedTokensOrReturnedImages => {
-                grounded || query.header.basis.vertex_location.is_some()
-            }
+            Rule::GroundedTokensOrReturnedImages => grounded,
             Rule::TokensOnly => query.svg_authoring,
             _ => false,
         };
@@ -315,7 +313,10 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
     }
     let catalog_only = rule == Rule::Bedrock;
     let reported = rule == Rule::LowQualityResolution && query.header.reported.is_some();
-    if (catalog_only && query.header.source != PriceSource::Catalog) || reported {
+    // a located call billed per returned image carries the regional uplift, which Python multiplies in
+    let located = rule == Rule::GroundedTokensOrReturnedImages
+        && query.header.basis.vertex_location.is_some();
+    if (catalog_only && query.header.source != PriceSource::Catalog) || reported || located {
         return Unpriced::NotPorted(Kind::Image).into();
     }
     let bedrock_header;
@@ -805,8 +806,12 @@ mod tests {
         Some(4.5)
     )]
     #[case::grounded_gemini_stays_in_python(with_usage(other("gemini"), "flux", grounded()), None)]
-    #[case::vertex_ai_in_a_region_stays_in_python(
+    #[case::vertex_ai_in_a_region_bills_usage_by_token(
         in_region(with_usage(Provider::VertexAi, "flux", usage(10, 20))),
+        Some(50.0)
+    )]
+    #[case::vertex_ai_in_a_region_per_image_stays_in_python(
+        in_region(ImageQuery { tokens: None, ..with_usage(Provider::VertexAi, "flux", usage(10, 20)) }),
         None
     )]
     #[case::svg_authoring_stays_in_python(
