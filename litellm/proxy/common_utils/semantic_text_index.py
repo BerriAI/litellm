@@ -103,19 +103,14 @@ def _routing_tags_after_hooks(
     metadata: Mapping[str, object], spend_tags: object, tag_routing_prefix: str
 ) -> dict[str, object]:  # mutable-ok: router mutates it
     """Spend tags only label the call. The caller's `&tag` and `!tag` policy and any tag a pre-call hook added route."""
-    tags: Final = metadata.get("tags")
-    if not isinstance(spend_tags, list) or not isinstance(tags, list):
+    if not isinstance(spend_tags, list):
         return dict(metadata)
-    labels: Final = frozenset(
-        tag for tag in _TAGS.validate_python(spend_tags) if not _is_constraint(tag, tag_routing_prefix)
-    )
-    return {
-        **metadata,
-        ROUTING_REQUEST_TAGS_METADATA_KEY: tuple(tag for tag in _TAGS.validate_python(tags) if tag not in labels),
-        "inherited_tags": tuple(
-            tag for tag in _TAGS.validate_python(spend_tags) if _is_constraint(tag, tag_routing_prefix)
-        ),
-    }
+    inherited: Final = _TAGS.validate_python(spend_tags)
+    constraints: Final = tuple(tag for tag in inherited if _is_constraint(tag, tag_routing_prefix))
+    tags: Final = metadata.get("tags")
+    kept: Final = frozenset(inherited)
+    added: Final = tuple(tag for tag in _TAGS.validate_python(tags) if tag not in kept) if isinstance(tags, list) else ()
+    return {**metadata, ROUTING_REQUEST_TAGS_METADATA_KEY: (*constraints, *added), "inherited_tags": constraints}
 
 
 def router_embedder(

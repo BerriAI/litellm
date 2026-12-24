@@ -168,6 +168,46 @@ async def test_a_tag_added_by_a_pre_call_hook_picks_the_deployment_that_embeds_t
     assert served == {(1.0, 0.0)}, "the hook's tag must route the embedding even when the key carries its own tags"
 
 
+class _ReplaceTagsWithHookTag(CustomLogger):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201
+        return {**data, "metadata": {**data["metadata"], "tags": ["hook-pool"]}}
+
+
+class _DropTags(CustomLogger):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201
+        return {**data, "metadata": {key: value for key, value in data["metadata"].items() if key != "tags"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", (_ReplaceTagsWithHookTag(), _DropTags()), ids=("replaced", "dropped"))
+async def test_a_pre_call_hook_that_rewrites_tags_cannot_lift_the_key_exclusion(
+    hook: CustomLogger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    caller: Final = UserAPIKeyAuth(metadata={"tags": ["release", "!region:us"]})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_key": "<API_KEY>",
+                    "mock_response": vector,
+                    "tags": tags,
+                },
+            }
+            for vector, tags in (([1.0, 0.0], ["hook-pool"]), ([0.0, 1.0], ["hook-pool", "region:us"]))
+        ],
+        enable_tag_filtering=True,
+        num_retries=0,
+    )
+    embedder: Final = router_embedder(router, "embed", caller, ProxyLogging(UserApiKeyCache()))
+
+    served: Final = {(await embedder(("note",)))[0] for _ in range(20)}
+
+    assert served == {(1.0, 0.0)}, "the key excludes region:us whatever the hook does to tags"
+
+
 _EMBED: Final = "memory-embed"
 _MEMBER: Final = (
     LiteLLM_UserTable(user_id="user-1", teams=["t-1"]),
