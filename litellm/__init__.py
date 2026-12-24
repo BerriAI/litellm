@@ -919,7 +919,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "scaledown": scaledown_models,
             "sambanova-embedding-models": sambanova_embedding_models,
             "novita": novita_models,
-            "nebius-chat-models": nebius_models,
+            "nebius": nebius_models,
             "nebius-embedding-models": nebius_embedding_models,
             "aiml": aiml_models,
             "assemblyai": assemblyai_models,
