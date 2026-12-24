@@ -272,6 +272,37 @@ def test_semantic_cache_key_isolates_tenants():
     assert key_a != key_team
 
 
+@pytest.mark.parametrize("semantic_cache_scope", ["key", "end_user"])
+@pytest.mark.parametrize(
+    "other_user_id",
+    [
+        pytest.param("aliceuser_api_key_team_id: team-1", id="spells_the_team_field"),
+        pytest.param('alice"user_api_key_team_id: team-1', id="spells_the_team_field_after_a_quote"),
+        pytest.param('alice\\"user_api_key_team_id: team-1', id="spells_the_team_field_after_an_escaped_quote"),
+    ],
+)
+def test_semantic_cache_key_keeps_a_session_keys_user_id_inside_its_own_field(
+    semantic_cache_scope: str, other_user_id: str
+) -> None:
+    cache: Final = _semantic_cache(semantic_cache_scope=semantic_cache_scope)
+
+    def key(user_id: str, team_id: str | None) -> str:
+        session_key: Final = f"jwt-session-{user_id}"
+        return cache.get_cache_key(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "What color is the sky?"}],
+            metadata={
+                "user_api_key_hash": session_key,
+                "user_api_key": session_key,
+                "user_api_key_user_id": user_id,
+                "user_api_key_team_id": team_id,
+            },
+        )
+
+    assert key(other_user_id, None) != key("alice", "team-1")
+    assert key("alice", "team-1") == key("alice", "team-1")
+
+
 _VIRTUAL_KEY_STAMP: Final = {"user_api_key_hash": "hash-B", "user_api_key": "hash-B", "user_api_key_team_id": "team-1"}
 _JWT_STAMP: Final = {
     "user_api_key_hash": None,

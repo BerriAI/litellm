@@ -35,6 +35,7 @@ from litellm.constants import (
     CALLER_MESSAGE_COUNT_KEY,
     EXACT_CACHE_NO_PARTITION,
     EXACT_CACHE_PARTITION_METADATA_KEY,
+    JWT_SESSION_KEY_PREFIX,
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     SEMANTIC_CACHE_POLICY_KEY,
 )
@@ -831,7 +832,16 @@ class Cache:
             )
             for field in self._semantic_cache_scope_fields()
         )
-        return "".join(f"{field}: {value}" for field, value in scope_values if value is not None)
+        return "".join(
+            f"{field}: {self._semantic_cache_scope_value(value)}" for field, value in scope_values if value is not None
+        )
+
+    @staticmethod
+    def _semantic_cache_scope_value(value: object) -> object:
+        """A session key ends in a user id of any text, so it is quoted to keep it inside its own field."""
+        if isinstance(value, str) and value.startswith(f"{JWT_SESSION_KEY_PREFIX}-"):
+            return json.dumps(value)
+        return value
 
     @staticmethod
     def _metadata_buckets(source: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
