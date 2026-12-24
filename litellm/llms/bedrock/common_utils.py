@@ -2183,13 +2183,21 @@ def bedrock_supports_tool_search(model: str) -> bool:
     return AnthropicModelInfo.supports_model_capability(model, "supports_tool_search", "bedrock")
 
 
-def bedrock_supports_per_turn_control(model: str, model_info: Mapping[str, object] | None) -> bool:
+def _bedrock_supports_beta_capability(model: str, model_info: Mapping[str, object] | None, capability: str) -> bool:
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 
-    deployment_flag: Final = (model_info or {}).get("supports_per_turn_control")
+    deployment_flag: Final = (model_info or {}).get(capability)
     if isinstance(deployment_flag, bool):
         return deployment_flag
-    return AnthropicModelInfo.supports_model_capability(model, "supports_per_turn_control", "bedrock")
+    return AnthropicModelInfo.supports_model_capability(model, capability, "bedrock")
+
+
+def bedrock_supports_per_turn_control(model: str, model_info: Mapping[str, object] | None) -> bool:
+    return _bedrock_supports_beta_capability(model, model_info, "supports_per_turn_control")
+
+
+def bedrock_supports_thinking_token_count(model: str, model_info: Mapping[str, object] | None) -> bool:
+    return _bedrock_supports_beta_capability(model, model_info, "supports_thinking_token_count")
 
 
 def bedrock_supports_per_turn_effort(model: str, litellm_params: object) -> bool:

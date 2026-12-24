@@ -2067,6 +2067,53 @@ def test_bedrock_invoke_drops_the_server_side_fallback_beta_under_drop_params_wh
     assert result.get("anthropic_beta", []) == expected_betas
 
 
+THINKING_TOKEN_COUNT_BETA: Final = "thinking-token-count-2026-05-13"
+
+
+@pytest.mark.parametrize(
+    ("model", "litellm_params", "forwarded"),
+    [
+        pytest.param(BEDROCK_HAIKU_4_5, {}, True, id="haiku_4_5"),
+        pytest.param("us.anthropic.claude-sonnet-4-6", {}, True, id="sonnet_4_6"),
+        pytest.param("global.anthropic.claude-opus-5-6", {}, True, id="opus_5_6"),
+        pytest.param(f"invoke/{BEDROCK_HAIKU_4_5}", {}, True, id="invoke_routed_haiku_4_5"),
+        pytest.param(BEDROCK_OPUS_4_1, {}, False, id="opus_4_1"),
+        pytest.param(
+            "us.anthropic.claude-sonnet-4-6",
+            {"model_info": {"supports_thinking_token_count": False}},
+            False,
+            id="deployment_turns_it_off",
+        ),
+        pytest.param(
+            BEDROCK_OPUS_4_1,
+            {"model_info": {"supports_thinking_token_count": True}},
+            True,
+            id="deployment_turns_it_on",
+        ),
+    ],
+)
+def test_bedrock_invoke_forwards_the_thinking_token_count_beta_only_where_the_model_takes_it(
+    local_model_cost_map: None,
+    local_beta_headers_config: None,
+    model: str,
+    litellm_params: Mapping[str, object],
+    forwarded: bool,
+) -> None:
+    """On 2026-12-23 Bedrock Invoke answered 200 to thinking-token-count-2026-05-13 on every Claude 4.5 and newer
+    model and 400 invalid beta flag on Opus 4.1. The beta adds estimated_tokens to streamed thinking."""
+    from litellm.types.router import GenericLiteLLMParams
+
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params={"max_tokens": 256, "stream": True},
+        litellm_params=GenericLiteLLMParams(**litellm_params),
+        headers={"anthropic-beta": THINKING_TOKEN_COUNT_BETA},
+    )
+
+    assert (THINKING_TOKEN_COUNT_BETA in result.get("anthropic_beta", [])) is forwarded
+
+
 def test_bedrock_invoke_transform_converts_mid_conversation_system_for_older_claude(local_model_cost_map):
     """Invoke rejects ``role: "system"`` in every position on Opus 4.7, Sonnet
     4.6, Haiku 4.5, etc. ("role 'system' is not supported on this model"), but

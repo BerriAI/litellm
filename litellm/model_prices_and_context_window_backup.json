@@ -83356,6 +83356,15 @@
                 }
             },
             {
+                "name": "claude-thinking-token-count",
+                "pattern": "claude-[a-z]+-(?:4[-._](?:[5-9]|[1-9]\\d)(?!\\d)|[5-9](?!\\d)(?:[-._]\\d{1,2}(?!\\d))?)",
+                "fill_missing_for_providers": ["bedrock", "bedrock_converse"],
+                "description": "Claude at version 4.5 or higher, with the same id shapes and version boundaries as claude-per-turn-control. On 2026-12-23 Bedrock InvokeModel in us-east-1 answered 200 with the thinking-token-count-2026-05-13 beta on Haiku 4.5, Sonnet 4.5, Opus 4.5, Sonnet 4.6, Opus 4.6, 4.7 and 4.8, Sonnet 5, Opus 5, Haiku 5.5, Sonnet 5.5, Opus 5.5, Sonnet 5.6, Opus 5.6, Fable 5.1 and Fable 5.2, and 400 invalid beta flag on Opus 4.1. Claude 3.7, Sonnet 4 and Opus 4 had reached end of life there. With the beta, streamed thinking carries estimated_tokens. Bedrock Invoke forwards the beta only where this flag is set. A deployment overrides the flag with model_info supports_thinking_token_count.",
+                "model_info": {
+                    "supports_thinking_token_count": true
+                }
+            },
+            {
                 "name": "claude-per-turn-effort",
                 "pattern": "claude-[a-z]+-(?:5[-._](?:[1-9]|[1-9]\\d)(?!\\d)|[6-9](?!\\d)(?:[-._]\\d{1,2}(?!\\d))?)",
                 "fill_missing_for_providers": ["anthropic", "azure_ai", "bedrock", "bedrock_converse", "databricks", "vertex_ai-anthropic_models"],

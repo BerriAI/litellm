@@ -83,6 +83,8 @@ pub struct BedrockCapabilities {
     #[serde(default)]
     pub supports_per_turn_control: bool,
     #[serde(default)]
+    pub supports_thinking_token_count: bool,
+    #[serde(default)]
     pub supports_per_turn_effort: bool,
     #[serde(default)]
     pub supports_server_side_fallback: bool,
