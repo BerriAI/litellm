@@ -5,7 +5,7 @@ import { useTranslation } from "react-i18next";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { BetaLabel } from "@/components/BetaBadge";
 import { EmbeddedLens } from "@/components/lens/EmbeddedLens";
-import { useLensView } from "@/components/lens/lensView";
+import { useKeepOpenedLensView, useLensView } from "@/components/lens/lensView";
 import { sessionAuthHeaderName } from "@/components/lens/sessionAuthHeader";
 import { PageHeader, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
 import { Badge } from "@/components/ui/badge";
@@ -75,6 +75,7 @@ function OldModeView({ credentials, onNewMode }: { credentials: LensCredentials;
 
 export default function LensPage() {
   const { token, isLoading, isAuthorized } = useAuthorized();
+  useKeepOpenedLensView();
   const [view, setView] = useLensView();
   if (isLoading || !isAuthorized) return null;
   const session: Record<string, unknown> | null = decodeToken(token);

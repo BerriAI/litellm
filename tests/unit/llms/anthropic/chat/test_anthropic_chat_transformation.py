@@ -7350,13 +7350,34 @@ def test_vertex_ai_keeps_billing_blocks_out_of_the_cached_system_prefix(module_p
     assert _system_sent_upstream(module_path, class_name, billing_text) == ["real system prompt"]
 
 
-@pytest.mark.parametrize(("module_path", "class_name"), (*_BILLING_KEEPING_HOSTS, *_VERTEX_HOSTS))
-@pytest.mark.parametrize("billing_text", (BILLING_HEADER_BLOCK["text"], *_BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS))
+@pytest.mark.parametrize(
+    ("module_path", "class_name", "billing_text"),
+    (
+        *((*host, BILLING_HEADER_BLOCK["text"]) for host in _BILLING_KEEPING_HOSTS),
+        *(
+            (*host, billing_text)
+            for host, billing_text in itertools.product(
+                (*_BILLING_KEEPING_HOSTS, *_VERTEX_HOSTS), _BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS
+            )
+        ),
+    ),
+)
 def test_a_billing_prefixed_block_after_the_first_system_block_reaches_the_model(module_path, class_name, billing_text):
     """Only a block that leads the system prompt is billing metadata. Later text is the caller's instruction."""
     assert _system_sent_upstream(module_path, class_name, billing_text, texts_ahead=("be terse",)) == [
         "be terse",
         billing_text,
+        "real system prompt",
+    ]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), _VERTEX_HOSTS)
+def test_vertex_ai_keeps_claude_codes_billing_block_out_of_the_cached_prefix_after_other_system_text(
+    module_path, class_name
+):
+    """A hook or gateway can put its own text ahead of Claude Code's block, whose cch differs per conversation."""
+    assert _system_sent_upstream(module_path, class_name, BILLING_HEADER_BLOCK["text"], texts_ahead=("be terse",)) == [
+        "be terse",
         "real system prompt",
     ]
 
@@ -14385,3 +14406,74 @@ def test_unusable_signature_thinking_block_not_duplicated_across_content_and_thi
     assistant_blocks: Final = result["messages"][1]["content"]
     thinking_blocks: Final = [b for b in assistant_blocks if isinstance(b, dict) and b.get("type") == "thinking"]
     assert thinking_blocks == [{"type": "thinking", "thinking": "Step one"}]
+
+
+_THINKING_BEFORE_TEXT: Final = {"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-1"}
+_THINKING_AFTER_TEXT: Final = {"type": "thinking", "thinking": "Linz or Graz? Linz.", "signature": "sig-2"}
+_REDACTED_AFTER_TEXT: Final = {"type": "redacted_thinking", "data": "redacted-after-the-plan"}
+_INVENTORY_CALL: Final = {
+    "type": "tool_use",
+    "id": "toolu_linz",
+    "name": "get_inventory",
+    "input": {"warehouse": "Linz"},
+}
+
+
+@pytest.mark.parametrize(
+    "written, expected_offsets",
+    [
+        pytest.param(
+            (
+                _THINKING_BEFORE_TEXT,
+                {"type": "text", "text": "I will check Linz first. "},
+                _THINKING_AFTER_TEXT,
+                {"type": "text", "text": "Checking Linz now."},
+                _INVENTORY_CALL,
+            ),
+            [None, 25],
+            id="thinking-text-thinking-text",
+        ),
+        pytest.param(
+            (
+                {"type": "text", "text": "Let me plan. "},
+                _REDACTED_AFTER_TEXT,
+                _THINKING_AFTER_TEXT,
+                _INVENTORY_CALL,
+            ),
+            [13, 13],
+            id="text-then-two-blocks",
+        ),
+        pytest.param(
+            (
+                _THINKING_BEFORE_TEXT,
+                _THINKING_AFTER_TEXT,
+                {"type": "text", "text": "Checking Linz now."},
+                _INVENTORY_CALL,
+            ),
+            [None, None],
+            id="no-thinking-after-text",
+        ),
+    ],
+)
+def test_a_turn_goes_back_to_anthropic_with_thinking_and_text_where_claude_wrote_them(
+    written: tuple[dict[str, object], ...], expected_offsets: list[int | None]
+) -> None:
+    text, _, thinking_blocks, _, tool_calls, _, _, _ = AnthropicConfig().extract_response_content(
+        {"content": copy.deepcopy(list(written))}
+    )
+    assistant: Final = {
+        "role": "assistant",
+        "content": text,
+        "thinking_blocks": thinking_blocks,
+        "tool_calls": tool_calls,
+    }
+    history: Final = [
+        {"role": "user", "content": "Check a warehouse"},
+        json.loads(json.dumps(assistant)),
+        {"role": "tool", "tool_call_id": "toolu_linz", "content": "42 units"},
+    ]
+
+    replayed: Final = anthropic_messages_pt(messages=history, model="claude-opus-5-6", llm_provider="anthropic")
+
+    assert [block.get("text_offset") for block in thinking_blocks or []] == expected_offsets
+    assert replayed[1]["content"] == list(written)

@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
 import litellm
-from litellm._internal_context import with_service_target
+from litellm._internal_context import is_tool_error_answered_to_model, with_service_target
 from litellm._logging import print_verbose, verbose_logger
 from litellm.caching.redis_batch import active_request_redis_batches
 from litellm.constants import (
@@ -3330,6 +3330,8 @@ class PrometheusLogger(CustomLogger):
                     )
                 ),
             )
+            if is_tool_error_answered_to_model(kwargs.get("exception")):
+                self._increment_mcp_tool_call_metrics(standard_logging_payload, enum_values, 0)
             PrometheusLogger._inc_labeled_counter(
                 self,
                 self.litellm_llm_api_failed_requests_metric,

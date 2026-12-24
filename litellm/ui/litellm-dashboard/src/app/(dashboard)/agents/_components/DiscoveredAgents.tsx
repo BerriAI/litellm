@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { DiscoveredSource, useSourceName } from "./DiscoveredSource";
 import { DiscoveredTable } from "./DiscoveredTable";
+import { DeploymentSwitch, SourceSwitch } from "./ScanControls";
 import { useDiscovery, type InventoryPage } from "./useDiscovery";
 
 const isEmpty = (page?: InventoryPage) => page?.rows.length === 0 && page.covered === page.configured;
@@ -66,6 +67,7 @@ export function DiscoveredAgents({ token, canWrite }: { token: string; canWrite:
 
   if (discovery.revoked) return <p role="alert">{t("agents.discovery.revoked")}</p>;
   const showPagination = page && (page.next || cursor);
+  const controls = { token, onChanged: discovery.changed, onAccessLost: discovery.accessLost };
   return (
     <section className="space-y-4">
       <div className="flex flex-wrap gap-3">
@@ -88,6 +90,7 @@ export function DiscoveredAgents({ token, canWrite }: { token: string; canWrite:
         <Button variant="outline" onClick={() => startOver()}>
           {t("agents.discovery.refresh")}
         </Button>
+        {canWrite && page && <DeploymentSwitch stopped={page.stopped} {...controls} />}
       </div>
       <p role="status">{notice ? t(`agents.discovery.errors.${notice}`) : coverage()}</p>
       {page?.sources
@@ -101,7 +104,9 @@ export function DiscoveredAgents({ token, canWrite }: { token: string; canWrite:
             syncPending={discovery.syncPending(s.source_id)}
             syncResult={discovery.syncResult(s.source_id)}
             onSync={() => void discovery.sync(s.source_id)}
-          />
+          >
+            {canWrite && <SourceSwitch source={s} {...controls} />}
+          </DiscoveredSource>
         ))}
       {previous && <PreviousResults page={previous} />}
       {page && (

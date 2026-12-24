@@ -12182,3 +12182,39 @@ async def test_microsoft_sso_readiness_login_and_callback_read_secret_from_secre
             assert fallback_readiness.status_code == 200, fallback_readiness.text
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize(
+    ("key_generation_settings", "user_role", "disabled"),
+    [
+        (None, "internal_user", False),
+        ({"personal_key_generation": {}}, "internal_user", False),
+        ({"team_key_generation": {"allowed_team_member_roles": ["admin"]}}, "internal_user", False),
+        ({"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}}, "proxy_admin", False),
+        ({"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}}, "internal_user", True),
+        ({"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}}, None, True),
+        ({"personal_key_generation": {"allowed_user_roles": ["internal_user"]}}, "internal_user", False),
+        ({"personal_key_generation": {"allowed_user_roles": ["proxy_admin", "internal_user"]}}, "internal_user", False),
+        (
+            {"personal_key_generation": {"allowed_user_roles": ["proxy_admin", "internal_user"]}},
+            "internal_user_viewer",
+            True,
+        ),
+        ({"personal_key_generation": {"allowed_user_roles": ["internal_user"]}}, "proxy_admin", False),
+        ({"personal_key_generation": {"allowed_user_roles": ["internal_user"]}}, "internal_user_viewer", False),
+        ({"personal_key_generation": {"allowed_user_roles": []}}, "proxy_admin", False),
+        ({"personal_key_generation": {"allowed_user_roles": []}}, "internal_user", False),
+        ({"personal_key_generation": {"allowed_user_roles": "proxy_admin"}}, None, True),
+    ],
+)
+def test_personal_key_creation_is_disabled_only_for_roles_outside_the_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+    key_generation_settings: dict[str, object] | None,
+    user_role: str | None,
+    disabled: bool,
+) -> None:
+    from litellm.proxy.management_endpoints.ui_sso import get_disabled_non_admin_personal_key_creation
+
+    monkeypatch.setattr(litellm, "key_generation_settings", key_generation_settings)
+
+    assert get_disabled_non_admin_personal_key_creation(user_role) is disabled

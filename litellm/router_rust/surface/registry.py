@@ -199,10 +199,9 @@ _CLIP_RATE_FIELDS: Final = ("input_cost_per_audio_per_second", "input_cost_per_v
 _CACHE_PRICING_FIELDS: Final = (
     "cache_creation_input_token_cost",
     "cache_creation_input_token_cost_above_1hr",
-    "cache_creation_input_token_cost_above_200k_tokens",
     "cache_read_input_token_cost",
-    "cache_read_input_token_cost_above_200k_tokens",
 )
+_TOKEN_THRESHOLD_SUFFIX: Final = re.compile(r"_above_\d+k?_tokens$")
 _TIER_CACHE_RATE_FIELDS: Final = (
     *FLAT_CACHE_RATE_KEYS,
     "explicit_cache_read_input_token_cost",
@@ -346,18 +345,21 @@ def _inherited_cache_pricing(
         if model_info.get("cache_read_input_token_cost") is not None
         else (*_CACHE_PRICING_FIELDS, "explicit_cache_read_input_token_cost")
     )
-    missing_fields: Final = tuple(
-        field
-        for field in inherited_fields
-        if model_info.get(field) is None and not is_threshold_variant_of_set_cache_rate(field, model_info)
-    )
+    missing_fields: Final = tuple(field for field in inherited_fields if model_info.get(field) is None)
     if not missing_fields:
         return {}
     try:
-        backend_info: Final = _backend_model_info(host, backend_model, provider)
+        backend_info: Final[Mapping[str, object]] = _backend_model_info(host, backend_model, provider)
     except Exception:  # noqa: BLE001  # an unmapped backend model contributes nothing
         return {}
-    return {field: backend_info[field] for field in missing_fields if backend_info.get(field) is not None}
+    threshold_variants: Final = tuple(
+        field for field in backend_info if _TOKEN_THRESHOLD_SUFFIX.sub("", field) in missing_fields
+    )
+    return {
+        field: backend_info[field]
+        for field in (*missing_fields, *threshold_variants)
+        if backend_info.get(field) is not None and model_info.get(field) is None
+    }
 
 
 def _inherited_clip_rates(
@@ -476,6 +478,15 @@ def _tiers_billing_set_cache_rates(entry: Mapping[str, object], declared: Mappin
     }
 
 
+def _keeps_its_cost_map_long_context_write_rate(field: str, model_info: Mapping[str, object]) -> bool:
+    real_time: Final = field.removesuffix("_batches")
+    return (
+        field.startswith("cache_creation_")
+        and model_info.get(real_time) is None
+        and is_threshold_variant_of_set_cache_rate(real_time, model_info)
+    )
+
+
 def _discounts_an_own_cache_rate(field: str, rates: Mapping[str, object], backend_entry: Mapping[str, object]) -> bool:
     if not (field.startswith("cache_") and field.endswith("_batches")):
         return False
@@ -494,7 +505,7 @@ def _inherited_unset_prices(
     its direction's image, audio, and reasoning token rates, which would otherwise bill ahead of it, and a set batch
     rate for its direction's other batch rates. Beside a set flat input rate, a cost map cache batch rate stays only
     next to the cost map real-time rate it discounts, so a cache price the entry sets or replaces gets its batch rate
-    from that price."""
+    from that price, except that a long-context batch cache write rate keeps its cost map rate."""
     custom_prices: Final = tuple(
         field
         for field, value in model_info.items()
@@ -542,10 +553,15 @@ def _inherited_unset_prices(
         if value is not None
         and model_info.get(field) is None
         and field not in superseded
-        and not (sets_flat_input and _discounts_an_own_cache_rate(field, resolved, backend_entry))
         and not (
-            _discounts_an_own_cache_rate(flat_batch_field(field), resolved, backend_entry)
-            and carries_half_of_its_real_time_rate(backend_entry, flat_batch_field(field))
+            sets_flat_input
+            and _discounts_an_own_cache_rate(field, resolved, backend_entry)
+            and not _keeps_its_cost_map_long_context_write_rate(field, model_info)
+        )
+        and not (
+            field == flat_batch_field(field)
+            and _discounts_an_own_cache_rate(field, resolved, backend_entry)
+            and carries_half_of_its_real_time_rate(backend_entry, field)
         )
     }
 

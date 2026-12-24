@@ -33,6 +33,9 @@ from litellm.llms.anthropic.wif import (
     anthropic_internal_issuer_jwks,
 )
 from litellm.models.credentials import (
+    ClaudeCodeConnectionRequest,
+    ClaudeCodeConnectionResponse,
+    ClaudeCodeIdentity,
     CredentialView,
     ResolvedCredentialItem,
     UpdateCredentialItem,
@@ -75,9 +78,12 @@ from litellm.types.utils import CreateCredentialItem, CredentialItem
 from .nim_model_discovery import router as nim_model_discovery_router
 from .user_provider_credentials import (
     GithubCopilotUserConnectionPayload,
+    decode_claude_code_identity,
     decode_user_provider_credential,
+    delete_claude_code_identity,
     delete_user_provider_credential,
     delete_user_provider_credentials_for_credential,
+    get_claude_code_identity,
     invalidate_user_provider_credential_cache,
     list_user_provider_credentials,
     list_user_provider_credentials_for_credential,
@@ -639,6 +645,15 @@ def _authenticated_user_id(user_api_key_dict: UserAPIKeyAuth) -> str:
     return user_id
 
 
+def _is_claude_code_connection(credential: CredentialItem | None) -> bool:
+    if credential is None or credential.credential_values != {"anthropic_auth_type": "claude_code_per_user"}:
+        return False
+    info: Final = _CREDENTIAL_DICT_ADAPTER.validate_python(
+        credential.credential_info  # pyright: ignore[reportUnknownMemberType]  # untyped credential field
+    )
+    return stored_credential_provider(info.get("custom_llm_provider")) == "anthropic"
+
+
 def _per_user_credential_or_404(credential_name: str) -> CredentialItem:
     credential: Final = CredentialAccessor.find_credential(credential_name)
     values: Final = credential.credential_values if credential is not None else None
@@ -660,6 +675,39 @@ def _per_user_credential_names() -> tuple[str, ...]:
         ).get(GITHUB_COPILOT_AUTH_TYPE_KEY)
         == GITHUB_COPILOT_PER_USER_AUTH_TYPE
     )
+
+
+@router.post(
+    "/credentials/{credential_name:path}/user_connection/claude_code",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
+    dependencies=[Depends(user_api_key_auth)],
+    tags=["credential management"],
+    response_model=ClaudeCodeConnectionResponse,
+)
+@with_service_target("user_provider_connections")
+async def claude_code_connection(
+    request: Request,
+    fastapi_response: Response,
+    body: ClaudeCodeConnectionRequest,
+    credential_name: str = Path(..., description="The credential name, percent-decoded"),
+    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # noqa: B008  # FastAPI resolves the caller
+) -> ClaudeCodeConnectionResponse:
+    """Record or compare the caller's local Claude Code account fingerprint. No inference or login tokens."""
+    from litellm.proxy.proxy_server import prisma_client
+
+    try:
+        user_id: Final = _authenticated_user_id(user_api_key_dict)
+        if not _is_claude_code_connection(CredentialAccessor.find_credential(credential_name)):
+            raise HTTPException(status_code=404, detail="Credential not found")
+        if prisma_client is None:
+            raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.db_not_connected_error.value})
+        identity: Final = ClaudeCodeIdentity(account_hash=body.account_hash)
+        if body.action == "connect":
+            await upsert_user_provider_credential(prisma_client, user_id, credential_name, "anthropic", identity)
+        current: Final = await get_claude_code_identity(prisma_client, user_id, credential_name)
+        return ClaudeCodeConnectionResponse(connected=current == identity)
+    except Exception as e:  # noqa: BLE001  # translate proxy endpoint errors
+        raise handle_exception_on_proxy(e)
 
 
 @router.get(
@@ -691,6 +739,11 @@ async def list_user_connections(
         }
         github_logins: Final = {name: payload.github_login for name, payload in payloads.items() if payload is not None}
         connected_at: Final = {row.credential_name: row.updated_at.isoformat() for row in copilot_rows}
+        claude_connections: Final = {
+            row.credential_name: row.updated_at.isoformat()
+            for row in rows
+            if row.provider == "anthropic" and decode_claude_code_identity(row.credential_b64) is not None
+        }
         return UserProviderConnectionsResponse(
             connections=[
                 UserProviderConnection(
@@ -701,6 +754,16 @@ async def list_user_connections(
                     connected_at=connected_at.get(name),
                 )
                 for name in _per_user_credential_names()
+            ]
+            + [
+                UserProviderConnection(
+                    credential_name=credential.credential_name,
+                    provider="anthropic",
+                    connected=credential.credential_name in claude_connections,
+                    connected_at=claude_connections.get(credential.credential_name),
+                )
+                for credential in litellm.credential_list
+                if _is_claude_code_connection(credential)
             ]
         )
     except Exception as e:  # noqa: BLE001  # endpoint boundary: every failure becomes the proxy error contract
@@ -872,18 +935,23 @@ async def delete_user_connection(
     credential_name: str = Path(..., description="The credential name, percent-decoded"),
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # noqa: B008  # FastAPI resolves the dependency from the default
 ) -> UserConnectionDeleteResponse:
-    """Disconnect the calling user's stored GitHub token for a per-user credential. Idempotent."""
+    """Disconnect the calling user's per-user credential. Idempotent."""
     from litellm.llms.github_copilot.per_user_auth import evict_copilot_user_session
     from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
     try:
         user_id: Final = _authenticated_user_id(user_api_key_dict)
-        _per_user_credential_or_404(credential_name)
+        is_claude: Final = _is_claude_code_connection(CredentialAccessor.find_credential(credential_name))
+        if not is_claude:
+            _per_user_credential_or_404(credential_name)
         if prisma_client is None:
             raise HTTPException(
                 status_code=500,
                 detail={"error": CommonProxyErrors.db_not_connected_error.value},
             )
+        if is_claude:
+            await delete_claude_code_identity(prisma_client, user_id, credential_name)
+            return UserConnectionDeleteResponse(status="disconnected")
         # Tombstone first: while a token may still be cached, the DB row stays.
         # If the tombstone write fails and the row were deleted, the stale token
         # would keep working until its TTL with no connection left to re-check.
@@ -1146,13 +1214,17 @@ async def update_credential(
         new_decrypted_values: Final = _CREDENTIAL_DICT_ADAPTER.validate_python(
             decrypted_credential(merged_credential).credential_values
         )
-        still_per_user: Final = (
-            new_decrypted_values.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE
+        same_copilot_mode: Final = (
+            decrypted_values.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE
+            and new_decrypted_values.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE
         )
         old_host: Final = normalized_github_host(decrypted_values.get(GITHUB_COPILOT_HOST_KEY))
         new_host: Final = normalized_github_host(new_decrypted_values.get(GITHUB_COPILOT_HOST_KEY))
         host_changed: Final = old_host is None or old_host != new_host
-        if not still_per_user or host_changed:
+        same_claude_mode: Final = _is_claude_code_connection(
+            decrypted_stored_credential
+        ) and _is_claude_code_connection(decrypted_credential(merged_credential))
+        if not same_claude_mode and (not same_copilot_mode or host_changed):
             await _purge_user_connections_for_credential(credential_name)
 
         return {"success": True, "message": "Credential updated successfully"}

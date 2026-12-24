@@ -16,6 +16,7 @@ use crate::{
     error::{AttemptError, Error, FailureKind, RaisedBy},
     fallback::{FallbackKeys, FallbackTarget, Fallbacks, fallback_lookup_groups},
     health::{GroupShape, should_retry_status, team_model_has_alternatives},
+    health_routing::WhenAllUnhealthy,
     host::{
         Attempt, Blocked, PickError, RetryCause, RouterEvent, RouterHost, RouterRequest, Served,
         UncountedRetries,
@@ -104,9 +105,27 @@ struct FallbackChain {
     scopes: u32,
     provider_refused_window: bool,
     reached_a_deployment: bool,
+    /// A guardrail blocked a retry: the block is the caller's answer, whichever hop it came on.
+    guardrail_blocked_a_retry: bool,
+    /// A deployment of the chain failed with a status a retry is due for, or with none.
+    a_retry_is_due: bool,
+    /// The order tier the chain's latest hop serves, of whichever group walked it, unset when
+    /// that hop is a fallback group.
+    last_hop_tier: Option<(String, i64)>,
+    /// The target a stream failed on for a reason that may have cleared: the walk does not fall
+    /// back to it, and a stream the walk opens may.
+    may_have_cleared: Option<FallbackTarget>,
 }
 
 impl FallbackChain {
+    fn record(&mut self, failed: &Failed) {
+        let reached = failed.reached_a_deployment();
+        self.reached_a_deployment |= reached;
+        self.a_retry_is_due |= reached
+            && !matches!(&*failed.error, Error::Attempt { failure, .. }
+                if failure.status.is_some_and(|status| !should_retry_status(status)));
+    }
+
     fn attempted_targets(&self) -> Vec<FallbackTarget> {
         self.attempted
             .iter()
@@ -114,6 +133,7 @@ impl FallbackChain {
                 Tried::Target(target) => Some(target.clone()),
                 Tried::Order(..) | Tried::Failover(..) => None,
             })
+            .filter(|target| self.may_have_cleared.as_ref() != Some(target))
             .collect()
     }
 }
@@ -512,8 +532,9 @@ impl<H: RouterHost> Call<'_, H> {
     /// fallback targets. A level that fails raises its own error, whatever its fallbacks raised,
     /// except an order chain's failure, which raises what the chain's last hop raised
     /// ([`RouterEvent::OrderChainFailed`]) unless the level's error is a context window or content
-    /// policy one, or a refusal with its own status that the host raised while picking, when no
-    /// tier reached a deployment and the last one had none to try.
+    /// policy one, or the last tier had none to try and the error is a deployment's own answer
+    /// while no deployment of that tier is cooling down, or a refusal with its own status that the
+    /// host raised while picking when no tier reached a deployment.
     /// A stream that fails before content re-enters here (`fallback_stream`), so the group's
     /// retry loop does not run again.
     async fn fall_back(
@@ -521,7 +542,8 @@ impl<H: RouterHost> Call<'_, H> {
         mut level: Level<'_>,
         failed: Failed,
     ) -> Result<RouterResponse<H::Response>, Error> {
-        level.chain.reached_a_deployment |= failed.reached_a_deployment();
+        let failed_on_a_deployment = failed.reached_a_deployment();
+        level.chain.record(&failed);
         let Failed {
             error,
             deployment_id: failed_id,
@@ -591,7 +613,11 @@ impl<H: RouterHost> Call<'_, H> {
             level.target.failover_excluded = excluded;
             match self.run_fallbacks(&mut level, vec![failover]).await {
                 Ok(response) => return Ok(response),
-                Err(Some(raised)) if ends_call(&raised) => return Err(raised),
+                Err(Some(raised))
+                    if ends_call(&raised) || level.chain.guardrail_blocked_a_retry =>
+                {
+                    return Err(raised);
+                }
                 Err(raised)
                     if !raised.as_ref().is_some_and(may_have_created)
                         && defers_to_regular_fallbacks(raised.as_ref().unwrap_or(&error)) => {}
@@ -615,7 +641,9 @@ impl<H: RouterHost> Call<'_, H> {
         };
         let last_hop_error = match self.run_fallbacks(&mut level, targets).await {
             Ok(response) => return Ok(response),
-            Err(Some(raised)) if ends_call(&raised) => return Err(raised),
+            Err(Some(raised)) if ends_call(&raised) || level.chain.guardrail_blocked_a_retry => {
+                return Err(raised);
+            }
             Err(raised) => raised,
         };
         if !order_path {
@@ -639,13 +667,31 @@ impl<H: RouterHost> Call<'_, H> {
         // The order path's `raise`, outside the `try` that re-raises the original error: a context
         // window or content policy error stays the one the caller sees, and so does a refusal with
         // its own status that the host raised while picking (a routing filter's, with its headers)
-        // when no tier of the chain reached a deployment and the last one had none to try.
+        // when no tier of the chain reached a deployment and the last one had none to try. A
+        // deployment's own answer stays too when no deployment of the chain failed with a status a
+        // retry is due for and the chain ends
+        // on a tier of this order walk that had none to try and none of its deployments is out
+        // only for now, since no wait makes that tier serve the request.
         let refused_before_any_attempt = raised_while_picking
             && !level.chain.reached_a_deployment
             && matches!(&error, Error::Attempt { failure, .. } if failure.status.is_some());
         let last_tier_was_empty =
             matches!(last_hop_error, Some(Error::NoHealthyDeployments { .. }));
-        let keeps_original = (refused_before_any_attempt && last_tier_was_empty)
+        let order_group = level
+            .target
+            .routed
+            .as_deref()
+            .unwrap_or(&level.target.group);
+        let keeps_original = (last_tier_was_empty
+            && (refused_before_any_attempt
+                || (failed_on_a_deployment
+                    && !level.chain.a_retry_is_due
+                    && match &level.chain.last_hop_tier {
+                        Some(tier) if tier.0 == order_group => {
+                            !self.is_out_for_now(&level, tier).await
+                        }
+                        _ => false,
+                    })))
             || retried_failure(&error).is_some_and(|failure| {
                 failure.is_a("ContextWindowExceededError")
                     || failure.is_a("ContentPolicyViolationError")
@@ -656,6 +702,47 @@ impl<H: RouterHost> Call<'_, H> {
             last_hop: raised.is_some(),
         });
         Err(raised.unwrap_or(error))
+    }
+
+    /// Whether a deployment of the order tier is only out for now, cooling down or marked
+    /// unhealthy by the background health checks, so a later try of the same request can find
+    /// it. It reads the pool a pick's cooldown and health-check filters read.
+    async fn is_out_for_now(&self, level: &Level<'_>, (group, order): &(String, i64)) -> bool {
+        let Ok(candidates) = self
+            .select_candidates(level.snapshot, level.op, level.request, group, &counting())
+            .await
+        else {
+            return false;
+        };
+        let unpaused: Vec<_> = candidates
+            .all
+            .iter()
+            .filter(|d| !d.model_info.blocked)
+            .cloned()
+            .collect();
+        let ids: Vec<String> = unpaused
+            .iter()
+            .filter(|d| d.order() == Some(*order))
+            .map(|d| d.id.clone())
+            .collect();
+        if self
+            .health()
+            .cooling(&ids, !candidates.skips_batch_only)
+            .await
+            .is_ok_and(|cooling| !cooling.is_empty())
+        {
+            return true;
+        }
+        let when_all_unhealthy = if level.request.health_check_probe {
+            WhenAllUnhealthy::Nothing
+        } else {
+            WhenAllUnhealthy::KeepAll
+        };
+        let checked = self
+            .health()
+            .health_check_filter(&level.snapshot.settings, unpaused, when_all_unhealthy)
+            .await;
+        checked.iter().filter(|d| ids.contains(&d.id)).count() < ids.len()
     }
 
     /// `run_async_fallback` over one chain: the depth is checked once on entry, then every
@@ -797,6 +884,10 @@ impl<H: RouterHost> Call<'_, H> {
                     max_fallbacks,
                     unroutable: unroutable.clone(),
                 });
+                chain.last_hop_tier = match &next {
+                    Next::Order(group, order) => Some((group.clone(), *order)),
+                    _ => None,
+                };
                 let excluded = match &next {
                     Next::Failover(_, excluded) => excluded.clone(),
                     _ => target.excluded.clone(),
@@ -847,7 +938,11 @@ impl<H: RouterHost> Call<'_, H> {
                         response.attempted_fallbacks = hop;
                         return Ok(response);
                     }
-                    Err(raised) if ends_call(&raised) || may_have_created(&raised) => {
+                    Err(raised)
+                        if ends_call(&raised)
+                            || may_have_created(&raised)
+                            || chain.guardrail_blocked_a_retry =>
+                    {
                         return Err(Some(raised));
                     }
                     Err(raised) => last_hop_error = Some(raised),
@@ -1133,7 +1228,7 @@ impl<H: RouterHost> Call<'_, H> {
             Ok(response) => return Ok(response),
             Err(failed) => failed,
         };
-        level.chain.reached_a_deployment |= failed.reached_a_deployment();
+        level.chain.record(&failed);
         level.chain.provider_refused_window |= refused_by_provider(&failed.error);
         self.pick_failed(level, &failed.error);
         // A guardrail's block, a failure no retry can clear and a create the provider may already
@@ -1283,7 +1378,7 @@ impl<H: RouterHost> Call<'_, H> {
             });
             let attempted = self.attempt(level, &inputs, (retry + 1, num_retries)).await;
             if let Err(next) = &attempted {
-                level.chain.reached_a_deployment |= next.reached_a_deployment();
+                level.chain.record(next);
             }
             match attempted {
                 Ok(mut response) => {
@@ -1294,6 +1389,7 @@ impl<H: RouterHost> Call<'_, H> {
                     return Err(next);
                 }
                 Err(next) if next.error.attempt().is_some_and(AttemptError::ends_retries) => {
+                    level.chain.guardrail_blocked_a_retry |= blocked_by_guardrail(&next.error);
                     return Err(refused_or(refusal, next));
                 }
                 Err(next)

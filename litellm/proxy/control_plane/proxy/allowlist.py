@@ -178,7 +178,6 @@ def mounted_dataplane_routes() -> tuple["BaseRoute", ...]:
     lazy: Final = FastAPI()
     for feature in LAZY_FEATURES:
         register_feature_routes(lazy, feature, importlib.import_module(feature.module_path))
-    # A route that is switched off must not be listed, or the control plane would answer it differently.
     return tuple(route for route in (*app.routes, *lazy.routes) if not isinstance(route, SwitchedRoute) or route.listed)
 
 

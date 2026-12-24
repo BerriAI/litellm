@@ -10914,7 +10914,11 @@ def test_anthropic_messages_pt_replays_a_code_execution_result_before_the_next_c
     ("earlier_turns", "expected_results"),
     [
         (
-            [_paris_code_turn(), {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"}, _answer_turn(())],
+            [
+                _paris_code_turn(),
+                {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+                _answer_turn(()),
+            ],
             [_CODE_RESULT],
         ),
         (
@@ -12002,3 +12006,48 @@ def test_anthropic_messages_pt_sends_a_search_result_back_in_the_later_turn_that
         [("server_tool_use", "srvtoolu_late"), ("tool_use", "toolu_one")],
         second_assistant_turn,
     ], "a result is replayed only in answer to a server_tool_use an earlier turn left unanswered"
+
+
+def test_anthropic_messages_pt_keeps_an_unrun_web_search_after_the_tool_call_claude_wrote_before_it():
+    """Claude signs later thinking over the order it wrote, so a reply of thinking, a tool call
+    and a web search it has not run yet must be sent back in that order."""
+    messages: Final = [
+        {"role": "user", "content": "Save a note, and search for the current Python version."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "toolu_01Note",
+                    "type": "function",
+                    "function": {"name": "save_note", "arguments": '{"text": "started research"}'},
+                    "caller": {"type": "direct"},
+                }
+            ],
+            "thinking_blocks": [{"type": "thinking", "thinking": "Both at once.", "signature": "signed"}],
+            "provider_specific_fields": {
+                "server_tool_calls": [
+                    {
+                        "id": "srvtoolu_01Search",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": '{"query": "current Python version"}'},
+                        "caller": {"type": "direct"},
+                    }
+                ]
+            },
+        },
+        {"role": "tool", "tool_call_id": "toolu_01Note", "content": "saved"},
+    ]
+
+    result: Final = anthropic_messages_pt(messages=messages, model="claude-opus-5-6", llm_provider="anthropic")
+
+    assert result[1]["content"] == [
+        {"type": "thinking", "thinking": "Both at once.", "signature": "signed"},
+        {"type": "tool_use", "id": "toolu_01Note", "name": "save_note", "input": {"text": "started research"}},
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_01Search",
+            "name": "web_search",
+            "input": {"query": "current Python version"},
+        },
+    ]

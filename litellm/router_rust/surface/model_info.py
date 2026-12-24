@@ -785,9 +785,18 @@ class HostModelInfo:
             ignore_unreadable_mode=ignore_unreadable_mode,
         )
         done: Final = _drive_model_info(call, answer)
-        return _without_cache_thresholds_the_entry_replaces(  # pyright: ignore[reportReturnType]  # the merged map, as the core builds it
-            wire.from_wire(done["info"]), self._host.dynamic().model_cost.get(model_id)
+        own_entry: Final = (
+            None if self._serves_a_model_pattern(model_id) else self._host.dynamic().model_cost.get(model_id)
         )
+        return _without_cache_thresholds_the_entry_replaces(  # pyright: ignore[reportReturnType]  # the merged map, as the core builds it
+            wire.from_wire(done["info"]), own_entry
+        )
+
+    def _serves_a_model_pattern(self, model_id: str) -> bool:
+        entry: Final = as_str_mapping(self._core_get_model_info(model_id))
+        params: Final = as_str_mapping(entry.get("litellm_params")) if entry is not None else None
+        model: Final = params.get("model") if params is not None else None
+        return isinstance(model, str) and "*" in model
 
     def _routed_wildcard_model(self, deployment_id: object, team_id: object, received_model_name: str) -> str | None:
         team_router: Final = self._core_team_pattern_routers.get(team_id) if isinstance(team_id, str) else None

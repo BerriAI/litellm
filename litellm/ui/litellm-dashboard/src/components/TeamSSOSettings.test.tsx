@@ -162,6 +162,11 @@ describe("TeamSSOSettings", () => {
       team_member_permissions: ["/key/generate", "/key/update"],
       access_group_ids: ["ag-1"],
     },
+    field_schema: {
+      properties: {
+        team_member_permissions: { items: { enum: ["/key/generate", "/key/update", "/key/delete", "/spend/logs"] } },
+      },
+    },
   };
 
   beforeEach(() => {
@@ -465,6 +470,20 @@ describe("TeamSSOSettings", () => {
       });
     });
     expect(screen.getByText("/key/delete")).toBeInTheDocument();
+  });
+
+  it("should offer exactly the permissions the backend accepts", async () => {
+    mockGetDefaultTeamSettings.mockResolvedValue(mockSettingsResponse);
+
+    renderWithProviders(<TeamSSOSettings {...defaultProps} />);
+
+    await userEvent.click(await screen.findByRole("button", { name: /Edit Settings/i }));
+    await userEvent.click(screen.getByRole("combobox", { name: "Team Member Permissions" }));
+
+    const options = await screen.findAllByRole("option", { name: /^\// });
+    expect(options.map((option) => option.textContent)).toEqual(
+      mockSettingsResponse.field_schema.properties.team_member_permissions.items.enum,
+    );
   });
 
   // --- Save ---

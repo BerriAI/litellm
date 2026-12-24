@@ -3600,9 +3600,9 @@ export const testMCPSemanticFilter = async (accessToken: string, model: string, 
   }
 };
 
-export const getGuardrailsList = async (accessToken: string) => {
+const fetchGuardrailsList = async (accessToken: string, query: string) => {
   try {
-    const v2Url = proxyBaseUrl ? `${proxyBaseUrl}/v2/guardrails/list` : `/v2/guardrails/list`;
+    const v2Url = proxyBaseUrl ? `${proxyBaseUrl}/v2/guardrails/list${query}` : `/v2/guardrails/list${query}`;
     const response = await fetch(v2Url, {
       method: "GET",
       headers: {
@@ -3642,6 +3642,11 @@ export const getGuardrailsList = async (accessToken: string) => {
     }
   }
 };
+
+export const getGuardrailsList = (accessToken: string) => fetchGuardrailsList(accessToken, "");
+
+/** The guardrails that run for the person, which is what a picker offers. A role can read more than these. */
+export const getUsableGuardrailsList = (accessToken: string) => fetchGuardrailsList(accessToken, "?usable_only=true");
 
 // Team guardrail submissions (admin)
 export interface GuardrailSubmissionItem {
