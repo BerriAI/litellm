@@ -97,10 +97,10 @@ def _get_optional_str_or_str_list(
     validated: Final = _get_validated_param(
         litellm_params, optional_params, key, _STR_OR_STR_LIST_ADAPTER, "a string or a list of strings"
     )
-    if validated is None or isinstance(validated, str):
-        return validated
+    if validated is None:
+        return None
     if not validated:
-        raise ValueError(f"MCPJWTSigner: '{key}' must not be an empty list")
+        raise ValueError(f"MCPJWTSigner: '{key}' must not be empty")
     return validated
 
 
