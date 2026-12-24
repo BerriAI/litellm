@@ -6684,6 +6684,122 @@ def _users_each_blocking_their_own_tool(count: int) -> tuple[LiteLLM_UserTable, 
     )
 
 
+StoredMetadata = Mapping[str, Mapping[str, object]]
+
+
+def _rows_after_update_many(rows: StoredMetadata, where: Mapping[str, object], data: Mapping[str, object]) -> StoredMetadata:
+    written: Final = json.loads(str(data["metadata"]))
+    targets: Final = frozenset(rows) if where == {} else frozenset(cast(Mapping[str, Sequence[str]], where["user_id"])["in"])
+    return MappingProxyType({user_id: written if user_id in targets else metadata for user_id, metadata in rows.items()})
+
+
+def _rows_after_keeping_tool_blocks(
+    rows: StoredMetadata, key: str, user_ids: Sequence[str], tools: Sequence[str]
+) -> StoredMetadata:
+    kept: Final = dict(zip(user_ids, (json.loads(block) for block in tools), strict=True))
+    return MappingProxyType(
+        {user_id: {**metadata, key: kept[user_id]} if user_id in kept else metadata for user_id, metadata in rows.items()}
+    )
+
+
+def _rows_after(rows: StoredMetadata, statement: tuple[str, tuple[object, ...], Mapping[str, object]]) -> StoredMetadata:
+    name, args, kwargs = statement
+    if name == "update_many":
+        return _rows_after_update_many(
+            rows, cast(Mapping[str, object], kwargs["where"]), cast(Mapping[str, object], kwargs["data"])
+        )
+    if name == "execute_raw":
+        _, key, user_ids, tools = args
+        return _rows_after_keeping_tool_blocks(
+            rows, str(key), cast(Sequence[str], user_ids), cast(Sequence[str], tools)
+        )
+    return rows
+
+
+async def _stored_after_all_users_metadata_write(
+    mocker: MockerFixture,
+    stored: StoredMetadata,
+    read_by_the_write: Sequence[str],
+    metadata: Mapping[str, object],
+) -> StoredMetadata:
+    from functools import reduce
+
+    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
+    from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
+
+    read_rows: Final = [LiteLLM_UserTable(user_id=user_id, metadata=dict(stored[user_id])) for user_id in read_by_the_write]
+    statements: Final = mocker.MagicMock()
+    statements.execute_raw = mocker.AsyncMock(return_value=len(read_rows))
+    statements.update_many = mocker.AsyncMock(return_value=len(read_rows))
+    transaction: Final = SimpleNamespace(
+        query_raw=mocker.AsyncMock(return_value=[]),
+        execute_raw=statements.execute_raw,
+        litellm_usertable=SimpleNamespace(
+            find_many=mocker.AsyncMock(return_value=read_rows), update_many=statements.update_many
+        ),
+    )
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(return_value=read_rows)
+    prisma_client.tx = lambda: _yielding(transaction)
+    mocker.patch(  # test-quality-ok: substitute the database dependency
+        "litellm.proxy.proxy_server.prisma_client",
+        prisma_client,
+    )
+    mocker.patch(  # test-quality-ok: real isolated cache
+        "litellm.proxy.proxy_server.user_api_key_cache",
+        UserApiKeyCache(),
+    )
+    mocker.patch(  # test-quality-ok: keep the Redis publication boundary offline
+        "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
+        new_callable=mocker.AsyncMock,
+    )
+    _ = await bulk_user_update(
+        data=BulkUpdateUserRequest(all_users=True, user_updates={"metadata": metadata}),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN),
+        litellm_changed_by=None,
+    )
+    return reduce(_rows_after, statements.mock_calls, MappingProxyType(dict(stored)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("read_by_the_write", "expected"),
+    (
+        (
+            ("user-blocked", "user-open", "user-joined"),
+            {
+                "user-blocked": {"region": "eu", "blocked_ai_tools": ["copilot"]},
+                "user-open": {"region": "eu"},
+                "user-joined": {"region": "eu", "blocked_ai_tools": ["cursor"]},
+            },
+        ),
+        (
+            ("user-blocked", "user-open"),
+            {
+                "user-blocked": {"region": "eu", "blocked_ai_tools": ["copilot"]},
+                "user-open": {"region": "eu"},
+                "user-joined": {"region": "us", "blocked_ai_tools": ["cursor"]},
+            },
+        ),
+    ),
+    ids=("every-user-read", "user-created-after-the-read"),
+)
+async def test_bulk_update_all_users_metadata_stores_the_sent_metadata_with_each_users_own_tool_block(
+    mocker: MockerFixture, read_by_the_write: tuple[str, ...], expected: StoredMetadata
+) -> None:
+    stored: Final = MappingProxyType(
+        {
+            "user-blocked": {"region": "us", "blocked_ai_tools": ["copilot"]},
+            "user-open": {"region": "us"},
+            "user-joined": {"region": "us", "blocked_ai_tools": ["cursor"]},
+        }
+    )
+
+    after: Final = await _stored_after_all_users_metadata_write(mocker, stored, read_by_the_write, {"region": "eu"})
+
+    assert after == expected
+
+
 @pytest.mark.asyncio
 async def test_bulk_update_all_users_metadata_answers_with_each_users_kept_tool_block(mocker: MockerFixture) -> None:
     saved_users: Final = (

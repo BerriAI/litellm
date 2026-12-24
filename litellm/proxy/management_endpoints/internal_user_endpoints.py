@@ -2516,9 +2516,17 @@ async def bulk_user_update(
                     _tool_blocks_by_user(locked_users) if "metadata" in shared_values else MappingProxyType({})
                 )
                 if shared_values:
-                    _ = await user_tx_db(transaction).update_many(
-                        where={},
-                        data={key: bulk_update_data[key] for key in shared_values},
+                    shared_write: Final = {key: bulk_update_data[key] for key in shared_values}
+                    _ = await (
+                        update_many_in(
+                            user_tx_db(transaction),
+                            "user_id",
+                            (user.user_id for user in locked_users),
+                            data=shared_write,
+                            atomicity="caller_transaction",
+                        )
+                        if "metadata" in shared_values
+                        else user_tx_db(transaction).update_many(where={}, data=shared_write)
                     )
                 if role_defaults:
                     _ = await update_many_in(
