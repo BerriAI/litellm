@@ -67,6 +67,7 @@ from litellm.litellm_core_utils.core_helpers import (
     lax_bool,
     without,
 )
+from litellm.litellm_core_utils.error_normalization import proxy_denial_readable_text
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.routing_common_utils import (
     FALLBACK_ALSO_FAILED,
@@ -667,7 +668,7 @@ def attempt_failure(error: BaseException) -> Mapping[str, object]:
         "retry_after": retry_after_seconds(error),
         "num_retries": num_retries if isinstance(num_retries, int) and num_retries >= 0 else None,
         "failed_deployment_id": named_deployment if isinstance(named_deployment, str) else None,
-        "detail": str(error),
+        "detail": proxy_denial_readable_text(error),
         "classes": [cls.__name__ for cls in type(error).__mro__],
         "llm_provider": bool(getattr(error, "llm_provider", "")),
         "agentic_followup": is_agentic_followup_failure(error),
@@ -5690,7 +5691,7 @@ class _Driver:
         counts_failure: bool = True,
     ) -> Mapping[str, object]:
         # What litellm's failure logging read, before the attempt helper's `except` wrote on it.
-        detail: Final = str(error)
+        detail: Final = proxy_denial_readable_text(error)
         if call is not None:
             _log_attempt(self._plan, call.model_name, error)
         served: Final = call.served if call is not None else {}  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values

@@ -619,11 +619,10 @@ mod tests {
         );
     }
 
-    /// Python bills a Mantle web search per call at the row's medium context price, one call when the response
-    /// reports none.
+    /// Python bills a Mantle web search per reported call at the row's medium context price.
     #[rstest]
     #[case::the_reported_requests(2, 2.0)]
-    #[case::one_call_for_none_reported(0, 1.0)]
+    #[case::no_fee_for_zero_reported(0, 0.0)]
     fn a_bedrock_mantle_web_search_is_billed_per_call(#[case] requests: u64, #[case] calls: f64) {
         let cost_map = CostMap::from_bundled();
         let model = "anthropic.claude-opus-5-5";

@@ -288,21 +288,26 @@ class ArtifactSettingsError(Enum):
         return "Artifacts are not enabled on your gateway. Ask your gateway admin to turn them on."
 
 
+def artifacts_disabled_by_config(config: Mapping[str, object]) -> bool:
+    return _set_by_config(config) and config.get("artifacts_enabled") is not True
+
+
+def _set_by_config(config: Mapping[str, object]) -> bool:
+    from litellm.proxy.config_resolvers import SettingsStore
+
+    if isinstance(config, SettingsStore):
+        return config.owned_by_config("artifacts_enabled")
+    return "artifacts_enabled" in config
+
+
 async def resolve_artifact_settings(
     prisma_client: "PrismaClient", config: Mapping[str, object]
 ) -> ArtifactSettings | ArtifactSettingsError:
-    from litellm.proxy.config_resolvers import SettingsStore
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import ui_setting_from_primary
 
-    configured: Final = (
-        config.owned_by_config("artifacts_enabled")
-        if isinstance(config, SettingsStore)
-        else "artifacts_enabled" in config
-    )
-    if configured:
-        if config.get("artifacts_enabled") is not True:
-            return ArtifactSettingsError.DISABLED_BY_CONFIG
-    else:
+    if artifacts_disabled_by_config(config):
+        return ArtifactSettingsError.DISABLED_BY_CONFIG
+    if not _set_by_config(config):
         try:
             enabled: Final = await ui_setting_from_primary(prisma_client, "artifacts_enabled")
         except Exception:  # noqa: BLE001  # database errors can contain private connection details

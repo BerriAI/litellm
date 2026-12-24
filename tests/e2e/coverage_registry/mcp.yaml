@@ -143,3 +143,19 @@
   assertions: [semantic_filtered]
   source: "litellm/proxy/hooks/mcp_semantic_filter/hook.py"
   rationale: The semantic tool filter must cut a large MCP catalog to top_k and keep the tool the prompt needs
+- id: mcp.catalog_install.api_key.succeeds
+  module: mcp
+  tier: P1
+  operation: catalog_install
+  auth_family: api_key
+  assertions: [succeeds]
+  source: "litellm/proxy/management_endpoints/mcp_management_endpoints.py"
+  rationale: "An admin adds a server from the catalog in one click and its tools can be listed"
+- id: mcp.catalog_install.api_key.denied_without_permission
+  module: mcp
+  tier: P1
+  operation: catalog_install
+  auth_family: api_key
+  assertions: [denied_without_permission]
+  source: "litellm/proxy/management_endpoints/mcp_management_endpoints.py"
+  rationale: "Only a proxy admin can add servers from the catalog"

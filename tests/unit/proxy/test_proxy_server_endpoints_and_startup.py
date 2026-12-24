@@ -2878,6 +2878,31 @@ def test_add_team_models_to_all_models():
     assert result == {"gpt-4-model-2": {"team1"}}
 
 
+def test_add_team_models_to_all_models_walks_the_proxy_model_names_once_for_any_number_of_teams():
+    from litellm.proxy._types import LiteLLM_TeamTable
+    from litellm.proxy.proxy_server import _add_team_models_to_all_models
+
+    class _CountsWalks(list):
+        walks = 0
+
+        def __iter__(self):
+            type(self).walks += 1
+            return super().__iter__()
+
+    names = [f"model-{index}" for index in range(20)]
+    llm_router = _make_router_with_access_groups(
+        model_names=_CountsWalks(names),
+        model_access_groups={},
+        deployments=[{"model_name": name, "model_info": {"id": f"{name}-id"}} for name in names],
+    )
+    teams = [LiteLLM_TeamTable(team_id=f"team-{index}", models=[f"model-{index}"]) for index in range(20)]
+
+    result = _add_team_models_to_all_models(team_db_objects_typed=teams, llm_router=llm_router)
+
+    assert result == {f"model-{index}-id": {f"team-{index}"} for index in range(20)}
+    assert _CountsWalks.walks == 1
+
+
 def _make_router_with_access_groups(model_names, model_access_groups, deployments):
     llm_router = route_entry_points_to_stubs(MagicMock())
     llm_router.get_model_names.return_value = model_names
@@ -3051,6 +3076,38 @@ async def test_non_admin_all_models_returns_user_models_when_user_row_missing():
     )
 
     assert result == [user_added_model]
+
+
+@pytest.mark.asyncio
+async def test_non_admin_all_models_returns_copies_of_the_routers_team_rows():
+    """
+    The listing enriches the rows it gets in place. A team row handed out as the
+    router's own dict let that enrichment rewrite the registry's model_info, which
+    changed later pricing and reordered the registry on the next DB refresh.
+    """
+    from litellm.proxy.proxy_server import non_admin_all_models
+
+    team_row = {
+        "model_name": "team-model",
+        "litellm_params": {"model": "openai/gpt-4o"},
+        "model_info": {"id": "team-model-1", "team_id": "team-a"},
+    }
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_usertable.find_unique = AsyncMock(return_value=MagicMock(teams=["team-a"]))
+
+    llm_router = route_entry_points_to_stubs(MagicMock())
+    llm_router.get_model_list.return_value = [team_row]
+
+    result = await non_admin_all_models(
+        all_models=[],
+        llm_router=llm_router,
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="alice"),
+        prisma_client=prisma_client,
+    )
+
+    assert result == [team_row]
+    assert result[0] is not team_row
+    assert result[0]["model_info"] is not team_row["model_info"]
 
 
 @pytest.mark.asyncio
@@ -6563,7 +6620,7 @@ async def test_add_router_settings_from_db_config_edge_cases():
     mock_prisma_client = MagicMock()
     mock_prisma_client.db.litellm_config.find_first = AsyncMock(return_value=None)
 
-    config_data = {"router_settings": {"routing_strategy": "usage-based"}}
+    config_data = {"router_settings": {"routing_strategy": "usage-based-routing-v2"}}
 
     proxy_config.router_settings.load_yaml(config_data["router_settings"])
     await proxy_config._add_router_settings_from_db_config(
@@ -6572,7 +6629,7 @@ async def test_add_router_settings_from_db_config_edge_cases():
     )
 
     # Should use only config settings
-    mock_router.update_settings.assert_called_once_with(routing_strategy="usage-based")
+    mock_router.update_settings.assert_called_once_with(routing_strategy="usage-based-routing-v2")
     mock_router.reset_mock()
 
     # Test Case 4: Config has no router_settings
@@ -17958,6 +18015,24 @@ async def test_accounting_window_keys_cover_the_stored_key_and_the_cached_team()
             "window_start": (team_reset - timedelta(days=7)).isoformat(),
         },
     )
+
+
+@pytest.mark.asyncio
+async def test_accounting_window_keys_skip_only_the_key_row_of_a_jwt_session_value():
+    reset_at: Final = datetime(2026, 11, 13, tzinfo=timezone.utc)
+    row: Final = _StoredRow(
+        budget_limits=[{"budget_duration": "30d", "max_budget": 100.0, "reset_at": reset_at.isoformat()}]
+    )
+    client: Final = _prisma_with_rows(
+        keys={"jwt-session-alice": row, "cli-session-alice": row}, teams={"jwt-session-alice": row}
+    )
+
+    with _accounting_window_env({}, client):
+        jwt_windows: Final = await proxy_server_module.accounting_window_keys("jwt-session-alice", "jwt-session-alice")
+        cli_windows: Final = await proxy_server_module.accounting_window_keys("cli-session-alice", None)
+
+    assert [(window["entity_type"], window["entity_id"]) for window in jwt_windows] == [("team", "jwt-session-alice")]
+    assert [window["entity_id"] for window in cli_windows] == ["cli-session-alice"]
 
 
 @pytest.mark.asyncio

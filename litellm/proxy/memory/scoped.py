@@ -277,21 +277,32 @@ def _embedding_check(
         caller_within_model_rate_limit,
     )
     from litellm.proxy import proxy_server
+    from litellm.proxy.auth.auth_checks import required_customer_header_names
     from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook, replacement_model_allowed
 
     embedding_caller: Final = auth.model_copy(update={"request_route": "/v1/embeddings"})
-    # The embeddings route requires headers and a user field that a memory request carries in its own way.
-    # Memory routes are not held to a trace requirement, so the embedding they make gets its own trace.
-    memory_request: Final = {
-        "headers": {
-            "x-litellm-trace-id": str(uuid.uuid4()),
-            **{name.lower(): value for name, value in headers.items()},
-        },
-        "user_api_key_end_user_id": auth.end_user_id or auth.authenticated_user_id or auth.agent_id,
-    }
+
+    async def memory_request() -> Mapping[str, object]:
+        # The embeddings route requires customer headers and a user field, so the memory request supplies those
+        # and nothing else: its other headers (tags, a customer id, a trace id) are not part of the embedding call.
+        # Memory routes are not held to a trace requirement, so the embedding they make gets its own trace.
+        required: Final = frozenset(
+            name.lower()
+            for name in await required_customer_header_names(
+                embedding_caller, proxy_server.prisma_client, proxy_server.user_api_key_cache
+            )
+        )
+        sent: Final = tuple((name.lower(), value) for name, value in headers.items() if value.strip())
+        return {
+            "headers": {
+                **{name: value for name, value in reversed(sent) if name in required},
+                "x-litellm-trace-id": str(uuid.uuid4()),
+            },
+            "user_api_key_end_user_id": auth.end_user_id or "",
+        }
 
     async def allowed(model: str) -> bool:
-        if await caller_can_call_model(embedding_caller, model, router, memory_request) != "allowed":
+        if await caller_can_call_model(embedding_caller, model, router, await memory_request()) != "allowed":
             return False
         if await caller_within_model_budget(embedding_caller, model) != "allowed":
             return False
