@@ -1256,8 +1256,9 @@ def _with_requested_background_options(
     response: ResponsesAPIResponse, data: Mapping[str, object]
 ) -> ResponsesAPIResponse:
     """The response as it is stored for billing. The request's `background_options` replace the provider's, and
-    its completion window picks the rate the finished response is billed at. Only top-level scalar values are
-    kept, so a nested value the client sent cannot stop the row from being stored."""
+    its completion window picks the rate the finished response is billed at. Only the scalar values of the options
+    the API defines are kept, so a nested value the client sent cannot stop the row from being stored and no other
+    key can be stored as the window."""
     background_options: Final = requested_background_options(data)
     if background_options is None:
         return response
@@ -1266,7 +1267,8 @@ def _with_requested_background_options(
             "background_options": {
                 key: value
                 for key, value in background_options.items()
-                if value is None or isinstance(value, (str, int, float, bool))
+                if key in ("completion_window", "continuation_id")
+                and (value is None or isinstance(value, (str, int, float, bool)))
             }
         }
     )

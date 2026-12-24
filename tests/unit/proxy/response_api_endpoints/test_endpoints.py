@@ -931,6 +931,12 @@ def _nested(depth: int) -> object:
             id="requested_window_replaces_an_echoed_window",
         ),
         pytest.param({}, {"completion_window": "2h"}, {"completion_window": "2h"}, id="echoed_window_without_request"),
+        pytest.param(
+            {"background_options": {"completion_window": "soonest", "completion_window\x00": "8h", "other": "x"}},
+            None,
+            {"completion_window": "soonest"},
+            id="only_the_defined_options_are_kept",
+        ),
     ],
 )
 async def test_responses_api_background_create_stores_the_completion_window_the_provider_does_not_echo(
