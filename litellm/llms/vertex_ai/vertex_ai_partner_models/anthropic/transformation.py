@@ -79,11 +79,11 @@ class VertexAIError(Exception):
 
 
 def _with_resumption_last(
-    data: dict[str, object],
+    data: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: the base transform returns a dict
     """Google-managed Vertex reads ``resumption`` after the prompt, or a resuming request misses the prompt cache."""
     if "resumption" not in data:
-        return data
+        return dict(data)
     return {**{key: value for key, value in data.items() if key != "resumption"}, "resumption": data["resumption"]}
 
 
@@ -259,7 +259,7 @@ class VertexAIAnthropicConfig(AnthropicConfig):
         if header_betas:
             headers["anthropic-beta"] = ",".join(sorted(header_betas))
 
-        return _with_resumption_last(data)
+        return _with_resumption_last(data)  # pyright: ignore[reportUnknownArgumentType]  # data is the base transform's bare dict
 
     def uses_native_structured_output(self, model: str) -> bool:
         from litellm.llms.anthropic.common_utils import AnthropicModelInfo

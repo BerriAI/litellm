@@ -825,11 +825,12 @@ def _bridge_kwargs(
     kwargs: Mapping[str, object],
     responses_api_provider_config: BaseResponsesAPIConfig | None,
     allowed_openai_params: Sequence[str] | None,
+    lost_fields: frozenset[str] = frozenset(),
 ) -> Mapping[str, object] | _UntranslatableResponsesFields:
     forwarded_keys: Final = _chat_completion_request_fields(allowed_openai_params)
     if responses_api_provider_config is not None:
         return MappingProxyType({key: value for key, value in kwargs.items() if key in forwarded_keys})
-    candidate_keys: Final = _RESPONSES_REQUEST_FIELDS.union(_RESUMPTION_FIELDS_THE_BRIDGED_REPLY_LOSES).difference(
+    candidate_keys: Final = _RESPONSES_REQUEST_FIELDS.union(lost_fields).difference(
         forwarded_keys, _explicitly_dropped_fields(kwargs)
     )
     untranslatable: Final = tuple(sorted(key for key in candidate_keys if kwargs.get(key) is not None))
@@ -871,6 +872,17 @@ def _raise_untranslatable_responses_fields(
     )
 
 
+def _bridges_to_claude_messages(model: str, custom_llm_provider: str | None) -> bool:
+    """A bridged call whose chat route speaks Anthropic Messages acts on ``resumption`` but cannot
+    return its token in a Responses reply. Other routes keep passing unknown fields on as before."""
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    provider: Final = next((member for member in litellm.LlmProviders if member.value == custom_llm_provider), None)
+    if provider is None:
+        return False
+    return isinstance(ProviderConfigManager.get_provider_chat_config(model=model, provider=provider), AnthropicConfig)
+
+
 def _chat_completions_bridge_kwargs(
     kwargs: Mapping[str, object],
     responses_api_provider_config: BaseResponsesAPIConfig | None,
@@ -879,7 +891,14 @@ def _chat_completions_bridge_kwargs(
     custom_llm_provider: str | None,
     prompt_kwargs: Mapping[str, object],
 ) -> Mapping[str, object]:
-    translatable_kwargs: Final = _bridge_kwargs(kwargs, responses_api_provider_config, allowed_openai_params)
+    translatable_kwargs: Final = _bridge_kwargs(
+        kwargs,
+        responses_api_provider_config,
+        allowed_openai_params,
+        _RESUMPTION_FIELDS_THE_BRIDGED_REPLY_LOSES
+        if _bridges_to_claude_messages(model, custom_llm_provider)
+        else frozenset(),
+    )
     bridge_kwargs: Final = (
         translatable_kwargs
         if isinstance(translatable_kwargs, _UntranslatableResponsesFields)

@@ -2591,6 +2591,38 @@ async def test_bridged_responses_refuse_resumption_fields_whose_token_the_reply_
 
 
 @pytest.mark.asyncio
+async def test_bridged_responses_pass_resumption_fields_on_to_a_route_that_does_not_speak_claude_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    reply: Final = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "deepseek-chat",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+    }
+
+    with respx.mock(assert_all_called=True) as router:
+        deepseek: Final = router.post("https://deepseek.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=reply)
+        )
+        response: Final = await litellm.aresponses(
+            model="deepseek/deepseek-chat",
+            input="Reply with ok",
+            api_key="test-key",
+            api_base="https://deepseek.test/v1",
+            num_retries=0,
+            resumption={"type": "enabled"},
+        )
+
+    assert response.status == "completed"
+    assert json.loads(deepseek.calls.last.request.content)["resumption"] == {"type": "enabled"}
+
+
+@pytest.mark.asyncio
 async def test_bridged_responses_drop_resumption_fields_under_drop_params(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     anthropic: Final = _RecordingRawAnthropicMessages()

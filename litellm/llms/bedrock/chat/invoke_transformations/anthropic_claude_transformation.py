@@ -319,7 +319,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         betas: Final = (
             {
                 "anthropic_beta": sorted(
-                    {*(beta for beta in iter_items(sent_betas) if isinstance(beta, str)), resumption}
+                    {*(beta for beta in iter_items(sent_betas or ()) if isinstance(beta, str)), resumption}
                 )
             }
             if serves_resumption and requests_resumption(unguarded)
