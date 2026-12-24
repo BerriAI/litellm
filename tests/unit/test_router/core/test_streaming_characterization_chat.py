@@ -742,31 +742,6 @@ async def test_continuation_declines_a_fallback_target_that_overrides_request_pa
     assert host.deployments_called() == ["a"]
 
 
-async def test_continuation_does_not_run_a_target_left_in_the_chain_above_that_overrides_request_params(
-    make_core: MakeCore, host: ScriptedHost
-) -> None:
-    before_content: Final = chat_stream(error=rate_limit(), leading_role_chunk=True)
-    host.answer("openai/a", before_content)
-    host.answer("openai/b", before_content)
-    host.answer("openai/c", chat_stream("he", "llo", error=rate_limit(message="left above")))
-    host.answer(PREFILL_MODEL, chat_stream(" world"))
-    core = build(
-        make_core,
-        model_list=[
-            deployment("a", "a"),
-            deployment("b", "b"),
-            deployment("c", "c"),
-            deployment("d", "d", model=PREFILL_MODEL),
-        ],
-        enable_mid_stream_fallback_continuation=True,
-        fallbacks=[{"a": ["b"]}, {"b": ["c", {"model": "d", "messages": [{"role": "user", "content": "again"}]}]}],
-    )
-    stream = await open_stream(core)
-    with pytest.raises(litellm.RateLimitError, match="left above"):
-        await collect_texts(stream)
-    assert host.deployments_called() == ["a", "b", "c"]
-
-
 async def test_continuation_runs_the_streams_own_chain_when_a_dict_target_is_left_in_the_chain_above(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:

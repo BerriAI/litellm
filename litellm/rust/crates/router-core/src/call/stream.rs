@@ -228,6 +228,21 @@ impl StreamOrigin {
         tried
     }
 
+    /// What a take-over never tries again after a failure that may have cleared: the dict target
+    /// the stream ran as, and the requested group.
+    fn tried_after_a_passing_failure(&self, request: &RouterRequest) -> Vec<Tried> {
+        let ran_as = self
+            .walked
+            .attempted_targets
+            .last()
+            .filter(|target| matches!(target, FallbackTarget::Params(_)))
+            .cloned()
+            .map(Tried::Target);
+        let requested = (request.model != self.target.group)
+            .then(|| Tried::Target(FallbackTarget::Name(request.model.clone())));
+        ran_as.into_iter().chain(requested).collect()
+    }
+
     /// Whether the fallback walk would still run a target of `chain` for this stream: one that
     /// is not the bare name of the group that failed and that the chain has not tried.
     fn has_untried(&self, request: &RouterRequest, chain: &[FallbackTarget]) -> bool {
@@ -410,12 +425,26 @@ impl<H: RouterHost> Call<'_, H> {
     ) -> Result<super::RouterResponse<H::Response>, Error> {
         let window_refused = refused_by_provider(&failed.error);
         let mut chain = FallbackChain {
-            attempted: origin.tried(request),
+            attempted: if window_refused {
+                origin.tried(request)
+            } else {
+                origin.tried_after_a_passing_failure(request)
+            },
             provider_refused_window: provider_refused_window
                 || origin.provider_refused_window
                 || window_refused,
             pending: origin.walked.pending.clone(),
             resumed: origin.walked.pending.clone(),
+            may_have_cleared: (!window_refused)
+                .then(|| {
+                    origin
+                        .target
+                        .routed
+                        .as_ref()
+                        .unwrap_or(&origin.target.group)
+                })
+                .filter(|failed| **failed != request.model)
+                .map(|failed| FallbackTarget::Name(failed.clone())),
             ..FallbackChain::default()
         };
         let level = Level {

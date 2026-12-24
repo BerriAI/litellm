@@ -420,6 +420,28 @@ def _route_requires_customer_headers(route: str, request: Request | None) -> boo
     ) and not RouteChecks.is_info_route(route)
 
 
+async def required_customer_header_names(
+    authenticated: UserAPIKeyAuth, prisma_client: PrismaClient | None, user_api_key_cache: UserApiKeyCache
+) -> tuple[str, ...]:
+    """The customer headers the proxy, the caller's team and the caller's key require on an inference request."""
+    from litellm.proxy import proxy_server
+
+    team: Final = (
+        await get_team_object(
+            team_id=authenticated.team_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
+        )
+        if authenticated.team_id is not None and authenticated.team_id != UI_TEAM_ID
+        else None
+    )
+    return _required_customer_headers(
+        (
+            getattr(proxy_server, "general_settings", None),
+            _scope_metadata(team),
+            _scope_metadata(authenticated),
+        )
+    )
+
+
 async def missing_required_customer_header(
     request: Request | None,
     route: str,
@@ -428,26 +450,11 @@ async def missing_required_customer_header(
     user_api_key_cache: UserApiKeyCache,
 ) -> str | None:
     """The first header this route's required-customer-header policy needs that the request lacks, or None."""
-    from litellm.proxy import proxy_server
-
     if not _route_requires_customer_headers(route, request):
         return None
-    team: Final = (
-        await get_team_object(
-            team_id=authenticated.team_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
-        )
-        if authenticated.team_id is not None and authenticated.team_id != UI_TEAM_ID
-        else None
-    )
     return _missing_customer_header(
         _REQUEST_HEADERS_ADAPTER.validate_python(safe_get_request_headers(request=request)),
-        _required_customer_headers(
-            (
-                getattr(proxy_server, "general_settings", None),
-                _scope_metadata(team),
-                _scope_metadata(authenticated),
-            )
-        ),
+        await required_customer_header_names(authenticated, prisma_client, user_api_key_cache),
     )
 
 
