@@ -16,10 +16,15 @@ from litellm.anthropic_interface.exceptions import (
     AnthropicErrorType,
     AnthropicExceptionMapping,
 )
-from litellm.proxy._types import ProxyException
+from litellm.litellm_core_utils.core_helpers import http_response_status
+from litellm.proxy._types import ModelAccessDeniedProxyException, ProxyException
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.common_utils.error_body_call_id import error_body_call_id
-from litellm.proxy.common_utils.openai_error_payload import LITELLM_CALL_ID_HEADER, openai_error_type_for_status
+from litellm.proxy.common_utils.openai_error_payload import (
+    LITELLM_CALL_ID_HEADER,
+    openai_error_type_for_status,
+    sendable_headers,
+)
 
 ANTHROPIC_MESSAGES_ROUTES: Final[frozenset[str]] = frozenset(
     {
@@ -70,10 +75,9 @@ def route_error_content(
 
 
 def anthropic_error_status_code(exc: ProxyException) -> int:
-    code: Final = exc.code
-    if code.isdigit():
-        return int(code)
-    return status.HTTP_500_INTERNAL_SERVER_ERROR
+    if isinstance(exc, ModelAccessDeniedProxyException):
+        return status.HTTP_404_NOT_FOUND
+    return http_response_status(exc.code) or status.HTTP_500_INTERNAL_SERVER_ERROR
 
 
 def _with_provider_specific_fields(exc: ProxyException, detail: AnthropicErrorDetail) -> AnthropicErrorDetail:
@@ -120,13 +124,26 @@ def _anthropic_content(
     return content
 
 
+def _content_with_litellm_error_type(
+    exc: ProxyException, status_code: int, content: AnthropicErrorResponse
+) -> AnthropicErrorResponse:
+    with_type: Final[AnthropicErrorResponse] = {
+        **content,
+        "error": _with_litellm_error_type(exc, status_code, content["error"]),
+    }
+    return with_type
+
+
 def anthropic_handler_error_content(
     exc: ProxyException,
     status_code: int,
     request_id: str | None,
     general_settings: Mapping[str, object],
 ) -> AnthropicErrorResponse:
-    return _anthropic_content(exc, status_code, request_id, general_settings, None)
+    content: Final = _anthropic_content(exc, status_code, request_id, general_settings, None)
+    if not isinstance(exc, ModelAccessDeniedProxyException):
+        return content
+    return _content_with_litellm_error_type(exc, status_code, content)
 
 
 def anthropic_error_content(
@@ -136,11 +153,7 @@ def anthropic_error_content(
     general_settings: Mapping[str, object],
 ) -> AnthropicErrorResponse:
     content: Final = _anthropic_content(exc, status_code, request_id, general_settings, proxy_error_type(status_code))
-    with_type: Final[AnthropicErrorResponse] = {
-        **content,
-        "error": _with_litellm_error_type(exc, status_code, content["error"]),
-    }
-    return with_type
+    return _content_with_litellm_error_type(exc, status_code, content)
 
 
 def _anthropic_json_response(
@@ -156,7 +169,7 @@ def _anthropic_json_response(
     status_code: Final = anthropic_error_status_code(exc)
     _close_dangling_otel_server_span(request, status_code, exc=exc)
     content: Final = build_content(exc, status_code, request.headers.get("x-request-id"), general_settings_view())
-    return JSONResponse(status_code=status_code, content=content, headers=exc.headers)
+    return JSONResponse(status_code=status_code, content=content, headers=sendable_headers(exc.headers))
 
 
 def anthropic_error_json_response(exc: ProxyException, request: Request) -> JSONResponse:

@@ -2,17 +2,18 @@ import asyncio
 import functools
 import threading
 from collections.abc import Awaitable, Callable
-from typing import Final
+from contextvars import ContextVar
+from typing import Final, Protocol
 
 import anyio
 import anyio.to_thread
 from typing_extensions import ParamSpec, TypeVar
 
-T_ParamSpec: Final = ParamSpec("T_ParamSpec")
+T_ParamSpec = ParamSpec("T_ParamSpec")
 T_Retval = TypeVar("T_Retval")
 
 
-def function_has_argument(function: Callable, arg_name: str) -> bool:
+def function_has_argument(function: Callable[..., object], arg_name: str) -> bool:
     """Helper function to check if a function has a specific argument."""
     import inspect
 
@@ -69,6 +70,16 @@ def asyncify(
     return wrapper
 
 
+async def finish_even_if_cancelled(work: Awaitable[None]) -> None:
+    task: Final = asyncio.ensure_future(work)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with anyio.CancelScope(shield=True):
+            _ = await asyncio.wait((task,))
+        raise
+
+
 def is_event_loop_running() -> bool:
     try:
         asyncio.get_running_loop()
@@ -77,11 +88,33 @@ def is_event_loop_running() -> bool:
     return True
 
 
+class HumanStepRunner(Protocol):
+    def __call__(self, step: Callable[[], T_Retval], /) -> T_Retval: ...
+
+
+_HUMAN_STEPS_RUN_BY: Final[ContextVar[HumanStepRunner | None]] = ContextVar("litellm_human_steps_run_by", default=None)
+
+
 def can_block_current_thread() -> bool:
-    return threading.current_thread() is threading.main_thread() and not is_event_loop_running()
+    return _HUMAN_STEPS_RUN_BY.get() is not None or (
+        threading.current_thread() is threading.main_thread() and not is_event_loop_running()
+    )
 
 
-def run_async_function(async_function, *args, **kwargs):
+def wait_for_a_human(step: Callable[[], T_Retval]) -> T_Retval:
+    runner: Final = _HUMAN_STEPS_RUN_BY.get()
+    return step() if runner is None else runner(step)
+
+
+def handing_human_steps_to(runner: HumanStepRunner, call: Callable[[], T_Retval]) -> T_Retval:
+    token: Final = _HUMAN_STEPS_RUN_BY.set(runner)
+    try:
+        return call()
+    finally:
+        _HUMAN_STEPS_RUN_BY.reset(token)
+
+
+def run_async_function(async_function: Callable[..., Awaitable[T_Retval]], *args: object, **kwargs: object) -> T_Retval:
     """
     Helper utility to run an async function in a sync context.
     Handles the case where there is an existing event loop running.
@@ -104,7 +137,7 @@ def run_async_function(async_function, *args, **kwargs):
     """
     from concurrent.futures import ThreadPoolExecutor
 
-    def run_in_new_loop():
+    def run_in_new_loop() -> T_Retval:
         """Run the coroutine in a new event loop within this thread."""
         new_loop: Final = asyncio.new_event_loop()
         try:

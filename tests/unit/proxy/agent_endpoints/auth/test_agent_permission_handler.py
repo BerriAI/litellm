@@ -21,7 +21,15 @@ from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
     UnrestrictedAgentAccess,
     accessible_agents,
 )
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentCaller
+from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
+
+
+def _key_row(auth: UserAPIKeyAuth) -> dict[str, object]:
+    """The combined_view row the key store answers with for ``auth``."""
+    return auth.model_dump(exclude_none=True)
 
 
 def _registry_with(*agent_names: str) -> AgentRegistry:
@@ -572,6 +580,20 @@ class TestAgentRequestHandler:
             )
         } == {"alpha", "beta"}
 
+    @pytest.mark.parametrize("value", [None, False])
+    async def test_accessible_agents_leaves_the_history_alone_while_change_requests_are_off(
+        self, monkeypatch: pytest.MonkeyPatch, value: bool | None
+    ) -> None:
+        switch_change_requests(monkeypatch, value)
+        registry: Final = _registry_with("alpha", "beta")
+        member: Final = UserAPIKeyAuth(user_id="alice", team_id="team-a", user_role=LitellmUserRoles.INTERNAL_USER)
+
+        async def open_team(_: UserAPIKeyAuth) -> AgentAccess:
+            return UnrestrictedAgentAccess()
+
+        # A plain object has no database to ask, so any query here would raise.
+        assert await accessible_agents(member, registry.get_agent_list(), open_team, _single_context, object()) == ()
+
     async def test_accessible_agents_lists_only_granted_agents(self):
         """A grant for one agent lists that agent and hides the ungranted one."""
         registry: Final = _registry_with("alpha", "beta")
@@ -845,12 +867,14 @@ async def test_managed_agent_invocation_grants_intersect_verified_user_grants(
 async def test_delegated_grants_revoke_with_warm_user_team_and_permission_caches(
     monkeypatch: pytest.MonkeyPatch, revoked: str
 ) -> None:
+    stores: Final = install_rust_auth_stores(monkeypatch)
+    users: Final = stores.user
     from unittest.mock import MagicMock
 
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_AccessGroupTable, LiteLLM_TeamTable, LiteLLM_UserTable
     from litellm.proxy.agent_endpoints.auth.agent_permission_handler import verified_human_agent_grants
-    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, object_permission_cache_key
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
     direct: Final = revoked == "direct-grant"
     grouped: Final = revoked == "access-group"
@@ -872,39 +896,38 @@ async def test_delegated_grants_revoke_with_warm_user_team_and_permission_caches
         access_group_id="group", access_group_name="Group", access_agent_ids=["target"]
     )
     cache: Final = UserApiKeyCache()
-    cache.set_cache("human", human)
-    cache.set_cache("team_id:team", team)
-    cache.set_cache(object_permission_cache_key("grant"), permission)
-    cache.set_cache("access_group_id:group", group)
+    cache.set_cache(AuthObject.user("human"), human)
+    cache.set_cache(AuthObject.team("team"), team)
+    cache.set_cache(AuthObject.object_permission("grant"), permission)
+    cache.set_cache(AuthObject.access_group("group"), group)
     client: Final = MagicMock()
-    client.writer_db.litellm_usertable.find_unique = AsyncMock(return_value=human)
-    client.writer_db.litellm_teamtable.find_unique = AsyncMock(return_value=team)
-    client.writer_db.litellm_objectpermissiontable.find_unique = AsyncMock(return_value=permission)
-    client.writer_db.litellm_accessgrouptable.find_unique = AsyncMock(return_value=group)
+    users.writer = {"human": human.model_dump(mode="json")}
+    stores.team.writer = {"team": team}
+    stores.object_permission.writer["grant"] = permission
+    stores.access_group.writer["group"] = group
     monkeypatch.setattr(proxy_server, "prisma_client", client)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     assert await verified_human_agent_grants("human", "team") == frozenset({"target"})
-    client.writer_db.litellm_usertable.find_unique.return_value = (
-        human.model_copy(update={"teams": []}) if revoked == "user" else human
+    users.writer["human"] = (human.model_copy(update={"teams": []}) if revoked == "user" else human).model_dump(
+        mode="json"
     )
-    client.writer_db.litellm_teamtable.find_unique.return_value = (
+    assert stores.team.writer is not None
+    stores.team.writer["team"] = (
         team.model_copy(update={"members_with_roles": []})
         if revoked == "team-member"
         else team.model_copy(update={"object_permission_id": None})
         if revoked == "team-grant"
         else team
     )
-    client.writer_db.litellm_objectpermissiontable.find_unique.return_value = (
+    stores.object_permission.writer["grant"] = (
         permission.model_copy(update={"agents": []}) if direct or revoked == "team-permission" else permission
     )
-    client.writer_db.litellm_accessgrouptable.find_unique.return_value = (
-        group.model_copy(update={"access_agent_ids": []}) if grouped else group
-    )
+    stores.access_group.writer["group"] = group.model_copy(update={"access_agent_ids": []}) if grouped else group
     assert await verified_human_agent_grants("human", "team") == frozenset()
-    client.db.litellm_usertable.find_unique.assert_not_called()
-    client.db.litellm_teamtable.find_unique.assert_not_called()
-    client.db.litellm_objectpermissiontable.find_unique.assert_not_called()
-    client.db.litellm_accessgrouptable.find_unique.assert_not_called()
+    assert all(writer for _, writer in users.sign_ins)
+    assert all(use_writer for _, use_writer in stores.team.lookups)
+    assert not [lookup for lookup in stores.object_permission.lookups if not lookup[1]]
+    assert not [lookup for lookup in stores.access_group.lookups if not lookup[1]]
 
 
 @pytest.mark.asyncio
@@ -952,7 +975,9 @@ async def test_strict_invocation_policy_outage_denies_instead_of_allowing_all(
     from litellm.proxy import proxy_server
 
     database: Final = MagicMock()
-    database.writer_db.litellm_teamtable.find_unique = AsyncMock(side_effect=ConnectionError("writer unavailable"))
+    install_rust_auth_stores(
+        monkeypatch, RustAuthStores(team=FakeTeamStore(writer={"team": ConnectionError("writer unavailable")}))
+    )
     database.writer_db.litellm_agentstable.find_many = AsyncMock(side_effect=ConnectionError("writer unavailable"))
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     auth: Final = UserAPIKeyAuth(
@@ -1062,31 +1087,35 @@ async def test_managed_target_rechecks_authoritative_key_after_peer_revocation(
     )
     client: Final = MagicMock()
     client.writer_db.litellm_agentstable.find_unique = AsyncMock(return_value=target)
-    client.get_data = AsyncMock(return_value=warm)
-    client.writer_db.litellm_objectpermissiontable.find_unique = AsyncMock(return_value=permission)
+    stores: Final = install_rust_auth_stores(monkeypatch)
+    keys: Final = stores.key
+    keys.rows["a" * 64] = _key_row(warm)
+    stores.object_permission.writer["grant"] = permission
     cache: Final = UserApiKeyCache()
-    cache.set_cache("a" * 64, warm)
+    cache.set_cache(AuthObject.virtual_key("a" * 64), warm)
     monkeypatch.setattr(proxy_server, "prisma_client", client)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     assert await AgentRequestHandler.is_agent_allowed("target", warm) is True
-    client.get_data.return_value = warm.model_copy(
-        update={
-            "object_permission": None,
-            "object_permission_id": "replacement" if change == "permission_reference" else "grant",
-            "access_group_ids": [],
-            "team_id": "new-team" if change == "team" else None,
-            "blocked": change == "blocked",
-            "expires": "2000-01-01T00:00:00+00:00" if change == "expired" else None,
-        }
+    keys.rows["a" * 64] = _key_row(
+        warm.model_copy(
+            update={
+                "object_permission": None,
+                "object_permission_id": "replacement" if change == "permission_reference" else "grant",
+                "access_group_ids": [],
+                "team_id": "new-team" if change == "team" else None,
+                "blocked": change == "blocked",
+                "expires": "2000-01-01T00:00:00+00:00" if change == "expired" else None,
+            }
+        )
     )
-    client.writer_db.litellm_objectpermissiontable.find_unique.return_value = permission.model_copy(
+    stores.object_permission.writer["grant"] = stores.object_permission.writer["replacement"] = permission.model_copy(
         update={"agents": []}
     )
     if change == "team":
         from litellm.proxy._types import LiteLLM_TeamTable
         from litellm.proxy.auth import auth_checks
 
-        client.writer_db.litellm_objectpermissiontable.find_unique.return_value = permission
+        stores.object_permission.writer["grant"] = stores.object_permission.writer["replacement"] = permission
         monkeypatch.setattr(
             auth_checks,
             "get_team_object",
@@ -1103,9 +1132,9 @@ async def test_managed_target_rechecks_authoritative_key_after_peer_revocation(
 
         monkeypatch.setattr(auth_checks, "get_agent_ids_from_access_groups", AsyncMock(return_value=["target"]))
     if change == "deleted":
-        client.get_data.return_value = None
+        del keys.rows["a" * 64]
     if change == "outage":
-        client.get_data.side_effect = RuntimeError("writer unavailable")
+        keys.rows["a" * 64] = RuntimeError("writer unavailable")
     if change in ("blocked", "expired", "deleted", "outage"):
         with pytest.raises((HTTPException, RuntimeError)):
             await AgentRequestHandler.is_agent_allowed("target", warm)
@@ -1176,16 +1205,17 @@ async def test_managed_target_preserves_ordinary_actor_ceilings_after_key_reload
         ),
     )
     database: Final = MagicMock()
-    database.get_data = AsyncMock(return_value=persisted)
-    database.writer_db.litellm_agentstable.find_unique = AsyncMock(return_value=target)
-    database.writer_db.litellm_objectpermissiontable.find_unique = AsyncMock(
-        side_effect=lambda where: permission if where["object_permission_id"] == "key-grant" else team.object_permission
+    stores: Final = install_rust_auth_stores(
+        monkeypatch, RustAuthStores(team=FakeTeamStore(writer={"caller-team": team}))
     )
-    database.writer_db.litellm_teamtable.find_unique = AsyncMock(return_value=team)
-    database.writer_db.litellm_accessgrouptable.find_unique = AsyncMock(return_value=group)
+    stores.key.rows["a" * 64] = _key_row(persisted)
+    database.writer_db.litellm_agentstable.find_unique = AsyncMock(return_value=target)
+    stores.object_permission.writer["key-grant"] = permission
+    stores.object_permission.writer["caller-grant"] = team.object_permission
+    stores.access_group.writer["actor-group"] = group
     cache: Final = UserApiKeyCache()
-    cache.set_cache("access_group_id:actor-group", group.model_copy(update={"access_agent_ids": ["target"]}))
-    cache.set_cache("team_id:caller-team", team.model_copy(update={"object_permission": permission}))
+    cache.set_cache(AuthObject.access_group("actor-group"), group.model_copy(update={"access_agent_ids": ["target"]}))
+    cache.set_cache(AuthObject.team("caller-team"), team.model_copy(update={"object_permission": permission}))
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     monkeypatch.setattr(agent_registry, "global_agent_registry", registry)
@@ -1193,7 +1223,7 @@ async def test_managed_target_preserves_ordinary_actor_ceilings_after_key_reload
     assert await AgentRequestHandler.is_agent_allowed("target", auth) is (
         permitted and ceiling != "group-without-grant"
     )
-    database.get_data.assert_awaited_once()
+    assert len(stores.key.lookups) == 1
     assert auth.agent_caller == (AgentCaller(team_id="caller-team") if ceiling == "caller-team" else None)
 
 
@@ -1428,7 +1458,9 @@ async def test_empty_owner_team_id_does_not_restrict_agent_access(
 
     assert owner_teams.unreadable is False
     assert tuple(team.team_id for team in owner_teams.teams) == ("team-open",)
-    assert await AgentRequestHandler.resolve_key_team_agent_access(personal_key_owner_teams) == UnrestrictedAgentAccess()
+    assert (
+        await AgentRequestHandler.resolve_key_team_agent_access(personal_key_owner_teams) == UnrestrictedAgentAccess()
+    )
     assert all(call.kwargs["team_id"] == "team-open" for call in team_loader.await_args_list)
 
 
@@ -1451,6 +1483,7 @@ async def test_personal_key_accessible_agents_keep_declared_grants(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("personal_key_owner_teams", [("team-a", "team-open")], indirect=True)
+@pytest.mark.usefixtures("rust_auth_stores")
 async def test_personal_key_strict_agent_access_keeps_declared_grants(
     personal_key_owner_teams: UserAPIKeyAuth,
 ) -> None:
@@ -1761,9 +1794,7 @@ async def test_personal_key_agent_billing_uses_fresh_membership_for_strict_polic
             ),
         )
 
-    async def _get_team_membership(
-        user_id: str, team_id: str, **kwargs: object
-    ) -> LiteLLM_TeamMembership:
+    async def _get_team_membership(user_id: str, team_id: str, **kwargs: object) -> LiteLLM_TeamMembership:
         database_value: Final = bool(kwargs.get("check_db_only"))
         return LiteLLM_TeamMembership(
             user_id=user_id,
@@ -1878,6 +1909,7 @@ async def test_personal_key_non_strict_agent_check_denies_ungranted_agent(
     ids=["eligible-grant", "eligible-unrestricted"],
 )
 @pytest.mark.parametrize("personal_key_owner_teams", [("team-a", "team-b")], indirect=True)
+@pytest.mark.usefixtures("rust_auth_stores")
 async def test_unreadable_withheld_team_only_adds_conservative_agent_restriction(
     monkeypatch: pytest.MonkeyPatch,
     personal_key_owner_teams: UserAPIKeyAuth,
@@ -1911,6 +1943,7 @@ async def test_unreadable_withheld_team_only_adds_conservative_agent_restriction
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("personal_key_owner_teams", [("team-a",)], indirect=True)
+@pytest.mark.usefixtures("rust_auth_stores")
 async def test_unreadable_eligible_owner_team_still_raises_in_strict_agent_access(
     monkeypatch: pytest.MonkeyPatch,
     personal_key_owner_teams: UserAPIKeyAuth,
@@ -2129,9 +2162,7 @@ async def test_strict_personal_key_agent_access_reads_owner_teams_from_the_datab
         return LiteLLM_TeamTable(
             team_id=team_id,
             object_permission_id=f"perm-{team_id}",
-            object_permission=LiteLLM_ObjectPermissionTable(
-                object_permission_id=f"perm-{team_id}", agents=["agent-a"]
-            ),
+            object_permission=LiteLLM_ObjectPermissionTable(object_permission_id=f"perm-{team_id}", agents=["agent-a"]),
         )
 
     monkeypatch.setattr(auth_checks, "get_team_object", _get_team_object)

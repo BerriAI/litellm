@@ -16,7 +16,7 @@ from sdk_clients import NO_PROXY_CACHE, SdkClients
 pytestmark = pytest.mark.e2e
 
 ANTHROPIC_BACKEND: Final = "anthropic/claude-sonnet-5-5"
-COMPUTER_20250124_BACKEND: Final = "anthropic/claude-sonnet-4-5-20250929"
+COMPUTER_TOOL_BACKEND: Final = "anthropic/claude-haiku-4-5"
 MCP_SERVER_URL: Final = "https://mcp.zapier.com/api/mcp/mcp"
 
 
@@ -100,7 +100,7 @@ class TestAnthropicCompletion:
             domain=Domain.LLM_TRANSLATION,
             route=Route.CHAT_COMPLETIONS,
             providers=(Provider.ANTHROPIC,),
-            models=(COMPUTER_20250124_BACKEND,),
+            models=(COMPUTER_TOOL_BACKEND,),
             capabilities=(Capability.FUNCTION_CALLING,),
             mode=Mode.NONSTREAM,
         )
@@ -109,7 +109,7 @@ class TestAnthropicCompletion:
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients
     ) -> None:
         model, client = _register_anthropic(
-            proxy, resources, sdk, "e2e-anthropic-computer", backend=COMPUTER_20250124_BACKEND
+            proxy, resources, sdk, "e2e-anthropic-computer", backend=COMPUTER_TOOL_BACKEND
         )
         response: Final = client.chat.completions.create(
             model=model,

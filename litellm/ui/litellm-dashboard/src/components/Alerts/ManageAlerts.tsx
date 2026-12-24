@@ -1,4 +1,4 @@
-import { Settings } from "lucide-react";
+import { Bell, Settings } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -13,9 +13,12 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { backgroundFetchClient } from "@/lib/http/api";
+import { usePromptCacheAlertsEnabled } from "@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures";
 import { getProxyBaseUrl } from "@/components/networking";
 import type { components } from "@/lib/http/schema";
 import AlertThresholds from "./AlertThresholds";
+import BetaBadge from "@/components/BetaBadge";
+import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
 
 function statusMessage(data: components["schemas"]["AlertMonitoring"]) {
   if (data.disabled_by_config) return "alerts.monitoring.disabledByConfig";
@@ -27,6 +30,7 @@ function statusMessage(data: components["schemas"]["AlertMonitoring"]) {
 
 export default function ManageAlerts({ scope, readOnly }: { scope: string; readOnly: boolean }) {
   const { t } = useTranslation();
+  const promptCacheAlertsEnabled = usePromptCacheAlertsEnabled();
   const client = useQueryClient();
   const queryKey = ["alert-monitoring", getProxyBaseUrl(), scope];
   const queryOptions = {
@@ -45,6 +49,7 @@ export default function ManageAlerts({ scope, readOnly }: { scope: string; readO
       body:
         | components["schemas"]["AlertMonitoringUpdate"]
         | components["schemas"]["ModelDeprecationMonitoringUpdate"]
+        | components["schemas"]["PromptCacheMonitoringUpdate"]
         | components["schemas"]["AlertThresholdsUpdate"],
     ) => {
       const { data } = await backgroundFetchClient.PATCH("/alerts/monitoring", { body });
@@ -60,11 +65,15 @@ export default function ManageAlerts({ scope, readOnly }: { scope: string; readO
   const data = query.data;
   const messageKey = data ? statusMessage(data) : undefined;
   return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl font-semibold">{t("alerts.unified.title")}</h1>
+    <PageHeader>
+      <PageHeaderTitle>
+        <Bell />
+        {t("alerts.unified.title")}
+      </PageHeaderTitle>
+      <PageHeaderDescription>{t("alerts.unified.inboxDescription")}</PageHeaderDescription>
+      <PageHeaderControls>
         <Dialog>
-          <DialogTrigger render={<Button variant="outline" size="sm" />}>
+          <DialogTrigger render={<Button />}>
             <Settings className="size-4" aria-hidden />
             {t("alerts.monitoring.manage")}
           </DialogTrigger>
@@ -102,6 +111,28 @@ export default function ManageAlerts({ scope, readOnly }: { scope: string; readO
                     onCheckedChange={(enabled) => mutation.mutate({ model_deprecations_enabled: enabled })}
                   />
                 </div>
+                {promptCacheAlertsEnabled && (
+                  <div className="flex items-start justify-between gap-6 py-4">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2">
+                        <label htmlFor="prompt-cache-monitoring" className="text-sm font-medium">
+                          {t("alerts.monitoring.promptCache")}
+                        </label>
+                        <BetaBadge />
+                      </div>
+                      <p id="prompt-cache-monitoring-description" className="text-sm text-muted-foreground">
+                        {t("alerts.monitoring.promptCacheDescription")}
+                      </p>
+                    </div>
+                    <Switch
+                      id="prompt-cache-monitoring"
+                      checked={data.prompt_cache_alerts_enabled}
+                      disabled={readOnly || mutation.isPending}
+                      onCheckedChange={(enabled) => mutation.mutate({ prompt_cache_alerts_enabled: enabled })}
+                      aria-describedby="prompt-cache-monitoring-description"
+                    />
+                  </div>
+                )}
                 <div className="flex items-start justify-between gap-6 py-4">
                   <div className="space-y-1">
                     <label htmlFor="performance-monitoring" className="text-sm font-medium">
@@ -150,12 +181,12 @@ export default function ManageAlerts({ scope, readOnly }: { scope: string; readO
             </a>
           </DialogContent>
         </Dialog>
-      </div>
+      </PageHeaderControls>
       {data && (
-        <p className="text-xs text-muted-foreground">
+        <p className="mt-2 text-xs text-muted-foreground">
           {t(data.alert_limit === null ? "alerts.monitoring.enterpriseNote" : "alerts.monitoring.freeNote")}
         </p>
       )}
-    </div>
+    </PageHeader>
   );
 }

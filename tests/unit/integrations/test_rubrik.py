@@ -7,18 +7,21 @@ blocking), batch logging, and Anthropic format handling.
 
 import json
 import os
-from typing import Any, Dict
+from types import SimpleNamespace
+from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
 
+import litellm
 from litellm.integrations.custom_guardrail import ModifyResponseException
 from litellm.integrations.rubrik import (
     RubrikLogger,
     _MalformedToolBlockingResponseError,
 )
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth
 
 from tests.unit.integrations.rubrik_test_helpers import (
     make_inputs_with_tools,
@@ -2025,13 +2028,14 @@ class TestBlockPayloadCallerAttribution:
         assert metadata["user_api_key_org_id"] == "probe-org-1"
 
     def test_metadata_covers_the_full_caller_key_set(self, handler, user_api_key_dict):
-        """A block log and a success log agree on the caller key set."""
+        """Block metadata includes required keys and only declared optional keys."""
         from litellm.types.utils import StandardLoggingUserAPIKeyMetadata
 
         payload = handler._build_fallback_payload(self._blocked_call_details(), user_api_key_dict)
 
-        expected = StandardLoggingUserAPIKeyMetadata.__required_keys__ | StandardLoggingUserAPIKeyMetadata.__optional_keys__
-        assert set(payload["metadata"]) == set(expected)
+        required: Final = StandardLoggingUserAPIKeyMetadata.__required_keys__
+        allowed: Final = required | StandardLoggingUserAPIKeyMetadata.__optional_keys__
+        assert required <= set(payload["metadata"]) <= allowed
 
     def test_virtual_key_is_logged_hashed(self, handler):
         """A virtual key reaches the webhook as its hash, never as the raw token."""
@@ -2051,8 +2055,15 @@ class TestBlockPayloadCallerAttribution:
 
         assert payload["metadata"]["user_api_key_hash"] == user_api_key_dict.api_key
 
-    async def test_enqueued_block_event_carries_attribution(self, handler, user_api_key_dict):
+    @pytest.mark.parametrize("with_app", (False, True))
+    async def test_enqueued_block_event_carries_attribution(
+        self, handler: RubrikLogger, user_api_key_dict: UserAPIKeyAuth, with_app: bool
+    ) -> None:
         """End of the real hook chain: what actually lands on the Rubrik queue."""
+        if with_app:
+            user_api_key_dict.customer_hierarchy = CustomerHierarchyAuth(
+                scopes=(), app_id="app-chat", app_alias="Chat"
+            )
         logging_obj = Mock()
         logging_obj.model_call_details = self._blocked_call_details()
         request_data = {"litellm_call_id": "call-attr", "_rubrik_logging_obj": logging_obj}
@@ -2073,6 +2084,49 @@ class TestBlockPayloadCallerAttribution:
         metadata = handler.log_queue[0]["metadata"]
         assert metadata["user_api_key_hash"] == user_api_key_dict.api_key
         assert metadata["user_api_key_user_id"] == "probe-user-1"
+        if with_app:
+            assert metadata["user_api_key_app_id"] == "app-chat"
+            assert metadata["user_api_key_app_alias"] == "Chat"
+        else:
+            assert "user_api_key_app_id" not in metadata
+            assert "user_api_key_app_alias" not in metadata
+
+
+_TEXT_PART: Final = {"type": "text", "text": "What is in this picture?"}
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}}
+
+
+@pytest.mark.parametrize(
+    ("strip_files", "logged_content"),
+    [(True, [_TEXT_PART]), (False, [_TEXT_PART, _IMAGE_PART])],
+)
+async def test_enqueued_block_event_messages_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    handler: RubrikLogger,
+    user_api_key_dict: UserAPIKeyAuth,
+    monkeypatch: pytest.MonkeyPatch,
+    strip_files: bool,
+    logged_content: list[dict[str, object]],
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip_files)
+    logging_obj: Final = SimpleNamespace(
+        model_call_details={
+            "litellm_call_id": "call-attachment",
+            "model": "claude-3",
+            "messages": [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}],
+            "optional_params": {},
+        }
+    )
+    request_data: Final = {"litellm_call_id": "call-attachment", "_rubrik_logging_obj": logging_obj}
+    exc: Final = ModifyResponseException(
+        message="prompt blocked", model="claude-3", request_data=request_data, guardrail_name="rubrik"
+    )
+
+    await handler.async_post_call_failure_hook(
+        request_data=request_data, original_exception=exc, user_api_key_dict=user_api_key_dict
+    )
+
+    assert len(handler.log_queue) == 1
+    assert handler.log_queue[0]["messages"] == [{"role": "user", "content": logged_content}]
 
 
 # -- async_send_batch empty queue and flush_queue edge cases ------------------

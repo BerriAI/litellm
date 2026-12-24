@@ -7,19 +7,20 @@ import asyncio
 import math
 import os
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime
 from functools import partial
+from itertools import accumulate
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
 
 import openai
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
 import litellm
-from litellm._internal_context import with_service_target
+from litellm._internal_context import is_tool_error_answered_to_model, with_service_target
 from litellm._logging import print_verbose, verbose_logger
 from litellm.caching.redis_batch import active_request_redis_batches
 from litellm.constants import (
@@ -45,28 +46,50 @@ from litellm.integrations.prometheus_helpers.bounded_prometheus_series_tracker i
     BoundedPrometheusSeriesTracker,
     PrometheusSeriesLimits,
 )
+from litellm.integrations.prometheus_helpers.metrics_export_mode import (
+    DEFAULT_PUSHED_ONLY_GAUGE_TTL_SECONDS,
+    metrics_export_mode,
+)
 from litellm.integrations.prometheus_helpers.shared_prometheus_series_admissions import (
     SharedPrometheusSeriesAdmissions,
 )
+from litellm.litellm_core_utils.batch_utils import (
+    ChargeOnceJob,
+    charged_poll_cost,
+    job_charged_once_marker_key,
+    job_to_charge_once,
+)
 from litellm.litellm_core_utils.core_helpers import (
+    finite_cost,
+    float_of,
     get_litellm_metadata_from_kwargs,
     get_metadata_variable_name_from_kwargs,
+    has_attributes,
+    prompt_management_callback_names,
+    require_attributes,
+    require_get,
+    subscript,
+    without,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import is_registered_custom_provider
 from litellm.litellm_core_utils.service_tier_utils import (
     get_service_tier_from_standard_logging_payload,
+    normalize_requested_service_tier,
 )
 from litellm.llms.azure.common_utils import caused_by_entra_rejection
+from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.llms.github_copilot.per_user_auth import is_github_copilot_per_user_request
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.models.end_user import LiteLLM_EndUserTable
+from litellm.models.organization import LiteLLM_OrganizationTable
 from litellm.models.team import LiteLLM_TeamTable
 from litellm.models.user import LiteLLM_UserTable
 from litellm.models.verification_token import LiteLLM_DeletedVerificationToken
+from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.repositories.base_repository import BaseRepository
 from litellm.repositories.budget_repository import BudgetRepository
+from litellm.repositories.end_user_repository import EndUserRepository
 from litellm.repositories.organization_repository import OrganizationRepository
-from litellm.repositories.table_repositories import EndUserRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.router_api import deployment_metadata
@@ -87,6 +110,7 @@ from litellm.types.proxy.carried_budget_state import (
     UserBudgetSnapshot,
 )
 from litellm.types.utils import (
+    PROMPT_QUOTING_ROUTING_DECISION_FIELDS,
     CallTypes,
     StandardLoggingGuardrailInformation,
     StandardLoggingPayload,
@@ -100,9 +124,12 @@ if TYPE_CHECKING:
         LiteLLM_EndUserTableInclude,
         LiteLLM_EndUserTableOrderByInput,
     )
+    from prometheus_client import Counter as PrometheusCounter
     from prometheus_client import Gauge
     from prometheus_client.metrics import MetricWrapperBase
 
+    from litellm.integrations.prometheus_helpers.otlp_push_metrics import MetricsExporter, OtlpMetricsPusher
+    from litellm.proxy.hooks.proxy_track_cost_callback import ChargedFailureRow
     from litellm.proxy.utils import PrismaClient
     from litellm.router import Router
 else:
@@ -115,8 +142,18 @@ class _BudgetedCustomerFilter(TypedDict):
     budget_id: ReadOnly[_IsNotNull]
 
 
-_BudgetRowT: Final = TypeVar("_BudgetRowT")
-_TableRowT: Final = TypeVar("_TableRowT", bound=BaseModel)
+class _DeploymentFailureLabelValues(TypedDict):
+    api_key_alias: ReadOnly[str | None]
+    user_email: ReadOnly[object]
+    team: ReadOnly[str | None]
+    team_alias: ReadOnly[str | None]
+    hashed_api_key: ReadOnly[str | None]
+    client_ip: ReadOnly[object]
+    user_agent: ReadOnly[object]
+
+
+_BudgetRowT = TypeVar("_BudgetRowT")
+_TableRowT = TypeVar("_TableRowT", bound=BaseModel)
 
 _DEFAULT_BUDGET_METRICS_PER_REQUEST_TIMEOUT: Final = 5.0
 
@@ -125,6 +162,8 @@ UNRECOGNIZED_REQUESTED_MODEL_LABEL: Final = "other"
 _NON_ENUM_METRIC_LABELS: Final[frozenset[str]] = frozenset(
     (
         "guardrail_name",
+        "action",
+        "pattern_name",
         "status",
         "error_type",
         "hook_type",
@@ -197,7 +236,10 @@ def _customer_budget_metrics_enabled() -> bool:
     return litellm.enable_end_user_cost_tracking_prometheus_only is True and not litellm.disable_end_user_cost_tracking
 
 
-class _LabeledMetric:
+_MetricT = TypeVar("_MetricT", bound="MetricWrapperBase")
+
+
+class _LabeledMetric(Generic[_MetricT]):
     """Proxies a labeled prometheus metric. Globally excluded labels are dropped from every ``labels(...)``
     call so the emitted arguments match the metric's real label set. With ``limits.max_series`` set, only that
     many label sets get a series of their own: a counter or histogram records every later label set on one
@@ -217,7 +259,7 @@ class _LabeledMetric:
 
     def __init__(
         self,
-        metric: MetricWrapperBase,
+        metric: _MetricT,
         metric_name: str,
         original_labelnames: tuple[str, ...],
         excluded_labels: frozenset[str],
@@ -232,13 +274,13 @@ class _LabeledMetric:
         self._excluded_labels = excluded_labels
         self._tracker = tracker
         self._limits = limits
-        self._overflow_child: Callable[[], MetricWrapperBase | NoOpMetric] = (
+        self._overflow_child: Callable[[], _MetricT | NoOpMetric] = (
             partial(metric.labels, *(PROMETHEUS_OVERFLOW_SERIES_LABEL_VALUE,) * kept_label_count)
             if shares_overflow_series
             else NoOpMetric
         )
 
-    def labels(self, *labelvalues: object, **labelkwargs: object) -> MetricWrapperBase | NoOpMetric:
+    def labels(self, *labelvalues: object, **labelkwargs: object) -> _MetricT | NoOpMetric:
         values: Final = labelvalues or tuple(labelkwargs[name] for name in self._original_labelnames)
         kept_values: Final = self._kept_values(values)
         if not kept_values:
@@ -277,9 +319,9 @@ class _LabeledMetric:
         )
 
 
-_MetricLike: TypeAlias = "NoOpMetric | _LabeledMetric | MetricWrapperBase"
+_MetricLike: TypeAlias = "NoOpMetric | _LabeledMetric[_MetricT] | _MetricT"
 
-_SeriesLimitT: Final = TypeVar("_SeriesLimitT", int, float)
+_SeriesLimitT = TypeVar("_SeriesLimitT", int, float)
 _REQUEST_METADATA_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _POSITIVE_SERIES_CAP: Final[TypeAdapter[int]] = TypeAdapter(Annotated[int, Field(gt=0)])
 _POSITIVE_SERIES_TTL: Final[TypeAdapter[float]] = TypeAdapter(Annotated[float, Field(gt=0)])
@@ -287,7 +329,30 @@ _SERIES_CLEANUP_INTERVAL: Final[TypeAdapter[float]] = TypeAdapter(Annotated[floa
 _DEFAULT_SERIES_CLEANUP_INTERVAL_SECONDS: Final = 60.0
 _ADDITIONAL_HEADERS: Final[TypeAdapter[Mapping[object, object]]] = TypeAdapter(Mapping[object, object])
 _LOGGED_FIELDS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_KWARG_VALUE: Final[TypeAdapter[object]] = TypeAdapter(object)
 _NO_LOGGED_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def _is_dict(value: object) -> bool:
+    return isinstance(value, dict)
+
+
+def _set_gauge_value(series: Gauge | NoOpMetric, value: object) -> None:
+    if isinstance(value, (int, float)):
+        series.set(value)
+    elif not isinstance(series, NoOpMetric):
+        series.set(float_of(value))
+
+
+def _subscriptable_payload(value: object) -> StandardLoggingPayload:
+    if has_attributes(value, StandardLoggingPayload, "__getitem__", "get"):
+        return value
+    subscript(value, "metadata")
+    return require_attributes(value, StandardLoggingPayload, "__getitem__", "get")
+
+
+def _logged_payload_or_none(value: object) -> StandardLoggingPayload | None:
+    return None if value is None else require_attributes(value, StandardLoggingPayload, "get")
 
 
 def _logged_fields(value: object) -> Mapping[str, object]:
@@ -311,7 +376,9 @@ def _is_llm_provider(name: str) -> bool:
     routable: Final = (
         name in litellm.provider_list or JSONProviderRegistry.exists(name) or is_registered_custom_provider(name)
     )
-    return routable and name not in litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage]  # the router treats these prefixes as prompt-management deployments
+    return routable and name not in prompt_management_callback_names(
+        litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage]  # the router shares these prompt-management names
+    )
 
 
 def _deployment_model_provider(deployment: object) -> str:
@@ -425,6 +492,35 @@ async def _committed_spend_now(counter_keys: EntitySpendCounterKeys, timeout: fl
         return CommittedBudgetSpend()
 
 
+_JOB_SPEND_COUNTED_ONCE_KEY: Final = "prometheus_spend"
+_JOB_SPEND_COUNTED_ONCE_TTL_SECONDS: Final = 7 * 24 * 60 * 60
+
+
+async def _is_first_poll_counted(job: ChargeOnceJob) -> bool:
+    """Whether no earlier retrieve of this job, on any worker sharing the proxy's cache, counted its cost."""
+    try:
+        from litellm.proxy.proxy_server import proxy_logging_obj
+    except ImportError:
+        return True
+    polls: Final = await proxy_logging_obj.internal_usage_cache.dual_cache.async_increment_cache(  # pyright: ignore[reportUnknownMemberType]  # DualCache.async_increment_cache takes untyped kwargs
+        key=job_charged_once_marker_key(spend_key=_JOB_SPEND_COUNTED_ONCE_KEY, job=job),
+        value=1,
+        ttl=_JOB_SPEND_COUNTED_ONCE_TTL_SECONDS,
+        refresh_ttl=True,
+    )
+    return polls == 1
+
+
+async def _cost_counted_once_per_batch(
+    kwargs: Mapping[str, object], response_obj: object, response_cost: float
+) -> float:
+    """A finished batch reports its whole cost on every retrieve, so the spend metrics count it on one retrieve."""
+    job: Final = job_to_charge_once(kwargs, response_obj, finite_cost(charged_poll_cost(kwargs)) or 0.0)
+    if job is None or job.kind != "batch" or await _is_first_poll_counted(job):
+        return response_cost
+    return job.repeat_poll_cost
+
+
 OwnCharge: TypeAlias = Literal["unknown", "pending", "counted"]
 
 
@@ -437,8 +533,8 @@ def _own_charge() -> OwnCharge:
     batches: Final = active_request_redis_batches()
     if batches is None or not spend_counter_store.has_redis:
         return "unknown"
-    settlements: Final = batches.post_call_settlements
-    return "counted" if settlements and all(settlement.settled for settlement in settlements) else "pending"
+    native: Final = batches.existing_native()
+    return "counted" if native is not None and native.tracked_writes_settled else "pending"
 
 
 def _committed_spend_before_request(
@@ -577,6 +673,20 @@ def _is_deployment_failure(exception: openai.APIError, logged_call: Mapping[str,
     )
 
 
+def _failed_request_project(logged_metadata: Mapping[str, object]) -> tuple[str | None, str | None]:
+    """The project id and alias of a failed request: the authenticated key's, or the logged ones for a request
+    refused before authorization finished."""
+    request_auth: Final = REQUEST_AUTH.get()
+    if request_auth is not None:
+        return request_auth.project_id, request_auth.project_alias
+    project_id: Final = logged_metadata.get("user_api_key_project_id")
+    project_alias: Final = logged_metadata.get("user_api_key_project_alias")
+    return (
+        project_id if isinstance(project_id, str) else None,
+        project_alias if isinstance(project_alias, str) else None,
+    )
+
+
 def _bounded_requested_model_label(requested_model: object, router_originated: bool = False) -> str | None:
     """
     Bound ``requested_model`` label cardinality: names the router recognizes
@@ -613,10 +723,68 @@ def _bounded_requested_model_label(requested_model: object, router_originated: b
     return UNRECOGNIZED_REQUESTED_MODEL_LABEL
 
 
+_PAYLOADLESS_SUCCESS_CALL_TYPES: Final[frozenset[str]] = frozenset(
+    (
+        "_arealtime",
+        "acreate_realtime_client_secret",
+        "acreate_realtime_transcription_session",
+        "arealtime_calls",
+        "acreate_realtime_translation_client_secret",
+        "arealtime_translation_calls",
+        "aget_interaction",
+        "adelete_interaction",
+        "acancel_interaction",
+        "avideo_content",
+        "adelete_responses",
+    )
+)
+_INTERACTION_CREATE_CALL_TYPES: Final[frozenset[str]] = frozenset(("acreate_interaction", "acreate"))
+
+
+def _success_has_no_payload_by_design(kwargs: Mapping[str, object], response_obj: object) -> bool:
+    """Reads, deletes, cancels, and downloads never carry a logging payload. An interaction create
+    carries none only when it has no usage and its status did not produce output."""
+    from litellm.interactions.background_cost_polling import missing_usage_is_expected
+    from litellm.types.interactions import InteractionsAPIResponse
+
+    call_type: Final = str(kwargs.get("call_type"))
+    if call_type in _PAYLOADLESS_SUCCESS_CALL_TYPES:
+        return True
+    return (
+        call_type in _INTERACTION_CREATE_CALL_TYPES
+        and isinstance(response_obj, InteractionsAPIResponse)
+        and response_obj.usage is None
+        and missing_usage_is_expected(response_obj)
+    )
+
+
+def _latency_per_output_token(
+    *,
+    is_stream: bool,
+    start_time: datetime,
+    end_time: datetime,
+    completion_start_time: datetime | None,
+    output_tokens: float | None,
+) -> float | None:
+    """Average seconds per output token, or None when the request has no measurable one.
+
+    A stream is measured from its first chunk to its end over the tokens that followed the first. A first
+    chunk stamped at the end is skipped, because success logging also stamps it there when none was recorded.
+    """
+    if output_tokens is None or output_tokens <= 0:
+        return None
+    if not is_stream:
+        return (end_time - start_time).total_seconds() / output_tokens
+    if output_tokens <= 1 or completion_start_time is None or not start_time <= completion_start_time < end_time:
+        return None
+    return (end_time - completion_start_time).total_seconds() / (output_tokens - 1)
+
+
 class PrometheusLogger(CustomLogger):
     # Class variables or attributes
 
     _ADDITIVE_GUARDRAIL_MODES = frozenset((GuardrailEventHooks.pre_call.value, GuardrailEventHooks.post_call.value))
+    _GUARDRAIL_ACTION_OPT_IN_LABELS: Final[frozenset[str]] = frozenset({"pattern_name", "api_key_alias"})
 
     @staticmethod
     def get_instance() -> PrometheusLogger | None:
@@ -630,10 +798,11 @@ class PrometheusLogger(CustomLogger):
 
     def __init__(
         self,
-        **kwargs,
+        otlp_metric_exporter: MetricsExporter | None = None,
+        **kwargs: object,
     ):
         try:
-            from prometheus_client import Counter, Gauge, Histogram
+            from prometheus_client import REGISTRY, Counter, Gauge, Histogram
 
             # Validate the caller-identity mode before any collector registers so an
             # invalid value cannot leave partially-registered metrics behind in the
@@ -644,6 +813,7 @@ class PrometheusLogger(CustomLogger):
             self.label_filters = self._parse_prometheus_config()
 
             self.exclude_metrics, self.exclude_labels = self._parse_exclude_config()
+            self._guardrail_action_labelnames: Final[tuple[str, ...]] = self._resolve_guardrail_action_labels()
 
             # Cache resolved label sets per metric. Several entries in
             # ``PrometheusMetricLabels.get_labels`` read module-level toggles
@@ -663,18 +833,81 @@ class PrometheusLogger(CustomLogger):
             _custom_buckets: Final = litellm.prometheus_latency_buckets
             self.latency_buckets = tuple(_custom_buckets) if _custom_buckets is not None else LATENCY_BUCKETS
             self._bounded_prometheus_series_tracker = BoundedPrometheusSeriesTracker()
-            _multiproc_dir: Final = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+            _export_mode: Final = metrics_export_mode(litellm.prometheus_metrics_export_mode)
+            # Pushed-only metrics write no multi-process files, so each worker caps and expires its own series
+            _multiproc_dir: Final = None if _export_mode == "otlp" else os.environ.get("PROMETHEUS_MULTIPROC_DIR")
             self._series_cap_tracker = (
                 BoundedPrometheusSeriesTracker()
                 if _multiproc_dir is None
                 else SharedPrometheusSeriesAdmissions(directory=_multiproc_dir)
             )
-            self._series_limits = self._configured_series_limits(multiprocess_mode=_multiproc_dir is not None)
+            _configured_limits: Final = self._configured_series_limits(multiprocess_mode=_multiproc_dir is not None)
+            # A pushed-only gauge idle past the default TTL leaves the push, so it gives up its series slot too
+            self._series_limits = (
+                replace(_configured_limits, ttl_seconds=DEFAULT_PUSHED_ONLY_GAUGE_TTL_SECONDS)
+                if _export_mode == "otlp"
+                and _configured_limits.max_series is not None
+                and _configured_limits.ttl_seconds is None
+                else _configured_limits
+            )
 
-            # Create metric factory functions
-            self._counter_factory = self._create_metric_factory(Counter)
-            self._gauge_factory = self._create_metric_factory(Gauge, shares_overflow_series=False)
-            self._histogram_factory = self._create_metric_factory(Histogram)
+            if _export_mode == "prometheus":
+                self._counter_factory = self._create_metric_factory(Counter)
+                self._gauge_factory = self._create_metric_factory(Gauge, shares_overflow_series=False)
+                self._histogram_factory = self._create_metric_factory(Histogram)
+                self.otlp_metrics_pusher: OtlpMetricsPusher | None = None
+            else:
+                # Imported here because it imports prometheus_client, which the proxy must start without and
+                # which fixes its single or multi-process mode when first imported
+                from litellm.integrations.prometheus_helpers.otlp_push_metrics import (
+                    OtlpMetricsPusher,
+                    PushedSeriesStore,
+                    build_otlp_metric_exporter,
+                    push_interval_seconds,
+                    pushed_metric_classes,
+                )
+                from litellm.integrations.prometheus_helpers.otlp_registry_metrics import RegistryMetricsReader
+
+                _keeps_prometheus: Final = _export_mode == "both"
+                _configured_gauge_ttl: Final = _positive_or_ignored(
+                    "prometheus_metrics_ttl_seconds", litellm.prometheus_metrics_ttl_seconds, _POSITIVE_SERIES_TTL
+                )
+                _push_store: Final = PushedSeriesStore(
+                    gauge_ttl_seconds=_configured_gauge_ttl
+                    if _configured_gauge_ttl is not None or _keeps_prometheus
+                    else DEFAULT_PUSHED_ONLY_GAUGE_TTL_SECONDS
+                )
+                _pushed: Final = pushed_metric_classes(_push_store, keeps_prometheus=_keeps_prometheus)
+                # A pushed-only counter or histogram series lasts one push window, so no TTL may drop it unsent
+                _windowed_limits: Final = (
+                    self._series_limits if _keeps_prometheus else replace(self._series_limits, ttl_seconds=None)
+                )
+                self._counter_factory = self._create_metric_factory(_pushed.counter, limits=_windowed_limits)
+                self._gauge_factory = self._create_metric_factory(_pushed.gauge, shares_overflow_series=False)
+                self._histogram_factory = self._create_metric_factory(_pushed.histogram, limits=_windowed_limits)
+                if not _keeps_prometheus and isinstance(self._series_cap_tracker, BoundedPrometheusSeriesTracker):
+                    # Every push empties the counters and histograms, so the series cap counts one push window
+                    _windowed_tracker: Final = self._series_cap_tracker
+                    _push_store.call_after_drain(
+                        lambda: _windowed_tracker.forget_metrics(
+                            _push_store.windowed_metric_names(), admitted_before=_push_store.window_started_monotonic()
+                        )
+                    )
+                    # A gauge the push expired gives its slot back now, not at the tracker's next idle check
+                    _gauge_ttl: Final = _push_store.gauge_ttl_seconds
+                    if _gauge_ttl is not None:
+                        _push_store.call_after_drain(
+                            lambda: _windowed_tracker.forget_expired(_push_store.expired_gauge_labels(), _gauge_ttl)
+                        )
+                self.otlp_metrics_pusher = OtlpMetricsPusher(
+                    store=_push_store,
+                    exporter=otlp_metric_exporter or build_otlp_metric_exporter(),
+                    interval_seconds=push_interval_seconds(os.environ),
+                    read_registry_metrics=RegistryMetricsReader(
+                        registry=REGISTRY, not_read=lambda: _push_store.metrics.keys() | self.exclude_metrics
+                    ).read,
+                )
+                self.otlp_metrics_pusher.start()
 
             self.litellm_proxy_failed_requests_metric = self._counter_factory(
                 name="litellm_proxy_failed_requests_metric",
@@ -980,7 +1213,7 @@ class PrometheusLogger(CustomLogger):
 
             self.litellm_overhead_latency_metric = self._histogram_factory(
                 "litellm_overhead_latency_metric",
-                "Latency overhead (milliseconds) added by LiteLLM processing",
+                "Latency overhead (seconds) added by LiteLLM processing",
                 labelnames=self.get_labels_for_metric("litellm_overhead_latency_metric"),
                 buckets=self.latency_buckets,
             )
@@ -1020,6 +1253,12 @@ class PrometheusLogger(CustomLogger):
                 "litellm_guardrail_requests_total",
                 "Total number of guardrail invocations",
                 labelnames=["guardrail_name", "status", "hook_type"],
+            )
+
+            self.litellm_guardrail_actions_total = self._counter_factory(
+                "litellm_guardrail_actions_total",
+                "Total number of guardrail actions taken",
+                labelnames=list(self._guardrail_action_labelnames),
             )
             # llm api provider budget metrics
             self.litellm_provider_remaining_budget_metric = self._gauge_factory(
@@ -1078,33 +1317,33 @@ class PrometheusLogger(CustomLogger):
                 labelnames=self.get_labels_for_metric("litellm_deployment_latency_per_output_token"),
             )
 
-            self.litellm_deployment_successful_fallbacks: _MetricLike = self._counter_factory(
+            self.litellm_deployment_successful_fallbacks: _MetricLike[PrometheusCounter] = self._counter_factory(
                 "litellm_deployment_successful_fallbacks",
                 "LLM Deployment Analytics - Number of successful fallback requests from primary model -> fallback model",
                 labelnames=self.get_labels_for_metric("litellm_deployment_successful_fallbacks"),
             )
 
-            self.litellm_deployment_failed_fallbacks: _MetricLike = self._counter_factory(
+            self.litellm_deployment_failed_fallbacks: _MetricLike[PrometheusCounter] = self._counter_factory(
                 "litellm_deployment_failed_fallbacks",
                 "LLM Deployment Analytics - Number of failed fallback requests from primary model -> fallback model",
                 labelnames=self.get_labels_for_metric("litellm_deployment_failed_fallbacks"),
             )
 
-            self.litellm_dynamic_limiter_share_tokens: _MetricLike = self._gauge_factory(
+            self.litellm_dynamic_limiter_share_tokens: _MetricLike[Gauge] = self._gauge_factory(
                 "litellm_dynamic_limiter_share_tokens",
                 "Dynamic rate limiter: the team's share of the model's TPM, as of the team's last settled request",
                 labelnames=self.get_labels_for_metric("litellm_dynamic_limiter_share_tokens"),
                 multiprocess_mode="livemostrecent",
             )
 
-            self.litellm_dynamic_limiter_borrowed_tokens: _MetricLike = self._gauge_factory(
+            self.litellm_dynamic_limiter_borrowed_tokens: _MetricLike[Gauge] = self._gauge_factory(
                 "litellm_dynamic_limiter_borrowed_tokens",
                 "Dynamic rate limiter: tokens the team has used above its share this window, 0 while under its share",
                 labelnames=self.get_labels_for_metric("litellm_dynamic_limiter_borrowed_tokens"),
                 multiprocess_mode="livemostrecent",
             )
 
-            self.litellm_dynamic_limiter_throttled_total: _MetricLike = self._counter_factory(
+            self.litellm_dynamic_limiter_throttled_total: _MetricLike[PrometheusCounter] = self._counter_factory(
                 "litellm_dynamic_limiter_throttled_total",
                 "Dynamic rate limiter: requests refused per team, model and reason, "
                 "the reason being the value of the response's rate_limited_by header",
@@ -1134,7 +1373,8 @@ class PrometheusLogger(CustomLogger):
                 name="litellm_zero_cost_requests_total",
                 documentation=(
                     "Requests that carried usage but were logged at $0 on a model whose pricing entry "
-                    "has a non-zero rate, by reason (missing_pricing_key, pricing_not_applied, cost_calculation_error)"
+                    "has a non-zero rate, or on a Bedrock ARN that names no priced model, by reason "
+                    "(missing_pricing_key, pricing_not_applied, cost_calculation_error, unpriced_bedrock_arn)"
                 ),
                 labelnames=self.get_labels_for_metric("litellm_zero_cost_requests_total"),
             )
@@ -1302,8 +1542,8 @@ class PrometheusLogger(CustomLogger):
         verbose_logger.debug("prometheus config: %s", config)
 
         # Parse and validate all configuration groups
-        parsed_configs: Final = []
-        self.enabled_metrics = set()
+        parsed_configs: Final = list[PrometheusMetricsConfig]()
+        self.enabled_metrics = set[str]()
 
         for group_config in config:
             if isinstance(group_config, dict):
@@ -1367,10 +1607,10 @@ class PrometheusLogger(CustomLogger):
         )
         return builtin_labels | _NON_ENUM_METRIC_LABELS | custom_metadata_labels | custom_tag_labels
 
-    def _validate_all_configurations(self, parsed_configs: list) -> ValidationResults:
+    def _validate_all_configurations(self, parsed_configs: Sequence[PrometheusMetricsConfig]) -> ValidationResults:
         """Validate all metric configurations and return collected errors"""
-        metric_errors: Final = []
-        label_errors: Final = []
+        metric_errors: Final = list[MetricValidationError]()
+        label_errors: Final = list[LabelValidationError]()
 
         for config in parsed_configs:
             for metric_name in config.metrics:
@@ -1417,9 +1657,9 @@ class PrometheusLogger(CustomLogger):
             )
         return None
 
-    def _build_label_filters(self, parsed_configs: list) -> dict[str, list[str]]:
+    def _build_label_filters(self, parsed_configs: Sequence[PrometheusMetricsConfig]) -> dict[str, list[str]]:
         """Build label filters from validated configurations"""
-        label_filters: Final = {}
+        label_filters: Final = dict[str, list[str]]()
 
         for config in parsed_configs:
             for metric_name in config.metrics:
@@ -1590,10 +1830,20 @@ class PrometheusLogger(CustomLogger):
 
         return metric_name in self.enabled_metrics
 
-    def _create_metric_factory(self, metric_class, shares_overflow_series: bool = True):
-        """Create a factory function that returns either a real metric or a no-op metric"""
+    async def async_close_proxy(self) -> None:
+        if self.otlp_metrics_pusher is not None:
+            await asyncio.to_thread(self.otlp_metrics_pusher.stop)
 
-        def factory(*args, **kwargs):
+    def _create_metric_factory(
+        self,
+        metric_class: Callable[..., _MetricT],
+        shares_overflow_series: bool = True,
+        limits: PrometheusSeriesLimits | None = None,
+    ) -> Callable[..., NoOpMetric | _MetricT | _LabeledMetric[_MetricT]]:
+        """Create a factory function that returns either a real metric or a no-op metric"""
+        series_limits: Final = self._series_limits if limits is None else limits
+
+        def factory(*args: object, **kwargs) -> NoOpMetric | _MetricT | _LabeledMetric[_MetricT]:
             # Extract metric name from the first argument or 'name' keyword argument
             metric_name: Final = str(args[0] if args else kwargs.get("name", ""))
 
@@ -1602,7 +1852,7 @@ class PrometheusLogger(CustomLogger):
 
             original_labelnames: Final = tuple(kwargs.get("labelnames") or ())
             kept: Final = tuple(name for name in original_labelnames if name not in self.exclude_labels)
-            if not original_labelnames or (kept == original_labelnames and not self._series_limits.enabled):
+            if not original_labelnames or (kept == original_labelnames and not series_limits.enabled):
                 return metric_class(*args, **kwargs)
 
             return _LabeledMetric(
@@ -1611,7 +1861,7 @@ class PrometheusLogger(CustomLogger):
                 original_labelnames=original_labelnames,
                 excluded_labels=self.exclude_labels,
                 tracker=self._series_cap_tracker,
-                limits=self._series_limits,
+                limits=series_limits,
                 shares_overflow_series=shares_overflow_series,
             )
 
@@ -1670,19 +1920,45 @@ class PrometheusLogger(CustomLogger):
         return resolved_labels
 
     @staticmethod
-    def _guardrail_is_additive(info: StandardLoggingGuardrailInformation) -> bool:
+    def _guardrail_mode_values(info: StandardLoggingGuardrailInformation) -> frozenset[str]:
         mode: Final = info.get("guardrail_mode")
         modes: Final = mode if isinstance(mode, list) else [mode]
-        mode_values: Final = frozenset(
-            m.value if isinstance(m, GuardrailEventHooks) else m for m in modes if isinstance(m, str)
-        )
+        return frozenset(m.value if isinstance(m, GuardrailEventHooks) else m for m in modes if isinstance(m, str))
+
+    @staticmethod
+    def _guardrail_is_additive(info: StandardLoggingGuardrailInformation) -> bool:
+        mode_values: Final = PrometheusLogger._guardrail_mode_values(info)
         return bool(mode_values) and mode_values <= PrometheusLogger._ADDITIVE_GUARDRAIL_MODES
 
     @staticmethod
-    def _get_guardrail_overhead_seconds(
+    def _guardrail_started_at(info: Mapping[str, object]) -> float | None:
+        started_at: Final = info.get("start_time")
+        return started_at if isinstance(started_at, (int, float)) else None
+
+    @staticmethod
+    def _guardrail_span(info: Mapping[str, object]) -> tuple[float, float] | None:
+        started_at: Final = PrometheusLogger._guardrail_started_at(info)
+        ended_at: Final = info.get("end_time")
+        if started_at is None or not isinstance(ended_at, (int, float)):
+            return None
+        return (started_at, ended_at)
+
+    @staticmethod
+    def _guardrail_ran_before_llm_call(
+        info: StandardLoggingGuardrailInformation, llm_call_started_at: float | None
+    ) -> bool:
+        """A guardrail configured for both pre_call and post_call logs both modes on
+        each run, so its start time decides which side of the LLM call it ran on."""
+        started_at: Final = PrometheusLogger._guardrail_started_at(info)
+        if started_at is not None and llm_call_started_at is not None:
+            return started_at < llm_call_started_at
+        return PrometheusLogger._guardrail_mode_values(info) == frozenset((GuardrailEventHooks.pre_call.value,))
+
+    @staticmethod
+    def _additive_guardrail_entries(
         standard_logging_payload: StandardLoggingPayload,
-    ) -> float:
-        """Seconds of additive guardrail time (pre/post-call only) on the payload.
+    ) -> tuple[StandardLoggingGuardrailInformation, ...]:
+        """Pre/post-call guardrail runs on the payload.
 
         during_call guardrails run concurrently with the LLM call, so their
         wall-clock overlaps the provider call and is not additive overhead;
@@ -1699,9 +1975,57 @@ class PrometheusLogger(CustomLogger):
             if isinstance(guardrail_information, dict)
             else guardrail_information or []
         )
+        return tuple(info for info in entries if PrometheusLogger._guardrail_is_additive(info))
+
+    @staticmethod
+    def _guardrail_seconds(entries: Iterable[StandardLoggingGuardrailInformation]) -> float:
+        return sum((float(info.get("duration") or 0.0) for info in entries), 0.0)
+
+    @staticmethod
+    def _get_guardrail_overhead_seconds(
+        standard_logging_payload: StandardLoggingPayload,
+        overhead_starts_at_proxy_receive: bool = False,
+        llm_call_started_at: float | None = None,
+    ) -> float:
+        """Seconds of additive guardrail time (pre/post-call only) on the payload.
+
+        An overhead that starts at proxy receive time already spans the guardrails
+        that ran before the LLM call, so those are left out.
+        """
+        return PrometheusLogger._guardrail_seconds(
+            info
+            for info in PrometheusLogger._additive_guardrail_entries(standard_logging_payload)
+            if not (
+                overhead_starts_at_proxy_receive
+                and PrometheusLogger._guardrail_ran_before_llm_call(info, llm_call_started_at)
+            )
+        )
+
+    @staticmethod
+    def _get_pre_call_guardrail_seconds(
+        standard_logging_payload: StandardLoggingPayload,
+        llm_call_started_at: float | None = None,
+    ) -> float:
+        """Seconds of guardrail time that an overhead starting at proxy receive time spans.
+
+        Guardrails with run_in_parallel overlap, so timed runs count their combined
+        wall-clock once; a run without both timestamps falls back to its duration.
+        """
+        entries: Final = tuple(
+            info
+            for info in PrometheusLogger._additive_guardrail_entries(standard_logging_payload)
+            if PrometheusLogger._guardrail_ran_before_llm_call(info, llm_call_started_at)
+        )
+        spans: Final = sorted(span for info in entries if (span := PrometheusLogger._guardrail_span(info)) is not None)
+        covered_until: Final = accumulate((ended_at for _, ended_at in spans), max, initial=-math.inf)
         return sum(
-            (float(info.get("duration") or 0.0) for info in entries if PrometheusLogger._guardrail_is_additive(info)),
+            (
+                max(ended_at - max(started_at, covered), 0.0)
+                for (started_at, ended_at), covered in zip(spans, covered_until)
+            ),
             0.0,
+        ) + PrometheusLogger._guardrail_seconds(
+            info for info in entries if PrometheusLogger._guardrail_span(info) is None
         )
 
     def _set_overhead_with_guardrails_metric(
@@ -1709,6 +2033,8 @@ class PrometheusLogger(CustomLogger):
         standard_logging_payload: StandardLoggingPayload,
         enum_values: UserAPIKeyLabelValues,
         label_context: PrometheusLabelFactoryContext | None = None,
+        overhead_starts_at_proxy_receive: bool = False,
+        llm_call_started_at: float | None = None,
     ) -> None:
         """Record litellm_overhead_with_guardrails_latency_metric (seconds): SDK overhead +
         pre/post-call guardrail time. Recorded outside the SDK-overhead gate so
@@ -1716,7 +2042,11 @@ class PrometheusLogger(CustomLogger):
         is 0 or absent.
         """
         litellm_overhead_time_ms: Final = standard_logging_payload["hidden_params"].get("litellm_overhead_time_ms")
-        guardrail_overhead_seconds: Final = self._get_guardrail_overhead_seconds(standard_logging_payload)
+        guardrail_overhead_seconds: Final = self._get_guardrail_overhead_seconds(
+            standard_logging_payload,
+            overhead_starts_at_proxy_receive=overhead_starts_at_proxy_receive and litellm_overhead_time_ms is not None,
+            llm_call_started_at=llm_call_started_at,
+        )
         if litellm_overhead_time_ms is None and guardrail_overhead_seconds <= 0:
             return
         labels: Final = prometheus_label_factory(
@@ -1732,7 +2062,7 @@ class PrometheusLogger(CustomLogger):
 
     def _track_end_user_metric_series(
         self,
-        metric: Any,
+        metric: object,
         metric_name: DEFINED_PROMETHEUS_METRICS,
         labels: Mapping[str, str | None],
     ) -> None:
@@ -1766,7 +2096,7 @@ class PrometheusLogger(CustomLogger):
 
     def _inc_labeled_counter(
         self,
-        counter: Any,
+        counter: _MetricLike[PrometheusCounter],
         metric_name: DEFINED_PROMETHEUS_METRICS,
         enum_values: UserAPIKeyLabelValues,
         label_context: PrometheusLabelFactoryContext | None = None,
@@ -1780,24 +2110,33 @@ class PrometheusLogger(CustomLogger):
         counter.labels(**_labels).inc(amount)
         self._track_end_user_metric_series(counter, metric_name, _labels)
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ):
         # Define prometheus client
         verbose_logger.debug(
             "prometheus Logging - Enters success logging function (kwargs keys: %s)",
-            list(kwargs.keys()) if isinstance(kwargs, dict) else type(kwargs).__name__,
+            list(kwargs.keys()) if _is_dict(kwargs) else type(kwargs).__name__,
         )
 
         # unpack kwargs
-        standard_logging_payload: Final[StandardLoggingPayload | None] = kwargs.get("standard_logging_object")
+        standard_logging_object: Final = kwargs.get("standard_logging_object")
 
-        if standard_logging_payload is None or not isinstance(standard_logging_payload, dict):
-            raise ValueError(f"standard_logging_object is required, got={standard_logging_payload}")
+        if standard_logging_object is None and _success_has_no_payload_by_design(kwargs, response_obj):
+            verbose_logger.debug(
+                "prometheus Logging - skipping a success event with no standard logging payload, call_type=%s",
+                kwargs.get("call_type"),
+            )
+            return
+        if not _is_dict(standard_logging_object):
+            raise ValueError(f"standard_logging_object is required, got={standard_logging_object}")
+        standard_logging_payload: Final = require_attributes(standard_logging_object, StandardLoggingPayload, "get")
 
         if self._should_skip_metrics_for_invalid_key(kwargs=kwargs, standard_logging_payload=standard_logging_payload):
             return
 
-        model: Final = kwargs.get("model", "")
-        litellm_params: Final = kwargs.get("litellm_params", {}) or {}
+        logged_model: Final = kwargs.get("model", "")
+        litellm_params: Final = require_attributes(kwargs.get("litellm_params", {}) or {}, dict[str, object], "get")
         _metadata: Final = litellm_params.get("metadata") or {}
         get_end_user_id_for_cost_tracking: Final = get_cached_end_user_id_for_cost_tracking()
 
@@ -1811,17 +2150,16 @@ class PrometheusLogger(CustomLogger):
         user_api_key_org_alias: Final = standard_logging_payload["metadata"].get("user_api_key_org_alias")
         output_tokens: Final = standard_logging_payload["completion_tokens"]
         tokens_used: Final = standard_logging_payload["total_tokens"]
-        response_cost: Final = standard_logging_payload["response_cost"]
+        response_cost: Final = await _cost_counted_once_per_batch(
+            kwargs, response_obj, standard_logging_payload["response_cost"]
+        )
         combined_metadata: Final = _get_combined_custom_metadata_from_standard_logging_payload(
             standard_logging_payload=standard_logging_payload
         )
-        if standard_logging_payload is not None and isinstance(standard_logging_payload, dict):
-            _tags = standard_logging_payload["request_tags"]
-        else:
-            _tags = []
+        _tags: Final = standard_logging_payload["request_tags"]
 
         print_verbose(
-            f"inside track_prometheus_metrics, model {model}, response_cost {response_cost}, tokens_used {tokens_used}, end_user_id {end_user_id}, user_api_key {user_api_key}"
+            f"inside track_prometheus_metrics, model {logged_model}, response_cost {response_cost}, tokens_used {tokens_used}, end_user_id {end_user_id}, user_api_key {user_api_key}"
         )
 
         enum_values: Final = UserAPIKeyLabelValues(
@@ -1839,8 +2177,8 @@ class PrometheusLogger(CustomLogger):
             user=user_id,
             user_email=standard_logging_payload["metadata"]["user_api_key_user_email"],
             status_code="200",
-            model=model,
-            litellm_model_name=model,
+            model=logged_model,
+            litellm_model_name=logged_model,
             tags=_tags,
             model_id=standard_logging_payload["model_id"],
             api_base=standard_logging_payload["api_base"],
@@ -1861,6 +2199,16 @@ class PrometheusLogger(CustomLogger):
             user_api_key = hash_token(user_api_key)
 
         label_context: Final = PrometheusLabelFactoryContext(enum_values)  # amortized per request.
+        gauge_enum_values: Final = replace(
+            enum_values,
+            custom_metadata_labels=get_custom_labels_from_metadata(
+                metadata=_get_combined_custom_metadata_from_standard_logging_payload(
+                    standard_logging_payload=standard_logging_payload, include_router_record=False
+                )
+            ),
+        )
+        gauge_label_context: Final = PrometheusLabelFactoryContext(gauge_enum_values)
+        model: Final = enum_values.model
 
         # increment total LLM requests and spend metric
         self._increment_top_level_request_and_spend_metrics(
@@ -1922,7 +2270,7 @@ class PrometheusLogger(CustomLogger):
 
         self._set_v3_rate_limit_allowed_and_used_metrics(
             standard_logging_payload=standard_logging_payload,  # pyright: ignore[reportArgumentType]  # isinstance(dict) above narrows the TypedDict to dict[Unknown, Unknown]
-            enum_values=enum_values,
+            enum_values=gauge_enum_values,
         )
 
         # set latency metrics
@@ -1953,6 +2301,7 @@ class PrometheusLogger(CustomLogger):
             enum_values,
             output_tokens,
             label_context=label_context,
+            gauge_label_context=gauge_label_context,
         )
 
         # Provider-agnostic fallback: providers like Bedrock and Vertex don't return
@@ -1962,8 +2311,8 @@ class PrometheusLogger(CustomLogger):
         # the same metric is populated for any provider.
         await self._async_set_router_remaining_metrics(
             standard_logging_payload=standard_logging_payload,
-            enum_values=enum_values,
-            label_context=label_context,
+            enum_values=gauge_enum_values,
+            label_context=gauge_label_context,
         )
 
         # cache metrics
@@ -2087,13 +2436,20 @@ class PrometheusLogger(CustomLogger):
         prompt_details: Final = usage_object.get("prompt_tokens_details") or {}
         completion_details: Final = usage_object.get("completion_tokens_details") or {}
 
-        cache_creation_detail_tokens: Final = PrometheusLogger._resolve_cache_write_tokens(prompt_details)
+        is_response_cache_hit: Final = standard_logging_payload.get("cache_hit") is True
+        cache_creation_detail_tokens: Final = (
+            None if is_response_cache_hit else PrometheusLogger._resolve_cache_write_tokens(prompt_details)
+        )
 
-        detail_metrics: Final[list[tuple[_MetricLike, DEFINED_PROMETHEUS_METRICS, object]]] = [
+        detail_metrics: Final[list[tuple[_MetricLike[PrometheusCounter], DEFINED_PROMETHEUS_METRICS, object]]] = [
             (
                 self.litellm_input_cached_tokens_metric,
                 "litellm_input_cached_tokens_metric",
-                (prompt_details.get("cached_tokens") if isinstance(prompt_details, dict) else None),
+                (
+                    prompt_details.get("cached_tokens")
+                    if isinstance(prompt_details, dict) and not is_response_cache_hit
+                    else None
+                ),
             ),
             (
                 self.litellm_input_cache_creation_tokens_metric,
@@ -2142,7 +2498,7 @@ class PrometheusLogger(CustomLogger):
         if not isinstance(usage_object, dict):
             return
 
-        media_metrics: Final[list[tuple[_MetricLike, DEFINED_PROMETHEUS_METRICS, object]]] = [
+        media_metrics: Final[list[tuple[_MetricLike[PrometheusCounter], DEFINED_PROMETHEUS_METRICS, object]]] = [
             (
                 self.litellm_video_duration_seconds_metric,
                 "litellm_video_duration_seconds_metric",
@@ -2164,7 +2520,7 @@ class PrometheusLogger(CustomLogger):
 
     def _inc_sparse_usage_counters(
         self,
-        counters_with_values: Sequence[tuple[_MetricLike, DEFINED_PROMETHEUS_METRICS, object]],
+        counters_with_values: Sequence[tuple[_MetricLike[PrometheusCounter], DEFINED_PROMETHEUS_METRICS, object]],
         enum_values: UserAPIKeyLabelValues,
         label_context: PrometheusLabelFactoryContext | None = None,
     ) -> None:
@@ -2226,6 +2582,7 @@ class PrometheusLogger(CustomLogger):
                     label_context=label_context,
                     amount=float(total_tokens),
                 )
+            return
         else:
             # cache_hit is False - increment cache misses counter
             PrometheusLogger._inc_labeled_counter(
@@ -2236,7 +2593,6 @@ class PrometheusLogger(CustomLogger):
                 label_context=label_context,
             )
 
-        # Provider prompt caching metrics are independent of LiteLLM cache_hit.
         usage_obj: Final = (standard_logging_payload.get("metadata", {}) or {}).get("usage_object")
         if isinstance(usage_obj, dict):
             (
@@ -2502,7 +2858,7 @@ class PrometheusLogger(CustomLogger):
         reason_label: Final = (
             MappingProxyType({ZERO_COST_REASON_LABEL: zero_cost_diagnostic["reason"]})
             if ZERO_COST_REASON_LABEL in supported_labels
-            else MappingProxyType({})
+            else MappingProxyType[str, str]({})
         )
         labels: Final = MappingProxyType(
             {
@@ -2715,8 +3071,8 @@ class PrometheusLogger(CustomLogger):
         self,
         user_api_key: str | None,
         user_api_key_alias: str | None,
-        kwargs: dict,
-        metadata: dict,
+        kwargs: dict[str, object],
+        metadata: object,
         model_id: str | None = None,
     ):
         from litellm.proxy.common_utils.callback_utils import (
@@ -2728,19 +3084,19 @@ class PrometheusLogger(CustomLogger):
         model_group: Final = get_model_group_from_litellm_kwargs(kwargs)
         remaining_requests_variable_name: Final = f"litellm-key-remaining-requests-{model_group}"
         remaining_tokens_variable_name: Final = f"litellm-key-remaining-tokens-{model_group}"
-        standard_logging_payload: Final[StandardLoggingPayload | None] = kwargs.get("standard_logging_object")
+        standard_logging_object: Final = kwargs.get("standard_logging_object")
 
-        remaining_requests = metadata.get(remaining_requests_variable_name)
+        remaining_requests = require_get(metadata).get(remaining_requests_variable_name)
         if remaining_requests is None:
             remaining_requests = self._get_remaining_from_v3_rate_limit_headers(
-                standard_logging_payload=standard_logging_payload, rate_limit_type="requests"
+                standard_logging_payload=_logged_payload_or_none(standard_logging_object), rate_limit_type="requests"
             )
         if remaining_requests is None:
             remaining_requests = sys.maxsize
-        remaining_tokens = metadata.get(remaining_tokens_variable_name)
+        remaining_tokens = require_get(metadata).get(remaining_tokens_variable_name)
         if remaining_tokens is None:
             remaining_tokens = self._get_remaining_from_v3_rate_limit_headers(
-                standard_logging_payload=standard_logging_payload, rate_limit_type="tokens"
+                standard_logging_payload=_logged_payload_or_none(standard_logging_object), rate_limit_type="tokens"
             )
         if remaining_tokens is None:
             remaining_tokens = sys.maxsize
@@ -2752,7 +3108,7 @@ class PrometheusLogger(CustomLogger):
             model_id=model_id,
             custom_metadata_labels=get_custom_labels_from_metadata(
                 metadata=_get_combined_custom_metadata_from_standard_logging_payload(
-                    standard_logging_payload=kwargs.get("standard_logging_object")
+                    standard_logging_payload=kwargs.get("standard_logging_object"), include_router_record=False
                 )
             ),
         )
@@ -2762,14 +3118,16 @@ class PrometheusLogger(CustomLogger):
             enum_values=enum_values,
             label_context=label_context,
         )
-        self.litellm_remaining_api_key_requests_for_model.labels(**requests_labels).set(remaining_requests)
+        _set_gauge_value(
+            self.litellm_remaining_api_key_requests_for_model.labels(**requests_labels), remaining_requests
+        )
 
         tokens_labels: Final = prometheus_label_factory(
             supported_enum_labels=self.get_labels_for_metric("litellm_remaining_api_key_tokens_for_model"),
             enum_values=enum_values,
             label_context=label_context,
         )
-        self.litellm_remaining_api_key_tokens_for_model.labels(**tokens_labels).set(remaining_tokens)
+        _set_gauge_value(self.litellm_remaining_api_key_tokens_for_model.labels(**tokens_labels), remaining_tokens)
 
     @staticmethod
     def _get_input_sequence_length(
@@ -2913,23 +3271,37 @@ class PrometheusLogger(CustomLogger):
                 _labels,
             )
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    def logs_failed_attempt(self, exception: BaseException) -> bool:
+        return is_answer_without_an_image(exception)
+
+    async def async_log_failed_attempt(
+        self,
+        kwargs: Mapping[str, object],
+        start_time: datetime | float | None,
+        end_time: datetime | float | None,
+    ) -> None:
+        self.set_llm_deployment_failure_metrics(dict(kwargs))
+
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
         verbose_logger.debug(
             "prometheus Logging - Enters failure logging function (kwargs keys: %s)",
-            list(kwargs.keys()) if isinstance(kwargs, dict) else type(kwargs).__name__,
+            list(kwargs.keys()) if _is_dict(kwargs) else type(kwargs).__name__,
         )
 
-        standard_logging_payload: Final[StandardLoggingPayload] = kwargs.get("standard_logging_object", {})
+        standard_logging_object: Final = kwargs.get("standard_logging_object", {})
 
-        if self._should_skip_metrics_for_invalid_key(kwargs=kwargs, standard_logging_payload=standard_logging_payload):
+        if self._should_skip_metrics_for_invalid_key(kwargs=kwargs, standard_logging_payload=standard_logging_object):
             return
 
         model: Final = kwargs.get("model", "")
 
-        litellm_params: Final = kwargs.get("litellm_params", {}) or {}
+        litellm_params: Final = require_attributes(kwargs.get("litellm_params", {}) or {}, dict[str, object], "get")
         get_end_user_id_for_cost_tracking: Final = get_cached_end_user_id_for_cost_tracking()
 
         end_user_id: Final = get_end_user_id_for_cost_tracking(litellm_params, service_type="prometheus")
+        standard_logging_payload: Final = _subscriptable_payload(standard_logging_object)
         user_id: Final = standard_logging_payload["metadata"]["user_api_key_user_id"]
         user_api_key: Final = standard_logging_payload["metadata"]["user_api_key_hash"]
         user_api_key_alias: Final = standard_logging_payload["metadata"]["user_api_key_alias"]
@@ -2937,6 +3309,7 @@ class PrometheusLogger(CustomLogger):
         user_api_team_alias: Final = standard_logging_payload["metadata"]["user_api_key_team_alias"]
         user_api_key_org_id: Final = standard_logging_payload["metadata"].get("user_api_key_org_id")
 
+        project_id, project_alias = _failed_request_project(standard_logging_payload["metadata"])
         try:
             enum_values: Final = UserAPIKeyLabelValues(
                 end_user=end_user_id,
@@ -2945,6 +3318,8 @@ class PrometheusLogger(CustomLogger):
                 model=model,
                 team=user_api_team,
                 team_alias=user_api_team_alias,
+                project_id=project_id,
+                project_alias=project_alias,
                 user=user_id,
                 model_id=standard_logging_payload.get("model_id", ""),
                 requested_model=standard_logging_payload.get("model_group"),
@@ -2955,6 +3330,8 @@ class PrometheusLogger(CustomLogger):
                     )
                 ),
             )
+            if is_tool_error_answered_to_model(kwargs.get("exception")):
+                self._increment_mcp_tool_call_metrics(standard_logging_payload, enum_values, 0)
             PrometheusLogger._inc_labeled_counter(
                 self,
                 self.litellm_llm_api_failed_requests_metric,
@@ -2994,7 +3371,7 @@ class PrometheusLogger(CustomLogger):
 
     def _extract_status_code(
         self,
-        kwargs: dict | None = None,
+        kwargs: Mapping[str, object] | None = None,
         enum_values: UserAPIKeyLabelValues | None = None,
         exception: Exception | None = None,
     ) -> int | None:
@@ -3048,7 +3425,7 @@ class PrometheusLogger(CustomLogger):
     def _is_invalid_api_key_request(
         self,
         status_code: int | None,
-        exception: Exception | None = None,
+        exception: object = None,
     ) -> bool:
         """
         Determine if a request has an invalid API key based on status code and exception.
@@ -3086,10 +3463,10 @@ class PrometheusLogger(CustomLogger):
 
     def _should_skip_metrics_for_invalid_key(
         self,
-        kwargs: dict | None = None,
+        kwargs: Mapping[str, object] | None = None,
         user_api_key_dict: UserAPIKeyAuth | None = None,
         enum_values: UserAPIKeyLabelValues | None = None,
-        standard_logging_payload: dict | StandardLoggingPayload | None = None,
+        standard_logging_payload: object = None,
         exception: Exception | None = None,
     ) -> bool:
         """
@@ -3117,19 +3494,18 @@ class PrometheusLogger(CustomLogger):
             exception=exception,
         )
 
-        if exception is None and kwargs:
-            exception = kwargs.get("exception")
+        raised: Final = kwargs.get("exception") if exception is None and kwargs else exception
 
-        if isinstance(exception, openai.APIError) and _is_deployment_failure(
-            exception, _LOGGED_FIELDS.validate_python(kwargs or {})
+        if isinstance(raised, openai.APIError) and _is_deployment_failure(
+            raised, _LOGGED_FIELDS.validate_python(kwargs or {})
         ):
             return False
 
-        if self._is_invalid_api_key_request(status_code, exception=exception):
+        if self._is_invalid_api_key_request(status_code, exception=raised):
             verbose_logger.debug(
                 "Skipping Prometheus metrics for invalid API key request: status_code=%s, exception=%s",
                 status_code,
-                type(exception).__name__ if exception else None,
+                type(raised).__name__ if raised else None,
             )
             return True
 
@@ -3152,7 +3528,7 @@ class PrometheusLogger(CustomLogger):
         return model_group if isinstance(model_group, str) and model_group else requested_model
 
     @staticmethod
-    def _extract_api_provider_from_request_data(request_data: dict) -> str | None:
+    def _extract_api_provider_from_request_data(request_data: Mapping[str, object]) -> str | None:
         """
         Best-effort provider for the client-side failure path.
 
@@ -3168,12 +3544,11 @@ class PrometheusLogger(CustomLogger):
         model. Return ``None`` when it cannot be determined so the label emits
         empty rather than a guess.
         """
-        litellm_params: Final = request_data.get("litellm_params") or {}
-        standard_logging_object: Final = request_data.get("standard_logging_object") or {}
-        resolved_provider: Final = litellm_params.get("custom_llm_provider") or standard_logging_object.get(
-            "custom_llm_provider"
-        )
-        if resolved_provider:
+        litellm_params: Final = _logged_fields(request_data.get("litellm_params"))
+        resolved_provider: Final = litellm_params.get("custom_llm_provider") or _logged_fields(
+            request_data.get("standard_logging_object")
+        ).get("custom_llm_provider")
+        if isinstance(resolved_provider, str) and resolved_provider:
             return resolved_provider
         google_provider: Final = PrometheusLogger._google_pass_through_provider(request_data)
         if google_provider is not None:
@@ -3249,15 +3624,30 @@ class PrometheusLogger(CustomLogger):
                 proxy_server_request=_logged_fields(request_data.get("proxy_server_request")),
             )
             _metadata: Final = _logged_fields(request_data.get("metadata"))
+            standard_logging_payload: Final = _logged_fields(request_data.get("standard_logging_object"))
+            _request_metadata: Final = _logged_fields(
+                request_data.get(get_metadata_variable_name_from_kwargs(request_data))
+            )
             model_id: Final = (
                 _logged_fields(_metadata.get("model_info")).get("id")
                 or _logged_fields(request_data.get("model_info")).get("id")
-                or _logged_fields(request_data.get("standard_logging_object")).get("model_id")
+                or standard_logging_payload.get("model_id")
             )
             rate_limit_category, rate_limit_type = self._extract_rate_limit_labels(original_exception)
             api_provider: Final = self._extract_api_provider_from_request_data(
                 request_data
             ) or self._extract_api_provider_from_exception(original_exception)
+            _model_parameters: Final = _logged_fields(standard_logging_payload.get("model_parameters"))
+            service_tier: Final = normalize_requested_service_tier(
+                request_data.get("service_tier")
+            ) or normalize_requested_service_tier(_model_parameters.get("service_tier"))
+            logged_metadata: Final = (
+                {}
+                if _opted_out_of_logging(request_data)
+                else _get_combined_custom_metadata_from_standard_logging_payload(
+                    standard_logging_payload=dict(standard_logging_payload)
+                )
+            )
             enum_values: Final = UserAPIKeyLabelValues(
                 end_user=user_api_key_dict.end_user_id,
                 user=user_api_key_dict.user_id,
@@ -3268,6 +3658,8 @@ class PrometheusLogger(CustomLogger):
                 api_key_alias=user_api_key_dict.key_alias,
                 team=user_api_key_dict.team_id,
                 team_alias=user_api_key_dict.team_alias,
+                project_id=user_api_key_dict.project_id,
+                project_alias=user_api_key_dict.project_alias,
                 org_id=user_api_key_dict.org_id,
                 org_alias=user_api_key_dict.organization_alias,
                 requested_model=_bounded_requested_model_label(self._failed_request_requested_model(request_data)),
@@ -3278,11 +3670,15 @@ class PrometheusLogger(CustomLogger):
                 rate_limit_type=rate_limit_type,
                 tags=_tags,
                 route=user_api_key_dict.request_route,
-                client_ip=_metadata.get("requester_ip_address"),
-                user_agent=_metadata.get("user_agent"),
+                client_ip=_request_metadata.get("requester_ip_address"),
+                user_agent=_request_metadata.get("user_agent"),
                 model_id=model_id,
                 api_provider=api_provider,
+                service_tier=service_tier,
                 stream=(str(request_data.get("stream")) if litellm.prometheus_emit_stream_label else None),
+                custom_metadata_labels=get_custom_labels_from_metadata(
+                    metadata=without(logged_metadata, "user_api_key_hash") if status_code == 401 else logged_metadata
+                ),
             )
             _label_ctx: Final = PrometheusLabelFactoryContext(enum_values)
             PrometheusLogger._inc_labeled_counter(
@@ -3299,11 +3695,56 @@ class PrometheusLogger(CustomLogger):
                 enum_values,
                 label_context=_label_ctx,
             )
+            self._increment_billed_failure_metrics(request_data, original_exception, user_api_key_dict, enum_values)
 
         except Exception as e:
             verbose_logger.exception("prometheus Layer Error(): Exception occured - %s", e)
 
-    async def async_post_call_success_hook(self, data: dict, user_api_key_dict: UserAPIKeyAuth, response):
+    def _increment_billed_failure_metrics(
+        self,
+        request_data: Mapping[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        enum_values: UserAPIKeyLabelValues,
+    ) -> None:
+        from litellm.proxy.hooks.proxy_track_cost_callback import charged_failure_rows
+
+        if _opted_out_of_logging(request_data):
+            return
+        for row in charged_failure_rows(request_data, original_exception, user_api_key_dict):
+            self._increment_billed_row_metrics(row, enum_values)
+
+    def _increment_billed_row_metrics(self, row: ChargedFailureRow, enum_values: UserAPIKeyLabelValues) -> None:
+        billed_model: Final = row.logged.get("model")
+        provider: Final = row.logged.get("custom_llm_provider")
+        billed_group: Final = row.logged.get("model_group")
+        billed_values: Final = replace(
+            enum_values,
+            model=billed_model.removeprefix(f"{provider}/" if isinstance(provider, str) else "")
+            if isinstance(billed_model, str)
+            else None,
+            requested_model=billed_group if isinstance(billed_group, str) else enum_values.requested_model,
+            model_id=row.served_model_id or enum_values.model_id,
+            api_provider=provider if isinstance(provider, str) and provider else enum_values.api_provider,
+            service_tier=row.service_tier or enum_values.service_tier,
+        )
+        label_context: Final = PrometheusLabelFactoryContext(billed_values)
+
+        def count_billed(
+            counter: _MetricLike[PrometheusCounter], metric_name: DEFINED_PROMETHEUS_METRICS, amount: float
+        ) -> None:
+            PrometheusLogger._inc_labeled_counter(
+                self, counter, metric_name, billed_values, label_context=label_context, amount=amount
+            )
+
+        count_billed(self.litellm_spend_metric, "litellm_spend_metric", row.cost)
+        count_billed(self.litellm_tokens_metric, "litellm_total_tokens_metric", float(row.total_tokens))
+        count_billed(self.litellm_input_tokens_metric, "litellm_input_tokens_metric", float(row.prompt_tokens))
+        count_billed(self.litellm_output_tokens_metric, "litellm_output_tokens_metric", float(row.completion_tokens))
+
+    async def async_post_call_success_hook(
+        self, data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
+    ):
         """
         Proxy level tracking - triggered when the proxy responds with a success response to the client
 
@@ -3312,7 +3753,7 @@ class PrometheusLogger(CustomLogger):
         for all successful requests (both streaming and non-streaming).
         """
 
-    def _safe_get(self, obj: object, key: str, default: object = None) -> Any:
+    def _safe_get(self, obj: object, key: str, default: object = None) -> object:
         """Get value from dict or Pydantic model."""
         if obj is None:
             return default
@@ -3320,7 +3761,7 @@ class PrometheusLogger(CustomLogger):
             return obj.get(key, default)
         return getattr(obj, key, default)
 
-    def _extract_deployment_failure_label_values(self, request_kwargs: dict) -> dict[str, str | None]:
+    def _extract_deployment_failure_label_values(self, request_kwargs: dict) -> _DeploymentFailureLabelValues:
         """
         Extract label values for deployment failure metrics from all available
         sources in request_kwargs. Falls back to litellm_params metadata and
@@ -3357,7 +3798,7 @@ class PrometheusLogger(CustomLogger):
                 return getattr(user_api_key_auth, "key_alias", None)
             return None
 
-        def _get_user_email() -> str | None:
+        def _get_user_email() -> object:
             from_metadata: Final = _metadata.get("user_api_key_user_email")
             if from_metadata is not None:
                 return from_metadata
@@ -3411,7 +3852,7 @@ class PrometheusLogger(CustomLogger):
             "user_agent": _metadata.get("user_agent") or _litellm_params_metadata.get("user_agent"),
         }
 
-    def set_llm_deployment_failure_metrics(self, request_kwargs: dict):
+    def set_llm_deployment_failure_metrics(self, request_kwargs: dict[str, object]):
         """
         Sets Failure metrics when an LLM API call fails
 
@@ -3432,8 +3873,10 @@ class PrometheusLogger(CustomLogger):
         """
         try:
             verbose_logger.debug("setting remaining tokens requests metric")
-            standard_logging_payload: Final[StandardLoggingPayload] = request_kwargs.get("standard_logging_object", {})
-            _litellm_params: Final = request_kwargs.get("litellm_params", {}) or {}
+            standard_logging_payload: Final = require_attributes(
+                request_kwargs.get("standard_logging_object", {}), StandardLoggingPayload, "get"
+            )
+            _litellm_params: Final = require_get(request_kwargs.get("litellm_params", {}) or {})
             litellm_model_name: Final = request_kwargs.get("model", None)
             model_group = standard_logging_payload.get("model_group", None)
             api_base: Final = standard_logging_payload.get("api_base", None)
@@ -3442,18 +3885,18 @@ class PrometheusLogger(CustomLogger):
 
             # Fallback: model_id from litellm_metadata.model_info
             if model_id is None:
-                _model_info: Final = (
-                    (_litellm_params.get("litellm_metadata") or {}).get("model_info")
-                    or (_litellm_params.get("metadata") or {}).get("model_info")
+                _model_info: Final = require_get(
+                    require_get(_litellm_params.get("litellm_metadata") or {}).get("model_info")
+                    or require_get(_litellm_params.get("metadata") or {}).get("model_info")
                     or {}
                 )
                 model_id = _model_info.get("id")
 
             # Fallback: model_group from litellm_metadata
             if model_group is None:
-                model_group = (_litellm_params.get("litellm_metadata") or {}).get("model_group") or (
-                    _litellm_params.get("metadata") or {}
-                ).get("model_group")
+                model_group = require_get(_litellm_params.get("litellm_metadata") or {}).get(
+                    "model_group"
+                ) or require_get(_litellm_params.get("metadata") or {}).get("model_group")
 
             llm_provider: Final = _litellm_params.get("custom_llm_provider", None)
 
@@ -3473,6 +3916,7 @@ class PrometheusLogger(CustomLogger):
             team_alias: Final = fallback_values.get("team_alias") or _metadata.get("user_api_key_team_alias")
             client_ip: Final = fallback_values.get("client_ip") or _metadata.get("requester_ip_address")
             user_agent: Final = fallback_values.get("user_agent") or _metadata.get("user_agent")
+            project_id, project_alias = _failed_request_project(_metadata)
 
             # exception_status: prefer status_code, fallback to exception class for known types
             exception_status = None
@@ -3509,6 +3953,7 @@ class PrometheusLogger(CustomLogger):
                 )
                 label_model_group = _bounded_requested_model_label(model_group, router_originated=True)
 
+            refused_prompt: Final = isinstance(exception, Exception) and is_answer_without_an_image(exception)
             enum_values: Final = UserAPIKeyLabelValues(
                 litellm_model_name=label_litellm_model_name,
                 model_id=label_model_id,
@@ -3523,9 +3968,16 @@ class PrometheusLogger(CustomLogger):
                 user_email=user_email,
                 team=team,
                 team_alias=team_alias,
+                project_id=project_id,
+                project_alias=project_alias,
                 tags=standard_logging_payload.get("request_tags", []),
                 client_ip=client_ip,
                 user_agent=user_agent,
+                custom_metadata_labels=get_custom_labels_from_metadata(
+                    metadata=_get_combined_custom_metadata_from_standard_logging_payload(
+                        standard_logging_payload=dict(standard_logging_payload)
+                    )
+                ),
             )
 
             """
@@ -3534,14 +3986,23 @@ class PrometheusLogger(CustomLogger):
             """
             # Only mark a deployment outage when one was actually picked.
             if deployment_selected:
-                self.set_deployment_partial_outage(
+                self._set_deployment_state_after_failure(
+                    refused_prompt=refused_prompt,
                     litellm_model_name=litellm_model_name or "",
                     model_id=model_id,
                     api_base=api_base,
                     api_provider=llm_provider or "",
                 )
             _deployment_label_ctx: Final = PrometheusLabelFactoryContext(enum_values)
-            if exception is not None:
+            if refused_prompt:
+                PrometheusLogger._inc_labeled_counter(
+                    self,
+                    self.litellm_deployment_success_responses,
+                    "litellm_deployment_success_responses",
+                    enum_values,
+                    label_context=_deployment_label_ctx,
+                )
+            elif exception is not None:
                 PrometheusLogger._inc_labeled_counter(
                     self,
                     self.litellm_deployment_failure_responses,
@@ -3692,11 +4153,12 @@ class PrometheusLogger(CustomLogger):
     def set_llm_deployment_success_metrics(
         self,
         request_kwargs: dict,
-        start_time,
-        end_time,
+        start_time: datetime,
+        end_time: datetime,
         enum_values: UserAPIKeyLabelValues,
         output_tokens: float = 1.0,
         label_context: PrometheusLabelFactoryContext | None = None,
+        gauge_label_context: PrometheusLabelFactoryContext | None = None,
     ):
         try:
             verbose_logger.debug("setting remaining tokens requests metric")
@@ -3738,21 +4200,42 @@ class PrometheusLogger(CustomLogger):
             remaining_requests: Final = _gauge_reading_or_none(additional_headers.get("x_ratelimit_remaining_requests"))
             remaining_tokens: Final = _gauge_reading_or_none(additional_headers.get("x_ratelimit_remaining_tokens"))
 
+            llm_call_started_at: Final = _REQUEST_METADATA_ADAPTER.validate_python(request_kwargs).get(
+                "api_call_start_time"
+            )
+            llm_call_started_at_seconds: Final = (
+                llm_call_started_at.timestamp() if isinstance(llm_call_started_at, datetime) else None
+            )
+            overhead_starts_at_proxy_receive: Final = isinstance(
+                _REQUEST_METADATA_ADAPTER.validate_python(_metadata).get("litellm_received_at"), datetime
+            )
+
             if litellm_overhead_time_ms := standard_logging_payload["hidden_params"].get("litellm_overhead_time_ms"):
+                pre_call_guardrail_seconds: Final = (
+                    self._get_pre_call_guardrail_seconds(standard_logging_payload, llm_call_started_at_seconds)
+                    if overhead_starts_at_proxy_receive
+                    else 0.0
+                )
                 _labels = prometheus_label_factory(
                     supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_overhead_latency_metric"),
                     enum_values=enum_values,
                     label_context=label_context,
                 )
+                overhead_seconds: Final = float(litellm_overhead_time_ms) / 1000
                 self.litellm_overhead_latency_metric.labels(**_labels).observe(
-                    litellm_overhead_time_ms / 1000
-                )  # set as seconds
+                    overhead_seconds - min(pre_call_guardrail_seconds, max(overhead_seconds, 0.0))
+                )
 
             self._set_overhead_with_guardrails_metric(
                 standard_logging_payload=standard_logging_payload,
                 enum_values=enum_values,
                 label_context=label_context,
+                overhead_starts_at_proxy_receive=overhead_starts_at_proxy_receive,
+                llm_call_started_at=llm_call_started_at_seconds,
             )
+
+            gauge_context: Final = gauge_label_context if gauge_label_context is not None else label_context
+            gauge_enum_values: Final = gauge_context.enum_values if gauge_context is not None else enum_values
 
             if remaining_requests is not None:
                 """
@@ -3763,16 +4246,16 @@ class PrometheusLogger(CustomLogger):
                 """
                 _labels = prometheus_label_factory(
                     supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_remaining_requests_metric"),
-                    enum_values=enum_values,
-                    label_context=label_context,
+                    enum_values=gauge_enum_values,
+                    label_context=gauge_context,
                 )
                 self.litellm_remaining_requests_metric.labels(**_labels).set(remaining_requests)
 
             if remaining_tokens is not None:
                 _labels = prometheus_label_factory(
                     supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_remaining_tokens_metric"),
-                    enum_values=enum_values,
-                    label_context=label_context,
+                    enum_values=gauge_enum_values,
+                    label_context=gauge_context,
                 )
                 self.litellm_remaining_tokens_metric.labels(**_labels).set(remaining_tokens)
 
@@ -3802,24 +4285,14 @@ class PrometheusLogger(CustomLogger):
                 label_context=label_context,
             )
 
-            # Track deployment Latency
-            response_ms: Final[timedelta] = end_time - start_time
-            time_to_first_token_response_time: timedelta | None = None
-
-            if request_kwargs.get("stream", None) is not None and request_kwargs["stream"] is True:
-                # only log ttft for streaming request
-                time_to_first_token_response_time = request_kwargs.get("completion_start_time", end_time) - start_time
-
-            # use the metric that is not None
-            # if streaming - use time_to_first_token_response
-            # if not streaming - use response_ms
-            _latency: Final[timedelta] = time_to_first_token_response_time or response_ms
-            _latency_seconds: Final = _latency.total_seconds()
-
-            # latency per output token
-            latency_per_token = None
-            if output_tokens is not None and output_tokens > 0:
-                latency_per_token = _latency_seconds / output_tokens
+            latency_per_token: Final = _latency_per_output_token(
+                is_stream=request_kwargs.get("stream") is True,
+                start_time=start_time,
+                end_time=end_time,
+                completion_start_time=request_kwargs.get("completion_start_time"),
+                output_tokens=output_tokens,
+            )
+            if latency_per_token is not None:
                 _labels = prometheus_label_factory(
                     supported_enum_labels=self.get_labels_for_metric(
                         metric_name="litellm_deployment_latency_per_output_token"
@@ -3876,6 +4349,69 @@ class PrometheusLogger(CustomLogger):
                 ).inc()
         except Exception as e:
             verbose_logger.debug("Error recording guardrail metrics: %s", e)
+
+    @classmethod
+    def _resolve_guardrail_action_labels(cls) -> tuple[str, ...]:
+        import litellm
+
+        raw: Final = litellm.prometheus_guardrail_action_include_labels
+        items: Final = (raw,) if isinstance(raw, str) else raw
+        requested: Final = frozenset(items) if items else frozenset[str]()
+        invalid: Final = sorted(requested - cls._GUARDRAIL_ACTION_OPT_IN_LABELS)
+        if invalid:
+            allowed: Final = sorted(cls._GUARDRAIL_ACTION_OPT_IN_LABELS)
+            verbose_logger.warning(
+                "Ignoring invalid prometheus_guardrail_action_include_labels: %s. Allowed opt-in labels: %s",
+                invalid,
+                allowed,
+            )
+        opt_in: Final = requested & cls._GUARDRAIL_ACTION_OPT_IN_LABELS
+        return tuple(
+            label
+            for label in (
+                "guardrail_name",
+                "action",
+                "pattern_name" if "pattern_name" in opt_in else None,
+                "team_alias",
+                "api_key_alias" if "api_key_alias" in opt_in else None,
+                "hook_type",
+            )
+            if label is not None
+        )
+
+    @property
+    def guardrail_action_metrics_enabled(self) -> bool:
+        return not isinstance(self.litellm_guardrail_actions_total, NoOpMetric)
+
+    @property
+    def guardrail_action_pattern_enabled(self) -> bool:
+        return "pattern_name" in self._guardrail_action_labelnames and "pattern_name" not in self.exclude_labels
+
+    def record_guardrail_action_metrics(
+        self,
+        guardrail_name: str,
+        action: str,
+        patterns: Sequence[str] = (),
+        team_alias: str = "",
+        api_key_alias: str = "",
+        hook_type: str = "",
+    ) -> None:
+        include_api_key: Final = "api_key_alias" in self._guardrail_action_labelnames
+        pattern_label: Final = (
+            ",".join(sorted({p for p in patterns if p})) if self.guardrail_action_pattern_enabled else ""
+        )
+        try:
+            candidate_labels: Final[Mapping[str, str]] = {
+                "guardrail_name": guardrail_name,
+                "action": action,
+                "team_alias": team_alias,
+                "hook_type": hook_type,
+                **({"pattern_name": pattern_label} if "pattern_name" in self._guardrail_action_labelnames else {}),
+                **({"api_key_alias": api_key_alias} if include_api_key else {}),
+            }
+            self.litellm_guardrail_actions_total.labels(**candidate_labels).inc()
+        except (ValueError, TypeError) as e:
+            verbose_logger.debug("Error recording guardrail action metrics: %s", e)
 
     ########################################
     # Managed Batch Metric Recording Methods
@@ -3997,7 +4533,7 @@ class PrometheusLogger(CustomLogger):
             verbose_logger.warning("Error recording check batch cost error metric: %s", e)
 
     @staticmethod
-    def _get_exception_class_name(exception: Exception) -> str:
+    def _get_exception_class_name(exception: object) -> str:
         # Some exception types pin the ``exception_class`` label to a legacy
         # value for back-compat with existing dashboards (e.g. proxy-side 429s
         # keep reporting as "HTTPException"). Honor that opt-in marker before
@@ -4077,8 +4613,9 @@ class PrometheusLogger(CustomLogger):
         standard_metadata: Final[StandardLoggingMetadata] = StandardLoggingPayloadSetup.get_standard_logging_metadata(
             metadata=_metadata
         )
-        _new_model: Final = kwargs.get("model")
+        _new_model: Final = _KWARG_VALUE.validate_python(kwargs.get("model"))
         _tags: Final = cast(list[str], kwargs.get("tags") or [])
+        request_auth: Final = REQUEST_AUTH.get()
 
         enum_values: Final = UserAPIKeyLabelValues(
             requested_model=_bounded_requested_model_label(original_model_group, router_originated=True),
@@ -4087,9 +4624,14 @@ class PrometheusLogger(CustomLogger):
             api_key_alias=standard_metadata["user_api_key_alias"],
             team=standard_metadata["user_api_key_team_id"],
             team_alias=standard_metadata["user_api_key_team_alias"],
+            project_id=request_auth.project_id if request_auth is not None else None,
+            project_alias=request_auth.project_alias if request_auth is not None else None,
             exception_status=str(getattr(original_exception, "status_code", None)),
             exception_class=self._get_exception_class_name(original_exception),
             tags=_tags,
+            custom_metadata_labels=get_custom_labels_from_metadata(
+                metadata=_get_combined_custom_metadata_from_standard_logging_payload({"metadata": standard_metadata})
+            ),
         )
         PrometheusLogger._inc_labeled_counter(
             self,
@@ -4113,13 +4655,14 @@ class PrometheusLogger(CustomLogger):
             original_model_group,
             kwargs,
         )
-        _new_model: Final = kwargs.get("model")
+        _new_model: Final = _KWARG_VALUE.validate_python(kwargs.get("model"))
         _metadata_key: Final = get_metadata_variable_name_from_kwargs(kwargs)
         _metadata: Final = kwargs.get(_metadata_key) or {}
         _tags: Final = cast(list[str], kwargs.get("tags") or [])
         standard_metadata: Final[StandardLoggingMetadata] = StandardLoggingPayloadSetup.get_standard_logging_metadata(
             metadata=_metadata
         )
+        request_auth: Final = REQUEST_AUTH.get()
 
         enum_values: Final = UserAPIKeyLabelValues(
             requested_model=_bounded_requested_model_label(original_model_group, router_originated=True),
@@ -4128,9 +4671,14 @@ class PrometheusLogger(CustomLogger):
             api_key_alias=standard_metadata["user_api_key_alias"],
             team=standard_metadata["user_api_key_team_id"],
             team_alias=standard_metadata["user_api_key_team_alias"],
+            project_id=request_auth.project_id if request_auth is not None else None,
+            project_alias=request_auth.project_alias if request_auth is not None else None,
             exception_status=str(getattr(original_exception, "status_code", None)),
             exception_class=self._get_exception_class_name(original_exception),
             tags=_tags,
+            custom_metadata_labels=get_custom_labels_from_metadata(
+                metadata=_get_combined_custom_metadata_from_standard_logging_payload({"metadata": standard_metadata})
+            ),
         )
 
         PrometheusLogger._inc_labeled_counter(
@@ -4144,10 +4692,10 @@ class PrometheusLogger(CustomLogger):
     def set_litellm_deployment_state(
         self,
         state: int,
-        litellm_model_name: str,
-        model_id: str | None,
-        api_base: str | None,
-        api_provider: str,
+        litellm_model_name: object,
+        model_id: object,
+        api_base: object,
+        api_provider: object,
     ):
         """
         Set the deployment state.
@@ -4166,28 +4714,42 @@ class PrometheusLogger(CustomLogger):
 
     def set_deployment_healthy(
         self,
-        litellm_model_name: str,
-        model_id: str,
-        api_base: str,
-        api_provider: str,
+        litellm_model_name: object,
+        model_id: object,
+        api_base: object,
+        api_provider: object,
     ):
         self.set_litellm_deployment_state(0, litellm_model_name, model_id, api_base, api_provider)
 
+    def _set_deployment_state_after_failure(
+        self,
+        *,
+        refused_prompt: bool,
+        litellm_model_name: object,
+        model_id: object,
+        api_base: object,
+        api_provider: object,
+    ) -> None:
+        set_state: Final = self.set_deployment_healthy if refused_prompt else self.set_deployment_partial_outage
+        set_state(
+            litellm_model_name=litellm_model_name, model_id=model_id, api_base=api_base, api_provider=api_provider
+        )
+
     def set_deployment_partial_outage(
         self,
-        litellm_model_name: str,
-        model_id: str | None,
-        api_base: str | None,
-        api_provider: str,
+        litellm_model_name: object,
+        model_id: object,
+        api_base: object,
+        api_provider: object,
     ):
         self.set_litellm_deployment_state(1, litellm_model_name, model_id, api_base, api_provider)
 
     def set_deployment_complete_outage(
         self,
-        litellm_model_name: str,
-        model_id: str | None,
-        api_base: str | None,
-        api_provider: str,
+        litellm_model_name: object,
+        model_id: object,
+        api_base: object,
+        api_provider: object,
     ):
         self.set_litellm_deployment_state(2, litellm_model_name, model_id, api_base, api_provider)
 
@@ -4202,13 +4764,17 @@ class PrometheusLogger(CustomLogger):
         """
         increment metric when litellm.Router / load balancing logic places a deployment in cool down
         """
-        self.litellm_deployment_cooled_down.labels(
-            sanitize_prometheus_label_value(litellm_model_name),
-            sanitize_prometheus_label_value(model_id),
-            sanitize_prometheus_label_value(api_base),
-            sanitize_prometheus_label_value(api_provider),
-            sanitize_prometheus_label_value(exception_status),
-        ).inc()
+        _labels: Final = prometheus_label_factory(
+            supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_deployment_cooled_down"),
+            enum_values=UserAPIKeyLabelValues(
+                litellm_model_name=litellm_model_name,
+                model_id=model_id,
+                api_base=api_base,
+                api_provider=api_provider,
+                exception_status=exception_status,
+            ),
+        )
+        self.litellm_deployment_cooled_down.labels(**_labels).inc()
 
     def set_dynamic_limiter_share(
         self,
@@ -4237,7 +4803,7 @@ class PrometheusLogger(CustomLogger):
 
     def _set_labeled_gauge(
         self,
-        gauge: _MetricLike,
+        gauge: _MetricLike[Gauge],
         metric_name: DEFINED_PROMETHEUS_METRICS,
         enum_values: UserAPIKeyLabelValues,
         value: float,
@@ -4372,7 +4938,6 @@ class PrometheusLogger(CustomLogger):
         """
         Initialize API key budget metrics by reusing the generic pagination logic.
         """
-        from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
         from litellm.proxy.management_endpoints.key_management_endpoints import (
             list_key_helper,
         )
@@ -4396,7 +4961,6 @@ class PrometheusLogger(CustomLogger):
                 team_id=None,
                 key_alias=None,
                 key_hash=None,
-                exclude_team_id=UI_SESSION_TOKEN_TEAM_ID,
                 return_full_object=True,
                 organization_id=None,
             )
@@ -4448,7 +5012,7 @@ class PrometheusLogger(CustomLogger):
             verbose_logger.debug("Prometheus: skipping org metrics initialization, DB not initialized")
             return
 
-        async def fetch_orgs(page_size: int, page: int) -> tuple[list, int | None]:
+        async def fetch_orgs(page_size: int, page: int) -> tuple[Sequence[LiteLLM_OrganizationTable], int | None]:
             skip: Final = (page - 1) * page_size
             orgs: Final = await _paginated_table(OrganizationRepository(prisma_client)).find_many(
                 skip=skip,
@@ -4596,7 +5160,7 @@ class PrometheusLogger(CustomLogger):
         for user in users:
             self._set_user_budget_metrics(user)
 
-    async def _set_org_list_budget_metrics(self, orgs: Sequence):
+    async def _set_org_list_budget_metrics(self, orgs: Sequence[LiteLLM_OrganizationTable]):
         """Helper function to set budget metrics for a list of orgs"""
         for org in orgs:
             budget_table: _JoinedBudgetRow | None = getattr(org, "litellm_budget_table", None)
@@ -4884,12 +5448,12 @@ class PrometheusLogger(CustomLogger):
         if not end_user_id:
             return
 
-        from litellm.proxy.common_utils.user_api_key_cache import end_user_cache_key
         from litellm.proxy.proxy_server import user_api_key_cache
+        from litellm.redis.stores.auth_cache import AuthObject
 
         try:
             cached_customer: Final = await user_api_key_cache.async_get_cache(
-                key=end_user_cache_key(end_user_id),
+                key=AuthObject.end_user(end_user_id),
                 model_type=LiteLLM_EndUserTable,
             )
         except Exception as e:
@@ -5223,7 +5787,7 @@ class PrometheusLogger(CustomLogger):
         otherwise returns None.
         """
         if isinstance(start_time, datetime) and isinstance(end_time, datetime):
-            return (end_time - start_time).total_seconds()
+            return end_time.timestamp() - start_time.timestamp()
         return None
 
     @staticmethod
@@ -5267,21 +5831,23 @@ class PrometheusLogger(CustomLogger):
         from prometheus_client import REGISTRY
 
         from litellm._logging import verbose_proxy_logger
-        from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app
+
+        if metrics_export_mode(litellm.prometheus_metrics_export_mode) == "otlp":
+            verbose_proxy_logger.debug("Operational metrics are pushed over OTLP, /metrics is not mounted")
+            return
+
+        from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_app, mount_metrics_app
         from litellm.proxy.proxy_server import app
 
-        # Create metrics ASGI app
         if "PROMETHEUS_MULTIPROC_DIR" in os.environ:
             from prometheus_client import CollectorRegistry, multiprocess
 
             registry: Final = CollectorRegistry()
             multiprocess.MultiProcessCollector(registry)
-            metrics_app = make_metrics_asgi_app(registry)
+            mount_metrics_app(app, make_metrics_asgi_app(registry))
         else:
-            metrics_app = make_metrics_asgi_app(REGISTRY)
+            mount_metrics_app(app, make_metrics_asgi_app(REGISTRY))
 
-        # Mount the metrics app to the app
-        app.mount("/metrics", metrics_app)
         verbose_proxy_logger.debug("Starting Prometheus Metrics on /metrics (no authentication)")
 
 
@@ -5376,7 +5942,7 @@ def prometheus_label_factory(
     return filtered_labels
 
 
-def get_custom_labels_from_metadata(metadata: dict) -> dict[str, str]:
+def get_custom_labels_from_metadata(metadata: Mapping[str, object]) -> dict[str, str]:
     """
     Get custom labels from metadata
     """
@@ -5408,26 +5974,39 @@ def get_custom_labels_from_metadata(metadata: dict) -> dict[str, str]:
     return result
 
 
+def _opted_out_of_logging(request_data: Mapping[str, object]) -> bool:
+    return request_data.get("no-log") is True and not litellm.global_disable_no_log_param
+
+
 def _get_combined_custom_metadata_from_standard_logging_payload(
-    standard_logging_payload: dict | None,
+    standard_logging_payload: object,
+    include_router_record: bool = True,
 ) -> dict[str, object]:
     """
     Combine the metadata sources that can supply custom Prometheus labels.
 
     Includes top-level scalar fields from the standard logging metadata (e.g.
     user_api_key_project_alias, user_api_key_team_alias) so they are accessible
-    via custom_prometheus_metadata_labels configuration.
+    via custom_prometheus_metadata_labels configuration. routing_decision is the
+    router's record of this request, minus the fields that quote the prompt,
+    else the key or team metadata of that name. Gauges, which hold one value per
+    series rather than counting requests, pass include_router_record=False.
     """
     if not isinstance(standard_logging_payload, dict):
         return {}
 
-    standard_logging_metadata: Final = standard_logging_payload.get("metadata") or {}
-    if not isinstance(standard_logging_metadata, dict):
+    logged_payload: Final = _LOGGED_FIELDS.validate_python(standard_logging_payload)
+    standard_logging_metadata: Final = _logged_fields(logged_payload.get("metadata"))
+    if not standard_logging_metadata:
         return {}
 
     requester_metadata: Final = standard_logging_metadata.get("requester_metadata")
     user_api_key_auth_metadata: Final = standard_logging_metadata.get("user_api_key_auth_metadata")
     spend_logs_metadata: Final = standard_logging_metadata.get("spend_logs_metadata")
+    routing_decision: Final = standard_logging_metadata.get("routing_decision")
+    operator_routing_decision: Final = (
+        user_api_key_auth_metadata.get("routing_decision") if isinstance(user_api_key_auth_metadata, dict) else None
+    )
 
     return {
         **{k: v for k, v in standard_logging_metadata.items() if not isinstance(v, dict)},
@@ -5439,6 +6018,11 @@ def _get_combined_custom_metadata_from_standard_logging_payload(
             if "is_silent_experiment" in standard_logging_metadata
             and standard_logging_metadata["is_silent_experiment"] is True
             else None
+        ),
+        "routing_decision": (
+            without(_logged_fields(routing_decision), *PROMPT_QUOTING_ROUTING_DECISION_FIELDS)
+            if include_router_record and routing_decision
+            else operator_routing_decision
         ),
     }
 

@@ -35,7 +35,8 @@ API:
   caller of it, is still a hit. A route whose path parameters all came from ``ids`` must not
   answer the admin with 404 (an id the scenario passed is wrong, so the route saw no data);
   such calls are listed in ``RouteSweep.not_found`` and ``sweep_all`` fails on them, except the
-  routes in ``NOT_FOUND_EXPECTED``. ``PARAMETER_ALIASES`` fills a parameter from another id for
+  routes in ``NOT_FOUND_EXPECTED`` and any route templates the scenario lists in
+  ``expected_404s``. ``PARAMETER_ALIASES`` fills a parameter from another id for
   the routes where the name misleads (``/v1/models/{model_id}`` takes the public model name, so
   it is filled from ``ids["model"]``, while ``/credentials/by_model/{model_id}`` takes the
   router's deployment id).
@@ -101,7 +102,8 @@ ROUTE_DENY_LIST: Final = MappingProxyType(
         "/sso/saml/login": "starts an external SAML redirect flow",
         "/sso/debug/login": "starts an external SSO redirect flow",
         "/sso/debug/callback": "external SSO redirect target",
-        "/fallback/login": "HTML login page",
+        "/fallback/login": "redirects to the dashboard login page",
+        "/login/resume": "redirects a signed-in browser to its stored return_to",
         "/plugin-proxy/{plugin_name}/{path:path}": "reverse proxy to a plugin process",
         "/openai_passthrough/{endpoint:path}": "forwards to a provider, not a proxy read",
         "/get/latest_release_info": "fetches the latest release from api.github.com",
@@ -404,6 +406,7 @@ def sweep_routes(
     ids: Mapping[str, str],
     *,
     callers: Mapping[str, str] | None = None,
+    expected_404s: frozenset[str] = frozenset(),
     since: datetime | None = None,
 ) -> RouteSweep:
     """S2: call every GET route as each caller (label -> bearer key; default the master key).
@@ -456,6 +459,7 @@ def sweep_routes(
         route
         for route, _, _ in targets
         if route not in NOT_FOUND_EXPECTED
+        and route not in expected_404s
         and _PATH_PARAMETER.findall(route)
         and all(name in _route_ids(route, ids) for name in _PATH_PARAMETER.findall(route))
     }
@@ -586,6 +590,7 @@ def sweep_all(
     sinks: Mapping[str, Sequence[Request]],
     ids: Mapping[str, str],
     callers: Mapping[str, str] | None = None,
+    expected_404s: frozenset[str] = frozenset(),
     own_headers: Mapping[str, tuple[str, str]] | None = None,
     since: datetime | None = None,
 ) -> SweepReport:
@@ -597,7 +602,7 @@ def sweep_all(
     row must then still be found, which ``assert_marker_seen`` checks.
     """
     redis: Final = sweep_redis(canaries)
-    routes: Final = sweep_routes(gateway, canaries, ids, callers=callers, since=since)
+    routes: Final = sweep_routes(gateway, canaries, ids, callers=callers, expected_404s=expected_404s, since=since)
     if routes.unreachable or routes.rejected or routes.not_found:
         record_route_sweep(routes, os.environ.get("PYTEST_CURRENT_TEST", "unknown"))
     assert not routes.unreachable, f"GET routes returned no response, so S2 did not check them: {routes.unreachable}"

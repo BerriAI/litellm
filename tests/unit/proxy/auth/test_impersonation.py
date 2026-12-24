@@ -5,6 +5,7 @@ import pytest
 from fastapi import HTTPException, Request
 
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyException
+from litellm.proxy.auth.auth_utils import enforce_key_ip_allowlist
 from litellm.proxy.auth.impersonation import (
     IMPERSONATE_EMAIL_HEADER,
     IMPERSONATE_ENCODING_HEADER,
@@ -236,6 +237,21 @@ async def test_subject_budget_is_copied_to_user_budget_fields_only() -> None:
     assert result.impersonated_by == "control-plane"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [2, None])
+async def test_subject_parallel_request_cap_rides_with_its_rate_limits(cap: int | None) -> None:
+    capped: Final = ALICE.model_copy(update={"tpm_limit": 100, "rpm_limit": 10, "max_parallel_requests": cap})
+
+    result: Final = await impersonate(
+        _service_key({"impersonate": True}),
+        ImpersonationRequest("alice", None),
+        lambda user_id: _return_subject(capped, user_id),
+    )
+
+    assert isinstance(result, UserAPIKeyAuth)
+    assert (result.user_tpm_limit, result.user_rpm_limit, result.user_max_parallel_requests) == (100, 10, cap)
+
+
 def test_impersonated_by_is_not_set_from_auth_input() -> None:
     auth: Final = UserAPIKeyAuth(impersonated_by="forged")
     assert auth.impersonated_by is None
@@ -247,6 +263,18 @@ async def test_subject_does_not_inherit_the_service_keys_route_allowlist() -> No
     result: Final = await impersonate(key, ImpersonationRequest("alice", None), _directory)
     assert isinstance(result, UserAPIKeyAuth)
     assert result.allowed_routes is None
+
+
+@pytest.mark.asyncio
+async def test_impersonated_key_rejects_a_client_outside_the_actors_ip_allowlist() -> None:
+    actor: Final = _service_key({"impersonate": True}).model_copy(update={"allowed_ips": ["192.0.2.0/24"]})
+    result: Final = await impersonate(actor, ImpersonationRequest("alice", None), _directory)
+
+    assert isinstance(result, UserAPIKeyAuth)
+    request: Final = Request({"type": "http", "client": ("198.51.100.7", 8000), "headers": []})
+    with pytest.raises(HTTPException) as denial:
+        enforce_key_ip_allowlist(result.allowed_ips, request)
+    assert denial.value.status_code == 403
 
 
 @pytest.mark.asyncio
@@ -307,6 +335,25 @@ async def test_admin_subject_stays_within_the_service_keys_route_ceiling() -> No
             llm_router=None,
             model_max_budget_limiter=_BudgetLimiter(),
             route="/user/new",
+        )
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/spend/logs", "/spend/logs/v2"])
+async def test_service_key_cannot_impersonate_on_spend_logs_outside_its_route_ceiling(route: str) -> None:
+    actor: Final = _service_key({"impersonate": True}).model_copy(update={"allowed_routes": ["/user/info"]})
+
+    with pytest.raises(HTTPException) as exc:
+        await _impersonate_or_raise(
+            actor=actor,
+            impersonation=ImpersonationRequest("alice", None),
+            lookup=_directory,
+            request=Request(scope={"type": "http", "method": "GET", "path": route, "headers": []}),
+            request_data={},
+            llm_router=None,
+            model_max_budget_limiter=_BudgetLimiter(),
+            route=route,
         )
     assert exc.value.status_code == 403
 

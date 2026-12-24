@@ -6,6 +6,9 @@ const values = (overrides: Partial<DefaultUserSettingsFormValues> = {}): Default
   user_role: "internal_user",
   max_budget: "",
   budget_duration: "",
+  tpm_limit: "",
+  rpm_limit: "",
+  max_parallel_requests: "",
   models: [],
   teams: [],
   ...overrides,
@@ -17,6 +20,37 @@ const issuesFor = (input: DefaultUserSettingsFormValues) => {
 };
 
 describe("defaultUserSettingsSchema", () => {
+  it.each(["5", "0", "2147483647"])("accepts a whole-number max parallel requests of %s", (value) => {
+    expect(defaultUserSettingsSchema.safeParse(values({ max_parallel_requests: value })).success).toBe(true);
+  });
+
+  it.each(["-1", "1.5", "many"])("rejects a max parallel requests of %s", (value) => {
+    expect(issuesFor(values({ max_parallel_requests: value }))).toStrictEqual([
+      {
+        path: ["max_parallel_requests"],
+        message: "Enter a non-negative whole number, or leave empty for unlimited",
+      },
+    ]);
+  });
+
+  it("rejects a default above the user column limit", () => {
+    expect(issuesFor(values({ max_parallel_requests: "2147483648" }))).toContainEqual({
+      path: ["max_parallel_requests"],
+      message: "Enter 2147483647 or less",
+    });
+  });
+
+  it.each(["0", "5", "3000000000"])("accepts a whole-number TPM and RPM of %s, past the max parallel cap", (value) => {
+    expect(defaultUserSettingsSchema.safeParse(values({ tpm_limit: value, rpm_limit: value })).success).toBe(true);
+  });
+
+  it.each(["-1", "1.5", "many"])("rejects a TPM and RPM of %s", (value) => {
+    expect(issuesFor(values({ tpm_limit: value, rpm_limit: value }))).toStrictEqual([
+      { path: ["tpm_limit"], message: "Enter a non-negative whole number, or leave empty for unlimited" },
+      { path: ["rpm_limit"], message: "Enter a non-negative whole number, or leave empty for unlimited" },
+    ]);
+  });
+
   it("accepts settings with no default teams", () => {
     expect(defaultUserSettingsSchema.safeParse(values()).success).toBe(true);
   });

@@ -1,8 +1,3 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-
 use litellm_python_compat::Value;
 
 use super::keys::SpendCounter;
@@ -37,22 +32,11 @@ impl Reading {
     }
 }
 
-/// One `increment_many_post_call`: settled once every increment it declared has its reply and
-/// memory mirrors it, whether `flush_post` or the post-call deadline sent the batch.
-#[derive(Clone, Debug)]
-pub struct PostCallSettlement(pub(super) Arc<AtomicBool>);
-
-impl PostCallSettlement {
-    pub fn is_settled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
 /// Who wins when a seed's `SET NX` lost and the winner's value is gone by the time it is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LostSeed {
     /// `SpendCounterReseed.coalesced`: answer with the seed without writing it.
-    Answer,
+    ReturnSeed,
     /// `SpendCounterReseed.coalesced_window`: `INCRBYFLOAT` the seed, keeping any TTL.
     Increment,
 }
