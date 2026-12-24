@@ -8889,10 +8889,8 @@ class ProxyConfig:
         # (_update_llm_router) already guards against None (transient fetch failure).
 
         ## DB MODELS ##
-        for m in db_models:
-            model_info = self.get_model_info_with_id(model=m)
-            if model_info.id is not None:
-                combined_id_list.append(model_info.id)
+        db_model_ids: Final = _ids_of(self.get_model_info_with_id(model=m).id for m in db_models)
+        combined_id_list.extend(db_model_ids)
 
         ## CONFIG MODELS ##
         if ProxyStartupEvent.bucket_config_reload_enabled():
@@ -8923,7 +8921,7 @@ class ProxyConfig:
                 combined_id_list.append(config_model_id(model))
 
         served_ids: Final = (
-            await self._serve_current_config_models(config, reused_ids)
+            await self._serve_current_config_models(config, reused_ids, db_model_ids)
             if isinstance(config, _ConfigWithBaseline) and model_list is not None
             else ()
         )
@@ -8953,7 +8951,7 @@ class ProxyConfig:
         )
 
     async def _serve_current_config_models(
-        self, config: _ConfigWithBaseline, loaded_ids: Sequence[str | None]
+        self, config: _ConfigWithBaseline, loaded_ids: Sequence[str | None], db_model_ids: frozenset[str]
     ) -> tuple[str | None, ...]:
         entries: Final = _config_model_entries(config.get("model_list"))
         raw_entries: Final = _aligned_raw_config_model_entries(config)
@@ -8963,7 +8961,7 @@ class ProxyConfig:
                 [
                     fingerprint
                     async for fingerprint in self._served_explicit_id_fingerprints(
-                        entries, raw_entries, config.explicit_config_model_fingerprints
+                        entries, raw_entries, config.explicit_config_model_fingerprints, db_model_ids
                     )
                 ]
             )
@@ -8972,8 +8970,8 @@ class ProxyConfig:
             )
             served_ids: Final = tuple(
                 [
-                    None
-                    if loaded_id is None
+                    loaded_id
+                    if loaded_id is None or loaded_id in db_model_ids
                     else await self._served_config_model_id(entry, raw_entry, loaded_id, still_served_ids)
                     for entry, raw_entry, loaded_id in zip(entries, raw_entries, loaded_ids)
                 ]
@@ -8996,6 +8994,7 @@ class ProxyConfig:
         entries: Sequence[object],
         raw_entries: Sequence[object],
         fingerprints: Sequence[tuple[str, str] | None],
+        db_model_ids: frozenset[str],
     ) -> AsyncIterator[tuple[str, str]]:
         served_entry_index: Final = {pair[0]: index for index, pair in enumerate(fingerprints) if pair is not None}
         for index, (entry, raw_entry, fingerprinted) in enumerate(zip(entries, raw_entries, fingerprints)):
@@ -9005,7 +9004,9 @@ class ProxyConfig:
             if (loaded_fingerprint := self._explicit_config_model_fingerprints.get(model_id)) is not None:
                 yield (
                     model_id,
-                    await self._served_explicit_id_fingerprint(
+                    loaded_fingerprint
+                    if model_id in db_model_ids
+                    else await self._served_explicit_id_fingerprint(
                         entry, raw_entry, model_id, fingerprint, loaded_fingerprint
                     ),
                 )
@@ -9059,8 +9060,6 @@ class ProxyConfig:
         if not isinstance(model_name, str):
             return None
         served: Final = llm_router.registry().deployment(served_id)
-        if served is not None and served.model_info.db_model:
-            return None
         unresolved: Final = () if served is None else sorted(_unresolved_env_reference_params(raw_entry, model, served))
         if unresolved:
             verbose_proxy_logger.warning(
