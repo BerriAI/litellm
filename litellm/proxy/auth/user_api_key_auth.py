@@ -336,6 +336,18 @@ _KEY_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_HEADERS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 
 
+def claude_listed_model(
+    model: str, route: str, llm_router: litellm.Router | None, team_id: str | None, alias_maps: tuple[object, ...]
+) -> str:
+    """The model a Claude Code or `anthropic_model_name` spelling of `model` reads back to on the routes that read
+    them back, else `model`, so a JWT's team pick judges the model the request reaches."""
+    if route not in _CLAUDE_MODEL_ROUTES or llm_router is None:
+        return model
+    if not claude_code_looks_listed(model) and not is_configured_anthropic_name(llm_router, model):
+        return model
+    return claude_code_requested_group(model, llm_router, team_id, alias_maps) or model
+
+
 async def _normalize_claude_model(
     request_data: dict[str, object], valid_token: UserAPIKeyAuth, request: Request | None, route: str
 ) -> None:
