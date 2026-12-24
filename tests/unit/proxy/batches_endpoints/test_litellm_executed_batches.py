@@ -1160,7 +1160,7 @@ async def run_responses_row_through_a_router(body: Mapping[str, object], success
                 "litellm_params": {
                     "model": "hosted_vllm/upstream-model",
                     "api_base": UPSTREAM_BASE,
-                    "api_key": "sk-up",
+                    "api_key": "<API_KEY>",
                 },
             }
         ]
@@ -1292,7 +1292,7 @@ async def test_responses_rows_route_by_their_own_tags_else_the_batch_tags(
         model_list=[
             {
                 "model_name": BATCH_MODEL,
-                "litellm_params": {"model": "hosted_vllm/m", "api_base": base, "api_key": "sk-up", "tags": [tag]},
+                "litellm_params": {"model": "hosted_vllm/m", "api_base": base, "api_key": "<API_KEY>", "tags": [tag]},
             }
             for base, tag in ((TAG_A_BASE, "tag-a"), (ROW_TAG_BASE, "row-tag"))
         ],
