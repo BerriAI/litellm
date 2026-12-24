@@ -665,8 +665,8 @@ def test_sparkmaas_chat_uses_the_maas_key_and_forwards_thinking(
     (
         ("spark-x2.6-4b", "minimal", "low"),
         ("spark-x2.6-4b", "medium", "high"),
-        ("spark-x2.6-4b", "max", "xhigh"),
-        ("spark-x2.6-4b", "xhigh", "xhigh"),
+        ("spark-x2.6-4b", "max", "high"),
+        ("spark-x2.6-4b", "xhigh", "high"),
         ("spark-x2.6-4b", "low", "low"),
         ("spark-x2.6", "medium", "medium"),
         ("spark-x2.6", "max", "max"),
@@ -748,10 +748,10 @@ def test_sparkmaas_sends_tools_to_a_spark_model_the_cost_map_does_not_list(monke
 
     with respx.mock() as upstream:
         route: Final = upstream.post("https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions").respond(
-            200, json={**_CHAT_COMPLETION, "model": "spark-x2.6-1.7b"}
+            200, json={**_CHAT_COMPLETION, "model": "spark-x2.6-preview"}
         )
         litellm.completion(
-            model="sparkmaas/spark-x2.6-1.7b",
+            model="sparkmaas/spark-x2.6-preview",
             messages=[{"role": "user", "content": "hi"}],
             tools=tools,
             tool_choice="auto",
