@@ -3249,3 +3249,59 @@ def test_expired_customer_daily_window_follows_local_midnight(duration: str, now
 
     assert counter.window_start == datetime.fromisoformat(start)
     assert counter.reset_at == datetime.fromisoformat(end)
+
+
+DECISIONS_PRICED_MODEL: Final = "gpt-6-luna"
+DECISIONS_ROUTE_BODIES: Final = (
+    ("/v1/systemone", {"state": "customer asked for a refund", "questions": {"q1": {"type": "noul"}}}),
+    ("/v1/decisions", {"input": "customer asked for a refund", "questions": [{"type": "predicate", "name": "q1"}]}),
+)
+
+
+def _decisions_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "decider",
+                "litellm_params": {"model": f"openai/{DECISIONS_PRICED_MODEL}", "api_key": "fake"},
+            }
+        ]
+    )
+
+
+@pytest.mark.parametrize(("route", "body"), DECISIONS_ROUTE_BODIES)
+@pytest.mark.parametrize("through_router", [True, False])
+def test_a_decisions_route_reserves_at_the_decisions_rates_the_call_is_billed_at(
+    route: str, body: dict[str, object], through_router: bool
+) -> None:
+    row: Final = litellm.model_cost[DECISIONS_PRICED_MODEL]
+    input_tokens: Final = 1000
+
+    hold: Final = estimate_request_max_cost(
+        request_body={"model": "decider" if through_router else DECISIONS_PRICED_MODEL, **body},
+        route=route,
+        llm_router=_decisions_router() if through_router else None,
+        input_token_counts={"decider": input_tokens, DECISIONS_PRICED_MODEL: input_tokens},
+    )
+
+    assert row["output_cost_per_token_decisions"] != row["output_cost_per_token"], (
+        "the row no longer tells the two apart"
+    )
+    assert hold == pytest.approx(
+        input_tokens * row["input_cost_per_token_decisions"]
+        + DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK * row["output_cost_per_token_decisions"]
+    )
+
+
+def test_a_chat_route_on_a_decisions_priced_model_still_reserves_at_the_plain_rates() -> None:
+    row: Final = litellm.model_cost[DECISIONS_PRICED_MODEL]
+    input_tokens: Final = 1000
+
+    hold: Final = estimate_request_max_cost(
+        request_body={"model": "decider", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 10},
+        route="/v1/chat/completions",
+        llm_router=_decisions_router(),
+        input_token_counts={"decider": input_tokens},
+    )
+
+    assert hold == pytest.approx(input_tokens * row["input_cost_per_token"] + 10 * row["output_cost_per_token"])

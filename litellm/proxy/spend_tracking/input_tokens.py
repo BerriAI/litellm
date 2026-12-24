@@ -78,12 +78,17 @@ _INPUT_SIZE_FIELDS: Final = (
     "tools",
     "tool_choice",
     "contents",
+    "state",
+    "questions",
     "systemInstruction",
     "system_instruction",
     "toolConfig",
     "tool_config",
     *GOOGLE_GENAI_CONFIG_FIELDS,
 )
+
+_DECISIONS_TEXT_FIELDS: Final = ("input", "state", "questions")
+_DECISIONS_UNSIZED_MEDIA_FIELDS: Final = ("images", "assets", "audio", "videos", "documents")
 
 
 def _approximate_input_size(request_body: Mapping[str, object]) -> int:
@@ -108,7 +113,9 @@ async def count_input_tokens(
         (model, rust_tokenizer(model)) for model in models
     )
     groups: Final[tuple[RustTokenizer | None, ...]] = tuple(dict.fromkeys(tokenizer for _, tokenizer in tokenizers))
-    counted_raw_body: Final = None if holds_compaction_summary(request_body.get("input")) else raw_body
+    counted_raw_body: Final = (
+        None if holds_compaction_summary(request_body.get("input")) or "questions" in request_body else raw_body
+    )
     group_counts: Final = [
         await _count_group(
             request_body=request_body,
@@ -295,6 +302,8 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
             return counted
         if "prompt" in request_body:
             return _count_text_tokens(model=model, text=request_body.get("prompt"))
+        if "questions" in request_body:
+            return _count_decisions_tokens(REQUEST_BODY_FIELDS.validate_python(request_body), model)
         if "input" in request_body:
             return _count_text_tokens(
                 model=model, text=billable_input_since_newest_compaction(request_body.get("input"))
@@ -362,6 +371,14 @@ def _sized_by_chat_counter(part: Mapping[str, object]) -> bool:
         url: Final = str_keyed(part.get("image_url")).get("url")
         return isinstance(url, str) and url.startswith("data:image/")
     return part.get("type") == "text" or _is_inline_pdf_file(part)
+
+
+def _count_decisions_tokens(request_body: Mapping[str, object], model: str) -> int | None:
+    """Tokens of the text a Decisions or SystemOne body is judged on and of its questions. ``None`` when the body
+    carries media, which has no size here."""
+    if any(map(request_body.get, _DECISIONS_UNSIZED_MEDIA_FIELDS)):
+        return None
+    return sum(_count_text_tokens(model=model, text=request_body.get(field)) for field in _DECISIONS_TEXT_FIELDS)
 
 
 def _count_text_tokens(model: str, text: object) -> int:
