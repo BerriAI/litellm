@@ -7473,6 +7473,10 @@ def test_routable_deployments_leave_out_models_that_refuse_the_call_type() -> No
     assert routable("embed-only", "acompletion") == ()
     assert routable("embed-only", "aembedding") == ("embed-only",)
     assert routable("embed-only", None) == ("embed-only",)
+    assert routable("embed-only", "aadapter_completion") == ()
+    assert routable("embed-only", "responses") == ()
+    assert routable("embed-only", "generate_content") == ()
+    assert routable("embed-only", "generate_content_stream") == ()
 
 
 def test_routing_groups_legacy_property_forwards_to_public_attribute():

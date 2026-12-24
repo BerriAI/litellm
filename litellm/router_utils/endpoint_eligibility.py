@@ -17,6 +17,7 @@ CHAT_ENDPOINT_BY_CALL: Final[Mapping[str, str]] = MappingProxyType(
         "text_completion": "/v1/completions",
         "atext_completion": "/v1/completions",
         "_atext_completion": "/v1/completions",
+        "aadapter_completion": "/v1/chat/completions",
         "_aadapter_completion": "/v1/chat/completions",
         "anthropic_messages": "/v1/messages",
         "responses": "/v1/responses",
