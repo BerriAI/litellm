@@ -621,7 +621,6 @@ jobs:
               tests/unit/proxy/management_endpoints
               --ignore=tests/unit/proxy/management_endpoints/test_jwt_key_mapping.py
               --ignore=tests/unit/proxy/management_endpoints/test_key_generate_prisma.py
-              --ignore=tests/unit/proxy/management_endpoints/test_roi_calculator_endpoints.py
             python-version: "3.12"
             workers: 4
             reruns: 0
@@ -754,8 +753,6 @@ jobs:
               tests/unit/proxy/logging_endpoints
               tests/unit/gateway
               tests/unit/proxy/management
-              tests/unit/proxy/management_endpoints/test_roi_calculator_endpoints.py
-              tests/unit/proxy/roi_calculator
             python-version: "3.12"
             workers: 4
             reruns: 0
