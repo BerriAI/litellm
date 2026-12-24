@@ -44,7 +44,7 @@ from litellm.cost.shared.rust_routes import (
     rust_transcription_cost,
 )
 from litellm.cost.shared.token_cost import generic_cost_per_token
-from litellm.cost.speech.calculator import speech_cost
+from litellm.cost.speech.calculator import unpriced_speech_cost
 from litellm.cost.transcription.calculator import (
     calculate_transcription_cost,
     deployment_row_transcription_cost,
@@ -682,15 +682,11 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
 
     match call.call_type:
         case "speech" | "aspeech":
-            return speech_cost(
+            return unpriced_speech_cost(
                 model=call.model,
                 model_without_prefix=call.model_without_prefix,
                 custom_llm_provider=call.custom_llm_provider,
-                usage_block=call.usage,
                 prompt_characters=call.prompt_characters,
-                completion_characters=call.completion_characters,
-                service_tier=call.service_tier,
-                data_residency=call.data_residency,
                 call_type=call.call_type,
             )
         case "rerank" | "arerank":

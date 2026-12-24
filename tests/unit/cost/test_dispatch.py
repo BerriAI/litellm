@@ -17997,3 +17997,11 @@ def test_batch_line_on_a_prompt_banded_row_bills_the_same_from_rust_and_python(
 
     input_rate, output_rate = (3e-06, 6e-06) if prompt_tokens > 200_000 else (1e-06, 4e-06)
     assert (cost, len(priced)) == ((prompt_tokens * input_rate, 10 * output_rate), rust_priced)
+
+
+def test_a_negative_character_count_bills_nothing_for_speech() -> None:
+    billed: Final = litellm.cost_per_token(
+        model="tts-1", custom_llm_provider="openai", prompt_characters=-5, call_type="speech"
+    )
+
+    assert billed == (0.0, 0.0)

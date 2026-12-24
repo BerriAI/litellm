@@ -92,11 +92,9 @@ def rust_speech_cost(
         price_query(
             "speech",
             _header(model, custom_llm_provider, service_tier, data_residency),
-            # True counts as one character, as it does in the Python product
+            # True counts as one character, and a negative count bills nothing
             {
-                "prompt_characters": int(prompt_characters)
-                if isinstance(prompt_characters, bool)
-                else prompt_characters,
+                "prompt_characters": None if prompt_characters is None else max(int(prompt_characters), 0),
                 "usage": billed_usage(usage),
             },
             row,
