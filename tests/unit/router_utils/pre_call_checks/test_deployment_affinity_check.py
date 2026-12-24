@@ -1668,3 +1668,103 @@ async def test_recreated_deployment_replaces_stale_affinity_pin() -> None:
         assert await router.health().session_pins.get(session_pin_key) == {"model_id": "A-new"}
     finally:
         router.discard()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_claims_replace_stale_affinity_pin_cleanly() -> None:
+    """Concurrent claims against a stale deleted-deployment pin converge on one eligible winner."""
+    import asyncio
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": SESSION_GROUP,
+                "litellm_params": {"model": "gpt-4o", "api_key": "fake-api-key"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("A-new", "B")
+        ],
+        optional_pre_call_checks=["deployment_affinity", "session_affinity"],
+    )
+    try:
+        user_key = "concurrent-key-hash"
+        session_id = "concurrent-session"
+        user_pin_key = DeploymentAffinityCheck.get_affinity_cache_key(SESSION_GROUP, user_key)
+        session_pin_key = DeploymentAffinityCheck.get_session_affinity_cache_key(SESSION_GROUP, session_id, user_key)
+
+        await router.health().session_pins.set(user_pin_key, {"model_id": "A-old"}, 60)
+        await router.health().session_pins.set(session_pin_key, {"model_id": "A-old"}, 60)
+
+        affinity = next(
+            cb for cb in router.callbacks.litellm_callbacks if isinstance(cb, DeploymentAffinityCheck)
+        )
+        kwargs_a: dict[str, object] = {
+            "model_info": {"id": "A-new"},
+            "metadata": {
+                "deployment_model_name": SESSION_GROUP,
+                "user_api_key_hash": user_key,
+                "session_id": session_id,
+            },
+        }
+        kwargs_b: dict[str, object] = {
+            "model_info": {"id": "B"},
+            "metadata": {
+                "deployment_model_name": SESSION_GROUP,
+                "user_api_key_hash": user_key,
+                "session_id": session_id,
+            },
+        }
+        await asyncio.gather(
+            affinity.async_pre_call_deployment_hook(kwargs_a, call_type=None),
+            affinity.async_pre_call_deployment_hook(kwargs_b, call_type=None),
+        )
+
+        user_pin = await router.health().session_pins.get(user_pin_key)
+        session_pin = await router.health().session_pins.get(session_pin_key)
+        assert user_pin in ({"model_id": "A-new"}, {"model_id": "B"})
+        assert session_pin in ({"model_id": "A-new"}, {"model_id": "B"})
+    finally:
+        router.discard()
+
+
+@pytest.mark.asyncio
+async def test_empty_eligible_deployment_ids_preserves_existing_pin() -> None:
+    """When candidate lookup returns empty (e.g. transient gap), existing pins must be preserved."""
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": SESSION_GROUP,
+                "litellm_params": {"model": "gpt-4o", "api_key": "fake-api-key"},
+                "model_info": {"id": "A-new"},
+            }
+        ],
+        optional_pre_call_checks=["deployment_affinity", "session_affinity"],
+    )
+    try:
+        user_key = "empty-candidates-key"
+        session_id = "empty-candidates-session"
+        user_pin_key = DeploymentAffinityCheck.get_affinity_cache_key(SESSION_GROUP, user_key)
+        session_pin_key = DeploymentAffinityCheck.get_session_affinity_cache_key(SESSION_GROUP, session_id, user_key)
+
+        await router.health().session_pins.set(user_pin_key, {"model_id": "A-old"}, 60)
+        await router.health().session_pins.set(session_pin_key, {"model_id": "A-old"}, 60)
+
+        affinity = next(
+            cb for cb in router.callbacks.litellm_callbacks if isinstance(cb, DeploymentAffinityCheck)
+        )
+        affinity.get_eligible_deployment_ids = lambda _group, _kwargs: frozenset()
+
+        hook_kwargs: dict[str, object] = {
+            "model_info": {"id": "A-new"},
+            "metadata": {
+                "deployment_model_name": SESSION_GROUP,
+                "user_api_key_hash": user_key,
+                "session_id": session_id,
+            },
+        }
+        await affinity.async_pre_call_deployment_hook(hook_kwargs, call_type=None)
+
+        assert await router.health().session_pins.get(user_pin_key) == {"model_id": "A-old"}
+        assert await router.health().session_pins.get(session_pin_key) == {"model_id": "A-old"}
+    finally:
+        router.discard()

@@ -745,6 +745,9 @@ class DeploymentAffinityCheck(CustomLogger):
         eligible_deployment_ids: frozenset[str] | None = None
         if self.get_eligible_deployment_ids is not None:
             raw_ids: Final = self.get_eligible_deployment_ids(deployment_model_name, kwargs)
+            # Fail closed when candidate lookup is empty (e.g. unmapped/direct route or
+            # transient registry gap) so we never evict a live pin; when non-empty,
+            # include the currently serving model_id so it can always claim its own pin.
             if raw_ids:
                 eligible_deployment_ids = raw_ids | {str(model_id)}
 
