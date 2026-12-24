@@ -4,6 +4,10 @@ import pytest
 
 import litellm
 from litellm.cost.shared.rust_routes import (
+    rust_azure_assistant_tools_cost,
+    rust_guardrail_cost_by_unit,
+    rust_returned_image_cost,
+    rust_vector_store_search_cost,
     rust_rerank_cost,
     rust_search_cost,
     rust_speech_cost,
@@ -50,7 +54,10 @@ def test_provider_token_rule_bills_prompt_and_completion_tokens_at_the_rows_pric
 def test_speech_bills_prompt_characters_at_the_rows_character_price() -> None:
     character_price: Final = litellm.model_cost["tts-1"]["input_cost_per_character"]
 
-    assert rust_speech_cost("tts-1", "openai", Usage(), 1234, None, None) == (pytest.approx(1234 * character_price), 0.0)
+    assert rust_speech_cost("tts-1", "openai", Usage(), 1234, None, None) == (
+        pytest.approx(1234 * character_price),
+        0.0,
+    )
 
 
 def test_speech_without_a_character_count_is_left_to_python() -> None:
@@ -81,3 +88,52 @@ def test_video_bills_generated_seconds_at_the_rows_second_price() -> None:
     second_price: Final = litellm.model_cost["openai/sora-2"]["output_cost_per_video_per_second"]
 
     assert rust_video_cost("openai/sora-2", "openai", 8.0, None, 1, 0) == pytest.approx(8 * second_price)
+
+
+def test_vector_store_search_bills_one_query_at_the_rows_query_price() -> None:
+    query_price: Final = litellm.model_cost["vertex_ai/search_api"]["input_cost_per_query"]
+
+    assert rust_vector_store_search_cost("vertex_ai/search_api", "vertex_ai") == (query_price, 0.0)
+
+
+def test_azure_assistant_add_ons_bill_storage_computer_use_and_sessions() -> None:
+    session_price: Final = litellm.model_cost["azure/container"]["code_interpreter_cost_per_session"]
+
+    cost: Final = rust_azure_assistant_tools_cost("gpt-4o", (1.5, 3.0), (1000, 2000), 2)
+
+    # 0.1 per GB day and 3.0 and 12.0 per 1K computer use tokens are the defaults in litellm.constants
+    assert cost == pytest.approx(1.5 * 3.0 * 0.1 + 3.0 + 2 * 12.0 + 2 * session_price)
+
+
+def test_guardrail_bills_each_priced_counter_and_leaves_an_unpriced_one_unknown() -> None:
+    unit_prices: Final = litellm.model_cost["bedrock/guardrails"]["guardrail_cost_per_unit"]
+
+    cost_by_unit: Final = rust_guardrail_cost_by_unit(
+        "bedrock/guardrails", {"contentPolicyUnits": 3, "wordPolicyUnits": 5, "unknownUnits": 2}
+    )
+
+    assert cost_by_unit == {
+        "contentPolicyUnits": 3 * unit_prices["contentPolicyUnits"],
+        "wordPolicyUnits": 0.0,
+        "unknownUnits": None,
+    }
+
+
+def test_returned_image_is_billed_at_the_deployments_own_image_price() -> None:
+    cost: Final = rust_returned_image_cost(
+        "a-model-only-the-deployment-prices", "aiml", 3, 0, {"output_cost_per_image": 0.5}
+    )
+
+    assert cost == 1.5
+
+
+def test_dashscope_deployment_bills_billable_input_images_too() -> None:
+    cost: Final = rust_returned_image_cost(
+        "a-model-only-the-deployment-prices",
+        "dashscope",
+        3,
+        2,
+        {"output_cost_per_image": 0.5, "input_cost_per_image": 0.1},
+    )
+
+    assert cost == pytest.approx(3 * 0.5 + 2 * 0.1)

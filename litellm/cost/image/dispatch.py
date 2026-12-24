@@ -8,7 +8,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.cost.shared.constants import IMAGE_CALL_TYPES
 from litellm.cost.shared.image_pricing import default_image_cost_calculator, prices_image_units
-from litellm.cost.shared.image_token_cost import ImageTokenCostReporter, prices_tokens
+from litellm.cost.shared.image_token_cost import ImageTokenCostReporter, prices_tokens, resolve_image_model_info
 from litellm.cost.shared.rate_keys import deployment_pricing
 from litellm.cost.shared.rust_routes import rust_returned_image_cost
 from litellm.types.utils import CallTypes, ImageResponse, ModelInfo
@@ -87,20 +87,8 @@ def _model_priced_image_cost_calculator(
     call_type: str | None,
 ) -> _ModelPricedImageCostCalculator | None:
     match custom_llm_provider:
-        case litellm.LlmProviders.RECRAFT.value:
-            from litellm.cost.image.providers.recraft import cost_calculator as recraft_image_cost_calculator
-
-            return recraft_image_cost_calculator
-        case litellm.LlmProviders.AIML.value:
-            from litellm.cost.image.providers.aiml import cost_calculator as aiml_image_cost_calculator
-
-            return aiml_image_cost_calculator
-        case litellm.LlmProviders.COMETAPI.value:
-            from litellm.cost.image.providers.cometapi import (
-                cost_calculator as cometapi_image_cost_calculator,
-            )
-
-            return cometapi_image_cost_calculator
+        case litellm.LlmProviders.RECRAFT.value | litellm.LlmProviders.AIML.value | litellm.LlmProviders.COMETAPI.value:
+            return partial(_unpriced_returned_image_cost, custom_llm_provider=custom_llm_provider)
         case litellm.LlmProviders.TENCENT.value:
             from litellm.cost.image.providers.tencent import image_cost_calculator as tencent_image_cost_calculator
             from litellm.llms.tencent.image_generation.transformation import is_tokenhub_image_model
@@ -144,6 +132,15 @@ def _model_priced_image_cost_calculator(
             return None
 
 
+def _unpriced_returned_image_cost(
+    model: str, image_response: ImageResponse, model_info: ModelInfo | None = None, *, custom_llm_provider: str
+) -> float:
+    """Raises for a returned-image call the Rust cost core did not price: the model lookup's own error for a model
+    with no price row, as the Python calculators this replaced raised."""
+    resolve_image_model_info(model=model, custom_llm_provider=custom_llm_provider, model_info=model_info)
+    raise ValueError(f"No image price found for {custom_llm_provider}/{model}, {len(image_response.data or ())} images")
+
+
 _RETURNED_IMAGE_PROVIDERS: Final = frozenset(
     {
         litellm.LlmProviders.RECRAFT.value,
@@ -159,14 +156,20 @@ def _rust_returned_image_cost(
 ) -> float | None:
     """The Rust cost core's price for a provider billed per returned image. None when the deployment sets its own
     prices, which the typed query does not carry yet."""
-    if custom_llm_provider not in _RETURNED_IMAGE_PROVIDERS or pricing is not None:
+    if custom_llm_provider not in _RETURNED_IMAGE_PROVIDERS:
         return None
+    if custom_llm_provider == litellm.LlmProviders.DASHSCOPE.value and (
+        _deployment_prices_images_without_an_output_price(pricing)
+    ):
+        return None
+    row: Final = None if pricing is None else dict(resolve_image_model_info(model, custom_llm_provider, pricing))
     input_images: Final = image_response.hidden_params.get("billable_input_image_count")
     return rust_returned_image_cost(
         model,
         custom_llm_provider,
         len(image_response.data or ()),
         input_images if type(input_images) is int and input_images > 0 else 0,
+        row,
     )
 
 

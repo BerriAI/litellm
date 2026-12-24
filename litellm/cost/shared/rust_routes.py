@@ -42,8 +42,23 @@ def _header(
     }
 
 
-def price_query(kind: str, header: Mapping[str, object], facts: Mapping[str, object]) -> RustReceipt | None:
+_PER_CALL_ROW: Final = "per_call"
+
+
+def _priced_by_row(header: Mapping[str, object]) -> Mapping[str, object]:
+    """``header`` priced by the one row the caller passes for this call, instead of by the cost map."""
+    return {**header, "source": {"from": "row", "row": {"key": _PER_CALL_ROW, "provenance": "per_call"}}}
+
+
+def price_query(
+    kind: str, header: Mapping[str, object], facts: Mapping[str, object], row: Mapping[str, object] | None = None
+) -> RustReceipt | None:
+    """The Rust cost core's receipt for a query. ``row`` is a price row the caller resolved for this call alone."""
     try:
+        if row is not None:
+            return model_cost_inputs.price_query(
+                {"kind": kind, **_priced_by_row(header), **facts}, [(_PER_CALL_ROW, row)]
+            )
         return model_cost_inputs.price_query({"kind": kind, **header, **facts})
     except (ValueError, TypeError):
         # facts the typed query cannot hold, such as a negative count, are priced by the Python calculator
@@ -251,13 +266,18 @@ def rust_a2a_cost(
 
 
 def rust_returned_image_cost(
-    model: str, custom_llm_provider: str, returned_images: int, billable_input_images: int
+    model: str,
+    custom_llm_provider: str,
+    returned_images: int,
+    billable_input_images: int,
+    row: Mapping[str, object] | None = None,
 ) -> float | None:
     """The cost of an image call billed for each returned image, and for DashScope each billable input image."""
     receipt: Final = price_query(
         "image",
         _header(model, custom_llm_provider),
         {"returned_images": returned_images, "billable_input_images": billable_input_images},
+        row,
     )
     return None if receipt is None else receipt.total
 
@@ -293,3 +313,17 @@ def rust_azure_assistant_tools_cost(
         },
     )
     return None if receipt is None else receipt.total
+
+
+def rust_guardrail_cost_by_unit(pricing_key: str, usage_units: Mapping[str, int]) -> Mapping[str, float | None] | None:
+    """What each usage counter of a Bedrock guardrail bills on the cost map row ``pricing_key``. None for a counter
+    the row has no price for."""
+    receipt: Final = price_query(
+        "guardrail",
+        _header(pricing_key, "bedrock"),
+        {"usage_units": [{"unit": counter, "units": units} for counter, units in usage_units.items()]},
+    )
+    if receipt is None:
+        return None
+    billed: Final = dict(receipt.guardrail_unit_costs)
+    return {counter: billed.get(counter) for counter in usage_units}
