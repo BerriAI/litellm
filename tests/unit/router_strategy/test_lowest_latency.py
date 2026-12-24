@@ -2092,3 +2092,60 @@ async def test_workers_in_different_timezones_share_one_count_for_the_same_minut
     await _log_successes(serving, FAST_CAPPED_ID, 3, seconds=1.0, sync_mode=sync_mode)
 
     assert await _picked(routing, _capped_deployments(limits), sync_mode) == expected
+
+
+def _chat_response() -> litellm.ModelResponse:
+    return litellm.ModelResponse(
+        id="chatcmpl-cache-hit-test",
+        model="gpt-4o",
+        choices=[{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+    )
+
+
+def _minute_buckets(cache: DualCache) -> dict[str, dict[str, int]]:
+    cached = cache.get_cache(key="gemini-embedding-001_map") or {}
+    entry = cached.get(DEPLOYMENT_ID, {})
+    return {k: v for k, v in entry.items() if isinstance(v, dict) and "rpm" in v}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_cache_hit_does_not_record_latency_or_usage(sync_mode: bool) -> None:
+    """Response-cache hits must not record latency samples or tpm/rpm usage (#61224)."""
+    cache = DualCache()
+    handler = LowestLatencyLoggingHandler(router_cache=cache)
+    start_time = datetime(2026, 1, 1, 12, 0, 0)
+    end_time = datetime(2026, 1, 1, 12, 0, 0, 1000)
+
+    async def _log(kw: Mapping[str, object], end: datetime) -> None:
+        if sync_mode:
+            handler.log_success_event(
+                response_obj=_chat_response(),
+                kwargs=kw,
+                start_time=start_time,
+                end_time=end,
+            )
+        else:
+            await handler.async_log_success_event(
+                response_obj=_chat_response(),
+                kwargs=kw,
+                start_time=start_time,
+                end_time=end,
+            )
+
+    # Initial cache hit creates no latency or tpm/rpm entry at all.
+    await _log({**KWARGS, "cache_hit": True}, end_time)
+    assert cache.get_cache(key="gemini-embedding-001_map") is None
+
+    # Non-cache miss records normalized latency (1.0s / 5 completion tokens = 0.2) and tpm/rpm.
+    await _log({**KWARGS, "cache_hit": False}, datetime(2026, 1, 1, 12, 0, 1))
+    assert _recorded_latencies(cache) == [pytest.approx(0.2)]
+    buckets_after_miss = _minute_buckets(cache)
+    assert len(buckets_after_miss) == 1
+    assert next(iter(buckets_after_miss.values())) == {"tpm": 15, "rpm": 1}
+
+    # Subsequent cache hit must not append latency or increment existing tpm/rpm counters.
+    await _log({**KWARGS, "cache_hit": True}, end_time)
+    assert _recorded_latencies(cache) == [pytest.approx(0.2)]
+    assert next(iter(_minute_buckets(cache).values())) == {"tpm": 15, "rpm": 1}

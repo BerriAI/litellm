@@ -239,6 +239,8 @@ class LowestLatencyLoggingHandler(CustomLogger):
     def log_success_event(self, kwargs: Mapping[str, object], response_obj: object, start_time, end_time):
         if is_batch_retrieve_call_type(kwargs.get("call_type")):
             return
+        if kwargs.get("cache_hit") is True:
+            return
         try:
             """
             Update latency usage on success
@@ -445,6 +447,8 @@ class LowestLatencyLoggingHandler(CustomLogger):
     @with_service_target(ROUTER_USAGE_TARGET)
     async def async_log_success_event(self, kwargs: Mapping[str, object], response_obj: object, start_time, end_time):
         if is_batch_retrieve_call_type(kwargs.get("call_type")):
+            return
+        if kwargs.get("cache_hit") is True:
             return
         try:
             """
