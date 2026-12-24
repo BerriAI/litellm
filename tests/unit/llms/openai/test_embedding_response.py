@@ -2,12 +2,19 @@ import importlib
 import json
 import sys
 import warnings
+from datetime import datetime, timezone
 from typing import Final
 
 import httpx
 import pytest
 from openai import OpenAI
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+import litellm
+from litellm.integrations.opentelemetry import RAW_REQUEST_SPAN_NAME, OpenTelemetry, OpenTelemetryConfig
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.openai import embedding_response
 from litellm.llms.openai.embedding_response import embedding_response_dict
 
@@ -79,6 +86,52 @@ def test_embedding_response_dict_rejects_a_body_that_is_not_json(content: bytes)
         embedding_response_dict(content)
 
 
+_USAGE: Final = '{"prompt_tokens":1,"total_tokens":1}'
+
+
+def _raw_body(vector: str, usage: str = _USAGE) -> str:
+    return (
+        '{"object":"list","model":"text-embedding-3-small",'
+        f'"data":[{{"object":"embedding","index":0,"embedding":{vector}}}],"usage":{usage}}}'
+    )
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(_raw_body("[NaN,0.25]").encode(), id="nan"),
+        pytest.param(_raw_body("[Infinity,-Infinity]").encode(), id="infinity"),
+        pytest.param(_raw_body("[1e999,0.25]").encode(), id="float-that-overflows"),
+        pytest.param(b"\xef\xbb\xbf" + _raw_body("[0.5,0.25]").encode(), id="utf-8-byte-order-mark"),
+        pytest.param(_raw_body("[0.5,0.25]").encode("utf-16"), id="utf-16"),
+        pytest.param(_raw_body("[0.5,0.25]").encode("utf-32"), id="utf-32"),
+        pytest.param(
+            _raw_body("[0.5]", '{"prompt_tokens":1,"total_tokens":1,"extra":' + "[" * 1020 + "]" * 1020 + "}").encode(),
+            id="nesting-at-the-fast-decoder-limit",
+        ),
+        pytest.param(
+            _raw_body("[0.5]", '{"prompt_tokens":1,"total_tokens":1,"extra":' + "[" * 1500 + "]" * 1500 + "}").encode(),
+            id="nesting-past-the-fast-decoder-limit",
+        ),
+        pytest.param(_raw_body("[9007199254740993,0.25,3]").encode(), id="integer-a-float-cannot-hold"),
+        pytest.param(_raw_body("[0.5,-36893488147419103233]").encode(), id="vector-integer-wider-than-64-bits"),
+        pytest.param(_raw_body("[1,36893488147419103233]").encode(), id="integers-only-vector-wider-than-64-bits"),
+        pytest.param(
+            _raw_body("[0.5]", '{"prompt_tokens":36893488147419103233,"total_tokens":1}').encode(),
+            id="usage-integer-wider-than-64-bits",
+        ),
+        pytest.param(
+            _raw_body("[0.5]", '{"prompt_tokens":1,"total_tokens":1,"details":[{"cached":-36893488147419103233}]}').encode(),
+            id="nested-negative-integer-wider-than-64-bits",
+        ),
+    ],
+)
+def test_embedding_response_dict_reads_every_body_the_sdk_parse_reads(content: bytes) -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert json.dumps(embedding_response_dict(content)) == json.dumps(_sdk_parse(content))
+
+
 def test_embedding_response_dict_rejects_a_json_body_that_is_not_an_object() -> None:
     with pytest.raises(TypeError, match="Unexpected embedding response"):
         embedding_response_dict(json.dumps([{"embedding": [0.5]}]).encode())
@@ -93,3 +146,38 @@ def test_embedding_response_dict_equals_the_sdk_parse_without_meteorjson(monkeyp
     importlib.reload(embedding_response)
 
     assert fast == _sdk_parse(content)
+
+
+def test_sync_embedding_keeps_the_response_body_out_of_the_opentelemetry_raw_request_span() -> None:
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(config=OpenTelemetryConfig(exporter=exporter), tracer_provider=provider)
+    transport: Final = httpx.MockTransport(
+        lambda _request: httpx.Response(200, content=_raw_body("[0.5,0.25]").encode())
+    )
+    logging_obj: Final = Logging(
+        model="text-embedding-3-small",
+        messages=[],
+        stream=False,
+        call_type="embedding",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="embedding-raw-span",
+        function_id="embedding-raw-span",
+        dynamic_success_callbacks=[otel],
+    )
+
+    with OpenAI(api_key="unused", http_client=httpx.Client(transport=transport)) as client:
+        litellm.embedding(
+            model="openai/text-embedding-3-small",
+            input="unused",
+            encoding_format="float",
+            client=client,
+            num_retries=0,
+            litellm_logging_obj=logging_obj,
+        )
+    provider.force_flush()
+
+    raw_spans: Final = [span for span in exporter.get_finished_spans() if span.name == RAW_REQUEST_SPAN_NAME]
+    assert len(raw_spans) == 1
+    assert {"llm.openai.data", "llm.openai.usage", "llm.openai.object"}.isdisjoint(raw_spans[0].attributes or {})
