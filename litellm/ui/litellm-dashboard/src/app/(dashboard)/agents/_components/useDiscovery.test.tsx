@@ -361,4 +361,20 @@ describe("useDiscovery", () => {
     await waitFor(() => expect(result.current.page?.rows[0].name).toBe("Billing"));
     expect(result.current.revoked).toBe(false);
   });
+
+  it("ignores a read sent before the change that answers after it", async () => {
+    const { request, result } = await opened();
+    let late!: (response: Response) => void;
+    request
+      .mockImplementationOnce(() => new Promise((resolve) => (late = resolve)))
+      .mockImplementation(() => new Promise<Response>(() => undefined));
+    poll();
+    // Inside act the old read is not yet cleaned up, as between React's render and its effects.
+    await act(async () => {
+      result.current.changed(() => ({ stopped: true }));
+      late(Response.json(first));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(result.current.page?.stopped).toBe(true);
+  });
 });
