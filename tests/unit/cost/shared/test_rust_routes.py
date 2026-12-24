@@ -131,11 +131,20 @@ def test_ocr_batch_line_reads_the_deployment_rows_batch_price_first() -> None:
     assert rust_ocr_batch_cost("an-ocr-model-no-row-names", "mistral", usage_info, row) == (0.001 * 7, 0.0)
 
 
-def test_ocr_on_a_deployment_row_with_a_negative_price_is_left_to_python() -> None:
+def test_ocr_on_a_deployment_row_with_a_negative_price_bills_nothing() -> None:
     usage_info: Final = OCRUsageInfo(pages_processed=7)
     response: Final = OCRResponse(pages=[], model="mistral-ocr-latest", usage_info=usage_info)
 
-    assert rust_ocr_cost("mistral-ocr-latest", "mistral", response, {"ocr_cost_per_page": -1.0}) is None
+    assert rust_ocr_cost("mistral-ocr-latest", "mistral", response, {"ocr_cost_per_page": -1.0}) == (0.0, 0.0)
+
+
+def test_ocr_bills_the_fraction_of_a_credit_and_nothing_for_a_negative_count() -> None:
+    row: Final = {"ocr_cost_per_credit": 0.002}
+    half: Final = OCRResponse(pages=[], model="an-ocr-model", usage_info=OCRUsageInfo(credits=0.5))
+    negative: Final = OCRResponse(pages=[], model="an-ocr-model", usage_info=OCRUsageInfo(credits=-3))
+
+    assert rust_ocr_cost("an-ocr-model-no-row-names", "reducto", half, row) == (0.001, 0.0)
+    assert rust_ocr_cost("an-ocr-model-no-row-names", "reducto", negative, row) == (0.0, 0.0)
 
 
 def test_an_override_row_bills_the_data_residency_uplift_on_a_provider_with_its_own_rule() -> None:

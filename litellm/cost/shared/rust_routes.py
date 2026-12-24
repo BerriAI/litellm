@@ -33,10 +33,11 @@ def _header(
     return {
         "candidates": [{"model": model, "provider": provider}],
         "source": {"from": "catalog"},
+        # a caller can put anything in these request fields; one that is not text selects no tier, region or location
         "basis": {
-            "service_tier": service_tier,
-            "data_residency": data_residency,
-            "vertex_location": vertex_location,
+            "service_tier": service_tier if isinstance(service_tier, str) else None,
+            "data_residency": data_residency if isinstance(data_residency, str) else None,
+            "vertex_location": vertex_location if isinstance(vertex_location, str) else None,
             "at": billed_at(None),
         },
         "adjustments": {"policy": "none"},
@@ -114,8 +115,15 @@ _OCR_ROW_RATE_KEYS: Final = (
 def _ocr_deployment_rates(custom_model_info: Mapping[str, object] | None) -> Mapping[str, int | float]:
     """The OCR rates of a deployment's own row, the only fields the Python calculator reads off it."""
     return {
-        key: rate for key in _OCR_ROW_RATE_KEYS if isinstance(rate := (custom_model_info or {}).get(key), int | float)
+        key: _billable(rate)
+        for key in _OCR_ROW_RATE_KEYS
+        if isinstance(rate := (custom_model_info or {}).get(key), int | float)
     }
+
+
+def _billable(number: float) -> float:
+    """A rate or count as the typed query bills it: nothing for one below zero or one that is not a number."""
+    return max(float(number), 0.0) if math.isfinite(number) else 0.0
 
 
 def _rust_ocr_usage_cost(
@@ -127,18 +135,15 @@ def _rust_ocr_usage_cost(
     batch: bool,
 ) -> tuple[float, float] | None:
     row: Final = _ocr_deployment_rates(custom_model_info)
-    # a rate the typed row cannot hold is priced by Python
-    if any(isinstance(rate, bool) or not math.isfinite(rate) or rate < 0 for rate in row.values()):
-        return None
     credits: Final[object] = None if batch else getattr(usage_info, "credits", None)
     return _split(
         price_query(
             "ocr",
             _header(model, custom_llm_provider),
             {
-                "pages_processed": usage_info.pages_processed,
-                "annotation_pages": usage_info.pages_processed_annotation or 0,
-                "credits": credits if isinstance(credits, int | float) else None,
+                "pages_processed": None if usage_info.pages_processed is None else max(usage_info.pages_processed, 0),
+                "annotation_pages": max(usage_info.pages_processed_annotation or 0, 0),
+                "credits": _billable(credits) if isinstance(credits, int | float) else None,
                 "batch": batch,
             },
             row or None,

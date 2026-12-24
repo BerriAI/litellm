@@ -47,10 +47,12 @@ pub struct Line {
 }
 
 /// A billed amount of one meter
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Quantity {
     Count(u64),
     Duration(Duration),
+    /// A count a provider reports with a fraction, such as OCR credits
+    Fraction(f64),
 }
 
 /// Meters Python bills as one total (video, Replicate, Amazon Transcribe) take a fixed side, chosen in 09

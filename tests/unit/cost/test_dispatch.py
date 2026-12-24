@@ -18005,3 +18005,17 @@ def test_a_negative_character_count_bills_nothing_for_speech() -> None:
     )
 
     assert billed == (0.0, 0.0)
+
+
+@pytest.mark.parametrize("field", ["data_residency", "service_tier"])
+def test_a_request_field_that_is_not_text_does_not_make_speech_free(field: str) -> None:
+    priced: Final = litellm.cost_per_token(
+        model="tts-1", custom_llm_provider="openai", prompt_characters=100, call_type="speech"
+    )
+
+    billed: Final = litellm.cost_per_token(
+        model="tts-1", custom_llm_provider="openai", prompt_characters=100, call_type="speech", **{field: {}}
+    )
+
+    assert priced[0] > 0
+    assert billed == priced

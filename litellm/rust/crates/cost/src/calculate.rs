@@ -186,6 +186,7 @@ fn is_zero(quantity: Quantity) -> bool {
     match quantity {
         Quantity::Count(units) => units == 0,
         Quantity::Duration(duration) => duration == Duration::ZERO,
+        Quantity::Fraction(units) => units == 0.0,
     }
 }
 

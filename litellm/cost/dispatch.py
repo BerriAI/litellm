@@ -16,7 +16,7 @@ from litellm.cost.chat.providers import perplexity as perplexity_pricing
 from litellm.cost.chat.providers import vertex_ai as vertex_ai_pricing
 from litellm.cost.chat.providers import xai as xai_pricing
 from litellm.cost.decisions.calculator import decisions_cost
-from litellm.cost.ocr.calculator import OCRPricing, ocr_cost
+from litellm.cost.ocr.calculator import OCRPricing, unpriced_ocr_cost
 from litellm.cost.rerank.calculator import rerank_cost
 from litellm.cost.search.calculator import search_provider_cost_per_query
 from litellm.cost.shared.constants import RERANK_CALL_TYPES as _RERANK_CALL_TYPES
@@ -704,7 +704,7 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
                 ),
             )
         case "ocr" | "aocr":
-            return ocr_cost(
+            return unpriced_ocr_cost(
                 model=call.model,
                 custom_llm_provider=call.custom_llm_provider,
                 response=call.response,

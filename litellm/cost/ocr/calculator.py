@@ -41,49 +41,39 @@ def ocr_cost(
     response: object | None = None,
     model_info: OCRPricing | None = None,
 ) -> tuple[float, float]:
+    from litellm.cost.shared.rust_routes import rust_ocr_cost
+
+    rust_priced: Final = (
+        rust_ocr_cost(model, custom_llm_provider, response, model_info) if custom_llm_provider is not None else None
+    )
+    return rust_priced or unpriced_ocr_cost(model, custom_llm_provider, response, model_info)
+
+
+def unpriced_ocr_cost(
+    model: str,
+    custom_llm_provider: str | None,
+    response: object | None = None,
+    model_info: OCRPricing | None = None,
+) -> tuple[float, float]:
+    """What an OCR call costs once the Rust cost core has declined it: nothing, or the error its response calls for."""
     if not isinstance(response, OCRResponse):
         raise ValueError(f"response must be of type OCRResponse got type={type(response)}")  # noqa: TRY004  # preserve public ValueError contract
     if response.usage_info is None:
         raise ValueError("OCR response usage_info is None")
-
-    credits: Final = getattr(response.usage_info, "credits", None)
     pricing: Final = layered_ocr_pricing(model_info, model_info_for_cost(model, custom_llm_provider))
-    cost_per_credit: Final = pricing.get("ocr_cost_per_credit")
-    if credits is not None and cost_per_credit is not None:
-        return cost_per_credit * credits, 0.0
-
-    ocr_cost_per_page: Final = pricing.get("ocr_cost_per_page")
-    annotation_cost_per_page: Final = pricing.get("annotation_cost_per_page")
-    annotation_rate: Final = annotation_cost_per_page if annotation_cost_per_page is not None else ocr_cost_per_page
-    pages_processed: Final = response.usage_info.pages_processed
-    annotation_pages: Final = response.usage_info.pages_processed_annotation or 0
-    has_billable_annotation_pages: Final = annotation_rate is not None and annotation_pages > 0
-
-    if pages_processed is None and not has_billable_annotation_pages:
-        if cost_per_credit is not None or ocr_cost_per_page is None:
-            verbose_logger.warning(
-                "OCR cost: model=%s custom_llm_provider=%s response.usage_info."
-                "pages_processed is None and credits=%s; returning 0.0 cost.",
-                model,
-                custom_llm_provider,
-                credits,
-            )
-            return 0.0, 0.0
+    if (
+        response.usage_info.pages_processed is None
+        and pricing.get("ocr_cost_per_credit") is None
+        and pricing.get("ocr_cost_per_page") is not None
+    ):
         raise ValueError("OCR response pages_processed is None")
-
-    if ocr_cost_per_page is None and not has_billable_annotation_pages:
-        verbose_logger.warning(
-            "OCR cost: model=%s custom_llm_provider=%s reported "
-            "pages_processed=%s but no ocr_cost_per_page is configured; returning 0.0 cost.",
-            model,
-            custom_llm_provider,
-            pages_processed,
-        )
-        return 0.0, 0.0
-
-    ocr_pages_cost: Final = (ocr_cost_per_page or 0.0) * (pages_processed or 0)
-    annotation_pages_cost: Final = (annotation_rate or 0.0) * annotation_pages
-    return ocr_pages_cost + annotation_pages_cost, 0.0
+    verbose_logger.warning(
+        "OCR cost: model=%s custom_llm_provider=%s has nothing billable in its usage or no OCR price; "
+        "returning 0.0 cost.",
+        model,
+        custom_llm_provider,
+    )
+    return 0.0, 0.0
 
 
 _OCR_BATCH_PAGE_RATE_KEYS: Final = ("ocr_cost_per_page_batches", "ocr_cost_per_page")
