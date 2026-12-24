@@ -677,10 +677,10 @@ from litellm.proxy.common_utils.model_listing_utils import (
     claude_code_view_ids,
     configured_descriptions,
     configured_display_names,
-    dispatch,
     dispatched_model,
+    dispatcher,
     label_entries,
-    team_alias_lookup_id,
+    team_alias_lookup,
     unlisted_alias_targets,
 )
 from litellm.proxy.common_utils.openai_endpoint_utils import (
@@ -14353,6 +14353,22 @@ def _listed_model_info(
     return model_info
 
 
+def _row_listed_as(row: "ModelInfoResponse", response_id: str) -> "ModelInfoResponse":
+    listed: Final = copy.deepcopy(row)
+    listed["id"] = response_id
+    return listed
+
+
+def _listed_rows(
+    entries: Sequence[tuple[str, str]], include_metadata: bool, fallback_type: str | None, team_id: str | None
+) -> "tuple[ModelInfoResponse, ...]":
+    rows_by_lookup_id: Final = {
+        lookup_id: _listed_model_info(lookup_id, lookup_id, include_metadata, fallback_type, team_id)
+        for lookup_id in dict.fromkeys(lookup_id for _, lookup_id in entries)
+    }
+    return tuple(_row_listed_as(rows_by_lookup_id[lookup_id], response_id) for response_id, lookup_id in entries)
+
+
 async def _key_model_listing(
     user_api_key_dict: UserAPIKeyAuth,
     caller_aliases: CallerAliases,
@@ -14382,7 +14398,7 @@ async def _key_model_listing(
         return_wildcard_routes=include_wildcard_routes,
         user_api_key_cache=user_api_key_cache,
         healthy_only=healthy_only,
-        served_model=partial(dispatch, aliases=caller_aliases),
+        served_model=dispatcher(caller_aliases),
     )
     names: Final = (*available.names, *(name for name in offered_model_names if name not in available.names))
     excluded: Final = hidden_names | undiscoverable_model_names(
@@ -14400,7 +14416,7 @@ async def _key_model_listing(
         available.team_alias_targets,
     )
     listed_entries: Final = tuple(entry for entry in translated_entries if entry[0] not in verdict.hidden)
-    alias_lookup_id: Final = partial(team_alias_lookup_id, aliases=caller_aliases, entries=listed_entries)
+    alias_lookup_id: Final = team_alias_lookup(caller_aliases, listed_entries)
     entries: Final = available.described_by_served_models(
         (
             entry
@@ -14416,12 +14432,7 @@ async def _key_model_listing(
         alias_lookup_id,
     )
     return _KeyModelListing(
-        rows=tuple(
-            _listed_model_info(
-                response_id, lookup_id, include_metadata, fallback_type, team_id or user_api_key_dict.team_id
-            )
-            for response_id, lookup_id in entries
-        ),
+        rows=_listed_rows(entries, include_metadata, fallback_type, team_id or user_api_key_dict.team_id),
         entries=entries,
         labels=label_entries(available.described_by_served_models(listed_entries, alias_lookup_id), entries),
     )
@@ -14767,7 +14778,7 @@ async def model_info(
         user_api_key_cache=user_api_key_cache,
         healthy_only=healthy_only,
         include_undiscoverable=True,
-        served_model=partial(dispatch, aliases=caller_aliases),
+        served_model=dispatcher(caller_aliases),
     )
     all_models = list(available.names)
 
@@ -14807,9 +14818,7 @@ async def model_info(
     aliased_model_id: Final = (
         None
         if model_id in verdict.hid
-        else available.lookup_id_of(
-            model_id, partial(team_alias_lookup_id, aliases=caller_aliases, entries=listed_entries)
-        )
+        else available.lookup_id_of(model_id, team_alias_lookup(caller_aliases, listed_entries))
         or alias_target(
             model_id,
             caller_aliases,
@@ -21326,7 +21335,7 @@ async def model_group_info(
             only_model_access_groups=False,
             return_wildcard_routes=False,
             user_api_key_cache=user_api_key_cache,
-            served_model=partial(dispatch, aliases=caller_aliases),
+            served_model=dispatcher(caller_aliases),
         )
     )
     all_models_str: Final = available.names
@@ -21388,10 +21397,8 @@ async def model_group_info(
             )
             if (model_group is None or entry[0] == model_group) and entry[0] not in verdict.hid
         ),
-        partial(
-            team_alias_lookup_id,
-            aliases=caller_aliases,
-            entries=TeamModelNameTranslator.public_name_entries(listed_group_names, internal_to_public),
+        team_alias_lookup(
+            caller_aliases, TeamModelNameTranslator.public_name_entries(listed_group_names, internal_to_public)
         ),
     )
     lookup_ids: Final = tuple(dict.fromkeys(lookup_id for _, lookup_id in requested_entries))

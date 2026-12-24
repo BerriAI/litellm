@@ -10,7 +10,7 @@ legacy internal names with `general_settings.use_team_public_model_name: false`.
 
 from __future__ import annotations
 
-from collections.abc import Container, Mapping, Sequence
+from collections.abc import Callable, Container, Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
 from itertools import chain
@@ -280,6 +280,12 @@ def dispatch(model_id: str, aliases: CallerAliases) -> tuple[str, bool]:
     return _dispatch(model_id, _alias_layers(aliases))
 
 
+def dispatcher(aliases: CallerAliases) -> Callable[[str], tuple[str, bool]]:
+    """`dispatch` for one caller, reading its alias maps once however many names it resolves."""
+    layers: Final = _alias_layers(aliases)
+    return lambda model_id: _dispatch(model_id, layers)
+
+
 def dispatched_model(model_id: str, aliases: CallerAliases) -> str:
     target, _ = dispatch(model_id, aliases)
     return target
@@ -288,6 +294,18 @@ def dispatched_model(model_id: str, aliases: CallerAliases) -> str:
 def team_alias_lookup_id(alias: str, aliases: CallerAliases, entries: Sequence[tuple[str, str]]) -> str:
     served: Final = dispatched_model(alias, aliases)
     return MappingProxyType(dict(entries)).get(served, served)
+
+
+def team_alias_lookup(aliases: CallerAliases, entries: Sequence[tuple[str, str]]) -> Callable[[str], str]:
+    """`team_alias_lookup_id` for one listing, reading its alias maps and `entries` once."""
+    layers: Final = _alias_layers(aliases)
+    lookup_by_response: Final = MappingProxyType(dict(entries))
+
+    def lookup_id(alias: str) -> str:
+        served, _ = _dispatch(alias, layers)
+        return lookup_by_response.get(served, served)
+
+    return lookup_id
 
 
 def requestable_alias_names(aliases: CallerAliases) -> frozenset[str]:
@@ -340,19 +358,34 @@ def alias_listing_entries(
         (response_id, _listed_lookup_id(response_id, lookup_id, layers, lookup_by_response, lookup_ids, deployed))
         for response_id, lookup_id in entries
     )
-    return (*retargeted, *_added_alias_entries(entries, aliases, layers))
+    return (*retargeted, *_added_alias_entries(entries, aliases, layers, deployed))
+
+
+def _stops_at_an_undeployed_team_alias(
+    alias: str, layers: Sequence[_AliasLayer], team_aliases: Container[str], deployed: Container[str]
+) -> bool:
+    target, _ = _dispatch(alias, layers)
+    return target != alias and target in team_aliases and target not in deployed
 
 
 def _added_alias_entries(
-    entries: Sequence[tuple[str, str]], aliases: CallerAliases, layers: Sequence[_AliasLayer]
+    entries: Sequence[tuple[str, str]],
+    aliases: CallerAliases,
+    layers: Sequence[_AliasLayer],
+    deployed: Container[str] | None = None,
 ) -> tuple[tuple[str, str], ...]:
+    """One row per key or team alias whose target is listed. `/chat/completions` reads the team
+    map once, so with `deployed` given, an alias it leaves at another team alias that has no
+    `deployed` group of its own gets no row."""
     lookup_by_response: Final = MappingProxyType(dict(entries))
     lookup_ids: Final = frozenset(lookup_by_response.values())
+    team_aliases: Final = alias_map(aliases.team)
     return tuple(
         (alias, lookup_id)
         for alias in _alias_names(tuple(alias_map(raw) for raw in aliases.own))
         if alias not in lookup_by_response
         and (lookup_id := _added_lookup_id(alias, layers, lookup_by_response, lookup_ids)) is not None
+        and not (deployed is not None and _stops_at_an_undeployed_team_alias(alias, layers, team_aliases, deployed))
     )
 
 
