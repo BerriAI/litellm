@@ -1325,6 +1325,7 @@ def _azure_luna_priority_cost(model: str, prompt_tokens: int, details: CacheCrea
         completion_tokens=1_000,
         total_tokens=prompt_tokens + 1_000,
         prompt_tokens_details=PromptTokensDetailsWrapper(
+            cached_tokens=50_000,
             cache_creation_tokens=100_000,
             cache_creation_token_details=details,
         ),
@@ -1340,8 +1341,16 @@ def _azure_luna_priority_cost(model: str, prompt_tokens: int, details: CacheCrea
 @pytest.mark.parametrize(
     ("prompt_tokens", "expected"),
     (
-        pytest.param(200_000, 100_000 * 0.4e-6 + 100_000 * 0.5e-6 + 1_000 * 2.4e-6, id="up_to_272k"),
-        pytest.param(300_000, 200_000 * 0.8e-6 + 100_000 * 1.0e-6 + 1_000 * 3.6e-6, id="above_272k"),
+        pytest.param(
+            200_000,
+            50_000 * 0.4e-6 + 50_000 * 0.04e-6 + 100_000 * 0.5e-6 + 1_000 * 2.4e-6,
+            id="up_to_272k",
+        ),
+        pytest.param(
+            300_000,
+            150_000 * 0.8e-6 + 50_000 * 0.08e-6 + 100_000 * 1.0e-6 + 1_000 * 3.6e-6,
+            id="above_272k",
+        ),
     ),
 )
 @pytest.mark.parametrize("ttl", ("12h", "unspecified"))
@@ -1349,8 +1358,9 @@ def _azure_luna_priority_cost(model: str, prompt_tokens: int, details: CacheCrea
 def test_azure_gpt_5_6_luna_priority_bills_every_token_at_the_priority_meters(
     local_model_cost_map: None, model: str, ttl: str, prompt_tokens: int, expected: float
 ) -> None:
-    """Azure's eastus Global priority meters for 5.6 luna are $0.40 input, $0.50 cache write and $2.40 output
-    per 1M tokens up to 272k prompt tokens, and $0.80, $1.00 and $3.60 above it. Azure lists no separate
+    """Azure's eastus Global priority meters for 5.6 luna are $0.40 input, $0.04 cached input, $0.50 cache write and $2.40
+    output
+    per 1M tokens up to 272k prompt tokens, and $0.80, $0.08, $1.00 and $3.60 above it. Azure lists no separate
     priority meter for a 12h write, so a 12h write bills at the priority write meter (prices.azure.com retail
     price feed, serviceName Foundry Models, read 2026-12-24)."""
     details: Final = CacheCreationTokenDetails(ephemeral_12h_input_tokens=100_000) if ttl == "12h" else None
